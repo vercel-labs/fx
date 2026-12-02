@@ -1384,9 +1384,18 @@ fn captureHttpError(
 fn emitLiveEvent(raw: *anyopaque, event: agent_runtime.TurnEvent) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (event) {
-        .worker => |worker| switch (worker) {
-            .tool_lifecycle => |lifecycle| try pushLiveToolLifecycle(raw, lifecycle),
-            else => context.turn.appendLiveEvent(worker),
+        .worker => |worker| {
+            // The turn's own worker sees its running tool, so a parent's
+            // message makes a running shell command yield, as in the
+            // terminal app (`WorkerRuntime.noteToolBoundary`).
+            switch (worker) {
+                .tool_lifecycle, .turn_phase_update => try context.turn.workerRuntime().noteToolBoundary(std.heap.c_allocator, worker),
+                else => {},
+            }
+            switch (worker) {
+                .tool_lifecycle => |lifecycle| try pushLiveToolLifecycle(raw, lifecycle),
+                else => context.turn.appendLiveEvent(worker),
+            }
         },
         .text => |emission| try pushLiveText(raw, emission),
         // A subagent's live view shows neither reasoning nor notices meant
