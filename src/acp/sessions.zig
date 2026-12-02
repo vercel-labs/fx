@@ -17,12 +17,12 @@ const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
+const prompt_handler = @import("prompt.zig");
 const session_codec = @import("../core/session/session_codec.zig");
 const session_display_metadata = @import("../core/session/session_display_metadata.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
-const session_child_store = @import("../core/session/session_child_store.zig");
 const js_host_session_store = @import("../core/session/js_host_session_store.zig");
 const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
@@ -35,7 +35,6 @@ const project_config = @import("../core/mcp/project_config.zig");
 const builtin_mcp = @import("../builtins/mcp.zig");
 const workspace_config = @import("../core/mcp/workspace_config.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
-const permissions = @import("../core/permissions/permissions.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
@@ -44,6 +43,8 @@ const host_target = @import("../core/hosts/target.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const model_provider = @import("../core/config/model_provider.zig");
+const provider_catalog = @import("../core/auth/provider_catalog.zig");
+const provider_picker_catalog = @import("../core/auth/provider_picker_catalog.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const types = @import("../core/shared/types.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -613,6 +614,7 @@ fn writeNewSessionResponse(
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 
     try sendAvailableCommands(state, alloc, session_id, "[]");
+    prompt_handler.sendGatewayBaseUrlWarning(state, session_id);
 }
 
 pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -1271,6 +1273,7 @@ fn writeLoadSessionResponse(
     try out.writer.writeByte('}');
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
+    prompt_handler.sendGatewayBaseUrlWarning(state, state.active_session.?.session_id);
 }
 
 fn freshAcpState(
@@ -2335,18 +2338,25 @@ pub fn writeProviderConfigOption(
 ) !void {
     try w.writeAll("{\"id\":\"provider\",\"name\":\"Provider\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(current.label(), w);
-    try w.writeAll(",\"options\":[{\"value\":\"gateway\",\"name\":\"Vercel AI Gateway\"},{\"value\":\"codex\",\"name\":\"Codex subscription\"}");
+    try w.writeAll(",\"options\":[");
+    var first = true;
+    for (provider_picker_catalog.visible_providers) |id| {
+        try writeProviderChoice(w, &first, id.label(), provider_catalog.label(id));
+    }
     if (comptime !host_target.is_wasm) {
-        try w.writeAll(",{\"value\":\"grok\",\"name\":\"Grok subscription\"}");
-        for (definitions) |definition| {
-            try w.writeAll(",{\"value\":");
-            try writeJsonStr(definition.id, w);
-            try w.writeAll(",\"name\":");
-            try writeJsonStr(definition.id, w);
-            try w.writeAll("}");
-        }
+        for (definitions) |definition| try writeProviderChoice(w, &first, definition.id, definition.id);
     }
     try w.writeAll("]}");
+}
+
+fn writeProviderChoice(w: *std.Io.Writer, first: *bool, value: []const u8, name: []const u8) !void {
+    if (!first.*) try w.writeAll(",");
+    first.* = false;
+    try w.writeAll("{\"value\":");
+    try writeJsonStr(value, w);
+    try w.writeAll(",\"name\":");
+    try writeJsonStr(name, w);
+    try w.writeAll("}");
 }
 
 pub fn writeModeConfigOption(
@@ -2570,6 +2580,38 @@ test "formatIso8601 has no value outside 1970 to 9999 and keeps 9999-12-31" {
     const last = (try formatIso8601(alloc, local_time.max_timestamp_ms)) orelse return error.TestUnexpectedResult;
     defer alloc.free(last);
     try std.testing.expectEqualStrings("9999-12-31T23:59:59Z", last);
+}
+
+test "provider option lists the catalog providers in order, then configured connections" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const definitions = [_]@import("../core/config/configured_provider.zig").Definition{.{
+        .id = "remote",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+    try writeProviderConfigOption(&out.writer, .google, &definitions);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("google", parsed.value.object.get("currentValue").?.string);
+    const expected = if (comptime host_target.is_wasm)
+        &[_][2][]const u8{ .{ "gateway", "Vercel AI Gateway" }, .{ "codex", "Codex subscription" } }
+    else
+        &[_][2][]const u8{
+            .{ "gateway", "Vercel AI Gateway" },
+            .{ "google", "Google" },
+            .{ "codex", "Codex subscription" },
+            .{ "grok", "Grok subscription" },
+            .{ "remote", "remote" },
+        };
+    const options = parsed.value.object.get("options").?.array.items;
+    try std.testing.expectEqual(expected.len, options.len);
+    for (expected, options) |want, option| {
+        try std.testing.expectEqualStrings(want[0], option.object.get("value").?.string);
+        try std.testing.expectEqualStrings(want[1], option.object.get("name").?.string);
+    }
 }
 
 // ACP clients take the first option with category `model` as the model

@@ -50,13 +50,22 @@ fn timed(b: *Bell, timeout_ms: ?u32) !i64 {
     return std.Io.Clock.awake.now(b.io).toMilliseconds() - started;
 }
 
+/// The cap on a wait for a ring that is already pending, or that no one sends.
+const ring_wait_ms = 2_000;
+/// The wait where the test expects a timeout, so no ring arrives within it.
+const short_wait_ms = 20;
+/// The cap on a wait that a ring from another thread ends early.
+const early_ring_wait_ms = 3_000;
+/// How long that thread waits before it rings.
+const ring_after_ms = 30;
+
 test "a ring is kept for the next wait, a second pending ring is the same one, and a timeout ends a wait" {
     var b: Bell = undefined;
     b.init(std.testing.io);
     b.ring();
     b.ring();
-    try std.testing.expect(try timed(&b, 2_000) < 1_000);
-    try std.testing.expect(try timed(&b, 20) >= 15);
+    try std.testing.expect(try timed(&b, ring_wait_ms) < 1_000);
+    try std.testing.expect(try timed(&b, short_wait_ms) >= 15);
 }
 
 test "a timed wait starts no task, so it works where none can run" {
@@ -64,15 +73,15 @@ test "a timed wait starts no task, so it works where none can run" {
     defer threaded.deinit();
     var b: Bell = undefined;
     b.init(threaded.io());
-    try std.testing.expect(try timed(&b, 20) >= 15);
+    try std.testing.expect(try timed(&b, short_wait_ms) >= 15);
     b.ring();
-    try std.testing.expect(try timed(&b, 2_000) < 1_000);
+    try std.testing.expect(try timed(&b, ring_wait_ms) < 1_000);
 }
 
 test "a ring from another thread ends a long timed wait early" {
     const Ringer = struct {
         fn run(b: *Bell) void {
-            std.Io.sleep(b.io, .fromMilliseconds(30), .awake) catch {};
+            std.Io.sleep(b.io, .fromMilliseconds(ring_after_ms), .awake) catch {};
             b.ring();
         }
     };
@@ -80,5 +89,5 @@ test "a ring from another thread ends a long timed wait early" {
     b.init(std.testing.io);
     const thread = try std.Thread.spawn(.{}, Ringer.run, .{&b});
     defer thread.join();
-    try std.testing.expect(try timed(&b, 3_000) < 2_000);
+    try std.testing.expect(try timed(&b, early_ring_wait_ms) < 2_000);
 }

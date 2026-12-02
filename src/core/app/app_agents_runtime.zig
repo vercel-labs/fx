@@ -1679,13 +1679,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "model_choice_target")) return;
             if (app.model_choice_target == null) return;
             if (modelPickerHolds(app)) return;
-            if (comptime @hasField(App, "hook_gate")) {
-                if (app.hook_gate.holdsPickerChoice()) return;
-            }
             app.model_choice_target = null;
             // The person left the picker without a choice: the card comes
             // back, and so does the draft the picker borrowed the composer for.
-            if (comptime @hasField(App, "input_runtime")) _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+            if (comptime @hasField(App, "input_runtime")) _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
             debug_trace.eventf("host", "model_picker_target_cleared", .{}, "", .{});
         }
 
@@ -2229,25 +2226,34 @@ pub fn Runtime(comptime App: type) type {
         /// The first open agent other than the one on screen whose queued
         /// work an upgrade's restart would drop: main, another instance, or a
         /// subagent, each of which holds its queue while it yields
-        /// (`requestYields`). A child also counts when a message from its
-        /// parent waits for it to start its next work, the child on screen
-        /// too: that message is in its host, which the upgrade's check of
-        /// the screen's own queue does not read. Null when none holds any.
-        /// Its name may use `buf`. Main loop only.
+        /// (`requestYields`). A subagent also counts when a message from its
+        /// parent waits in a host for its next work: the subagent on screen
+        /// too, since the upgrade's check of the screen's own queue does not
+        /// read hosts, and one the app does not list yet, whose start has not
+        /// reached `bindPost`. Every host is read, so Ctrl+G's check after it
+        /// asks the turns to stop sees every message that waits
+        /// (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit). Null when
+        /// none holds any. Its name may use `buf`. Main loop only.
         pub fn queuedWorkElsewhere(app: *App, buf: []u8) ?[]const u8 {
             if (app.agent_on_screen != null and firstOpen(app) and app.main_agent.worker.queuedPromptCount() > 0) {
                 return noteName(app, null, buf);
             }
             for (app.child_agents.items) |child| {
-                const queued = child != app.agent_on_screen and child.agent.worker.queuedPromptCount() > 0;
-                if (queued or childHasWaitingMessage(app, child)) return noteName(app, child, buf);
+                if (child != app.agent_on_screen and child.agent.worker.queuedPromptCount() > 0) return noteName(app, child, buf);
+                // A listed subagent goes by its own name, whatever its length.
+                if (hostOf(app, child)) |host| if (host.hasWaitingMessage(child.id)) return noteName(app, child, buf);
+            }
+            // Then every host, for a subagent the app does not list yet:
+            // main's, the one each listed subagent runs on, and each listed
+            // agent's own.
+            if (app_session_runtime.Runtime(App).subagentHost(app)) |host| if (host.waitingMessageAgent(buf)) |name| return name;
+            for (app.child_agents.items) |child| {
+                if (child.parent_host) |host| if (host.waitingMessageAgent(buf)) |name| return name;
+                if (comptime agents.hasAgentField(App, "session_persistence")) {
+                    if (child.agent.session_persistence.subagent_host) |host| if (host.waitingMessageAgent(buf)) |name| return name;
+                }
             }
             return null;
-        }
-
-        fn childHasWaitingMessage(app: *App, child: *const ChildAgent) bool {
-            const host = hostOf(app, child) orelse return false;
-            return host.hasWaitingMessage(child.id);
         }
 
         /// Whether fx waits for its turns to stop for an upgrade's restart.
@@ -3128,7 +3134,7 @@ pub fn Runtime(comptime App: type) type {
                     for (set) |entry| {
                         if (target != &entry.agent) continue;
                         app.model_choice_target = null;
-                        if (comptime @hasField(App, "input_runtime")) _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+                        if (comptime @hasField(App, "input_runtime")) _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
                         break;
                     }
                 }
@@ -4046,7 +4052,8 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 }
             }
-            if (!try app.enqueuePrompt(agent, post.message)) return error.PromptNotAdmitted;
+            // Its parent wrote the message that starts the run.
+            if (!try app.enqueueParentMessage(agent, post.message)) return error.PromptNotAdmitted;
         }
 
         fn continueChildYieldedTurn(app: *App, agent: *agents.Agent, child: *ChildAgent) !void {

@@ -8,8 +8,6 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
-const model_provider = @import("../config/model_provider.zig");
-const credential_authority = @import("../auth/credential_authority.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const request_deadlines = @import("../../gateway/request_deadlines.zig");
 

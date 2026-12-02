@@ -5,6 +5,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
@@ -32,6 +33,8 @@ const LibcKill = struct {
 };
 
 fn groupGoneWith(comptime Killer: type, group: std.posix.pid_t) bool {
+    // A group of 1 or less names no one group: negated, 1 would ask about every process of the user.
+    _ = testing_pid.group(group) catch return false;
     for (0..settle_max_polls) |_| {
         Killer.call(group) catch |err| switch (err) {
             error.ProcessNotFound => return true,
@@ -66,6 +69,14 @@ test "FXC-2431: a group that keeps answering EPERM is not gone after the settle 
     ScriptedKill.reset(&.{.{ .failed = error.PermissionDenied }});
     try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
     try std.testing.expectEqual(@as(usize, settle_max_polls), ScriptedKill.calls);
+}
+
+test "a group that names no one group is not gone and is never asked" {
+    for ([_]std.posix.pid_t{ 1, 0, -1, std.math.minInt(std.posix.pid_t) }) |group| {
+        ScriptedKill.reset(&.{.alive});
+        try std.testing.expect(!groupGoneWith(ScriptedKill, group));
+        try std.testing.expectEqual(@as(usize, 0), ScriptedKill.calls);
+    }
 }
 
 test "FXC-2431: an unexpected kill error is not gone and is not polled again" {

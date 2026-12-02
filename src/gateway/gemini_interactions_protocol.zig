@@ -1955,3 +1955,7 @@ test "gemini interactions consume_stream parses or refuses fuzzed SSE bytes clea
         .corpus = &(@import("fuzz_seed").slices(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n" }) ++ @import("fuzz_corpus").gemini_interactions_stream.*),
     });
 }
+
+test "every saved input of the gemini_interactions_stream fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gemini_interactions_stream);
+}

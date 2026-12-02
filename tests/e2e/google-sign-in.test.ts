@@ -21,6 +21,7 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import { startFakeGateway, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { parseEndedJsonlLines } from "./saved-sessions";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -543,8 +544,6 @@ tmuxTest(
     const providerList = await session.waitForPane((pane) => /^\s*google\s*$/m.test(pane), TIMEOUT);
     expect(providerList).not.toContain("Gemini API key");
     await session.sendKeys("Down");
-    await session.sendKeys("Down");
-    await session.sendKeys("Down");
     await session.sendKeys("Enter");
 
     const beforePane = await session.waitForPane(
@@ -594,8 +593,6 @@ tmuxTest(
       (pane) => pane.includes("google · Google AI Ultra plan · current"),
       TIMEOUT,
     );
-    await session.sendKeys("Down");
-    await session.sendKeys("Down");
     await session.sendKeys("Down");
     await session.sendKeys("Enter");
     const afterPane = await session.waitForPane(
@@ -1068,7 +1065,7 @@ function rootSessionLogs(home: string): LogEntry[][] {
   for (const name of readdirSync(store)) {
     const path = join(store, name, "log.jsonl");
     if (!existsSync(path)) continue;
-    const lines = readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as LogEntry & { role?: string });
+    const lines = parseEndedJsonlLines<LogEntry & { role?: string }>(readFileSync(path, "utf8"));
     if (lines[0] && (lines[0] as { role?: string }).role === "child") continue;
     logs.push(lines);
   }

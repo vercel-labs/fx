@@ -693,8 +693,19 @@ pub fn SubmitRuntime(comptime App: type) type {
             // the moment after the held turns were let go for the relaunch
             // does the text stay in the composer. `/quit` still quits.
             // A host that never upgrades itself has no restart to wait for.
-            if (comptime runtime_profile.allows(App, .auto_upgrade) and @hasField(App, "upgrader") and @hasField(@FieldType(App, "upgrader"), "restart")) {
-                if (!submitsQuit(app) and !submitsNothing(app) and !app_upgrade_runtime.Runtime(App).restartWhenIdleForPrompt(app)) {
+            const restart_waits = comptime runtime_profile.allows(App, .auto_upgrade) and @hasField(App, "upgrader") and @hasField(@FieldType(App, "upgrader"), "restart");
+            const restart: app_upgrade_runtime.PromptRestart = if (comptime restart_waits)
+                (if (submitsQuit(app) or submitsNothing(app)) .go else app_upgrade_runtime.Runtime(App).restartWhenIdleForPrompt(app))
+            else
+                .go;
+            // The held turns go on only after this submit has queued the
+            // prompt or refused it, so the steering's cancel is set before a
+            // held turn wakes and sees it (`worker_runtime.holdForRestart`).
+            defer if (restart == .go_release_held_turns) {
+                if (comptime @hasDecl(App, "cancelTurnYields")) app.cancelTurnYields();
+            };
+            if (comptime restart_waits) {
+                if (restart == .stay) {
                     debug_trace.logf("input", "submit held reason=upgrade_restart_releasing input_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
                     try app_upgrade_runtime.Runtime(App).writeHeldPromptNotice(app);
                     return;

@@ -6,6 +6,7 @@ const session = @import("session.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const captured_command = @import("../tooling/captured_command.zig");
 const model_provider = @import("../config/model_provider.zig");
 const context_limits = @import("../config/context_limits.zig");
@@ -3193,7 +3194,7 @@ fn parseProviderReplay(alloc: Allocator, value: std.json.Value) !?types.Provider
     };
     defer parsed.deinit();
     const replay = parsed.value;
-    if (types.ConversationIdentity.invalidReason(replay.source.model) != null or
+    if (types.ConversationIdentity.invalidReasonWithin(replay.source.model, types.ProviderReplay.max_source_model_bytes) != null or
         replay.parts_json.len == 0 or replay.parts_json.len > types.ProviderReplay.max_bytes or
         !std.unicode.utf8ValidateSlice(replay.parts_json)) return error.InvalidSessionFormat;
     return try types.dupeProviderReplay(alloc, replay);
@@ -4197,7 +4198,7 @@ fn validateWorkspaceRoot(value: []const u8) !void {
 }
 
 fn validateModel(value: []const u8) !void {
-    if (value.len == 0 or value.len > 1024 or !std.unicode.utf8ValidateSlice(value)) {
+    if (value.len == 0 or value.len > durable_model.max_bytes or !std.unicode.utf8ValidateSlice(value)) {
         return error.InvalidDurableField;
     }
     if (std.ascii.isWhitespace(value[0]) or std.ascii.isWhitespace(value[value.len - 1])) {
@@ -5072,6 +5073,39 @@ test "review feedback defaults old durable results without inspecting output" {
     }
     try parsed.value.object.put(parsed.arena.allocator(), "review_feedback", .{ .bool = true });
     try std.testing.expectError(error.InvalidSessionFormat, parseToolResult(alloc, parsed.value, 9));
+}
+
+test "a provider replay keeps a 300 and a 1024 byte model ID through the history codec and refuses 1025" {
+    const alloc = std.testing.allocator;
+    const parts = "[{\"type\":\"reasoning\",\"text\":\"kept\"}]";
+    inline for (.{ 300, 1024 }) |length| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = text_utils.repeat("m", length) }, .parts_json = parts };
+        const turn: session.HistoryTurn = .{ .assistant = .{
+            .provider_replay = replay,
+            .user = .{ .text = @constCast("say hello") },
+            .assistant = @constCast("done"),
+        } };
+        var encoded: std.Io.Writer.Allocating = .init(alloc);
+        defer encoded.deinit();
+        try writeHistoryTurn(&encoded.writer, turn);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
+        defer parsed.deinit();
+        const decoded = try parseHistoryTurn(alloc, parsed.value);
+        defer session.freeHistoryTurn(alloc, decoded);
+        try std.testing.expectEqualStrings(replay.source.model, decoded.assistant.provider_replay.?.source.model);
+    }
+    const too_long: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = text_utils.repeat("m", 1025) }, .parts_json = parts };
+    const refused_turn: session.HistoryTurn = .{ .assistant = .{
+        .provider_replay = too_long,
+        .user = .{ .text = @constCast("say hello") },
+        .assistant = @constCast("done"),
+    } };
+    var refused: std.Io.Writer.Allocating = .init(alloc);
+    defer refused.deinit();
+    try writeHistoryTurn(&refused.writer, refused_turn);
+    var refused_parsed = try std.json.parseFromSlice(std.json.Value, alloc, refused.written(), .{});
+    defer refused_parsed.deinit();
+    try std.testing.expectError(error.InvalidSessionFormat, parseHistoryTurn(alloc, refused_parsed.value));
 }
 
 test "execution memory codec preserves feedback and reads v1 results without it" {
@@ -7084,6 +7118,10 @@ test "durable session optional fields handle fuzzed ownership paths" {
     }) ++ @import("fuzz_corpus").session_optional_fields.*) });
 }
 
+test "every saved input of the session_optional_fields fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_optional_fields);
+}
+
 test "per-turn work provenance parser handles fuzzed ownership paths" {
     // The fourth to sixth seeds hold context notes (schema 11, D93) and a
     // saved runtime context (schema 12, D94).
@@ -7097,6 +7135,10 @@ test "per-turn work provenance parser handles fuzzed ownership paths" {
         "",
         "{}",
     }) ++ @import("fuzz_corpus").session_work_provenance.*) });
+}
+
+test "every saved input of the session_work_provenance fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_work_provenance);
 }
 
 fn fuzzWorkProvenanceHistoryTurn(_: void, smith: *std.testing.Smith) !void {

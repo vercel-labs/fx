@@ -170,8 +170,9 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     };
     for (cases) |case| {
         const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
-        std.testing.expectEqualStrings(case.shown, shown) catch |failure| {
-            std.debug.print("name: {f}\n", .{std.zig.fmtString(case.name)});
+        // Some cases hold control bytes, which `expectEqualStrings` would print raw (R4.6).
+        @import("fuzz_seed").expectEqualEscaped(case.shown, shown) catch |failure| {
+            std.debug.print("name: \"{f}\"\n", .{@import("fuzz_seed").preview(case.name)});
             return failure;
         };
         if (case.visible) for (shown) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
@@ -183,7 +184,7 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     @memset(long, 'a');
     const long_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len, long_shown.len);
-    try std.testing.expectEqualStrings(long, long_shown[prefix.len..]);
+    try std.testing.expect(std.mem.eql(u8, long, long_shown[prefix.len..]));
     @memset(long, 0x1b);
     const escaped_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len * "&#x1b;".len, escaped_shown.len);
@@ -201,6 +202,10 @@ test "an unsupported tool's name stays one run of visible text whatever bytes th
             "a\xc2\x9bb\xffc\xe2\x82",
         }) ++ @import("fuzz_corpus").unsupported_tool_name.*),
     });
+}
+
+test "every saved input of the unsupported_tool_name fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").unsupported_tool_name);
 }
 
 /// Whatever the bytes, the name in the result holds no ASCII control and no
@@ -222,7 +227,7 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(byte >= 0x20 and byte != 0x7f and byte != '<' and byte != '>' and byte != '"');
     }
     const decoded = try model_context_encoding.decodeScalarAlloc(arena, encoded);
-    try std.testing.expectEqualStrings(name, decoded);
+    try @import("fuzz_seed").expectEqualEscaped(name, decoded);
 
     var plain = std.mem.find(u8, name, "\xc2\x85") == null and
         std.mem.find(u8, name, "\xe2\x80\xa8") == null and
@@ -230,7 +235,7 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     for (name) |byte| {
         if (byte < 0x20 or byte == 0x7f or byte == '&' or byte == '<' or byte == '>' or byte == '"') plain = false;
     }
-    if (plain) try std.testing.expectEqualStrings(name, encoded);
+    if (plain) try @import("fuzz_seed").expectEqualEscaped(name, encoded);
 }
 
 test "dynamic MCP resolution preserves selected and unselected states" {

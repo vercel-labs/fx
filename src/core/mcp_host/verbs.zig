@@ -972,7 +972,7 @@ pub fn toolDescription(arena: Allocator, raw: []const u8) !?[]const u8 {
     if (value != .object) return null;
     const d = value.object.get("description") orelse return null;
     if (d != .string) return null;
-    const line = std.mem.trim(u8, d.string[0 .. std.mem.findScalar(u8, d.string, '\n') orelse d.string.len], " \t\r");
+    const line = std.mem.trim(u8, d.string[0 .. std.mem.findScalar(u8, d.string, '\n') orelse d.string.len], &std.ascii.whitespace);
     return line;
 }
 
@@ -1036,6 +1036,8 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
         try c.out.print("{s} needs a login. Sign in with: {s} login {s}\n", .{ name, c.surface.prog(), name });
         return;
     }
+    // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     try c.out.print("{s} needs a login.\n", .{name});
     try c.out.flush();
     const code = (try beginLogin(c, arena, host, server, name, true)) orelse try waitForLogin(c, arena, host, &waiter, true);
@@ -1317,8 +1319,8 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
         try c.err.print("{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
         return 1;
     }
-    // A browser opens only into a live terminal (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-    if (open and c.surface == .cli and terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or without a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
     if (c.surface == .shell) return 0;
@@ -1564,6 +1566,15 @@ test "FXC-2450: toolDescription returns OutOfMemory when the tool JSON parse run
     const first_line = (try toolDescription(arena.allocator(), "{\"description\":\"Reads a file.\\nMore.\"}")).?;
     try std.testing.expectEqualStrings("Reads a file.", first_line);
     try std.testing.expectEqual(@as(?[]const u8, null), try toolDescription(arena.allocator(), "not json"));
+}
+
+test "a tool description's first line drops every ASCII whitespace byte around it, VT and FF too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("", (try toolDescription(a, "{\"description\":\"\\u000b\"}")).?);
+    try std.testing.expectEqualStrings("", (try toolDescription(a, "{\"description\":\"\\u000c\\nMore.\"}")).?);
+    try std.testing.expectEqualStrings("Reads a file.", (try toolDescription(a, "{\"description\":\" \\u000bReads a file.\\u000c\\r\\nMore.\"}")).?);
 }
 
 test "a server name is letters, digits, underscores, and hyphens" {

@@ -19,6 +19,7 @@
 const std = @import("std");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
+const lock_wait = @import("lock_wait.zig");
 const fold = @import("fold.zig");
 const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
@@ -768,12 +769,8 @@ fn checkRoleParent(role: Role, parent: ?[]const u8) error{InvalidArgument}!void 
 /// bytes back, and a resumed state equals the live one.
 fn checkJson(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     if (raw.len > max_value_bytes) return error.TooLarge;
-    if (raw.len == 0 or isJsonSpace(raw[0]) or isJsonSpace(raw[raw.len - 1])) return error.InvalidArgument;
+    if (raw.len == 0 or schema.isJsonSpace(raw[0]) or schema.isJsonSpace(raw[raw.len - 1])) return error.InvalidArgument;
     if (!(std.json.validate(gpa, raw) catch return error.OutOfMemory)) return error.InvalidArgument;
-}
-
-fn isJsonSpace(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
 }
 
 fn checkJsonString(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
@@ -785,9 +782,17 @@ fn checkJsonString(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
 /// (D18); any bytes, so every v1 value converts.
 fn checkLanguage(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
     try checkJsonString(gpa, raw);
-    const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch return error.InvalidArgument;
+    const parsed = std.json.parseFromSlice([]const u8, gpa, raw, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidArgument,
+    };
     defer parsed.deinit();
     if (parsed.value.len == 0 or parsed.value.len > max_language_bytes) return error.InvalidArgument;
+}
+
+test "checkLanguage reports running out of memory, never a bad language" {
+    const testing_allocator = @import("testing_allocator.zig");
+    try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, checkLanguage, .{"\"\\u0065n\""});
 }
 
 const max_language_bytes = 24;
@@ -877,6 +882,7 @@ test {
     _ = @import("session.zig");
     _ = @import("catalog.zig");
     _ = @import("lock_wait.zig");
+    _ = @import("testing_corpus.zig");
     // Fault injection and traces exist only with -Dhooks=true.
     if (storage.hooks) {
         _ = @import("storage_fault.zig");
@@ -1128,6 +1134,33 @@ const api_tests = struct {
         return ids;
     }
 
+    /// Holds that `items` names exactly `expected`, in that order, once each:
+    /// a count alone would let a wrong session, or a repeated one, pass.
+    fn expectListedExactly(items: anytype, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, items.len);
+        for (expected, 0..) |id, i| try testing.expectEqualStrings(id, items[i].id);
+    }
+
+    /// `expectListedExactly` for a list that is already ids.
+    fn expectIdsExactly(ids: []const []const u8, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, ids.len);
+        for (expected, 0..) |id, i| try testing.expectEqualStrings(id, ids[i]);
+    }
+
+    /// Holds that `ids` names exactly `expected`, once each, in any order: the
+    /// count as well as the membership, so an extra row or a repeated one
+    /// fails too.
+    fn expectIdSet(ids: []const []const u8, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, ids.len);
+        for (expected) |id| {
+            var seen: usize = 0;
+            for (ids) |listed| if (std.mem.eql(u8, listed, id)) {
+                seen += 1;
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
+    }
+
     fn freeIds(ids: [][]const u8) void {
         for (ids) |id| gpa.free(id);
         gpa.free(ids);
@@ -1169,10 +1202,13 @@ const api_tests = struct {
         // Once a session is saved, the same calls find it.
         const s = try f.manager.openNew(.{ .workspace = "/w", .host = .acp });
         _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
         s.release();
         var listed = try f.manager.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
     }
 
     test "a read-only session folder fails with AccessDenied, not Io (D29)" {
@@ -1212,12 +1248,15 @@ const api_tests = struct {
             var page = try m.list(gpa, .{ .workspace = "/w" }, null, 10);
             defer page.deinit();
             try testing.expectEqual(@as(usize, 1), page.items.len);
+            try testing.expectEqualStrings(s.id(), page.items[0].id);
             try testing.expectEqualStrings("\"first\"", page.items[0].title.?);
         }
         s.release();
         {
             var page = try m.list(gpa, .all, null, 10);
             defer page.deinit();
+            try testing.expectEqual(@as(usize, 1), page.items.len);
+            try testing.expectEqualStrings(id, page.items[0].id);
             try testing.expectEqual(@as(u64, 1), page.items[0].turns);
         }
 
@@ -1256,6 +1295,7 @@ const api_tests = struct {
         }
         const ids = try listIds(m, .all);
         defer freeIds(ids);
+        try testing.expectEqual(@as(usize, 6), ids.len);
         try testing.expectEqualStrings("1786460757753-tie-a", ids[0]);
         // Paged two at a time, through the tie, the order is the same.
         var cursor: ?ListCursor = null;
@@ -1587,7 +1627,10 @@ const api_tests = struct {
         // Children are never listed.
         const ids = try listIds(m, .all);
         defer freeIds(ids);
-        try testing.expectEqual(@as(usize, 2), ids.len);
+        // The parent and the fork are listed, once each and nothing else, and
+        // the child never is. Their order is not fixed here: a fork carries
+        // the times of the turns it copied, so it can sort below its source.
+        try expectIdSet(ids, &.{ p_id, fork_id });
         for (ids) |id| try testing.expect(!std.mem.eql(u8, id, c_id));
 
         try testing.expectError(error.Busy, m.delete(p_id));
@@ -1740,6 +1783,8 @@ const api_tests = struct {
         // The list shows the original times, not the time of the conversion (D20).
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings("1786460757753-v1", listed.items[0].id);
         try testing.expectEqual(@as(u64, 1000), listed.items[0].created_ms);
         try testing.expectEqual(@as(u64, 3000), listed.items[0].updated_ms);
     }
@@ -1891,6 +1936,8 @@ const api_tests = struct {
         r.release();
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expectEqual(first.created_ms, listed.items[0].created_ms);
         try testing.expectEqual(first.updated_ms, listed.items[0].updated_ms);
 
@@ -1920,6 +1967,7 @@ const api_tests = struct {
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(s.id(), listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
         try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
     }
@@ -1937,6 +1985,8 @@ const api_tests = struct {
         _ = try s.append(&.{.{ .turn_interrupted = .cancel }});
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(s.id(), listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
         try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
         try testing.expect(listed.items[0].updated_ms > before);
@@ -1971,6 +2021,7 @@ const api_tests = struct {
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
         try testing.expectEqual(newest, listed.items[0].updated_ms);
         try testing.expectEqual(lines_after_close, try indexLines(&f));
@@ -2030,13 +2081,146 @@ const api_tests = struct {
         var snapshot = try s.inner.indexSnapshot(arena.allocator());
         defer snapshot.state.deinit(arena.allocator());
         try testing.expectEqual(@as(u64, 40), snapshot.state.committed);
-        var dir = try f.dir();
-        defer dir.close(io);
         const log_path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", s.id(), "log.jsonl" });
         defer gpa.free(log_path);
         const st = try f.tmp.dir.statFile(io, log_path, .{ .follow_symlinks = false });
         try testing.expectEqual(st.size, snapshot.log.len);
         try testing.expectEqual(@as(u64, @intCast(st.mtime.toMilliseconds())), snapshot.log.mtime_ms);
+
+        // Every entry the race wrote is one moment of the log: folding the
+        // log's first `log.len` bytes gives exactly its turn count. Two
+        // threads may append out of order, and a listing repairs an entry the
+        // log has moved past, so only a pair that never existed is wrong
+        // (D107).
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var dir = try f.dir();
+        defer dir.close(io);
+        const index_bytes = try dir.readFileAlloc(io, "index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(index_bytes);
+        var lines: usize = 0;
+        var max_turns: u64 = 0;
+        // Each record is parsed with its newline, as the fold reads it.
+        const log_bytes = try f.tmp.dir.readFileAlloc(io, log_path, gpa, .limited(1 << 20));
+        defer gpa.free(log_bytes);
+        var at: usize = 0;
+        while (std.mem.findScalarPos(u8, index_bytes, at, '\n')) |nl| : (at = nl + 1) {
+            const record = (try catalog_mod.decodeRecord(arena.allocator(), index_bytes[at .. nl + 1])) orelse continue;
+            const put = switch (record) {
+                .put => |summary| summary,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, put.id, id)) continue;
+            // Folding the log's first `log.len` bytes must give this entry's
+            // own count; a stale count with a newer stamp is the poisoning
+            // the single snapshot exists to prevent.
+            try testing.expect(put.log.len <= log_bytes.len);
+            const committed = std.mem.count(u8, log_bytes[0..put.log.len], "\"kind\":\"turn_committed\"");
+            if (committed != put.turns) {
+                std.debug.print("entry disagrees with its log: turns={d} log={d} len={d}\n", .{ put.turns, committed, put.log.len });
+                return error.TestUnexpectedResult;
+            }
+            max_turns = @max(max_turns, put.turns);
+            lines += 1;
+        }
+        try testing.expect(lines > 1);
+        // The race reached the last turn: some entry holds all forty.
+        try testing.expectEqual(@as(u64, 40), max_turns);
+
+        // And the listing agrees with the log, repairing any entry the log
+        // has moved past.
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
+        try testing.expectEqual(@as(u64, 40), listed.items[0].turns);
+    }
+
+    /// Holds the index lock from this process, as another fx would, and
+    /// answers the file that holds it. Free it with `releaseIndexLockOfTest`.
+    fn holdIndexLockOfTest(m: *api.Manager) !storage.File {
+        const s = m.env.s;
+        const file = s.openFile(m.env.root, "index.lock", .read_write) catch
+            try s.createFile(m.env.root, "index.lock");
+        errdefer s.closeFile(file);
+        if (!try s.tryLock(file)) return error.TestUnexpectedResult;
+        return file;
+    }
+
+    fn releaseIndexLockOfTest(m: *api.Manager, file: storage.File) void {
+        m.env.s.unlock(file);
+        m.env.s.closeFile(file);
+    }
+
+    test "a listing pays the store's lock wait once, however many entries need a write (D107, R2.3)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        // A wait long enough to measure, and short enough for a test.
+        m.env.options.lock_wait_ms = 100;
+
+        const first = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try first.append(&.{ .turn_started, piece, .turn_committed });
+        const kept = try gpa.dupe(u8, first.id());
+        defer gpa.free(kept);
+        first.release();
+        var gone: [3][]u8 = undefined;
+        for (&gone) |*id| {
+            const other = try m.openNew(.{ .workspace = "/w", .host = .app });
+            _ = try other.append(&.{ .turn_started, piece, .turn_committed });
+            id.* = try gpa.dupe(u8, other.id());
+            other.release();
+        }
+        defer for (gone) |id| gpa.free(id);
+
+        var dir = try f.dir();
+        defer dir.close(io);
+        const index_path = "index.jsonl";
+        const good = try dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(good);
+        const damaged = try std.mem.concat(gpa, u8, &.{ good, "{\"op\":\"put\",\"id\":\"unreadable\"}\n" });
+        defer gpa.free(damaged);
+        try dir.writeFile(io, .{ .sub_path = index_path, .data = damaged });
+
+        const lock = try holdIndexLockOfTest(m);
+        var held = true;
+        defer if (held) releaseIndexLockOfTest(m, lock);
+
+        // One refusal for the damaged line, then the same listing again with
+        // three more sessions whose folders are gone. The pass pays the wait
+        // once, so the second costs one wait, not one wait per entry that
+        // wanted a write. A bound tied to the wait itself, not to what the
+        // first listing happened to cost, so a slow machine cannot pass it
+        // for the wrong reason.
+        const one = try timeList(m, kept, &.{});
+        for (gone) |id| {
+            const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
+            defer gpa.free(path);
+            try f.tmp.dir.deleteTree(io, path);
+        }
+        const many = try timeList(m, kept, &.{ gone[0], gone[1], gone[2] });
+        releaseIndexLockOfTest(m, lock);
+        held = false;
+
+        try testing.expect(one >= m.env.options.lock_wait_ms / 2);
+        try testing.expect(many < one + m.env.options.lock_wait_ms / 2);
+    }
+
+    /// Times one listing and holds it to what it must answer: the session
+    /// that is still there, and none of the folders that are gone.
+    fn timeList(m: *api.Manager, kept: []const u8, gone: []const []const u8) !u64 {
+        const started = std.Io.Timestamp.now(io, .awake);
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        const elapsed = lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
+        var found = false;
+        for (page.items) |item| {
+            if (std.mem.eql(u8, item.id, kept)) found = true;
+            for (gone) |id| try testing.expect(!std.mem.eql(u8, item.id, id));
+        }
+        try testing.expect(found);
+        return elapsed;
     }
 
     test "a converted session with no turn lists at its created time and stamps no host (D104)" {
@@ -2057,6 +2241,8 @@ const api_tests = struct {
             if (pass == 1) _ = try m.rebuild();
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
+            try testing.expectEqual(@as(usize, 1), listed.items.len);
+            try testing.expectEqualStrings(empty, listed.items[0].id);
             try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
             try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
         }
@@ -2078,6 +2264,8 @@ const api_tests = struct {
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         // The turn ran until the close interrupted it.
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expect(listed.items[0].updated_ms > running.updated_ms);
         try testing.expectEqual(try newestTs(m, id), listed.items[0].updated_ms);
 
@@ -2118,9 +2306,8 @@ const api_tests = struct {
             if (pass == 1) _ = try m.rebuild();
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
-            try testing.expectEqualStrings(newer, listed.items[0].id);
+            try expectListedExactly(listed.items, &.{ newer, older });
             try testing.expectEqual(@as(u64, 5000), listed.items[0].updated_ms);
-            try testing.expectEqualStrings(older, listed.items[1].id);
             try testing.expectEqual(@as(u64, 2000), listed.items[1].updated_ms);
         }
         // Neither the import nor an open with no turn is the app's work.
@@ -2134,7 +2321,7 @@ const api_tests = struct {
         }
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
-        try testing.expectEqualStrings(older, listed.items[0].id);
+        try expectListedExactly(listed.items, &.{ older, newer });
         try testing.expect(listed.items[0].updated_ms > 5000);
         const after_turn = (try m.lastOpened(gpa, "/w", .app)).?;
         defer gpa.free(after_turn);

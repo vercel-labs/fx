@@ -37,7 +37,6 @@ const SecondaryPublicationReport = runtime_tool_contracts.SecondaryPublicationRe
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TablePayload = assistant_presentation.TablePayload;
 const CodeBlockPayload = assistant_presentation.CodeBlockPayload;
-const response_language_probe_limit_bytes: usize = 4096;
 const staged_tail_preview_cap_bytes: usize = 4096;
 const staged_tail_preview_stride_words: usize = 16;
 const max_word_steps_per_chunk: usize = 32;
@@ -277,6 +276,13 @@ pub const StreamChunkContext = struct {
         if (self.response_started) return;
         try self.hooks.push_text(self.hooks.ctx, .assistant_started);
         self.response_started = true;
+    }
+
+    /// The turn now holds the text a cut-off attempt wrote, before steering
+    /// that joined, so a later cancel or failure of the step does not add
+    /// that text to the turn again.
+    pub fn forgetInterruptedSource(self: *StreamChunkContext) void {
+        self.interrupted_source.clearRetainingCapacity();
     }
 
     pub fn beginRecoveryAttempt(self: *StreamChunkContext) !void {
@@ -549,19 +555,18 @@ fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !voi
         if (!stream_ctx.response_language_hold_until_completion and
             stream_ctx.raw_text.items.len >= stream_ctx.response_language_next_probe_bytes)
         {
-            const prefix_len = @min(
-                stream_ctx.raw_text.items.len,
-                response_language_probe_limit_bytes,
+            const prefix = text_utils.utf8PrefixByBytes(
+                stream_ctx.raw_text.items,
+                response_language.probe_limit_bytes,
             );
-            const prefix = stream_ctx.raw_text.items[0..prefix_len];
             if (response_language.evidence(prefix).script == stream_ctx.response_language_expected) {
                 try stream_ctx.accept_staged_response_language();
                 return;
-            } else if (prefix_len == response_language_probe_limit_bytes) {
+            } else if (stream_ctx.raw_text.items.len >= response_language.probe_limit_bytes) {
                 stream_ctx.response_language_next_probe_bytes = std.math.maxInt(usize);
             } else {
                 stream_ctx.response_language_next_probe_bytes = @min(
-                    response_language_probe_limit_bytes,
+                    response_language.probe_limit_bytes,
                     @max(stream_ctx.raw_text.items.len +| 1, stream_ctx.raw_text.items.len *| 2),
                 );
             }
@@ -2880,7 +2885,6 @@ const StagedTailCapture = struct {
 
     fn push(raw: *anyopaque, a: Allocator, events: []assistant_presentation.Event) anyerror!void {
         const self: *StagedTailCapture = @ptrCast(@alignCast(raw));
-        defer assistant_presentation.freeEventSlice(a, events);
         self.calls += 1;
         self.last_events = events.len;
         self.last_text.clearRetainingCapacity();
@@ -2888,6 +2892,8 @@ const StagedTailCapture = struct {
             .text => |text| try self.last_text.appendSlice(self.alloc, text),
             else => {},
         };
+        // Freed only on success: on an error the events stay the stream's.
+        assistant_presentation.freeEventSlice(a, events);
     }
 
     fn nopTable(_: *anyopaque, table: TablePayload) anyerror!void {
@@ -2932,6 +2938,38 @@ test "staged language gate streams provisional tails without committing before a
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expectEqualStrings("hi", tail_cap.last_text.items);
+}
+
+test "assistant stream probe accepts a Latin reply whose probe cut falls inside a character" {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var tail_cap = StagedTailCapture{ .alloc = alloc };
+    defer tail_cap.deinit();
+    var hook_set = capture.hooks();
+
+    var stream_ctx = StreamChunkContext{
+        .hooks = &hook_set,
+        .semantic_presentation = .{
+            .ctx = &tail_cap,
+            .table = StagedTailCapture.nopTable,
+            .code_block = StagedTailCapture.nopCodeBlock,
+            .thematic_rule = StagedTailCapture.nopRule,
+            .assistant_tail = StagedTailCapture.push,
+            .paced_steps = true,
+        },
+        .turn_id = 1,
+        .alloc = alloc,
+        .response_language_expected = .latin,
+    };
+    defer stream_ctx.deinit();
+
+    // 4094 Latin bytes, then a 3-byte dash that ends at byte 4096: the probe limit falls inside the dash.
+    var reply: [4097]u8 = undefined;
+    @memset(reply[0..4094], 'a');
+    @memcpy(reply[4094..], "—");
+    try streamAssistantChunk(&stream_ctx, &reply);
+    try std.testing.expect(stream_ctx.response_language_accepted);
 }
 
 test "accepting staged language gate commits identical output and replaces provisional tail" {

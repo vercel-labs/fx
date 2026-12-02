@@ -560,6 +560,10 @@ test "image dimension parsing stays bounded on arbitrary bytes" {
     });
 }
 
+test "every saved input of the image_dimensions fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").image_dimensions);
+}
+
 fn readTestBytesAt(context: *const anyopaque, offset: u64, buffer: []u8) []const u8 {
     const bytes: *const []const u8 = @ptrCast(@alignCast(context));
     if (offset >= bytes.len) return buffer[0..0];

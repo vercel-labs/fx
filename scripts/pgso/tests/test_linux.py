@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shlex
 import tempfile
 import types
 import unittest
@@ -37,7 +38,10 @@ CONTROL_SECTIONS = "  [ 1] .rodata PROGBITS\n  [ 2] .text PROGBITS\n"
 
 class LinuxPlatformTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-linux-")
+        # Zig's --verbose-link prints link paths without quotes, so a link input
+        # under a path with whitespace cannot be read back; keep the root free of it.
+        parent = "/tmp" if any(c.isspace() for c in tempfile.gettempdir()) else None
+        self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-linux-", dir=parent)
         self.root = pathlib.Path(self.temporary_directory.name)
         self.paths = PipelinePaths.create(self.root / "run")
 
@@ -404,9 +408,11 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual((), linux.ARM64.candidate_object_flags(benchmark))
 
     def test_discover_tools_reads_lld_readelf_and_the_profile_runtime_from_one_root(self) -> None:
-        root = self.root / "llvm" / "bin"
+        # Tool discovery reads clang's own output, so spaces in the LLVM folder must survive.
+        llvm = self.root / "llvm  22 release"
+        root = llvm / "bin"
         root.mkdir(parents=True)
-        resource = self.root / "llvm" / "lib" / "clang" / "22"
+        resource = llvm / "lib" / "clang" / "22"
         runtime = resource / "lib" / linux.ARM64.PROFILE_RUNTIME_TRIPLE / "libclang_rt.profile.a"
         runtime.parent.mkdir(parents=True)
         runtime.write_bytes(b"archive")
@@ -417,7 +423,7 @@ class LinuxPlatformTests(unittest.TestCase):
         (root / "llvm-readelf").write_text("#!/bin/sh\n")
         (root / "llvm-readelf").chmod(0o755)
         clang = root / "clang"
-        clang.write_text(f"#!/bin/sh\necho {resource}\n")
+        clang.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(str(resource))}\n")
         clang.chmod(0o755)
 
         tools, found = linux.ARM64.discover_tools(self.root / "zig", clang)

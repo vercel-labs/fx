@@ -124,3 +124,7 @@ test "a flight recorder segment reads or is refused on fuzzed bytes, and a writt
         }) ++ @import("fuzz_corpus").flight_recorder_segment.*),
     });
 }
+
+test "every saved input of the flight_recorder_segment fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").flight_recorder_segment);
+}

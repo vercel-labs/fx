@@ -188,19 +188,15 @@ pub const State = struct {
         return self.gate.requestCancel();
     }
 
-    /// Whether a change waits for its hooks.
+    /// Whether a change waits for its hooks, or for the tick to take their finished decision.
     pub fn isPending(self: *const State) bool {
         return self.pending != null;
     }
 
-    /// A picker pick waits for its hooks, so the picker's target must stay until the pick finishes.
-    pub fn holdsPickerChoice(self: *const State) bool {
-        const pending = self.pending orelse return false;
-        return switch (pending.change) {
-            .setting => |setting| setting.picked != null,
-            .model => |model| model.picker != null,
-            .permission_mode, .model_switched => false,
-        };
+    /// Whether Esc and Ctrl-C can still stop the waiting change's hooks: they run. A check that has finished is
+    /// no longer active work, as for `cancel`, though the change still waits for the tick (`isPending`).
+    pub fn cancelable(self: *const State) bool {
+        return self.pending != null and self.gate.cancelable();
     }
 
     /// The footer's working line while a change waits, or "" when none does.
@@ -367,6 +363,7 @@ test "cancel stops a waiting hook, and the change is taken as cancelled" {
     var state: State = .{};
     defer state.deinit();
     try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), autoChange(), 1, null));
+    try testing.expect(state.cancelable());
     try testing.expect(state.cancel());
 
     var taken = try waitTaken(&state);
@@ -450,6 +447,29 @@ test "an observed PostModelSwitch check gives its notices and framed context whe
     try testing.expect(std.mem.find(u8, context, "the new model is faster") != null);
 }
 
+test "a finished PostModelSwitch check is no longer active work, and a late Esc keeps its context" {
+    var hooks = try TestHooks.init(testing.allocator, eventHooks("PostModelSwitch", "printf '%s' 'the new model is faster'"));
+    defer hooks.deinit(testing.allocator);
+    try hooks.start(testing.allocator);
+
+    var state: State = .{};
+    defer state.deinit();
+    const change: Change = .{ .model_switched = .{ .from = "acme/thinker", .to = "acme/other" } };
+    try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), change, 1, "s-3"));
+    // The check is done, and the tick has not taken it yet.
+    const job = state.gate.current orelse return error.CheckDidNotFinish;
+    if (!testing_listener.waitFor(&job.done, 5000)) return error.CheckDidNotFinish;
+    try testing.expect(state.isPending());
+    try testing.expect(!state.cancelable());
+    try testing.expect(!state.cancel());
+
+    var taken = state.take() orelse return error.CheckDidNotFinish;
+    defer taken.deinit();
+    try testing.expectEqual(user_hooks.HookGate.Outcome.allowed, taken.result.outcome);
+    const context = taken.result.context orelse return error.MissingContext;
+    try testing.expect(std.mem.find(u8, context, "the new model is faster") != null);
+}
+
 test "a setting change with no hook to run starts no check" {
     var state: State = .{};
     defer state.deinit();
@@ -505,46 +525,4 @@ test "a refusing ConfigChange hook answers a waiting effort change as refused, a
     try testing.expectEqual(setting_change.SettingFeedback.named, setting.feedback);
     try testing.expect(setting.picked == null);
     try testing.expectEqual(@as(usize, 5), taken.agent_key);
-}
-
-test "holdsPickerChoice reflects only pending picker changes" {
-    var hooks = try TestHooks.init(testing.allocator, configHooks("exec sleep 30"));
-    defer hooks.deinit(testing.allocator);
-    try hooks.start(testing.allocator);
-
-    var state: State = .{};
-    defer state.deinit();
-    try testing.expect(!state.holdsPickerChoice());
-
-    const lifecycle = testLifecycle(hooks.home, &hooks.runtime.?);
-
-    const with_picked: Change = .{ .setting = .{
-        .setting = .effort,
-        .source = "effort",
-        .old_value = "medium",
-        .new_value = "high",
-        .value = "high",
-        .effort = types.ReasoningEffort.literal("high"),
-        .picked = .{ .model = "openai/gpt-5-mini", .fast_mode = false, .ultrafast_mode = false },
-    } };
-    try testing.expect(try state.begin(lifecycle, with_picked, 1, null));
-    try testing.expect(state.holdsPickerChoice());
-    try testing.expect(state.cancel());
-    var picked_taken = try waitTaken(&state);
-    picked_taken.deinit();
-    try testing.expect(!state.holdsPickerChoice());
-
-    const without_picked: Change = .{ .setting = .{
-        .setting = .effort,
-        .source = "effort",
-        .old_value = "medium",
-        .new_value = "high",
-        .value = "high",
-        .effort = types.ReasoningEffort.literal("high"),
-    } };
-    try testing.expect(try state.begin(lifecycle, without_picked, 1, null));
-    try testing.expect(!state.holdsPickerChoice());
-    try testing.expect(state.cancel());
-    var plain_taken = try waitTaken(&state);
-    plain_taken.deinit();
 }

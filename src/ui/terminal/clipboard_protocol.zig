@@ -543,8 +543,27 @@ pub const Reader = struct {
         }
     }
 
+    /// Whether `poll` acts at `now_ms`. While a packet is open, only its own
+    /// deadline counts.
+    pub fn due(self: *const Reader, now_ms: i64) bool {
+        switch (self.owner) {
+            .none, .resync => {},
+            .packet => return now_ms >= self.owner_deadline_ms,
+        }
+        const busy_due = switch (self.busy_listing) {
+            .none => false,
+            .tentative, .confirmed => |deadline_ms| now_ms >= deadline_ms,
+        };
+        if (busy_due) return true;
+        return switch (self.phase) {
+            .idle => false,
+            .awaiting_mode, .awaiting_reply, .receiving, .listing, .discarding => |deadline_ms| now_ms >= deadline_ms,
+        };
+    }
+
     /// Applies the deadlines.
     pub fn poll(self: *Reader, alloc: Allocator, now_ms: i64) void {
+        if (!self.due(now_ms)) return;
         switch (self.owner) {
             .none => {},
             .packet => {
@@ -1285,6 +1304,31 @@ fn expectOutcome(reader: *Reader, expected: std.meta.Tag(Outcome)) !void {
     try testing.expectEqual(expected, std.meta.activeTag(outcome));
 }
 
+test "an open clipboard packet is due at its idle deadline" {
+    const alloc = testing.allocator;
+    var reader = Reader{};
+    defer reader.deinit(alloc);
+    try testing.expect(!reader.due(std.math.maxInt(i64)));
+    reader.beginPacket(alloc, 10);
+    const deadline = 10 + packet_idle_timeout_ms;
+    try testing.expect(!reader.due(deadline - 1));
+    reader.poll(alloc, deadline - 1);
+    try testing.expectEqual(InputOwner.packet, reader.owner);
+    try testing.expect(reader.due(deadline));
+    reader.poll(alloc, deadline);
+    try testing.expectEqual(InputOwner.resync, reader.owner);
+}
+
+test "while a clipboard packet is open, only its own deadline is due" {
+    const alloc = testing.allocator;
+    var reader = Reader{};
+    defer reader.deinit(alloc);
+    try reader.beginText(0, 1024, .text);
+    reader.beginPacket(alloc, reply_timeout_ms - 500);
+    try testing.expect(!reader.due(reply_timeout_ms));
+    try testing.expect(reader.due(reply_timeout_ms + 500));
+}
+
 test "classifyReplyStart recognizes packets and mode reports one byte at a time" {
     try testing.expectEqual(ReplyStart.packet, classifyAll(packet_prefix));
     try testing.expectEqual(ReplyStart{ .mode = .supported }, classifyAll("\x1b[?5522;2$y"));
@@ -1655,6 +1699,10 @@ test "the clipboard reader stays bounded and gives one outcome per request on fu
             "\x1b[?5522;2$y\x1b]5\x00522;type=read:status=OK\x1b\\\x1b]\x005522;\x07\x1b[?\x00\r",
         }) ++ @import("fuzz_corpus").terminal_clipboard_reply.*),
     });
+}
+
+test "every saved input of the terminal_clipboard_reply fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").terminal_clipboard_reply);
 }
 
 /// The bytes that reach fx while one request is open. A NUL stands for a

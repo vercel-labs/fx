@@ -942,6 +942,10 @@ test "fuzz display unit boundaries" {
     });
 }
 
+test "every saved input of the display_width fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").display_width);
+}
+
 fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
     var buffer: [256]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -1029,6 +1033,10 @@ test "nextWordPieceEnd stays within bounds and preserves UTF-8 and ANSI escape b
             "\x9cQ \xf1\x1b\xf1\t\x84",
         }) ++ @import("fuzz_corpus").next_word_piece_end.*),
     });
+}
+
+test "every saved input of the next_word_piece_end fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").next_word_piece_end);
 }
 
 fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {

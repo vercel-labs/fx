@@ -34,6 +34,9 @@
 #   card-keeps-picker       a subagent's wait card, lent over the
 #                           picker, shows that subagent and leaves
 #                           the picker's open running              ThemeNotWedged (temporal)
+#   footer-keeps-open       a picker that takes the footer, such
+#                           as a sign-in fx opens, closes this one
+#                           and leaves its open running            OpenNeedsPicker
 #
 # current.cfg, design-a.cfg, and each mutant check only TypeOK and the rule
 # they must break, so the verdict does not depend on which TLC worker finds a
@@ -66,6 +69,7 @@ SessionOpen mutant-failure-on-selection FailureOnItsRow
 SessionOpen mutant-hold-until-polled temporal
 SessionOpen mutant-switch-keeps-picker temporal
 SessionOpen mutant-card-keeps-picker temporal
+SessionOpen mutant-footer-keeps-open OpenNeedsPicker
 SessionOpen simulate-ideal simulate $sim
 SessionOpen simulate-nonideal simulate $sim
 EOF2

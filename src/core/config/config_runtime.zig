@@ -7,7 +7,9 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
+const gateway_base_url = @import("../shared/gateway_base_url.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const provider_catalog = @import("../auth/provider_catalog.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const compactor = @import("../compactor/compactor.zig");
@@ -24,6 +26,7 @@ const update_target = @import("../upgrade/update_target.zig");
 pub const context_limits = @import("context_limits.zig");
 pub const tool_placement = @import("tool_placement.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
+const builtin_commands = @import("../../builtins/commands.zig");
 
 const Allocator = std.mem.Allocator;
 const max_settings_bytes: usize = 64 * 1024;
@@ -274,6 +277,7 @@ pub const ConfigDiagnosticCause = enum {
     reserved_provider_id,
     mod_provider_problem,
     unsupported_proxy,
+    refused_gateway_base_url,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -285,6 +289,11 @@ pub const ConfigDiagnostic = struct {
 
     pub fn reportAtStartup(self: ConfigDiagnostic) bool {
         return self.cause != .legacy_workspace_preferences and self.note() == null;
+    }
+
+    /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
+    pub fn isWarning(self: ConfigDiagnostic) bool {
+        return self.cause == .refused_gateway_base_url;
     }
 
     /// A one-line note for the user instead of a configuration issue.
@@ -422,7 +431,7 @@ pub fn selectProviderModel(
 /// under "providers". `fx provider` and `fx ask --provider` both print it.
 pub fn unknownProviderMessage(alloc: Allocator, name: []const u8) ![]u8 {
     return alloc.print(
-        "unknown provider {s}; expected gateway, codex, grok, or a name under \"providers\" in {s}",
+        "unknown provider {s}; expected " ++ provider_catalog.provider_name_list ++ ", or a name under \"providers\" in {s}",
         .{ name, profile_paths.displayText("~/.fx/settings.json") },
     );
 }
@@ -1133,6 +1142,10 @@ fn loadMergedSettingsDetailedWithOptionalHome(
             errdefer alloc.free(text);
             try diagnostics.append(alloc, .{ .layer = .user, .cause = .unsupported_proxy, .message = text });
         }
+        if (try refusedGatewayBaseUrlWarning(alloc)) |text| {
+            errdefer alloc.free(text);
+            try diagnostics.append(alloc, .{ .layer = .user, .cause = .refused_gateway_base_url, .message = text });
+        }
     }
 
     return .{
@@ -1145,6 +1158,15 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         .prompt_history_store_allowed = prompt_history_store_allowed,
         .additional_directories = additional_directories,
         .additional_directory_sources = additional_directory_sources,
+    };
+}
+
+/// The startup warning for a refused `FX_GATEWAY_BASE_URL`, or null when the variable is unset or accepted.
+fn refusedGatewayBaseUrlWarning(alloc: Allocator) error{OutOfMemory}!?[]u8 {
+    const value = io_mod.getenv(gateway_base_url.env_name);
+    return switch (gateway_base_url.decide(value)) {
+        .refused => |refusal| try gateway_base_url.warningText(alloc, value.?, refusal),
+        .unset, .accepted => null,
     };
 }
 
@@ -2533,35 +2555,32 @@ fn pathHasDotDotComponent(path: []const u8) bool {
 }
 
 const max_shortcut_problem_bytes = 48;
-/// Longest reserved explanation in a diagnostic: a chord name and the chord module's reason.
-const max_reserved_reason_bytes = 256;
 
 /// Parses the profile's `shortcuts`. A bad entry leaves the map unset and
 /// records the field that failed; the rest of the profile still loads.
 fn parseShortcutsSetting(alloc: Allocator, settings: *Settings, value: std.json.Value) !void {
     var problem: shortcut_rules.Problem = .{};
-    const map = shortcut_rules.parseJsonObjectChecked(value, &problem) catch {
+    shortcut_rules.validateJsonObjectChecked(value, &problem, builtin_commands.shortcutMayBind) catch {
         settings.shortcut_problem = try shortcutProblemKey(alloc, problem);
         return;
     };
     const stored = try alloc.create(shortcut_rules.Map);
     errdefer alloc.destroy(stored);
-    stored.* = map;
+    try shortcut_rules.parseJsonObjectInto(value, builtin_commands.shortcutMayBind, stored);
     settings.shortcuts = stored;
 }
 
 /// `shortcuts`, `shortcuts.<chord>`, or `shortcuts.<chord>.<field>`, with the
 /// user's text bounded and made printable so it can't write control bytes. A
-/// reserved chord adds the chord module's reason after `; `.
+/// reserved chord or a refused command adds its reason after `; `.
 fn shortcutProblemKey(alloc: Allocator, problem: shortcut_rules.Problem) ![]u8 {
     var chord_buffer: [max_shortcut_problem_bytes]u8 = undefined;
     var field_buffer: [max_shortcut_problem_bytes]u8 = undefined;
     const chord = printableInto(&chord_buffer, problem.chord);
     const field = printableInto(&field_buffer, problem.field);
     if (chord.len == 0) return alloc.dupe(u8, "shortcuts");
-    if (problem.reserved) |reserved| {
-        var reason_buffer: [max_reserved_reason_bytes]u8 = undefined;
-        const reason = reserved.chord.reservedMessage(&reason_buffer) orelse "that key is reserved for fx";
+    var reason_buffer: [shortcut_rules.max_reason_bytes]u8 = undefined;
+    if (shortcut_rules.problemReason(problem, &reason_buffer)) |reason| {
         return alloc.print("shortcuts.{s}; {s}", .{ chord, reason });
     }
     if (field.len == 0) return alloc.print("shortcuts.{s}", .{chord});
@@ -6027,6 +6046,20 @@ test "a reserved shortcut names its reason, and only the map is dropped" {
     );
 }
 
+test "a hand-written refused command is named at load, and only the map is dropped" {
+    const alloc = std.testing.allocator;
+    var settings = try parseSettingsJson(alloc,
+        \\{"theme":"light","shortcuts":{"alt+m":"/model","ctrl+u":"/permissions ask"}}
+    );
+    defer settings.deinit(alloc);
+    try std.testing.expectEqualStrings("light", settings.theme.?);
+    try std.testing.expect(settings.shortcuts == null);
+    try std.testing.expectEqualStrings(
+        "shortcuts.ctrl+u; /permissions ask is not available from shortcuts",
+        settings.shortcut_problem.?,
+    );
+}
+
 test "a shortcut problem key stays printable and bounded" {
     const alloc = std.testing.allocator;
     const escaped = try shortcutProblemKey(alloc, .{ .chord = "ctrl+\x1b[31m", .field = "model" });
@@ -6058,6 +6091,13 @@ fn installFixtureMod(
     try writeFixtureFile(tmp.dir, mf_rel, mod_json);
     const outcome = try mods.add(alloc, mods_root, mod_name, src_abs);
     try std.testing.expectEqual(mods.Outcome.ok, outcome);
+}
+
+test "only a refused gateway base URL is a warning diagnostic" {
+    const warning: ConfigDiagnostic = .{ .layer = .user, .cause = .refused_gateway_base_url };
+    const proxy: ConfigDiagnostic = .{ .layer = .user, .cause = .unsupported_proxy };
+    try std.testing.expect(warning.isWarning());
+    try std.testing.expect(!proxy.isWarning());
 }
 
 fn hasDiagnosticContaining(diagnostics: []const ConfigDiagnostic, needle: []const u8) bool {

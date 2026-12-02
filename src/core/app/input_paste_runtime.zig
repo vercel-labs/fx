@@ -275,8 +275,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }
 
             openPasteCapture(app, capture);
+            // A failed copy is traced once, by the reset, with every byte
+            // of `text`.
             app.input_runtime.paste.ingestDecodedSlice(app.alloc, text) catch |err| {
-                debug_trace.logf("input", "{s} paste dropped bytes={d} reason=alloc_failed", .{ @tagName(capture.owner), text.len });
                 if (capture.owner == .auth_code or capture.owner == .auth_picker) {
                     app.input_runtime.paste.resetSecretWithTrace(.{ .finalize_failed = .{
                         .owner = capture.owner,
@@ -331,9 +332,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return true;
         }
 
-        /// Drops the paste whose bytes fx cannot keep, and says so.
-        fn rejectUnsupportedPaste(app: *App, render_reason: render_request.Reason) !void {
-            app.input_runtime.paste.resetWithTrace(.invalid_utf8);
+        /// Drops the paste whose bytes fx cannot keep, and says so. `reason`
+        /// is `.invalid_utf8` or `.unsupported_bytes`; the reset traces it.
+        fn rejectUnsupportedPaste(app: *App, reason: paste_framing.ResetReason, render_reason: render_request.Reason) !void {
+            app.input_runtime.paste.resetWithTrace(reason);
             app.shell.render_requests.request(render_reason);
             try app.writeDomainNotice(.{
                 .topic = "input",
@@ -349,8 +351,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         /// Drops a paste whose bytes the owner's filter all removed, and says so.
         fn rejectFilteredPaste(app: *App, owner: paste_framing.Owner, render_reason: render_request.Reason) !void {
-            paste_framing.traceUnsupportedBytes(owner, app.input_runtime.paste.carried_bytes);
-            try rejectUnsupportedPaste(app, render_reason);
+            try rejectUnsupportedPaste(app, .{ .unsupported_bytes = owner }, render_reason);
         }
 
         /// Resets the paste after `owner` failed to take it and returns `err`.
@@ -408,7 +409,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     .question_freeform, .approval_amendment => .modal,
                     else => .footer,
                 };
-                try rejectUnsupportedPaste(app, render_reason);
+                try rejectUnsupportedPaste(app, .invalid_utf8, render_reason);
                 return;
             }
 
@@ -496,10 +497,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                             return err;
                         };
                         if (!accepted) {
-                            if (onlyDroppedBytes(app)) {
-                                paste_framing.traceUnsupportedBytes(.auth_code, app.input_runtime.paste.carried_bytes);
-                            }
-                            app.input_runtime.paste.resetSecretWithTrace(.session_reset);
+                            app.input_runtime.paste.resetSecretWithTrace(if (onlyDroppedBytes(app)) .{ .unsupported_bytes = .auth_code } else .session_reset);
                             try app.writeDomainNotice(.{
                                 .topic = "auth",
                                 .tone = .@"error",
@@ -614,7 +612,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// attached there would outlive the query, so image input stays out.
         pub fn composerBorrowedAsQuery(app: *App) bool {
             if (catalogMenuOwnsComposer(app)) return true;
-            return app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null;
+            return app.input_runtime.modelPickerHoldingDraft() != null;
         }
 
         /// xterm.js terminals send an empty paste for Cmd+V when the clipboard holds only an image.

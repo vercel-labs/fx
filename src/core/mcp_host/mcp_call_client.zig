@@ -15,7 +15,10 @@
 //! text about the tools that agent may use, so a command can find a tool and
 //! learn its arguments the same way.
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const server_json_depth = @import("../mcp/server_json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -36,7 +39,7 @@ pub const exit = struct {
     /// No running fx shell command to reach: outside fx, after the command
     /// ended, no shell call followed within 2 minutes, or another fx version.
     pub const unavailable: u8 = 3;
-    /// Too many calls are running; nothing ran.
+    /// fx had no room for the call within its wait; nothing ran.
     pub const busy: u8 = 4;
     /// Permission was not granted; nothing ran.
     pub const denied: u8 = 5;
@@ -49,7 +52,7 @@ pub const Reply = struct {
     bytes: []const u8,
 };
 
-pub const CallError = error{ MalformedReply, UnsupportedReply, ConnectionLost, OutOfMemory };
+pub const CallError = error{ MalformedReply, UnsupportedReply, ConnectionLost, OutOfMemory, FxBusy };
 
 /// What `fx mcp call` was asked: a tool to run, or a question about tools.
 pub const Command = union(enum) {
@@ -72,7 +75,7 @@ pub fn call(
     operation: wire.Operation,
 ) (CallError || std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError)!Reply {
     const address = try std.Io.net.UnixAddress.init(socket_path);
-    const stream = try address.connect(io);
+    const stream = try connect(io, &address, capability_mod.roomWaitMs());
     defer stream.close(io);
     var write_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &write_buffer);
@@ -92,6 +95,31 @@ pub fn call(
         error.EndOfStream, error.ReadFailed => return error.ConnectionLost,
     };
     return .{ .header = header, .bytes = bytes };
+}
+
+/// Whether a listen queue that is full refuses a new connection, as on macOS,
+/// rather than making it wait, as on Linux.
+const full_queue_refuses = builtin.target.os.tag.isDarwin();
+
+/// Connects to the bridge. A bridge with its most connections open lets new
+/// clients wait in its listen queue. Where a full queue refuses a connection,
+/// the client connects again, with a growing pause, for up to `wait_ms`, then
+/// fails with `error.FxBusy`. A refused connection sent nothing, so this
+/// never sends a request twice.
+fn connect(io: std.Io, address: *const std.Io.net.UnixAddress, wait_ms: u32) (std.Io.net.UnixAddress.ConnectError || error{FxBusy})!std.Io.net.Stream {
+    if (comptime !full_queue_refuses) return address.connect(io);
+    const started_ms = io_mod.awakeMilliTimestamp();
+    var pause_ms: u64 = 20;
+    while (true) {
+        return address.connect(io) catch |err| {
+            if (err != error.ConnectionRefused) return err;
+            if (io_mod.awakeMilliTimestamp() - started_ms >= wait_ms) return error.FxBusy;
+            // Nothing announces room in another process's listen queue, so it pauses.
+            io_mod.sleep(pause_ms * std.time.ns_per_ms);
+            pause_ms = @min(pause_ms * 2, 500);
+            continue;
+        };
+    }
 }
 
 /// Reads all of `file` as the arguments text. A read that fails or ends on a
@@ -124,6 +152,11 @@ fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]con
             else => return e,
         };
     };
+    // Checked before the parse: the bridge refuses a deeper object, so the user learns why here and nothing is sent.
+    if (json_depth.exceedsDepth(arguments_json, wire.max_arguments_depth)) {
+        try err.print("fx mcp call: the arguments nest deeper than {d} levels.\n", .{wire.max_arguments_depth});
+        return null;
+    }
     if (!(try isJsonObject(arena, arguments_json))) {
         try err.writeAll("fx mcp call: the arguments must be one JSON object, such as '{\"team\":\"ENG\"}'.\n");
         return null;
@@ -254,11 +287,17 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
             try err.writeAll("fx mcp call: the running fx session is another fx version. Run the fx that started the session, or restart the session with this one.\n");
             return exit.unavailable;
         },
+        error.FxBusy => {
+            try err.writeAll("fx mcp call: fx did not take this call within ");
+            try capability_mod.formatWait(capability_mod.roomWaitMs(), err);
+            try err.print(": it already had {d} fx mcp call requests open in this process and a full queue, or it stopped answering. Nothing ran; run it again when its calls finish.\n", .{mcp_call.max_entries});
+            return exit.busy;
+        },
         error.ConnectionLost, error.MalformedReply => {
             try err.print("fx mcp call: the connection to fx was lost ({s}). The call may have run; check its effect before running it again.\n", .{@errorName(e)});
             return exit.failed;
         },
-        else => return shellCallReturned(err, e),
+        else => return commandEndedOrExited(err, e),
     };
     return printReply(arena, io, out, err, operation, reply);
 }
@@ -319,6 +358,10 @@ const max_hint_value_bytes = 32;
 /// repeat across a list's items, such as a status. Allocates in `arena`.
 pub fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     if (bytes.len == 0) return "wrote 0 bytes";
+    // Checked before the parse: a result this deep would cost a parse of every level, and its shape is not shown past the walk's cap anyway.
+    if (json_depth.exceedsDepth(bytes, server_json_depth.max_server_json_depth)) {
+        return arena.print("wrote {d} bytes, nested more than {d} levels deep", .{ bytes.len, server_json_depth.max_server_json_depth });
+    }
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -418,7 +461,7 @@ fn unavailable(err: *Writer) !u8 {
     return exit.unavailable;
 }
 
-fn shellCallReturned(err: *Writer, cause: anyerror) !u8 {
+fn commandEndedOrExited(err: *Writer, cause: anyerror) !u8 {
     try err.print("fx mcp call: cannot reach fx ({s}). The command that ran this call has ended, or fx has exited.\n", .{@errorName(cause)});
     return exit.unavailable;
 }
@@ -623,6 +666,10 @@ test "a reply's text reaches stderr terminal-safe whatever bytes the server send
     });
 }
 
+test "every saved input of the mcp_call_error_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_call_error_text);
+}
+
 /// Whatever the bytes, the reply's text on stderr holds no control but line
 /// breaks and tabs, is valid UTF-8 with no C1 control, ends with one line
 /// break, and costs at most four bytes for each byte of the text. Text that
@@ -677,7 +724,8 @@ test "a shape summary stays bounded on deep, wide, and odd input" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const depth = 100_000;
+    // Within the 128-level limit, so the walk itself caps the summary at a few levels.
+    const depth = 100;
     const deep = try arena.alloc(u8, depth * 2);
     @memset(deep[0..depth], '[');
     @memset(deep[depth..], ']');
@@ -700,4 +748,85 @@ test "a shape summary stays bounded on deep, wide, and odd input" {
         \\wrote 55 bytes of JSON: [2 × {"a\u001bb": "x", "c,d": "y"}]
     , odd_summary);
     try std.testing.expect(std.mem.findScalar(u8, odd_summary, 0x1b) == null);
+}
+
+/// Arguments nested `levels` deep, as the user types them.
+fn nestedArguments(comptime levels: usize) []const u8 {
+    return text_utils.repeat("{\"a\":", levels - 1) ++ "{}" ++ text_utils.repeat("}", levels - 1);
+}
+
+test "fx mcp call refuses arguments nested 129 levels, says why, and runs nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(exit.usage, try run(arena, std.testing.io, &out.writer, &err.writer, .{ .call = .{
+        .tool = "mcp_s_t",
+        .arguments = nestedArguments(129),
+    } }));
+    try std.testing.expectEqualStrings("fx mcp call: the arguments nest deeper than 128 levels.\n", err.written());
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "fx mcp call reads arguments nested 128 levels" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const arguments = nestedArguments(128);
+    try std.testing.expectEqualStrings(arguments, (try readArguments(arena, &err.writer, arguments)).?);
+    try std.testing.expectEqualStrings("", err.written());
+}
+
+test "a shape summary of a million nested arrays says so, parses nothing, and allocates under 64 KiB" {
+    const levels = 1_000_000;
+    const bytes = try std.testing.allocator.alloc(u8, levels * 2);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes[0..levels], '[');
+    @memset(bytes[levels..], ']');
+    var counting: testing_allocator.Counting = .{};
+    var arena_state = std.heap.ArenaAllocator.init(counting.allocator());
+    defer arena_state.deinit();
+    const summary = try shapeSummary(arena_state.allocator(), bytes);
+    try std.testing.expectEqualStrings("wrote 2000000 bytes, nested more than 128 levels deep", summary);
+    try std.testing.expect(counting.requested_bytes < 64 * 1024);
+}
+
+test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {
+    if (comptime !full_queue_refuses) return error.SkipZigTest;
+    const io = std.testing.io;
+    // A short path: a socket path has at most 104 bytes on macOS.
+    var suffix: [8]u8 = undefined;
+    io.random(&suffix);
+    const path = try std.testing.allocator.print("/tmp/fxmc-{s}.sock", .{std.fmt.bytesToHex(suffix, .lower)});
+    defer std.testing.allocator.free(path);
+    // Ignored: the listener may not have made the file, and one left in /tmp does no harm.
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{ .kernel_backlog = 1 });
+    defer listener.deinit(io);
+    // Fill the queue with connections the listener never accepts.
+    var queued: [8]?std.Io.net.Stream = @splat(null);
+    defer for (queued) |stream| if (stream) |value| value.close(io);
+    for (&queued) |*slot| slot.* = address.connect(io) catch break;
+    try std.testing.expectError(error.ConnectionRefused, address.connect(io));
+
+    // Full for the whole wait: busy.
+    try std.testing.expectError(error.FxBusy, connect(io, &address, 100));
+
+    // Room comes while it waits: it connects.
+    const Accepter = struct {
+        fn run(server: *std.Io.net.Server) void {
+            // Room comes only after the client was refused: the delay is the scenario,
+            // since nothing announces a refused connect.
+            io_mod.sleep(150 * std.time.ns_per_ms);
+            const stream = server.accept(std.testing.io) catch return;
+            stream.close(std.testing.io);
+        }
+    };
+    const accepter = try std.Thread.spawn(.{}, Accepter.run, .{&listener});
+    defer accepter.join();
+    const stream = try connect(io, &address, 5_000);
+    stream.close(io);
 }
