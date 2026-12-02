@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -5008,7 +5009,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             workspace_root: []const u8,
-            map: std.StringHashMapUnmanaged(Label) = .empty,
+            map: collections.StringArrayMap(Label) = .empty,
             /// Calls whose saved output later `read_tool_result` rows read, so
             /// those rows name them as the live session did.
             saved_output_sources: tool_presentation.ReplayedSavedOutputSources = .{},

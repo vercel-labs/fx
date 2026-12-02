@@ -1066,6 +1066,60 @@ test "grep search logs skipped per-file scan errors during directory traversal" 
     try std.testing.expect(std.mem.find(u8, trace, "broken.txt") != null);
 }
 
+test "grep search never lists a Unix socket, and an open of one, as after a swap, logs NoDevice" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const sys = std.posix.system;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const good = try writeTempFile(alloc, &tmp, "good.txt", "needle good\n");
+    defer alloc.free(good);
+
+    const rc = sys.socket(sys.AF.UNIX, sys.SOCK.STREAM, 0);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+    const sock: std.posix.fd_t = @intCast(rc);
+    defer _ = sys.close(sock);
+    // The path is relative to the working folder, so it fits macOS's 104-byte socket name.
+    var addr: sys.sockaddr.un = .{ .path = @splat(0) };
+    _ = try std.mem.print(addr.path[0 .. addr.path.len - 1], ".zig-cache/tmp/{s}/sock", .{&tmp.sub_path});
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(sys.bind(sock, @ptrCast(&addr), @sizeOf(sys.sockaddr.un))));
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+
+    try std.testing.expectEqual(@as(usize, 1), result.matches.len);
+    try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "good.txt"));
+    try std.testing.expect(result.truncated_reason == null);
+
+    // The scanner lists no socket, so the scan never opens it.
+    const scan_trace = try readTrace(alloc, trace_path);
+    defer alloc.free(scan_trace);
+    try std.testing.expect(std.mem.find(u8, scan_trace, "/sock err=") == null);
+
+    // A socket can replace a listed file before its open, so the open itself must skip it with its cause.
+    const sock_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "sock" });
+    defer alloc.free(sock_path);
+    if (try openCandidateAt(arena_state.allocator(), workspace, sock_path)) |file| {
+        file.close(io_mod.getIo());
+        return error.TestUnexpectedResult;
+    }
+    const trace = try readTrace(alloc, trace_path);
+    defer alloc.free(trace);
+    const expected = try alloc.print("path={s} err=NoDevice", .{sock_path});
+    defer alloc.free(expected);
+    try std.testing.expect(std.mem.find(u8, trace, expected) != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=Unexpected") == null);
+}
+
 test "grep search directory traversal skips external symlink targets with trace" {
     const alloc = std.testing.allocator;
     var workspace_tmp = std.testing.tmpDir(.{});

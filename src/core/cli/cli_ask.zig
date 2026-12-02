@@ -4651,7 +4651,7 @@ fn mapTerminalAnswer(
         if (ordinal > 0 and ordinal <= options.len) {
             try out.writer.print("{{\"option\":{d}}}", .{ordinal - 1});
         } else {
-            try std.json.Stringify.value(.{ .value = trimmed }, .{}, &out.writer);
+            try text_utils.writeJsonCompact(.{ .value = trimmed }, &out.writer);
         }
         return out.toOwnedSlice();
     }
@@ -5144,11 +5144,11 @@ fn renderTurnStartEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"turn_start\",\"session_id\":");
-    try std.json.Stringify.value(session_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(session_id, &out.writer);
     try out.writer.writeAll(",\"model\":");
-    try std.json.Stringify.value(model, .{}, &out.writer);
+    try text_utils.writeJsonCompact(model, &out.writer);
     try out.writer.writeAll(",\"provider\":");
-    try std.json.Stringify.value(provider, .{}, &out.writer);
+    try text_utils.writeJsonCompact(provider, &out.writer);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
@@ -5162,11 +5162,11 @@ fn renderToolStartEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"tool_start\",\"call_id\":");
-    try std.json.Stringify.value(call_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
-    try std.json.Stringify.value(name, .{}, &out.writer);
+    try text_utils.writeJsonCompact(name, &out.writer);
     try out.writer.writeAll(",\"target\":");
-    try std.json.Stringify.value(target, .{}, &out.writer);
+    try text_utils.writeJsonCompact(target, &out.writer);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
@@ -5181,14 +5181,14 @@ fn renderToolEndEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"tool_end\",\"call_id\":");
-    try std.json.Stringify.value(call_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
-    try std.json.Stringify.value(name, .{}, &out.writer);
+    try text_utils.writeJsonCompact(name, &out.writer);
     try out.writer.writeAll(",\"status\":");
-    try std.json.Stringify.value(status, .{}, &out.writer);
+    try text_utils.writeJsonCompact(status, &out.writer);
     if (err_text) |text| {
         try out.writer.writeAll(",\"error\":");
-        try std.json.Stringify.value(text, .{}, &out.writer);
+        try text_utils.writeJsonCompact(text, &out.writer);
     }
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
@@ -5210,43 +5210,42 @@ fn renderFinalJsonResult(alloc: Allocator, result: PromptRunResult) ![]u8 {
 
 fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     try writer.writeAll("\"output\":");
-    try std.json.Stringify.value(result.assistant_output, .{}, writer);
+    try text_utils.writeJsonCompact(result.assistant_output, writer);
     try writer.writeAll(",\"final_output\":");
-    try std.json.Stringify.value(result.final_output, .{}, writer);
+    try text_utils.writeJsonCompact(result.final_output, writer);
     try writer.print(",\"exit_code\":{d}", .{result.exit_code});
     try writer.writeAll(",\"model\":");
-    try std.json.Stringify.value(result.model, .{}, writer);
+    try text_utils.writeJsonCompact(result.model, writer);
     if (result.served_model.len > 0) {
         try writer.writeAll(",\"served_model\":");
-        try std.json.Stringify.value(result.served_model, .{}, writer);
+        try text_utils.writeJsonCompact(result.served_model, writer);
     }
     try writer.writeAll(",\"resolved_provider\":");
     if (result.resolved_provider.len > 0) {
-        try std.json.Stringify.value(result.resolved_provider, .{}, writer);
+        try text_utils.writeJsonCompact(result.resolved_provider, writer);
     } else {
         try writer.writeAll("null");
     }
     try writer.writeAll(",\"session_id\":");
-    try std.json.Stringify.value(result.session_id, .{}, writer);
+    try text_utils.writeJsonCompact(result.session_id, writer);
     try writer.print(",\"steps\":{d}", .{result.step_count});
     try writer.writeAll(",\"tool_calls\":[");
     for (result.tool_calls, 0..) |tc, i| {
         if (i > 0) try writer.writeAll(",");
         try writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(tc.name, .{}, writer);
+        try text_utils.writeJsonCompact(tc.name, writer);
         try writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(tc.status, .{}, writer);
+        try text_utils.writeJsonCompact(tc.status, writer);
         if (tc.action) |action| {
             try writer.writeAll(",\"action\":");
-            try std.json.Stringify.value(@tagName(action), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(action), writer);
         }
         if (tc.error_category) |category| {
             try writer.writeAll(",\"error\":{\"category\":");
-            try std.json.Stringify.value(@tagName(category), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(category), writer);
             try writer.writeAll(",\"code\":");
-            try std.json.Stringify.value(
+            try text_utils.writeJsonCompact(
                 tc.error_code orelse "tool_failed",
-                .{},
                 writer,
             );
             try writer.writeByte('}');
@@ -5257,14 +5256,14 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         }
         if (tc.ask_question_text) |text| {
             try writer.writeAll(",\"question\":");
-            try std.json.Stringify.value(text, .{}, writer);
+            try text_utils.writeJsonCompact(text, writer);
         }
         if (tc.web_search_completion) |completion| {
             try writer.print(",\"web_search\":{{\"searches\":{d},\"duration_ms\":{d}}}", .{ completion.searches, completion.duration_ms });
         }
         if (tc.web_fetch_completion) |completion| {
             try writer.writeAll(",\"web_fetch\":{\"url\":");
-            try std.json.Stringify.value(completion.url(), .{}, writer);
+            try text_utils.writeJsonCompact(completion.url(), writer);
             try writer.print(",\"bytes\":{d},\"status\":{d},\"duration_ms\":{d},\"cache_hit\":{s},\"artifact\":\"{s}\"}}", .{
                 completion.bytes,
                 completion.status,
@@ -5286,12 +5285,12 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
             if (i > 0) try writer.writeByte(',');
             try writer.writeAll("{\"name\":");
             if (entry.name) |name| {
-                try std.json.Stringify.value(name, .{}, writer);
+                try text_utils.writeJsonCompact(name, writer);
             } else {
                 try writer.writeAll("null");
             }
             try writer.writeAll(",\"id\":");
-            try std.json.Stringify.value(entry.id, .{}, writer);
+            try text_utils.writeJsonCompact(entry.id, writer);
             try writer.writeAll(",\"usage\":");
             try writeUsageJson(writer, entry.usage);
             try writer.writeByte('}');
@@ -5300,7 +5299,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     }
     if (result.error_code) |error_code| {
         try writer.writeAll(",\"error\":");
-        try std.json.Stringify.value(error_code, .{}, writer);
+        try text_utils.writeJsonCompact(error_code, writer);
     }
     if (result.auth_failure) |failure| {
         try writer.writeAll(",\"auth_failure\":");
@@ -5319,11 +5318,11 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     for (result.notices, 0..) |notice, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"topic\":");
-        try std.json.Stringify.value(notice.topic, .{}, writer);
+        try text_utils.writeJsonCompact(notice.topic, writer);
         try writer.writeAll(",\"tone\":");
-        try std.json.Stringify.value(notice.tone, .{}, writer);
+        try text_utils.writeJsonCompact(notice.tone, writer);
         try writer.writeAll(",\"text\":");
-        try std.json.Stringify.value(notice.text, .{}, writer);
+        try text_utils.writeJsonCompact(notice.text, writer);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');
@@ -5336,9 +5335,9 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
 /// so a count reads the same wherever it sits.
 fn writeUsageJson(writer: *std.Io.Writer, usage: types.Usage) !void {
     try writer.writeAll("{\"input_tokens\":");
-    try std.json.Stringify.value(usage.input_tokens, .{}, writer);
+    try text_utils.writeJsonCompact(usage.input_tokens, writer);
     try writer.writeAll(",\"output_tokens\":");
-    try std.json.Stringify.value(usage.output_tokens, .{}, writer);
+    try text_utils.writeJsonCompact(usage.output_tokens, writer);
     // Present only when the provider reports caching, so a missing count
     // never reads as zero cached tokens.
     if (usage.cache_read_tokens) |tokens| try writer.print(",\"cache_read_tokens\":{d}", .{tokens});

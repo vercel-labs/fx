@@ -1728,9 +1728,9 @@ fn fuzzFragments(_: void, smith: *std.testing.Smith) anyerror!void {
         var expected = try std.json.parseFromSlice(std.json.Value, arena, field.value_json, .{});
         defer expected.deinit();
         var sent: std.Io.Writer.Allocating = .init(arena);
-        try std.json.Stringify.value(body.get(field.key).?, .{}, &sent.writer);
+        try text_utils.writeJsonCompact(body.get(field.key).?, &sent.writer);
         var wanted: std.Io.Writer.Allocating = .init(arena);
-        try std.json.Stringify.value(expected.value, .{}, &wanted.writer);
+        try text_utils.writeJsonCompact(expected.value, &wanted.writer);
         try std.testing.expectEqualStrings(wanted.written(), sent.written());
     }
 }

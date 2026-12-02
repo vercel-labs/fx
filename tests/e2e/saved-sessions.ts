@@ -138,8 +138,9 @@ export function logLinesWithCopies(home: string, id: string): LogLine[] {
 /// CRC32C.
 export function rebuildLog(home: string, id: string, edit: (line: any) => any | any[] | null) {
   const path = join(sessionDir(home, id), "log.jsonl");
-  const kept = readFileSync(path, "utf8").split("\n").filter(Boolean).flatMap((text) => {
-    const { crc: _crc, ...line } = JSON.parse(text);
+  // A test rebuilds a log only after fx has stopped writing it.
+  const kept = parseEndedJsonlLines<any>(readFileSync(path, "utf8")).flatMap((record) => {
+    const { crc: _crc, ...line } = record;
     if (line.kind === "snapshot") return [];
     const edited = edit(line);
     return edited === null ? [] : Array.isArray(edited) ? edited : [edited];

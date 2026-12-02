@@ -1,4 +1,5 @@
 const std = @import("std");
+const base64_decode = @import("../shared/base64_decode.zig");
 const credentials = @import("credentials.zig");
 const browser_callback = @import("browser_callback.zig");
 const grok_session = @import("grok_session.zig");
@@ -771,10 +772,9 @@ fn teamPrincipalId(alloc: Allocator, access_token: []const u8) !?[]u8 {
     _ = parts.next() orelse return null; // the signature
     if (parts.next() != null) return null;
 
-    const decoder = std.base64.url_safe_no_pad.Decoder;
-    const payload = try alloc.alloc(u8, decoder.calcSizeForSlice(encoded) catch return null);
+    const payload = try alloc.alloc(u8, base64_decode.calcSizeForSliceUrlSafeNoPad(encoded) catch return null);
     defer secret.zeroAndFree(alloc, payload);
-    decoder.decode(payload, encoded) catch return null;
+    base64_decode.decodeUrlSafeNoPad(payload, encoded) catch return null;
     // The parse's arena holds the token's claims, so every block it gives back is wiped.
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), payload, .{}) catch |err| switch (err) {
@@ -974,7 +974,7 @@ test "Grok account identity rejects unsafe userinfo bytes" {
 /// signature that fx never checks.
 fn writeTestAccessToken(writer: *std.Io.Writer, payload: []const u8) !void {
     try writer.writeAll("eyJhbGciOiJSUzI1NiJ9.");
-    try std.base64.url_safe_no_pad.Encoder.encodeWriter(writer, payload);
+    try std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encodeWriter(writer, payload);
     try writer.writeAll(".signature");
 }
 

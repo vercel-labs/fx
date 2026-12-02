@@ -35,6 +35,7 @@
 //! - `tests/tla/session_manager/rollout/pr-1116/PR1116Terminal.tla`: hosted terminal state
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const sm = @import("session_manager");
@@ -850,14 +851,12 @@ fn liveSession(store: *Store, arena: Allocator, scratch: Allocator, item: sm.Sum
 /// it can't be read.
 fn savedModel(arena: Allocator, prefs: ?[]const u8) Allocator.Error!?[]const u8 {
     const raw = prefs orelse return null;
-    const Saved = struct { model: ?[]const u8 = null };
+    const Saved = struct { model: ?SavedText = null };
     const saved = json_decode.parseFromSliceLeaky(Saved, arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    // A parse of text also takes an array of numbers as its bytes.
-    const model = saved.model orelse return null;
-    return if (std.unicode.utf8ValidateSlice(model)) model else null;
+    return if (saved.model) |model| model.text else null;
 }
 
 /// The totals a `set usage` value holds. A newer fx's extra fields are
@@ -1356,14 +1355,29 @@ fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_
 }
 
 /// The text a `set` title, workspace, client prompt or language value
-/// holds. fx writes each as a JSON string, and only a JSON string is read:
-/// a typed parse of text would also take an array of numbers as its bytes,
-/// which can be invalid UTF-8. Strings are in `a` or `raw`.
+/// holds (`SavedText`). Strings are in `a` or `raw`.
 fn decodeSavedText(a: Allocator, raw: []const u8) ![]const u8 {
-    const start = std.mem.trimStart(u8, raw, " \t\r\n");
-    if (start.len == 0 or start[0] != '"') return error.UnexpectedToken;
-    return json_decode.parseFromSliceLeaky([]const u8, a, raw, .{});
+    return (try json_decode.parseFromSliceLeaky(SavedText, a, raw, .{})).text;
 }
+
+/// Text in a session's log, which fx writes as a JSON string. Only a JSON
+/// string is read: a typed parse of `[]const u8` also takes an array of
+/// numbers as its bytes, which can be invalid UTF-8 or a terminal's escape
+/// sequence. A JSON string's text is valid UTF-8.
+const SavedText = struct {
+    text: []const u8,
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !SavedText {
+        return switch (try source.nextAllocMax(alloc, options.allocate.?, options.max_value_len.?)) {
+            inline .string, .allocated_string => |text| .{ .text = text },
+            else => error.UnexpectedToken,
+        };
+    }
+
+    pub fn jsonStringify(self: SavedText, writer: anytype) !void {
+        try writer.write(self.text);
+    }
+};
 
 /// The saved title as text, or null when there is none or it cannot be read.
 fn decodeOptionalTitle(arena: Allocator, raw_title: ?[]const u8) error{OutOfMemory}!?[]const u8 {
@@ -1753,10 +1767,10 @@ const BlobHost = struct {
     pending: std.ArrayList(Hash) = .empty,
     /// A moved session's old side-file names, as `{folder}/{name}`, to their
     /// blobs (D47). Set while the session opens; read-only after.
-    moved: std.StringHashMapUnmanaged(Hash) = .empty,
+    moved: collections.StringArrayMap(Hash) = .empty,
     /// The compactor's records by name (D50), loaded on open and kept
     /// since; `mutex` guards them.
-    records: std.array_hash_map.String(Hash) = .empty,
+    records: collections.StringArrayMap(Hash) = .empty,
     /// Records kept since the last `compaction_records` line, which the
     /// next one lists.
     records_added: std.ArrayList(Hash) = .empty,
@@ -1891,11 +1905,11 @@ const BlobHost = struct {
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
         if (host.records_generation == host.records_written) return null;
-        var map: std.array_hash_map.String([]const u8) = .empty;
+        var map: collections.StringArrayMap([]const u8) = .empty;
         try map.ensureTotalCapacity(a, host.records.count());
         for (host.records.keys(), host.records.values()) |name, *hash| map.putAssumeCapacity(name, try a.dupe(u8, hash));
         var json: std.Io.Writer.Allocating = .init(a);
-        std.json.Stringify.value(std.json.ArrayHashMap([]const u8){ .map = map }, .{}, &json.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(map, &json.writer) catch return error.OutOfMemory;
         return .{ .map_json = json.written(), .added = try a.dupe(Hash, host.records_added.items), .generation = host.records_generation };
     }
 
@@ -2079,7 +2093,7 @@ pub const Session = struct {
     /// Prompt images saved as blobs (D89), digest to blob path, both owned.
     /// The store deletes no blob of a live session, so an entry stays true,
     /// and every copy of a turn the host passes encodes its images alike.
-    prompt_blobs: std.array_hash_map.String([]u8) = .empty,
+    prompt_blobs: collections.StringArrayMap([]u8) = .empty,
     /// The workspace captures of the current capture turn and of the ended
     /// one waiting for its commit, each with its token, in the order saved
     /// (D98). Each turn's stay until its `commitTurnWithCaptures` lands or
@@ -3211,6 +3225,7 @@ pub const Session = struct {
     /// `traceDroppedCaptures` for token `turn`'s captures only, or every
     /// token's when null.
     fn traceDroppedCapturesOf(self: *const Session, turn: ?u64, reason: []const u8) void {
+        if (!debug_trace.isScopeEnabled("session")) return;
         self.logDroppedCaptures(reason, self.droppedCaptureCounts(turn));
     }
 
@@ -4225,7 +4240,7 @@ pub const Session = struct {
             debug_trace.logf("session", "event=sessions_v2_compaction_cut session={s} turn={?d} tool_steps={d} steering={d}", .{ self.id(), trim.turn, trim.tool_steps, trim.steering });
         }
         const data: CompactedData = .{
-            .summary = summary.summary,
+            .summary = .{ .text = summary.summary },
             .removed_turn_count = summary.removed_turn_count,
             .compaction_count = summary.compaction_count,
             .keep_from_turn = keep_from,
@@ -4954,12 +4969,12 @@ fn sideFileLines(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, fo
     }
     bodies.shrinkRetainingCapacity(kept);
     try putBodies(handle, bodies.items);
-    var moved: std.array_hash_map.String([]const u8) = .empty;
+    var moved: collections.StringArrayMap([]const u8) = .empty;
     try moved.ensureTotalCapacity(a, bodies.items.len + stored.len);
     for (bodies.items) |body| moved.putAssumeCapacity(body.key, try a.dupe(u8, &body.hash));
     for (stored) |body| moved.putAssumeCapacity(body.key, try a.dupe(u8, &(try handle.putBlob(body.bytes))));
     var map_json: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(std.json.ArrayHashMap([]const u8){ .map = moved }, .{}, &map_json.writer);
+    try text_utils.writeJsonCompact(moved, &map_json.writer);
     const map_hash = try a.dupe(u8, &(try handle.putBlob(map_json.written())));
 
     var events: std.ArrayList(sm.Event) = .empty;
@@ -6042,7 +6057,7 @@ const Conversion = struct {
                 .whole => |turn| try session.importWhole(sa, turn.turn),
                 .compacted => |compacted| {
                     const data: CompactedData = .{
-                        .summary = compacted.summary,
+                        .summary = .{ .text = compacted.summary },
                         .removed_turn_count = compacted.removed_turn_count,
                         .compaction_count = compacted.compaction_count,
                         .keep_from_turn = if (compacted.keep_from) |index| turns.items[index] else null,
@@ -6595,7 +6610,7 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
         try history.ensureUnusedCapacity(alloc, 1);
         if (numbers) |n| try n.list.append(n.alloc, null);
         history.appendAssumeCapacity(.{ .compacted_summary = .{
-            .summary = try alloc.dupe(u8, compacted.summary),
+            .summary = try alloc.dupe(u8, compacted.summary.text),
             .removed_turn_count = compacted.removed_turn_count,
             .compaction_count = compacted.compaction_count,
             .root_user_messages_complete = false,
@@ -6733,7 +6748,7 @@ const DetailSink = struct {
         var arena = std.heap.ArenaAllocator.init(sink.alloc);
         defer arena.deinit();
         const compacted = try decodeCompacted(arena.allocator(), data);
-        const text = try sink.alloc.dupe(u8, compacted.summary);
+        const text = try sink.alloc.dupe(u8, compacted.summary.text);
         errdefer sink.alloc.free(text);
         try sink.history.append(sink.alloc, .{ .compacted_summary = .{
             .summary = text,
@@ -7908,7 +7923,7 @@ fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]
 /// The `author` item's data: `{"by":"child"}`.
 fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(.{ .by = author }, .{}, &out.writer);
+    try text_utils.writeJsonCompact(.{ .by = author }, &out.writer);
     return out.written();
 }
 
@@ -8039,7 +8054,7 @@ fn encodeBridgeCall(a: Allocator, record: types.BridgeCallRecord) ![]u8 {
     if (!types.validBridgeCallRecord(record)) return error.InvalidBridgeCall;
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(record, .{}, &out.writer);
+    try text_utils.writeJsonCompact(record, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -8470,18 +8485,19 @@ fn blobRefOf(data: []const u8) ?[]const u8 {
     return data[blob_ref_prefix.len..][0..artifact_digest.blob_hex_bytes];
 }
 
-/// A `compacted` line's data. A field this fx doesn't know is refused, as
-/// the replay has always done, and so is a summary that is not UTF-8.
-/// Strings are in `a` or `data`.
-fn decodeCompacted(a: Allocator, data: []const u8) !CompactedData {
-    const compacted = try json_decode.parseFromSliceLeaky(CompactedData, a, data, .{});
-    // A parse of text also takes an array of numbers as its bytes.
-    if (!std.unicode.utf8ValidateSlice(compacted.summary)) return error.InvalidSessionFormat;
-    return compacted;
+/// A `compacted` line's data. A line it cannot read, such as one with a
+/// field this fx doesn't know, as the replay has always refused, or with a
+/// summary that is not a JSON string, damages the session. Strings are in
+/// `a` or `data`.
+fn decodeCompacted(a: Allocator, data: []const u8) error{ OutOfMemory, InvalidSessionFormat }!CompactedData {
+    return json_decode.parseFromSliceLeaky(CompactedData, a, data, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidSessionFormat,
+    };
 }
 
 const CompactedData = struct {
-    summary: []const u8,
+    summary: SavedText,
     removed_turn_count: usize,
     compaction_count: usize,
     /// The first turn the compaction kept, read back to on resume.
@@ -8809,7 +8825,9 @@ test "v2 session settings and compaction lines stay bounded under fuzzed bytes" 
             "\"\\ud800\"",
             // Arrays of numbers, which fx never writes: no text is read from them.
             "{\"model\":[255]}",
+            "{\"model\":[27,91,50,74]}",
             "{\"summary\":[255],\"removed_turn_count\":2,\"compaction_count\":1}",
+            "{\"summary\":[27,91,50,74],\"removed_turn_count\":2,\"compaction_count\":1}",
             "[255]",
             "[27,91,50,74]",
             "[101,110]",
@@ -8883,7 +8901,7 @@ fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
     if (decodeLanguage(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
     if (decodeUsage(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
     if (decodeCompacted(a, data)) |compacted| {
-        try std.testing.expect(std.unicode.utf8ValidateSlice(compacted.summary));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(compacted.summary.text));
     } else |err| if (err == error.OutOfMemory) return err;
     // A moved session's or the compactor's map: the blob its value names,
     // and the names and digests that blob holds.
@@ -8966,7 +8984,10 @@ const WireUser = struct {
         }
     };
 
-    const codec = std.base64.standard;
+    const codec = struct {
+        const Encoder = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
+        const Decoder = @import("../shared/base64_decode.zig").standard;
+    };
 
     fn of(a: Allocator, user: session_event.ConversationUser) !WireUser {
         const images = try a.alloc(WireImage, user.images.len);
@@ -9045,7 +9066,7 @@ const WireUser = struct {
 fn jsonValue(alloc: Allocator, value: anytype) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    try text_utils.writeJsonCompact(value, &out.writer);
     return out.toOwnedSlice();
 }
 
@@ -9762,9 +9783,18 @@ test "a session's usage, compaction and map values read as fx writes them" {
     try testing.expectEqual(@as(?u64, 3), usage.input_tokens);
     try testing.expectEqual(@as(?u64, null), usage.output_tokens);
     const compacted = try decodeCompacted(a, "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1}");
-    try testing.expectEqualStrings("s", compacted.summary);
+    try testing.expectEqualStrings("s", compacted.summary.text);
     try testing.expectEqual(@as(usize, 0), compacted.keep_tool_steps);
-    try testing.expectError(error.UnknownField, decodeCompacted(a, "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"future\":1}"));
+    // fx writes the summary as a JSON string, as it reads it.
+    try testing.expectEqualStrings("{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"keep_from_turn\":null,\"keep_tool_steps\":0,\"keep_steering\":0}", try jsonValue(a, compacted));
+    try testing.expectError(error.InvalidSessionFormat, decodeCompacted(a, "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"future\":1}"));
+    // An array of numbers is not a summary, even when its bytes are UTF-8.
+    try testing.expectError(error.InvalidSessionFormat, decodeCompacted(a, "{\"summary\":[255],\"removed_turn_count\":2,\"compaction_count\":1}"));
+    try testing.expectError(error.InvalidSessionFormat, decodeCompacted(a, "{\"summary\":[27,91,50,74],\"removed_turn_count\":2,\"compaction_count\":1}"));
+    // Nor is it the model a listing shows.
+    try testing.expectEqualStrings("m", (try savedModel(a, "{\"model\":\"m\",\"future\":1}")).?);
+    try testing.expectEqual(@as(?[]const u8, null), try savedModel(a, "{\"model\":[27,91,50,74]}"));
+    try testing.expectEqual(@as(?[]const u8, null), try savedModel(a, "{\"model\":[255]}"));
     const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     try testing.expectEqualStrings(hash, try decodeMapRef(a, "{\"map\":\"" ++ hash ++ "\",\"future\":1}"));
     try testing.expectError(error.InvalidSessionFormat, decodeMapRef(a, "{\"mop\":1}"));
@@ -14050,7 +14080,7 @@ test "a compaction inside an open turn starts its display cycle at that turn's p
         .turn_committed,
         .turn_started,
         try Turn.user(a, "split"),
-        .{ .compacted = try jsonValue(a, CompactedData{ .summary = "the first turn", .removed_turn_count = 1, .compaction_count = 1 }) },
+        .{ .compacted = try jsonValue(a, CompactedData{ .summary = .{ .text = "the first turn" }, .removed_turn_count = 1, .compaction_count = 1 }) },
         try Turn.answer(a, "split answer"),
         .{ .item = .{ .type = "turn_end", .data = turn_end } },
         .turn_committed,
@@ -17173,12 +17203,12 @@ const V1Home = struct {
 
     /// Every file under `folder` of v1's `id`, by its path there, with its
     /// bytes. The arena's.
-    fn tree(v1: *V1Home, id: []const u8, folder: []const u8) !std.array_hash_map.String([]const u8) {
+    fn tree(v1: *V1Home, id: []const u8, folder: []const u8) !collections.StringArrayMap([]const u8) {
         const io = io_mod.getIo();
         const a = v1.arena.allocator();
         var dir = try v1.t.tmp.dir.openDir(io, try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", id, folder }), .{ .iterate = true });
         defer dir.close(io);
-        var files: std.array_hash_map.String([]const u8) = .empty;
+        var files: collections.StringArrayMap([]const u8) = .empty;
         var walker = try dir.walk(a);
         defer walker.deinit();
         while (try walker.next(io)) |entry| if (entry.kind == .file) {

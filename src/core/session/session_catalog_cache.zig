@@ -7,6 +7,7 @@
 //! A missing, corrupt, or older-version index is ignored, and every session
 //! is classified from its directory, which remains the only authority.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const child_state = @import("../subagent/child_state.zig");
@@ -106,7 +107,7 @@ const Row = struct {
 const Loaded = struct {
     bytes: ?[]u8 = null,
     parsed: ?[]Row = null,
-    index: std.StringHashMapUnmanaged(usize) = .empty,
+    index: collections.StringArrayMap(usize) = .empty,
 
     pub fn deinit(self: *Loaded, alloc: Allocator) void {
         self.index.deinit(alloc);
@@ -150,7 +151,7 @@ const Loaded = struct {
         if (!std.mem.eql(u8, &digest, bytes[magic.len..][0..Sha256.digest_length])) return error.InvalidCatalogCache;
         const rows = try decodeRows(alloc, payload);
         errdefer alloc.free(rows);
-        var index: std.StringHashMapUnmanaged(usize) = .empty;
+        var index: collections.StringArrayMap(usize) = .empty;
         errdefer index.deinit(alloc);
         try index.ensureTotalCapacity(alloc, @intCast(rows.len));
         for (rows, 0..) |row, i| {

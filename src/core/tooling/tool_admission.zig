@@ -1126,6 +1126,7 @@ test "direct git push branch proof accepts only explicit literal operands" {
         // The `#` starts a comment, so the last word is not the pushed branch.
         "git push origin feature/media-ui # other-branch",
         "git push origin #feature/media-ui",
+        "git push origin other # feature/media-ui",
     }) |command| {
         try std.testing.expect(try directGitPushBranch(arena, command) == null);
     }
@@ -2409,9 +2410,9 @@ fn canonicalVisionPathCall(
     var arguments: std.Io.Writer.Allocating = .init(arena);
     defer arguments.deinit();
     try arguments.writer.writeAll("{\"paths\":");
-    try std.json.Stringify.value(canonical_paths, .{}, &arguments.writer);
+    try text_utils.writeJsonCompact(canonical_paths, &arguments.writer);
     try arguments.writer.writeAll(",\"focus\":");
-    try std.json.Stringify.value(request.focus, .{}, &arguments.writer);
+    try text_utils.writeJsonCompact(request.focus, &arguments.writer);
     try arguments.writer.writeByte('}');
     return .{
         .id = call.id,
