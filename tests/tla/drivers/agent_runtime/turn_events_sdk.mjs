@@ -14,6 +14,7 @@
 // backends share, so the driver's --self-check can show the model rejects it:
 //   drop-tool-end   the SDK drops every tool_end update        ResultAfterCall
 //   late-text       the SDK yields one more text after the end NothingAfterEnd
+//   double-final-text the SDK yields the final text twice     TurnEvents
 //
 // Usage: node [--experimental-wasm-jspi] turn_events_sdk.mjs native|wasm [--mutant <name>]
 import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -29,6 +30,7 @@ const WASM = process.env.FX_CORE_WASM ?? join(REPO_ROOT, "zig-out", "bin", "fx-c
 const CALLS = { te_read_1: 1, te_edit_1: 2 };
 const TOOL_END_GUARD = '(update.status === "completed" || update.status === "failed")) {';
 const STREAM_LOOP = "for await (const update of rawTurn) {";
+const STREAM_YIELD = "if (event) yield event;";
 
 const MUTANTS = {
   // Every tool_end update is dropped.
@@ -41,6 +43,9 @@ const MUTANTS = {
     const end = close + "\n          }\n".length;
     return `${source.slice(0, end)}          await result;\n          yield { type: "text_delta", delta: "TE_LATE" };\n${source.slice(end)}`;
   },
+  // The final text is yielded twice.
+  "double-final-text": (source) => replaceOnce(source, STREAM_YIELD,
+    'if (event) { yield event; if (event.type === "text_delta" && event.delta.includes("TE_TEXT_3")) yield event; }'),
 };
 
 function replaceOnce(source, from, to) {
@@ -132,7 +137,8 @@ async function main() {
       events.push({ k: "end", c: 0 });
       return result;
     });
-    // A text may arrive in several deltas: consecutive deltas are one event.
+    // A text may arrive in several deltas: consecutive deltas are one event,
+    // numbered only when its merged text is exactly one TE_TEXT_<n> marker.
     let text = null;
     for await (const update of turn) {
       if (update.type === "text_delta") {
@@ -143,7 +149,7 @@ async function main() {
           text = { k: "text", c: 0, body: update.delta };
           events.push(text);
         }
-        text.c = Number(/TE_TEXT_(\d)/.exec(text.body)?.[1] ?? 0);
+        text.c = Number(/^TE_TEXT_(\d)$/.exec(text.body.trim())?.[1] ?? 0);
       } else if (update.type === "tool_start" || update.type === "tool_end") {
         events.push({ k: update.type, c: CALLS[update.id] ?? 0 });
       }

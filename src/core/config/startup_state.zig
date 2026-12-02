@@ -422,7 +422,9 @@ pub fn loadLibfxStartupState(
         .workspace_root = owned_workspace,
         .selected_model = selected_model,
         .configured_model = configured_model,
-        .permission_mode = .auto,
+        // libfx's host answers each tool call, so libfx asks before a tool runs
+        // unless the host passes another mode.
+        .permission_mode = .ask,
         .agent_step_limit = default_agent_step_limit,
         .context_enabled = false,
         .auto_upgrade = false,
@@ -1476,6 +1478,13 @@ test "interactive launch leaves a Keychain credential unresolved for the caller"
             try std.testing.expectEqual(credentials.FxLoginReadStatus.absent, state.fx_login_status);
         }
     }
+}
+
+test "libfx startup asks the host before each tool call when the host gives no mode" {
+    var state = try loadLibfxStartupState(std.testing.allocator, "/", "model", 0);
+    defer state.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(PermissionMode.ask, state.permission_mode);
 }
 
 fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !void {
