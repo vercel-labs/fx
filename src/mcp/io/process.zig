@@ -873,6 +873,25 @@ fn expectStderr(p: *Process, line: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+/// The pid a test's child reported on stderr, when it names one process. Zero and negative numbers name groups, and 1 is
+/// the system's first process, so the test refuses them before it signals anything. `testing_pid.check`, in
+/// `src/core/shared/`, holds the same rule for the core tests; this folder imports only `std` and its own files.
+fn reportedChildPid(text: []const u8) !std.posix.pid_t {
+    const pid = try std.fmt.parseInt(std.posix.pid_t, text, 10);
+    if (pid <= 1) return error.TestUnexpectedResult;
+    return pid;
+}
+
+test "a reported child pid counts only above 1" {
+    try testing.expectEqual(@as(std.posix.pid_t, 2), try reportedChildPid("2"));
+    const max: std.posix.pid_t = std.math.maxInt(std.posix.pid_t);
+    try testing.expectEqual(max, try reportedChildPid(std.fmt.comptimePrint("{d}", .{max})));
+    const min = std.fmt.comptimePrint("{d}", .{std.math.minInt(std.posix.pid_t)});
+    for ([_][]const u8{ "1", "0", "-1", min }) |text| {
+        try testing.expectError(error.TestUnexpectedResult, reportedChildPid(text));
+    }
+}
+
 test "messages arrive, and a stop that closes stdin ends the server" {
     const argv = shell("printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\\n'; exec cat >/dev/null");
     // `cat` exits as soon as stdin closes, but a busy machine can take longer
@@ -1209,8 +1228,7 @@ test "a child that keeps stderr open delays a server's exit by at most stderr_dr
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
-    if (child <= 0) return error.TestUnexpectedResult;
+    const child = try reportedChildPid((try p.next(test_wait_ms)).stderr);
     defer std.posix.kill(child, .KILL) catch {};
     const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     try expectState(&p, .backoff);
@@ -1225,8 +1243,7 @@ test "a stop signals the server's whole process group, so its children stop too"
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
-    if (child <= 0) return error.TestUnexpectedResult;
+    const child = try reportedChildPid((try p.next(test_wait_ms)).stderr);
     var child_alive = true;
     defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     try p.stop();
@@ -1311,10 +1328,9 @@ test "deinit kills the server's whole process group, so its children stop too" {
     var deinited = false;
     defer if (!deinited) p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
+    const child = try reportedChildPid((try p.next(test_wait_ms)).stderr);
     p.deinit();
     deinited = true;
-    if (child <= 0) return error.TestUnexpectedResult;
     var child_alive = true;
     defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     for (0..100) |_| {

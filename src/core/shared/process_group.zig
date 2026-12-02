@@ -326,10 +326,13 @@ test "a run lists its group and takes a default ending signal while it runs, the
 
 test "stopAll kills a listed group, waits for its run to leave, and keeps later runs from starting" {
     const Stopper = struct {
-        fn run() void {
+        fn run(abort: *std.atomic.Value(bool)) void {
             // Waits for the run to list its group; the test's 10 s limit ends a
-            // run that never does.
-            while (seen_pid.load(.seq_cst) == 0) std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch return;
+            // run that never does, and a run that fails first sets `abort`.
+            while (seen_pid.load(.seq_cst) == 0) {
+                if (abort.load(.seq_cst)) return;
+                std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch return;
+            }
             stopAll();
         }
     };
@@ -338,15 +341,21 @@ test "stopAll kills a listed group, waits for its run to leave, and keeps later 
     defer test_after_listing = null;
     defer stopping.store(false, .seq_cst);
 
-    const thread = try std.Thread.spawn(.{}, Stopper.run, .{});
+    var abort: std.atomic.Value(bool) = .init(false);
     const started = io_mod.milliTimestamp();
-    const result = try run(std.testing.allocator, std.testing.io, .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 30 & sleep 30" },
-        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } },
-    });
+    const result = result: {
+        // Joins the stopper on each exit, before `stopping` is reset above, so
+        // it never calls stopAll after this test ends.
+        const thread = try std.Thread.spawn(.{}, Stopper.run, .{&abort});
+        defer thread.join();
+        errdefer abort.store(true, .seq_cst);
+        break :result try run(std.testing.allocator, std.testing.io, .{
+            .argv = &.{ "/bin/sh", "-c", "sleep 30 & sleep 30" },
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } },
+        });
+    };
     defer std.testing.allocator.free(result.stdout);
     defer std.testing.allocator.free(result.stderr);
-    thread.join();
 
     try std.testing.expect(io_mod.milliTimestamp() - started < 5_000);
     try std.testing.expect(result.term == .signal);

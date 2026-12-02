@@ -136,7 +136,7 @@ pub const Key = struct {
         return if (self.extra) |e| e.max_items else null;
     }
 
-    pub fn supersededBy(self: Key) ?[]const u8 {
+    fn supersededBy(self: Key) ?[]const u8 {
         return if (self.extra) |e| e.superseded_by else null;
     }
 

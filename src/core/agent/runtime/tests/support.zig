@@ -749,6 +749,8 @@ pub const FakeAgentRuntimeDeps = struct {
     available_capability_overrides: []const ModelCapabilityOverride = &.{},
     capability_queries: std.ArrayList([]u8) = .empty,
     cancel_on_capability_resolution: ?*std.atomic.Value(bool) = null,
+    /// Set, and the question cancelled, at the first capability question only.
+    cancel_first_capability_resolution: ?*std.atomic.Value(bool) = null,
     cancel_after_capability_resolution: ?*std.atomic.Value(bool) = null,
     credential_refresh_tokens: []const []const u8 = &.{},
     /// The team each refreshed token comes with, by index; past its end, or
@@ -1119,6 +1121,11 @@ pub const FakeAgentRuntimeDeps = struct {
     fn resolveModelCapabilities(raw: *anyopaque, _: Allocator, model: []const u8) !model_capabilities.Capabilities {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.capability_queries.append(self.alloc, try self.alloc.dupe(u8, model));
+        if (self.cancel_first_capability_resolution) |cancel_flag| {
+            self.cancel_first_capability_resolution = null;
+            cancel_flag.store(true, .seq_cst);
+            return error.Cancelled;
+        }
         if (self.cancel_on_capability_resolution) |cancel_flag| {
             cancel_flag.store(true, .seq_cst);
             return error.Cancelled;

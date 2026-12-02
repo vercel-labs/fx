@@ -113,6 +113,9 @@ fn dupeSetting(alloc: std.mem.Allocator, setting: setting_change.SettingChange) 
     return copy;
 }
 
+/// The owner key of a change whose agent left (`State.forgetAgent`). No agent has this address.
+const gone_agent: usize = 0;
+
 const Pending = struct {
     /// Owns the change's strings and the session copy. It is freed when the change is taken and finished, or on deinit.
     arena: std.heap.ArenaAllocator,
@@ -218,6 +221,16 @@ pub const State = struct {
     pub fn heldPickAgent(self: *const State) ?usize {
         const pending = self.pending orelse return null;
         return if (pending.change.owner() == .pick) pending.agent_key else null;
+    }
+
+    /// The agent at `agent_key` left. A change it started can no longer reach it, so its hooks are asked to stop, and
+    /// the change keeps no owner: its answer is dropped as one whose agent is gone (R2.1), and an agent that takes the
+    /// same address later is never taken for it.
+    pub fn forgetAgent(self: *State, agent_key: usize) void {
+        const pending = if (self.pending) |*pending| pending else return;
+        if (pending.agent_key != agent_key) return;
+        pending.agent_key = gone_agent;
+        _ = self.gate.requestCancel();
     }
 
     /// Whether the waiting change is a pick the person submitted for the agent at `agent_key`. Until its hooks decide,

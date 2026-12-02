@@ -5594,11 +5594,21 @@ describe("acp: model-independent", () => {
   async function acpGatewayWarningLines(
     root: ReturnType<typeof createIsolatedRoot>,
     env: Record<string, string | undefined>,
+    options: { notices?: boolean; loadFirst?: string } = {},
   ): Promise<string[]> {
     const client = await AcpClient.create({ cwd: root.workspace, env, args: ["acp"] });
     try {
-      await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
-      for (const id of [2, 3]) {
+      const clientCapabilities = options.notices === false ? {} : { session: { notices: {} } };
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities }, 1);
+      if (options.loadFirst !== undefined) {
+        const loaded = (await client.request(
+          "session/load",
+          { sessionId: options.loadFirst, cwd: root.workspace, mcpServers: [] },
+          2,
+        )) as any;
+        expect(loaded.error).toBeUndefined();
+      }
+      for (const id of [3, 4]) {
         const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, id)) as any;
         expect(created.error).toBeUndefined();
       }
@@ -5625,6 +5635,65 @@ describe("acp: model-independent", () => {
       expect(update.title).toBe(
         "FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
       );
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("ACP sends no gateway warning to a client that does not take session notices", async () => {
+    const root = createIsolatedRoot("fx-acp-gateway-warning-no-notices-");
+    const gateway = startFakeGateway([]);
+    try {
+      const lines = await acpGatewayWarningLines(
+        root,
+        {
+          ...fakeGatewayEnv(root, gateway),
+          FX_GATEWAY_BASE_URL: "https://example.com/v1",
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+        },
+        { notices: false },
+      );
+      expect(lines).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("ACP sends the refused FX_GATEWAY_BASE_URL warning once when the first session is a session/load", async () => {
+    const root = createIsolatedRoot("fx-acp-gateway-warning-load-first-");
+    const gateway = startFakeGateway([finalText("SAVED_FOR_LOAD")]);
+    const env = {
+      ...fakeGatewayEnv(root, gateway),
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+    };
+    try {
+      // A chat saved by an earlier process with no refused value.
+      const saver = await AcpClient.create({ cwd: root.workspace, env, args: ["acp"] });
+      let sessionId = "";
+      try {
+        await saver.request("initialize", { protocolVersion: 1 }, 1);
+        const saved = (await saver.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        sessionId = saved.result.sessionId as string;
+        sendPrompt(saver, 3, "Save this chat.");
+        expect((await readResponse(saver, 3)).result.stopReason).toBe("end_turn");
+      } finally {
+        await saver.close();
+      }
+
+      const lines = await acpGatewayWarningLines(
+        root,
+        { ...env, FX_GATEWAY_BASE_URL: "https://example.com/v1" },
+        { loadFirst: sessionId },
+      );
+      expect(lines).toHaveLength(1);
+      const update = JSON.parse(lines[0]!).params.update;
+      expect(update.sessionUpdate).toBe("notice");
+      expect(update.severity).toBe("warning");
+      expect(JSON.parse(lines[0]!).params.sessionId).toBe(sessionId);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -8293,6 +8362,84 @@ describe("acp: model-independent", () => {
       }
     },
     LIVE_TIMEOUT,
+  );
+
+  // Each tool's title, as the server lists it: a title wrapped in VT and FF is trimmed; one with VT or FF inside, or only
+  // those, falls back to the tool's name; a tool with no usable title shows its annotation title.
+  test(
+    "ACP titles MCP tool calls with the trimmed title, the annotation title, or the tool name, live and on session/load",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-mcp-titles-");
+      const tools = [
+        { name: "wrapped_vt_ff", title: "\u000bRead file\u000c", description: "Reads a file.", inputSchema: { type: "object" } },
+        { name: "wrapped_mixed", title: " \u000c Read file\u000b\n", description: "Reads a file.", inputSchema: { type: "object" } },
+        { name: "interior_vt", title: "Read\u000bfile", description: "Reads a file.", inputSchema: { type: "object" } },
+        { name: "only_vt_ff", title: "\u000c\u000b", description: "Reads a file.", inputSchema: { type: "object" } },
+        {
+          name: "annot_fallback",
+          title: "\u000b\u000c",
+          annotations: { title: "\u000bFrom annot\u000c" },
+          description: "Reads a file.",
+          inputSchema: { type: "object" },
+        },
+      ];
+      const gateway = startFakeGateway([
+        ...tools.map((tool, index) => fakeGatewayToolCall(`title_${index}`, `mcp_fixture_${tool.name}`, {})),
+        finalText("TITLES_DONE"),
+      ]);
+      const listReply = `"result":${JSON.stringify({ resultType: "complete", ttlMs: 60_000, tools })}`;
+      const mcpServers = [
+        acpStdioServer("unused", join(root.root, "titles.pid"), "normal", { FX_MCP_LIST_REPLY: listReply }),
+      ];
+      const titlesByName = (updates: any[]) =>
+        Object.fromEntries(
+          updates
+            .filter((update) => update?.sessionUpdate === "tool_call" && String(update.name).startsWith("mcp_fixture_"))
+            .map((update) => [update.name, update.title]),
+        );
+      const expected = {
+        mcp_fixture_wrapped_vt_ff: "Read file",
+        mcp_fixture_wrapped_mixed: "Read file",
+        mcp_fixture_interior_vt: "interior_vt",
+        mcp_fixture_only_vt_ff: "only_vt_ff",
+        mcp_fixture_annot_fallback: "From annot",
+      };
+      let client: AcpClient | undefined;
+      try {
+        const env = fakeGatewayEnv(root, gateway);
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId;
+        client.setPermissionOption("allow_once");
+
+        const prompt = await runPrompt(client, "Call each MCP tool once.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        expect(titlesByName(prompt.messages.map((message) => message.params?.update))).toEqual(expected);
+        await client.close();
+
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        client.send({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "session/load",
+          params: { sessionId, cwd: root.workspace, mcpServers: [] },
+        });
+        const loaded = await readUntilResponses(client, [2]);
+        expect(loaded.responses.get(2)!.error).toBeUndefined();
+        const replayed = loaded.messages
+          .filter((message) => message.method === "session/update")
+          .map((message) => message.params.update);
+        expect(titlesByName(replayed)).toEqual(expected);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 
   test(
