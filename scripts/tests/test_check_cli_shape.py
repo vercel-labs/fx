@@ -211,7 +211,12 @@ class CheckCliShapeTests(unittest.TestCase):
     def test_code_only_ends_an_unclosed_literal_after_a_backslash(self) -> None:
         self.assertEqual('x = ""', check_cli_shape.code_only('x = "a\\'))
         self.assertEqual("x = ' '", check_cli_shape.code_only("x = 'a\\"))
-        self.assertEqual("", check_cli_shape.code_only("    \\\\ {"))
+        self.assertEqual("    ", check_cli_shape.code_only("    \\\\ {"))
+
+    def test_code_only_drops_a_multiline_string_line_only_to_its_end(self) -> None:
+        self.assertEqual("\ny = {", check_cli_shape.code_only("\\\\ x\ny = {"))
+        self.assertEqual("const s = ", check_cli_shape.code_only("const s = \\\\ab {"))
+        self.assertEqual('x = ""', check_cli_shape.code_only('x = "\\\\ {"'))
 
     def test_code_only_never_crosses_a_line(self) -> None:
         self.assertEqual('x = ""\ny = {', check_cli_shape.code_only('x = "a\ny = {'))

@@ -84,11 +84,15 @@ HAND_COMPARE_FIRST = re.compile(r'(?:eql|startsWith)\(u8,\s*"' + HAND_FLAG + r'"
 # A flag kept in a named constant, such as `const resume_short_flag = "-r";`.
 FLAG_CONSTANT = re.compile(r'\bconst\s+(\w+)\s*=\s*"' + HAND_FLAG + '";')
 CLI_DIR = "src/core/cli"
-# A string, a char literal, or a line comment, read left to right in one pass
-# so a quote inside one cannot start another. A string or char literal that is
-# not closed runs to the line's end: a closed-only pattern would retry from
-# each quote in the line, which is quadratic.
-LITERAL_OR_COMMENT = re.compile(r'"(?:[^"\\\n]|\\.?)*(?:"|$)|\'(?:[^\'\\\n]|\\.?)*(?:\'|$)|//.*', re.MULTILINE)
+# A string, a char literal, a multiline string line, or a line comment, read
+# left to right in one pass so a quote inside one cannot start another. None
+# runs past its line. A string or char literal that is not closed runs to the
+# line's end: a closed-only pattern would retry from each quote in the line,
+# which is quadratic.
+LITERAL_OR_COMMENT = re.compile(
+    r'"(?:[^"\\\n]|\\.?)*(?:"|$)|\'(?:[^\'\\\n]|\\.?)*(?:\'|$)|\\\\.*|//.*',
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -115,10 +119,8 @@ class ShapeSourceError(Exception):
 
 
 def code_only(text: str) -> str:
-    """Drop strings, character literals, and comments so braces can be counted."""
-    if text.lstrip().startswith("\\\\"):
-        return ""
-
+    """Drop strings, character literals, multiline string lines, and comments
+    so braces can be counted."""
     def blank(match: re.Match[str]) -> str:
         return {'"': '""', "'": "' '"}.get(match.group(0)[0], "")
 
