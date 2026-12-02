@@ -424,10 +424,9 @@ fn cancelWhenSignaled(watch: *StartWatch) void {
     watch.flag.store(true, .release);
 }
 
-/// The pid on a hook's line, or null when the line is not a positive integer.
+/// The pid on a hook's line, or null when it does not name one process (`testing_pid.parse`).
 fn parsePid(line: []const u8) ?std.posix.pid_t {
-    const pid = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line, " \n"), 10) catch return null;
-    return if (pid > 0) pid else null;
+    return testing_pid.parse(line) catch null;
 }
 
 test "a hook reads its input and both streams come back" {

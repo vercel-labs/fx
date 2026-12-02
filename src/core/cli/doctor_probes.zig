@@ -1513,12 +1513,12 @@ const StopWatchdog = struct {
 const stop_path_hung_fmt = "{s} had not returned after {d} ms, so the watchdog killed the processes it waited on: the stop path did not end them\n";
 
 /// Kills each of `pids` and its group. A pid of 0 or 1 would signal the test's
-/// own group or every process, so it is skipped.
+/// own group or every process, so it is skipped (`testing_pid.group`).
 fn killStarted(pids: []const std.posix.pid_t) void {
     for (pids) |pid| {
-        if (pid <= 1) continue;
+        const group = testing_pid.group(pid) catch continue;
         // A group that has already ended is what the kill is for.
-        std.posix.kill(-pid, .KILL) catch {};
+        std.posix.kill(group, .KILL) catch {};
         // So is a process that has.
         std.posix.kill(pid, .KILL) catch {};
     }
