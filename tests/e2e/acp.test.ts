@@ -21814,37 +21814,54 @@ describe("acp: model-independent", () => {
         const { sessionId } = await publishLedSession(owner, "CUT_PROMPT");
         const record = JSON.parse(sessionLock(root.home, sessionId));
 
-        // The client sends many requests and reads none. Their answers fill the socket, so
+        // The client sends many requests and stops reading. Their answers fill the socket, so
         // one answer's write runs past the leader's one-second limit and that line is cut.
         const requests = 6000;
+        let received = "";
         stalled = createConnection({ path: record.socket });
         stalled.on("error", () => {});
-        for (let id = 1; id <= requests; id++) {
-          stalled.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "initialize", params: { protocolVersion: 1 } })}\n`);
-        }
-        // The leader's limit is one second. The client waits past it before it reads.
-        await new Promise((resolve) => setTimeout(resolve, 2500));
+        stalled.setEncoding("utf8");
+        stalled.on("data", (chunk: string) => {
+          received += chunk;
+        });
+        stalled.on("connect", () => {
+          for (let id = 1; id <= requests; id++) {
+            stalled!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+          }
+          stalled!.pause();
+        });
+        // The leader's limit is one second. The client reads after the first cut, and before the
+        // leader's next attempt to write its error answer ends at its own one-second limit.
+        await new Promise((resolve) => setTimeout(resolve, 1500));
 
         // The client reads to the end. A cut line breaks the stream, so the leader must end the
         // connection, and then the client sees end of file. Before the fix the leader keeps
         // answering, and the client never reaches the end.
-        const read = await new Promise<{ ended: boolean; lines: number }>((resolve) => {
-          let lines = 0;
-          const done = (ended: boolean) => {
+        const ended = await new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), 10000);
+          stalled!.on("end", () => {
             clearTimeout(timer);
-            resolve({ ended, lines });
-          };
-          const timer = setTimeout(() => done(false), 10000);
-          stalled!.setEncoding("utf8");
-          stalled!.on("data", (chunk: string) => {
-            lines += chunk.split("\n").length - 1;
+            resolve(true);
           });
-          stalled!.on("end", () => done(true));
-          stalled!.on("close", () => done(true));
+          stalled!.on("close", () => {
+            clearTimeout(timer);
+            resolve(true);
+          });
           stalled!.resume();
         });
-        expect(read.ended).toBe(true);
-        expect(read.lines).toBeLessThan(requests);
+        // Every complete line must be one JSON-RPC frame. A cut frame followed by another frame
+        // makes one line that is not JSON.
+        const complete = received.split("\n").slice(0, -1);
+        const broken = complete.filter((line) => {
+          try {
+            JSON.parse(line);
+            return false;
+          } catch {
+            return true;
+          }
+        });
+        expect(broken).toEqual([]);
+        expect(ended).toBe(true);
         // The leader itself keeps serving its other clients.
         expect(await leaderAnswers(record.socket)).toBe(true);
       } finally {
