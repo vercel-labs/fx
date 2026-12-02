@@ -2684,8 +2684,8 @@ pub fn sendTurnSessionUsageUpdate(
 
 /// Writes one `session/update` with `json` to every audience member, the owner first.
 fn sendToAudience(active: *server.ActiveSessionState, alloc: Allocator, json: []const u8) !void {
-    var audience = server.lockAudience(active);
-    defer audience.unlock();
+    const audience = server.sessionSink(active).hold();
+    defer audience.release();
     try audience.deliver(alloc, "session/update", .none, json, null);
 }
 

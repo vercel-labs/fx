@@ -21,6 +21,9 @@ const transport = @import("transport.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
 const acp_types = @import("../protocol/acp/types.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
+const turn_sink = @import("../protocol/libfx/sink.zig");
+const Need = turn_sink.Need;
+const UserChunk = turn_sink.UserChunk;
 const client_info = @import("../protocol/libfx/client_info.zig");
 const sessions = @import("sessions.zig");
 const leader_mod = @import("leader.zig");
@@ -1312,7 +1315,7 @@ pub const Audience = struct {
         member: *Member,
         alloc: Allocator,
         method: []const u8,
-        need: RunningCopy.Need,
+        need: Need,
         with: []const u8,
         without: ?[]const u8,
     ) !void {
@@ -1339,7 +1342,7 @@ pub const Audience = struct {
         self: *Audience,
         alloc: Allocator,
         method: []const u8,
-        need: RunningCopy.Need,
+        need: Need,
         with: []const u8,
         without: ?[]const u8,
     ) !void {
@@ -1352,7 +1355,7 @@ pub const Audience = struct {
         self: *Audience,
         alloc: Allocator,
         method: []const u8,
-        need: RunningCopy.Need,
+        need: Need,
         with: []const u8,
         without: ?[]const u8,
     ) !void {
@@ -1509,6 +1512,75 @@ pub fn lockAudience(session: *ActiveSessionState) Audience {
     return .{ .session = session };
 }
 
+/// The sink a turn of `session` sends through: the session's audience. Each send walks the
+/// members from the first one, as a fresh `Audience` does.
+pub fn sessionSink(session: *ActiveSessionState) turn_sink.Sink {
+    return .{ .context = session, .vtable = &audience_sink };
+}
+
+const audience_sink: turn_sink.Sink.VTable = .{
+    .hold = AudienceSink.hold,
+    .release = AudienceSink.release,
+    .deliver = AudienceSink.deliver,
+    .write_each = AudienceSink.writeEach,
+    .deliver_user_chunk = AudienceSink.deliverChunk,
+    .keep_progress = AudienceSink.keepProgress,
+    .any_lists = AudienceSink.anyLists,
+    .lacks = AudienceSink.lacks,
+    .reached_nobody = AudienceSink.reachedNobody,
+};
+
+/// The audience's side of `turn_sink.Sink`. Every function but `hold` runs while the caller
+/// holds `audience_mutex`.
+const AudienceSink = struct {
+    fn session(context: *anyopaque) *ActiveSessionState {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn hold(context: *anyopaque) void {
+        session(context).audience_mutex.lockUncancelable(io_mod.getIo());
+    }
+
+    fn release(context: *anyopaque) void {
+        var audience = Audience{ .session = session(context) };
+        audience.unlock();
+    }
+
+    fn deliver(context: *anyopaque, alloc: Allocator, method: []const u8, need: Need, with: []const u8, without: ?[]const u8) anyerror!void {
+        var audience = Audience{ .session = session(context) };
+        return audience.deliver(alloc, method, need, with, without);
+    }
+
+    fn writeEach(context: *anyopaque, alloc: Allocator, method: []const u8, need: Need, with: []const u8, without: ?[]const u8) anyerror!void {
+        var audience = Audience{ .session = session(context) };
+        return audience.writeEach(alloc, method, need, with, without);
+    }
+
+    fn deliverChunk(context: *anyopaque, alloc: Allocator, session_id: []const u8, chunk: UserChunk) anyerror!usize {
+        var audience = Audience{ .session = session(context) };
+        return deliverUserChunk(&audience, alloc, session_id, chunk);
+    }
+
+    fn keepProgress(context: *anyopaque, params: []const u8) void {
+        var audience = Audience{ .session = session(context) };
+        audience.keepProgress(params);
+    }
+
+    fn anyLists(context: *anyopaque, extension: sh_fx.Extension) bool {
+        const audience = Audience{ .session = session(context) };
+        return audience.anyLists(extension);
+    }
+
+    fn lacks(context: *anyopaque, need: Need) bool {
+        return someMemberLacks(session(context), need);
+    }
+
+    fn reachedNobody(context: *anyopaque) bool {
+        var audience = Audience{ .session = session(context) };
+        return audience.reachedNobody();
+    }
+};
+
 /// What a client that joins a running turn needs to see of it: each update the
 /// turn has sent, in order, with the params each kind of client takes. It is
 /// freed when the save that commits the turn to the log runs, and again when the
@@ -1518,27 +1590,6 @@ pub const RunningCopy = struct {
     /// Past this many bytes the copy stops: a joiner is told that the earlier
     /// output is not shown, and no later update of the turn is kept.
     pub const limit_bytes: usize = 16 << 20;
-
-    /// Which members take an entry's `with` params. The others take `without`.
-    pub const Need = union(enum) {
-        /// Every member takes `with`.
-        none,
-        /// A member takes `with` when it lists this extension.
-        extension: sh_fx.Extension,
-        /// A member takes `with` when its client shows ACP notices.
-        notices,
-        /// A member takes `with` when it lists ACP's `session.compaction` capability.
-        compaction,
-        /// A prompt chunk: a member takes `with` when its listing of `sh.fx/sessionClients` is
-        /// `listed`, and it is not `sender`, the connection that sent the prompt.
-        prompt_chunk: struct { listed: bool, sender: ?ConnectionId },
-        /// A steer chunk: a member takes `with` when its listing of `sh.fx/sessionClients` is
-        /// `listed`, and its `sh.fx/steerInput` is `steer_input`.
-        steer_chunk: struct { listed: bool, steer_input: bool },
-        /// A member takes `with` unless it is `sender`, the connection that sent the
-        /// prompt, which sees its own prompt in its own client.
-        except_sender: ConnectionId,
-    };
 
     pub const Entry = struct {
         /// A static method name: `session/update` or an `sh.fx` method.
@@ -1676,30 +1727,6 @@ pub const RunningCopy = struct {
     }
 };
 
-/// A user chunk that fx sends to the other clients: a prompt's text or image, or a steer.
-pub const UserChunk = struct {
-    /// The connection that sent the prompt or the steer. A listing client gets it as `sh.fx/client`.
-    /// Null for a host's steer.
-    sender: ?ConnectionId,
-    message_id: []const u8,
-    content: Content,
-
-    pub const Content = union(enum) {
-        text: []const u8,
-        image: struct { media_type: []const u8, bytes: []const u8 },
-        steer: struct { text: []const u8, request_id: ?jsonrpc.RequestId, input_id: ?[]const u8 },
-    };
-
-    /// The bytes the chunk holds, which the running copy counts against its limit.
-    pub fn size(self: UserChunk) usize {
-        return self.message_id.len + switch (self.content) {
-            .text => |text| text.len,
-            .image => |image| image.media_type.len + image.bytes.len,
-            .steer => |steer| steer.text.len + (if (steer.input_id) |id| id.len else 0),
-        };
-    }
-};
-
 /// Copies `chunk` into memory that the running copy owns. Free it with `freeUserChunk`.
 fn dupeUserChunk(alloc: Allocator, chunk: UserChunk) !UserChunk {
     var owned = UserChunk{ .sender = chunk.sender, .message_id = &.{}, .content = .{ .text = &.{} } };
@@ -1791,7 +1818,7 @@ pub fn deliverUserChunk(audience: *Audience, alloc: Allocator, session_id: []con
             if (!hasUserChunkReceiver(audience.session, chunk, listed, steer_input)) continue;
             const params = try userChunkParams(alloc, session_id, chunk, listed, steer_input);
             defer alloc.free(params);
-            const need: RunningCopy.Need = if (std.meta.activeTag(chunk.content) == .steer)
+            const need: Need = if (std.meta.activeTag(chunk.content) == .steer)
                 .{ .steer_chunk = .{ .listed = listed, .steer_input = steer_input } }
             else
                 .{ .prompt_chunk = .{ .listed = listed, .sender = chunk.sender } };
@@ -1806,7 +1833,7 @@ pub fn deliverUserChunk(audience: *Audience, alloc: Allocator, session_id: []con
 }
 
 /// Whether `member` takes the `with` params of an entry that needs `need`.
-fn memberTakes(member: *const Member, need: RunningCopy.Need) bool {
+fn memberTakes(member: *const Member, need: Need) bool {
     return switch (need) {
         .none => true,
         .extension => |extension| member.extensions.contains(extension),
@@ -1820,7 +1847,7 @@ fn memberTakes(member: *const Member, need: RunningCopy.Need) bool {
 }
 
 /// Whether the owner or a member of `session` does not take `need`. The caller holds the audience lock.
-pub fn someMemberLacks(session: *ActiveSessionState, need: RunningCopy.Need) bool {
+fn someMemberLacks(session: *ActiveSessionState, need: Need) bool {
     if (!memberTakes(mainLocked(session).?, need)) return true;
     for (session.members.items) |member| {
         if (!memberTakes(member, need)) return true;
@@ -5972,7 +5999,7 @@ fn answerTurnPrompt(
     active: *ActivePrompt,
     from: ConnectionId,
     id: ?jsonrpc.RequestId,
-    need: RunningCopy.Need,
+    need: Need,
     with: Answer,
     without: Answer,
 ) !void {
@@ -6135,7 +6162,7 @@ fn answerSteer(
     active: *ActivePrompt,
     audience: ?*Audience,
     sender: libfx_steering.Sender,
-    need: RunningCopy.Need,
+    need: Need,
     with: Answer,
     without: Answer,
 ) !void {
@@ -7792,7 +7819,7 @@ fn answerSender(
     alloc: Allocator,
     from: ConnectionId,
     id: ?jsonrpc.RequestId,
-    need: RunningCopy.Need,
+    need: Need,
     with: Answer,
     without: Answer,
 ) !void {
@@ -7815,7 +7842,7 @@ fn answerSenderLocked(
     alloc: Allocator,
     from: ConnectionId,
     id: ?jsonrpc.RequestId,
-    need: RunningCopy.Need,
+    need: Need,
     with: Answer,
     without: Answer,
 ) !void {

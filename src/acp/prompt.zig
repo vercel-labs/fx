@@ -37,6 +37,7 @@ const jsonrpc = @import("../protocol/jsonrpc.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
 const acp_types = @import("../protocol/acp/types.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
+const turn_sink = @import("../protocol/libfx/sink.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
 const server = @import("server.zig");
@@ -632,8 +633,8 @@ const AcpContext = struct {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         try fx_messages.writeTurnProgressParams(&out.writer, self.session_id, self.progress);
-        var audience = server.lockAudience(self.session);
-        defer audience.unlock();
+        const audience = self.sink().hold();
+        defer audience.release();
         // A joiner gets the latest progress from the copy, whether or not a member lists it now.
         audience.keepProgress(out.written());
         if (self.progress_sent) |sent| if (std.mem.eql(u8, sent, out.written())) return;
@@ -650,8 +651,8 @@ const AcpContext = struct {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         try fx_messages.writeModelCallParams(self.alloc, &out.writer, self.session_id, call);
-        var audience = server.lockAudience(self.session);
-        defer audience.unlock();
+        const audience = self.sink().hold();
+        defer audience.release();
         try audience.deliver(self.alloc, sh_fx.method.session_model_call, .{ .extension = .model_calls }, out.written(), null);
     }
 
@@ -671,18 +672,18 @@ const AcpContext = struct {
         try acp_types.writeCompactionUpdate(&out.writer, try acp_types.writeCompactionId(&id, number), status, error_text);
         const with = try self.updateParams(out.written());
         defer self.alloc.free(with);
-        var audience = server.lockAudience(self.session);
-        defer audience.unlock();
-        const without = if (done_line) |text| self.doneLineParams(text) else null;
+        const audience = self.sink().hold();
+        defer audience.release();
+        const without = if (done_line) |text| self.doneLineParams(audience, text) else null;
         defer if (without) |params| self.alloc.free(params);
         try audience.deliver(self.alloc, "session/update", .compaction, with, without);
     }
 
     /// The params of the done line for the members that do not list `session.compaction`. Null
     /// when the line cannot be built, which is logged. The caller holds the audience.
-    fn doneLineParams(self: *AcpContext, text: []const u8) ?[]u8 {
+    fn doneLineParams(self: *AcpContext, audience: turn_sink.Held, text: []const u8) ?[]u8 {
         var fresh: acp_types.MessageIdBuffer = undefined;
-        const message_id = self.fallbackMessageId(&fresh, .compaction);
+        const message_id = self.fallbackMessageId(audience, &fresh, .compaction);
         return self.agentTextParams(message_id, text) catch |err| {
             debug_trace.logf("acp", "dropped a compaction's done line reason={s}", .{@errorName(err)});
             return null;
@@ -690,6 +691,11 @@ const AcpContext = struct {
     }
 
     /// The params of a `session/update` that carries `update_json`. The caller frees them.
+    /// Where this turn's messages go: every client of the session.
+    fn sink(self: *const AcpContext) turn_sink.Sink {
+        return server.sessionSink(self.session);
+    }
+
     fn updateParams(self: *AcpContext, update_json: []const u8) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -702,8 +708,8 @@ const AcpContext = struct {
     fn sendUpdate(self: *AcpContext, update_json: []const u8) !void {
         const params = try self.updateParams(update_json);
         defer self.alloc.free(params);
-        var audience = server.lockAudience(self.session);
-        defer audience.unlock();
+        const audience = self.sink().hold();
+        defer audience.release();
         try audience.deliver(self.alloc, "session/update", .none, params, null);
     }
 
@@ -718,8 +724,8 @@ const AcpContext = struct {
     /// The message id for a text that a member without `need` reads as a message. The operational
     /// id when some member lacks `need`, else a fresh id in `fresh`, which leaves the owner's id
     /// state unchanged. The caller holds the audience lock.
-    fn fallbackMessageId(self: *AcpContext, fresh: *acp_types.MessageIdBuffer, need: server.RunningCopy.Need) []const u8 {
-        if (server.someMemberLacks(self.session, need)) return self.operationalMessageId();
+    fn fallbackMessageId(self: *AcpContext, audience: turn_sink.Held, fresh: *acp_types.MessageIdBuffer, need: turn_sink.Need) []const u8 {
+        if (audience.lacks(need)) return self.operationalMessageId();
         return fx_messages.generateMessageId(fresh);
     }
 
@@ -737,8 +743,8 @@ const AcpContext = struct {
     fn sendAgentText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
         const params = try self.agentTextParams(message_id, text);
         defer self.alloc.free(params);
-        var audience = server.lockAudience(self.session);
-        defer audience.unlock();
+        const audience = self.sink().hold();
+        defer audience.release();
         try audience.deliver(self.alloc, "session/update", .none, params, null);
         if (audience.reachedNobody()) return error.BrokenPipe;
     }
@@ -781,8 +787,8 @@ const AcpContext = struct {
     fn deliverRecoveryStatus(self: *AcpContext, update_json: []const u8) !void {
         const params = try self.updateParams(update_json);
         defer self.alloc.free(params);
-        var audience = server.lockAudience(self.session);
-        defer audience.unlock();
+        const audience = self.sink().hold();
+        defer audience.release();
         try audience.deliver(self.alloc, "session/update", .{ .extension = .model_response_recovery }, params, null);
     }
 
@@ -906,8 +912,8 @@ const AcpContext = struct {
         };
 
         const sent: anyerror!void = sent: {
-            var audience = server.lockAudience(self.session);
-            defer audience.unlock();
+            const audience = self.sink().hold();
+            defer audience.release();
             const delivered = if (owner_meta != null)
                 audience.deliver(self.alloc, "session/update", .none, (with_params orelse without_params).?, null)
             else
@@ -1156,8 +1162,8 @@ const AcpContext = struct {
         const without_params = try self.updateParams(without_result.writer.buffered());
         defer self.alloc.free(without_params);
         {
-            var audience = server.lockAudience(self.session);
-            defer audience.unlock();
+            const audience = self.sink().hold();
+            defer audience.release();
             // A member takes the result when its own `sh.fx/commandResult` setting asks for it.
             try audience.deliver(self.alloc, "session/update", .{ .extension = .command_result }, with_params, without_params);
         }
@@ -1197,8 +1203,8 @@ const AcpContext = struct {
         const without_params = try self.updateParams(without_result.writer.buffered());
         defer self.alloc.free(without_params);
         {
-            var audience = server.lockAudience(self.session);
-            defer audience.unlock();
+            const audience = self.sink().hold();
+            defer audience.release();
             // A member takes the result when its own `sh.fx/commandResult` setting asks for it.
             try audience.deliver(self.alloc, "session/update", .{ .extension = .command_result }, with_params, without_params);
         }
@@ -3464,9 +3470,9 @@ fn publishSteeringReplay(
 ) !void {
     var message_id_storage: acp_types.MessageIdBuffer = undefined;
     const message_id = fx_messages.generateMessageId(&message_id_storage);
-    var audience = server.lockAudience(ctx.session);
-    defer audience.unlock();
-    _ = try server.deliverUserChunk(&audience, ctx.alloc, ctx.session_id, .{ .sender = sender, .message_id = message_id, .content = .{ .steer = .{
+    const audience = ctx.sink().hold();
+    defer audience.release();
+    _ = try audience.deliverUserChunk(ctx.alloc, ctx.session_id, .{ .sender = sender, .message_id = message_id, .content = .{ .steer = .{
         .text = text,
         .request_id = request_id,
         .input_id = input_id,
@@ -5404,12 +5410,12 @@ fn deliverNotice(ctx: *AcpContext, with: ?[]const u8, text: []const u8, fallback
         break :owner main_record.client_notices;
     };
     const operational_id: ?[]const u8 = if (fallback == .operational) ctx.operationalMessageId() else null;
-    var audience = server.lockAudience(ctx.session);
-    defer audience.unlock();
+    const audience = ctx.sink().hold();
+    defer audience.release();
     var fresh: acp_types.MessageIdBuffer = undefined;
     const message_id: ?[]const u8 = if (owner_notices orelse false) null else switch (fallback) {
         .operational => operational_id,
-        .shared => ctx.fallbackMessageId(&fresh, .notices),
+        .shared => ctx.fallbackMessageId(audience, &fresh, .notices),
         .none => null,
     };
     const without: ?[]u8 = if (message_id) |id| ctx.agentTextParams(id, text) catch |err| {
@@ -5422,7 +5428,7 @@ fn deliverNotice(ctx: *AcpContext, with: ?[]const u8, text: []const u8, fallback
     else if (without) |message| message: {
         // No notice shows text that is only whitespace, so only the members
         // that read messages need it.
-        if (!server.someMemberLacks(ctx.session, .notices)) return;
+        if (!audience.lacks(.notices)) return;
         break :message audience.deliver(ctx.alloc, "session/update", .none, message, null);
     } else return;
     sent catch |err| {
@@ -5500,9 +5506,9 @@ pub fn sendSettingsHookNotices(
             continue;
         };
         defer alloc.free(params);
-        var audience = server.lockAudience(session);
-        defer audience.unlock();
-        if (server.someMemberLacks(session, .notices)) {
+        const audience = server.sessionSink(session).hold();
+        defer audience.release();
+        if (audience.lacks(.notices)) {
             debug_trace.logf("hooks", "kept hook notice off ACP: a client has no notices: bytes={d}", .{notice.text.len});
         }
         audience.writeEach(alloc, "session/update", .notices, params, null) catch |err| {
