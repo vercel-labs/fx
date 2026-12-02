@@ -175,10 +175,11 @@ function withTimeout(promise, message, timeoutMs) {
 
 try {
   await runCase("incremental stream", "transport=mock&autorun=say%20hello&chunk-delay=75&model=sdk%2Fchrome-model&mode=code", (result) => {
-    const modelChunks = result.chunks.filter((chunk) => !chunk.startsWith("[context]"));
+    // The page gets only text_delta events, and the SDK already drops the core's marked context notices,
+    // so the chunks are exactly the model's text.
     expect(result.stopReason === "end_turn", `unexpected stop reason ${result.stopReason}`);
-    expect(modelChunks.join("").trimEnd() === "hello world", `unexpected chunks ${JSON.stringify(result.chunks)}`);
-    expect(modelChunks.filter((chunk) => chunk.trim()).length >= 2, "browser stream was buffered");
+    expect(result.chunks.join("").trimEnd() === "hello world", `unexpected chunks ${JSON.stringify(result.chunks)}`);
+    expect(result.chunks.filter((chunk) => chunk.trim()).length >= 2, "browser stream was buffered");
     expect(result.fetchCalls === 1, `expected one prompt fetch, got ${result.fetchCalls}`);
     expect(result.model === "sdk/chrome-model", `unexpected model ${result.model}`);
     expect(JSON.stringify(result.api) === JSON.stringify(["checkpoint", "close", "followUp", "prompt", "resume", "sessionId"]), `unexpected public API ${JSON.stringify(result.api)}`);
