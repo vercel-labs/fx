@@ -23,9 +23,10 @@
 # and the working tree against the rules (ImportRulesTrace.tla).
 #
 # With no argument, check.sh runs the configs, the driver, and the planted
-# bugs. With --ci it runs the configs and the driver, as CI does, and
-# --base <ref> after --ci picks the driver's base commit. Name configs to
-# check only those.
+# bugs. With --ci it runs the configs and the driver, as CI does. --base <ref>,
+# after --ci when both are given, picks the driver's base commit; without it
+# the base is the merge base with origin/main. The baseline is empty, so a base
+# that still has a crossing is rejected. Name configs to check only those.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes, Bun, and
 # Python 3.
@@ -33,6 +34,7 @@
 # Usage:
 #   ./check.sh
 #   ./check.sh import-rules-today
+#   ./check.sh --base HEAD^1
 #   ./check.sh --ci --base HEAD^1
 set -eu
 
@@ -41,10 +43,10 @@ base=""
 if [ "${1:-}" = "--ci" ]; then
     ci=true
     shift
-    if [ "${1:-}" = "--base" ]; then
-        base="${2:?--base needs a commit}"
-        shift 2
-    fi
+fi
+if [ "${1:-}" = "--base" ]; then
+    base="${2:?--base needs a commit}"
+    shift 2
 fi
 
 whole=false
