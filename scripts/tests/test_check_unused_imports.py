@@ -312,16 +312,20 @@ class MainTests(unittest.TestCase):
             b'const @"\\x1b]52;c;aGk=\\x07" = @import("std");\n'
             b'const @"\\u{9b}2J" = @import("std");\n'
             b'const @"\\xff" = @import("std");\n'
+            b'const @"a\\x7fb" = @import("std");\n'
+            b'const @"a\\x01b" = @import("std");\n'
         )
         code, err = self.run_main({"src/a.zig": source, "src/b\x1b[2J.zig": b'const io = @import("io.zig");\n'})
         self.assertEqual(code, 1)
-        for raw in ("\x1b", "\x07", "\x9b", "\udcff"):
+        for raw in ("\x1b", "\x07", "\x9b", "\udcff", "\x7f", "\x01"):
             self.assertNotIn(raw, err)
         for shown in (
             "src/a.zig:1: \\x1b[31mhi\\x1b[0m",
             "src/a.zig:2: \\x1b]52;c;aGk=\\x07",
             "src/a.zig:3: \\x9b2J",
             "src/a.zig:4: \\xff",
+            "src/a.zig:5: a\\x7fb",
+            "src/a.zig:6: a\\x01b",
             "src/b\\x1b[2J.zig:1: io",
         ):
             self.assertIn(shown, err)
