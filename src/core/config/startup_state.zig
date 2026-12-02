@@ -732,8 +732,9 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.permission_mode = loadPermissionMode(settings.permission_mode);
     state.yolo_acknowledged = settings.yolo_acknowledged orelse false;
     state.permission_rules = try types.dupePermissionRuleSet(alloc, settings.permission_rules);
-    state.agent_step_limit = loadAgentStepLimit(state.agent_step_limit, settings.max_agent_steps);
-    state.max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
+    const limits = resolveRunLimits(state.agent_step_limit, settings);
+    state.agent_step_limit = limits.agent_step_limit;
+    state.max_tool_result_bytes = limits.max_tool_result_bytes;
     state.auto_compact_percent = compactor.resolvePercent(settings.auto_compact_percent, io_mod.getenv("FX_AUTO_COMPACT_PERCENT"));
     state.context_limits = config_runtime.resolveContextLimits(settings, &.{});
     state.tool_placement = settings.tool_placement;
@@ -884,6 +885,23 @@ test "loadSavedPermissionMode keeps the FX_PERMISSION_MODE override" {
     });
     defer env.deinit();
     try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, null, home_root));
+}
+
+/// How many model steps a turn may take, and how much of a tool result the
+/// model reads, in a workspace.
+pub const RunLimits = struct {
+    agent_step_limit: usize,
+    max_tool_result_bytes: usize,
+};
+
+/// The limits that the merged settings of one workspace give, over
+/// `default_agent_step_limit`, with `FX_MAX_AGENT_STEPS` on top. Startup and
+/// each `fx acp` session, in the folder its client names, read limits through it.
+pub fn resolveRunLimits(default_agent_step_limit: usize, settings: *const config_runtime.Settings) RunLimits {
+    return .{
+        .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
+        .max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes),
+    };
 }
 
 fn loadAgentStepLimit(fallback: usize, configured: ?usize) usize {

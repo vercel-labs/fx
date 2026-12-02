@@ -19,6 +19,7 @@ const mcp_servers = @import("mcp_servers.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const workspace_binding = @import("workspace_binding.zig");
+const startup_state = @import("../core/config/startup_state.zig");
 const server = @import("server.zig");
 const session_codec = @import("../core/session/session_codec.zig");
 const session_display_metadata = @import("../core/session/session_display_metadata.zig");
@@ -1642,6 +1643,10 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !*
     const client_system_prompt: []u8 = activation.client_system_prompt orelse &.{};
     const workspace_root = if (activation.workspace) |binding| binding.root else state.launch.root;
     const start = server.loadStartingMode(state, state.alloc, workspace_root);
+    const limits: startup_state.RunLimits = if (activation.workspace) |binding| binding.limits else .{
+        .agent_step_limit = state.agent_step_limit,
+        .max_tool_result_bytes = state.max_tool_result_bytes,
+    };
     var tool_identities = try restoredToolIdentities(state.alloc, activation.v2);
     errdefer tool_identities.deinit(state.alloc);
     const session = try server.openSession(state, .{
@@ -1654,8 +1659,8 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !*
         .mode = start.id,
         .workspace_root = &.{},
         .api_key = &.{},
-        .agent_step_limit = state.agent_step_limit,
-        .max_tool_result_bytes = state.max_tool_result_bytes,
+        .agent_step_limit = limits.agent_step_limit,
+        .max_tool_result_bytes = limits.max_tool_result_bytes,
         .fast_mode = activation.fast_mode,
         .ultrafast_mode = activation.ultrafast_mode,
         .effort = activation.effort,
