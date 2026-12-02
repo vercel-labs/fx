@@ -94,7 +94,8 @@
 # driver code in tests/tla/drivers/lib/. The same builds then run libfx's
 # socket driver (tests/tla/drivers/libfx/sockets.ts), which a change to its
 # model (tests/tla/libfx/), the driver, or the rules it checks
-# (src/core/tooling/host_tool_runtime.zig, src/core/tooling/tool_admission.zig)
+# (src/core/tooling/host_tool_runtime.zig, src/core/tooling/tool_admission.zig,
+# src/core/config/startup_state.zig, src/core/hosts/js_host_permission.zig)
 # also starts.
 #
 # All seven run when the change touches build.zig, build.zig.zon,
@@ -308,7 +309,7 @@ while IFS= read -r -d '' path; do
       require_turns "$path: turn event model changed" ;;
     tests/tla/drivers/agent_runtime/turn_events* | tests/tla/drivers/acp/turn_events/* | tests/tla/drivers/lib/*)
       require_turns "$path: turn event driver or its shared code changed" ;;
-    tests/tla/libfx/* | tests/tla/drivers/libfx/* | src/core/tooling/host_tool_runtime.zig | src/core/tooling/tool_admission.zig)
+    tests/tla/libfx/* | tests/tla/drivers/libfx/* | src/core/tooling/host_tool_runtime.zig | src/core/tooling/tool_admission.zig | src/core/config/startup_state.zig | src/core/hosts/js_host_permission.zig)
       require_turns "$path: libfx's socket model, its driver, or the rules it checks changed" ;;
   esac
 done < "$tmp"
