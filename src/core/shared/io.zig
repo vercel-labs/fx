@@ -696,6 +696,9 @@ test "FXC-2689: openAppendNoFollow refuses a FIFO at once and never waits for a 
 }
 
 test "FXC-2689: openAppendNoFollow creates a missing file with mode 0600 and appends to it" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
