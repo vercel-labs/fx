@@ -904,6 +904,28 @@ test "the startup cursor query ends at its deadline when nothing waits" {
     try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
 }
 
+fn testBytesLeft(fd: std.posix.fd_t) usize {
+    var left: usize = 0;
+    var buf: [256]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fd, &buf, buf.len);
+        if (n <= 0) return left;
+        left += @intCast(n);
+    }
+}
+
+test "the startup cursor query reads at most its buffer past its deadline" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    const noise: [100]u8 = @splat('x');
+    try std.testing.expectEqual(@as(isize, noise.len), std.c.write(stdin_pipe[1], &noise, noise.len));
+
+    if (terminal.readCursorPositionUntilDeadline(0)) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expectEqual(@as(usize, noise.len - 64), testBytesLeft(stdin_pipe[0]));
+}
+
 test "inputWaiting and peekInput see the bytes stdin holds without waiting" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
