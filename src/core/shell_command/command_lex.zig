@@ -1,7 +1,7 @@
 const std = @import("std");
 
 /// The shell's blanks and newline. A `\r` is part of a word, as the shell reads it.
-const whitespace = " \t\n";
+pub const whitespace = " \t\n";
 
 pub const LexError = error{
     EmbeddedNul,
@@ -523,7 +523,8 @@ fn check_input(input: []const u8) LexError!void {
     if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidUtf8;
 }
 
-fn is_whitespace(ch: u8) bool {
+/// Whether `ch` is one of the shell's blanks or a newline, which end a word.
+pub fn is_whitespace(ch: u8) bool {
     return std.mem.findScalar(u8, whitespace, ch) != null;
 }
 

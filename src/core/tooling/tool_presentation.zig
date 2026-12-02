@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const command_lex = @import("../shell_command/command_lex.zig");
 const command_policy = @import("command_policy.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
@@ -1505,9 +1506,10 @@ fn projectRunCommandActivitySource(
 fn stripNoopCurrentDirectoryPrefix(command: []const u8) []const u8 {
     const prefix = "cd . &&";
     if (!std.mem.startsWith(u8, command, prefix)) return command;
-    if (command.len == prefix.len or !std.ascii.isWhitespace(command[prefix.len])) return command;
+    // Only the shell's blanks end the `&&`: after `\r`, the next word starts with it.
+    if (command.len == prefix.len or !command_lex.is_whitespace(command[prefix.len])) return command;
 
-    const remainder = std.mem.trimStart(u8, command[prefix.len..], " \t\r\n");
+    const remainder = std.mem.trimStart(u8, command[prefix.len..], command_lex.whitespace);
     return if (remainder.len > 0) remainder else command;
 }
 
@@ -2586,6 +2588,9 @@ test "run command activity hides only a leading no-op current directory prefix" 
         .{ .command = "cd . || pwd", .expected = "cd . || pwd" },
         .{ .command = "printf 'cd . && pwd'", .expected = "printf 'cd . && pwd'" },
         .{ .command = "cd . &&", .expected = "cd . &&" },
+        // `\r` is not a blank to the shell, so the next command's name starts
+        // with it and the prefix stays. The detail shows the `\r` as a space.
+        .{ .command = "cd . &&\rzig build", .expected = "cd . && zig build" },
     };
 
     for (cases) |case| {
