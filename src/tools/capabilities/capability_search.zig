@@ -44,6 +44,7 @@ pub fn search(
 
     const combined = combineProjected(
         ctx.allocator,
+        ctx.scratch_allocator,
         if (skill_result) |*result| result else null,
         mcp_result.model_output,
         output_cap,
@@ -95,11 +96,12 @@ fn searchMcp(
 
 fn combineProjected(
     alloc: Allocator,
+    scratch: Allocator,
     skill_result: ?*const skill_search.SearchResult,
     mcp_output: []const u8,
     max_bytes: usize,
 ) ![]u8 {
-    var mcp_parsed = try std.json.parseFromSlice(std.json.Value, alloc, mcp_output, .{});
+    var mcp_parsed = try std.json.parseFromSlice(std.json.Value, scratch, mcp_output, .{});
     defer mcp_parsed.deinit();
     if (mcp_parsed.value != .object) return error.InvalidCapabilitySearchResult;
     const mcp_tools_value = mcp_parsed.value.object.get("tools") orelse
@@ -214,7 +216,7 @@ test "capability search combines bounded skill and MCP results" {
     const mcp =
         "{\"tools\":[{\"name\":\"mcp_mail_send\",\"server\":\"mail\",\"description\":\"Send email\"}],\"count\":1,\"total_matches\":3,\"more_available\":true,\"next_cursor\":\"c1:m:1:1:1\",\"authentication_required\":{\"server\":\"TOKEN=runtime-auth-secret\",\"message\":\"authenticate\"}}";
     const skill_result = testSkillResult(skills, 1, 2);
-    const output = try combineProjected(alloc, &skill_result, mcp, 4096);
+    const output = try combineProjected(alloc, alloc, &skill_result, mcp, 4096);
     defer alloc.free(output);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output, .{});
@@ -241,7 +243,7 @@ test "capability search combines bounded skill and MCP results" {
 
     try std.testing.expectError(
         error.CapabilitySearchResultLimitTooSmall,
-        combineProjected(alloc, &skill_result, mcp, output.len - 1),
+        combineProjected(alloc, alloc, &skill_result, mcp, output.len - 1),
     );
 }
 
@@ -250,7 +252,7 @@ test "a search that matched nothing keeps the MCP servers it couldn't look in" {
     const mcp =
         \\{"tools":[],"count":0,"total_matches":0,"more_available":false,"next_cursor":null,"unavailable":["MCP server 'linear' needs a login."]}
     ;
-    const output = try combineProjected(alloc, null, mcp, 4096);
+    const output = try combineProjected(alloc, alloc, null, mcp, 4096);
     defer alloc.free(output);
     try std.testing.expectEqualStrings(
         \\{"skills":[],"mcp_tools":[],"counts":{"skills":0,"mcp_tools":0},"total_matches":{"skills":0,"mcp_tools":0},"state":"no_match","mcp_unavailable":["MCP server 'linear' needs a login."]}
@@ -267,11 +269,20 @@ test "capability search combined projection releases every allocation failure" {
             const mcp =
                 "{\"tools\":[{\"name\":\"mcp_mail_send\",\"server\":\"mail\",\"description\":\"Send email\"}],\"count\":1,\"total_matches\":1,\"more_available\":false,\"next_cursor\":null}";
             const skill_result = testSkillResult(skills, 1, 1);
-            const output = try combineProjected(alloc, &skill_result, mcp, 1024);
+            const output = try combineProjected(alloc, alloc, &skill_result, mcp, 1024);
             alloc.free(output);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{});
+}
+
+test "combineProjected parses its MCP output in the scratch allocator and leaves only its output in the turn" {
+    const mcp = "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null,\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const output = try combineProjected(turn.allocator(), std.testing.allocator, null, mcp, 4096);
+    try std.testing.expect(std.mem.find(u8, output, "\"state\":\"no_match\"") != null);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "capability search marks an empty search as terminal" {
@@ -281,7 +292,7 @@ test "capability search marks an empty search as terminal" {
     const mcp =
         "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null}";
     const skill_result = testSkillResult(skills, 0, 0);
-    const output = try combineProjected(alloc, &skill_result, mcp, 4096);
+    const output = try combineProjected(alloc, alloc, &skill_result, mcp, 4096);
     defer alloc.free(output);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output, .{});
