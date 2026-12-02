@@ -12,6 +12,7 @@ const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const command_contract = @import("../core/execution/command_contract.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
+const json_depth = @import("../core/shared/json_depth.zig");
 
 const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
@@ -58,6 +59,12 @@ pub fn writeToolCall(
     if (try acp_types.writeToolCall(w, tool_call_id, name, title, kind, status, raw_input, meta)) {
         debug_trace.logf("acp", "tool call rawInput left out call_id={s} reason=nests deeper than {d} levels", .{ tool_call_id, jsonrpc.max_value_depth });
     }
+}
+
+// The protocol, which imports only std, states std.json.Stringify's nesting
+// limit itself; it must stay the one fx's own JSON checks use.
+comptime {
+    if (jsonrpc.max_value_depth != json_depth.stringify_max_depth) @compileError("jsonrpc.max_value_depth differs from json_depth.stringify_max_depth");
 }
 
 /// The core's command result from its JSON, which uses fx's own snake_case
