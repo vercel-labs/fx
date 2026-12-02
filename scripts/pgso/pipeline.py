@@ -70,7 +70,7 @@ IR_OUTLINER_ROUNDS = 4
 
 # The platform adds the symbols that stay external (`public_api_flags`).
 OUTLINE_CLEANUP_FLAGS = (
-    "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+    "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
 )
 
 # Zig writes raw bitcode. LLVM's own writer, which the IR size passes use,
@@ -94,7 +94,6 @@ BENCHMARK_USE_FLAGS = (
 FX_CODEGEN_FLAGS = (
     "-machine-outliner-reruns=1",
     "-homogeneous-prolog-epilog",
-    "-tail-merge-size=1",
 )
 
 

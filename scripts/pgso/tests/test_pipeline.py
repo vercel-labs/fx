@@ -779,7 +779,7 @@ print('{{}}')""",
         self.assertEqual(("-passes=iroutliner",), IR_OUTLINER_FLAGS)
         self.assertEqual(
             (
-                "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
             ),
             OUTLINE_CLEANUP_FLAGS,
         )
@@ -801,7 +801,6 @@ print('{{}}')""",
             (
                 "-machine-outliner-reruns=1",
                 "-homogeneous-prolog-epilog",
-                "-tail-merge-size=1",
             ),
             FX_CODEGEN_FLAGS,
         )
@@ -880,7 +879,7 @@ print('{{}}')""",
         self.assertEqual(
             (
                 str(self.toolchain.opt),
-                "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
                 "-internalize-public-api-list=main,_mh_execute_header",
                 str(self.paths.outlined_bitcode),
                 "-o",
@@ -1118,7 +1117,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_ir}",
                 "artifact -filetype=obj -O=2 "
-                "-machine-outliner-reruns=1 -homogeneous-prolog-epilog -tail-merge-size=1 "
+                "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
                 "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "
@@ -1620,7 +1619,7 @@ print('_main T ---------------- 0')""",
         rounds = json.loads((self.paths.logs / "outline-rounds-profile-use.json").read_text())
         self.assertEqual({"excluded": [], "rounds": [{"dropped_outputs": [], "excluded": [], "outlined_functions": 0, "round": 1}]}, rounds)
         self.assertIn(
-            "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+            "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
             lines[8],
         )
         self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[8])
