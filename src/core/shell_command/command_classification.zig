@@ -16,9 +16,11 @@ const control_operators = ";&|()";
 
 /// Whether the `&` or `|` at `i` is part of a redirection, as in `>&2`,
 /// `<&0`, `>|out`, or `&>out`, and so ends no command. `before` is the byte
-/// before it when the shell read that byte as an operator, or else 0.
+/// before it when the shell read that byte as an operator, or else 0. Any
+/// other byte, such as the `;` in `>;` or the `(` in `<(`, is no part of one.
 fn inRedirection(input: []const u8, i: usize, before: u8) bool {
     if (input[i] == '|') return before == '>';
+    if (input[i] != '&') return false;
     if (before == '>' or before == '<') return true;
     var next = i + 1;
     while (joinsLines(input, next)) next += 2;
@@ -283,9 +285,11 @@ pub fn next_token(input: []const u8, start: usize) ?Token {
 /// as the shell does, or null when one is never closed or the input ends in
 /// a backslash. The word ends at a blank or at an unquoted control operator
 /// (`control_operators`), but not at the `&` or `|` of a redirection such as
-/// `>&2` or `>|out` (`inRedirection`). `next_token` splits only on whitespace, so for
-/// `CI='x ls' rm` or `X=$(date +%s) rm` it would stop inside the value, and
-/// for `CI=a;rm` it would run past the `;`.
+/// `>&2` or `>|out` (`inRedirection`). It is also null when a `<` or `>` with
+/// no target comes just before a control operator, as in `>;` or `<(`.
+/// `next_token` splits only on whitespace, so for `CI='x ls' rm` or
+/// `X=$(date +%s) rm` it would stop inside the value, and for `CI=a;rm` it
+/// would run past the `;`.
 pub fn word_end(input: []const u8, start: usize) ?usize {
     return shellTextEnd(input, start, .word, 0);
 }
@@ -321,8 +325,15 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
         }
         switch (text) {
-            .word => if (is_whitespace(ch) or
-                (std.mem.findScalar(u8, control_operators, ch) != null and !inRedirection(input, i, last_plain))) return i,
+            .word => {
+                if (is_whitespace(ch)) return i;
+                if (std.mem.findScalar(u8, control_operators, ch) != null and !inRedirection(input, i, last_plain)) {
+                    // A `<` or `>` just before the operator has no target: the
+                    // shell rejects `>;`, and bash reads `<(` as a process
+                    // substitution, which this reader does not follow.
+                    return if (last_plain == '<' or last_plain == '>') null else i;
+                }
+            },
             .double_quote => if (ch == '"') return i + 1,
             .parameter => if (ch == '}') return i + 1,
             .backquote => if (ch == '`') return i + 1,
@@ -855,6 +866,29 @@ test "the & or | of a redirection stays in a skipped word" {
     try std.testing.expectEqualStrings("grep", base_command_token("CI=a>|out grep foo").?);
     // An escaped `>` is a plain byte, so the `&` after it ends the command.
     try std.testing.expectEqualStrings("&rm -rf /tmp/x", analysis_command_tail("CI=a\\>&rm -rf /tmp/x"));
+}
+
+test "a control operator next to a redirection still ends a skipped word" {
+    // Only `&` and `|` join `<` or `>` into one operator, so a `;`, `(`, or
+    // `)` there ends the word as it does anywhere else.
+    for ([_][]const u8{ "CI=a;>out grep foo", "CI=a(>out rm -rf /tmp/x", "CI=a)>out rm -rf /tmp/x" }) |command| {
+        try std.testing.expectEqual(@as(?usize, 4), word_end(command, 0));
+    }
+    // A `<` or `>` just before the operator has no target, so the word has
+    // no end that names the next command.
+    for ([_][]const u8{
+        "CI=a>; rm -rf /tmp/x",
+        "CI=a<; rm -rf /tmp/x",
+        "CI=a>\\\n; rm -rf /tmp/x",
+        "CI=a>( grep foo",
+        "CI=a<(echo x); rm -rf /tmp/x",
+        "CI=a>) grep foo",
+    }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    }
+    // An escaped `>` is a plain byte, so the word ends at the `;`.
+    try std.testing.expectEqual(@as(?usize, 6), word_end("CI=a\\>;rm", 0));
 }
 
 test "the tail after a skipped word with a substitution starts at its operator" {
