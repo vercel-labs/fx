@@ -118,6 +118,23 @@ def listed(path: str) -> str:
     return "".join(shown(char) for char in path)
 
 
+def display(text: str) -> str:
+    """`text` made safe to print to a terminal: a decoded import path and a
+    path from the repository are outside text, so their control bytes and the
+    bytes that are not UTF-8 are written as \\xNN and cannot drive it. This is
+    the rule of `display` in `.fx/skills/zig/scripts/zig_source.py`."""
+    out = []
+    for ch in text:
+        o = ord(ch)
+        if 0xDC80 <= o <= 0xDCFF:
+            out.append(f"\\x{o - 0xDC00:02x}")
+        elif o < 0x20 or 0x7F <= o < 0xA0:
+            out.append(f"\\x{o:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def main(argv: list[str] | None = None) -> int:
     # Every argument is a file name, never an option, so a name such as `-` is
     # read as a file too.
@@ -130,10 +147,10 @@ def main(argv: list[str] | None = None) -> int:
             with open(path, encoding="utf-8", newline="") as file:
                 text = file.read()
         except UnicodeDecodeError:
-            print(f"zig-imports: cannot read {path}: it is not UTF-8", file=sys.stderr)
+            print(f"zig-imports: cannot read {display(path)}: it is not UTF-8", file=sys.stderr)
             return 2
         except OSError as error:
-            print(f"zig-imports: cannot read {path}: {error.strerror}", file=sys.stderr)
+            print(f"zig-imports: cannot read {display(path)}: {display(error.strerror or str(error))}", file=sys.stderr)
             return 2
         for line, target in import_paths(text):
             # A name or a decoded path that is not UTF-8 goes out as its bytes.
