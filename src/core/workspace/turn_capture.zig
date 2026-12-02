@@ -55,6 +55,7 @@
 //! begun after the cancel is recorded as cancelled without running, so a
 //! cancelled turn's end capture is too.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
@@ -960,7 +961,7 @@ const MaintenanceTask = struct {
 const SessionLookup = struct {
     store: *session_adapter.Store,
     arena: Allocator,
-    ids: std.StringHashMapUnmanaged([]const u8) = .empty,
+    ids: collections.StringArrayMap([]const u8) = .empty,
     loaded: bool = false,
     /// Whether this lookup has already listed the catalog a second time for
     /// a key the first listing lacked.
@@ -2171,6 +2172,7 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
             const history = alloc.alloc(types.HistoryTurn, 0) catch return;
             const grants = alloc.alloc(types.PermissionGrant, 0) catch return;
             worker.admitInteractivePrompt(alloc, .{
+                .author = .user,
                 .prompt = alloc.dupe(u8, "follow-up") catch return,
                 .images = &.{},
                 .model = alloc.dupe(u8, "model") catch return,

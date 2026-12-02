@@ -229,7 +229,7 @@ fn imageToolResult(
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     const mime_type = image_data.detectMediaTypeFromBytes(bytes) orelse return null;
     const dimensions = image_data.imageDimensions(bytes);
-    const encoded_len = std.base64.standard.Encoder.calcSize(bytes.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len);
     if (incomplete_read or dimensions == null or encoded_len > image_data.max_encoded_image_bytes or
         dimensions.?.exceeds(image_data.max_single_image_dimension))
     {
@@ -252,7 +252,7 @@ fn imageToolResult(
     text.writer.print("<path>{s}</path>\n<content>image attached ({s}, {d} bytes)</content>", .{ rel, mime_type, file_size }) catch return error.OutOfMemory;
     const encoded = try ctx.allocator.alloc(u8, encoded_len);
     errdefer ctx.allocator.free(encoded);
-    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
     const owned_mime = try ctx.allocator.dupe(u8, mime_type);
     errdefer ctx.allocator.free(owned_mime);
     const images = try ctx.allocator.alloc(core_types.ToolImage, 1);

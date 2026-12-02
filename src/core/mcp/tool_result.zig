@@ -2,6 +2,8 @@ const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_result_cut_marker = @import("../shared/tool_result_cut_marker.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -21,7 +23,8 @@ pub const ExtractOptions = struct {
     max_tool_result_bytes: usize,
     protocol: tools_feature.Protocol,
     output_schema_json: ?[]const u8 = null,
-    view: tool_mcp_runtime.ResultView = .as_sent,
+    /// The model, unless a caller names `.as_sent` for every content item as the server sent it.
+    view: tool_mcp_runtime.ResultView = .model,
 };
 
 /// Parses an MCP response into the bounded, sanitized model result.
@@ -133,7 +136,7 @@ pub fn commandData(alloc: Allocator, options: CommandDataOptions) !tool_mcp_runt
 
 /// The answer as the `result` object the model's envelope holds: its
 /// content, its structured content when it has one, and its error flag.
-fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMemory, InvalidEnvelope }!std.json.Value {
+fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMemory, InvalidEnvelope, NestingTooDeep }!std.json.Value {
     var result: std.json.ObjectMap = .empty;
     try result.put(scratch, "content", try parseAnswerJson(scratch, options.content_json));
     if (options.structured_json) |structured| try result.put(scratch, "structuredContent", try parseAnswerJson(scratch, structured));
@@ -143,11 +146,30 @@ fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMe
 
 /// Numbers stay as the server wrote them, and a string that needs no
 /// unescaping stays in `json`.
-fn parseAnswerJson(scratch: Allocator, json: []const u8) error{ OutOfMemory, InvalidEnvelope }!std.json.Value {
+fn parseAnswerJson(scratch: Allocator, json: []const u8) error{ OutOfMemory, InvalidEnvelope, NestingTooDeep }!std.json.Value {
+    // The result object wraps this value, so one level less keeps the whole result within the server limit
+    // that `checkCallResult` applies after the parse.
+    if (json_depth.exceedsDepth(json, server_json_depth.max_server_json_depth - 1)) {
+        server_json_depth.traceRefused(.result);
+        return error.NestingTooDeep;
+    }
     return std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidEnvelope,
     };
+}
+
+test "fx mcp call's answer content past the server limit is refused before it parses, and content at the limit reaches the parse" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    const at = text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    if (parseAnswerJson(failing.allocator(), past)) |_| return error.TestUnexpectedResult else |err| {
+        try std.testing.expectEqualStrings("NestingTooDeep", @errorName(err));
+    }
+    try std.testing.expect(!failing.has_induced_failure);
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseAnswerJson(reached.allocator(), at));
 }
 
 /// The data `commandData` gives, in memory the caller owns.
@@ -746,8 +768,9 @@ fn serialize_cut(
 
 /// The longest start of `text`, ending in the cut marker, whose truncated
 /// envelope fits `max_tool_result_bytes`, or the marker alone when none does.
-/// Each try is measured and dropped, so the search holds one try at a time.
-/// The text lives in `arena`.
+/// Each try is measured from the slices it would join, so the search builds
+/// and traces only the text it returns (test "the cut of an answer over the
+/// cap writes one trace line, not one per try"). The text lives in `arena`.
 fn fitted_text(
     arena: Allocator,
     server_name: []const u8,
@@ -761,16 +784,14 @@ fn fitted_text(
         .{ server_name, tool_name, original_bytes, max_tool_result_bytes },
     );
     const truncation_source = if (text.len == 0) marker else text;
-    var tries = std.heap.ArenaAllocator.init(arena);
-    defer tries.deinit();
     var low: usize = 0;
     var high: usize = @min(truncation_source.len + marker.len, max_tool_result_bytes);
     var best_bytes: ?usize = null;
     while (low <= high) {
-        _ = tries.reset(.retain_capacity);
         const mid = low + (high - low) / 2;
-        const inner = try truncated_text(tries.allocator(), truncation_source, mid, marker, tool_name);
-        if (truncated_envelope_length(server_name, tool_name, inner, original_bytes, max_tool_result_bytes) <= max_tool_result_bytes) {
+        const parts = tool_result_limits.truncatedParts(truncation_source, mid, marker);
+        const pieces: []const []const u8 = if (parts.cut) &.{ parts.kept, marker } else &.{parts.kept};
+        if (truncated_envelope_length(server_name, tool_name, pieces, original_bytes, max_tool_result_bytes) <= max_tool_result_bytes) {
             best_bytes = mid;
             low = mid + 1;
         } else {
@@ -779,13 +800,9 @@ fn fitted_text(
         }
     }
     const fitting_bytes = best_bytes orelse return marker;
-    return truncated_text(arena, truncation_source, fitting_bytes, marker, tool_name);
-}
-
-fn truncated_text(arena: Allocator, text: []const u8, max_bytes: usize, marker: []const u8, tool_name: []const u8) ![]const u8 {
     return tool_result_limits.truncateText(arena, .{
-        .text = text,
-        .max_bytes = max_bytes,
+        .text = truncation_source,
+        .max_bytes = fitting_bytes,
         .marker = marker,
         .trace_scope = "mcp",
         .trace_label = tool_name,
@@ -805,9 +822,9 @@ fn write_envelope(
     result: std.json.Value,
 ) !void {
     try writer.writeAll("{\"server\":");
-    try std.json.Stringify.value(server_name, .{}, writer);
+    try text_utils.writeJsonCompact(server_name, writer);
     try writer.writeAll(",\"tool\":");
-    try std.json.Stringify.value(tool_name, .{}, writer);
+    try text_utils.writeJsonCompact(tool_name, writer);
     try writer.writeAll(",\"result\":");
     try writeJsonProjection(alloc, writer, result, false);
     try writer.writeByte('}');
@@ -823,14 +840,14 @@ fn writeJsonProjection(
     comptime mask_strings: bool,
 ) !void {
     switch (value) {
-        .null, .bool, .integer, .float, .number_string => try std.json.Stringify.value(value, .{}, writer),
+        .null, .bool, .integer, .float, .number_string => try text_utils.writeJsonCompact(value, writer),
         .string => |text| {
             const sanitized = try text_utils.sanitizeModelText(alloc, text);
             const projected = if (mask_strings)
                 try text_utils.maskSecrets(alloc, sanitized)
             else
                 sanitized;
-            try std.json.Stringify.value(projected, .{}, writer);
+            try text_utils.writeJsonCompact(projected, writer);
         },
         .array => |array| {
             try writer.writeByte('[');
@@ -846,7 +863,7 @@ fn writeJsonProjection(
             var index: usize = 0;
             while (it.next()) |entry| : (index += 1) {
                 if (index > 0) try writer.writeByte(',');
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 try writeJsonProjection(alloc, writer, entry.value_ptr.*, mask_strings);
             }
@@ -909,34 +926,36 @@ fn build_truncated_envelope(
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try write_truncated_envelope(&out.writer, server_name, tool_name, text, original_bytes, cap_bytes);
+    try write_truncated_envelope(&out.writer, server_name, tool_name, &.{text}, original_bytes, cap_bytes);
     return try out.toOwnedSlice();
 }
 
-/// The length of `build_truncated_envelope`'s envelope, counted without keeping it.
-fn truncated_envelope_length(server_name: []const u8, tool_name: []const u8, text: []const u8, original_bytes: usize, cap_bytes: usize) usize {
+/// The length of `build_truncated_envelope`'s envelope of the text the
+/// pieces join, counted without joining or keeping it.
+fn truncated_envelope_length(server_name: []const u8, tool_name: []const u8, text_pieces: []const []const u8, original_bytes: usize, cap_bytes: usize) usize {
     var buffer: [256]u8 = undefined;
     var counter: std.Io.Writer.Discarding = .init(&buffer);
     // A discarding writer never fails.
-    write_truncated_envelope(&counter.writer, server_name, tool_name, text, original_bytes, cap_bytes) catch unreachable;
+    write_truncated_envelope(&counter.writer, server_name, tool_name, text_pieces, original_bytes, cap_bytes) catch unreachable;
     return @intCast(counter.fullCount());
 }
 
+/// Writes the envelope of the text that `text_pieces` join, as one JSON string.
 fn write_truncated_envelope(
     writer: *std.Io.Writer,
     server_name: []const u8,
     tool_name: []const u8,
-    text: []const u8,
+    text_pieces: []const []const u8,
     original_bytes: usize,
     cap_bytes: usize,
 ) std.Io.Writer.Error!void {
     try writer.writeAll("{\"server\":");
-    try std.json.Stringify.value(server_name, .{}, writer);
+    try text_utils.writeJsonCompact(server_name, writer);
     try writer.writeAll(",\"tool\":");
-    try std.json.Stringify.value(tool_name, .{}, writer);
-    try writer.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.Stringify.value(text, .{}, writer);
-    try writer.writeAll("}],\"truncated\":true,\"original_bytes\":");
+    try text_utils.writeJsonCompact(tool_name, writer);
+    try writer.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"");
+    for (text_pieces) |piece| try std.json.Stringify.encodeJsonStringChars(piece, .{}, writer);
+    try writer.writeAll("\"}],\"truncated\":true,\"original_bytes\":");
     try writer.print("{d}", .{original_bytes});
     try writer.writeAll(",\"cap_bytes\":");
     try writer.print("{d}", .{cap_bytes});
@@ -950,6 +969,7 @@ fn extract_legacy(alloc: Allocator, response: []const u8) !tool_mcp_runtime.Call
         .response = response,
         .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
         .protocol = .legacy,
+        .view = .as_sent,
     });
 }
 
@@ -1085,6 +1105,21 @@ test "a text copy goes when the result without it fits the cap whole" {
     );
 }
 
+test "a response extracted with no view named gets the model's envelope, without the text copy of its structured content" {
+    const alloc = std.testing.allocator;
+    var unnamed = try extract(alloc, .{
+        .server_name = "server",
+        .tool_name = "mcp__server__tool",
+        .response = structured_copy_response,
+        .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
+        .protocol = .legacy,
+    });
+    defer unnamed.deinit(alloc);
+    var for_model = try extract_for_model(alloc, structured_copy_response);
+    defer for_model.deinit(alloc);
+    try std.testing.expectEqualStrings(for_model.model_output, unnamed.model_output);
+}
+
 test "a structured result the cap would cut keeps its text copy, as a command's view does" {
     const alloc = std.testing.allocator;
     var as_sent = try extract(alloc, .{
@@ -1093,6 +1128,7 @@ test "a structured result the cap would cut keeps its text copy, as a command's 
         .response = structured_copy_response,
         .max_tool_result_bytes = 384,
         .protocol = .legacy,
+        .view = .as_sent,
     });
     defer as_sent.deinit(alloc);
     var for_model = try extract_for_model_capped(alloc, 384, structured_copy_response);
@@ -1123,6 +1159,7 @@ test "a cut result names its whole length whichever items are copies" {
             .response = response,
             .max_tool_result_bytes = 384,
             .protocol = .legacy,
+            .view = .as_sent,
         });
         defer as_sent.deinit(alloc);
         var for_model = try extract_for_model_capped(alloc, 384, response);
@@ -1254,6 +1291,7 @@ fn expect_kept_at_a_command_views_cost(response: []const u8) !void {
         .response = response,
         .max_tool_result_bytes = small_cap_bytes,
         .protocol = .legacy,
+        .view = .as_sent,
     });
     defer as_sent.deinit(alloc);
     var for_model = try extract_for_model_capped(alloc, small_cap_bytes, response);
@@ -1485,6 +1523,7 @@ test "modern tool results validate result type and retain typed error data" {
         .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid tool arguments\",\"data\":{\"field\":\"path\"}}}",
         .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
         .protocol = .modern,
+        .view = .as_sent,
     });
     defer rendered.deinit(alloc);
     try std.testing.expectEqual(
@@ -1503,6 +1542,7 @@ test "modern tool results validate result type and retain typed error data" {
         .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}",
         .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
         .protocol = .modern,
+        .view = .as_sent,
     });
     defer missing.deinit(alloc);
     try std.testing.expectEqual(tool_mcp_runtime.CallStatus.success, missing.status);
@@ -1518,6 +1558,7 @@ test "a -32042 answer reaches the model as a protocol error, as the host hands i
         .response = "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32042,\"message\":\"URL elicitation required\"}}",
         .max_tool_result_bytes = 64 * 1024,
         .protocol = .modern,
+        .view = .model,
     });
     defer result.deinit(alloc);
     try std.testing.expectEqual(tool_mcp_runtime.CallStatus.protocol_failure, result.status);
@@ -1553,6 +1594,7 @@ test "large tool results stay valid, bounded, and verbatim" {
         .response = response,
         .max_tool_result_bytes = 1024,
         .protocol = .legacy,
+        .view = .as_sent,
     });
     defer result.deinit(alloc);
 
@@ -2042,6 +2084,10 @@ test "an invalid-params cause keeps its laws on fuzzed messages" {
     });
 }
 
+test "every saved input of the mcp_invalid_params_cause fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_invalid_params_cause);
+}
+
 /// The fuzz target's smallest cap: room for the envelope and marker of a cut result.
 const fuzz_min_cap_bytes = 1024;
 /// A cap no fuzzed response reaches, for the whole envelope of a result.
@@ -2153,6 +2199,10 @@ test "the model's view of a tool result stays within its cap and drops only text
     });
 }
 
+test "every saved input of the mcp_model_view fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_model_view);
+}
+
 /// The first slice is a text. The second picks the cap, from its first two
 /// bytes, and from its third whether the answer has the text as a text item,
 /// what structured content it has, and whether it is an error.
@@ -2209,7 +2259,7 @@ fn fuzz_envelope_data(arena: Allocator, envelope: []const u8) ![]const u8 {
             return out.written();
         }
         if (structured != .null) {
-            try std.json.Stringify.value(structured, .{}, &out.writer);
+            try text_utils.writeJsonCompact(structured, &out.writer);
             try out.writer.writeByte('\n');
             return out.written();
         }
@@ -2219,9 +2269,39 @@ fn fuzz_envelope_data(arena: Allocator, envelope: []const u8) ![]const u8 {
         if (item_text == .string) try writeTextLine(&out.writer, item_text.string);
     }
     if (out.written().len > 0) return out.written();
-    try std.json.Stringify.value(result, .{}, &out.writer);
+    try text_utils.writeJsonCompact(result, &out.writer);
     try out.writer.writeByte('\n');
     return out.written();
+}
+
+test "the cut of an answer over the cap writes one trace line, not one per try" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cut.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+
+    const cap_bytes = 64 * 1024;
+    const text = try alloc.alloc(u8, cap_bytes + 4096);
+    defer alloc.free(text);
+    @memset(text, 'p');
+    const content = try alloc.print("[{{\"type\":\"text\",\"text\":\"{s}\"}}]", .{text});
+    defer alloc.free(content);
+    const data = try commandData(alloc, .{ .server_name = "srv", .tool_name = "mcp_srv_tool", .content_json = content, .structured_json = null, .is_error = false, .max_bytes = cap_bytes });
+    defer alloc.free(data.model_output);
+    try std.testing.expect(std.mem.endsWith(u8, data.model_output, "cap is 65536 bytes]\n"));
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(1, std.mem.count(u8, trace, "model-facing tool result truncated"));
 }
 
 test "a command's data is the data of the envelope that holds every content item, within its cap, on fuzzed answers" {
@@ -2242,4 +2322,8 @@ test "a command's data is the data of the envelope that holds every content item
             text_utils.repeat("q", 2000),
         }) ++ @import("fuzz_corpus").mcp_command_data.*),
     });
+}
+
+test "every saved input of the mcp_command_data fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_command_data);
 }

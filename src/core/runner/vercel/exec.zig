@@ -645,6 +645,10 @@ test "a command stream line parses or is refused, and a parsed line has a known 
     });
 }
 
+test "every saved input of the vercel_exec_line fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_exec_line);
+}
+
 /// The wait answer (V7 to V8) read as the bytes of the whole answer: its exit code, or none while it runs.
 fn fuzzWaitAnswer(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

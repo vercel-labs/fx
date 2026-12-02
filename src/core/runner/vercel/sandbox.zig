@@ -4,6 +4,8 @@
 //! imports `vercel.zig`, not this file.
 
 const std = @import("std");
+const collections = @import("../../shared/collections.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const testing = std.testing;
@@ -908,7 +910,7 @@ pub const CommandBody = struct {
 /// Encodes one JSON value. Allocation failure is the only error the encoder has.
 fn encodeJson(alloc: Allocator, value: anytype) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -938,7 +940,7 @@ pub const FileRecord = struct {
     sha256: []const u8,
 };
 
-pub const FileMap = std.array_hash_map.String(FileRecord);
+pub const FileMap = collections.StringArrayMap(FileRecord);
 
 /// One file a bring-back recorded, or one file under a bring-back root at run start (V9).
 pub const BringBackFile = struct {
@@ -1242,30 +1244,30 @@ fn writeManifestJson(w: *std.Io.Writer, manifest: *const Manifest) !void {
     try w.writeAll("{");
     if (manifest.generation) |generation| {
         try w.writeAll("\"generation\":");
-        try std.json.Stringify.value(generation, .{}, w);
+        try text_utils.writeJsonCompact(generation, w);
         try w.writeAll(",");
     }
     try w.writeAll("\"pending_back\":");
-    try std.json.Stringify.value(manifest.pending_back, .{}, w);
+    try text_utils.writeJsonCompact(manifest.pending_back, w);
     try w.writeAll(",\"spent_stamps\":");
-    try std.json.Stringify.value(manifest.spent_stamps, .{}, w);
+    try text_utils.writeJsonCompact(manifest.spent_stamps, w);
     try w.writeAll(",\"files\":");
     try writeRecords(w, &manifest.files);
     try w.writeAll(",\"brought\":");
     try writeRecords(w, &manifest.brought);
     try w.writeAll(",\"skipped\":");
-    try std.json.Stringify.value(manifest.skipped, .{}, w);
+    try text_utils.writeJsonCompact(manifest.skipped, w);
     if (manifest.excludes) |hex| {
         try w.writeAll(",\"excludes\":");
-        try std.json.Stringify.value(hex, .{}, w);
+        try text_utils.writeJsonCompact(hex, w);
     }
     if (manifest.bring_back_roots) |hex| {
         try w.writeAll(",\"bring_back_roots\":");
-        try std.json.Stringify.value(hex, .{}, w);
+        try text_utils.writeJsonCompact(hex, w);
     }
     if (manifest.pending_sha) |hex| {
         try w.writeAll(",\"pending_sha\":");
-        try std.json.Stringify.value(hex, .{}, w);
+        try text_utils.writeJsonCompact(hex, w);
     }
     try w.writeAll("}");
 }
@@ -1277,9 +1279,9 @@ fn writeRecords(w: *std.Io.Writer, files: *const FileMap) !void {
     while (entries.next()) |entry| {
         if (!first) try w.writeAll(",");
         first = false;
-        try std.json.Stringify.value(entry.key_ptr.*, .{}, w);
+        try text_utils.writeJsonCompact(entry.key_ptr.*, w);
         try w.print(":{{\"size\":{d},\"mtime_ns\":{d},\"sha256\":", .{ entry.value_ptr.size, entry.value_ptr.mtime_ns });
-        try std.json.Stringify.value(entry.value_ptr.sha256, .{}, w);
+        try text_utils.writeJsonCompact(entry.value_ptr.sha256, w);
         try w.writeAll("}");
     }
     try w.writeAll("}");
@@ -2564,6 +2566,10 @@ test "a sandbox answer parses or is refused, and a parsed size and session id ar
     try std.testing.fuzz({}, fuzzSandboxAnswer, .{
         .corpus = &@import("fuzz_corpus").vercel_sandbox_answer.*,
     });
+}
+
+test "every saved input of the vercel_sandbox_answer fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_sandbox_answer);
 }
 
 test "sandbox.json, manifest.json, the journal and a pending record parse or are refused, and a parsed one writes back to the same records, on fuzzed bytes" {

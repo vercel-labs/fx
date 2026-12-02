@@ -1,9 +1,9 @@
 const std = @import("std");
+const text_utils = @import("../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permissions = @import("../../permissions/permissions.zig");
-const shell_snapshot = @import("../../terminal/shell_snapshot.zig");
 const types = @import("../../shared/types.zig");
 const pathing = @import("../../workspace/pathing.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -927,7 +927,7 @@ fn dynamicToolReviewSchema(
         if (!std.mem.eql(u8, tool.name, name)) continue;
         var input: std.Io.Writer.Allocating = .init(arena);
         defer input.deinit();
-        std.json.Stringify.value(tool.input_schema, .{}, &input.writer) catch |err| switch (err) {
+        text_utils.writeJsonCompact(tool.input_schema, &input.writer) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
         };
         const schema_json = @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written()) catch |err| switch (err) {
@@ -1223,11 +1223,8 @@ pub fn toolCallValidationTexts(
     call: ToolCall,
 ) !runtime_tool_contracts.ToolCallValidationTexts {
     if (call.provider_result != null) return .{ .result = .{ .valid = .{} } };
-    if (hooks.validate_tool_call_texts) |validate_texts| {
-        return validate_texts(hooks.ctx, arena, call);
-    }
-    const validate = hooks.validate_tool_call orelse return .{ .result = .{ .valid = .{} } };
-    return .{ .result = try validate(hooks.ctx, arena, call) };
+    const validate_texts = hooks.validate_tool_call_texts orelse return .{ .result = .{ .valid = .{} } };
+    return validate_texts(hooks.ctx, arena, call);
 }
 
 pub fn toolAvailabilityFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {

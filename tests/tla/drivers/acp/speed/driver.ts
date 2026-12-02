@@ -137,11 +137,16 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
   );
 
   const acpLog: object[] = [];
-  const gatewayLog: object[] = [];
+  const gatewayLog: Array<{ n: number; lane: string; model: string | null }> = [];
+  // Each request a prompt sends must name the model the session shows.
+  const modelMismatches: string[] = [];
   let completions: string[] = [];
   const gateway = helpers.startDynamicFakeGateway((body: string) => {
     completions.push(body);
-    gatewayLog.push({ n: gatewayLog.length + 1, lane: laneOf(body), model: (() => { try { return JSON.parse(body).model; } catch { return null; } })() });
+    // fx names the model in the ai-language-model-id header; the body has no
+    // model field. The gateway records each request before it calls this.
+    const model = gateway.requests.at(-1)?.headers.get("ai-language-model-id") ?? null;
+    gatewayLog.push({ n: gatewayLog.length + 1, lane: laneOf(body), model });
     return helpers.fakeGatewayFinalText(`reply ${gatewayLog.length}`);
   }, { models: () => CATALOG });
 
@@ -209,7 +214,14 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
           break;
         case "prompt": {
           completions = [];
+          const shownModel = observations.findLast((observation) => observation.hasView)?.view.model ?? null;
+          const firstRequest = gatewayLog.length;
           const response = await acp.call("session/prompt", { sessionId, prompt: [{ type: "text", text: "speed check" }] });
+          for (const entry of gatewayLog.slice(firstRequest)) {
+            if (entry.model !== shownModel) {
+              modelMismatches.push(`step ${observations.length}: request ${entry.n} named ${entry.model ?? "no model"}, the session shows ${shownModel}`);
+            }
+          }
           const ok = !response.error && response.result?.stopReason === "end_turn";
           const lanes = completions.map(laneOf);
           const speed = !ok ? "none" : lanes.length === 1 ? lanes[0]! : `requests:${lanes.join(",") || "0"}`;
@@ -246,7 +258,8 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
   writeFileSync(join(dir, "acp.jsonl"), acpLog.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   writeFileSync(join(dir, "gateway.jsonl"), gatewayLog.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
   writeJson(join(dir, "processes.json"), processes);
-  return { observations, processes, error };
+  writeJson(join(dir, "model-mismatches.json"), modelMismatches);
+  return { observations, processes, error, modelMismatches };
 }
 
 // ---------------------------------------------------------------- controls --
@@ -330,9 +343,13 @@ async function main() {
     const run = await runPlan(plan, worktree, helpers, dir);
     const processFailed = run.processes.some((proc) => proc.exit !== 0);
     const checked = run.error ? null : await validate(run.observations, dir, TRACE_CATALOG);
-    const verdict = run.error ? "RUN_ERROR" : processFailed ? "PROCESS_ERROR" : checked!.verdict;
-    results.push({ name: plan.name, verdict, steps: run.observations.length, error: run.error, firstDivergence: checked?.firstDivergence ?? null, processes: run.processes.map((proc) => proc.exit) });
-    const where = checked?.firstDivergence ? ` first divergence at step ${checked.firstDivergence.step}: ${JSON.stringify(checked.firstDivergence.observation)}` : "";
+    // A request that names another model than the session shows fails the run,
+    // even when the lanes it sent conform to the spec.
+    const verdict = run.error ? "RUN_ERROR" : processFailed ? "PROCESS_ERROR" : run.modelMismatches.length > 0 ? "MODEL_MISMATCH" : checked!.verdict;
+    results.push({ name: plan.name, verdict, steps: run.observations.length, error: run.error, firstDivergence: checked?.firstDivergence ?? null, modelMismatches: run.modelMismatches, processes: run.processes.map((proc) => proc.exit) });
+    const where = verdict === "MODEL_MISMATCH"
+      ? ` ${run.modelMismatches[0]}`
+      : checked?.firstDivergence ? ` first divergence at step ${checked.firstDivergence.step}: ${JSON.stringify(checked.firstDivergence.observation)}` : "";
     console.log(`${plan.name}: ${verdict} (${run.observations.length} steps)${run.error ? ` ${run.error}` : where}`);
   }
 

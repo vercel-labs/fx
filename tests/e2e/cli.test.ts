@@ -769,20 +769,30 @@ describe("cli: output errors", () => {
 });
 
 describe("cli: closed output pipe", () => {
-  // The reader exits at once, and the short sleep lets it go before fx
-  // writes, as `| head` leaves a pipe once it has read enough.
+  // stdout is a pipe whose read end is closed before fx starts, as `| head`
+  // leaves a pipe once it has read enough, so fx's first write always fails.
+  // The runner prints fx's exit status as a shell does: 128 plus the signal
+  // when a signal ended it.
+  const readerGoneRunner = [
+    "import os, subprocess, sys",
+    "r, w = os.pipe()",
+    "os.close(r)",
+    "p = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=w)",
+    "os.close(w)",
+    "print(128 - p.returncode if p.returncode < 0 else p.returncode)",
+  ].join("\n");
+
   async function runWithReaderGone(args: string[], env: Record<string, string | undefined>, cwd?: string) {
-    const statusPath = join(env.HOME!, "fx.status");
-    const proc = Bun.spawn(["sh", "-c", '(sleep 0.2; "$0" "$@"; echo $? > "$FX_STATUS_PATH") | true', FX_BIN, ...args], {
+    const proc = Bun.spawn(["python3", "-c", readerGoneRunner, FX_BIN, ...args], {
       cwd,
       stdin: "ignore",
-      stdout: "ignore",
+      stdout: "pipe",
       stderr: "pipe",
-      env: { ...env, FX_STATUS_PATH: statusPath },
+      env,
     });
-    const stderr = await new Response(proc.stderr).text();
-    await proc.exited;
-    return { status: Number(readFileSync(statusPath, "utf8").trim()), stderr };
+    const [status, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    expect(await proc.exited).toBe(0);
+    return { status: Number(status.trim()), stderr };
   }
 
   test(
@@ -1936,6 +1946,7 @@ describe("cli: status", () => {
         expect(schema.$id).toBe("https://fx.sh/schemas/settings.json");
         expect(schema.additionalProperties).toBe(false);
         expect(schema.properties.fast_mode).toEqual({ description: "Use faster inference when the model supports it", type: "boolean" });
+        expect(schema.properties.provider.description).toBe("The service for model requests: gateway, google, codex, grok, or a name under providers");
         expect(schema.properties.permission_mode.enum).toEqual(["ask", "auto", "full-access", "yolo"]);
         expect(schema.properties.auto_compact_percent).toMatchObject({ type: "integer", minimum: 10, maximum: 80 });
         expect(schema.properties.statusLine).toBeUndefined();
@@ -4324,6 +4335,17 @@ describe("cli: logout", () => {
 
 describe("cli: setup", () => {
   test(
+    "fx --provider with a bad name lists the built-in providers, Google second",
+    async () => {
+      const r = await runFx(["--provider", "bad!", "ask", "hi"], { env: { ...NO_GATEWAY_AUTH } });
+      expect(r.code).toBe(2);
+      expect(r.stdout).toBe("");
+      expect(r.stderr.split("\n")[0]).toBe("fx: --provider accepts gateway, google, codex, grok, or a configured provider name");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx setup is removed: it exits 2 and names fx login vercel --api-key",
     async () => {
       const r = await runFx(["setup", "--anything"], {
@@ -6279,7 +6301,7 @@ describe("cli: credits", () => {
         expect(models()[2]).toBe("deepseek/deepseek-v4.1-flash");
         expect(saved()).toEqual(["no_pass"]);
         await ask([], "NO_PASS_ASK");
-        expect(models()[3]).toBe("spacexai/grok-4.7");
+        expect(models()[3]).toBe("google/gemini-4-neon");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
@@ -6506,7 +6528,7 @@ describe("cli: credits", () => {
         // A run that saves its session waits for the check, which says the
         // team has no Token Pass, and saves that.
         await ask([], "SAVING_ASK");
-        expect(models()).toEqual(["spacexai/grok-4.7"]);
+        expect(models()).toEqual(["google/gemini-4-neon"]);
         expect(Object.values(JSON.parse(readFileSync(savedPath, "utf8")).teams)).toEqual(["no_pass"]);
         const savedBytes = readFileSync(savedPath);
         const before = snapshotTree(home);
@@ -10521,7 +10543,9 @@ describe("cli: ask stream events", () => {
         const exitCode = await proc.exited;
         expect(exitCode).toBe(143);
         expect(proc.signalCode).toBe("SIGTERM");
-        expect(readFileSync(tracePath, "utf8")).toContain("stream result dropped reason=interrupted exit=143");
+        // SIGTERM closes fx: the closer saves the turn and ends fx by the signal
+        // (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
+        expect(readFileSync(tracePath, "utf8")).toContain("event=closing signal=15");
       } finally {
         proc.kill("SIGKILL");
         gateway.stop();
@@ -10651,7 +10675,7 @@ describe("cli: ask stream events", () => {
             [
               "sh",
               "-c",
-              '("$0" "$@" 2>"$FX_ERR_PATH"; echo $? > "$FX_STATUS_PATH") | (head -n 1 > "$FX_HEAD_OUT"; touch "$FX_HEAD_DONE")',
+              '("$0" "$@" 2>"$FX_ERR_PATH"; echo $? > "$FX_STATUS_PATH") | (head -n 1 > "$FX_HEAD_OUT"; exec <&-; touch "$FX_HEAD_DONE")',
               FX_BIN,
               "ask",
               "--stream-events",

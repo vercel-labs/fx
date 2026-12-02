@@ -88,10 +88,6 @@ pub const Config = struct {
     /// prompt is intentionally excluded.
     root_user_messages: []const []const u8 = &.{},
     root_user_evidence_complete: bool = false,
-    /// True only for a real external user prompt appended to a resumed
-    /// persistent child. Internal assistant-authored delegations leave this
-    /// false.
-    current_prompt_is_root_authority: bool = false,
     enforce_response_language: bool = true,
     tool_result_dir: ?[]const u8 = null,
     session_child_capability: ?*session_child_store.SessionChildCapability = null,

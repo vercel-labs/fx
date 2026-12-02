@@ -13,7 +13,6 @@
 //   compactAfterCollapsedResize, footerTopRowForExtra
 
 const std = @import("std");
-const builtin = @import("builtin");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
@@ -22,7 +21,6 @@ const command_output_content = @import("../../core/tooling/command_output_conten
 const render_engine = @import("../render_engine.zig");
 const source_preparation = @import("source_preparation.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
-const transcript_writer = @import("writer.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 

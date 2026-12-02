@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const builtin = @import("builtin");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -9,7 +10,6 @@ const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const tool_files = @import("../../core/workspace/tool_files.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -380,10 +380,10 @@ fn globArgsJson(alloc: Allocator, pattern: []const u8, maybe_path: ?[]const u8) 
     defer out.deinit();
 
     try out.writer.writeAll("{\"pattern\":");
-    try std.json.Stringify.value(pattern, .{}, &out.writer);
+    try text_utils.writeJsonCompact(pattern, &out.writer);
     if (maybe_path) |path| {
         try out.writer.writeAll(",\"path\":");
-        try std.json.Stringify.value(path, .{}, &out.writer);
+        try text_utils.writeJsonCompact(path, &out.writer);
     }
     try out.writer.writeByte('}');
     return try out.toOwnedSlice();

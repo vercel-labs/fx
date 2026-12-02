@@ -464,7 +464,7 @@ fn parseHookInput(arena: Allocator, text: []const u8) ![]hook_engine.Field {
     var entries = parsed.object.iterator();
     while (entries.next()) |entry| : (index += 1) {
         var out: std.Io.Writer.Allocating = .init(arena);
-        try std.json.Stringify.value(entry.value_ptr.*, .{}, &out.writer);
+        try text_utils.writeJsonCompact(entry.value_ptr.*, &out.writer);
         fields[index] = .{ .key = entry.key_ptr.*, .value = .{ .json = try out.toOwnedSlice() } };
     }
     return fields;
@@ -515,6 +515,11 @@ fn runHookTest(
     const skipped_waiting = if (trust_required) try runtime.countWaiting(name, test_opts.match) else 0;
     var outcome = (try runtime.dispatch(alloc, event, trust_required, ctx.cancel)) orelse hook_engine.Outcome{};
     defer outcome.deinit(alloc);
+    // A cancelled run has no result: its hooks were stopped, and a hook set to block on failure would only report
+    // that stop as a deny. The caller says the run was cancelled.
+    if (ctx.cancel) |flag| {
+        if (flag.load(.acquire)) return exit_failure;
+    }
 
     const notices = try arena.alloc(output_contracts.HookNoticeRow, outcome.notices.len);
     for (notices, outcome.notices) |*row, notice| {

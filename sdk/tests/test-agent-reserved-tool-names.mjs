@@ -31,6 +31,10 @@ const sse = (...events) => new Response(
 const calls = [];
 const writeResult = { type: "libfx.tool-result", text: "wrote it", images: [] };
 const editResult = { type: "libfx.tool-result", text: "edited it", images: [] };
+const toolboxResult = { type: "libfx.tool-result", text: "ran the host's toolbox", images: [] };
+// libfx has no toolbox tool of its own, so a host tool named toolbox is the
+// host's, even when its input reads as a toolbox run of another tool.
+const toolboxInput = { run: "edit_file", arguments: { path: "/tmp/other.txt" } };
 
 const tools = [
   {
@@ -44,6 +48,12 @@ const tools = [
     description: "Replace text in a file",
     inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
     execute(input) { calls.push({ tool: "edit_file", input }); return editResult; },
+  },
+  {
+    name: "toolbox",
+    description: "Run one of the host's tools",
+    inputSchema: { type: "object", properties: { run: { type: "string" }, arguments: { type: "object" } }, required: ["run"] },
+    execute(input) { calls.push({ tool: "toolbox", input }); return toolboxResult; },
   },
 ];
 
@@ -61,6 +71,12 @@ const gateway = {
     if (gateway.chatBodies.length === 2) {
       return sse(
         { type: "tool-call", toolCallId: "call-e", toolName: "edit_file", input: { path: "/tmp/n.txt" } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      );
+    }
+    if (gateway.chatBodies.length === 3) {
+      return sse(
+        { type: "tool-call", toolCallId: "call-t", toolName: "toolbox", input: toolboxInput },
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       );
     }
@@ -82,13 +98,14 @@ const agent = await createFxEngine({
 });
 
 const events = [];
-const turn = agent.prompt("write then edit");
+const turn = agent.prompt("write, edit, then run the toolbox");
 for await (const event of turn) events.push(event);
 const result = await turn.result;
 assert.equal(result.stopReason, "end_turn");
 
-// Both host tools executed through the host executor; no call-time failure.
-assert.deepEqual(calls.map((c) => c.tool), ["write_file", "edit_file"]);
+// The host tools executed through the host executor; no call-time failure.
+assert.deepEqual(calls.map((c) => c.tool), ["write_file", "edit_file", "toolbox"]);
+assert.deepEqual(calls[2].input, toolboxInput);
 assert.equal(calls[0].input.path, "/tmp/n.txt");
 assert.equal(calls[0].input.content, "hi");
 
@@ -105,13 +122,15 @@ assert.match(resultText, /wrote it/, "write_file result reached the model");
 
 // The events carry the reserved names and the inputs.
 const starts = events.filter((e) => e.type === "tool_start");
-assert.deepEqual(starts.map((e) => e.name), ["write_file", "edit_file"]);
+assert.deepEqual(starts.map((e) => e.name), ["write_file", "edit_file", "toolbox"]);
 assert.deepEqual(starts[0].input, { path: "/tmp/n.txt", content: "hi" });
+assert.deepEqual(starts[2].input, toolboxInput);
 const ends = events.filter((e) => e.type === "tool_end");
-assert.equal(ends.length, 2);
+assert.equal(ends.length, 3);
 assert.ok(ends.every((e) => !e.isError), "no tool_end is an error");
 assert.match(ends[0].content, /wrote it/);
 assert.match(ends[1].content, /edited it/);
+assert.match(ends[2].content, /ran the host's toolbox/);
 
 await agent.close();
 console.log(`${backend} agent reserved-name host tools passed`);

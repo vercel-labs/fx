@@ -10,11 +10,12 @@ import { expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, binary, shellQuote, targetHelpers, testEnvironment } from "../lib/context";
+import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { inspectRuntime, requireAccepted, type Model, type RuntimeEvidence } from "./bridge";
 
 const { TmuxSession, startDynamicFakeGateway, fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, FAKE_GATEWAY_MODEL, tmuxAvailable } =
   await targetHelpers();
+const { firstCompleteJsonlLine, parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 const TIMEOUT = 20_000;
 
 type Reply = (body: string) => Response | Promise<Response>;
@@ -68,7 +69,10 @@ function fixture(label: string) {
       return readdirSync(sessionsRoot).filter(id => !id.startsWith(".") && existsSync(join(sessionsRoot, id, "log.jsonl"))).sort();
     },
     log(id: string): any[] {
-      return readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+      return parseCompleteJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
+    },
+    firstLine(id: string): any {
+      return firstCompleteJsonlLine(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
     },
     /// TLC's verdict on the run: `ids` (default every saved session) under
     /// `models`, against this run's sessions and wiring trace.
@@ -245,7 +249,7 @@ scenario("/fork while a subagent works asks about it, stops its work, and passes
   await app.session.sendText("Answer now.");
   await app.session.waitForText("STEERED", TIMEOUT);
   await app.session.waitForStableComposer(TIMEOUT);
-  const [source] = f.sessions().filter(id => f.log(id)[0].role === "root");
+  const [source] = f.sessions().filter(id => f.firstLine(id)?.role === "root");
   await fork(app, 0, false);
   await app.session.waitForText("stopped 1 running subagent task", TIMEOUT);
   await f.quit(app);

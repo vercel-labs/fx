@@ -7,6 +7,7 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 
 const trust_file_name = "hooks-trust.json";
 const max_file_bytes = 1024 * 1024;
@@ -15,7 +16,7 @@ pub const max_entries = 4096;
 const temp_attempts = 32;
 /// The mode of the trust file, its temp file, its lock file, and the run log: only the owner
 /// reads or writes them.
-pub const private_file_mode = 0o600;
+const private_file_mode = 0o600;
 /// The mode bits that let the group or others write a file. A trust file that has any of them
 /// is refused, and a profile hook file that has any of them is ignored, because someone else
 /// could change what runs or what is trusted.
@@ -549,7 +550,7 @@ pub fn namedFiles(
         try appendOwned(alloc, &result, named.path);
     }
 
-    std.mem.sort([]u8, result.items, {}, lessThanPath);
+    sort_utils.sort([]u8, result.items, {}, sort_utils.lessThanOwnedBytes);
 
     var kept: usize = 0;
     for (result.items) |item| {
@@ -1127,7 +1128,7 @@ test "a trust file that is a FIFO is refused at once, without waiting for a writ
     const file_path_z = try alloc.dupeSentinel(u8, file_path, 0);
     defer alloc.free(file_path_z);
     // No writer ever opens the FIFO, so a plain open of it would never return.
-    if (mkfifo(file_path_z.ptr, 0o600) != 0) return error.MkfifoFailed;
+    try testing_fifo.makeFifo(file_path_z.ptr);
 
     try std.testing.expectError(error.TrustFileNotRegular, load(alloc, file_path));
 }
@@ -1693,7 +1694,7 @@ test "FXC-2627: a regular lock file is created, taken, and released for the next
     second.release();
 }
 
-test "FXC-2627: a FIFO lock file fails the lock at once, and the lock never waits on a writer" {
+test "FXC-2627: a FIFO lock file fails the lock at once, and the lock open never waits for a reader" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1775,9 +1776,6 @@ test "a temp name that already exists is skipped, never written" {
     try std.testing.expectEqualStrings("keep me", text);
 }
 
-/// Test-only: `std.posix` in this Zig has no `mkfifo`, so the test calls libc, as `test_signal.zig` does.
-extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-
 test "a hook whose named file is a FIFO hashes at once, and differs from a regular file" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -1791,7 +1789,7 @@ test "a hook whose named file is a FIFO hashes at once, and differs from a regul
     const script_z = try alloc.dupeSentinel(u8, script, 0);
     defer alloc.free(script_z);
     // Nothing ever opens the FIFO for writing, so an open that waits for a writer never returns.
-    if (mkfifo(script_z.ptr, 0o600) != 0) return error.MkfifoFailed;
+    try testing_fifo.makeFifo(script_z.ptr);
 
     const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./scripts/pipe\"}]}]}}";
     var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });

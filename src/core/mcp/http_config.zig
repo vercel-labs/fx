@@ -33,7 +33,7 @@ pub fn validateEndpoint(url: []const u8) EndpointError!void {
     try validateEndpointParts(url);
     // `std.Uri.parse` takes some bracketed hosts that are no IPv6 literal; they come last, so a URL that was refused
     // for another reason keeps that reason.
-    if (url_authority.bracketedAuthorityIsBad(url)) return error.InvalidEndpoint;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return error.InvalidEndpoint;
 }
 
 fn validateEndpointParts(url: []const u8) EndpointError!void {
@@ -75,7 +75,7 @@ pub fn validateOAuthResource(url: []const u8) error{InvalidOAuthResource}!void {
 /// `client_id`, and the authorization server fetches it.
 pub fn validateClientMetadataUrl(url: []const u8) error{InvalidClientMetadataUrl}!void {
     if (url_authority.hasSpaceOrControl(url)) return error.InvalidClientMetadataUrl;
-    if (url_authority.bracketedAuthorityIsBad(url)) return error.InvalidClientMetadataUrl;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return error.InvalidClientMetadataUrl;
     const uri = std.Uri.parse(url) catch return error.InvalidClientMetadataUrl;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") or uri.host == null or
         uri.user != null or uri.password != null or uri.fragment != null)
@@ -273,10 +273,12 @@ test "an endpoint, an OAuth resource and a client metadata URL refuse a brackete
     // `std.Uri.parse` takes each of these but the last two: it finds the last `]` and the last `:`, and reads `http://[::1]evil.test:8080/mcp`
     // as host `[::1]` and port 8080. It refuses the last two itself, an empty port and one past 65535.
     const refused = [_][]const u8{
-        "https://[]/mcp",                 "https://[]:443/mcp", "https://[::1]:foo]/mcp",
-        "https://[::1]::1]/mcp",          "https://[::1]]/mcp", "https://[::1]:80]/mcp",
-        "http://[::1]evil.test:8080/mcp", "https://[]:80/mcp",  "https://[::1]]:80/mcp",
-        "https://[::1]evil.test/mcp",     "https://[::1]:/mcp", "https://[::1]:65536/mcp",
+        "https://[]/mcp",                 "https://[]:443/mcp",    "https://[::1]:foo]/mcp",
+        "https://[::1]::1]/mcp",          "https://[::1]]/mcp",    "https://[::1]:80]/mcp",
+        "http://[::1]evil.test:8080/mcp", "https://[]:80/mcp",     "https://[::1]]:80/mcp",
+        "https://[::1]evil.test/mcp",     "https://[::1]:/mcp",    "https://[::1]:65536/mcp",
+        "https://[::1]:+80/mcp",          "https://[::1]:8_0/mcp", "https://example.test:+80/mcp",
+        "https://example.test:8_0/mcp",
     };
     for (refused) |url| {
         std.testing.expectError(error.InvalidEndpoint, validateEndpoint(url)) catch |err| {
@@ -288,8 +290,8 @@ test "an endpoint, an OAuth resource and a client metadata URL refuse a brackete
     for ([_][]const u8{ "https://[]/client.json", "https://[::1]:foo]/client.json", "https://[::1]evil.test/client.json", "https://[::1]::1]/client.json" }) |url| {
         try std.testing.expectError(error.InvalidClientMetadataUrl, validateClientMetadataUrl(url));
     }
-    // A bracketed host with a port that `std.Uri` and `parseInt` read stays as it was.
-    for ([_][]const u8{ "https://[::1]/mcp", "https://[fe80::1]:443/mcp", "http://[::1]:8080/mcp", "http://[::1]/mcp", "https://[::1]:+80/mcp" }) |url| {
+    // A bracketed host with a port of digits that fit stays as it was; a sign or a separator is no port.
+    for ([_][]const u8{ "https://[::1]/mcp", "https://[fe80::1]:443/mcp", "http://[::1]:8080/mcp", "http://[::1]/mcp" }) |url| {
         try validateEndpoint(url);
         try validateOAuthResource(url);
     }

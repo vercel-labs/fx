@@ -80,7 +80,7 @@ pub fn writeCappedDescriptionJsonString(
 ) !void {
     const capped_description = try cappedDescriptionAlloc(alloc, text);
     defer alloc.free(capped_description);
-    try std.json.Stringify.value(capped_description, .{}, writer);
+    try text_utils.writeJsonCompact(capped_description, writer);
 }
 
 /// Opens the gateway's flattened function-tool envelope, up to the
@@ -91,9 +91,9 @@ fn writeFunctionSchemaOpen(
     description: []const u8,
 ) !void {
     try writer.writeAll("{\"type\":\"function\",\"name\":");
-    try std.json.Stringify.value(name, .{}, writer);
+    try text_utils.writeJsonCompact(name, writer);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(description, .{}, writer);
+    try text_utils.writeJsonCompact(description, writer);
     try writer.writeAll(",\"inputSchema\":");
 }
 
@@ -171,7 +171,7 @@ fn writeDescribedObjectSchema(
     try writer.writeAll("{\"type\":\"object\",\"properties\":{");
     for (schema.properties, 0..) |property, index| {
         if (index > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(property.name, .{}, writer);
+        try text_utils.writeJsonCompact(property.name, writer);
         try writer.writeByte(':');
         try writePropertySchema(alloc, writer, property);
     }
@@ -186,7 +186,7 @@ fn writeDescribedObjectSchema(
         try writer.writeAll(",\"required\":[");
         for (schema.required, 0..) |name, index| {
             if (index > 0) try writer.writeByte(',');
-            try std.json.Stringify.value(name, .{}, writer);
+            try text_utils.writeJsonCompact(name, writer);
         }
         try writer.writeByte(']');
     }
@@ -219,14 +219,14 @@ fn writePropertySchema(
         }
     }
     try writer.writeAll("{\"type\":");
-    try std.json.Stringify.value(@tagName(property.json_type), .{}, writer);
+    try text_utils.writeJsonCompact(@tagName(property.json_type), writer);
     if (property.shape) |shape| {
         switch (shape.*) {
             .enum_values => |values| {
                 try writer.writeAll(",\"enum\":[");
                 for (values, 0..) |value, index| {
                     if (index > 0) try writer.writeByte(',');
-                    try std.json.Stringify.value(value, .{}, writer);
+                    try text_utils.writeJsonCompact(value, writer);
                 }
                 try writer.writeByte(']');
             },
@@ -245,12 +245,12 @@ fn writePropertySchema(
         switch (shape.*) {
             .array_values => |values| {
                 try writer.writeAll(",\"items\":{\"type\":");
-                try std.json.Stringify.value(@tagName(values.json_type), .{}, writer);
+                try text_utils.writeJsonCompact(@tagName(values.json_type), writer);
                 if (values.enum_values.len > 0) {
                     try writer.writeAll(",\"enum\":[");
                     for (values.enum_values, 0..) |value, index| {
                         if (index > 0) try writer.writeByte(',');
-                        try std.json.Stringify.value(value, .{}, writer);
+                        try text_utils.writeJsonCompact(value, writer);
                     }
                     try writer.writeByte(']');
                 }

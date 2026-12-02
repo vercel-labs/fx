@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const managed_execution = @import("../core/execution/managed_execution.zig");
@@ -44,8 +45,6 @@ const mcp_host = @import("../core/mcp_host/host.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
 const session_codec = @import("../core/session/session_codec.zig");
-const session_log = @import("../core/session/session_log.zig");
-const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
 const session_runtime = @import("../core/session/session.zig");
@@ -358,6 +357,8 @@ pub const ServerState = struct {
     cfg: Config,
     writer: jsonrpc.Writer,
     initialized: bool = false,
+    /// The refused `FX_GATEWAY_BASE_URL` warning, owned here, until the first session shows it.
+    gateway_base_url_warning: ?[]u8 = null,
     /// Selects fx's terminal or embedded base prompt for this connection.
     terminal_ui: bool = true,
     client_fs_read: bool = false,
@@ -460,6 +461,8 @@ pub const ServerState = struct {
 
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
+        if (self.gateway_base_url_warning) |text| self.alloc.free(text);
+        self.gateway_base_url_warning = null;
         // Terminals end with this process. Ending them first also releases
         // an active prompt waiting on one.
         if (self.cfg.allowsNativeTools()) self.terminal_client.closeOwnedTerminals();
@@ -1748,7 +1751,7 @@ fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
     var params: std.Io.Writer.Allocating = .init(state.alloc);
     defer params.deinit();
     params.writer.writeAll("{\"elicitationId\":") catch return;
-    std.json.Stringify.value(id, .{}, &params.writer) catch return;
+    text_utils.writeJsonCompact(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
     state.writer.writeNotification(
         state.alloc,
@@ -3222,8 +3225,10 @@ fn parseInitializeRequest(
     allow_libfx: bool,
 ) !InitializeRequest {
     const raw = params orelse return error.InvalidInitializeParams;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return error.InvalidInitializeParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidInitializeParams,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidInitializeParams;
 
@@ -3873,6 +3878,13 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         );
     }
     for (startup.config_diagnostics) |diagnostic| {
+        if (diagnostic.cause == .refused_gateway_base_url) {
+            if (diagnostic.message) |text| {
+                const copy = try state.alloc.dupe(u8, text);
+                if (state.gateway_base_url_warning) |old| state.alloc.free(old);
+                state.gateway_base_url_warning = copy;
+            }
+        }
         if (diagnostic.recovery_path != null) {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s} recovery_available=true", .{
                 @tagName(diagnostic.layer),
@@ -5849,6 +5861,19 @@ test "ACP initialize request validation requires a uint16 protocol version" {
             parseInitializeRequest(alloc, case.params, false),
         );
     }
+}
+
+test "FXC-2206: ACP initialize params return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
+    try std.testing.expectError(
+        error.OutOfMemory,
+        parseInitializeRequest(once.allocator(), "{\"protocolVersion\":1}", false),
+    );
+    try std.testing.expect(once.induced);
+    try std.testing.expectError(
+        error.InvalidInitializeParams,
+        parseInitializeRequest(std.testing.allocator, "{", false),
+    );
 }
 
 test "ACP initialize reads session.notices as advertised only for an object" {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
@@ -12,6 +13,7 @@ const image_data = @import("image_data.zig");
 const image_route = @import("image_route.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 const png_downscale = @import("png_downscale.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const types = @import("../shared/types.zig");
@@ -465,7 +467,7 @@ pub fn openVisionRegularFile(canonical_path: []const u8) !VisionRegularFile {
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = std.posix.openat(cwd.handle, canonical_path, flags, 0) catch |err| switch (err) {
+    const fd = io_mod.openat(cwd.handle, canonical_path, flags, 0) catch |err| switch (err) {
         error.NoDevice, error.SymLinkLoop, error.NotDir => return error.NotRegularFile,
         else => return err,
     };
@@ -815,7 +817,7 @@ const SnapshotFileReader = struct {
 /// Cached header dimensions of immutable snapshots, keyed by snapshot digest.
 /// File size is checked again on each request. Keys are owned by the allocator
 /// passed alongside the cache.
-pub const AttachmentDimensionCache = std.StringHashMapUnmanaged(?image_data.Dimensions);
+pub const AttachmentDimensionCache = collections.StringArrayMap(?image_data.Dimensions);
 
 /// Pixel size of an attachment, or null when it cannot be read. Unreadable
 /// snapshots are reported where the request loads them.
@@ -1088,7 +1090,7 @@ pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types
 fn writeSavedImageNote(writer: *std.Io.Writer, image: types.ImageAttachment, path: []const u8) std.Io.Writer.Error!void {
     // Quoted, because a home folder can hold spaces or brackets.
     try writer.print("[Image #{d} ({s}) is saved at ", .{ image.id, image.media_type });
-    try std.json.Stringify.value(path, .{}, writer);
+    try text_utils.writeJsonCompact(path, writer);
     try writer.writeAll(".]");
 }
 
@@ -1223,6 +1225,10 @@ test "image placeholders in a message to a subagent keep their laws on fuzzed te
             "[Image #99999999999999999999] \xe2\x80\xae[Image #2]\x00",
         }) ++ @import("fuzz_corpus").subagent_image_names.*),
     });
+}
+
+test "every saved input of the subagent_image_names fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_image_names);
 }
 
 test "image placeholders keep their laws on seeded random text" {
@@ -1441,10 +1447,7 @@ fn openSnapshotFileNoFollow(path: []const u8) !std.Io.File {
         }) catch |err| return unsafeSnapshotPathError(err);
     }
 
-    var name_buf: [std.Io.Dir.max_name_bytes + 1]u8 = undefined;
     if (name.len > std.Io.Dir.max_name_bytes) return error.NameTooLong;
-    @memcpy(name_buf[0..name.len], name);
-    name_buf[name.len] = 0;
 
     // Nonblocking open prevents a FIFO at the snapshot path from hanging until a writer opens it.
     var flags: std.posix.O = .{
@@ -1456,7 +1459,7 @@ fn openSnapshotFileNoFollow(path: []const u8) !std.Io.File {
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = std.posix.openat(parent.handle, name_buf[0..name.len :0], flags, 0) catch |err| switch (err) {
+    const fd = io_mod.openat(parent.handle, name, flags, 0) catch |err| switch (err) {
         error.NoDevice => return error.NotRegularFile,
         else => return unsafeSnapshotPathError(err),
     };
@@ -2177,7 +2180,7 @@ pub fn writeVerifiedImageFilePartJsonWithBudget(
     while (offset < snapshot.bytes.len) {
         try budget.check();
         const end = @min(offset + 3 * 1024, snapshot.bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, snapshot.bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, snapshot.bytes[offset..end]);
         offset = end;
     }
 
@@ -4188,6 +4191,29 @@ test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses 
     }
 }
 
+test "a Unix socket at an image path is NotRegularFile for the Vision and snapshot opens" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const sys = std.posix.system;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rc = sys.socket(sys.AF.UNIX, sys.SOCK.STREAM, 0);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+    const sock: std.posix.fd_t = @intCast(rc);
+    defer _ = sys.close(sock);
+    // Bound by a path relative to the working folder, which fits macOS's 104-byte socket name. The
+    // absolute path opened below names the same file.
+    var addr: sys.sockaddr.un = .{ .path = @splat(0) };
+    _ = try std.mem.print(addr.path[0 .. addr.path.len - 1], ".zig-cache/tmp/{s}/image.sock", .{&tmp.sub_path});
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(sys.bind(sock, @ptrCast(&addr), @sizeOf(sys.sockaddr.un))));
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const socket_path = try std.Io.Dir.path.join(alloc, &.{ root, "image.sock" });
+    defer alloc.free(socket_path);
+    try std.testing.expectError(error.NotRegularFile, openVisionRegularFile(socket_path));
+    try std.testing.expectError(error.NotRegularFile, openSnapshotFileNoFollow(socket_path));
+}
+
 test "capture keeps the original PNG even above the absolute pixel limit" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4744,9 +4770,9 @@ test "native serialization keeps verified bytes after same-inode mutation" {
     try writer.interface.flush();
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, original);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, original);
     var unexpected_buf: [128]u8 = undefined;
-    const unexpected = std.base64.standard.Encoder.encode(&unexpected_buf, replacement);
+    const unexpected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&unexpected_buf, replacement);
     try std.testing.expect(writer.mutated);
     try std.testing.expect(!writer.mutation_failed);
     try std.testing.expect(std.mem.find(u8, writer.written(), expected) != null);
@@ -4860,7 +4886,7 @@ test "writeImageFilePartJson preserves attached bytes after source replacement" 
     try writeImageFilePartJson(alloc, &out.writer, attachment);
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, png_a);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, png_a);
     try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "aW1hZ2UtYg==") == null);
 }
@@ -4937,7 +4963,7 @@ test "writeImageFilePartJson preserves attached bytes after source deletion" {
     try writeImageFilePartJson(alloc, &out.writer, attachment);
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, png);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, png);
     try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
 }
 
@@ -5303,7 +5329,7 @@ const ChildClock = struct {
 fn childPid(pid_path: []const u8) ?std.posix.pid_t {
     var buf: [32]u8 = undefined;
     const text = std.Io.Dir.cwd().readFile(std.testing.io, pid_path, &buf) catch return null;
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10) catch null;
+    return testing_pid.parse(text) catch null;
 }
 
 fn processAlive(pid: std.posix.pid_t) bool {

@@ -119,6 +119,8 @@ async function runScenario(name) {
   const emptyComposer = (text) => text.split("\n").some((line) => /^[ \t]*(?:┃|❯|>)[ \t]*$/.test(line));
   const records = new Map();
   const requests = [];
+  const headerMismatches = [];
+  let checkedPostHeaders = 0;
   let revision = 0, commits = 0, summaries = 0, ordinary = 0;
   let phase = "seed", hold;
   let active;
@@ -143,6 +145,19 @@ async function runScenario(name) {
   const fetch = async (_url, init = {}) => {
     if ((init.method ?? "GET") === "GET") {
       return Response.json({ data: [{ id: "fixture/test-model", type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+    }
+    checkedPostHeaders++;
+    const expectedSessionId = records.size === 1 ? [...records.keys()][0] : null;
+    const sentSessionId = init.headers?.get("x-session-id") ?? null;
+    const sentAffinity = init.headers?.get("x-session-affinity") ?? null;
+    if (expectedSessionId === null || sentSessionId !== expectedSessionId || sentAffinity !== expectedSessionId) {
+      headerMismatches.push({
+        phase,
+        request: checkedPostHeaders,
+        expected: expectedSessionId,
+        sessionId: sentSessionId,
+        affinity: sentAffinity,
+      });
     }
     const body = JSON.parse(typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body));
     requests.push(body);
@@ -323,6 +338,8 @@ async function runScenario(name) {
       await stop();
       assert.equal(summaries, 1);
       assert.equal(ordinary, seedTurns);
+      assert.deepEqual(headerMismatches, [], `${name}: session header mismatch`);
+      assert.equal(checkedPostHeaders, seedTurns + 1, `${name}: checked POST headers`);
       console.log(`term compaction ${name} passed`);
       return;
     }
@@ -353,6 +370,8 @@ async function runScenario(name) {
     // The line is not saved, so the reopened session does not show it.
     await silentTranscript();
     await stop();
+    assert.deepEqual(headerMismatches, [], `${name}: session header mismatch`);
+    assert.equal(checkedPostHeaders, seedTurns + 3, `${name}: checked POST headers`);
     console.log(`term compaction ${name} passed`);
   } finally {
     if (active) {

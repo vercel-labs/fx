@@ -17,8 +17,6 @@ const build_checkpoint = @import("render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("render_engine/transcript_blocks.zig");
 const command_output_runtime = @import("transcript/command_output_runtime.zig");
 const tool_group_projection = @import("transcript/tool_group_projection.zig");
-const user_message_card = @import("assistant/user_message_card.zig");
-const ui_render = @import("render.zig");
 const types = @import("../core/shared/types.zig");
 const vt_emulator = @import("../core/terminal/engine.zig");
 
@@ -1237,6 +1235,69 @@ test "full projection shows a call's arguments once it starts, not while it stre
     const once_started = try paintProjectionRowsForTest(alloc, &started, 80);
     defer alloc.free(once_started);
     try std.testing.expect(std.mem.find(u8, once_started, "query: STREAMED_QUERY") != null);
+}
+
+test "full projection names a web search by its words and shows its whole query in its query row, though core's status cuts it" {
+    const alloc = std.testing.allocator;
+    const query = "github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecrawl, camoufox)";
+    // Core cuts a query at 120 characters (`tool_presentation.formatWebSearchActionDetail`).
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .bytes = @constCast("● Searched " ++ query[0..117] ++ "...\n"),
+        .class = .tool_status,
+    } }};
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, "exa_search"),
+        .activity_kind = .read,
+        .arguments_json = try alloc.dupe(u8, "{\"query\":\"" ++ query ++ "\",\"num_results\":8,\"include_domains\":[\"github.com\"]}"),
+        .outcome = .completed,
+    }};
+    defer details[0].deinit(alloc);
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
+    defer projection.deinit(alloc);
+    const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
+    defer alloc.free(painted);
+    errdefer std.debug.print("painted:\n{s}\n", .{painted});
+
+    // The heading names the site and the words, uncut; the query row keeps
+    // the query as the model sent it, so Ctrl+O shows it whole.
+    try std.testing.expect(std.mem.find(u8, painted, "Searched GitHub for free open source tool fetch") != null);
+    try std.testing.expect(std.mem.find(u8, painted, "query: github free open source tool fetch") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, painted, "camoufox)"));
+    try std.testing.expect(std.mem.find(u8, painted, "...") == null);
+    // The other arguments keep their rows.
+    try std.testing.expect(std.mem.find(u8, painted, "num_results: 8") != null);
+    try std.testing.expect(std.mem.find(u8, painted, "include_domains: [\"github.com\"]") != null);
+}
+
+test "full projection shows a short web search's query in its query row, since its heading names only the search's words" {
+    const alloc = std.testing.allocator;
+    // Core's status holds the whole query, but Ctrl+O's heading drops the
+    // site's word from it, so only the query row shows the query.
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .bytes = @constCast("● Searched github zig tls client\n"),
+        .class = .tool_status,
+    } }};
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, "exa_search"),
+        .activity_kind = .read,
+        .arguments_json = try alloc.dupe(u8, "{\"query\":\"github zig tls client\",\"include_domains\":[\"github.com\"]}"),
+        .outcome = .completed,
+    }};
+    defer details[0].deinit(alloc);
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
+    defer projection.deinit(alloc);
+    const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
+    defer alloc.free(painted);
+    errdefer std.debug.print("painted:\n{s}\n", .{painted});
+
+    try std.testing.expect(std.mem.find(u8, painted, "Searched GitHub for zig tls client") != null);
+    try std.testing.expect(std.mem.find(u8, painted, "query: github zig tls client") != null);
 }
 
 test "stored result projection streams terminal-safe head middle and tail pages" {
@@ -7062,30 +7123,41 @@ fn containsIgnoringSgr(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Whether the tool's Ctrl+O line already shows `value`, so an argument row
-/// would only repeat it. The line shows only the status's first line, so
-/// later lines never count. It wraps rather than clips, and shows a command
-/// the status cut short in full from its record
-/// (`tool_group_projection.reprojectTruncatedCommandPhrase`). A value counts
-/// only as a whole token (`containsIgnoringSgr`).
-fn argumentVisibleInToolHeading(
+/// The heading Ctrl+O draws for `detail`'s call: the first line of its
+/// expanded line (`tool_group_projection.formatExpandedChild`), which wraps
+/// rather than clips, names a web search by its words, and shows a command
+/// the status cut short in full from its record. In `alloc`; null for a
+/// call with no status line.
+fn expandedToolHeading(
+    alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
+    detail: *const ToolDetailRecord,
+) !?[]u8 {
+    for (entries) |entry| {
+        if (entry.id() != detail.entry_id) continue;
+        switch (entry) {
+            .raw_bytes => |raw| if (raw.class != .tool_status) return null,
+            else => return null,
+        }
+        return try tool_group_projection.formatExpandedChild(alloc, entry, detail);
+    }
+    return null;
+}
+
+/// Whether the call's Ctrl+O `heading` (`expandedToolHeading`) already shows
+/// `value` whole, so an argument row would only repeat it. Only the
+/// heading's first line counts, and a value counts only as a whole token
+/// (`containsIgnoringSgr`).
+fn argumentVisibleInToolHeading(
+    heading: ?[]const u8,
     detail: *const ToolDetailRecord,
     value: []const u8,
 ) bool {
     if (value.len == 0) return false;
     if (detail.command_display) |command| if (std.mem.eql(u8, command, value)) return true;
-    for (entries) |entry| {
-        if (entry.id() != detail.entry_id) continue;
-        const raw = switch (entry) {
-            .raw_bytes => |candidate| candidate,
-            else => return false,
-        };
-        if (raw.class != .tool_status) return false;
-        const heading_end = std.mem.findAny(u8, raw.bytes, "\r\n") orelse raw.bytes.len;
-        return containsIgnoringSgr(raw.bytes[0..heading_end], value);
-    }
-    return false;
+    const text = heading orelse return false;
+    const heading_end = std.mem.findAny(u8, text, "\r\n") orelse text.len;
+    return containsIgnoringSgr(text[0..heading_end], value);
 }
 
 fn appendFullSemanticArguments(
@@ -7123,7 +7195,7 @@ fn appendFullSemanticArguments(
             var fallback: std.Io.Writer.Allocating = .init(alloc);
             defer fallback.deinit();
             try fallback.writer.writeAll("arguments: ");
-            try std.json.Stringify.value(parsed.value, .{}, &fallback.writer);
+            try text_utils.writeJsonCompact(parsed.value, &fallback.writer);
             try appendTerminalSafeToolOutputInterruptible(
                 writer,
                 alloc,
@@ -7136,6 +7208,8 @@ fn appendFullSemanticArguments(
         },
     };
 
+    const heading = try expandedToolHeading(alloc, entries, detail);
+    defer if (heading) |text| alloc.free(text);
     var appended = false;
     var iterator = object.iterator();
     while (iterator.next()) |entry| {
@@ -7144,14 +7218,14 @@ fn appendFullSemanticArguments(
             std.mem.eql(u8, entry.key_ptr.*, "action") and
             value == .string and
             std.mem.eql(u8, value.string, "exec")) continue;
-        if (value == .string and argumentVisibleInToolHeading(entries, detail, value.string)) continue;
+        if (value == .string and argumentVisibleInToolHeading(heading, detail, value.string)) continue;
 
         var line: std.Io.Writer.Allocating = .init(alloc);
         defer line.deinit();
         try line.writer.print("{s}: ", .{entry.key_ptr.*});
         switch (value) {
             .string => |text| try line.writer.writeAll(text),
-            else => try std.json.Stringify.value(value, .{}, &line.writer),
+            else => try text_utils.writeJsonCompact(value, &line.writer),
         }
         try appendTerminalSafeToolOutputInterruptible(
             writer,

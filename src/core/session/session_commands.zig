@@ -1,5 +1,4 @@
 const std = @import("std");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
@@ -20,7 +19,6 @@ const model_cache_runtime = @import("../app/model_cache_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -181,6 +179,7 @@ fn postCommitResolutionError(
             .reserved_provider_id,
             .mod_provider_problem,
             .unsupported_proxy,
+            .refused_gateway_base_url,
             => {},
         }
     }
@@ -1241,12 +1240,30 @@ pub fn Commands(comptime App: type) type {
             fast_mode: bool,
             ultrafast_mode: bool,
         ) !void {
+            return selectModelFromPickerFrom(app, agent, model, model_capabilities.resolveForApp(App, app, model), effort, fast_mode, ultrafast_mode);
+        }
+
+        /// `selectModelFromPicker` for a model whose capabilities `picked` the caller already read.
+        pub fn selectModelFromPickerFrom(
+            app: *App,
+            agent: *AppAgent,
+            model: []const u8,
+            picked: model_capabilities.Capabilities,
+            effort: types.ReasoningEffort,
+            fast_mode: bool,
+            ultrafast_mode: bool,
+        ) !void {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
+            // Submitting the choice ends the picker: it lets go of its agent
+            // and gives back the draft it borrowed the composer for. The pick
+            // now owns its target, and a hook check that holds it carries the
+            // target itself (`app_agent_runtime.gatedAgent`), so closing menus
+            // never drops it and its end never touches a newer picker.
+            endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
-            const picked = model_capabilities.resolveForApp(App, app, model);
             const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
             if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
             try continuePickedModel(app, target, pick, effort, picked);
@@ -1304,11 +1321,14 @@ pub fn Commands(comptime App: type) type {
             }, picked);
         }
 
-        /// Gives back the draft a card's "Change model" set aside when it
-        /// opened the picker for a subagent (`openModelPickerForAgent`).
-        fn restoreCardModelPickerDraft(app: *App) void {
+        /// Ends the picker opened for an agent (`openModelPickerForAgent`)
+        /// once its choice is submitted: the picker lets go of the agent and
+        /// gives back the draft it set aside. A Ctrl+P draft settles after
+        /// the key (`settleModelPickerDraft`).
+        fn endPickerOnSubmit(app: *App) void {
+            clearModelChoiceTarget(app);
             if (comptime !@hasField(App, "input_runtime")) return;
-            _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
         }
 
         /// The agent the picker changes: the one a view opened it for, while
@@ -1322,12 +1342,6 @@ pub fn Commands(comptime App: type) type {
         /// screen again.
         fn clearModelChoiceTarget(app: *App) void {
             if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
-        }
-
-        /// Cleans up card model picker state when a gated picker choice is refused or cancelled.
-        pub fn finishAbortedModelPick(app: *App) void {
-            clearModelChoiceTarget(app);
-            restoreCardModelPickerDraft(app);
         }
 
         fn permissionWorkspaceRoot(
@@ -1701,10 +1715,6 @@ pub fn Commands(comptime App: type) type {
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) agent.worker.requestRecoveryContinue();
                 }
             }
-            clearModelChoiceTarget(app);
-            // The pick is done: the draft the picker borrowed the composer for
-            // comes back exactly as the person left it.
-            restoreCardModelPickerDraft(app);
         }
 
         /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the screen and its session
@@ -1713,7 +1723,6 @@ pub fn Commands(comptime App: type) type {
             if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
                 debug_trace.logf("hooks", "dropped the model change: the screen or the session changed while its hook check ran", .{});
                 app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was dropped: the session changed while its hooks ran.");
-                if (taken.change == .model and taken.change.model.picker != null) finishAbortedModelPick(app);
                 return;
             }
             switch (taken.result.outcome) {
@@ -1722,24 +1731,24 @@ pub fn Commands(comptime App: type) type {
                 .cancelled => app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was cancelled. Its hooks were stopped."),
             }
             app_agent_runtime.showHookNotices(app, taken.result.notices, "PreModelSwitch");
-            if (taken.result.outcome != .allowed) {
-                if (taken.change == .model and taken.change.model.picker != null) finishAbortedModelPick(app);
-                return;
-            }
+            // A refused or stopped pick changes nothing: its picker ended when
+            // it was submitted.
+            if (taken.result.outcome != .allowed) return;
             switch (taken.change) {
                 .model => |change| {
-                    const target = if (change.picker != null) modelChoiceTarget(app) orelse agents.screenAgentOf(app) else agents.screenAgentOf(app);
+                    const target = app_agent_runtime.gatedAgent(app, taken) orelse return;
                     try applyModelChange(app, target, change, null);
                 },
                 .permission_mode, .setting, .model_switched => unreachable,
             }
         }
 
-        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the session's next turn. A
-        /// changed screen or session drops it, with a trace. A cancelled check keeps no context.
+        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the next turn of the session
+        /// that switched, wherever the screen is. An agent that closed or changed session meanwhile drops it, with a
+        /// trace. A cancelled check keeps no context.
         pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
             if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-                debug_trace.logf("hooks", "dropped the PostModelSwitch result: the screen or the session changed while its hooks ran", .{});
+                debug_trace.logf("hooks", "dropped the PostModelSwitch result: the agent that switched closed or changed session while its hooks ran", .{});
                 return;
             }
             if (taken.result.outcome == .cancelled) {
@@ -1748,7 +1757,9 @@ pub fn Commands(comptime App: type) type {
             }
             app_agent_runtime.showHookNotices(app, taken.result.notices, "PostModelSwitch");
             const framed = taken.result.context orelse return;
-            const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, agents.screenAgentOf(app)).user_hooks orelse return;
+            // The agent that switched, wherever the screen is: `gatedTargetIsCurrent` found it above.
+            const switched = app_agent_runtime.gatedAgent(app, taken) orelse return;
+            const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, switched).user_hooks orelse return;
             runtime_user_hooks.queueObservedContext(hooks_runtime, taken.session_id, framed);
         }
 

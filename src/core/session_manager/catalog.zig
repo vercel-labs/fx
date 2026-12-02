@@ -17,6 +17,7 @@ const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
 const diag = @import("diag.zig");
 const lock_wait = @import("lock_wait.zig");
+const testing_corpus = @import("testing_corpus.zig");
 
 const index_name = "index.jsonl";
 const index_tmp_name = "index.jsonl.tmp";
@@ -346,8 +347,9 @@ pub const Catalog = struct {
     /// Reads and folds the index without its lock. The file only grows,
     /// or is replaced whole by a rename, so a reader always sees a prefix
     /// of whole lines plus at most one torn line, which the fold ignores.
-    /// Damaged lines are dropped by rewriting the index, reported once.
-    pub fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
+    /// Damaged lines are dropped by rewriting the index, reported once, and
+    /// a rewrite the store refuses clears `write_allowed` for the pass.
+    fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
         const bytes = try cat.readIndex(gpa);
         defer gpa.free(bytes);
         var index = try Index.fold(gpa, bytes);
@@ -836,11 +838,9 @@ fn copySummary(arena: std.mem.Allocator, s: Summary) error{OutOfMemory}!Summary 
 pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) error{OutOfMemory}!Summary {
     const identity = &summary.identity;
     const state = &summary.state;
+    // A saved workspace that is not text leaves line 1's in effect.
     const workspace = if (state.workspace) |raw|
-        std.json.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => identity.workspace,
-        }
+        (try schema.jsonText(arena, raw)) orelse identity.workspace
     else
         identity.workspace;
     return .{
@@ -1016,7 +1016,7 @@ fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
     // A seed or a mutation often carries its own closing brace and newline,
     // which the framing adds again; take them off so the payload is what a
     // real line holds.
-    const payload = std.mem.trimEnd(u8, raw, " \t\r\n");
+    const payload = std.mem.trimEnd(u8, raw, schema.json_space);
     const body = if (payload.len > 0 and payload[payload.len - 1] == '}')
         payload[0 .. payload.len - 1]
     else
@@ -1090,6 +1090,10 @@ test "an index line with a malformed stamp is dropped, not read as unstamped (D1
 
 test "an index record decodes or is refused on fuzzed bytes" {
     try testing.fuzz({}, fuzzRecord, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_index_record.*) });
+}
+
+test "every saved input of the index_record fuzz target starts with the length of the bytes it holds" {
+    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_index_record);
 }
 
 const catalog_model_tests = struct {
@@ -1366,8 +1370,10 @@ const catalog_model_tests = struct {
         fault.next_write = .{ .keep = 0, .then = .fail };
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
-        // The listing still answers from the log it read.
+        // The listing still answers from the log it read, for the session it
+        // is about: a row count alone would let a wrong one pass.
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
         try testing.expectEqual(truth.updated, page.items[0].updated_ms);
         try testing.expectEqual(truth.turns, page.items[0].turns);
         // The write failed, so the file still holds the stale line: the
@@ -1409,6 +1415,7 @@ const catalog_model_tests = struct {
 
         var ids: [3][]u8 = undefined;
         for (&ids) |*id| id.* = try publish(m);
+        defer for (ids) |id| gpa.free(id);
         const truth = try listedFacts(m, ids[0]);
         const owned: []const []const u8 = &.{ ids[0], ids[1], ids[2] };
         var stale = try writeStaleEntries(&tmp, owned, truth.?.updated);
@@ -1421,12 +1428,20 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 3), page.items.len);
-        for (page.items) |item| try testing.expectEqual(truth.?.turns, item.turns);
+        // Each of the three appears exactly once, so a listing that answered
+        // with a wrong session, or the same one twice, cannot pass on counts.
+        for (ids) |id| {
+            var seen: usize = 0;
+            for (page.items) |item| if (std.mem.eql(u8, item.id, id)) {
+                seen += 1;
+                try testing.expectEqual(truth.?.turns, item.turns);
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
         // Not one line more: the first refusal stopped the rest of the pass.
         const after = try tmp.dir.readFileAlloc(io, "sessions/v2/index.jsonl", gpa, .limited(1 << 20));
         defer gpa.free(after);
         try testing.expectEqualStrings(stale.items, after);
-        for (ids) |id| gpa.free(id);
     }
 
     test "a listing with several gone folders waits out the store once (D107, R2.3)" {
@@ -1503,6 +1518,7 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
         // The damaged line is still there: the rewrite did not land.
         const after = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(after);
@@ -1512,6 +1528,7 @@ const catalog_model_tests = struct {
         var healed = try m.list(gpa, .all, null, 10);
         defer healed.deinit();
         try testing.expectEqual(@as(usize, 1), healed.items.len);
+        try testing.expectEqualStrings(id, healed.items[0].id);
         const rewritten = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(rewritten);
         try testing.expect(std.mem.find(u8, rewritten, "\"id\":\"abc\"") == null);

@@ -53,6 +53,20 @@ export function parseCompleteJsonlLines<T = LogLine>(text: string): T[] {
   return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter((line) => line.trim().length > 0).map((line) => JSON.parse(line));
 }
 
+/// The records of a log fx has stopped writing on its own. Unlike a live read or a read after a kill, a torn last line here is a bug in fx, so it throws.
+export function parseEndedJsonlLines<T = LogLine>(text: string): T[] {
+  if (text.length > 0 && !text.endsWith("\n")) {
+    const tail = text.slice(text.lastIndexOf("\n") + 1);
+    throw new Error(`torn last line in a log fx ended: ${JSON.stringify(tail.slice(0, 80))}`);
+  }
+  return parseCompleteJsonlLines<T>(text);
+}
+
+/// The first complete line of a JSONL text, parsed, or null while line 1 is still being written.
+export function firstCompleteJsonlLine<T = LogLine>(text: string): T | null {
+  return parseCompleteJsonlLines<T>(text.slice(0, text.indexOf("\n") + 1))[0] ?? null;
+}
+
 /// Every complete line of a session's log. A line fx is still appending is
 /// left out, so a test may read the log while fx runs.
 function readLog(home: string, id: string): LogLine[] {
@@ -124,8 +138,9 @@ export function logLinesWithCopies(home: string, id: string): LogLine[] {
 /// CRC32C.
 export function rebuildLog(home: string, id: string, edit: (line: any) => any | any[] | null) {
   const path = join(sessionDir(home, id), "log.jsonl");
-  const kept = readFileSync(path, "utf8").split("\n").filter(Boolean).flatMap((text) => {
-    const { crc: _crc, ...line } = JSON.parse(text);
+  // A test rebuilds a log only after fx has stopped writing it.
+  const kept = parseEndedJsonlLines<any>(readFileSync(path, "utf8")).flatMap((record) => {
+    const { crc: _crc, ...line } = record;
     if (line.kind === "snapshot") return [];
     const edited = edit(line);
     return edited === null ? [] : Array.isArray(edited) ? edited : [edited];

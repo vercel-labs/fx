@@ -49,10 +49,14 @@ pub fn persistInterruptedTurnOnce(
     );
 }
 
-pub fn persistCompactionInterruptedTurnOnce(
+/// Persists a turn the person cancelled while `origin` ran, such as its
+/// compaction, with the reply text it showed.
+pub fn persistCancelledTurnOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
+    partial_assistant: []const u8,
+    origin: types.CancellationOrigin,
     completed_tool_names: [][]u8,
     persisted: *bool,
     trace_ctx: TraceContext,
@@ -64,7 +68,7 @@ pub fn persistCompactionInterruptedTurnOnce(
         hooks,
         finalization,
         job,
-        null,
+        partial_assistant,
         null,
         completed_tool_names,
         persisted,
@@ -74,7 +78,7 @@ pub fn persistCompactionInterruptedTurnOnce(
         terminal_materializing,
         null,
         null,
-        .compaction,
+        origin,
     );
 }
 
@@ -463,6 +467,7 @@ test "eb03: persistInterruptedTurnOnce and persistFailedPartialTurnOnce carry jo
     const deps = fake.deps();
 
     const job: QueuedPrompt = .{
+        .author = .user,
         .turn_id = 1,
         .input_id = 91,
         .prompt = @constCast("interrupted prompt"),

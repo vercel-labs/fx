@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const jwt_claims = @import("jwt_claims.zig");
 const credentials = @import("credentials.zig");
 const browser_callback = @import("browser_callback.zig");
@@ -331,6 +332,8 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
     defer runtime.deinit(alloc);
     if (!try startSignIn(&runtime, alloc, transport)) return error.ChatGptLoginBusy;
@@ -435,9 +438,9 @@ fn refreshSession(
     var body: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer body.deinit();
     try body.writer.writeAll("{\"client_id\":");
-    try std.json.Stringify.value(client_id, .{}, &body.writer);
+    try text_utils.writeJsonCompact(client_id, &body.writer);
     try body.writer.writeAll(",\"grant_type\":\"refresh_token\",\"refresh_token\":");
-    try std.json.Stringify.value(session.refresh_token, .{}, &body.writer);
+    try text_utils.writeJsonCompact(session.refresh_token, &body.writer);
     try body.writer.writeByte('}');
     // The request has its whole budget from a fresh stamp, so another fx
     // waits for this one however slowly the issuer answers.
@@ -783,10 +786,10 @@ test "ChatGPT account id is extracted from the namespaced JWT claim" {
     const payload =
         \\{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_test"}}
     ;
-    const encoded_len = std.base64.url_safe_no_pad.Encoder.calcSize(payload.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(payload.len);
     const encoded = try alloc.alloc(u8, encoded_len);
     defer alloc.free(encoded);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, payload);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, payload);
     const token = try alloc.print("header.{s}.signature", .{encoded});
     defer alloc.free(token);
 
@@ -800,9 +803,9 @@ test "reading the claims of a Codex access token gives back no block that still 
     const accessToken = struct {
         fn make(claims: []const u8) ![]u8 {
             const a = std.testing.allocator;
-            const encoded = try a.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(claims.len));
+            const encoded = try a.alloc(u8, std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(claims.len));
             defer a.free(encoded);
-            _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, claims);
+            _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, claims);
             return a.print("header.{s}.signature", .{encoded});
         }
     }.make;
@@ -838,9 +841,9 @@ test "ChatGPT sign-in refuses an account id unsafe for HTTP headers before savin
         fn make(a: Allocator, account_id_json: []const u8) !oauth.TokenSet {
             const payload = try a.print("{{\"https://api.openai.com/auth\":{{\"chatgpt_account_id\":\"{s}\"}}}}", .{account_id_json});
             defer a.free(payload);
-            const encoded = try a.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(payload.len));
+            const encoded = try a.alloc(u8, std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(payload.len));
             defer a.free(encoded);
-            _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, payload);
+            _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, payload);
             const access_token = try a.print("header.{s}.signature", .{encoded});
             errdefer a.free(access_token);
             return .{
@@ -925,9 +928,9 @@ test "Codex refresh frees each token once when the reply's lifetime is unusable"
     const payload =
         \\{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_test"}}
     ;
-    const encoded = try alloc.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(payload.len));
+    const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(payload.len));
     defer alloc.free(encoded);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, payload);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, payload);
     const access_token = try alloc.print("header.{s}.signature", .{encoded});
     defer alloc.free(access_token);
 
@@ -988,9 +991,9 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
         try claims.writer.print("{{\"https://api.openai.com/auth\":{{\"chatgpt_account_id\":\"{s}\"}}", .{account});
         if (smith.value(bool)) try claims.writer.print(",\"exp\":{d}", .{smith.value(i64)});
         try claims.writer.writeAll("}");
-        const encoded = try alloc.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(claims.written().len));
+        const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(claims.written().len));
         defer alloc.free(encoded);
-        _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, claims.written());
+        _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, claims.written());
 
         try body.writer.print("{{\"access_token\":\"header.{s}.signature\"", .{encoded});
         if (rotated) try body.writer.writeAll(",\"refresh_token\":\"rotated-refresh\"");

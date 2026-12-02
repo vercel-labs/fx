@@ -37,6 +37,8 @@ import re
 import sys
 from collections import defaultdict
 
+from scripts.check_libfx_boundary import import_paths
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
 BUILD_ZIG = REPO_ROOT / "build.zig"
@@ -95,14 +97,18 @@ OUTSIDE_FX_TESTS = {
     "core/session_manager/storage": "zig build test-session-manager",
     "core/session_manager/storage_fault": "zig build test-session-manager (hooks)",
     "core/session_manager/testing_allocator": "zig build test-session-manager",
+    "core/session_manager/testing_corpus": "zig build test-session-manager",
     "core/session_manager/trace": "zig build test-session-manager (hooks)",
     "fuzz_seed": "its own module in zig build test",
     "core/flight_recorder/lab": "zig build test-flight-recorder-lab",
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
 
-# A named test: `test "description"` or `test identifier`.
-_NAMED_TEST = re.compile(r'^\s*test\s+(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+# A named test: `test "description"` or `test identifier`. A description that
+# is not closed on its line names no test, and the indent before `test` stays
+# on its line: one that crossed lines would rescan every blank line after each
+# line start, which is quadratic.
+_NAMED_TEST = re.compile(r'^[ \t]*test\s+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
 
 
 def _named_tests(path: pathlib.Path) -> list[str]:
@@ -263,9 +269,6 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     return found
 
 
-_ZIG_IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)')
-
-
 # A string on one line, which a comment marker may sit inside, or a Zig `//`
 # line comment. An unclosed string runs to the line's end: a closed-only
 # pattern would retry from each quote inside it, which is quadratic.
@@ -307,10 +310,19 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
             reachable.add(current.relative_to(src_resolved).as_posix())
         except ValueError:
             continue
-        code = _without_comments(current.read_text(encoding="utf-8", errors="replace"), _ZIG_COMMENT)
-        for rel in _ZIG_IMPORT.findall(code):
-            target = (current.parent / rel).resolve()
-            if target not in seen and target.is_file():
+        # The same reader as the libfx boundary check, so space, comments, and
+        # zig fmt's trailing comma inside the call never hide an import.
+        for _, rel in import_paths(current.read_text(encoding="utf-8", errors="replace")):
+            if not rel.endswith(".zig"):
+                continue
+            try:
+                target = (current.parent / rel).resolve()
+                found = target not in seen and target.is_file()
+            except (OSError, ValueError):
+                # A path with a NUL or a lone surrogate names no file; Zig
+                # rejects it too.
+                continue
+            if found:
                 queue.append(target)
     return reachable
 

@@ -1,21 +1,25 @@
 // Proves no check is vacuous. Each planted bug in mutations.json breaks one
 // guard, in the spec or in the code, and must make its named property fail.
 //
-// A spec bug is checked twice: TLC on the mutated model with only the named
-// property, which must report exactly that property violated, and with all of
-// MCMcpCall.cfg, which must fail. A code bug is planted in a copy of
+// A spec bug is checked twice, on its config (MCMcpCall.cfg unless it names
+// MCQueue.cfg or MCDrained.cfg): TLC on the mutated model with only the named
+// property, which must report exactly that property violated, and with the
+// whole config, which must fail. A code bug is planted in a copy of
 // src/core/mcp_host/mcp_call.zig, the harness is rebuilt from the copy, and
-// both directions run: the spec-to-code sweep must find the core leaving the
-// model, and the code-to-spec traces must violate the named property alone and
-// fail the full trace check.
+// both directions run: a spec-to-code sweep of the model graphs must find the
+// core leaving the model, and the code-to-spec traces must violate the named
+// property alone and fail the full trace check.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { codeToSpec } from "./code-to-spec.ts";
-import { CORE_SOURCE, MODEL_DIR, SPEC_DIR, buildHarness, checkTlc, configNames, plant, singleConfig, specFiles } from "./lib.ts";
+import { CORE_SOURCE, MODEL_DIR, SPEC_DIR, buildHarness, checkTlc, configNames, plant, singleConfig, specFiles, type Limits } from "./lib.ts";
 import { specToCode } from "./spec-to-code.ts";
 
-type Mutation = { id: string; breaks: string; find: string; replace: string; expect: string };
+type Mutation = { id: string; breaks: string; find: string; replace: string; expect: string; cfg?: string };
 export const mutations = JSON.parse(readFileSync(join(MODEL_DIR, "mutations.json"), "utf8")) as { spec: Mutation[]; code: Mutation[] };
+
+/// A state graph TLC wrote, and the limits of the config that wrote it.
+export type Graph = { name: string; path: string; limits: Limits };
 
 export type MutationResult = {
   id: string;
@@ -27,29 +31,30 @@ export type MutationResult = {
 
 export async function specMutations(dir: string, workers: string[]): Promise<MutationResult[]> {
   const spec = readFileSync(join(SPEC_DIR, "McpCall.tla"), "utf8");
-  const baseCfg = readFileSync(join(SPEC_DIR, "MCMcpCall.cfg"), "utf8");
-  const { invariants } = configNames(baseCfg);
   const results: MutationResult[] = [];
   for (const mutation of mutations.spec) {
+    const cfgName = mutation.cfg ?? "MCMcpCall.cfg";
+    const baseCfg = readFileSync(join(SPEC_DIR, cfgName), "utf8");
+    const { invariants } = configNames(baseCfg);
     const mutated = plant(spec, mutation.find, mutation.replace, mutation.id);
     const files = specFiles(mutated);
     const single = await checkTlc(join(dir, mutation.id, "single"), "McpCall", "Single.cfg", {
       ...files,
       "Single.cfg": singleConfig(mutation.expect, "Spec", invariants, baseCfg),
     }, workers);
-    const full = await checkTlc(join(dir, mutation.id, "full"), "McpCall", "MCMcpCall.cfg", files, workers);
+    const full = await checkTlc(join(dir, mutation.id, "full"), "McpCall", cfgName, files, workers);
     results.push({
       id: mutation.id,
       breaks: mutation.breaks,
       expect: mutation.expect,
       caught: single.verdict === "violated" && single.property === mutation.expect && full.verdict === "violated",
-      detail: { alone: single.property ?? single.verdict, full: full.property ?? full.verdict, states: single.distinctStates },
+      detail: { cfg: cfgName, alone: single.property ?? single.verdict, full: full.property ?? full.verdict, states: single.distinctStates },
     });
   }
   return results;
 }
 
-export async function codeMutations(dir: string, graphPath: string, seed: number, randomTraces: number): Promise<MutationResult[]> {
+export async function codeMutations(dir: string, graphs: Graph[], seed: number, randomTraces: number): Promise<MutationResult[]> {
   const core = readFileSync(CORE_SOURCE, "utf8");
   const traceCfg = readFileSync(join(SPEC_DIR, "TraceMcpCall.cfg"), "utf8");
   const { invariants } = configNames(traceCfg);
@@ -60,7 +65,15 @@ export async function codeMutations(dir: string, graphPath: string, seed: number
     const source = join(work, "mcp_call.zig");
     writeFileSync(source, plant(core, mutation.find, mutation.replace, mutation.id));
     const bin = buildHarness(work, source);
-    const sweep = await specToCode(bin, graphPath);
+    // The graphs in order; the first that finds the core leaving the model ends the sweep.
+    let found: string | null = null;
+    for (const graph of graphs) {
+      const sweep = await specToCode(bin, graph.path, graph.limits);
+      if (sweep.failure) {
+        found = `${graph.name}: left the model after ${sweep.failure.path.slice(-3).join(" > ")}`;
+        break;
+      }
+    }
     const alone = await codeToSpec({
       bin, dir: join(work, "alone"), seed, randomTraces, maxLength: 40,
       cfgName: "Single.cfg", cfgText: singleConfig(mutation.expect, "TraceSpec", invariants, traceCfg),
@@ -70,9 +83,9 @@ export async function codeMutations(dir: string, graphPath: string, seed: number
       id: mutation.id,
       breaks: mutation.breaks,
       expect: mutation.expect,
-      caught: sweep.failure !== null && alone.tlc.verdict === "violated" && alone.tlc.property === mutation.expect && full.tlc.verdict === "violated",
+      caught: found !== null && alone.tlc.verdict === "violated" && alone.tlc.property === mutation.expect && full.tlc.verdict === "violated",
       detail: {
-        specToCode: sweep.failure ? `left the model after ${sweep.failure.path.slice(-3).join(" > ")}` : "not detected",
+        specToCode: found ?? "not detected",
         alone: alone.tlc.property ?? alone.tlc.verdict,
         full: full.tlc.property ?? full.tlc.verdict,
       },

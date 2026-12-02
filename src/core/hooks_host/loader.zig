@@ -8,6 +8,7 @@ const trust = @import("trust.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const max_file_bytes = 1024 * 1024;
 
@@ -377,9 +378,16 @@ const Builder = struct {
             return false;
         }
 
-        var file = std.Io.Dir.openFileAbsolute(io, file_path, .{}) catch |err| {
-            try self.problemFormat(file_path, "", "could not read this file: {s}", .{@errorName(err)});
-            return false;
+        // The stat above is not enough: a file swapped for a FIFO after it can only be refused here, at once.
+        var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .follow) catch |err| switch (err) {
+            error.DurablePathUnsafe => {
+                try self.problem(file_path, "", "is not a regular file");
+                return false;
+            },
+            else => {
+                try self.problemFormat(file_path, "", "could not read this file: {s}", .{@errorName(err)});
+                return false;
+            },
         };
         defer file.close(io);
 
@@ -709,6 +717,29 @@ test "a profile file others can write is ignored" {
     try std.testing.expectEqual(@as(usize, 0), snapshot.hooks.len);
     try std.testing.expectEqual(@as(usize, 1), snapshot.problems.len);
     try std.testing.expect(std.mem.find(u8, snapshot.problems[0].message, "other users can write this file") != null);
+}
+
+test "FXC-2664: a FIFO profile hook file is refused as not a regular file and no writer is waited for" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const file_path = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks.json"});
+    defer alloc.free(file_path);
+    const file_path_z = try alloc.dupeSentinel(u8, file_path, 0);
+    defer alloc.free(file_path_z);
+    try testing_fifo.makeFifo(file_path_z.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(file_path_z.ptr);
+    defer guard.finish();
+
+    var snapshot = try load(alloc, .{ .home = fixture.home, .workspace_root = fixture.workspace });
+    defer snapshot.deinit(alloc);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectEqual(@as(usize, 0), snapshot.hooks.len);
+    try std.testing.expect(findProblem(&snapshot, "is not a regular file"));
 }
 
 test "Claude settings load only when the profile asks" {

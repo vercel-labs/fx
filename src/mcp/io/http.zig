@@ -816,7 +816,7 @@ fn closedByServer(kept: *std.http.Client.Connection) bool {
 fn parseUrl(url: []const u8) error{InvalidUrl}!std.Uri {
     if (elicitation_url.hasSpaceOrControl(url)) return error.InvalidUrl;
     var uri = std.Uri.parse(url) catch return error.InvalidUrl;
-    if (elicitation_url.bracketedAuthorityIsBad(url)) uri.host = null;
+    if (elicitation_url.bracketedAuthorityIsBad(url) or elicitation_url.authorityPortIsBad(url)) uri.host = null;
     return uri;
 }
 
@@ -886,6 +886,17 @@ const test_wait_ms = test_wait_seconds * std.time.ms_per_s;
 /// The wait for a request that a fake server answers only after several
 /// other things have happened.
 const long_wait_ms = 10_000;
+/// The wait where the test expects a timeout, so no event arrives within it.
+const quick_wait_ms = 20;
+/// The quiet window after a cancel, long enough for a stray event to show.
+const quiet_wait_ms = 200;
+/// How long the test waits for the readers to fill the budget before it asks
+/// for the next answer.
+const server_wait_ms = 500;
+/// How long a fake server keeps a connection that the test never uses.
+const idle_server_wait_ms = 30_000;
+/// The wait between the two requests that let an idle budget expire.
+const poll_step_ms = 20;
 
 /// How long one poll waits while a test watches a socket, and how much of the
 /// test's wait each one takes.
@@ -947,7 +958,7 @@ test "a request past the slots waits for one, oldest first, and one cancelled wh
     for (1..5) |key| try c.send(key, .post, "{}", &.{});
     c.cancel(3);
     for ([_]u64{ 1, 2, 4 }) |key| try testing.expectEqual(key, (try c.next(long_wait_ms)).ended.key);
-    try testing.expect((try c.next(200)) == .timeout);
+    try testing.expect((try c.next(quiet_wait_ms)) == .timeout);
     // Cancelling the one in flight lets the next one in.
     try c.send(5, .post, "{}", &.{});
     try c.send(6, .post, "{}", &.{});
@@ -1255,7 +1266,7 @@ fn manyLargeAnswers(events: bool) !void {
     c.budget.allowance = 4 * 1024;
     for (1..count + 1) |key| try c.send(key, .post, "{}", &.{});
     // Nothing is taken for a while: every reader reads what it may.
-    try Io.sleep(testing.io, .fromMilliseconds(500), .awake);
+    try Io.sleep(testing.io, .fromMilliseconds(server_wait_ms), .awake);
     var answers: usize = 0;
     var ended: usize = 0;
     while (ended < count) switch (try c.next(long_wait_ms)) {
@@ -1300,7 +1311,7 @@ fn hangAfterComment(stream: Io.net.Stream) !void {
     try w.interface.writeAll("\n");
     try w.interface.flush();
     comment_flushed.set(testing.io);
-    try Io.sleep(testing.io, .fromSeconds(30), .awake);
+    try Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
 }
 
 /// One stream sends a large comment and stays open; the next, one large event.
@@ -1310,7 +1321,7 @@ fn serveCommentThenEvent(server: *Io.net.Server) !void {
     defer hanging.cancel(testing.io) catch {};
     try answerOne(try server.accept(testing.io), 200 * 1024, true);
     // The comment's stream stays open until the test ends.
-    try Io.sleep(testing.io, .fromSeconds(30), .awake);
+    try Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
 }
 
 test "a large comment doesn't keep the large read from the next large event" {
@@ -1348,7 +1359,7 @@ test "a timed wait starts no task, so it works where none can run" {
     var c: Client = undefined;
     try c.init(threaded.io(), testing.allocator, .{ .url = "http://127.0.0.1:1/mcp" });
     defer c.deinit();
-    try testing.expect((try c.next(20)) == .timeout);
+    try testing.expect((try c.next(quick_wait_ms)) == .timeout);
 }
 
 /// What a test server does to each connection once it has answered on it.
@@ -1380,7 +1391,7 @@ fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32
     var w = stream.writer(testing.io, &out);
     const answer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
     while (true) {
-        readRequest(&r.interface) catch return Io.sleep(testing.io, .fromSeconds(30), .awake);
+        readRequest(&r.interface) catch return Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
         _ = requests.fetchAdd(1, .monotonic);
         try w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\n\r\n", .{answer.len});
         try w.interface.writeAll(answer);
@@ -1416,7 +1427,7 @@ fn serveKept(server: *Io.net.Server, drop: Drop, connections: *std.atomic.Value(
         _ = connections.fetchAdd(1, .monotonic);
         a.* = try testing.io.concurrent(answerKept, .{ stream, drop, requests, dropped, answered });
     }
-    try Io.sleep(testing.io, .fromSeconds(30), .awake);
+    try Io.sleep(testing.io, .fromMilliseconds(idle_server_wait_ms), .awake);
 }
 
 /// A server that keeps connections alive, counting them and the requests on
@@ -1825,7 +1836,7 @@ test "a kept connection is used again, unless the client sat idle past max_idle_
         for (1..3) |key| {
             try c.send(key, .post, "{}", &.{});
             try testing.expectEqual(Ending.complete, try endingOf(&c));
-            try Io.sleep(testing.io, .fromMilliseconds(20), .awake);
+            try Io.sleep(testing.io, .fromMilliseconds(poll_step_ms), .awake);
         }
         try testing.expectEqual(connections, kept.connections.load(.monotonic));
         try testing.expectEqual(@as(u32, 2), kept.requests.load(.monotonic));

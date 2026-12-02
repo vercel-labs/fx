@@ -813,6 +813,10 @@ test "ask_user_question questions sent as JSON text decode or refuse arbitrary b
     });
 }
 
+test "every saved input of the ask_questions_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").ask_questions_text);
+}
+
 test "ask_user_question makes model-controlled prompt text safe for terminal display" {
     const alloc = std.testing.allocator;
     var requester = TerminalSafeRequester{};
