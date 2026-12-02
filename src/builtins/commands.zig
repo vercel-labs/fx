@@ -949,7 +949,7 @@ test "fx config help names settings by their current keys" {
             const dot = std.mem.findScalar(u8, word, '.') orelse continue;
             const key = settings_keys.find(word[0..dot]) orelse continue;
             var known = false;
-            for (key.children) |child| known = known or std.mem.eql(u8, child, word[dot + 1 ..]);
+            for (key.children()) |child| known = known or std.mem.eql(u8, child, word[dot + 1 ..]);
             try std.testing.expect(known);
             checked += 1;
         }

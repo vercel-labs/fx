@@ -616,7 +616,7 @@ fn writeInputImage(
     while (offset < image.bytes.len) {
         try budget.check();
         const end = @min(offset + 3 * 1024, image.bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, image.bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, image.bytes[offset..end]);
         offset = end;
     }
     try writer.writeAll("\"}");

@@ -128,7 +128,6 @@ const Bridge = struct {
     changed: std.Io.Condition = .init,
     /// One permission prompt at a time: an agent's worker shows one.
     prompt: std.Io.Mutex = .init,
-    state: mcp_call.State = .init(mcp_call.default_capacity),
     phase: Phase = .idle,
     dir_path: ?[]u8 = null,
     socket_path: ?[]u8 = null,
@@ -141,7 +140,7 @@ const Bridge = struct {
     stop: std.atomic.Value(bool) = .init(false),
     registrations: std.ArrayList(*Registration) = .empty,
     live: std.ArrayList(*Live) = .empty,
-    next_owner: u32 = 1,
+    next_owner: u32 = 0,
     connections: u32 = 0,
     /// The pipe that ends the accept loop's wait: read end, then write end.
     /// It lives as long as the listener, and `closeListenerLocked` closes it.
@@ -157,6 +156,9 @@ const Bridge = struct {
 };
 
 var bridge: Bridge = .{};
+// Stored separately with all-zero initial value so the 10 KiB owner/slot table
+// lives in .bss instead of .data; `startLocked` sets `capacity` on first start.
+var bridge_state: mcp_call.State = .{ .capacity = 0 };
 
 /// Registers a command a shell call is about to start, starting the bridge
 /// if this is the first, with that call as its follower. The caller must
@@ -394,6 +396,7 @@ fn startLocked(io: std.Io) !void {
     var main_token: mcp_call.Token = undefined;
     io.random(&main_token);
     // The bridge's own registration: no command ever receives this token.
+    if (bridge_state.capacity == 0) bridge_state.capacity = mcp_call.default_capacity;
     _ = step(.{ .started = main_token });
     bridge.phase = .running;
     debug_trace.logf("mcp-call", "bridge listening socket={s}", .{socket_path});
@@ -437,7 +440,7 @@ fn closeListenerLocked(io: std.Io) void {
 /// serving task's own: cancels, withdrawals, and logs. `event` names the core
 /// event that led to them.
 fn applyLocked(out: mcp_call.Output, event: []const u8) void {
-    bridge.state = out.state;
+    bridge_state = out.state;
     for (out.effects()) |effect| switch (effect) {
         .cancel => |id| {
             debug_trace.logf("mcp-call", "request={d} running call cancelled after {s}; its result is dropped", .{ @backingInt(id), event });
@@ -454,7 +457,7 @@ fn applyLocked(out: mcp_call.Output, event: []const u8) void {
 }
 
 fn step(event: mcp_call.Event) mcp_call.Output {
-    const out = mcp_call.step(bridge.state, event);
+    const out = mcp_call.step(bridge_state, event);
     applyLocked(out, @tagName(event));
     return out;
 }
@@ -789,7 +792,7 @@ fn admit(io: std.Io, stream: std.Io.net.Stream, request: wire.Request) ?Admitted
 
 /// Starts a request's follow wait. Called with `bridge.mutex` held.
 fn startWaitLocked(io: std.Io, token: mcp_call.Token) Waiting {
-    const owner = mcp_call.ownerOf(bridge.state, token);
+    const owner = mcp_call.ownerOf(bridge_state, token);
     const owner_id: u32 = if (owner) |id| @backingInt(id) else 0;
     var registration: ?*Registration = null;
     if (owner) |id| {

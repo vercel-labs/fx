@@ -8095,7 +8095,7 @@ const short_command_max_len = 60;
 
 /// What a word means to the short form, from the lists below. A word can be
 /// in several, such as `sh`, a shell and an interpreter.
-const WordRoles = packed struct {
+const WordRoles = packed struct(u16) {
     shell_setup: bool = false,
     leading_keyword: bool = false,
     step_keyword: bool = false,
@@ -8106,28 +8106,58 @@ const WordRoles = packed struct {
     interpreter: bool = false,
     command_operator: bool = false,
     redirection: bool = false,
+    _pad: u6 = 0,
 };
 
-/// Every word of the lists below with its roles. One table, so a token costs
-/// one lookup and the binary holds one lookup's code.
-const word_roles = blk: {
-    const lists = .{
-        .{ "shell_setup", shell_setup_programs },
-        .{ "leading_keyword", leading_keywords },
-        .{ "step_keyword", step_keywords },
-        .{ "wrapper", wrapper_programs },
-        .{ "output_filter", output_filter_programs },
-        .{ "plain", plain_programs },
-        .{ "shell", shell_programs },
-        .{ "interpreter", interpreter_programs },
-        .{ "command_operator", command_operators },
-        .{ "redirection", redirection_operators },
-    };
-    @setEvalBranchQuota(100_000);
+const word_roles_lists = .{
+    .{ "shell_setup", shell_setup_programs },
+    .{ "leading_keyword", leading_keywords },
+    .{ "step_keyword", step_keywords },
+    .{ "wrapper", wrapper_programs },
+    .{ "output_filter", output_filter_programs },
+    .{ "plain", plain_programs },
+    .{ "shell", shell_programs },
+    .{ "interpreter", interpreter_programs },
+    .{ "command_operator", command_operators },
+    .{ "redirection", redirection_operators },
+};
+
+const word_roles_meta = blk: {
+    @setEvalBranchQuota(200_000);
+    var words: [256][]const u8 = undefined;
+    var count: usize = 0;
+    var max_len: usize = 0;
+    var total_bytes: usize = 0;
+    for (word_roles_lists) |list| {
+        for (list[1]) |word| {
+            const seen = for (words[0..count]) |known| {
+                if (std.mem.eql(u8, known, word)) break true;
+            } else false;
+            if (!seen) {
+                words[count] = word;
+                count += 1;
+                if (word.len > max_len) max_len = word.len;
+                total_bytes += word.len + 2;
+            }
+        }
+    }
+    break :blk .{ .max_len = max_len, .total_bytes = total_bytes };
+};
+
+const WordRolesTable = struct {
+    offsets: [word_roles_meta.max_len + 2]u16,
+    bytes: [word_roles_meta.total_bytes]u8,
+};
+
+/// Every word of the lists below with its roles, packed into one pointer-free
+/// byte table grouped by word length so lookups need no `[]const []const u8`
+/// slice array in `__DATA_CONST,__const`.
+const word_roles_table: WordRolesTable = blk: {
+    @setEvalBranchQuota(200_000);
     var words: [256][]const u8 = undefined;
     var roles: [256]WordRoles = undefined;
     var count: usize = 0;
-    for (lists) |list| {
+    for (word_roles_lists) |list| {
         for (list[1]) |word| {
             const index = for (words[0..count], 0..) |known, at| {
                 if (std.mem.eql(u8, known, word)) break at;
@@ -8140,14 +8170,33 @@ const word_roles = blk: {
             @field(roles[index], list[0]) = true;
         }
     }
-    var entries: [count]struct { []const u8, WordRoles } = undefined;
-    for (&entries, words[0..count], roles[0..count]) |*entry, word, role| entry.* = .{ word, role };
-    const final = entries;
-    break :blk std.StaticStringMap(WordRoles).initComptime(&final);
+    var table: WordRolesTable = undefined;
+    var pos: usize = 0;
+    for (0..word_roles_meta.max_len + 1) |len| {
+        table.offsets[len] = @intCast(pos);
+        for (words[0..count], roles[0..count]) |w, role| {
+            if (w.len != len) continue;
+            @memcpy(table.bytes[pos..][0..len], w);
+            pos += len;
+            std.mem.writeInt(u16, table.bytes[pos..][0..2], @bitCast(role), .little);
+            pos += 2;
+        }
+    }
+    table.offsets[word_roles_meta.max_len + 1] = @intCast(pos);
+    break :blk table;
 };
 
 noinline fn wordRoles(word: []const u8) WordRoles {
-    return word_roles.get(word) orelse .{};
+    if (word.len == 0 or word.len > word_roles_meta.max_len) return .{};
+    const stride = word.len + 2;
+    var pos: usize = word_roles_table.offsets[word.len];
+    const end: usize = word_roles_table.offsets[word.len + 1];
+    while (pos < end) : (pos += stride) {
+        if (std.mem.eql(u8, word_roles_table.bytes[pos..][0..word.len], word)) {
+            return @bitCast(std.mem.readInt(u16, word_roles_table.bytes[pos + word.len ..][0..2], .little));
+        }
+    }
+    return .{};
 }
 
 /// Programs that change the shell's own state rather than run work, so a

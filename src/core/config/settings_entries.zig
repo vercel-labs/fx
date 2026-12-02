@@ -161,7 +161,7 @@ fn appendValue(
         var iterator = value.object.iterator();
         while (iterator.next()) |child| {
             if (setting) |known| {
-                if (known.children.len > 0 and !known.hasChild(child.key_ptr.*)) continue;
+                if (known.children().len > 0 and !known.hasChild(child.key_ptr.*)) continue;
             }
             const child_key = try std.mem.concat(alloc, u8, &.{ key, ".", child.key_ptr.* });
             defer alloc.free(child_key);

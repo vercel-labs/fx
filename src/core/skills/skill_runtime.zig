@@ -4638,7 +4638,7 @@ fn tmpDirOutsideRepositoryOrSkip(alloc: Allocator) !std.testing.TmpDir {
     var random_bytes: [12]u8 = undefined;
     io_mod.getIo().random(&random_bytes);
     var sub_path: @FieldType(std.testing.TmpDir, "sub_path") = undefined;
-    _ = std.base64.url_safe.Encoder.encode(&sub_path, &random_bytes);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, '=').encode(&sub_path, &random_bytes);
     const dir = try parent_dir.createDirPathOpen(io_mod.getIo(), &sub_path, .{});
     return .{ .dir = dir, .parent_dir = parent_dir, .sub_path = sub_path };
 }

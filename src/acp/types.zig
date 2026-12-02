@@ -203,7 +203,7 @@ pub fn writeUserImageChunk(
     try w.writeAll("{\"sessionUpdate\":\"user_message_chunk\",\"messageId\":");
     try writeJsonStr(message_id, w);
     try w.writeAll(",\"content\":{\"type\":\"image\",\"data\":\"");
-    try std.base64.standard.Encoder.encodeWriter(w, bytes);
+    try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(w, bytes);
     try w.writeAll("\",\"mimeType\":");
     try writeJsonStr(media_type, w);
     try w.writeAll("}}");

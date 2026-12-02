@@ -11,10 +11,6 @@ pub const RawEnviron = [*:null]const ?[*:0]const u8;
 // Process globals are installed before threads start and remain read-only.
 var real_io: ?std.Io = null;
 
-// Fallback used by non-test code only when setIo was not called. The real
-// application installs `real_io` from main before spawning threads.
-var fallback_threaded: std.Io.Threaded = .init_single_threaded;
-
 // The fallback is built once, by the first thread that needs it, because
 // building it installs process storage: the Darwin process adapter,
 // `net_connect.wrap`, and `os_errors.wrap` each write one vtable there before
@@ -99,7 +95,7 @@ noinline fn fallbackIo() std.Io {
 
 fn buildFallbackIo() std.Io {
     if (comptime builtin.is_test) return processIo(std.testing.io);
-    return processIo(fallback_threaded.io());
+    return processIo(std.Io.Threaded.global_single_threaded.io());
 }
 
 /// Opens an absolute directory path without following any path component.

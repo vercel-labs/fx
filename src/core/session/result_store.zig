@@ -926,9 +926,9 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
 
     // Image packs are blobs too, and their handle still routes as an image.
     const png = [_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0 };
-    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(png.len));
     defer alloc.free(encoded);
-    _ = std.base64.standard.Encoder.encode(encoded, &png);
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, &png);
     const images = [_]types.ToolImage{.{ .mime_type = @constCast("image/png"), .data = encoded }};
     const image_handle = try storeToolImages(alloc, &capability, "call/3", "screenshot", &images);
     defer alloc.free(image_handle);
