@@ -1081,6 +1081,20 @@ test "steering runtime keeps a libfx input out of the untaken ACP steers" {
     try std.testing.expectEqual(@as(usize, 0), runtime.messages.items.len);
 }
 
+test "a libfx input no turn takes comes back as untaken when no journal holds it" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.open(alloc);
+    try runtime.enqueueInput(alloc, "keep this", "in_1");
+
+    const finished = try runtime.finishTurn(alloc, alloc, "test");
+    defer finished.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), finished.untaken.len);
+    try std.testing.expectEqualStrings("keep this", finished.untaken[0].text);
+    try std.testing.expectEqual(@as(usize, 0), runtime.messages.items.len);
+}
+
 test "a withdrawal from one connection leaves a queued steer with the same request id from another connection" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
