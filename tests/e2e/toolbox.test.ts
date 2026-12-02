@@ -89,6 +89,14 @@ function writeSkill(home: string, name: string, description: string, skillBody: 
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\n${skillBody}\n`);
 }
 
+// A skill whose description is a YAML block, so its lines keep their breaks.
+function writeBlockSkill(home: string, name: string, lines: string[]) {
+  const dir = join(home, ".fx", "skills", name);
+  mkdirSync(dir, { recursive: true });
+  const block = lines.map((line) => `  ${line}`).join("\n");
+  writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: |\n${block}\n---\n\n# ${name}\n\nBody.\n`);
+}
+
 function env(root: Root, active: ReturnType<typeof startFakeGateway>) {
   return {
     HOME: root.home,
@@ -228,6 +236,31 @@ describe("toolbox", () => {
     expect(menu).toContain("demo-release: Cut a release from the changelog to the public download.");
     expect(menu).toContain("fixture");
     expect(menu).toContain("install_skill");
+  }, 40_000);
+
+  test("the toolbox menu cuts a block description after a line break without the punctuation before the cut", async () => {
+    const root = createRoot();
+    const x96 = "x".repeat(96);
+    writeBlockSkill(root.home, "cut-comma-nl", [`${"a".repeat(98)},`, "second line without a period"]);
+    writeBlockSkill(root.home, "cut-semi-nl", [`${"b".repeat(98)};`, "second line without a period"]);
+    writeBlockSkill(root.home, "cut-colon-nl", [`${"c".repeat(98)}:`, "second line without a period"]);
+    // Longer than the catalog's 200 characters, so the catalog cut ends the
+    // description at the space after ",\n", and the menu cuts that again.
+    writeBlockSkill(root.home, "cut-catalog-nl", [`${x96},`, ` ${"q".repeat(300)}`]);
+    const active = start([fakeGatewayFinalText("TOOLBOX_BLOCK_MENU_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const first = body(modelRequests(active)[0]!);
+    const menu = systemTexts(first).find((text) => text.includes("<toolbox>")) ?? "";
+    const lines = menu.split("\n");
+    expect(lines).toContain(`- cut-comma-nl: ${"a".repeat(98)}…`);
+    expect(lines).toContain(`- cut-semi-nl: ${"b".repeat(98)}…`);
+    expect(lines).toContain(`- cut-colon-nl: ${"c".repeat(98)}…`);
+    expect(lines).toContain(`- cut-catalog-nl: ${x96}...`);
   }, 40_000);
 
   test("toolbox opens an MCP server and runs its tool without changing anything earlier requests sent", async () => {
