@@ -874,6 +874,26 @@ const StepCancel = struct {
         return true;
     }
 
+    /// Ends a step that sees the cancel before its request goes out, so
+    /// steering that set the flag joins this step's request and the step is
+    /// not spent. The only text the turn wrote so far is a resumed turn's,
+    /// from its earlier run: steering follows it in that run's place
+    /// (`EarlierRun`), so the resend the step planned is dropped. With no
+    /// steering, the turn is saved as interrupted with that text.
+    fn beforeRequest(
+        self: *const StepCancel,
+        earlier_run: *EarlierRun,
+        semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
+    ) !CancelledStepEnd {
+        if (try earlier_run.joinSteering(self.deps, semantic_presentation, self.arena, self.within_turn_suffix, self.turn_id, self.step_ctx.step_id)) {
+            self.resend.drop();
+            return .steered;
+        }
+        runtime_telemetry.traceCancelObserved(self.step_ctx, false);
+        try self.interrupt(earlier_run.text(), .turn);
+        return .interrupted;
+    }
+
     /// Saves the turn as interrupted with `partial_assistant`, as a cancel
     /// of what `origin` names.
     fn interrupt(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin) !void {
@@ -917,6 +937,8 @@ fn joinSteeringAfter(
 /// run's request again or resume it.
 const EarlierRun = struct {
     checkpoint: ?session_codec.RecoveryCheckpoint,
+    /// The record the turn's first request resumes from.
+    resumed: ?types.RecoveryResume,
     /// The host shows the text already, or the turn showed it.
     shown: bool,
     /// Steering joined after the text.
@@ -925,7 +947,13 @@ const EarlierRun = struct {
     restored: bool = false,
 
     fn init(job: QueuedPrompt) EarlierRun {
-        return .{ .checkpoint = job.recovery_checkpoint, .shown = job.recovery_source_already_presented };
+        // A turn that continues a yielded one sends the request the yield
+        // stopped, so the recovery module shows no retry for it.
+        const resumed: ?types.RecoveryResume = if (job.recovery_resume) |record|
+            .{ .record = record.record, .stale = record.stale, .continues = job.continuation == .yielded }
+        else
+            null;
+        return .{ .checkpoint = job.recovery_checkpoint, .resumed = resumed, .shown = job.recovery_source_already_presented };
     }
 
     /// The checkpoint the first step restores, unless steering took its
@@ -935,6 +963,20 @@ const EarlierRun = struct {
         return self.checkpoint;
     }
 
+    /// Whether the earlier run still waits for the first step to restore
+    /// it or its request to resume.
+    fn waits(self: EarlierRun) bool {
+        return self.toRestore() != null or (!self.steered and self.resumed != null);
+    }
+
+    /// The record the turn's first request resumes from, unless steering
+    /// took the earlier run's place. Only the first request takes it.
+    fn takeResume(self: *EarlierRun) ?types.RecoveryResume {
+        const resumed = self.resumed;
+        self.resumed = null;
+        return if (self.steered) null else resumed;
+    }
+
     /// The earlier run's text, while only this holds it.
     fn text(self: EarlierRun) []const u8 {
         const checkpoint = self.toRestore() orelse return "";
@@ -942,7 +984,7 @@ const EarlierRun = struct {
     }
 
     /// Shows the text once, on a host that does not show it yet, for a turn
-    /// that ends or steers before its first step's stream exists.
+    /// that ends or steers before its first step's stream holds it.
     fn show(self: *EarlierRun, deps: *const AgentRuntimeDeps, semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink, turn_id: u64, step_id: u64) !void {
         if (self.shown) return;
         self.shown = true;
@@ -964,6 +1006,38 @@ const EarlierRun = struct {
         if (!try joinSteeringAfter(deps, arena, within_turn_suffix, turn_id, self.text())) return false;
         self.steered = true;
         return true;
+    }
+
+    /// Takes the steering that waits as a step starts, as
+    /// `observe_steering_boundary` does. While the earlier run waits, its
+    /// text shows first, so it stays above the steering, and steering that
+    /// joins follows it, in that run's place, as after a cancel
+    /// (`joinSteering`).
+    fn observeSteering(
+        self: *EarlierRun,
+        deps: *const AgentRuntimeDeps,
+        semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
+        arena: Allocator,
+        result_alloc: Allocator,
+        within_turn_suffix: *std.ArrayList(ChatMessage),
+        turn_id: u64,
+        step_id: u64,
+    ) !SteeringBoundaryAction {
+        if (!self.waits()) return observe_steering_boundary(deps, arena, result_alloc, within_turn_suffix, turn_id, .model);
+        try self.show(deps, semantic_presentation, turn_id, step_id);
+        const guidance = switch (try take_steering_boundary(deps, result_alloc, turn_id, .model)) {
+            .continue_turn => |messages| messages,
+            .handoff => return .handoff,
+            .none, .interrupt => return .none,
+        };
+        const earlier_text = self.text();
+        if (earlier_text.len > 0) {
+            try within_turn_suffix.append(arena, .{ .role = .assistant, .content = try arena.dupe(u8, earlier_text) });
+            try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+        }
+        try append_steering_guidance(arena, within_turn_suffix, guidance);
+        self.steered = true;
+        return .continued;
     }
 };
 
@@ -8093,17 +8167,6 @@ fn processQueuedPromptInner(
     }
 
     if (job.recovery_checkpoint) |checkpoint| {
-        for (checkpoint.user.images) |attachment| {
-            var verified = image_attachments.loadVerifiedSnapshot(
-                std.heap.c_allocator,
-                attachment,
-                .{ .cancel_flag = config.cancel_flag },
-            ) catch |err| {
-                debug_trace.logf("images", "recovery_snapshot_unavailable image_id={d} reason={s}", .{ attachment.id, @errorName(err) });
-                return if (err == error.FileNotFound) error.MissingImageSnapshot else err;
-            };
-            verified.deinit(std.heap.c_allocator);
-        }
         try session_runtime.appendExecutionMemoryChatMessages(
             arena,
             &within_turn_suffix,
@@ -8134,6 +8197,27 @@ fn processQueuedPromptInner(
     defer completed_tool_names.deinit(arena);
     var interrupted_persisted = false;
     var earlier_run = EarlierRun.init(job);
+
+    // A resumed turn's images must still be the ones its earlier run sent.
+    if (job.recovery_checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
+        verify: while (true) {
+            var verified = image_attachments.loadVerifiedSnapshot(
+                std.heap.c_allocator,
+                attachment,
+                .{ .cancel_flag = config.cancel_flag },
+            ) catch |err| {
+                if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
+                    if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :verify;
+                    try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+                    return;
+                }
+                debug_trace.logf("images", "recovery_snapshot_unavailable image_id={d} reason={s}", .{ attachment.id, @errorName(err) });
+                return if (err == error.FileNotFound) error.MissingImageSnapshot else err;
+            };
+            verified.deinit(std.heap.c_allocator);
+            break :verify;
+        }
+    };
 
     debug_trace.eventf("agent", "prompt_start", finish_trace.ctx, "prompt_bytes={d} model={s}", .{ job.prompt.len, job.model });
     if (job.author == .child) subagent_reports.traceTaken(arena, finish_trace.ctx, job.prompt);
@@ -9902,16 +9986,6 @@ fn processQueuedPromptLoop(
         restoredRecoveryToolEvidence(checkpoint.tool_state)
     else
         .none;
-    // The turn's first model request resumes the one a previous fx process
-    // left unfinished, when there is one, unless steering that joined before
-    // it took its place. A turn that continues a yielded one sends the
-    // request the yield stopped, so the recovery module shows no retry for it.
-    var recovery_resume: ?types.RecoveryResume = if (earlier_run.steered)
-        null
-    else if (job.recovery_resume) |resumed|
-        .{ .record = resumed.record, .stale = resumed.stale, .continues = job.continuation == .yielded }
-    else
-        null;
     // Whether this prompt has sent a request yet, for a host that stops the
     // turn between steps (`src/core/quiesce/`).
     var turn_quiesce: quiesce.State = .{};
@@ -9971,20 +10045,10 @@ fn processQueuedPromptLoop(
             .stop_state = stop_state,
             .finish_trace = &finish_trace,
         };
-        // The request never went out, so steering that joins here goes into
-        // this step's request, and the step is not spent. The only text the
-        // turn wrote so far is a resumed turn's, from its earlier run: the
-        // cancel keeps it, and steering follows it in that run's place
-        // (`EarlierRun`), so the step sends a new request.
-        if (config.cancel_flag.load(.seq_cst)) {
-            if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, step_ctx.step_id)) {
-                runtime_telemetry.traceCancelObserved(step_ctx, false);
-                try step_cancel.interrupt(earlier_run.text(), .turn);
-                return;
-            }
-            step_cancel.resend.drop();
-            recovery_resume = null;
-        }
+        if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.beforeRequest(earlier_run, semantic_presentation)) {
+            .steered => {},
+            .interrupted => return,
+        };
         _ = overlay_arena_state.reset(.retain_capacity);
         const overlay_arena = overlay_arena_state.allocator();
         // A changed runtime context joins this boundary before its steering,
@@ -10002,7 +10066,8 @@ fn processQueuedPromptLoop(
             try insertBoundaryNotes(arena, &within_turn_suffix, compacted_suffix_len, &update);
             debug_trace.logf("context", "runtime context update queued step={d} bytes={d}", .{ current_step_index, note.len });
         }
-        const steering_action = try observe_steering_boundary(deps, arena, overlay_arena, &within_turn_suffix, turn_id, .model);
+        const earlier_run_waited = earlier_run.waits();
+        const steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, turn_id, step_ctx.step_id);
         if (steering_action == .handoff) {
             // A resumed turn's first step keeps the text its earlier run
             // wrote, as a cancel before it does.
@@ -10020,6 +10085,18 @@ fn processQueuedPromptLoop(
                 &finish_trace,
             );
             return;
+        }
+        if (earlier_run_waited) {
+            // Steering that joined took the earlier run's place, so the
+            // resend that run planned goes too. A cancel that came while the
+            // step read its runtime context ends as one at the step's start,
+            // before the earlier run is restored or its reply delivered.
+            if (earlier_run.steered) {
+                step_cancel.resend.drop();
+            } else if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.beforeRequest(earlier_run, semantic_presentation)) {
+                .steered => {},
+                .interrupted => return,
+            };
         }
         var ephemeral_overlay: std.ArrayList(ChatMessage) = .empty;
         try ephemeral_overlay.appendSlice(overlay_arena, runtime_context.messages());
@@ -10085,10 +10162,11 @@ fn processQueuedPromptLoop(
                     .{checkpoint.assistant_source.len},
                 );
                 // A host that already holds the reply got its closing newline
-                // too; one that holds none of the turn gets both now.
+                // too; one that holds none of the turn gets both now, or the
+                // newline after the text the step showed as it started.
                 try stream_ctx.restoreRecoverySource(
                     checkpoint.assistant_source,
-                    job.recovery_source_already_presented,
+                    earlier_run.shown,
                 );
                 if (!job.recovery_source_already_presented) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
                 try finishCommonAssistantTerminal(
@@ -10109,7 +10187,7 @@ fn processQueuedPromptLoop(
             }
             try stream_ctx.restoreRecoverySource(
                 checkpoint.assistant_source,
-                job.recovery_source_already_presented,
+                earlier_run.shown,
             );
             try stream_ctx.beginRecoveryAttempt();
         }
@@ -10181,9 +10259,9 @@ fn processQueuedPromptLoop(
         // The caller ends a turn this step's error leaves; it reads here
         // whether fx closed the request for a closed window.
         errdefer finalization.request_closed = request_recovery.isClosed();
-        const resumed = recovery_resume;
-        recovery_resume = null;
-        if (try request_recovery.start(route_fast_mode, resumed) == null) {
+        // The turn's first request resumes the one a previous fx process left
+        // unfinished, unless steering took the earlier run's place.
+        if (try request_recovery.start(route_fast_mode, earlier_run.takeResume()) == null) {
             // The module asks before resending a resumed request. The turn
             // reaches the log now, with the question's record, so Esc ends
             // it and a relaunch asks again
@@ -10860,11 +10938,13 @@ fn processQueuedPromptLoop(
                         // rebuilt request, not wait for the reply after it.
                         const post_compaction_action = try observe_steering_boundary(deps, arena, overlay_arena, &within_turn_suffix, turn_id, .model);
                         if (post_compaction_action == .handoff) {
+                            // The turn is saved with the text the stream holds,
+                            // such as a resumed turn's earlier text.
                             try finish_steering_handoff(
                                 deps,
                                 finalization,
                                 job,
-                                null,
+                                stream_ctx.interruption_source_or(""),
                                 completed_tool_names.items,
                                 &interrupted_persisted,
                                 step_ctx,
