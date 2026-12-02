@@ -1105,7 +1105,7 @@ test "grep search never lists a Unix socket, and an open of one, as after a swap
     }
     const trace = try readTrace(alloc, trace_path);
     defer alloc.free(trace);
-    const expected = try std.fmt.allocPrint(alloc, "path={s} err=NoDevice", .{sock_path});
+    const expected = try alloc.print("path={s} err=NoDevice", .{sock_path});
     defer alloc.free(expected);
     try std.testing.expect(std.mem.find(u8, trace, expected) != null);
     try std.testing.expect(std.mem.find(u8, trace, "err=Unexpected") == null);
