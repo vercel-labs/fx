@@ -4429,6 +4429,97 @@ test "fx acp's end stops a session's subagent host only after the session's clos
     try std.testing.expectEqual(@as(usize, 0), open_stops.load(.seq_cst));
 }
 
+/// Parks the joiner's reload that holds the host. A reload that the red code lets hold a host the close
+/// then stops stays parked, as its use would read freed memory, so the gate outlives the test.
+var reload_in_hand_gate: @import("prompt_test_controls.zig").Gate = .{};
+var close_decided_gate: @import("prompt_test_controls.zig").Gate = .{};
+
+// The last holder of an empty session decides to close it. A client that joins after that decision and
+// before the close takes the session out of the table, and then loads it again, must never hold the
+// subagent host that the close stops.
+test "a client that joins after the last holder decided to close never holds the subagent host that the close stops" {
+    if (comptime !server.follow_supported) return error.SkipZigTest;
+    const prompt_test_controls = @import("prompt_test_controls.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var owner_capture = try tmp.dir.createFile(io_mod.getIo(), "owner.jsonl", .{ .read = true });
+    defer owner_capture.close(io_mod.getIo());
+    var joiner_capture = try tmp.dir.createFile(io_mod.getIo(), "joiner.jsonl", .{ .read = true });
+    defer joiner_capture.close(io_mod.getIo());
+    var owner = try initAcpSessionTestState(&test_host, arena, workspace_path, owner_capture);
+    owner.connection_id = 1;
+    defer owner.deinit();
+    owner.host.store = try session_adapter.Store.open(owner.host.alloc, home_path);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&owner, arena, &new_msg);
+    const session = server.firstSession(&owner).?;
+    try std.testing.expect(session.subagent_host != null);
+    const load_params = try arena.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ session.session_id, workspace_path });
+    var joiner = try initAcpSessionTestState(&test_host, arena, workspace_path, joiner_capture);
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+
+    var taken_in_hand = std.atomic.Value(usize).init(0);
+    prompt_test_controls.subagent_host_taken_in_hand = &taken_in_hand;
+    defer prompt_test_controls.subagent_host_taken_in_hand = null;
+    prompt_test_controls.subagent_host_in_hand_gate = &reload_in_hand_gate;
+    defer prompt_test_controls.subagent_host_in_hand_gate = null;
+    defer prompt_test_controls.subagent_host_in_hand.store(0, .seq_cst);
+    prompt_test_controls.close_decided_gate = &close_decided_gate;
+    defer prompt_test_controls.close_decided_gate = null;
+
+    // The owner's input ends: it is the last member, then the last holder, and it decides to close.
+    try std.testing.expect(!server.leaveMember(&owner, session, .left));
+    const Holder = struct {
+        fn run(holder: *server.ServerState, held: *server.ActiveSessionState) void {
+            server.releaseMembershipForSession(holder, held, .left);
+        }
+    };
+    const holder = try std.Thread.spawn(.{}, Holder.run, .{ &owner, session });
+    close_decided_gate.awaitReached();
+
+    // A client joins now, and loads the session again.
+    const Joiner = struct {
+        fn run(state: *server.ServerState, params: []const u8) void {
+            // Not the testing allocator: a reload that the red code parks for good keeps this memory.
+            var join_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer join_arena.deinit();
+            var join_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/load", .params_raw = params };
+            handleLoadSession(state, join_arena.allocator(), &join_msg) catch {};
+            var reload_msg = jsonrpc.Message{ .id = .{ .integer = 3 }, .method = "session/load", .params_raw = params };
+            handleLoadSession(state, join_arena.allocator(), &reload_msg) catch {};
+            // A reload that holds no host parks nowhere: it marks the gate as it ends.
+            reload_in_hand_gate.mark();
+        }
+    };
+    const loader = try std.Thread.spawn(.{}, Joiner.run, .{ &joiner, load_params });
+    reload_in_hand_gate.awaitReached();
+    // The close goes on, and stops the host.
+    close_decided_gate.release();
+    holder.join();
+    if (taken_in_hand.load(.seq_cst) != 0) {
+        // The reload holds the host the close just freed. Its use would read freed memory, so it stays parked.
+        loader.detach();
+        return error.TestUnexpectedResult;
+    }
+    reload_in_hand_gate.release();
+    loader.join();
+}
+
 test "a switch away from a session drops the reports its host queued and closes its host" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

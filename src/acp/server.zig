@@ -2708,6 +2708,7 @@ fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) 
         // StaysOpenWhileMember, mutant-b-wait-no-recheck).
         if (!keepIfLastHolder(state, index, .joined_during_wait)) return;
     }
+    prompt_test_controls.noteCloseDecided();
     closeSession(state, membership.session);
 }
 

@@ -198,6 +198,16 @@ pub var subagent_host_in_hand_gate: ?*Gate = null;
 pub var subagent_host_taken_in_hand: ?*std.atomic.Value(usize) = null;
 pub var subagent_host_open_stops: ?*std.atomic.Value(usize) = null;
 
+/// Set by a unit test. The last holder that decided to close a session parks on `close_decided_gate`
+/// (`parkFirst`) before its close starts (`releaseMembershipAt`). Null outside a test.
+pub var close_decided_gate: ?*Gate = null;
+
+pub fn noteCloseDecided() void {
+    if (comptime builtin.is_test) {
+        if (close_decided_gate) |gate| gate.parkFirst();
+    }
+}
+
 pub fn noteSubagentHostInHand(host: *const anyopaque) void {
     if (comptime builtin.is_test) {
         if (subagent_host_in_hand_gate) |gate| {
