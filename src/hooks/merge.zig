@@ -16,7 +16,9 @@ const Builder = struct {
     alloc: std.mem.Allocator,
     /// Every string allocated so far, freed when the merge ends.
     scratch: std.ArrayList([]u8) = .empty,
-    /// Notices in the order they were added. Their text points into scratch.
+    /// Notices in the order they were added. Their text points into `scratch`,
+    /// static strings, or the caller's `results` (all outlive `buildNotices`,
+    /// which copies every text before `merge` returns).
     pending: std.ArrayList(PendingNotice) = .empty,
 
     fn deinit(self: *Builder) void {

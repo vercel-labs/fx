@@ -612,8 +612,11 @@ const ListScanner = struct {
             defer dir.close(self.io);
             var it = dir.iterate();
             while (it.next(self.io) catch {
-                if (self.bounds) |b| b.limited = true;
-                break :scan;
+                if (self.bounds) |b| {
+                    b.limited = true;
+                    break :scan;
+                }
+                continue :scan;
             }) |item| {
                 if (self.bounds) |b| {
                     b.visited += 1;
