@@ -185,8 +185,14 @@
 #   no-nudge      the mark does not wake the blocked loop, so a
 #                 request noted after the loop looked is never
 #                 answered                                           deadlock
+#   refuse-first  main's stop refuses the request before it cancels
+#                 the subagent's turn, as fx did before, so the
+#                 subagent can save the call as refused              StopSavesCancelled
 #
-# No trace driver runs fx along it yet.
+# No trace driver runs fx along it yet. The inline tests "a stop cancels the
+# child's turn before it refuses the request the child waits on" and "a close
+# cancels the child's turn ..." in tool_host.zig hold fx between the stop's two
+# steps.
 #
 # The QuestionRoute configs:
 #
@@ -293,6 +299,7 @@ ParentApproval parent-approval-mutation-no-fallback deadlock
 ParentApproval parent-approval-mutation-note-lost deadlock
 ParentApproval parent-approval-mutation-no-nudge deadlock
 ParentApproval parent-approval-mutation-acp-no-ask temporal
+ParentApproval parent-approval-mutation-refuse-first StopSavesCancelled
 QuestionRoute question-route -
 QuestionRoute question-route-deep -
 QuestionRoute question-route-today NoChildAsksUser
