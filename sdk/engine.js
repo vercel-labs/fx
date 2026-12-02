@@ -1783,18 +1783,25 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     return typeof optionId === "string" && Array.isArray(params?.options) && params.options.some((entry) => entry?.optionId === optionId);
   }
   // The one place that answers a permission question, for the native transport
-  // and for the WebAssembly core. A stale turn gets no answer.
+  // and for the WebAssembly core. It returns undefined when the turn was
+  // cancelled, so no answer goes out. A cancel does not wait for the app: the
+  // WebAssembly core is suspended until this answer comes back, and it cannot
+  // read the cancel from its input until then.
   async function answerPermissionQuestion(params) {
     const turn = activeTurn;
-    if (!isCurrentTurn(turn)) return null;
+    if (!isCurrentTurn(turn)) return undefined;
     emit("permission.request", { request: params });
-    if (!isCurrentTurn(turn)) return null;
+    if (!isCurrentTurn(turn)) return undefined;
     let optionId = null;
     // An onPermission that throws or returns nothing refuses the call.
-    try { optionId = options.onPermission ? await options.onPermission(params) : allowOnceOptionId(params); } catch {}
+    try {
+      optionId = options.onPermission
+        ? await Promise.race([options.onPermission(params), turn.whenCancelled])
+        : allowOnceOptionId(params);
+    } catch {}
+    if (!isCurrentTurn(turn)) return undefined;
     // The core waits for an answer it can read, so an option the question does not offer refuses the call.
     if (!offersOption(params, optionId)) optionId = null;
-    if (!isCurrentTurn(turn)) return null;
     emit("permission.resolve", { optionId });
     return optionId;
   }
@@ -2321,6 +2328,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const toolControllers = new Set();
     let finished = false;
     let cancelled = false;
+    let resolveCancelled;
+    const whenCancelled = new Promise((resolve) => { resolveCancelled = resolve; });
     let yieldSent = null;
     // Asks the core about this turn's running prompt: with the runtime's own
     // `direct` call when it has one (WebAssembly), or else with `method`. It
@@ -2363,6 +2372,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       transportBytes: 0,
       lastTransportActivityAt: null,
       get cancelled() { return cancelled; },
+      get whenCancelled() { return whenCancelled; },
       failImagePrep(error) {
         rejectImagePrep?.(error);
         rejectImagePrep = null;
@@ -2425,6 +2435,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           for (const entry of followUps.splice(0)) entry.rejectTurn?.(handedOffError());
         }
         cancelled = true;
+        resolveCancelled();
         cancelImagePrep?.();
         cancelImagePrep = null;
         rejectImagePrep = null;

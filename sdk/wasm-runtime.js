@@ -551,12 +551,14 @@ function createRuntime(options) {
 
   // The core's permission question during a turn. The engine answers it the way
   // it answers a client's message, and the answer goes back as the result of
-  // session/request_permission. No answer refuses the call.
+  // session/request_permission. No answer refuses the call. -1 means the turn
+  // was cancelled while the question waited, so the core stops the turn.
   function permissionAsk(paramsPtr, paramsLen, outPtr, outCap) {
     if (typeof options.permissionAnswerer !== "function") return 0;
     let params;
     try { params = JSON.parse(text(paramsPtr, paramsLen)); } catch { return 0; }
     return Promise.resolve(options.permissionAnswerer(params)).then((optionId) => {
+      if (optionId === undefined) return -1;
       const answer = encoder.encode(JSON.stringify(typeof optionId === "string"
         ? { outcome: { outcome: "selected", optionId } }
         : { outcome: { outcome: "cancelled" } }));
