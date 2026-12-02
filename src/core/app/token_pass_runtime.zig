@@ -227,10 +227,14 @@ pub fn Runtime(comptime App: type) type {
         /// model for its team: the Token Pass default with Token Pass, the
         /// built-in default otherwise. Saves nothing.
         fn applyStartModel(app: *App) !void {
-            if (!app_agents_runtime.Runtime(App).firstOpen(app)) return;
             const state = &app.token_pass_check;
             if (state.start_settled) return;
             if (state.start_model_source != .compiled_default) return;
+            if (!app_agents_runtime.Runtime(App).firstOpen(app)) {
+                // The first instance closed before its start model was known.
+                debug_trace.logf("token_pass", "start model dropped reason=first_instance_closed", .{});
+                return;
+            }
             const seed = &app.instances.seed;
             const agent = &app.main_agent;
             if (provider_runtime.providerOf(app, agent) != .gateway) return;
@@ -269,8 +273,16 @@ pub fn Runtime(comptime App: type) type {
         /// default because the team has Token Pass, once that is known to be
         /// true (`State.shouldNoteDefault`).
         fn noteStartModel(app: *App) !void {
-            if (!app_agents_runtime.Runtime(App).firstOpen(app)) return;
             const state = &app.token_pass_check;
+            if (!app_agents_runtime.Runtime(App).firstOpen(app)) {
+                // A closed first instance has no transcript for the note. Its
+                // model is still the one fx moved it to, since nothing can
+                // change it any more.
+                if (state.shouldNoteDefault(state.lookup.task != null, app.model_cache.tokenPassStatus() == .active, true)) {
+                    debug_trace.logf("token_pass", "start model note dropped reason=first_instance_closed", .{});
+                }
+                return;
+            }
             const model_is_default = std.mem.eql(u8, provider_runtime.modelOf(app, &app.main_agent), token_pass.default_model);
             if (!state.shouldNoteDefault(state.lookup.task != null, app.model_cache.tokenPassStatus() == .active, model_is_default)) return;
             try pushFirstInstanceNotice(app, token_pass.default_model_notice);
@@ -320,6 +332,41 @@ test "token pass check: a Token Pass notice that could not be written counts as 
     try std.testing.expect(app.token_pass_check.default_noted);
 }
 
+/// Traces the token_pass scope into a temporary file while a test runs, and reads back what it wrote.
+const TokenPassTrace = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    fn start(alloc: std.mem.Allocator) !TokenPassTrace {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(dir_path);
+        const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, "trace.log" });
+        errdefer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, path, "token_pass");
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    /// Stops the trace and returns what it wrote, or empty text when it wrote nothing. The caller frees it.
+    fn finish(self: *const TokenPassTrace, alloc: std.mem.Allocator) ![]u8 {
+        debug_trace.shutdown();
+        var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return alloc.dupe(u8, ""),
+            else => return err,
+        };
+        defer file.close(io_mod.getIo());
+        return io_mod.readFileToEnd(alloc, &file, 4096);
+    }
+
+    fn deinit(self: *TokenPassTrace, alloc: std.mem.Allocator) void {
+        debug_trace.resetForTest();
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
 const ClosedFirstStartFakeApp = struct {
     alloc: std.mem.Allocator = std.testing.allocator,
     workspace_root: []const u8 = "/Users/example/project",
@@ -360,11 +407,35 @@ test "token pass check: a closed first instance takes no start model" {
     defer app.selected_model.deinit(alloc);
     try app.selected_model.appendSlice(alloc, app.instances.seed.configured_model);
 
+    var capture = try TokenPassTrace.start(alloc);
+    defer capture.deinit(alloc);
     try Runtime(ClosedFirstStartFakeApp).applyStartModel(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
 
     try std.testing.expectEqualStrings(app.instances.seed.configured_model, app.selected_model.items);
     try std.testing.expectEqual(@as(usize, 0), app.notices);
     try std.testing.expect(!app.token_pass_check.fx_moved_to_default);
+    try std.testing.expect(std.mem.find(u8, trace, "start model dropped reason=first_instance_closed") != null);
+}
+
+test "token pass check: a settled start traces no drop when the first instance has closed" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{
+        .instances = .{ .first_open = false },
+        .token_pass_check = .{ .heard = true, .start_settled = true },
+    };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+
+    var capture = try TokenPassTrace.start(alloc);
+    defer capture.deinit(alloc);
+    try Runtime(ClosedFirstStartFakeApp).applyStartModel(&app);
+    try Runtime(ClosedFirstStartFakeApp).noteStartModel(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expect(std.mem.find(u8, trace, "dropped") == null);
 }
 
 test "token pass check: a closed first instance writes no start-model notice" {
@@ -377,10 +448,15 @@ test "token pass check: a closed first instance writes no start-model notice" {
     defer app.selected_model.deinit(alloc);
     try app.selected_model.appendSlice(alloc, token_pass.default_model);
 
+    var capture = try TokenPassTrace.start(alloc);
+    defer capture.deinit(alloc);
     try Runtime(ClosedFirstStartFakeApp).noteStartModel(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
 
     try std.testing.expectEqual(@as(usize, 0), app.notices);
     try std.testing.expect(!app.token_pass_check.default_noted);
+    try std.testing.expect(std.mem.find(u8, trace, "start model note dropped reason=first_instance_closed") != null);
 }
 
 test "token pass check: the start model goes to the first instance while another instance is on show" {
