@@ -2384,6 +2384,83 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace masks a secret that a URL, a closing quote, or an open quote runs into",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      // Fake secrets. In each command the masked part of one secret runs up
+      // to where another secret's key or prefix starts.
+      const commands: Array<[string, string, string]> = [
+        ["trace_run_url_password", "echo ok\nhttps://example.com:8080\nPASSWORD=p@sswordLEAKED999", "sswordLEAKED999"],
+        ["trace_run_url_api_key", "echo ok\nhttps://example.com:8080\nAPI_KEY='user@LEAKED_API999'", "LEAKED_API999"],
+        ["trace_run_quote_token", "echo ok\nAPI_KEY='a'TOKEN='LEAK_AFTER_QUOTE1'", "LEAK_AFTER_QUOTE1"],
+        ["trace_run_quote_bearer", "echo ok\nAPI_KEY='a'Bearer LEAK_BEARER_TOKEN_123456", "LEAK_BEARER_TOKEN_123456"],
+        ["trace_run_quote_url", "echo ok\nAPI_KEY='a'https://user:pass,LEAK_URL_PASS@example.com", "LEAK_URL_PASS"],
+        ["trace_run_quote_cfg", "echo ok\nAPI_KEY='a'CFG.TOKEN='LEAK_CFG_TOKEN'", "LEAK_CFG_TOKEN"],
+        ["trace_run_open_quote", "echo ok\nDATABASE_URL='UNCLOSED1\nexport TOKEN='part1 LEAKED_SECRET2'", "LEAKED_SECRET2"],
+        ["trace_run_inner_key", "echo ok\nTOKEN='A API_KEY=B'LEAKA1", "LEAKA1"],
+        ["trace_run_glued_key", "echo ok\nDATABASE_URL='bTOKEN=LEAKB1TOKEN='", "LEAKB1"],
+        ["trace_run_url_no_at", "echo ok\nhttps://user:LEAKE2\nPASSWORD=p@host.example", "LEAKE2"],
+      ];
+      const rootPrompt = "Run the secret run fixture.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(rootPrompt)) return finalText("unexpected request");
+        for (const [id, command] of commands) {
+          if (!body.includes(`"toolCallId":"${id}"`)) return toolCall(command, {}, id);
+        }
+        return finalText("secret runs done");
+      });
+
+      activeSession = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+          FX_PERMISSION_MODE: "yolo",
+          FX_TRACE: "0",
+          FX_TRACE_LOG: undefined,
+          FX_TRACE_STDERR: "0",
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(rootPrompt);
+      await activeSession.waitForReplyAndTurnEnd("secret runs done", TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at",
+        TIMEOUT,
+      );
+      const records = readFileSync(latestTraceReportPath(root.root), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; [field: string]: unknown });
+      const calls = records.filter((record) => record.type === "tool_call" || record.type === "failed_tool_call");
+      // The arguments only: a shell that runs a fake token as a command name
+      // prints it in its error, where it has no secret's shape.
+      for (const [id, , leak] of commands) {
+        const call = calls.find((record) => record.call_id === id);
+        expect(call).toBeDefined();
+        expect(String(call!.args)).toContain("echo ok");
+        expect(String(call!.args)).not.toContain(leak);
+      }
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace masks the secrets in an always-approved command",
     async () => {
       const root = createIsolatedRoot();
