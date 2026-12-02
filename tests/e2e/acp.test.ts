@@ -3995,6 +3995,46 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP /compact that names calls to rerun is an ordinary prompt, not a compaction",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-manual-compact-rerun-");
+      const gateway = startFakeGateway([finalText("Answered as a prompt.")], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        const sessionId = await startAutoSession(client);
+
+        // `_meta.fx.rerun` is a list of call ids on the wire.
+        client.send({
+          jsonrpc: "2.0",
+          id: 40,
+          method: "session/prompt",
+          params: {
+            sessionId,
+            prompt: [{ type: "text", text: "/compact" }],
+            _meta: { fx: { rerun: ["call-1"] } },
+          },
+        });
+        const answer = await readUntilResponses(client, [40], TIMEOUT);
+        expect(answer.responses.get(40)?.error).toBeUndefined();
+        expect(answer.responses.get(40)?.result?.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.requests[0]!.body).toContain("/compact");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP session/cancel stops an in-flight /compact cleanly and rejects steered /compact",
     async () => {
       const root = createIsolatedRoot("fx-acp-manual-compact-cancel-");

@@ -1783,9 +1783,10 @@ fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) vo
 /// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
 /// with non-text content blocks (images, resources, resource links, etc.) or
 /// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
-/// fast-paths out without JSON parsing when `"compact"` does not appear in
-/// `params_raw`, so the reader thread never touches the filesystem or decodes
-/// attachments (`RULES.md` R2.1, R2.4).
+/// fast-paths out without JSON parsing when neither `"compact"` nor a `\u`
+/// escape, which could spell it, appears in `params_raw`, so the reader
+/// thread never touches the filesystem or decodes attachments (`RULES.md`
+/// R2.1, R2.4).
 pub fn isManualCompactParams(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
@@ -1795,7 +1796,7 @@ pub fn isManualCompactParams(
     if (comptime host_target.is_wasm) return false;
     if (state.cfg.minimalKernel() or session.journal != null) return false;
     const raw = params_raw orelse return false;
-    if (std.mem.find(u8, raw, "compact") == null) return false;
+    if (std.mem.find(u8, raw, "compact") == null and std.mem.find(u8, raw, "\\u") == null) return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
@@ -1805,7 +1806,7 @@ pub fn isManualCompactParams(
     const obj = parsed.value.object;
     if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
         (acp_types.fxMetaBool(obj, "freshOutput") orelse false) or
-        (acp_types.fxMetaBool(obj, "rerun") orelse false)) return false;
+        hasRerunMeta(obj)) return false;
     const prompt_arr = obj.get("prompt") orelse return false;
     if (prompt_arr != .array or prompt_arr.array.items.len == 0) return false;
 
@@ -1822,6 +1823,17 @@ pub fn isManualCompactParams(
         matched = true;
     }
     return matched;
+}
+
+/// Whether the prompt carries `_meta.fx.rerun`. It is a list of call ids on
+/// the wire, so any value but null or false counts.
+fn hasRerunMeta(obj: std.json.ObjectMap) bool {
+    const value = acp_types.fxMetaField(obj, "rerun") orelse return false;
+    return switch (value) {
+        .null => false,
+        .bool => |set| set,
+        else => true,
+    };
 }
 
 fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcome {
@@ -9931,6 +9943,13 @@ test "ACP isManualCompactParams matches only bare text /compact on native non-jo
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}"));
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"freshOutput\":true}}}"));
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":true}}}"));
+    // On the wire `rerun` is a list of call ids (`parsePromptInputWithFirstImageId`).
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":[\"call-1\"]}}}"));
+    try std.testing.expect(try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":null}}}"));
+    try std.testing.expect(try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":false}}}"));
+    // JSON escapes decode to the same text, so the raw bytes need not hold `compact`.
+    try std.testing.expect(try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/\\u0063ompact\"}]}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/\\u0063ompact keep plan\"}]}"));
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"resource_link\",\"uri\":\"file:///Users/example/work/a.txt\",\"name\":\"a.txt\"}]}"));
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}"));
 
