@@ -201,7 +201,8 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
 /// Returns the deterministic final command segment for default sh list
 /// semantics. Quotes, substitutions, `#` comments, and line continuations are
 /// read as the shell reads them, as in `word_end`, so an operator inside one
-/// ends no segment. Returns null when a quote or substitution is never closed.
+/// ends no segment. The `&` or `|` of a redirection, as in `2>&1` or `>|out`,
+/// ends no segment either. Returns null when a quote or substitution is never closed.
 pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, command, whitespace);
     if (trimmed.len == 0) return null;
@@ -214,18 +215,23 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     var last_segment: ?[]const u8 = null;
     // Whether the next byte starts a word: only a `#` there starts a comment.
     var word_start = true;
+    // The last byte read on its own, not quoted or escaped, for `inRedirection`.
+    var last_plain: u8 = 0;
     var i: usize = 0;
     while (i < command.len) {
         const ch = command[i];
         if (ch == '#' and word_start) {
             // The comment runs to the end of its line, and that newline ends the segment.
             comment_start = i;
+            last_plain = 0;
             i = std.mem.findScalarPos(u8, command, i, '\n') orelse break;
             continue;
         }
         // A line continuation keeps the state.
         if (!joinsLines(command, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
-        switch (ch) {
+        // The `&` or `|` of a redirection, as in `2>&1` or `>|out`, ends no command.
+        const redirection = (ch == '&' or ch == '|') and inRedirection(command, i, last_plain);
+        if (!redirection) switch (ch) {
             '&' => return null,
             '|' => {
                 // The shell joins `|`, a line continuation, and `|` into `||`.
@@ -242,13 +248,16 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
                 segment_start = i + 1;
             },
             else => {},
-        }
+        };
         if (ch == '\\') {
             if (i + 1 >= command.len) return null;
+            if (!joinsLines(command, i)) last_plain = 0;
             i += 2;
             continue;
         }
-        i = pieceEnd(command, i, .word, 0) orelse return null;
+        const end = pieceEnd(command, i, .word, 0) orelse return null;
+        last_plain = if (end == i + 1) ch else 0;
+        i = end;
     }
 
     const segment = trimCommandText(command[segment_start .. comment_start orelse command.len]);
@@ -688,6 +697,25 @@ test "terminal segment reads a short circuit split by a line continuation" {
     try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("false |\\\n grep foo").?);
 }
 
+test "terminal segment reads the & or | of a redirection as part of the command" {
+    // `>|` writes a file even with noclobber set, and `2>&1`, `&>`, and `<&`
+    // copy or open file descriptors: none of them starts another command.
+    for ([_][]const u8{
+        "ls >| grep",
+        "ls >\\\n| grep",
+        "grep foo bar 2>&1",
+        "grep foo bar &>out",
+        "diff a b <&0",
+    }) |command| {
+        try std.testing.expectEqualStrings(command, terminal_exit_segment(command).?);
+    }
+    // An escaped `>` is a literal byte, so the `|` after it is a pipe.
+    try std.testing.expectEqualStrings("grep", terminal_exit_segment("ls \\>| grep").?);
+    // A pipe after a redirection still starts the next command.
+    try std.testing.expectEqualStrings("wc -l", terminal_exit_segment("grep foo 2>&1 | wc -l").?);
+    try std.testing.expect(terminal_exit_segment("grep foo 2>&1 && echo done") == null);
+}
+
 test "a backslash before a newline joins the start of a substitution" {
     // The shell removes the backslash and the newline before it reads `$(`.
     const command = "ls $\\\n(echo a; grep foo)";
@@ -865,6 +893,7 @@ const fuzz_fragments = [_][]const u8{
     "10s",  "sudo", "bash", "nohup", "'",    "\"",     "\\",   "\\ ",
     "|",    "&&",   "&",    ";",     ">",    "=",      "-",    "\u{e9}",
     "$(",   ")",    "${",   "}",     "`",    "$'",     "#",    "\r",
+    "\\\n", ">|",   ">&",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -897,7 +926,7 @@ fn fuzzClassification(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(@intFromPtr(command.ptr) + command.len, @intFromPtr(tail.ptr) + tail.len);
     if (terminal_exit_segment(command)) |segment| {
         try std.testing.expect(isWithin(command, segment) and segment.len > 0);
-        try std.testing.expectEqualStrings(std.mem.trim(u8, segment, whitespace), segment);
+        try std.testing.expectEqualStrings(trimCommandText(segment), segment);
     }
 
     const base = base_command_token(command) orelse return;
