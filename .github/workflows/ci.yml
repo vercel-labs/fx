@@ -177,6 +177,12 @@ jobs:
       - name: Test the libfx folder check and the engine move tool
         run: python3 -m unittest scripts.tests.test_check_libfx_folder scripts.tests.test_move_engine_folder
 
+      - name: Check the session format boundary
+        run: ./scripts/check-session-format-boundary.sh
+
+      - name: Test the session format check
+        run: python3 -m unittest scripts.tests.test_check_session_format
+
       - name: Check protocol boundary
         run: ./scripts/check-protocol-boundary.sh
 
@@ -1728,6 +1734,7 @@ jobs:
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/check-session-format-boundary.sh
             scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
