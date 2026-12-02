@@ -1834,7 +1834,7 @@ fn record_wire(record: Record) RecordWire {
 fn render_json(alloc: Allocator, value: anytype) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(value, &out.writer) catch
         return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.toOwnedSlice();

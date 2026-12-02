@@ -1,6 +1,7 @@
 //! The native/Wasm adapter for the shared semantic observer. This deliberately
 //! projects safe fields instead of serializing requests, history, or replay state.
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const types = @import("../core/shared/types.zig");
 const limits = @import("../core/config/context_limits.zig");
@@ -180,7 +181,7 @@ const Content = struct {
             break :blk true;
         } else blk: {
             if (jsonrpc.exceedsValueDepth(value)) break :blk false;
-            std.json.Stringify.value(value, .{}, &out) catch break :blk false;
+            text_utils.writeJsonCompact(value, &out) catch break :blk false;
             break :blk true;
         };
         if (!success or out.buffered().len > self.remaining) {

@@ -2542,7 +2542,7 @@ pub const Runtime = struct {
         // The save is the last step that can fail, so a failure leaves no
         // active work in the log with nothing behind it.
         if (open_now) try self.startTurnWorkInLog(child_id, work_id, started_by);
-        debug_trace.eventf("mailbox", if (started_by == .user) "user_work" else "turn_work", .{}, "child={s} work_id={s} started_by={s} opened={}", .{ child_id, work_id, @tagName(started_by), open_now });
+        debug_trace.eventfDynamic("mailbox", if (started_by == .user) "user_work" else "turn_work", .{}, "child={s} work_id={s} started_by={s} opened={}", .{ child_id, work_id, @tagName(started_by), open_now });
         return work_id;
     }
 

@@ -45,6 +45,7 @@
     {"name": "session_optional_fields", "module": "fx", "test": "durable session optional fields handle fuzzed ownership paths", "iterations": 3000000},
     {"name": "session_work_provenance", "module": "fx", "test": "per-turn work provenance parser handles fuzzed ownership paths", "iterations": 2100000},
     {"name": "diff_rows", "module": "fx", "test": "diff rows stay terminal-safe and saveable on fuzzed file text", "iterations": 200000},
+    {"name": "terminal_preview", "module": "fx", "test": "terminalPreview on fuzzed bytes shows no control byte and keeps valid text valid", "iterations": 2000000},
     {"name": "session_conversation_frame", "module": "fx", "test": "conversation frame decoder stays bounded under fuzzed bytes", "iterations": 3000000},
     {"name": "session_conversation_piece", "module": "fx", "test": "v2 conversation pieces stay bounded under fuzzed bytes", "iterations": 300000},
     {"name": "session_settings", "module": "fx", "test": "v2 session settings and compaction lines stay bounded under fuzzed bytes", "iterations": 300000},
@@ -179,7 +180,9 @@
     {"name": "response_language_expectation", "module": "fx", "test": "response language expectation stays conservative on fuzzed prompts", "iterations": 100000},
     {"name": "cert_der_check", "module": "fx", "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes", "iterations": 1000000},
     {"name": "proxy_url", "module": "fx", "test": "a proxy URL parses into a route or is refused on fuzzed bytes", "iterations": 1000000},
+    {"name": "gateway_base_url", "module": "fx", "test": "decide and warningText keep their rules on fuzzed bytes", "iterations": 500000},
     {"name": "proxy_no_proxy", "module": "fx", "test": "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes", "iterations": 1000000},
-    {"name": "proxy_connect_reply", "module": "fx", "test": "a CONNECT reply head is read to its blank line or refused on fuzzed bytes", "iterations": 1000000}
+    {"name": "proxy_connect_reply", "module": "fx", "test": "a CONNECT reply head is read to its blank line or refused on fuzzed bytes", "iterations": 1000000},
+    {"name": "base64_decode", "module": "fx", "test": "base64_decode matches std.base64 across standard, url-safe, and ignore-whitespace decoders on fuzzed bytes", "iterations": 2000000}
   ]
 }

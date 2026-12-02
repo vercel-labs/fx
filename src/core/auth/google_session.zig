@@ -15,6 +15,7 @@
 //! `signOutOnDevice` takes the same lock.
 
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
@@ -639,10 +640,54 @@ fn publishAndVerifyKeychain(alloc: Allocator, keychain: KeychainBackend, bytes: 
     if (!std.mem.eql(u8, bytes, persisted)) return error.GoogleSessionKeychainWriteMismatch;
 }
 
+const AccountEntry = struct {
+    key: []const u8,
+    value: AccountInput,
+};
+
+const AccountsList = struct {
+    items: []AccountEntry = &.{},
+
+    pub fn jsonParse(
+        allocator: Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!@This() {
+        if (.object_begin != try source.next()) return error.UnexpectedToken;
+        var list: std.ArrayList(AccountEntry) = .empty;
+        while (true) {
+            const token = try source.nextAlloc(allocator, options.allocate.?);
+            const key = switch (token) {
+                .string, .allocated_string => |slice| slice,
+                .object_end => break,
+                else => return error.UnexpectedToken,
+            };
+            const value = try json_decode.innerParse(AccountInput, allocator, source, options);
+            var existing: ?usize = null;
+            for (list.items, 0..) |entry, idx| {
+                if (std.mem.eql(u8, entry.key, key)) {
+                    existing = idx;
+                    break;
+                }
+            }
+            if (existing) |idx| {
+                switch (options.duplicate_field_behavior) {
+                    .use_first => {},
+                    .@"error" => return error.DuplicateField,
+                    .use_last => list.items[idx].value = value,
+                }
+            } else {
+                try list.append(allocator, .{ .key = key, .value = value });
+            }
+        }
+        return .{ .items = list.items };
+    }
+};
+
 const JsonRecord = struct {
     schema_version: i64,
     active_account_sub: []const u8,
-    accounts: std.json.ArrayHashMap(AccountInput),
+    accounts: AccountsList,
 };
 
 /// Parses a versioned Google session JSON record (`bytes`). Caller owns the
@@ -663,7 +708,7 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     defer zeroParsedSecrets(bytes, parsed);
 
     if (parsed.schema_version != schema_version) return error.InvalidGoogleSession;
-    const count = parsed.accounts.map.count();
+    const count = parsed.accounts.items.len;
     if (count == 0) return error.InvalidGoogleSession;
     if (count > max_accounts) return error.GoogleSessionTooManyAccounts;
     if (!validSubject(parsed.active_account_sub)) return error.InvalidGoogleSession;
@@ -675,10 +720,9 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     errdefer record.deinit(alloc);
 
     try record.accounts.ensureTotalCapacity(alloc, count);
-    var it = parsed.accounts.map.iterator();
-    while (it.next()) |entry| {
-        const input = entry.value_ptr.*;
-        if (!std.mem.eql(u8, entry.key_ptr.*, input.subject)) return error.InvalidGoogleSession;
+    for (parsed.accounts.items) |entry| {
+        const input = entry.value;
+        if (!std.mem.eql(u8, entry.key, input.subject)) return error.InvalidGoogleSession;
         try validateAccountInput(input);
         record.accounts.appendAssumeCapacity(try Account.init(alloc, input));
     }
@@ -718,21 +762,40 @@ pub fn stringify(alloc: Allocator, record: Record) ParseError![]u8 {
 
 fn writeRecordJson(writer: *std.Io.Writer, active_sub: []const u8, accounts: []const Account) std.Io.Writer.Error!void {
     try writer.writeAll("{\"schema_version\":1,\"active_account_sub\":");
-    try std.json.Stringify.value(active_sub, .{}, writer);
+    try text_utils.writeJsonCompact(active_sub, writer);
     try writer.writeAll(",\"accounts\":{");
     for (accounts, 0..) |account, i| {
         if (i > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(account.subject, .{}, writer);
-        try writer.writeByte(':');
-        try std.json.Stringify.value(account.asInput(), .{ .emit_null_optional_fields = false }, writer);
+        try text_utils.writeJsonCompact(account.subject, writer);
+        try writer.writeAll(":{\"subject\":");
+        try text_utils.writeJsonCompact(account.subject, writer);
+        try writer.writeAll(",\"email\":");
+        try text_utils.writeJsonCompact(account.email, writer);
+        try writer.writeAll(",\"client_id\":");
+        try text_utils.writeJsonCompact(account.client_id, writer);
+        try writer.writeAll(",\"refresh_token\":");
+        try text_utils.writeJsonCompact(account.refresh_token, writer);
+        try writer.print(",\"refresh_token_expires_at_s\":{d},\"access_token\":", .{account.refresh_token_expires_at_s});
+        try text_utils.writeJsonCompact(account.access_token, writer);
+        try writer.print(",\"access_token_expires_at_s\":{d},\"dpop_private_key\":", .{account.access_token_expires_at_s});
+        try text_utils.writeJsonCompact(account.dpop_private_key, writer);
+        if (account.dpop_nonce) |nonce| {
+            try writer.writeAll(",\"dpop_nonce\":");
+            try text_utils.writeJsonCompact(nonce, writer);
+        }
+        try writer.writeAll(",\"granted_scopes\":[");
+        for (account.granted_scopes, 0..) |scope, j| {
+            if (j > 0) try writer.writeByte(',');
+            try text_utils.writeJsonCompact(scope, writer);
+        }
+        try writer.writeAll("]}");
     }
     try writer.writeAll("}}\n");
 }
 
 fn zeroParsedSecrets(source_bytes: []const u8, parsed: JsonRecord) void {
-    var it = parsed.accounts.map.iterator();
-    while (it.next()) |entry| {
-        const value = entry.value_ptr.*;
+    for (parsed.accounts.items) |entry| {
+        const value = entry.value;
         zeroArenaSlice(source_bytes, value.refresh_token);
         zeroArenaSlice(source_bytes, value.access_token);
         zeroArenaSlice(source_bytes, value.dpop_private_key);

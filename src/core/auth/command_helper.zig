@@ -10,6 +10,7 @@ const io_mod = @import("../shared/io.zig");
 const bounded_process = @import("../shared/bounded_process.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 pub const max_output_bytes: usize = 16 * 1024;
 pub const max_stderr_bytes: usize = 4 * 1024;
@@ -493,9 +494,10 @@ test "cancel stops a running helper" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    // The canceller reads `cancel` on this stack, so it is joined on every exit, also when `run` fails.
+    defer thread.join();
     const started_ms = io_mod.milliTimestamp();
     var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", "exec sleep 5" }, null, &cancel, test_timeout_ms);
-    thread.join();
     defer result.deinit(std.testing.allocator);
     _ = try expectFailure(&result, .cancelled);
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 2_000);
@@ -539,8 +541,9 @@ test "cancel stops what a running helper started" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel, .tmp = &tmp };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    // The canceller reads `cancel` and `tmp` on this stack, so it is joined on every exit, also when `run` fails.
+    defer thread.join();
     var result = try run(alloc, &.{ "/bin/sh", "-c", script }, null, &cancel, test_timeout_ms);
-    thread.join();
     defer result.deinit(alloc);
     _ = try expectFailure(&result, .cancelled);
     try expectBackgroundChildGone(alloc, &tmp);
@@ -560,8 +563,9 @@ fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir)
     const io = std.testing.io;
     const text = try tmp.dir.readFileAlloc(io, "bg.pid", alloc, .limited(64));
     defer alloc.free(text);
-    const pid_text = std.mem.trim(u8, text, " \n");
-    _ = try std.fmt.parseInt(std.posix.pid_t, pid_text, 10);
+    const pid_text = std.mem.trim(u8, text, " \t\r\n");
+    // A pid that does not name one process fails here: `ps -p 0` lists nothing, so the check would pass, and pid 1 never goes.
+    _ = try testing_pid.parse(pid_text);
     const deadline_ms = io_mod.milliTimestamp() + 2_000;
     while (true) {
         const ps = try std.process.run(alloc, io, .{ .argv = &.{ "ps", "-o", "stat=", "-p", pid_text } });
@@ -573,6 +577,15 @@ fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir)
         // A killed process gives no signal to a process that is not its
         // parent, so this polls `ps` until it is gone.
         io_mod.sleep(20 * std.time.ns_per_ms);
+    }
+}
+
+test "the background child check refuses a pid file that names no one process" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "1\n", "0\n", "-1\n", "\n" }) |text| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bg.pid", .data = text });
+        try std.testing.expectError(error.NotOneProcess, expectBackgroundChildGone(std.testing.allocator, &tmp));
     }
 }
 

@@ -1593,6 +1593,36 @@ describe("MCP login", () => {
     for (const raw of ["\u000b", "\u000c"]) expect(login.stderr).not.toContain(raw);
   }, 60_000);
 
+  test("fx mcp login names no error code that is only spaces, and says the HTTP status when a description follows", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"   ","error_description":"expired"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (its token endpoint answered HTTP 400).\n");
+    expect(login.stderr).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
+  }, 60_000);
+
+  test("fx mcp login drops the spaces after an error code and joins its description with no space before the colon", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant  ","error_description":"expired"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: expired).\n");
+    expect(login.stderr).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
+  }, 60_000);
+
+  test("fx mcp login names no error code that is only spaces with no description, and says the HTTP status", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"   "}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (its token endpoint answered HTTP 400).\n");
+    expect(login.stderr).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
+  }, 60_000);
+
   // The description is the server's own text and is not checked for control bytes where it is read; the sign-in's
   // words escape it where they are printed.
   test("fx mcp login prints a control byte in the error description escaped, never raw", async () => {

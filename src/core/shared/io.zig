@@ -11,10 +11,6 @@ pub const RawEnviron = [*:null]const ?[*:0]const u8;
 // Process globals are installed before threads start and remain read-only.
 var real_io: ?std.Io = null;
 
-// Fallback used by non-test code only when setIo was not called. The real
-// application installs `real_io` from main before spawning threads.
-var fallback_threaded: std.Io.Threaded = .init_single_threaded;
-
 // The fallback is built once, by the first thread that needs it, because
 // building it installs process storage: the Darwin process adapter,
 // `net_connect.wrap`, and `os_errors.wrap` each write one vtable there before
@@ -99,7 +95,7 @@ noinline fn fallbackIo() std.Io {
 
 fn buildFallbackIo() std.Io {
     if (comptime builtin.is_test) return processIo(std.testing.io);
-    return processIo(fallback_threaded.io());
+    return processIo(std.Io.Threaded.global_single_threaded.io());
 }
 
 /// Opens an absolute directory path without following any path component.
@@ -1717,6 +1713,62 @@ fn existingFilePermissions(path: []const u8) ?std.Io.File.Permissions {
 
 pub fn sleep(ns: u64) void {
     getIo().sleep(.{ .nanoseconds = @intCast(ns) }, .real) catch {};
+}
+
+/// How long a closer waits for a lock before it skips what it holds, so fx's
+/// close path always reaches its exit (`session_adapter.closeOpenTurns`,
+/// `request_recovery.closeActive`).
+pub const close_wait_ms: u64 = 1_000;
+
+/// Tries `mutex` until `ms` milliseconds have passed on the awake clock, polling
+/// about every 5 ms, and reports whether it got the lock. The bound is that
+/// clock, not a count of polls: a sleep that runs long only makes the next
+/// check come later, and a sleep that fails only makes the next try come sooner.
+pub fn lockWithin(mutex: *std.Io.Mutex, ms: u64) bool {
+    const started_ms = awakeMilliTimestamp();
+    const budget_ms: i64 = @intCast(ms);
+    while (!mutex.tryLock()) {
+        if (awakeMilliTimestamp() - started_ms >= budget_ms) return false;
+        // Dropped on purpose: the clock check above ends the wait, so a failed
+        // sleep cannot stretch it (RULES R3.1).
+        getIo().sleep(.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
+    }
+    return true;
+}
+
+test "lockWithin takes a free mutex at once" {
+    var mutex: std.Io.Mutex = .init;
+    try std.testing.expect(lockWithin(&mutex, 1000));
+    mutex.unlock(getIo());
+}
+
+const HeldByOtherThread = struct {
+    mutex: *std.Io.Mutex,
+    locked_ready: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn hold(self: *@This()) void {
+        self.mutex.lockUncancelable(getIo());
+        self.locked_ready.set(getIo());
+        self.release.waitUncancelable(getIo());
+        self.mutex.unlock(getIo());
+    }
+};
+
+test "lockWithin gives up on a mutex another thread holds once ms has passed on the awake clock" {
+    var mutex: std.Io.Mutex = .init;
+    var holder = HeldByOtherThread{ .mutex = &mutex };
+    const thread = try std.Thread.spawn(.{}, HeldByOtherThread.hold, .{&holder});
+    holder.locked_ready.waitUncancelable(getIo());
+    const budget_ms: u64 = 100;
+    const started_ms = awakeMilliTimestamp();
+    const got = lockWithin(&mutex, budget_ms);
+    const elapsed_ms = awakeMilliTimestamp() - started_ms;
+    holder.release.set(getIo());
+    thread.join();
+    try std.testing.expect(!got);
+    try std.testing.expect(elapsed_ms >= budget_ms);
+    try std.testing.expect(elapsed_ms < budget_ms + 2000);
 }
 
 /// Reads terminal attributes. Every errno is an error, including the EBADF

@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const domain = @import("domain.zig");
 const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
@@ -632,7 +633,7 @@ pub const V2Children = struct {
     registry: ?Registry = null,
     /// Settings for children with no log yet, from their admission; taken
     /// when their work first opens them (D34). Keys and models owned.
-    seeds: std.array_hash_map.String(ChildSeed) = .empty,
+    seeds: collections.StringArrayMap(ChildSeed) = .empty,
 
     pub const ChildSeed = struct {
         preferences: session_codec.DurableSessionPreferences,
@@ -755,7 +756,7 @@ pub const V2Children = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             };
-            return if (spawn.agent) |name| try alloc.dupe(u8, name) else null;
+            return if (spawn.agent) |name| try alloc.dupe(u8, name.text) else null;
         }
         return null;
     }
@@ -829,9 +830,14 @@ pub const TestParent = struct {
 
 /// fx's data on a `child_spawned` line: who the child is and which request
 /// started the work. Every spawn repeats it, since the fold keeps the newest.
+/// `agent` and `by`, which fx writes only as JSON strings, read only from
+/// one, as `foldedName` and `spawnStartedBy` read them (`json_decode.Text`).
+/// `purpose` is the text a model or an older session gave, and `std.json`
+/// writes bytes that are not UTF-8 as an array of numbers, so it reads both
+/// and its reader checks it.
 const SpawnData = struct {
     /// A named child's name; null for a one-off.
-    agent: ?[]const u8 = null,
+    agent: ?json_decode.Text = null,
     fingerprint: []const u8,
     /// The agent profile the child started in. fx writes `main` when the
     /// parent named none; older fx wrote null there.
@@ -844,7 +850,7 @@ const SpawnData = struct {
     report: ?[]const u8 = null,
     /// Who started a work its parent didn't: `user` or `child`. Crash
     /// repair's finish carries no fx data, so its report reads this.
-    by: ?[]const u8 = null,
+    by: ?json_decode.Text = null,
     /// What the child is for (`Child.purpose`). Older fx never writes it
     /// and skips it.
     purpose: ?[]const u8 = null,
@@ -1066,7 +1072,7 @@ pub fn spawnStartedBy(data: ?[]const u8) reports.StartedBy {
     var buf: [256]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     const Wire = struct { by: ?[]const u8 = null };
-    const wire = json_decode.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return .parent;
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return .parent;
     return endFactsOf(wire.by, null).started_by;
 }
 
@@ -1111,11 +1117,13 @@ pub fn finishOwesFlag(data: ?[]const u8) ?bool {
 /// who started a work the parent didn't, and `cause` why it was cancelled
 /// or that the user closed a completed work; a line that owes no report has
 /// neither.
+/// `by` and `cause` read only from a JSON string, as `finishEndFacts` reads
+/// them; `failure` is any text, as `SpawnData.purpose` is.
 const FinishData = struct {
     failure: ?[]const u8 = null,
     report: ?bool = null,
-    by: ?[]const u8 = null,
-    cause: ?[]const u8 = null,
+    by: ?json_decode.Text = null,
+    cause: ?json_decode.Text = null,
     /// `EndFacts.unrun_messages`. Older fx ignores it.
     unrun: ?usize = null,
     /// The child is closed for good (`closeLines`). Older fx ignores it.
@@ -1140,7 +1148,7 @@ pub fn foldedClosed(entry: session_adapter.Child) bool {
 pub fn foldedName(arena: Allocator, entry: session_adapter.Child) Allocator.Error!?[]const u8 {
     const bytes = entry.spawn_data orelse return null;
     const Wire = struct { agent: ?[]const u8 = null };
-    const wire = json_decode.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -1157,7 +1165,8 @@ test "a folded child's name is its spawn's agent, when it is an agent name" {
     entry.spawn_data = @constCast("{\"agent\":\"reviewer\",\"fingerprint\":\"ab\"}");
     try std.testing.expectEqualStrings("reviewer", (try foldedName(arena, entry)).?);
     // A one-off, a name fx never gives, and data it can't read have none.
-    for ([_][]const u8{ "{\"fingerprint\":\"ab\"}", "{\"agent\":\"Bad Name\"}", "{\"agent\":\"a\\u001b[31m\"}", "not json", "{\"agent\":7}" }) |data| {
+    // "reviewer" as an array of numbers is not text either.
+    for ([_][]const u8{ "{\"fingerprint\":\"ab\"}", "{\"agent\":\"Bad Name\"}", "{\"agent\":\"a\\u001b[31m\"}", "not json", "{\"agent\":7}", "{\"agent\":[114,101,118,105,101,119,101,114]}" }) |data| {
         entry.spawn_data = @constCast(data);
         try std.testing.expectEqual(@as(?[]const u8, null), try foldedName(arena, entry));
     }
@@ -1221,6 +1230,10 @@ fn closeLines(arena: Allocator, child: Child, work_id: []const u8) ![2]session_a
 
 /// Pure: the facts a finish line's `by` and `cause` name. A value this fx
 /// doesn't know reads as the default.
+fn textOf(value: ?json_decode.Text) ?[]const u8 {
+    return if (value) |text| text.text else null;
+}
+
 fn endFactsOf(by: ?[]const u8, cause: ?[]const u8) EndFacts {
     return .{
         .started_by = if (by) |name| std.meta.stringToEnum(reports.StartedBy, name) orelse .parent else .parent,
@@ -1235,7 +1248,7 @@ pub fn finishEndFacts(data: ?[]const u8) EndFacts {
     var buf: [256]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null };
-    const wire = std.json.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return .{};
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return .{};
     var end = endFactsOf(wire.by, wire.cause);
     end.unrun_messages = wire.unrun;
     return end;
@@ -1244,6 +1257,7 @@ pub fn finishEndFacts(data: ?[]const u8) EndFacts {
 /// Pure: the failure a `child_finished` line's `data` saved for its work,
 /// so a report posted after a restart says why the work failed, as the one
 /// posted when it ended does. Null for none, or for data this fx can't read.
+/// The failure is any text, as `forkCopy` reads it.
 pub fn finishFailure(data: ?[]const u8) ?types.ModelFailureDiagnostic {
     const bytes = data orelse return null;
     // A saved failure is at most `max_bytes`, and each of its bytes takes at
@@ -1251,7 +1265,7 @@ pub fn finishFailure(data: ?[]const u8) ?types.ModelFailureDiagnostic {
     var buf: [types.ModelFailureDiagnostic.max_bytes * 8]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     const Wire = struct { failure: ?[]const u8 = null };
-    const wire = std.json.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return null;
+    const wire = json_decode.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return null;
     return types.ModelFailureDiagnostic.init(wire.failure orelse return null);
 }
 
@@ -1303,8 +1317,8 @@ fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: En
         FinishData{
             .failure = failure,
             .report = if (report_owed) true else null,
-            .by = if (report_owed and end.started_by != .parent) @tagName(end.started_by) else null,
-            .cause = if (!report_owed) null else if (end.cause) |cause| @tagName(cause) else null,
+            .by = if (report_owed and end.started_by != .parent) .{ .text = @tagName(end.started_by) } else null,
+            .cause = if (!report_owed) null else if (end.cause) |cause| .{ .text = @tagName(cause) } else null,
             .unrun = if (report_owed) end.unrun_messages else null,
         },
         .{ .emit_null_optional_fields = false },
@@ -1476,6 +1490,9 @@ test "a spawn saves who started a work its parent didn't" {
     try std.testing.expectEqual(reports.StartedBy.parent, spawnStartedBy("{\"fingerprint\":\"ab\",\"report\":\"final\"}"));
     try std.testing.expectEqual(reports.StartedBy.parent, spawnStartedBy("{\"by\":\"robot\"}"));
     try std.testing.expectEqual(reports.StartedBy.parent, spawnStartedBy(null));
+    // "user" as an array of numbers is not text, so it starts no user work.
+    try std.testing.expectEqual(reports.StartedBy.parent, spawnStartedBy("{\"by\":[117,115,101,114]}"));
+    try std.testing.expectEqual(reports.StartedBy.parent, finishEndFacts("{\"by\":[117,115,101,114]}").started_by);
 }
 
 test "a spawn line saves a work's admission and what it continues, and a folded child keeps it" {
@@ -1761,8 +1778,8 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
     errdefer alloc.free(work_id);
     var kind: Kind = .one_off;
     if (spawn.agent) |agent| {
-        if (!domain.validAgentName(agent)) return error.InvalidState;
-        kind = .{ .persistent = .{ .agent = try alloc.dupe(u8, agent), .instructions = &.{} } };
+        if (!domain.validAgentName(agent.text)) return error.InvalidState;
+        kind = .{ .persistent = .{ .agent = try alloc.dupe(u8, agent.text), .instructions = &.{} } };
     }
     errdefer switch (kind) {
         .one_off => {},
@@ -1800,7 +1817,7 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
         .last_outcome = last_outcome,
         .last_failure = if (finish.failure) |text| types.ModelFailureDiagnostic.init(text) else null,
         .last_report_owed = finish.report orelse false,
-        .last_end = if (finish.report orelse false) endFactsOf(finish.by, finish.cause) else .{},
+        .last_end = if (finish.report orelse false) endFactsOf(textOf(finish.by), textOf(finish.cause)) else .{},
         .report_rule = if (spawn.report) |name| std.meta.stringToEnum(reports.Rule, name) orelse .final else .final,
     };
 }
@@ -1836,7 +1853,7 @@ fn savedAdmission(alloc: Allocator, child_id: []const u8, spawn: SpawnData) !?Ad
         built += 1;
     }
     return .{
-        .started_by = endFactsOf(spawn.by, null).started_by,
+        .started_by = endFactsOf(textOf(spawn.by), null).started_by,
         .permission_mode = permission_mode,
         .root_user_intent_context = context,
         .root_user_messages = copies,
@@ -1933,7 +1950,7 @@ fn activeId(child: Child) ?[]const u8 {
 fn stringifyAlloc(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     // An allocating writer fails only when it cannot grow.
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -2513,7 +2530,7 @@ test "a v2 registry change writes only the child lines it implies (D22)" {
     try next.appendPersistent(alloc, named, "reviewer", "Be brief.", second);
     lines = try planLines(a, old, next);
     try std.testing.expectEqual(@as(usize, 1), lines.len);
-    try std.testing.expectEqualStrings("reviewer", (try std.json.parseFromSliceLeaky(SpawnData, a, lines[0].spawned.data.?, .{})).agent.?);
+    try std.testing.expectEqualStrings("reviewer", (try std.json.parseFromSliceLeaky(SpawnData, a, lines[0].spawned.data.?, .{})).agent.?.text);
     advance(alloc, &old, next);
 
     // Its finish and its next work in one save: the finish comes first.

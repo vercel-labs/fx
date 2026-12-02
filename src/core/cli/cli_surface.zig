@@ -2266,6 +2266,7 @@ fn runNonInteractiveWithDeps(
             snapshot.mcp = localMcpView(&mcp_inspection);
             snapshot.provider_endpoint = startup.provider_endpoint;
             snapshot.modes = statusModes(cfg.mode_registry, snapshot.permission_mode);
+            snapshot.commands = &output_contracts.StatusSnapshot.native_acp_commands;
             const fx_home = try profile_paths.activeRoot(alloc, io_mod.homeDir());
             defer if (fx_home) |path| alloc.free(path);
             snapshot.fx_home = fx_home;
@@ -3303,7 +3304,9 @@ fn writeConfigDiagnostics(
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer notice_writer.deinit();
         if (note) |text| {
-            try notice_writer.writer.print("fx: note: {s}", .{text});
+            // The same label `fx ask` and the TUI give this diagnostic.
+            const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
+            try notice_writer.writer.print("fx: {s}: {s}", .{ label, text });
         } else {
             try notice_writer.writer.print(
                 "fx: config {s}: {s}",
@@ -4061,9 +4064,9 @@ fn writeWorkspaceCommandError(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"kind\":\"workspace\",\"error\":");
-    try std.json.Stringify.value(message, .{}, &out.writer);
+    try text_utils.writeJsonCompact(message, &out.writer);
     try out.writer.writeAll(",\"code\":");
-    try std.json.Stringify.value(@errorName(err), .{}, &out.writer);
+    try text_utils.writeJsonCompact(@errorName(err), &out.writer);
     try out.writer.writeByte('}');
     try writeJsonLine(deps, out.writer.buffered());
 }
@@ -4089,7 +4092,7 @@ fn writeWorkspaceIndeterminateError(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"kind\":\"workspace\",\"error\":");
-    try std.json.Stringify.value(message, .{}, &out.writer);
+    try text_utils.writeJsonCompact(message, &out.writer);
     try out.writer.writeAll(",\"code\":\"SettingsCommitIndeterminate\"}");
     try writeJsonLine(deps, out.writer.buffered());
 }
@@ -7943,7 +7946,7 @@ test "provider google with a saved key selects Google with its default model" {
 
     var cfg = testConfig();
     var providers = provider_set.gateway_only(test_builtin_gateway.provider_bundle);
-    providers.google = .{ .model_catalog = google_gemini_models.model_catalog_provider };
+    providers.google = .{ .model_catalog = google_gemini_models.fixed_model_catalog_provider };
     cfg.provider_set = providers;
 
     var capture = CaptureOutput.init(alloc);
@@ -8746,7 +8749,7 @@ test "runIfRequested local json success appends exactly one newline" {
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("status"), @constCast("--json") }, testConfig(), deps);
     try std.testing.expectEqual(RunResult.handled_success, result);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"status\",\"model\":\"test-model\",\"model_origin\":\"default\",\"effort\":\"auto\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"auto\",\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":42,\"ultrafast_requested\":false,\"mcp\":{\"connection_check\":\"not_checked\",\"servers\":[],\"configuration_issues\":[],\"inspection_error\":null}}\n",
+        "{\"kind\":\"status\",\"model\":\"test-model\",\"model_origin\":\"default\",\"effort\":\"auto\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"auto\",\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":42,\"ultrafast_requested\":false,\"mcp\":{\"connection_check\":\"not_checked\",\"servers\":[],\"configuration_issues\":[],\"inspection_error\":null}}\n",
         capture.stdout.written(),
     );
     try std.testing.expect(!std.mem.endsWith(u8, capture.stdout.written(), "\n\n"));

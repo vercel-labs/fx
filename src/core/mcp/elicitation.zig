@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const server_json_depth = @import("server_json_depth.zig");
@@ -384,13 +385,13 @@ fn projectToAcpCreateParamsFallible(
                 return error.InvalidRequest;
             }
             try out.writer.writeAll("\"sessionId\":");
-            try std.json.Stringify.value(value.session_id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(value.session_id, &out.writer);
             if (value.tool_call_id) |tool_call_id| {
                 if (tool_call_id.len == 0 or tool_call_id.len > limits.max_name_bytes) {
                     return error.InvalidRequest;
                 }
                 try out.writer.writeAll(",\"toolCallId\":");
-                try std.json.Stringify.value(tool_call_id, .{}, &out.writer);
+                try text_utils.writeJsonCompact(tool_call_id, &out.writer);
             }
         },
         .request => |request_id| {
@@ -401,15 +402,15 @@ fn projectToAcpCreateParamsFallible(
                     if (value.len == 0 or value.len > limits.max_name_bytes) {
                         return error.InvalidRequest;
                     }
-                    try std.json.Stringify.value(value, .{}, &out.writer);
+                    try text_utils.writeJsonCompact(value, &out.writer);
                 },
             }
         },
     }
     try out.writer.writeAll(",\"mode\":");
-    try std.json.Stringify.value(@tagName(request.mode), .{}, &out.writer);
+    try text_utils.writeJsonCompact(@tagName(request.mode), &out.writer);
     try out.writer.writeAll(",\"message\":");
-    try std.json.Stringify.value(display_message orelse request.message, .{}, &out.writer);
+    try text_utils.writeJsonCompact(display_message orelse request.message, &out.writer);
     switch (request.mode) {
         .form => {
             const schema = parsed.value.object.get("requestedSchema") orelse return error.InvalidRequest;
@@ -421,16 +422,16 @@ fn projectToAcpCreateParamsFallible(
             const id = url_elicitation_id orelse return error.InvalidRequest;
             if (id.len == 0 or id.len > limits.max_name_bytes) return error.InvalidRequest;
             try out.writer.writeAll(",\"url\":");
-            try std.json.Stringify.value(request.url orelse return error.InvalidRequest, .{}, &out.writer);
+            try text_utils.writeJsonCompact(request.url orelse return error.InvalidRequest, &out.writer);
             try out.writer.writeAll(",\"elicitationId\":");
-            try std.json.Stringify.value(id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(id, &out.writer);
         },
         .unknown => return error.UnsupportedMode,
     }
     if (parsed.value.object.get("_meta")) |metadata| {
         if (metadata != .object) return error.InvalidRequest;
         try out.writer.writeAll(",\"_meta\":");
-        try std.json.Stringify.value(metadata, .{}, &out.writer);
+        try text_utils.writeJsonCompact(metadata, &out.writer);
     }
     try out.writer.writeByte('}');
     if (out.written().len > limits.max_request_bytes) return error.LimitExceeded;
@@ -459,7 +460,7 @@ fn writeAcpSchemaValue(
                     std.mem.eql(u8, entry.key_ptr.*, "enumNames")) continue;
                 if (wrote) try writer.writeByte(',');
                 wrote = true;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 try writeAcpSchemaValue(writer, entry.value_ptr.*, remaining);
             }
@@ -473,7 +474,7 @@ fn writeAcpSchemaValue(
             }
             try writer.writeByte(']');
         },
-        else => try std.json.Stringify.value(schema, .{}, writer),
+        else => try text_utils.writeJsonCompact(schema, writer),
     }
 }
 
@@ -726,7 +727,7 @@ fn parseFormSchemaValue(
         return error.LimitExceeded;
     }
 
-    var required_names: std.StringHashMapUnmanaged(void) = .empty;
+    var required_names: collections.StringArrayMap(void) = .empty;
     defer required_names.deinit(alloc);
     if (schema.object.get("required")) |required| {
         if (required != .array or required.array.items.len > limits.max_fields) {
@@ -1086,11 +1087,11 @@ pub fn canonicalResponse(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     out.writer.writeAll("{\"action\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(@tagName(action), .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(@tagName(action), &out.writer) catch return error.OutOfMemory;
     if (action == .accept and request.mode == .form) {
         const content = parsed.value.object.get("content") orelse return error.InvalidResponse;
         out.writer.writeAll(",\"content\":") catch return error.OutOfMemory;
-        std.json.Stringify.value(content, .{}, &out.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(content, &out.writer) catch return error.OutOfMemory;
     }
     out.writer.writeByte('}') catch return error.OutOfMemory;
     if (out.written().len > limits.max_response_bytes) return error.LimitExceeded;
@@ -1473,7 +1474,7 @@ fn copyString(
 fn stringifyBounded(alloc: Allocator, value: std.json.Value, max_bytes: usize) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     if (out.written().len > max_bytes) return error.LimitExceeded;
     return out.toOwnedSlice();
 }

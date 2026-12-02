@@ -332,6 +332,31 @@ describe("fx mcp", () => {
     expect(shown).toMatchObject({ status: "ready", tools_error: null, tools: [] });
   }, 30_000);
 
+  test("show prints a tool's description as its first line, with the ASCII whitespace around it dropped, in text and in --json", async () => {
+    const reply =
+      '"result":{"resultType":"complete","tools":[' +
+      '{"name":"vt_only","description":"\\u000b","inputSchema":{"type":"object"}},' +
+      '{"name":"ff_first_line","description":"\\u000c\\nMore.","inputSchema":{"type":"object"}},' +
+      '{"name":"wrapped","description":" \\u000bReads a file.\\u000c","inputSchema":{"type":"object"}}]}';
+    const root = createRoot({ mcpServers: { fixture: fixtureServer({ env: { FX_MCP_LIST_REPLY: reply } }) } });
+    const text = await mcp(root, "show", "fixture");
+    expect(text.stderr).toBe("");
+    expect(text.code).toBe(0);
+    const lines = text.stdout.split("\n");
+    // A tool with no description line ends at its name: no padding follows it.
+    expect(lines).toContain("    vt_only");
+    expect(lines).toContain("    ff_first_line");
+    // `ff_first_line` is the widest name at 13 columns, so `wrapped` is padded to that column before its description.
+    expect(lines).toContain(`    wrapped${" ".repeat(8)}Reads a file.`);
+
+    const json = await mcp(root, "show", "fixture", "--json");
+    expect(json.code).toBe(0);
+    const shown = JSON.parse(json.stdout);
+    expect(shown.tools).toContainEqual({ name: "vt_only", description: "" });
+    expect(shown.tools).toContainEqual({ name: "ff_first_line", description: "" });
+    expect(shown.tools).toContainEqual({ name: "wrapped", description: "Reads a file." });
+  }, 30_000);
+
   // What fx leaves out of a list is told beside the status, not only traced: how many, and the one reason they share.
   test("show says how many tools fx left out of a list and why, in text and in --json", async () => {
     let deepSchema: unknown = { type: "string" };

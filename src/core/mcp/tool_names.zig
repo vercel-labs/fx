@@ -11,8 +11,8 @@ pub const Registry = struct {
     const max_aliases: usize = 64 * 1024;
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
-    by_identity: std.StringHashMapUnmanaged([]u8) = .empty,
-    aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
+    by_identity: collections.StringArrayMap([]u8) = .empty,
+    aliases: collections.StringArrayMap([]const u8) = .empty,
 
     pub fn init(alloc: Allocator) Registry {
         return .{ .alloc = alloc };

@@ -6861,6 +6861,40 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);
 
+  // The fixture's FX_MCP_LIST_REPLY is the result a tools/list reply carries, so a test names the tools it lists.
+  const listReply = (tools: Array<Record<string, unknown>>) =>
+    `"result":${JSON.stringify({ resultType: "complete", ttlMs: 60_000, tools })}`;
+  const textTool = (name: string, description: string) => ({
+    name,
+    description,
+    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  });
+
+  for (const instructions of [true, false]) {
+    test(`help ends a description that finishes in a vertical tab or form feed without a blank line, ${instructions ? "with" : "without"} the server's instructions`, async () => {
+      const root = createRoot(`bridge-help-control-tail-${instructions ? "on" : "off"}`, MODERN_FIXTURE);
+      const profilePath = join(root.home, ".fx", "mcp.json");
+      const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+      // With instructions they follow the description in one merged text (`selected_schema.zig`); without, the
+      // description ends the text that help trims.
+      if (!instructions) profile.mcp.fixture.environment.FX_MCP_NO_INSTRUCTIONS = "1";
+      profile.mcp.fixture.environment.FX_MCP_LIST_REPLY = listReply([
+        textTool("read_vt", "Reads a file.\n\u000b"),
+        textTool("read_ff", "Reads a file.\r\n\u000c"),
+      ]);
+      writeFileSync(profilePath, JSON.stringify(profile));
+      const seen = shellOutput(await runBridgeCommand(root, [
+        `"${FX_BIN}" mcp call help mcp_fixture_read_vt; echo "vt=$?"`,
+        `"${FX_BIN}" mcp call help mcp_fixture_read_ff; echo "ff=$?"`,
+      ].join("\n")));
+      const after = instructions ? "Server instructions: Use the modern echo tool.\n\n" : "";
+      const helpFor = (name: string) =>
+        `mcp_fixture_${name}\nReads a file.\n\n${after}Arguments, as one JSON object:\n  text: string\n`;
+      expect(seen).toContain(`${helpFor("read_vt")}vt=0\n${helpFor("read_ff")}ff=0\n`);
+      expect(seen).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
+    }, 90_000);
+  }
+
   // A server held back for an unset ${VAR} needs no login. A command's `list` and `search` say what `toolbox search`
   // and `toolbox open` say for it (`Catalog.unavailableText`, src/core/mcp_host/model.zig).
   const heldRoot = (label: string, variable: string) => {

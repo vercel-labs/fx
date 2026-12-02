@@ -17,7 +17,7 @@ const POLLER = "echo $$ > pid.txt; i=0; while true; do i=$((i+1)); echo tick-$i;
 // The scripted answers go out in order, one for each request. A first line that
 // came while the start turn still ran would ride in that turn's next request
 // and use up one answer early, so a test opens the gate only after the start
-// turn's answer shows, and the first line then starts a turn of its own.
+// turn has answered and ended, and the first line then starts a turn of its own.
 const GATE = "while [ ! -e go ]; do sleep 0.1; done";
 const GATED_POLLER = `echo $$ > pid.txt; ${GATE}; i=0; while true; do i=$((i+1)); echo tick-$i; sleep 1; done`;
 
@@ -138,7 +138,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   ]);
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the poller.");
-  await shell.session.waitForText("WATCHING_STARTED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("WATCHING_STARTED", 30_000);
   // The footer counts the running monitor, and its start row reads as a
   // monitor's, not a shell run's.
   const started = await shell.session.waitForText(/\b1 monitor\b/, 10_000);
@@ -209,7 +209,7 @@ scenario("a quiet monitor costs no model request, and a command that ends sends 
   ]);
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Wait for the job.");
-  await shell.session.waitForText("JOB_STARTED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("JOB_STARTED", 30_000);
   openGate(profile);
   await shell.session.waitForText("SAW_STARTED", 30_000);
   const quietFrom = profile.gateway.requests.length;
@@ -231,7 +231,7 @@ scenario("a monitor that repeats its last words wakes no one", async (profile) =
   ]);
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the heartbeat.");
-  await shell.session.waitForText("BEAT_STARTED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("BEAT_STARTED", 30_000);
   openGate(profile);
   await shell.session.waitForText("SAW_FINISHED", 60_000);
   // The second and third "alive" were the same as the first: two events in all.
@@ -518,7 +518,7 @@ for (const store of ["unusable", "usable again"] as const) {
 }
 
 scenario("a blocked agent gets the newest twenty events, a count of the rest, and a file with everything", async (profile) => {
-  const fast = "echo $$ > pid.txt; i=0; while true; do i=$((i+1)); echo tick-$i; sleep 0.1; done";
+  const fast = `echo $$ > pid.txt; ${GATE}; i=0; while true; do i=$((i+1)); echo tick-$i; sleep 0.1; done`;
   profile.script("Watch the fast poller.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: fast, label: "fast" }),
     () => fakeGatewayFinalText("FAST_STARTED"),
@@ -533,14 +533,18 @@ scenario("a blocked agent gets the newest twenty events, a count of the rest, an
   await shell.session.sendText("Watch the fast poller.");
   await shell.session.waitForText("Would you like to run the following command?", 30_000);
   await shell.session.sendKeys("1");
+  await shell.session.waitForReplyAndTurnEnd("FAST_STARTED", 30_000);
+  openGate(profile);
   await shell.session.waitForText("SAW_FIRST_FAST", 30_000);
   const pid = pidOf(profile);
 
   // The agent blocks on an approval, and the monitor keeps printing.
   await shell.session.sendText("Now block on a prompt.");
   await shell.session.waitForText("Would you like to run the following command?", 30_000);
-  await waitFor(() => monitorTrace(profile, "event=held").length >= 30, "thirty events to be made while the agent is blocked", 40_000);
-  const dropped = monitorTrace(profile, "event=held").map((line) => Number(/dropped_before=(\d+)/.exec(line)![1]));
+  // Only events held from here on were made while the agent is blocked.
+  const heldBefore = monitorTrace(profile, "event=held").length;
+  await waitFor(() => monitorTrace(profile, "event=held").length >= heldBefore + 30, "thirty events to be made while the agent is blocked", 40_000);
+  const dropped = monitorTrace(profile, "event=held").slice(heldBefore).map((line) => Number(/dropped_before=(\d+)/.exec(line)![1]));
   // Only the newest twenty wait, and the older ones are counted.
   expect(Math.max(...dropped)).toBeGreaterThanOrEqual(5);
 

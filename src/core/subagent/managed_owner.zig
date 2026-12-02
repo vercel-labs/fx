@@ -1968,8 +1968,10 @@ fn leftoverWork(alloc: Allocator, active: *const child_state.ActiveWork, item: w
 /// Drops the leftovers a stop, quit, or close ended, tracing each. Call
 /// with the owner's lock held.
 fn dropLeftovers(alloc: Allocator, slot: *Slot, reason: []const u8) void {
-    for (slot.leftovers.items) |work| {
-        debug_trace.eventf("mailbox", "dropped", .{}, "child={s} work_id={s} reason={s}", .{ slot.child_id, work.id, reason });
+    if (debug_trace.isScopeEnabled("mailbox")) {
+        for (slot.leftovers.items) |work| {
+            debug_trace.eventf("mailbox", "dropped", .{}, "child={s} work_id={s} reason={s}", .{ slot.child_id, work.id, reason });
+        }
     }
     freeLeftovers(alloc, slot);
 }

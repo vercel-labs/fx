@@ -1263,6 +1263,7 @@ fn deniedToolResultBody(alloc: Allocator, tool_name: []const u8, decision: permi
 }
 
 pub fn traceDeniedWebSearch(ctx: debug_trace.TraceContext, call: message.ToolCall, reason: core_types.ToolPermissionDenialReason) void {
+    if (!debug_trace.isScopeEnabled("permission")) return;
     if (!core_permissions.isWebSearchToolName(call.name)) return;
 
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);

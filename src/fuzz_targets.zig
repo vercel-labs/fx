@@ -79,9 +79,11 @@ test {
     _ = @import("core/session/session_event.zig");
     _ = @import("core/shell_command/safe_git.zig");
     _ = @import("core/shared/cert_der_check.zig");
+    _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_error_format.zig");
+    _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/types.zig");
@@ -136,4 +138,5 @@ test {
     _ = @import("core/runner/vercel/isolated.zig");
     _ = @import("core/runner/vercel/sandbox.zig");
     _ = @import("core/input/paste_framing.zig");
+    _ = @import("core/shared/base64_decode.zig");
 }

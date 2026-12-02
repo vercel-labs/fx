@@ -73,7 +73,9 @@ def check_host() -> str:
 
 def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
     output = _capture((str(zig), "env"), "Zig environment")
-    matches = re.findall(r'^\s*\.lib_dir = ("(?:[^"\\]|\\.)*"),\s*$', output, re.MULTILINE)
+    # Every part stays on its line: an indent or a path that may cross lines
+    # retries the later lines from each line start, which is quadratic.
+    matches = re.findall(r'^[ \t]*\.lib_dir = ("(?:[^"\\\n]|\\.)*"),[ \t]*$', output, re.MULTILINE)
     if len(matches) != 1:
         raise PgsoError("Zig environment must contain one lib_dir")
     try:
@@ -467,13 +469,13 @@ def validate_temporal_link_map(
     except (IndexError, ValueError) as error:
         raise PgsoError("incomplete candidate linker map") from error
     text_sections = re.findall(
-        r"(?m)^0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+__TEXT\s+__text\s*$",
+        r"(?m)^0x([0-9a-fA-F]+)[ \t]+0x([0-9a-fA-F]+)[ \t]+__TEXT[ \t]+__text[ \t]*$",
         sections,
     )
     if len(text_sections) != 1:
         raise PgsoError("linker map must identify one text section")
     text_start, text_size = (int(value, 16) for value in text_sections[0])
-    objects = re.findall(r"(?m)^\[\s*(\d+)\] (.+)$", object_table)
+    objects = re.findall(r"(?m)^\[[ \t]*(\d+)\] (.+)$", object_table)
     indexes = [
         int(index) for index, path in objects
         if pathlib.Path(path).resolve() == object_path.resolve()
@@ -533,10 +535,12 @@ def validate_temporal_link_map(
 
 def validate_profile_section_alignment(load_commands: str) -> None:
     for section in PROFILE_SECTIONS:
+        # The section's own block runs to the next sectname. Its name and its
+        # align field each sit on one line, as otool prints them.
         pattern = re.compile(
-            rf"sectname\s+{re.escape(section)}"
-            rf"(?:(?!sectname).)*?align\s+2\^14\s+\(16384\)",
-            re.DOTALL,
+            rf"^[ \t]*sectname[ \t]+{re.escape(section)}[ \t]*$"
+            rf"(?:(?!sectname).)*?^[ \t]*align[ \t]+2\^14[ \t]+\(16384\)[ \t]*$",
+            re.DOTALL | re.MULTILINE,
         )
         if pattern.search(load_commands) is None:
             raise PgsoError(
@@ -683,7 +687,8 @@ def _parse_architecture(header: str) -> str:
 
 
 def _parse_minos(load_commands: str) -> str:
-    match = re.search(r"\bminos\s+(\d+(?:\.\d+)+)", load_commands)
+    # minos and its version fill one whole line, as otool prints them.
+    match = re.search(r"^[ \t]*minos[ \t]+(\d+(?:\.\d+)+)[ \t]*$", load_commands, re.MULTILINE)
     if match is None:
         raise PgsoError("could not parse minimum macOS version")
     return match.group(1)
@@ -699,7 +704,7 @@ def _version_tuple(value: str) -> tuple[int, int, int]:
 def parse_macos_link_contract(load_commands: str) -> MacosLinkContract:
     commands: dict[str, list[str]] = {}
     for block in re.split(r"(?m)^Load command \d+\n", load_commands):
-        command = re.findall(r"(?m)^\s*cmd (LC_[A-Z0-9_]+)\s*$", block)
+        command = re.findall(r"(?m)^[ \t]*cmd (LC_[A-Z0-9_]+)[ \t]*$", block)
         if len(command) == 1:
             commands.setdefault(command[0], []).append(block)
 
@@ -709,8 +714,9 @@ def parse_macos_link_contract(load_commands: str) -> MacosLinkContract:
             raise PgsoError(f"Mach-O requires exactly one {kind}")
         return blocks[0]
 
+    # A field and its value stay on one line, as otool prints them.
     def field(block: str, key: str, pattern: str) -> str:
-        values = re.findall(rf"(?m)^\s*{re.escape(key)}\s+({pattern})\s*$", block)
+        values = re.findall(rf"(?m)^[ \t]*{re.escape(key)}[ \t]+({pattern})[ \t]*$", block)
         if len(values) != 1:
             raise PgsoError(f"invalid Mach-O {key}")
         return values[0]

@@ -16,19 +16,17 @@ pub const Cue = notification_contract.Cue;
 pub const Kind = notification_contract.Kind;
 
 // Chimes derived from cuelume's MIT-licensed recipes by Daniel Belyi, rendered
-// at 48kHz and encoded as AAC. `click` has no recipe to re-render from, so it
-// stays the original IMA4 CAF.
+// at 48kHz, encoded as AAC, and muxed into minimal CAF containers without
+// filler chunks. `click` stays the original IMA4 CAF without filler/info chunks.
 fn embeddedChime(cue: Cue) []const u8 {
     return switch (cue) {
-        .click => @embedFile("click.caf"),
-        inline else => |named_cue| @embedFile(@tagName(named_cue) ++ ".m4a"),
+        inline else => |named_cue| @embedFile(@tagName(named_cue) ++ ".caf"),
     };
 }
 
 fn materializedName(cue: Cue) []const u8 {
     return switch (cue) {
-        .click => "fx-click.caf",
-        inline else => |named_cue| "fx-" ++ @tagName(named_cue) ++ ".m4a",
+        inline else => |named_cue| "fx-" ++ @tagName(named_cue) ++ ".caf",
     };
 }
 

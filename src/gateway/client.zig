@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const builtin = @import("builtin");
@@ -1094,13 +1095,13 @@ fn traceReusedConnectionFailure(
 ) void {
     const socket_err = if (evidence.socket_error) |cause| @errorName(cause) else "none";
     switch (evidence.stage) {
-        .send => debug_trace.eventf("gateway", event, trace_ctx, "attempt={d} stage=send err={s} socket_err={s} idle_closed={d}", .{
+        .send => debug_trace.eventfDynamic("gateway", event, trace_ctx, "attempt={d} stage=send err={s} socket_err={s} idle_closed={d}", .{
             attempt + 1,
             @errorName(evidence.transport_error),
             socket_err,
             idle_closed,
         }),
-        .head => debug_trace.eventf("gateway", event, trace_ctx, "attempt={d} stage=head err={s} socket_err={s} received_bytes={d} elapsed_ms={d} idle_closed={d}", .{
+        .head => debug_trace.eventfDynamic("gateway", event, trace_ctx, "attempt={d} stage=head err={s} socket_err={s} received_bytes={d} elapsed_ms={d} idle_closed={d}", .{
             attempt + 1,
             @errorName(evidence.transport_error),
             socket_err,
@@ -2772,13 +2773,28 @@ const BoundedCancel = union(enum) {
     }
 };
 
-fn runBoundedCancelable(
-    comptime Result: type,
+const ErasedBoundedEvent = union(enum) {
+    request: anyerror!void,
+    watch: anyerror!select_watch.Outcome,
+};
+
+const ErasedBoundedRunner = struct {
+    ctx: *anyopaque,
+    run_fn: *const fn (*anyopaque) anyerror!void,
+
+    fn run(self: ErasedBoundedRunner) anyerror!void {
+        return self.run_fn(self.ctx);
+    }
+};
+
+noinline fn runBoundedCancelableErased(
     alloc: std.mem.Allocator,
     cancel: BoundedCancel,
     deadline: std.Io.Clock.Timestamp,
-    operation: anytype,
-) !Result {
+    ctx: *anyopaque,
+    run_fn: *const fn (*anyopaque) anyerror!void,
+    deinit_fn: *const fn (*anyopaque, std.mem.Allocator) void,
+) !void {
     input_loop_guard.noteNetworkRequest("bounded_http");
     if (cancel.ends()) {
         debug_trace.logf("stream", "bounded termination cause=cancellation phase=admission", .{});
@@ -2793,23 +2809,19 @@ fn runBoundedCancelable(
         return error.Timeout;
     }
 
-    const Event = union(enum) {
-        request: anyerror!Result,
-        watch: anyerror!select_watch.Outcome,
-    };
-    const Operation = @TypeOf(operation);
-    const Runner = struct {
-        fn run(value: Operation) anyerror!Result {
-            return value.run();
-        }
-    };
     const Cleanup = struct {
-        fn drain(result_alloc: std.mem.Allocator, select: *std.Io.Select(Event), watch: *BoundedRequestWatch) void {
+        fn drain(
+            result_alloc: std.mem.Allocator,
+            select: *std.Io.Select(ErasedBoundedEvent),
+            watch: *BoundedRequestWatch,
+            state_ctx: *anyopaque,
+            state_deinit: *const fn (*anyopaque, std.mem.Allocator) void,
+        ) void {
             watch.stop(select.io);
             while (select.cancel()) |item| switch (item) {
                 .request => |request_result| {
-                    var late_result = request_result catch continue;
-                    late_result.deinit(result_alloc);
+                    request_result catch continue;
+                    state_deinit(state_ctx, result_alloc);
                 },
                 .watch => {},
             };
@@ -2817,18 +2829,18 @@ fn runBoundedCancelable(
     };
 
     var watch: BoundedRequestWatch = .{};
-    var select_buffer: [2]Event = undefined;
-    var select: std.Io.Select(Event) = .init(zio, &select_buffer);
+    var select_buffer: [2]ErasedBoundedEvent = undefined;
+    var select: std.Io.Select(ErasedBoundedEvent) = .init(zio, &select_buffer);
     select.concurrent(.watch, BoundedRequestWatch.run, .{ &watch, select.io, RequestCondition{ .cancel = cancel, .deadline = deadline } }) catch |err| {
         return err;
     };
-    select.concurrent(.request, Runner.run, .{operation}) catch |err| {
+    select.concurrent(.request, ErasedBoundedRunner.run, .{ErasedBoundedRunner{ .ctx = ctx, .run_fn = run_fn }}) catch |err| {
         watch.finish(&select);
         return err;
     };
 
     const event = select.await() catch |err| {
-        Cleanup.drain(alloc, &select, &watch);
+        Cleanup.drain(alloc, &select, &watch, ctx, deinit_fn);
         return err;
     };
     switch (event) {
@@ -2836,14 +2848,14 @@ fn runBoundedCancelable(
             watch.finish(&select);
             if (cancel.ended()) {
                 debug_trace.logf("stream", "bounded termination cause=cancellation phase=request_result", .{});
-                var owned_result = request_result catch return error.Cancelled;
-                owned_result.deinit(alloc);
+                request_result catch return error.Cancelled;
+                deinit_fn(ctx, alloc);
                 return error.Cancelled;
             }
             return request_result;
         },
         .watch => |watch_result| {
-            Cleanup.drain(alloc, &select, &watch);
+            Cleanup.drain(alloc, &select, &watch, ctx, deinit_fn);
             const outcome = try watch_result;
             if (outcome == .cancelled) {
                 debug_trace.logf("stream", "bounded termination cause=cancellation phase=control", .{});
@@ -2857,6 +2869,33 @@ fn runBoundedCancelable(
             return error.Timeout;
         },
     }
+}
+
+fn runBoundedCancelable(
+    comptime Result: type,
+    alloc: std.mem.Allocator,
+    cancel: BoundedCancel,
+    deadline: std.Io.Clock.Timestamp,
+    operation: anytype,
+) !Result {
+    const Operation = @TypeOf(operation);
+    const State = struct {
+        op: Operation,
+        result: Result = undefined,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = try self.op.run();
+        }
+
+        fn deinitResult(raw: *anyopaque, result_alloc: std.mem.Allocator) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result.deinit(result_alloc);
+        }
+    };
+    var state: State = .{ .op = operation };
+    try runBoundedCancelableErased(alloc, cancel, deadline, @ptrCast(&state), State.run, State.deinitResult);
+    return state.result;
 }
 
 /// Ends a bounded request's watch when its cancel flag is set or its deadline
@@ -4059,7 +4098,7 @@ const GatewayReplayBuilder = struct {
                 .reasoning => {
                     if (!part.ended and part.metadata != null) return error.InvalidProviderState;
                     try out.writer.writeAll("{\"type\":\"reasoning\",\"text\":");
-                    try std.json.Stringify.value(part.text.items, .{}, &out.writer);
+                    try text_utils.writeJsonCompact(part.text.items, &out.writer);
                 },
                 .text => {
                     if (part.offset > content.len or part.length > content.len - part.offset) return error.InvalidProviderState;
@@ -4067,11 +4106,11 @@ const GatewayReplayBuilder = struct {
                 },
                 .tool_call => {
                     try out.writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":");
-                    try std.json.Stringify.value(canonical_call.?.id, .{}, &out.writer);
+                    try text_utils.writeJsonCompact(canonical_call.?.id, &out.writer);
                 },
                 .custom => {
                     try out.writer.writeAll("{\"type\":\"custom\",\"kind\":");
-                    try std.json.Stringify.value(part.id, .{}, &out.writer);
+                    try text_utils.writeJsonCompact(part.id, &out.writer);
                 },
             }
             if (metadata) |value| {
@@ -4210,7 +4249,7 @@ const SseCallIds = struct {
     streams: std.ArrayList(Stream) = .empty,
     /// The id each call's events named, by the other id fx gave the call.
     /// Keys are owned by `reply` or by a stream's source; values are owned.
-    renamed: std.StringHashMapUnmanaged([]u8) = .empty,
+    renamed: collections.StringArrayMap([]u8) = .empty,
 
     fn init(alloc: std.mem.Allocator, conversation: tool_call_ids.Conversation) !SseCallIds {
         return .{ .reply = try tool_call_ids.ReplyIds.init(alloc, conversation) };
@@ -4246,7 +4285,7 @@ const SseCallIds = struct {
         const entry = try self.renamed.getOrPut(alloc, id);
         if (entry.found_existing) return;
         entry.value_ptr.* = alloc.dupe(u8, source) catch |err| {
-            self.renamed.removeByPtr(entry.key_ptr);
+            self.renamed.swapRemoveAt(entry.index);
             return err;
         };
     }
@@ -4577,7 +4616,7 @@ fn appendSupportedFinalInput(
         .object, .array => {
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
-            std.json.Stringify.value(input, .{}, &out.writer) catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(input, &out.writer) catch return error.OutOfMemory;
             try destination.appendSlice(alloc, out.written());
             return .{ .integrity = .valid };
         },
@@ -4596,7 +4635,7 @@ fn appendSupportedFinalInput(
 fn stringifyJsonValueOwned(alloc: std.mem.Allocator, value: std.json.Value) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
@@ -7381,7 +7420,7 @@ test "Gateway replay preserves restarted reasoning and text segments" {
     const Fixture = struct {
         fn event(writer: *std.Io.Writer, value: anytype) !void {
             try writer.writeAll("data: ");
-            try std.json.Stringify.value(value, .{}, writer);
+            try text_utils.writeJsonCompact(value, writer);
             try writer.writeAll("\n\n");
         }
 
@@ -8065,7 +8104,7 @@ test "consumeSseStream preserves valid serialized scalar roots" {
         var event: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer event.deinit();
         try event.writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"dynamic_tool\",\"input\":");
-        try std.json.Stringify.value(input, .{}, &event.writer);
+        try text_utils.writeJsonCompact(input, &event.writer);
         try event.writer.writeAll("}");
         const payload = try std.testing.allocator.print(
             "data: {s}\n\ndata: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"tool-calls\"}}}}\n\n",
@@ -8102,7 +8141,7 @@ test "consumeSseStream replaces malformed trailing or duplicate-key serialized f
         var event: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer event.deinit();
         try event.writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"ask_user_question\",\"input\":");
-        try std.json.Stringify.value(case.input, .{}, &event.writer);
+        try text_utils.writeJsonCompact(case.input, &event.writer);
         try event.writer.writeAll("}");
 
         const payload = try std.testing.allocator.print(
@@ -8348,7 +8387,7 @@ test "consumeSseStream traces malformed argument metadata without source bytes" 
     var event: std.Io.Writer.Allocating = .init(alloc);
     defer event.deinit();
     try event.writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"ask_user_question\",\"input\":");
-    try std.json.Stringify.value(sentinel, .{}, &event.writer);
+    try text_utils.writeJsonCompact(sentinel, &event.writer);
     try event.writer.writeAll("}");
     const payload = try alloc.print(
         "data: {s}\n\ndata: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"tool-calls\"}}}}\n\n",

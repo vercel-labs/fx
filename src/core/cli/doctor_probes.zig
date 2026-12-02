@@ -1093,7 +1093,7 @@ test "a check whose pid file holds a pid that names no one process is stopped an
     defer tmp.cleanup();
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
-    const cases = [_]struct { bad: []const u8, name: []const u8 }{ .{ .bad = "0", .name = "zero.pid" }, .{ .bad = "-1", .name = "minus.pid" } };
+    const cases = [_]struct { bad: []const u8, name: []const u8 }{ .{ .bad = "0", .name = "zero.pid" }, .{ .bad = "-1", .name = "minus.pid" }, .{ .bad = "1", .name = "one.pid" } };
     for (cases) |case| {
         const pid_file = try std.Io.Dir.path.join(alloc, &.{ dir, case.name });
         defer alloc.free(pid_file);
@@ -1538,9 +1538,11 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
     const first = try ProcessProbe.create(alloc, "first", &.{ "/bin/sh", "-c", "sleep 30" }, null);
     first.spawn(&waiters, null);
     var waited = false;
+    // Set once `startServerChildren` returns, so the errdefer drops the checks it queued too.
+    var servers_opt: ?*ServerChecks = null;
     // A test that fails before the stop must not return while a waiter still reads this stack.
     errdefer if (!waited) {
-        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, null);
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, servers_opt);
     };
     // A test that fails before `wait` ends it leaves no `sleep` behind.
     defer killUnreaped(first.pid, &first.done);
@@ -1549,6 +1551,7 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
     recordStopSignal(.TERM);
     const later = [_]mcp_runtime.Status{.{ .name = "later", .source = .profile, .transport = .stdio, .state = .idle }};
     var servers = try startServerChildren(alloc, &waiters, &processes, &later, "/nonexistent/fx", io_mod.milliTimestamp() + 60_000, 60_000, 4);
+    servers_opt = &servers;
     try std.testing.expectEqual(@as(usize, 0), servers.next);
     try std.testing.expect(try startGh(alloc, &waiters, &processes) == null);
     const started = io_mod.milliTimestamp();
@@ -1570,6 +1573,49 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
     try std.testing.expect(first.term.? == .signal);
     try std.testing.expect(processes.items[1].not_started);
     try std.testing.expectEqual(@as(std.posix.pid_t, 0), processes.items[1].pid);
+}
+
+test "an early cleanup with server checks queued drops each one, starts none, and returns well under the grace" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try startTraceForTest(alloc, tmp);
+    defer debug_trace.resetForTest();
+    var waiters: std.Io.Group = .init;
+    var processes: std.ArrayList(*ProcessProbe) = .empty;
+    for ([_][]const u8{ "first", "second", "third", "fourth", "fifth" }) |name| try processes.append(alloc, try ProcessProbe.create(alloc, name, &.{ "/bin/sh", "-c", "sleep 30" }, null));
+    var servers: ServerChecks = .{ .probes = processes.items, .cap = 2 };
+    servers.startMore(&waiters, io_mod.milliTimestamp() + 30_000);
+    var waited = false;
+    // A test that fails before the cleanup must not return while a waiter still reads this stack.
+    errdefer if (!waited) {
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, &servers);
+    };
+    try std.testing.expectEqual(@as(usize, 2), servers.next);
+    // The deadline has already passed, so the cleanup must end the two running checks and drop the three queued ones.
+    const started = io_mod.milliTimestamp();
+    const stopped_by = wait(started, null, processes.items, &waiters, &servers);
+    waited = true;
+    try std.testing.expect(stopped_by == null);
+    try std.testing.expect(io_mod.milliTimestamp() - started < 500);
+    try std.testing.expectEqual(processes.items.len, servers.next);
+    for (processes.items, 0..) |p, i| {
+        try std.testing.expect(p.done.load(.acquire));
+        if (i < 2) {
+            try std.testing.expect(p.stopped.load(.acquire) and p.term.? == .signal);
+        } else {
+            try std.testing.expect(p.not_started and !p.start_cutoff);
+            try std.testing.expectEqual(@as(std.posix.pid_t, 0), p.pid);
+        }
+    }
+    const trace = try readTraceForTest(alloc, tmp);
+    // Only the two checks that the cap let start were ever started.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "starting check "));
+    for (processes.items[2..]) |p| {
+        const line = try alloc.print("check {s} was never started, since doctor's limit came while it waited for a slot; dropping it", .{p.name});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
+    }
 }
 
 test "no more server checks run at once than the cap, and the next starts when one ends" {

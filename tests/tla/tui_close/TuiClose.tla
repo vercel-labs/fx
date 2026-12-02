@@ -44,7 +44,7 @@
 (* - NormalTtyRestored: after a normal or error exit, the tty mode is the  *)
 (*   found one (today's releaseTerminal does this).                        *)
 (* - CloseSavesRequest: a request in flight at a close, or at a graceful   *)
-(*   SIGINT exit, is saved as a clean close. Resume.tla NoFalseCrashQuestion *)
+(*   SIGINT exit, is saved as a clean close. Resume.tla NoFalseCrash       *)
 (*   says the same for a close: a close is not a crash.                    *)
 (* - ShutdownNotCut: a SIGINT during the normal shutdown does not end fx   *)
 (*   before the shutdown finishes (GracefulExitSigintGuard).               *)

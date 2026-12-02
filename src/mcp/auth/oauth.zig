@@ -11,7 +11,7 @@ const discovery = @import("discovery.zig");
 const core = @import("../core/auth.zig");
 
 const Allocator = std.mem.Allocator;
-const b64 = std.base64.url_safe_no_pad.Encoder;
+const b64 = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null);
 
 /// PKCE with S256 (RFC 7636): the verifier is 32 random bytes in base64url,
 /// and the challenge the base64url SHA-256 of it.
@@ -261,9 +261,9 @@ pub fn basicAuthorization(a: Allocator, client: Client) Allocator.Error!?[]const
     pair.writer.writeByte(':') catch return error.OutOfMemory;
     writeEscaped(&pair.writer, client.secret orelse "") catch return error.OutOfMemory;
     const plain = pair.written();
-    const out = try a.alloc(u8, 6 + std.base64.standard.Encoder.calcSize(plain.len));
+    const out = try a.alloc(u8, 6 + std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(plain.len));
     @memcpy(out[0..6], "Basic ");
-    _ = std.base64.standard.Encoder.encode(out[6..], plain);
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(out[6..], plain);
     return out;
 }
 

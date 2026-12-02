@@ -2,6 +2,7 @@ const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const read_tracker = @import("../../core/workspace/read_tracker.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const image_data = @import("../../core/images/image_data.zig");
 const png_downscale = @import("../../core/images/png_downscale.zig");
@@ -37,7 +38,7 @@ pub const Input = struct {
 
 /// Decodes read_file JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "read_file" };
+    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -229,7 +230,7 @@ fn imageToolResult(
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     const mime_type = image_data.detectMediaTypeFromBytes(bytes) orelse return null;
     const dimensions = image_data.imageDimensions(bytes);
-    const encoded_len = std.base64.standard.Encoder.calcSize(bytes.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len);
     if (incomplete_read or dimensions == null or encoded_len > image_data.max_encoded_image_bytes or
         dimensions.?.exceeds(image_data.max_single_image_dimension))
     {
@@ -252,7 +253,7 @@ fn imageToolResult(
     text.writer.print("<path>{s}</path>\n<content>image attached ({s}, {d} bytes)</content>", .{ rel, mime_type, file_size }) catch return error.OutOfMemory;
     const encoded = try ctx.allocator.alloc(u8, encoded_len);
     errdefer ctx.allocator.free(encoded);
-    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
     const owned_mime = try ctx.allocator.dupe(u8, mime_type);
     errdefer ctx.allocator.free(owned_mime);
     const images = try ctx.allocator.alloc(core_types.ToolImage, 1);
@@ -539,6 +540,18 @@ fn longLineText(alloc: Allocator, line_count: usize) ![]u8 {
         try out.appendSlice(alloc, "x\n");
     }
     return try out.toOwnedSlice(alloc);
+}
+
+test "read_file decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments = "{\"path\":\"notes.txt\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("notes.txt", input.path);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "read_file reads workspace-relative path" {

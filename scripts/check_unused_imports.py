@@ -41,6 +41,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.zig_imports import string_value
+
 ROOT_DIR = "src"
 
 # A string, char literal, or quoted name that is not closed on its line runs
@@ -50,7 +52,7 @@ ROOT_DIR = "src"
 # end, as in `"abc\\"`, does not close the string.
 
 
-def string_pattern(close: str) -> str:
+def _string_pattern(close: str) -> str:
     return rf'"(?:[^"\\\n]|\\.?)*(?:(?P<{close}>")|$)'
 
 
@@ -60,8 +62,8 @@ TOKEN = re.compile(
     rf"""
     (?P<comment>//[^\n]*)
     | (?P<multiline>\\\\[^\n]*)
-    | (?P<quoted>@{string_pattern("quoted_close")})
-    | (?P<string>{string_pattern("string_close")})
+    | (?P<quoted>@{_string_pattern("quoted_close")})
+    | (?P<string>{_string_pattern("string_close")})
     | (?P<char>'(?:[^'\\\n]|\\.?)*(?:'|$))
     | (?P<builtin>@[A-Za-z_][A-Za-z0-9_]*)
     | (?P<number>[0-9][A-Za-z0-9_]*)
@@ -78,6 +80,20 @@ class Token:
     kind: str
     text: str
     line: int
+
+
+# A name is a plain identifier or a quoted name. A quoted name's text is its
+# decoded name, so it is compared only as a name, never as a keyword or a
+# punctuation mark: @"break" and @"." are names.
+NAME_KINDS = ("ident", "quoted")
+
+
+def syntax(toks: list[Token], j: int) -> str | None:
+    """The text of the token at `j` as a keyword or a punctuation mark, or
+    None past the end or for a quoted name."""
+    if j < 0 or j >= len(toks) or toks[j].kind == "quoted":
+        return None
+    return toks[j].text
 
 
 @dataclass(frozen=True)
@@ -99,7 +115,9 @@ def tokens(source: str) -> list[Token]:
             # An unclosed quoted name or string names nothing; Zig rejects it.
             kind = "unclosed"
         if kind == "quoted":
-            out.append(Token("ident", text[2:-1], line))
+            # Zig compares a quoted name after decoding its escapes, so
+            # @"a\x62" and ab are one name.
+            out.append(Token("quoted", string_value(text[2:-1]), line))
         elif kind in ("ident", "builtin", "punct", "string"):
             out.append(Token(kind, text, line))
         line += text.count("\n")
@@ -112,12 +130,16 @@ def import_end(toks: list[Token], const_index: int) -> int | None:
     that form."""
 
     def text(j: int) -> str | None:
-        return toks[j].text if j < len(toks) else None
+        return syntax(toks, j)
 
     j = const_index + 1
-    if j >= len(toks) or toks[j].kind != "ident":
+    if j >= len(toks) or toks[j].kind not in NAME_KINDS:
         return None
-    if text(j + 1) != "=" or text(j + 2) != "@import" or text(j + 3) != "(":
+    if text(j + 1) != "=" or text(j + 3) != "(":
+        return None
+    # Only the builtin starts an import: a quoted name such as @"@import" or
+    # @"\x40import" has the same text but names a declaration.
+    if j + 2 >= len(toks) or toks[j + 2].kind != "builtin" or toks[j + 2].text != "@import":
         return None
     j += 4
     if j >= len(toks) or toks[j].kind != "string":
@@ -149,9 +171,9 @@ def top_level_imports(toks: list[Token]) -> list[int]:
         end = import_end(toks, i)
         if end is None:
             continue
-        while end + 1 < len(toks) and toks[end].text == "." and toks[end + 1].kind == "ident":
+        while end + 1 < len(toks) and syntax(toks, end) == "." and toks[end + 1].kind in NAME_KINDS:
             end += 2
-        if end < len(toks) and toks[end].text == ";":
+        if syntax(toks, end) == ";":
             found.append(i + 1)
     return found
 
@@ -163,16 +185,16 @@ BEFORE_FIELD = ("{", ",", ";", "}")
 def is_use(toks: list[Token], i: int) -> bool:
     """Whether the name at `i` refers to a top-level declaration. Every token
     counts unless it surely declares or names something else."""
-    before = toks[i - 1].text if i > 0 else None
+    before = syntax(toks, i - 1)
     if before == ".":
         # `a..name` is a range, so the name is used. `.name` is a member or an
         # enum literal.
-        return i > 1 and toks[i - 2].text == "."
-    if before == ":" and i > 1 and toks[i - 2].text in ("break", "continue"):
+        return syntax(toks, i - 2) == "."
+    if before == ":" and syntax(toks, i - 2) in ("break", "continue"):
         # `break :name` names a label.
         return False
-    if i + 1 < len(toks) and toks[i + 1].text == ":":
-        after = toks[i + 2].text if i + 2 < len(toks) else None
+    if syntax(toks, i + 1) == ":":
+        after = syntax(toks, i + 2)
         if after in LABELED:
             # `name: while` or `name: {` declares a label.
             return False
@@ -180,7 +202,7 @@ def is_use(toks: list[Token], i: int) -> bool:
             # `comptime` comes before a field and before a value alike, as in
             # `{ comptime name: u8 = 1` and `arr[0..comptime name :0]`, so the
             # token before it decides.
-            before = toks[i - 2].text if i > 1 else None
+            before = syntax(toks, i - 2)
         if before in BEFORE_FIELD:
             # `{ name: u8` declares a container field.
             return False
@@ -197,7 +219,7 @@ def unused_in(path: str, source: str) -> list[UnusedImport]:
     uses = Counter(
         tok.text
         for j, tok in enumerate(toks)
-        if tok.kind == "ident" and tok.text in names and j not in declared and is_use(toks, j)
+        if tok.kind in NAME_KINDS and tok.text in names and j not in declared and is_use(toks, j)
     )
     return [UnusedImport(path, toks[decl].line, toks[decl].text) for decl in decls if uses[toks[decl].text] == 0]
 
@@ -208,7 +230,9 @@ def tracked_zig_files(root: Path) -> list[str]:
         cwd=root,
         check=True,
         capture_output=True,
-    ).stdout.decode("utf-8")
+    ).stdout.decode("utf-8", errors="surrogateescape")
+    # A path that is not UTF-8 keeps its bytes, so the file is still read, and
+    # `display` prints those bytes as \\xNN.
     return sorted(path for path in listed.split("\0") if path)
 
 
@@ -235,6 +259,23 @@ def unused_imports(root: Path, files: list[str]) -> tuple[list[UnusedImport], li
     return found, unreadable
 
 
+def display(text: str) -> str:
+    """`text` made safe to print: a quoted name is decoded, and a path comes
+    from the repository, so their control bytes and the bytes that are not
+    UTF-8 are written as \\xNN and cannot drive the terminal. This is the rule
+    of `display` in `.fx/skills/zig/scripts/zig_source.py`."""
+    out = []
+    for ch in text:
+        o = ord(ch)
+        if 0xDC80 <= o <= 0xDCFF:
+            out.append(f"\\x{o - 0xDC00:02x}")
+        elif o < 0x20 or 0x7F <= o < 0xA0:
+            out.append(f"\\x{o:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.parse_args(argv)
@@ -245,11 +286,11 @@ def main(argv: list[str] | None = None) -> int:
     if unreadable:
         print("Files the check cannot read:", file=sys.stderr)
         for item in unreadable:
-            print(f"  {item.path}: {item.reason}", file=sys.stderr)
+            print(f"  {display(item.path)}: {display(item.reason)}", file=sys.stderr)
     if found:
         print("Unused imports; delete each line:", file=sys.stderr)
         for item in found:
-            print(f"  {item.path}:{item.line}: {item.name}", file=sys.stderr)
+            print(f"  {display(item.path)}:{item.line}: {display(item.name)}", file=sys.stderr)
     return 1
 
 

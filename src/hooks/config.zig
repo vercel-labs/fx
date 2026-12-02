@@ -200,16 +200,29 @@ const Builder = struct {
         return file;
     }
 
-    fn report(self: *Builder, where: []const u8, message: []const u8) std.mem.Allocator.Error!void {
+    noinline fn report(self: *Builder, where: []const u8, message: []const u8) std.mem.Allocator.Error!void {
+        const owned_message = try self.alloc.dupe(u8, message);
+        try self.reportOwned(where, owned_message);
+    }
+
+    noinline fn reportOwned(self: *Builder, where: []const u8, owned_message: []u8) std.mem.Allocator.Error!void {
+        errdefer self.alloc.free(owned_message);
         const owned_where = try self.alloc.dupe(u8, where);
         errdefer self.alloc.free(owned_where);
-        const owned_message = try self.alloc.dupe(u8, message);
-        errdefer self.alloc.free(owned_message);
         try self.diagnostics.append(self.alloc, .{ .where = owned_where, .message = owned_message });
     }
 
+    noinline fn concat3(self: *Builder, a: []const u8, b: []const u8, c: []const u8) std.mem.Allocator.Error![]u8 {
+        return std.mem.concat(self.alloc, u8, &.{ a, b, c });
+    }
+
+    noinline fn reportParts(self: *Builder, where: []const u8, a: []const u8, b: []const u8, c: []const u8) std.mem.Allocator.Error!void {
+        const message = try self.concat3(a, b, c);
+        try self.reportOwned(where, message);
+    }
+
     /// Reports each key that `isKnown` does not accept, when the file asks for unknown keys to be reported.
-    fn reportUnknownKeys(
+    noinline fn reportUnknownKeys(
         self: *Builder,
         where: []const u8,
         keys: []const []const u8,
@@ -218,16 +231,10 @@ const Builder = struct {
         if (!self.options.report_unknown_keys) return;
         for (keys) |key| {
             if (isKnown(key)) continue;
-            const key_path = try self.alloc.print("{s}.{s}", .{ where, key });
+            const key_path = try self.concat3(where, ".", key);
             defer self.alloc.free(key_path);
-            try self.reportFormat(key_path, "unknown key \"{s}\"", .{key});
+            try self.reportParts(key_path, "unknown key \"", key, "\"");
         }
-    }
-
-    fn reportFormat(self: *Builder, where: []const u8, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error!void {
-        const message = try self.alloc.print(fmt, args);
-        defer self.alloc.free(message);
-        try self.report(where, message);
     }
 
     fn readTop(self: *Builder, root: std.json.Value) std.mem.Allocator.Error!void {
@@ -256,7 +263,7 @@ const Builder = struct {
             if (std.mem.eql(u8, key, "hooks") or std.mem.eql(u8, key, "workspaces") or
                 std.mem.eql(u8, key, "claude_settings") or std.mem.eql(u8, key, "$schema")) continue;
             if (!self.options.report_unknown_keys) continue;
-            try self.reportFormat(key, "unknown key \"{s}\"", .{key});
+            try self.reportParts(key, "unknown key \"", key, "\"");
         }
     }
 
@@ -278,7 +285,7 @@ const Builder = struct {
             return;
         }
 
-        const prefix = try self.alloc.print("workspaces[\"{s}\"].hooks", .{root});
+        const prefix = try self.concat3("workspaces[\"", root, "\"].hooks");
         defer self.alloc.free(prefix);
         if (entry.object.get("hooks")) |hooks_value| {
             try self.readEvents(hooks_value, .workspace, prefix);
@@ -286,9 +293,11 @@ const Builder = struct {
         if (self.options.report_unknown_keys) {
             for (entry.object.keys()) |key| {
                 if (std.mem.eql(u8, key, "hooks")) continue;
-                const where = try self.alloc.print("workspaces[\"{s}\"].{s}", .{ root, key });
+                const where = try self.concat3("workspaces[\"", root, "\"]");
                 defer self.alloc.free(where);
-                try self.reportFormat(where, "unknown key \"{s}\"", .{key});
+                const key_path = try self.concat3(where, ".", key);
+                defer self.alloc.free(key_path);
+                try self.reportParts(key_path, "unknown key \"", key, "\"");
             }
         }
     }
@@ -304,15 +313,15 @@ const Builder = struct {
             return;
         }
         for (value.object.keys(), value.object.values()) |key, event_value| {
-            const where = try self.alloc.print("{s}.{s}", .{ prefix, key });
+            const where = try self.concat3(prefix, ".", key);
             defer self.alloc.free(where);
 
             const name = event.EventName.fromFileName(key) orelse {
-                try self.reportFormat(where, "unknown event \"{s}\"", .{key});
+                try self.reportParts(where, "unknown event \"", key, "\"");
                 continue;
             };
             if (event_value != .array) {
-                try self.reportFormat(where, "{s} must be a list", .{key});
+                try self.reportParts(where, "", key, " must be a list");
                 continue;
             }
             for (event_value.array.items, 0..) |group, index| {
@@ -346,7 +355,7 @@ const Builder = struct {
             matcher_text = matcher_value.string;
         }
         if (name.capabilities().match == .none and matcher_text.len > 0 and !std.mem.eql(u8, matcher_text, "*")) {
-            try self.reportFormat(where, "{s} has no matcher; this matcher is ignored", .{name.fileName()});
+            try self.reportParts(where, "", name.fileName(), " has no matcher; this matcher is ignored");
             matcher_text = "";
         }
         {
@@ -381,11 +390,11 @@ const Builder = struct {
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidMatcher => {
-                try self.reportFormat(where, "matcher \"{s}\" is not valid", .{matcher_text});
+                try self.reportParts(where, "matcher \"", matcher_text, "\" is not valid");
                 return null;
             },
             error.MatcherTooLong => {
-                try self.reportFormat(where, "matcher is longer than {d} bytes", .{limits.matcher_bytes});
+                try self.report(where, comptime std.fmt.comptimePrint("matcher is longer than {d} bytes", .{limits.matcher_bytes}));
                 return null;
             },
         }
@@ -402,10 +411,10 @@ const Builder = struct {
         if (self.hooks.items.len >= limits.hooks_per_file) {
             if (!self.capped) {
                 self.capped = true;
-                try self.reportFormat(where, "this file has more than {d} hooks; fx reads the first {d}", .{
+                try self.report(where, comptime std.fmt.comptimePrint("this file has more than {d} hooks; fx reads the first {d}", .{
                     limits.hooks_per_file,
                     limits.hooks_per_file,
-                });
+                }));
             }
             return;
         }
@@ -428,7 +437,7 @@ const Builder = struct {
             if (std.mem.eql(u8, type_text, "http") or std.mem.eql(u8, type_text, "prompt") or
                 std.mem.eql(u8, type_text, "agent") or std.mem.eql(u8, type_text, "mcp_tool"))
             {
-                try self.reportFormat(where, "type \"{s}\" is not supported yet", .{type_text});
+                try self.reportParts(where, "type \"", type_text, "\" is not supported yet");
             } else {
                 try self.report(where, "type must be \"command\"");
             }
@@ -518,10 +527,10 @@ const Builder = struct {
             const scaled = @round(seconds * @as(f64, ms_per_second));
             if (scaled > @as(f64, @floatFromInt(limits.max_timeout_ms))) {
                 timeout_ms = limits.max_timeout_ms;
-                try self.reportFormat(where, "timeout is above {d} seconds; fx uses {d}", .{
+                try self.report(where, comptime std.fmt.comptimePrint("timeout is above {d} seconds; fx uses {d}", .{
                     limits.max_timeout_ms / ms_per_second,
                     limits.max_timeout_ms / ms_per_second,
-                });
+                }));
             } else if (scaled < 1.0) {
                 timeout_ms = 1;
             } else {
@@ -572,7 +581,7 @@ const Builder = struct {
         var explicit_id: ?[]const u8 = null;
         if (value.object.get("id")) |id_value| {
             if (id_value != .string or !validId(id_value.string)) {
-                try self.reportFormat(where, "id must be 1 to {d} letters, digits, dots, dashes, or underscores", .{limits.hook_id_bytes});
+                try self.report(where, comptime std.fmt.comptimePrint("id must be 1 to {d} letters, digits, dots, dashes, or underscores", .{limits.hook_id_bytes}));
                 return;
             }
             explicit_id = id_value.string;
@@ -601,7 +610,7 @@ const Builder = struct {
 
         for (self.hooks.items) |existing| {
             if (!std.mem.eql(u8, existing.id, id_owned.?)) continue;
-            try self.reportFormat(where, "id \"{s}\" is used twice; this hook is skipped", .{id_owned.?});
+            try self.reportParts(where, "id \"", id_owned.?, "\" is used twice; this hook is skipped");
             return;
         }
 

@@ -5989,15 +5989,17 @@ pub const TranscriptRuntime = struct {
         self.dropResetKeptFlow(alloc);
         self.footer_viewport.deinit(alloc);
         self.ui_observer.deinit(alloc);
-        const shown_entries = self.assistant_tail.items.len;
-        var staged_events: usize = 0;
-        for (self.staged_assistant_tails.items) |staged| staged_events += staged.events.len;
-        if (shown_entries > 0 or staged_events > 0) {
-            debug_trace.logf(
-                "transcript",
-                "assistant tail dropped kind=assistant_tail size={d} staged_events={d} reason=deinit",
-                .{ shown_entries, staged_events },
-            );
+        if (debug_trace.isScopeEnabled("transcript")) {
+            const shown_entries = self.assistant_tail.items.len;
+            var staged_events: usize = 0;
+            for (self.staged_assistant_tails.items) |staged| staged_events += staged.events.len;
+            if (shown_entries > 0 or staged_events > 0) {
+                debug_trace.logf(
+                    "transcript",
+                    "assistant tail dropped kind=assistant_tail size={d} staged_events={d} reason=deinit",
+                    .{ shown_entries, staged_events },
+                );
+            }
         }
         self.discardStagedAssistantTail();
         if (self.staged_assistant_tails_alloc) |list_alloc| {
@@ -7606,10 +7608,8 @@ pub const TranscriptRuntime = struct {
             null;
         defer if (projected_shell_result) |value| alloc.free(value);
         const presentation_result = projected_shell_result orelse (result.display_output orelse result.output);
-        var check_arena = std.heap.ArenaAllocator.init(alloc);
-        defer check_arena.deinit();
         const check_found_command_ended = shell_command and
-            try agent_tool_presentation.checkFoundCommandEnded(check_arena.allocator(), call, result.output);
+            try agent_tool_presentation.checkFoundCommandEnded(call, result.output);
         const command_artifact_handle = if (!deferred and
             !permission_denied and
             activity_kind == .command and

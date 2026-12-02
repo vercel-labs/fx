@@ -2,6 +2,7 @@
 //! they change, and the one call every fx event makes.
 
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const loader = @import("loader.zig");
 const NativeHost = @import("native.zig").NativeHost;
@@ -859,7 +860,7 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
     defer out.deinit();
     const w = &out.writer;
     try w.print("{{\"time_ms\":{d},\"event\":", .{io_mod.milliTimestamp()});
-    try std.json.Stringify.value(ev.name.fileName(), .{}, w);
+    try text_utils.writeJsonCompact(ev.name.fileName(), w);
     try w.writeAll(",\"match\":");
     try writeOptionalJsonText(w, ev.match_value);
     try w.print(",\"surface\":\"{s}\",\"session_id\":", .{@tagName(ev.scope.surface)});
@@ -873,7 +874,7 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
     try writeOptionalJsonText(w, decider);
     try w.writeAll(",\"reason\":");
     if (reason) |text| {
-        try std.json.Stringify.value(hooks.limits.cutChars(text, run_log_reason_chars).text, .{}, w);
+        try text_utils.writeJsonCompact(hooks.limits.cutChars(text, run_log_reason_chars).text, w);
     } else {
         try w.writeAll("null");
     }
@@ -883,7 +884,7 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
         if (notice.kind != .changed) continue;
         if (!first_changed) try w.writeAll(",");
         first_changed = false;
-        try std.json.Stringify.value(notice.hook_id, .{}, w);
+        try text_utils.writeJsonCompact(notice.hook_id, w);
     }
     try w.print("],\"notices\":{d}}}\n", .{outcome.notices.len});
     return try out.toOwnedSlice();
@@ -892,7 +893,7 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
 /// Writes a string as JSON, or `null` when it is absent.
 fn writeOptionalJsonText(writer: *std.Io.Writer, text: ?[]const u8) !void {
     if (text) |value| {
-        try std.json.Stringify.value(value, .{}, writer);
+        try text_utils.writeJsonCompact(value, writer);
     } else {
         try writer.writeAll("null");
     }

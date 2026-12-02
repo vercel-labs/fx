@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 pub const permission_reviewer = @import("gateway/permission_reviewer.zig");
@@ -51,7 +52,6 @@ const credits_path = "/coding-agent/v1/credits";
 pub const retry_count: usize = 3;
 pub const chat_url_env = "FX_GATEWAY_CHAT_URL";
 pub const default_model_catalog_base_url = "https://ai-gateway.vercel.sh";
-const base_url_env = "FX_GATEWAY_BASE_URL";
 const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
 const oauth_request_timeout_ms = oauth_transport.default_request_timeout_ms;
 const oauth_response_max_bytes: usize = 64 * 1024;
@@ -360,11 +360,11 @@ fn writeDynamicFunctionTool(
     tool: agent_stream_provider_contract.DynamicFunctionTool,
 ) !void {
     try writer.writeAll("{\"type\":\"function\",\"name\":");
-    try std.json.Stringify.value(tool.name, .{}, writer);
+    try text_utils.writeJsonCompact(tool.name, writer);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(tool.description, .{}, writer);
+    try text_utils.writeJsonCompact(tool.description, writer);
     try writer.writeAll(",\"inputSchema\":");
-    try std.json.Stringify.value(tool.input_schema, .{}, writer);
+    try text_utils.writeJsonCompact(tool.input_schema, writer);
     try writer.writeByte('}');
 }
 
@@ -1715,9 +1715,9 @@ fn writePerplexityDomains(alloc: Allocator, writer: *std.Io.Writer, domains: []c
         if (blocked) {
             const prefixed = try alloc.print("-{s}", .{domain});
             defer alloc.free(prefixed);
-            try std.json.Stringify.value(prefixed, .{}, writer);
+            try text_utils.writeJsonCompact(prefixed, writer);
         } else {
-            try std.json.Stringify.value(domain, .{}, writer);
+            try text_utils.writeJsonCompact(domain, writer);
         }
     }
     try writer.writeByte(']');
@@ -1727,7 +1727,7 @@ fn writeExaDomains(writer: *std.Io.Writer, name: []const u8, domains: []const []
     try writer.print(",\"{s}\":[", .{name});
     for (domains, 0..) |domain, index| {
         if (index > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(domain, .{}, writer);
+        try text_utils.writeJsonCompact(domain, writer);
     }
     try writer.writeByte(']');
 }
@@ -1736,7 +1736,7 @@ fn writeParallelDomains(writer: *std.Io.Writer, name: []const u8, domains: []con
     try writer.print(",\"sourcePolicy\":{{\"{s}\":[", .{name});
     for (domains, 0..) |domain, index| {
         if (index > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(domain, .{}, writer);
+        try text_utils.writeJsonCompact(domain, writer);
     }
     try writer.writeAll("]}");
 }
@@ -2869,7 +2869,7 @@ fn fetchModelCatalogResponse(
     const model_catalog_url = try modelCatalogUrl(
         alloc,
         team_path orelse path,
-        io_mod.getenv(base_url_env),
+        io_mod.getenv(gateway_base_url.env_name),
     );
     defer alloc.free(model_catalog_url);
 
@@ -3098,7 +3098,7 @@ fn modelCatalogUrl(alloc: Allocator, path: []const u8, base_url_override: ?[]con
         .accepted => |url| url,
         .unset => default_model_catalog_base_url,
         .refused => |refusal| blk: {
-            debug_trace.logf("gateway", "ignoring {s}: {s}", .{ base_url_env, @tagName(refusal) });
+            debug_trace.logf("gateway", "ignoring {s}: {s}", .{ gateway_base_url.env_name, @tagName(refusal) });
             break :blk default_model_catalog_base_url;
         },
     };
@@ -3546,7 +3546,7 @@ fn parseWebSearchPrice(alloc: std.mem.Allocator, pricing: ?std.json.Value) !?[]u
         .integer, .float => blk: {
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
-            try std.json.Stringify.value(price, .{}, &out.writer);
+            try text_utils.writeJsonCompact(price, &out.writer);
             break :blk try out.toOwnedSlice();
         },
         else => null,

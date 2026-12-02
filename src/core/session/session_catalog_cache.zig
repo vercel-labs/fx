@@ -7,6 +7,7 @@
 //! A missing, corrupt, or older-version index is ignored, and every session
 //! is classified from its directory, which remains the only authority.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const child_state = @import("../subagent/child_state.zig");
@@ -17,6 +18,7 @@ const session_layout = @import("session_layout.zig");
 const session_store = @import("session_store.zig");
 const summary_codec = @import("session_summary_codec.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -32,6 +34,18 @@ const Fingerprint = [Sha256.digest_length]u8;
 
 const Entry = struct {
     value: union(enum) { visible: session_store.SessionSummary, excluded: []u8 },
+    /// The folder state these facts were read at, or null when it could not be
+    /// taken or changed while they were read. Only an entry that carries one
+    /// is written back, so every row in the file describes the bytes it came
+    /// from.
+    fingerprint: ?Fingerprint = null,
+
+    pub fn id(self: Entry) []const u8 {
+        return switch (self.value) {
+            .visible => |summary| summary.id,
+            .excluded => |excluded_id| excluded_id,
+        };
+    }
 
     pub fn deinit(self: *Entry, alloc: Allocator) void {
         switch (self.value) {
@@ -75,6 +89,24 @@ const Summary = struct {
         return true;
     }
 
+    /// The row a store summary encodes to, so the writer and the reader check
+    /// the same contract.
+    fn from(source: *const session_store.SessionSummary) Summary {
+        return .{
+            .workspace_root = source.workspace_root,
+            .origin_workspace_root = source.origin_workspace_root,
+            .title = source.title,
+            .preview = source.preview,
+            .display_metadata_present = source.display_metadata_present,
+            .created_at_ms = source.created_at_ms,
+            .updated_at_ms = source.updated_at_ms,
+            .history_len = @intCast(source.history_len),
+            .language = source.conversation_language.view(),
+            .has_checkpoint = source.has_checkpoint,
+            .has_managed_children = source.has_managed_children,
+        };
+    }
+
     fn clone(self: Summary, alloc: Allocator, id: []const u8) !session_store.SessionSummary {
         return summary_codec.cloneSessionSummary(alloc, .{
             .id = @constCast(id),
@@ -106,7 +138,7 @@ const Row = struct {
 const Loaded = struct {
     bytes: ?[]u8 = null,
     parsed: ?[]Row = null,
-    index: std.StringHashMapUnmanaged(usize) = .empty,
+    index: collections.StringArrayMap(usize) = .empty,
 
     pub fn deinit(self: *Loaded, alloc: Allocator) void {
         self.index.deinit(alloc);
@@ -150,7 +182,7 @@ const Loaded = struct {
         if (!std.mem.eql(u8, &digest, bytes[magic.len..][0..Sha256.digest_length])) return error.InvalidCatalogCache;
         const rows = try decodeRows(alloc, payload);
         errdefer alloc.free(rows);
-        var index: std.StringHashMapUnmanaged(usize) = .empty;
+        var index: collections.StringArrayMap(usize) = .empty;
         errdefer index.deinit(alloc);
         try index.ensureTotalCapacity(alloc, @intCast(rows.len));
         for (rows, 0..) |row, i| {
@@ -165,24 +197,184 @@ const Loaded = struct {
         const position = self.index.get(id) orelse return null;
         const row = self.parsed.?[position];
         if (!matches(row, fingerprint_value)) return null;
-        return try cloneRow(alloc, row);
-    }
-
-    fn holds(self: *const Loaded, id: []const u8) bool {
-        return self.index.contains(id);
+        return try cloneRow(alloc, row, fingerprint_value);
     }
 
     fn matches(row: Row, value: Fingerprint) bool {
         return std.mem.eql(u8, &row.fingerprint, &value);
     }
 
-    fn cloneRow(alloc: Allocator, row: Row) !Entry {
-        return .{ .value = switch (row.value) {
-            .visible => |summary| .{ .visible = try summary.clone(alloc, row.id) },
-            .excluded => .{ .excluded = try alloc.dupe(u8, row.id) },
-        } };
+    fn cloneRow(alloc: Allocator, row: Row, value: Fingerprint) !Entry {
+        return .{
+            .value = switch (row.value) {
+                .visible => |summary| .{ .visible = try summary.clone(alloc, row.id) },
+                .excluded => .{ .excluded = try alloc.dupe(u8, row.id) },
+            },
+            .fingerprint = value,
+        };
     }
 };
+
+/// Encodes what this pass verified, as the file `decodeRows` reads: every row
+/// carries the fingerprint its facts were read at, so the next listing reuses
+/// it only while the folder still matches. Rows in id order, so an unchanged
+/// catalog encodes to the same bytes and is not written again.
+fn encode(alloc: Allocator, entries: []const Entry) ![]u8 {
+    var rows: std.ArrayList(Row) = .empty;
+    defer rows.deinit(alloc);
+    try rows.ensureTotalCapacity(alloc, entries.len);
+    for (entries) |*entry| {
+        if (entryRow(entry)) |row| rows.appendAssumeCapacity(row);
+    }
+    return encodeRows(alloc, rows.items);
+}
+
+/// The row an entry carries, or null when its facts were not stamped or the
+/// reader would refuse them.
+fn entryRow(entry: *const Entry) ?Row {
+    const fingerprint_value = entry.fingerprint orelse return null;
+    const value: @FieldType(Row, "value") = switch (entry.value) {
+        .excluded => .excluded,
+        .visible => |*summary| visible: {
+            const persisted = Summary.from(summary);
+            if (!persisted.persistable()) return null;
+            break :visible .{ .visible = persisted };
+        },
+    };
+    return .{ .id = entry.id(), .fingerprint = fingerprint_value, .value = value };
+}
+
+fn encodeRows(alloc: Allocator, rows_in: []const Row) ![]u8 {
+    const rows = try alloc.dupe(Row, rows_in);
+    defer alloc.free(rows);
+    if (rows.len > max_records) return error.InvalidCatalogCache;
+    sort_utils.sort(Row, rows, {}, struct {
+        fn lessThan(_: void, a: Row, b: Row) bool {
+            return std.mem.lessThan(u8, a.id, b.id);
+        }
+    }.lessThan);
+
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(alloc);
+    var count_bytes: [@sizeOf(u32)]u8 = undefined;
+    std.mem.writeInt(u32, &count_bytes, @intCast(rows.len), .little);
+    try payload.appendSlice(alloc, &count_bytes);
+    for (rows) |row| {
+        try putString(alloc, &payload, row.id);
+        try payload.appendSlice(alloc, &row.fingerprint);
+        switch (row.value) {
+            .excluded => try payload.append(alloc, 0),
+            .visible => |summary| {
+                try payload.append(alloc, 1);
+                const flags: u8 = (if (summary.display_metadata_present) @as(u8, 1 << 0) else 0) |
+                    (if (summary.has_checkpoint) @as(u8, 1 << 1) else 0) |
+                    (if (summary.has_managed_children) @as(u8, 1 << 2) else 0);
+                try payload.append(alloc, flags);
+                try putInt(alloc, &payload, i64, summary.created_at_ms);
+                try putInt(alloc, &payload, i64, summary.updated_at_ms);
+                try putInt(alloc, &payload, u64, summary.history_len);
+                try putOptionalString(alloc, &payload, summary.workspace_root);
+                try putOptionalString(alloc, &payload, summary.origin_workspace_root);
+                try putOptionalString(alloc, &payload, summary.title);
+                try putOptionalString(alloc, &payload, summary.preview);
+                try putString(alloc, &payload, summary.language);
+            },
+        }
+    }
+    if (payload.items.len > max_bytes) return error.InvalidCatalogCache;
+    const out = try alloc.alloc(u8, magic.len + Sha256.digest_length + payload.items.len);
+    @memcpy(out[0..magic.len], magic);
+    Sha256.hash(payload.items, out[magic.len..][0..Sha256.digest_length], .{});
+    @memcpy(out[magic.len + Sha256.digest_length ..], payload.items);
+    return out;
+}
+
+fn putInt(alloc: Allocator, out: *std.ArrayList(u8), comptime T: type, value: T) !void {
+    var bytes: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &bytes, value, .little);
+    try out.appendSlice(alloc, &bytes);
+}
+
+fn putString(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) !void {
+    if (value.len > std.math.maxInt(u32)) return error.InvalidCatalogCache;
+    try putInt(alloc, out, u32, @intCast(value.len));
+    try out.appendSlice(alloc, value);
+}
+
+fn putOptionalString(alloc: Allocator, out: *std.ArrayList(u8), value: ?[]const u8) !void {
+    const present = value orelse {
+        try putInt(alloc, out, u32, std.math.maxInt(u32));
+        return;
+    };
+    try putString(alloc, out, present);
+}
+
+/// Writes the rows this pass verified. Best effort: the folders stay the only
+/// authority, so a listing that cannot write simply reads them again next
+/// time, while a failed write never fails the listing. `previous` is the file
+/// as it was read, and an unchanged catalog is not written again.
+fn save(alloc: Allocator, dir: ?io_mod.VerifiedDir, entries: []const Entry, previous: ?[]const u8) void {
+    const rows = std.ArrayList(Row).empty;
+    var list = rows;
+    defer list.deinit(alloc);
+    for (entries) |*entry| {
+        if (entryRow(entry)) |row| list.append(alloc, row) catch return;
+    }
+    saveRows(alloc, dir, list.items, previous);
+}
+
+/// Keeps what a cancelled pass verified, beside the rows it never reached.
+fn saveCancelled(
+    alloc: Allocator,
+    dir: ?io_mod.VerifiedDir,
+    cached: *const Loaded,
+    workers: []const CatalogWorker,
+) void {
+    var rows: std.ArrayList(Row) = .empty;
+    defer rows.deinit(alloc);
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    defer visited.deinit(alloc);
+    for (workers) |worker| {
+        for (worker.entries.items) |*entry| {
+            const row = entryRow(entry) orelse continue;
+            rows.append(alloc, row) catch return;
+            visited.put(alloc, row.id, {}) catch return;
+        }
+        for (worker.invalid.items) |id| visited.put(alloc, id, {}) catch return;
+    }
+    if (cached.parsed) |previous| {
+        for (previous) |row| {
+            if (visited.contains(row.id)) continue;
+            rows.append(alloc, row) catch return;
+        }
+    }
+    saveRows(alloc, dir, rows.items, cached.bytes);
+}
+
+/// Writes `rows`, each already verified against its folder. A pass that was
+/// cancelled adds the rows it did not visit, so the work it did keeps its
+/// value: a reader re-verifies every row before using it, so a row written
+/// earlier is always checked again.
+fn saveRows(alloc: Allocator, dir: ?io_mod.VerifiedDir, rows: []const Row, previous: ?[]const u8) void {
+    const root = dir orelse return;
+    // A listing that a test holds to writing nothing must not write this file.
+    if (io_mod.getenv("FX_TEST_FAIL_ON_DURABLE_MUTATION")) |value| {
+        if (std.mem.eql(u8, value, "1")) return;
+    }
+    // A profile with no v1 sessions gets no file: there is nothing to say,
+    // and a listing on a profile it does not own must leave it alone.
+    if (rows.len == 0 and previous == null) return;
+    const bytes = encodeRows(alloc, rows) catch |err| {
+        debug_trace.logf("core", "session catalog cache not written err={s}", .{@errorName(err)});
+        return;
+    };
+    defer alloc.free(bytes);
+    if (previous) |old| if (std.mem.eql(u8, old, bytes)) return;
+    var verified = root;
+    io_mod.durableReplaceVerified(alloc, &verified, file_name, bytes) catch |err| {
+        debug_trace.logf("core", "session catalog cache not written err={s}", .{@errorName(err)});
+    };
+}
 
 fn decodeRows(alloc: Allocator, payload: []const u8) ![]Row {
     var cursor = ByteCursor{ .bytes = payload };
@@ -329,6 +521,11 @@ fn addStat(hash: *Sha256, stat: std.Io.File.Stat) void {
 /// directories that could not be classified during this refresh.
 pub const ActionableSessionCatalog = struct {
     summaries: std.ArrayList(session_store.SessionSummary) = .empty,
+    /// Rows this listing answered from the index instead of reading the
+    /// sessions, and the sessions it read. Diagnostics only: both are facts
+    /// about the same catalog.
+    reused: usize = 0,
+    read: usize = 0,
     skipped_invalid: usize = 0,
     /// Owned ids of the sessions counted in `skipped_invalid`, which v2's
     /// listing still shows until they are converted or refused (D59).
@@ -379,8 +576,10 @@ const CatalogWorker = struct {
         const dir = self.read.store.canonical_root.sessions orelse return;
         while (try self.read.nextId(self.alloc)) |id| {
             defer self.alloc.free(id);
-            // Only a row the index holds can be reused, so only then are its stats worth taking.
-            const before = if (self.read.cache.holds(id)) (fingerprint(dir.dir, id) catch null) else null;
+            // The stamp is worth taking whenever the folder may be written back:
+            // reused rows are verified against it, and a read here may end up in
+            // the file. A stat is far cheaper than the read it guards.
+            const before = fingerprint(dir.dir, id) catch null;
             if (before) |stamp| {
                 if (try self.read.cache.reuse(self.alloc, id, stamp)) |value| {
                     var entry = value;
@@ -423,7 +622,20 @@ const CatalogWorker = struct {
                 // child.
                 else => false,
             };
-            var entry = Entry{ .value = if (managed) .{ .excluded = try self.alloc.dupe(u8, id) } else .{ .visible = candidate.summary } };
+            // Store the facts under the stamp taken after the read, and only when
+            // the folder did not move while it was read: otherwise the summary
+            // describes bytes the stamp no longer names, and a later listing
+            // would trust it for the newer ones.
+            const after = fingerprint(dir.dir, id) catch null;
+            const verified: ?Fingerprint = blk: {
+                const b = before orelse break :blk null;
+                const a = after orelse break :blk null;
+                break :blk if (std.mem.eql(u8, &b, &a)) a else null;
+            };
+            var entry = Entry{
+                .value = if (managed) .{ .excluded = try self.alloc.dupe(u8, id) } else .{ .visible = candidate.summary },
+                .fingerprint = verified,
+            };
             if (!managed) owned = false;
             errdefer entry.deinit(self.alloc);
             try self.entries.append(self.alloc, entry);
@@ -493,7 +705,13 @@ pub fn listActionableCatalog(
             if (err != error.Cancelled) return err;
         }
     }
-    if (stop_requested.load(.acquire)) return error.Cancelled;
+    if (stop_requested.load(.acquire)) {
+        // The caller stopped waiting, but the work done so far is real: the
+        // menu that closes early still leaves the next listing a shorter
+        // scan, so keep what was verified and the rows not yet visited.
+        saveCancelled(worker_alloc, store.canonical_root.sessions, &cached, &workers);
+        return error.Cancelled;
+    }
     var entries: std.ArrayList(Entry) = .empty;
     defer {
         for (entries.items) |*entry| entry.deinit(worker_alloc);
@@ -521,7 +739,17 @@ pub fn listActionableCatalog(
             .excluded => {},
         }
     }
-    debug_trace.logf("core", "session catalog cache reused={d} skipped_invalid={d}", .{ read.reused.load(.monotonic), catalog.skipped_invalid });
+    catalog.reused = read.reused.load(.monotonic);
+    catalog.read = entries.items.len -| catalog.reused;
+    debug_trace.logf("core", "session catalog cache reused={d} read={d} skipped_invalid={d}", .{ catalog.reused, catalog.read, catalog.skipped_invalid });
+    // The rows this pass verified, so the next listing needs only a stat per
+    // session. Written after the facts are complete, atomically, and never at
+    // the cost of the listing. When every session was answered from the file
+    // and the file holds that many rows, it already says exactly this, so
+    // nothing is even encoded.
+    const unchanged = catalog.read == 0 and
+        (cached.parsed == null or cached.parsed.?.len == entries.items.len);
+    if (!unchanged) save(worker_alloc, store.canonical_root.sessions, entries.items, cached.bytes);
     summary_codec.sortSummariesNewestFirst(catalog.summaries.items);
     return catalog;
 }
@@ -644,4 +872,102 @@ test "a store holds more sessions than the limit only past it" {
     try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 3));
     try std.testing.expect(try holdsMoreSessionsThan(store, alloc, 2));
     try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 4));
+}
+
+test "catalog rows encode exactly what the reader decodes, and bind their fingerprint" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
+    defer dir.close();
+
+    var entries: [2]Entry = undefined;
+    entries[0] = .{
+        .value = .{ .visible = .{
+            .id = try alloc.dupe(u8, "1786460757753-listed"),
+            .workspace_root = try alloc.dupe(u8, "/w"),
+            .origin_workspace_root = null,
+            .title = try alloc.dupe(u8, "\"a title\""),
+            .preview = try alloc.dupe(u8, "a preview"),
+            .display_metadata_present = true,
+            .created_at_ms = 1000,
+            .updated_at_ms = 3000,
+            .conversation_language = session.ConversationLanguage.literal("en"),
+            .history_len = 7,
+            .has_checkpoint = true,
+            .has_managed_children = false,
+        } },
+        .fingerprint = @as(Fingerprint, @splat(7)),
+    };
+    defer entries[0].deinit(alloc);
+    entries[1] = .{
+        .value = .{ .excluded = try alloc.dupe(u8, "1786460757753-child") },
+        .fingerprint = @as(Fingerprint, @splat(9)),
+    };
+    defer entries[1].deinit(alloc);
+
+    const bytes = try encode(alloc, &entries);
+    defer alloc.free(bytes);
+    try io_mod.durableReplaceVerified(alloc, &dir, file_name, bytes);
+
+    var loaded = try Loaded.load(alloc, dir);
+    defer loaded.deinit(alloc);
+    const rows = loaded.parsed.?;
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    // In id order, so an unchanged catalog encodes to the same bytes.
+    try std.testing.expectEqualStrings("1786460757753-child", rows[0].id);
+    try std.testing.expectEqualStrings("1786460757753-listed", rows[1].id);
+    const summary = rows[1].value.visible;
+    try std.testing.expectEqualStrings("/w", summary.workspace_root.?);
+    try std.testing.expectEqual(@as(i64, 1000), summary.created_at_ms);
+    try std.testing.expectEqual(@as(i64, 3000), summary.updated_at_ms);
+    try std.testing.expectEqual(@as(u64, 7), summary.history_len);
+    try std.testing.expectEqualStrings("en", summary.language);
+    try std.testing.expect(summary.display_metadata_present);
+    try std.testing.expect(summary.has_checkpoint);
+
+    // A row answers only for the folder state it was read at.
+    var reused = (try loaded.reuse(alloc, "1786460757753-listed", @as(Fingerprint, @splat(7)))).?;
+    defer reused.deinit(alloc);
+    try std.testing.expectEqualStrings("1786460757753-listed", reused.id());
+    try std.testing.expect(try loaded.reuse(alloc, "1786460757753-listed", @as(Fingerprint, @splat(8))) == null);
+}
+
+test "catalog save leaves a file that already says the same thing alone" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
+    defer dir.close();
+    var entry = Entry{
+        .value = .{ .excluded = try alloc.dupe(u8, "1786460757753-child") },
+        .fingerprint = @as(Fingerprint, @splat(3)),
+    };
+    defer entry.deinit(alloc);
+    const previous = try encode(alloc, &.{entry});
+    defer alloc.free(previous);
+
+    save(alloc, dir, &.{entry}, previous);
+    // Nothing to say that the file does not already say: no write at all.
+    try std.testing.expectError(error.FileNotFound, dir.dir.statFile(std.testing.io, file_name, .{}));
+}
+
+test "catalog save never fails the listing, even when the rows cannot be written" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A folder where the file belongs: the replace cannot land.
+    try tmp.dir.createDirPath(std.testing.io, file_name);
+    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
+    defer dir.close();
+    var entry = Entry{
+        .value = .{ .excluded = try alloc.dupe(u8, "1786460757753-child") },
+        .fingerprint = @as(Fingerprint, @splat(4)),
+    };
+    defer entry.deinit(alloc);
+    save(alloc, dir, &.{entry}, null);
+    // The reader ignores what is there, so the next listing reads the folder.
+    var loaded = try Loaded.load(alloc, dir);
+    defer loaded.deinit(alloc);
+    try std.testing.expect(loaded.parsed == null);
 }

@@ -160,11 +160,10 @@ pub fn highlight(
                     styled_word = true;
                 }
             } else if (!after_separator and (profile.keywords.len > 0 or profile.literals.len > 0)) {
-                const token_hash = languages.packedWordHash(token);
-                if (inPackedList(token, token_hash, profile.keywords, profile.keyword_case)) {
+                if (inPackedList(token, profile.keywords, profile.keyword_case)) {
                     try appendStyled(alloc, &styled, palette.keyword_style, token, base);
                     styled_word = true;
-                } else if (inPackedList(token, token_hash, profile.literals, profile.keyword_case)) {
+                } else if (inPackedList(token, profile.literals, profile.keyword_case)) {
                     try appendStyled(alloc, &styled, palette.number_style, token, base);
                     styled_word = true;
                 }
@@ -301,7 +300,7 @@ pub fn highlightDiff(
     return styled.toOwnedSlice(alloc);
 }
 
-fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?languages.BlockComment) ?usize {
+fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?*const languages.BlockComment) ?usize {
     const comment = block_comment orelse return null;
     if (!std.mem.startsWith(u8, source[index..], comment.start)) return null;
     const content_start = index + comment.start.len;
@@ -309,8 +308,13 @@ fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?languages.B
     return close_start + comment.end.len;
 }
 
-fn lineCommentEnd(source: []const u8, index: usize, prefixes: []const []const u8) ?usize {
-    for (prefixes) |prefix| {
+fn lineCommentEnd(source: []const u8, index: usize, prefixes: []const u8) ?usize {
+    var offset: usize = 0;
+    while (offset < prefixes.len) {
+        const len = prefixes[offset];
+        offset += 1;
+        const prefix = prefixes[offset..][0..len];
+        offset += len;
         if (std.mem.startsWith(u8, source[index..], prefix)) return lineEnd(source, index);
     }
     return null;
@@ -430,16 +434,14 @@ fn inList(token: []const u8, options: []const []const u8, keyword_case: language
     return false;
 }
 
-fn inPackedList(token: []const u8, target_hash: u32, options: []const u8, keyword_case: languages.KeywordCase) bool {
+fn inPackedList(token: []const u8, options: []const u8, keyword_case: languages.KeywordCase) bool {
     var offset: usize = 0;
     while (offset < options.len) {
-        const hash = std.mem.readInt(u32, options[offset..][0..@sizeOf(u32)], .little);
-        offset += @sizeOf(u32);
         const len = options[offset];
         offset += 1;
         const end = offset + len;
-        const option = options[offset..end];
-        if (hash == target_hash) {
+        if (len == token.len) {
+            const option = options[offset..end];
             const matches = switch (keyword_case) {
                 .sensitive => std.mem.eql(u8, token, option),
                 .ascii_insensitive => std.ascii.eqlIgnoreCase(token, option),

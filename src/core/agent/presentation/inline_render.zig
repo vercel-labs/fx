@@ -6,6 +6,7 @@ const tu = @import("text_util.zig");
 const unicode_classes = @import("unicode_classes.zig");
 const payload = @import("payload.zig");
 const shared_theme = @import("../../shared/theme.zig");
+const sort_utils = @import("../../shared/sort_utils.zig");
 const build_options = @import("build_options");
 const host_target = @import("../../hosts/target.zig");
 
@@ -147,6 +148,9 @@ const Scan = struct {
     end: usize,
     /// True when an open-end rule changed the tokens.
     rule_fired: bool,
+    /// Committed mode: the first backtick run, bracket, angle bracket, or
+    /// final backslash that later bytes can still turn into markup.
+    first_unfinished: ?usize = null,
 };
 
 const Matched = struct {
@@ -170,6 +174,7 @@ fn tokenize(
     var link_admission_suppressed_until: usize = 0;
     var limit = text.len;
     var rule_fired = false;
+    var first_unfinished: ?usize = null;
     // Every bracket construct starting at `i` ends at the first `]` at or
     // after `i`, so that position is found once and shared: a `[` whose `]`
     // is not followed by `(` cannot be a link or image, and a footnote label
@@ -209,7 +214,8 @@ fn tokenize(
                 rule_fired = true;
                 continue;
             }
-            // A backtick run without a partner is literal text.
+            // A backtick run without a partner is literal text, until a partner arrives.
+            if (first_unfinished == null) first_unfinished = i;
             i += run;
             continue;
         }
@@ -224,6 +230,7 @@ fn tokenize(
             }
         }
 
+        if (c == '\\' and i + 1 == text.len and first_unfinished == null) first_unfinished = i;
         if (c == '\\' and i + 1 == limit and mode.isOpenEnd()) {
             // A lone backslash at the end would escape the next byte, so it shows nothing yet.
             try flushLiteral(alloc, text, tokens, literal_start, i);
@@ -300,6 +307,7 @@ fn tokenize(
             }
         }
 
+        if (first_unfinished == null and !mode.isOpenEnd() and bracketStillOpen(text, i, next_close_bracket)) first_unfinished = i;
         if (mode.isOpenEnd()) {
             if (openEndLinkOpener(text, i, next_close_bracket)) |opener| {
                 try flushLiteral(alloc, text, tokens, literal_start, i);
@@ -319,6 +327,7 @@ fn tokenize(
                 literal_start = i;
                 continue;
             }
+            if (first_unfinished == null and angleBracketStillOpen(text, i)) first_unfinished = i;
             link_admission_suppressed_until = @max(
                 link_admission_suppressed_until,
                 angleAutolinkCandidateEnd(text, i),
@@ -355,7 +364,120 @@ fn tokenize(
         i += 1;
     }
     try flushLiteral(alloc, text, tokens, literal_start, limit);
-    return .{ .end = limit, .rule_fired = rule_fired };
+    return .{ .end = limit, .rule_fired = rule_fired, .first_unfinished = first_unfinished };
+}
+
+/// How much of an open line, the line a stream has not finished, already
+/// shows in its final form: the whole words before the first mark that has no
+/// partner yet. An unpaired backtick run, `**`, `_`, `~~`, `[`, or `<` may
+/// still pair with later bytes, so it and everything after it wait. The last
+/// word waits too, since later bytes can still join it, and so does a wide
+/// character at the very end, which a skin tone or a combining mark can still
+/// join (FXC-2779).
+pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(alloc);
+    var matches: std.ArrayList(Match) = .empty;
+    defer matches.deinit(alloc);
+    var end_closes: std.ArrayList(u32) = .empty;
+    defer end_closes.deinit(alloc);
+    var limit = text.len;
+    var end_is_open = true;
+    while (true) {
+        const prefix = text[0..limit];
+        tokens.clearRetainingCapacity();
+        matches.clearRetainingCapacity();
+        end_closes.clearRetainingCapacity();
+        const scan = try tokenize(alloc, prefix, &tokens, null, .committed);
+        try matchDelimiters(alloc, tokens.items, &matches, &end_closes, .committed);
+        // A shorter prefix ends where the line goes on, so only an emphasis
+        // pair that the cut split can change; links and code spans never
+        // straddle a cut.
+        var cut = if (end_is_open) scan.first_unfinished orelse limit else limit;
+        if (firstUnpairedOpener(tokens.items)) |start| cut = @min(cut, start);
+        if (cut == limit and !end_is_open) return limit;
+        const next = wholeWordsEnd(prefix, cut, tokens.items, end_is_open);
+        if (next == limit) return limit;
+        limit = next;
+        end_is_open = false;
+    }
+}
+
+/// Start of the first emphasis run that can open and still holds marks after
+/// matching, so later bytes may still close it.
+fn firstUnpairedOpener(tokens: []const Token) ?usize {
+    for (tokens) |token| switch (token) {
+        .delimiter => |delimiter| if (delimiter.can_open and delimiter.remaining > 0) return delimiter.start,
+        else => {},
+    };
+    return null;
+}
+
+/// End of the whole words in `text[0..cut]`, with no trailing blanks. A word
+/// the cut splits is not whole, nor is a last word with nothing after it while
+/// `end_is_open`. A word end inside a link or a code span is no end, since that
+/// token shows as one.
+fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, end_is_open: bool) usize {
+    var atomic = AtomicTokens{ .text = text, .tokens = tokens };
+    var shown: usize = 0;
+    var pos: usize = 0;
+    while (pos < cut) {
+        const end = display_width.nextWordPieceEnd(text, pos, false);
+        if (end <= pos or end > cut) break;
+        pos = end;
+        const blank_after = text[end - 1] == ' ' or text[end - 1] == '\t';
+        if (end == text.len and !blank_after and end_is_open) break;
+        if (!atomic.inside(end)) shown = end;
+    }
+    while (shown > 0 and (text[shown - 1] == ' ' or text[shown - 1] == '\t')) shown -= 1;
+    return shown;
+}
+
+/// Finds the tokens that show as one unit: a link, a code span, an entity, a
+/// footnote, or an escape. The tokens cover the text in order, so those are
+/// the bytes no text or delimiter token holds. Positions are asked in rising
+/// order, so one walk over the tokens answers them all.
+const AtomicTokens = struct {
+    text: []const u8,
+    tokens: []const Token,
+    index: usize = 0,
+    covered_end: usize = 0,
+
+    fn inside(self: *AtomicTokens, pos: usize) bool {
+        while (self.index < self.tokens.len) : (self.index += 1) {
+            const own = self.coveredRange(self.tokens[self.index]) orelse continue;
+            if (own[1] > pos) return pos > self.covered_end and pos < own[0];
+            self.covered_end = own[1];
+        }
+        return pos > self.covered_end and pos < self.text.len;
+    }
+
+    fn coveredRange(self: *const AtomicTokens, token: Token) ?[2]usize {
+        return switch (token) {
+            .text => |literal| blk: {
+                const start = @intFromPtr(literal.ptr) - @intFromPtr(self.text.ptr);
+                break :blk .{ start, start + literal.len };
+            },
+            .delimiter => |delimiter| .{ delimiter.start, delimiter.start + delimiter.orig_len },
+            else => null,
+        };
+    }
+};
+
+/// True when the `[` or `![` at `i` can still become a link, an image, or a
+/// footnote reference: its `]` has not come, its `(` may come next, or its
+/// destination is still open. `close` is the first `]` at or after `i`.
+fn bracketStillOpen(text: []const u8, i: usize, close: ?usize) bool {
+    const bracket = if (text[i] == '!') i + 1 else i;
+    if (bracket >= text.len or text[bracket] != '[') return false;
+    const close_at = close orelse return true;
+    if (close_at < bracket or close_at + 1 == text.len) return true;
+    return text[close_at + 1] == '(' and destinationStillOpen(text, close_at + 1);
+}
+
+/// True when the `<` at `i` can still become an autolink: no `>` and no blank after it yet.
+fn angleBracketStillOpen(text: []const u8, i: usize) bool {
+    return std.mem.findAnyPos(u8, text, i + 1, "> \t") == null;
 }
 
 fn flushLiteral(alloc: Allocator, text: []const u8, tokens: *std.ArrayList(Token), start: usize, end: usize) !void {
@@ -573,7 +695,7 @@ fn closeLeftOpeners(
     defer left.deinit(alloc);
     try left.appendSlice(alloc, unspent);
     for (stack) |entry| try left.append(alloc, entry.token);
-    std.mem.sort(u32, left.items, {}, laterTokenFirst);
+    sort_utils.sort(u32, left.items, {}, laterTokenFirst);
     for (left.items) |token_index| {
         const opener = &tokens[token_index].delimiter;
         while (opener.remaining > 0) {

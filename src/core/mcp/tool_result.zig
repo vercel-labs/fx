@@ -822,9 +822,9 @@ fn write_envelope(
     result: std.json.Value,
 ) !void {
     try writer.writeAll("{\"server\":");
-    try std.json.Stringify.value(server_name, .{}, writer);
+    try text_utils.writeJsonCompact(server_name, writer);
     try writer.writeAll(",\"tool\":");
-    try std.json.Stringify.value(tool_name, .{}, writer);
+    try text_utils.writeJsonCompact(tool_name, writer);
     try writer.writeAll(",\"result\":");
     try writeJsonProjection(alloc, writer, result, false);
     try writer.writeByte('}');
@@ -840,14 +840,14 @@ fn writeJsonProjection(
     comptime mask_strings: bool,
 ) !void {
     switch (value) {
-        .null, .bool, .integer, .float, .number_string => try std.json.Stringify.value(value, .{}, writer),
+        .null, .bool, .integer, .float, .number_string => try text_utils.writeJsonCompact(value, writer),
         .string => |text| {
             const sanitized = try text_utils.sanitizeModelText(alloc, text);
             const projected = if (mask_strings)
                 try text_utils.maskSecrets(alloc, sanitized)
             else
                 sanitized;
-            try std.json.Stringify.value(projected, .{}, writer);
+            try text_utils.writeJsonCompact(projected, writer);
         },
         .array => |array| {
             try writer.writeByte('[');
@@ -863,7 +863,7 @@ fn writeJsonProjection(
             var index: usize = 0;
             while (it.next()) |entry| : (index += 1) {
                 if (index > 0) try writer.writeByte(',');
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 try writeJsonProjection(alloc, writer, entry.value_ptr.*, mask_strings);
             }
@@ -950,9 +950,9 @@ fn write_truncated_envelope(
     cap_bytes: usize,
 ) std.Io.Writer.Error!void {
     try writer.writeAll("{\"server\":");
-    try std.json.Stringify.value(server_name, .{}, writer);
+    try text_utils.writeJsonCompact(server_name, writer);
     try writer.writeAll(",\"tool\":");
-    try std.json.Stringify.value(tool_name, .{}, writer);
+    try text_utils.writeJsonCompact(tool_name, writer);
     try writer.writeAll(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"");
     for (text_pieces) |piece| try std.json.Stringify.encodeJsonStringChars(piece, .{}, writer);
     try writer.writeAll("\"}],\"truncated\":true,\"original_bytes\":");
@@ -2259,7 +2259,7 @@ fn fuzz_envelope_data(arena: Allocator, envelope: []const u8) ![]const u8 {
             return out.written();
         }
         if (structured != .null) {
-            try std.json.Stringify.value(structured, .{}, &out.writer);
+            try text_utils.writeJsonCompact(structured, &out.writer);
             try out.writer.writeByte('\n');
             return out.written();
         }
@@ -2269,7 +2269,7 @@ fn fuzz_envelope_data(arena: Allocator, envelope: []const u8) ![]const u8 {
         if (item_text == .string) try writeTextLine(&out.writer, item_text.string);
     }
     if (out.written().len > 0) return out.written();
-    try std.json.Stringify.value(result, .{}, &out.writer);
+    try text_utils.writeJsonCompact(result, &out.writer);
     try out.writer.writeByte('\n');
     return out.written();
 }

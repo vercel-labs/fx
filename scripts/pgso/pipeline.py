@@ -70,7 +70,7 @@ IR_OUTLINER_ROUNDS = 4
 
 # The platform adds the symbols that stay external (`public_api_flags`).
 OUTLINE_CLEANUP_FLAGS = (
-    "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+    "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
 )
 
 # Zig writes raw bitcode. LLVM's own writer, which the IR size passes use,
@@ -666,8 +666,9 @@ def _check_size_pass_not_skipped(
 def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None:
     """Replace copies of mostly undefined constants with their defined stores,
     pack the constants that are still referenced into one blob, move
-    mostly empty writable globals to zero-fill, and read error names
-    through one function over a compact table."""
+    mostly empty writable globals to zero-fill, read error names through one
+    function over a compact table, and for `fx` lower cold constant-length
+    memory intrinsics to `nobuiltin` libc calls."""
     rewritten = paths.profile_use_bitcode.with_name(
         paths.profile_use_bitcode.name + ".sparse"
     )
@@ -736,11 +737,27 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         allowed_reasons=("no error name table",),
     )
     zero_filled.unlink()
+    cleanup_input = compacted
+    if paths.selector == "fx":
+        memops = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".memops"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "cold-memops", compacted, memops),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-memops.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(memops, "cold-memops bitcode")
+        compacted.unlink()
+        cleanup_input = memops
     run_checked(
         (
             str(toolchain.opt),
             *SPARSE_CLEANUP_FLAGS,
-            str(compacted),
+            str(cleanup_input),
             "-o",
             str(paths.profile_use_bitcode),
         ),
@@ -751,7 +768,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
-    compacted.unlink()
+    cleanup_input.unlink()
 
 
 def validate_bitcode_hash(path: pathlib.Path, expected_sha256: str) -> None:
@@ -1139,6 +1156,10 @@ def exempt_cold_startup_functions(
         require_empty_stderr=True,
     )
     attributes = json.loads(attributes_path.read_text(encoding="utf-8"))
+    if not isinstance(attributes, dict):
+        raise PgsoError(
+            f"minsize-functions wrote a non-object JSON summary: {attributes!r}"
+        )
     defined = set(attributes["defined"])
     cold = set(attributes["minsize"])
     benchmark_functions: set[str] = set()
