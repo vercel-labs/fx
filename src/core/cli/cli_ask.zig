@@ -1,9 +1,9 @@
 const std = @import("std");
-const toolbox = @import("../tooling/toolbox.zig");
+const toolbox = @import("../../libfx/lib.zig").toolbox;
 const command_specs = @import("../slash_commands/command_specs.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
-const command_admission = @import("../permissions/command_admission.zig");
+const command_admission = @import("../../libfx/lib.zig").command_admission;
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const libfx = @import("../../libfx/lib.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
@@ -12,7 +12,7 @@ const startup_state = @import("../config/startup_state.zig");
 const shared_theme = @import("../shared/theme.zig");
 const ui_render = @import("../../ui/render.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
-const skill_loading = @import("../skills/skill_loading.zig");
+const skill_loading = @import("../../libfx/lib.zig").skill_loading;
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const command_auth = @import("../auth/command_auth.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -43,7 +43,7 @@ const hooks_host = @import("../hooks_host/hooks_host.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const session_title_generation = @import("../session/session_title_generation.zig");
-const compactor = @import("../compactor/compactor.zig");
+const compactor = @import("../../libfx/lib.zig").compactor;
 const config_runtime = @import("../config/config_runtime.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const cli_config = @import("cli_config.zig");
@@ -57,19 +57,19 @@ const token_pass_check = @import("../gateway/token_pass_check.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../slash_commands/cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
-const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
-const mcp_elicitation = @import("../mcp/elicitation.zig");
-const mcp_access_policy = @import("../mcp/access_policy.zig");
+const mcp_elicitation_interaction = @import("../../libfx/lib.zig").mcp_elicitation_interaction;
+const mcp_elicitation = @import("../../libfx/lib.zig").mcp_elicitation;
+const mcp_access_policy = @import("../../libfx/lib.zig").mcp_access_policy;
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
+const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
 const mode_registry = @import("../modes/mode_registry.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
-const permission_gate = @import("../permissions/permission_gate.zig");
-const permission_request = @import("../permissions/permission_request.zig");
-const permissions = @import("../permissions/permissions.zig");
+const permission_gate = @import("../../libfx/lib.zig").permission_gate;
+const permission_request = @import("../../libfx/lib.zig").permission_request;
+const permissions = @import("../../libfx/lib.zig").permissions;
 const recovery_policy = @import("../../libfx/recovery/recovery.zig");
 const session_runtime = @import("../session/session.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
@@ -78,17 +78,17 @@ const session_store = @import("../session/session_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_child_store = @import("../session/session_child_store.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
-const subagent_agent_adapter = @import("../subagent/agent_adapter.zig");
-const subagent_authority = @import("../subagent/authority.zig");
-const subagent_domain = @import("../subagent/domain.zig");
-const subagent_execution = @import("../subagent/execution.zig");
-const subagent_tool_host = @import("../subagent/tool_host.zig");
-const subagent_reports = @import("../subagent/reports.zig");
-const subagent_child_state = @import("../subagent/child_state.zig");
-const subagent_model_contract = @import("../subagent/model_contract.zig");
-const subagent_usage = @import("../subagent/usage_ledger.zig");
+const skill_contract = @import("../../libfx/lib.zig").skill_contract;
+const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
+const subagent_agent_adapter = @import("../../libfx/lib.zig").subagent_agent_adapter;
+const subagent_authority = @import("../../libfx/lib.zig").subagent_authority;
+const subagent_domain = @import("../../libfx/lib.zig").subagent_domain;
+const subagent_execution = @import("../../libfx/lib.zig").subagent_execution;
+const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
+const subagent_reports = @import("../../libfx/lib.zig").subagent_reports;
+const subagent_child_state = @import("../../libfx/lib.zig").subagent_child_state;
+const subagent_model_contract = @import("../../libfx/lib.zig").subagent_model_contract;
+const subagent_usage = @import("../../libfx/lib.zig").subagent_usage_ledger;
 const text_utils = @import("../shared/text_utils.zig");
 const test_builtin_gateway = if (std_builtin.is_test)
     @import("../../builtins/gateway.zig")
@@ -96,22 +96,22 @@ else
     struct {};
 const builtin_tools = @import("../../builtins/tools.zig");
 const shell_projection = @import("../../builtins/shell_projection.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
-const tool_projection_mod = @import("../tooling/tool_projection.zig");
+const model_tool_schema = @import("../../libfx/lib.zig").model_tool_schema;
+const tool_projection_mod = @import("../../libfx/lib.zig").tool_projection;
 const tool_admission = @import("../tooling/tool_admission.zig");
-const tool_args = @import("../tooling/tool_args.zig");
-const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-const command_output_content = @import("../tooling/command_output_content.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
-const tool_presentation = @import("../tooling/tool_presentation.zig");
-const tool_result_errors = @import("../tooling/tool_result_errors.zig");
-const tool_runtime = @import("../tooling/tool_runtime.zig");
+const tool_args = @import("../../libfx/lib.zig").tool_args;
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+const command_output_content = @import("../../libfx/lib.zig").command_output_content;
+const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
+const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
+const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
-const tool_set_contract = @import("../tooling/tool_set.zig");
-const tool_specs = @import("../tooling/tool_specs.zig");
-const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
-const web_search_runtime = @import("../tooling/web_search_runtime.zig");
+const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
+const tool_specs = @import("../../libfx/lib.zig").tool_specs;
+const web_fetch_runtime = @import("../../libfx/lib.zig").web_fetch_runtime;
+const web_search_runtime = @import("../../libfx/lib.zig").web_search_runtime;
 const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -843,7 +843,7 @@ const AskContext = struct {
     context_enabled: bool = true,
     /// The ask's MCP servers; null when none are configured.
     mcp_host: ?*mcp_host.Host = null,
-    mcp_elicitation_capabilities: @import("../mcp/elicitation.zig").Capabilities = .{},
+    mcp_elicitation_capabilities: @import("../../libfx/lib.zig").mcp_elicitation.Capabilities = .{},
     failed: bool = false,
     /// Set when a write of the answer to stdout failed, or found its reader
     /// gone, as `head` leaves it. The stream drops the write's error, so the
@@ -1564,7 +1564,7 @@ fn askElicitationCapabilities(
     output_mode: OutputMode,
     stdin_is_tty: bool,
     stderr_is_tty: bool,
-) @import("../mcp/elicitation.zig").Capabilities {
+) @import("../../libfx/lib.zig").mcp_elicitation.Capabilities {
     if (!output_mode.isTerminal() or !stdin_is_tty or !stderr_is_tty) return .{};
     return .{ .form = true, .url = true };
 }
@@ -6317,7 +6317,7 @@ test "fx ask deps validate malformed registered calls" {
 
 test "CLI prompt projection configures web search then blocks native execution" {
     const alloc = std.testing.allocator;
-    const web_search_contract = @import("../tooling/web_search_contract.zig");
+    const web_search_contract = @import("../../libfx/lib.zig").web_search_contract;
     const ProviderState = struct {
         calls: usize = 0,
     };
