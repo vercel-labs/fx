@@ -2585,6 +2585,11 @@ test "tool presentation formats permission labels" {
     defer alloc.free(assigned);
     try expectContains(assigned, "risk: command may remove files forcefully");
     try expectContains(assigned, "safer: inspect targets first");
+
+    // Nor does a comment with a `)` inside a substitution in the value.
+    const commented = try formatRunCommandPermissionLabel(alloc, "CI=$(echo a\n# 1) step\necho b) rm -rf /tmp/x");
+    defer alloc.free(commented);
+    try expectContains(commented, "risk: command may remove files forcefully");
 }
 
 test "tool presentation preserves plain action fallbacks" {
