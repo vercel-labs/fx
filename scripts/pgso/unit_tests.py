@@ -307,7 +307,6 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
 
 
 MAX_SHARD_DIGITS = unit_test_shards.MAX_SHARD_DIGITS
-MAX_SHARD_ERROR_PREVIEW = unit_test_shards.MAX_SHARD_ERROR_PREVIEW
 
 
 def parse_shard(text: str) -> tuple[int, int]:
