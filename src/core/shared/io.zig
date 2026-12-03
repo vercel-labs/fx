@@ -326,6 +326,80 @@ test "openDirAbsoluteNoFollow rejects unsafe path components" {
     try std.testing.expectError(error.NotDir, openDirAbsoluteNoFollow(wrong_kind, .{}));
 }
 
+/// Stats `path` relative to `base`, opening any parent directory first so a
+/// non-directory parent or ancestor returns `error.NotDir` on macOS as well
+/// as Linux. Zig 0.17's POSIX `statFile` maps `ENOTDIR` to
+/// `error.FileNotFound`, whereas `openDir` maps it to `error.NotDir`.
+pub fn statFile(
+    base: std.Io.Dir,
+    path: []const u8,
+    options: std.Io.Dir.StatFileOptions,
+) (std.Io.Dir.OpenError || std.Io.Dir.StatFileError)!std.Io.File.Stat {
+    const io = getIo();
+    const trailing_sep = path.len > 1 and std.Io.Dir.path.isSep(path[path.len - 1]);
+    const parent_path = std.Io.Dir.path.dirname(path) orelse {
+        if (!trailing_sep) return base.statFile(io, path, options);
+        var target = try base.openDir(io, path, .{});
+        defer target.close(io);
+        return target.stat(io);
+    };
+    const name = std.Io.Dir.path.basename(path);
+    if (name.len == 0) return base.statFile(io, path, options);
+    var parent = try base.openDir(io, parent_path, .{});
+    defer parent.close(io);
+    if (!trailing_sep) return parent.statFile(io, name, options);
+    // A trailing separator requires the entry itself to resolve to a directory;
+    // opening it as a directory keeps `NotDir` on a regular file on macOS.
+    var target = try parent.openDir(io, name, .{});
+    defer target.close(io);
+    return target.stat(io);
+}
+
+test "statFile returns NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(io, "dir");
+    var plain = try tmp.dir.createFile(io, "dir/plain", .{});
+    plain.close(io);
+    var blocker = try tmp.dir.createFile(io, "blocker", .{});
+    blocker.close(io);
+    try tmp.dir.symLink(io, "no-such-target", "dir/dangling", .{});
+
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "child" });
+    defer alloc.free(missing_path);
+    try std.testing.expectError(error.FileNotFound, statFile(std.Io.Dir.cwd(), missing_path, .{}));
+
+    const present_path = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "plain" });
+    defer alloc.free(present_path);
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try statFile(std.Io.Dir.cwd(), present_path, .{})).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "child" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDir, statFile(std.Io.Dir.cwd(), parent_blocked, .{}));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "child" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDir, statFile(std.Io.Dir.cwd(), ancestor_blocked, .{}));
+
+    const trailing_file = try alloc.print("{s}/", .{present_path});
+    defer alloc.free(trailing_file);
+    try std.testing.expectError(error.NotDir, statFile(std.Io.Dir.cwd(), trailing_file, .{ .follow_symlinks = false }));
+
+    const trailing_dir = try alloc.print("{s}/dir/", .{root});
+    defer alloc.free(trailing_dir);
+    try std.testing.expectEqual(std.Io.File.Kind.directory, (try statFile(std.Io.Dir.cwd(), trailing_dir, .{ .follow_symlinks = false })).kind);
+
+    const dangling_path = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "dangling" });
+    defer alloc.free(dangling_path);
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try statFile(std.Io.Dir.cwd(), dangling_path, .{ .follow_symlinks = false })).kind);
+    try std.testing.expectError(error.FileNotFound, statFile(std.Io.Dir.cwd(), dangling_path, .{ .follow_symlinks = true }));
+}
+
 /// Opens an existing regular file without following the final symlink and
 /// without waiting on a special file that races the initial metadata check.
 /// The caller owns the returned file.

@@ -486,15 +486,18 @@ fn recordUnsafe(store: *session_store.Store, id: []const u8, role: MemberRole, p
 /// anything but its absence, so a new v2 id never takes a v1 id that could
 /// not be checked (`tests/tla/session_manager/V1Conversion.tla` NoShadow).
 pub fn hasFolder(home: []const u8, id: []const u8) !bool {
-    const io = io_mod.getIo();
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const sessions_path = try std.mem.print(&buffer, "{s}/{s}/{s}", .{ profile_paths.rootParent(home), profile_paths.rootName(), profile_paths.sessions_dir_name });
-    var sessions_dir = std.Io.Dir.cwd().openDir(io, sessions_path, .{}) catch |err| return switch (err) {
-        error.FileNotFound => false,
-        else => err,
-    };
-    defer sessions_dir.close(io);
-    _ = sessions_dir.statFile(io, id, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+    const path = try std.mem.print(&buffer, "{s}/{s}/{s}/{s}", .{ profile_paths.rootParent(home), profile_paths.rootName(), profile_paths.sessions_dir_name, id });
+    if (id.len == 0) {
+        const io = io_mod.getIo();
+        var sessions_dir = std.Io.Dir.cwd().openDir(io, path[0 .. path.len - 1], .{}) catch |err| return switch (err) {
+            error.FileNotFound => false,
+            else => err,
+        };
+        sessions_dir.close(io);
+        return false;
+    }
+    _ = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
         error.FileNotFound => false,
         else => err,
     };
