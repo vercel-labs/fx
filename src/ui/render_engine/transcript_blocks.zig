@@ -2067,12 +2067,17 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
     var last_wrap_end: ?usize = null;
     var last_wrap_next: usize = start;
     var link: ?[]const u8 = if (linked) "" else null;
+    // The run of spaces and tabs the scan is in, and the width before it. An
+    // escape ends a run, so a space before an escape stays on its line.
+    const SpaceRun = struct { start: usize, width: usize };
+    var space_run: ?SpaceRun = null;
     while (index < text.len) {
         const byte = text[index];
         if (byte == 0x1b) {
             const sequence_end = display_width.ansiSequenceEnd(text, index);
             if (sequence_end <= index) return .{ .end = index, .next = index + 1 };
             updateNoticeHyperlinkState(text[index..sequence_end], &link);
+            space_run = null;
             index = sequence_end;
             continue;
         }
@@ -2084,16 +2089,22 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
             return .{ .end = index, .next = next };
         }
         if (byte == ' ' or byte == '\t') {
+            const run: SpaceRun = space_run orelse .{ .start = index, .width = width };
+            space_run = run;
             const next = skipNoticeWhitespace(text, index);
+            // A line ends at its last word: the spaces before the break stay
+            // off it too, unless nothing visible comes before them.
+            const end = if (run.width > 0) run.start else index;
             if (width + 1 > max_width) {
-                return .{ .end = index, .next = next };
+                return .{ .end = end, .next = next };
             }
-            last_wrap_end = index;
+            last_wrap_end = end;
             last_wrap_next = next;
             width += 1;
             index += 1;
             continue;
         }
+        space_run = null;
 
         const unit = display_width.displayUnitAt(text, index);
         const cell_width = unit.cell_width;
@@ -4280,6 +4291,27 @@ test "semantic notice tree branches align with the header while wrapped prose st
     try std.testing.expectEqual(@as(u21, '*'), grid.cellAt(1, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '├'), grid.cellAt(2, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '└'), grid.cellAt(3, 1).?.codepoint);
+}
+
+test "a notice line cut at a run of spaces ends at its last word" {
+    const Case = struct { text: []const u8, width: usize, first: []const u8, rest: []const u8 };
+    const cases = [_]Case{
+        // The run crosses the cut.
+        .{ .text = "aaaa  bbbb", .width = 5, .first = "aaaa", .rest = "bbbb" },
+        // The run comes before the last space that fits.
+        .{ .text = "aa  bbbbbb", .width = 7, .first = "aa", .rest = "bbbbbb" },
+        // A tab in the run stays off the line too.
+        .{ .text = "aa \t bbbbbb", .width = 8, .first = "aa", .rest = "bbbbbb" },
+        // An escape ends the run, so the space before it stays.
+        .{ .text = "aa \x1b[1m bbbbbb", .width = 7, .first = "aa \x1b[1m", .rest = "bbbbbb" },
+        // A line of only spaces keeps them.
+        .{ .text = "   bbbb", .width = 2, .first = "  ", .rest = "bbbb" },
+    };
+    for (cases) |case| {
+        const line = scanNoticeLine(case.text, 0, case.width, false);
+        try std.testing.expectEqualStrings(case.first, case.text[0..line.end]);
+        try std.testing.expectEqualStrings(case.rest, case.text[line.next..]);
+    }
 }
 
 test "semantic notice wraps words paths UTF-8 and explicit newlines without truncation" {

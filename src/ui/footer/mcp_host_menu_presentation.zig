@@ -1119,6 +1119,8 @@ test "an approval target line never ends in the spaces of its wrap point" {
     const cases = [_]Case{
         .{ .target = text_utils.repeat("a", 43) ++ "  bbbbb", .first = text_utils.repeat("a", 43), .second = "bbbbb" },
         .{ .target = "aaaaaaaaaa  " ++ text_utils.repeat("b", 40), .first = "aaaaaaaaaa", .second = text_utils.repeat("b", 40) },
+        // A first line of only spaces keeps them, so it still takes its row.
+        .{ .target = text_utils.repeat(" ", 50) ++ "bbbbb", .first = text_utils.repeat(" ", 44), .second = "bbbbb" },
     };
     for (cases) |case| {
         const rows = [_]menu.Row{.{ .status = docs, .target = case.target }};
