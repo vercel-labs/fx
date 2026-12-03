@@ -511,11 +511,14 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     const previous_for_diff = movement.post_movement;
     const changed_cells = countChangedCells(previous_for_diff, target, repaint_window);
     const full_repaint = input.surface.plan.reset_terminal or dimensions_changed or terminal_scroll_rows > 0 or invalidationRequiresFullRepaint(input.surface.plan.invalidation);
+    // A frame whose only change is the theme's default text color still
+    // goes out, so the terminal gets OSC 10 or OSC 110.
     if (terminal_scroll_bytes.len == 0 and
         terminal_scroll_rows == 0 and
         !full_repaint and
         changed_cells == 0 and
-        cursorMatches(previous_for_diff, target))
+        cursorMatches(previous_for_diff, target) and
+        themeForeground() == input.previous.default_foreground)
     {
         debug_trace.logf(
             "frame_commit",
@@ -842,6 +845,45 @@ test "a theme's foreground is sent until a whole frame commits it, never without
     defer plain_sink.deinit(alloc);
     try std.testing.expect((try flush_test_frame(&plain, &plain_sink, .{ .surface_shadow = targets[4] })).is_committed());
     try std.testing.expect(std.mem.find(u8, plain_sink.bytes.items, "\x1b]10;") == null);
+}
+
+test "a frame whose only change is the theme's text color still sends it" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var plain = saved;
+    plain.foreground = null;
+    shared_theme.activate(plain);
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("same");
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+
+    // The same cells in a theme with a text color: the color goes out.
+    var themed = plain;
+    themed.foreground = .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 };
+    shared_theme.activate(themed);
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]10;#c80df5\x1b\\") != null);
+    try std.testing.expectEqual(@as(?u24, 0xc80df5), shadow.default_foreground);
+
+    // Back to a theme without one: the terminal gets its own color back.
+    shared_theme.activate(plain);
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, ui_terminal.foreground_reset_sequence) != null);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_foreground);
+
+    // With nothing changed, the frame is still skipped.
+    sink.bytes.clearRetainingCapacity();
+    _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target });
+    try std.testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
 }
 
 fn recoverPartialFrame(

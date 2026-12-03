@@ -583,6 +583,16 @@ pub fn Runtime(comptime App: type) type {
         /// Resolves the configured theme for a `light` or dark terminal and
         /// redraws the transcript in it. Returns whether a named theme took
         /// effect; false means fx's own theme for that mode is showing.
+        /// Frees the themes the session kept. A named theme on screen points
+        /// into them, and the resume line printed after shutdown reads its
+        /// dim style, so fx's own theme for the same mode, whose text is
+        /// static, takes its place first.
+        pub fn releaseAppliedThemes(app: *App) void {
+            if (comptime !@hasField(App, "applied_themes")) return;
+            if (shared_theme.sourceName() != null) ui_render.initTheme(ui_render.is_light, ui_render.activeTerminalBackground());
+            app.applied_themes.deinit();
+        }
+
         pub fn redrawInTheme(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !bool {
             // Resolve the target first so the retint rewrites the old theme's
             // escapes into the new theme's, custom pairs included.
@@ -2929,6 +2939,32 @@ fn solveFixedPointForTest(
         FixedPointTestContext.prepareCandidate,
         FixedPointTestContext.resolveCandidate,
     );
+}
+
+test "freeing the kept themes leaves the theme globals on fx's own static theme" {
+    const alloc = std.testing.allocator;
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        applied_themes: shared_theme.AppliedThemes = .{},
+    };
+    var app: FakeApp = .{ .alloc = alloc };
+    defer app.applied_themes.deinit();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    var theme = shared_theme.builtin(false);
+    theme.dim_style = "\x1b[38;5;66m";
+    const kept = try app.applied_themes.keep(alloc, theme);
+    shared_theme.setSource("geist", .none);
+    ui_render.applyTheme(kept, null);
+    try std.testing.expect(ui_render.dim_style.ptr == kept.dim_style.ptr);
+
+    Runtime(FakeApp).releaseAppliedThemes(&app);
+    // Pointers only: the kept copy is freed, so its bytes are never read.
+    const static = shared_theme.builtin(false);
+    try std.testing.expect(ui_render.dim_style.ptr == static.dim_style.ptr);
+    try std.testing.expect(shared_theme.current().dim_style.ptr == static.dim_style.ptr);
+    try std.testing.expect(shared_theme.current().hint_style.ptr == static.hint_style.ptr);
 }
 
 test "pending prompt projection waits for a paintable terminal width" {

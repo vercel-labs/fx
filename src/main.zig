@@ -1251,7 +1251,7 @@ const App = struct {
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
         }
-        self.applied_themes.deinit();
+        RenderAppRuntime.releaseAppliedThemes(self);
         shutdown_trace.mark("mcp_children_terminated");
         self.hook_gate.deinit();
         if (comptime !host_target.is_wasm) {
@@ -1366,7 +1366,7 @@ const App = struct {
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
         }
-        self.applied_themes.deinit();
+        RenderAppRuntime.releaseAppliedThemes(self);
         shutdown_trace.mark("mcp_deinit");
         self.launch_completion.deinit();
         self.theme_catalog.deinit(self.alloc);
