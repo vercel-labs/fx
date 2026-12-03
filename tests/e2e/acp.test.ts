@@ -17129,6 +17129,43 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an su -c script's note reads its first command past blank lines, and stops at a comment, an operator, or an unclosed word",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-first-command-note-");
+      // The shell skips the newline before `rm`, so the first script runs it. The `#` starts a comment, so sudo
+      // gets only `-u`; the `;` ends `rm -rf` with no target; and `>` before a newline is a syntax error.
+      const commands = [
+        "su -c '\nrm -rf /tmp/x'",
+        "su -c 'sudo -u # rm -rf /tmp/x'",
+        "su -c 'rm -rf; foo'",
+        "su -c 'git reset >\n--hard'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`su_first_command_${index}`, command)),
+        finalText("all four commands refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the four commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) => String(message.params.toolCall.title).includes("(risk: "));
+        expect(notes).toEqual([true, false, false, false]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "an su -c script's removal note reads the line continuation after a process substitution's word",
     async () => {
       const root = createIsolatedRoot("fx-acp-procsub-risk-note-");
@@ -22237,16 +22274,18 @@ test(
       client = undefined;
 
       // Saved tool_result piece keeps main's exact bytes (no display_output field);
-      // tool_display_output item is written beside it.
-      const logPath = join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
-      const logBytes = readFileSync(logPath, "utf8");
+      // tool_display_output item is written beside it, with the plain text.
       // fx exited on its own, so the log is read strictly: a torn or blank line fails here.
-      const toolResults = (endedLogLines(root.home, sessionId) as any[]).filter((record) => record.type === "tool_result");
+      const records = endedLogLines(root.home, sessionId) as any[];
+      const toolResults = records.filter((record) => record.type === "tool_result");
       expect(toolResults.length).toBeGreaterThanOrEqual(1);
       for (const record of toolResults) {
         expect(JSON.stringify(record)).not.toContain('"display_output":');
       }
-      expect(logBytes).toContain('"type":"tool_display_output"');
+      const displays = records.filter((record) => record.kind === "item" && record.type === "tool_display_output");
+      expect(displays.map((record) => record.data?.call_id)).toEqual(["call_glob_quote"]);
+      expect(displays[0].data.display_output).toContain('Path not found: nowhere"dir');
+      expect(displays[0].data.display_output).not.toContain("nowhere&quot;dir");
 
       // ACP session/load replays plain text as well.
       reloaded = await AcpClient.create({

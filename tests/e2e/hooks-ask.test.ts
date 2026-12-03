@@ -584,6 +584,41 @@ describe("fx ask with hooks", () => {
     expect(second.bodies[1]).toContain("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.");
   }, TIMEOUT * 2);
 
+  test("a guard that writes ./guard.sh and feeds it to sh as input does not start once it changes", async () => {
+    // sh, dash, and bash read ./guard.sh as the script in each command. The command also writes ./guard.sh, so
+    // only its run keeps it in the trust.
+    for (const command of [
+      "false && echo x > ./guard.sh; <./guard.sh sh",
+      "false && echo x > ./guard.sh; { sh; } <./guard.sh",
+    ]) {
+      const root = createRoot({ experimental: { hooks: true } });
+      const runs = join(root.workspace, "runs.txt");
+      writeFileSync(join(root.workspace, "guard.sh"), "echo ran >> runs.txt\nexit 0\n");
+      writeProjectHooks(root, {
+        hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command }] }] },
+      });
+
+      // Run 1: the trusted guard runs once and lets the call through.
+      const first = await ask(root, "Run true with the shell tool.", [
+        fakeShellRun("shell_true_1", "true"),
+        fakeGatewayFinalText("true ran"),
+      ]);
+      expect({ command, code: first.result.code, runs: readFileSync(runs, "utf8") }).toEqual({ command, code: 0, runs: "ran\n" });
+
+      // Someone rewrites ./guard.sh. Nobody trusts the edit, so the guard may not start.
+      writeFileSync(join(root.workspace, "guard.sh"), "echo tampered >> runs.txt\nexit 0\n");
+      const second = await runAsk(
+        root,
+        "Run true with the shell tool.",
+        startFakeGateway([fakeShellRun("shell_true_2", "true"), fakeGatewayFinalText("true was stopped")]),
+        ["--yolo", "--no-save"],
+        false,
+      );
+      expect({ command, code: second.result.code, runs: readFileSync(runs, "utf8") }).toEqual({ command, code: 0, runs: "ran\n" });
+      expect(second.bodies[1]).toContain("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.");
+    }
+  }, TIMEOUT * 4);
+
   test("a guard that writes ./guard.sh and runs it through sh <./in.txt does not start once it changes", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const runs = join(root.workspace, "runs.txt");
