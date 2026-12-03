@@ -3635,8 +3635,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         "long question content wrapped rows",
         (value) =>
           value.includes("fully visible even when it wraps.") &&
-          value.includes("verification suite before") &&
-          value.includes("pushing this branch") &&
+          value.includes("suite before pushing this") &&
+          /^ +branch\s*$/m.test(value) &&
           value.includes("when it wraps across several terminal rows"),
       );
       // The question wraps as transcript text does, to the last column.
@@ -3646,9 +3646,14 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const questionLead = pane
         .split("\n")
         .find((line) => line.includes("When you ask fx to ask a question"));
+      // "Run the complete verification" fills the label column, so its last
+      // word stays on the first row.
       const labelContinuation = pane
         .split("\n")
-        .find((line) => line.includes("verification suite before"));
+        .find((line) => line.includes("suite before pushing this"));
+      const labelEnd = pane
+        .split("\n")
+        .find((line) => line.trim() === "branch");
       const labelLead = pane
         .split("\n")
         .find((line) => line.includes("Run the complete"));
@@ -3664,9 +3669,11 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(questionLead?.trimEnd()).toBe(
         "  When you ask fx to ask a question interactively, the question text must remain",
       );
-      expect(labelContinuation?.indexOf("verification suite before")).toBe(
+      expect(labelLead).toContain("Run the complete verification");
+      expect(labelContinuation?.indexOf("suite before pushing this")).toBe(
         labelLead?.indexOf("Run the complete"),
       );
+      expect(labelEnd?.indexOf("branch")).toBe(labelLead?.indexOf("Run the complete"));
       expect(descriptionContinuation?.indexOf("when it wraps across several terminal rows")).toBe(
         descriptionLead?.indexOf("Keep the entire explanation"),
       );

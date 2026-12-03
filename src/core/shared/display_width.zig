@@ -451,6 +451,9 @@ pub noinline fn statusPrefixEnd(label: []const u8) usize {
 pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     const prefix = prefixByWidthIgnoringAnsi(text, max_width);
     if (prefix.len == text.len) return prefix;
+    // A cut right before a space or tab keeps the whole word before it. The
+    // prefix takes every escape before the next visible byte, so this byte is visible.
+    if (text[prefix.len] == ' ' or text[prefix.len] == '\t') return prefix;
 
     var last_space: ?usize = null;
     var index: usize = 0;
@@ -901,8 +904,25 @@ test "wrapCutIgnoringAnsi prefers the last space inside the budget" {
     try std.testing.expectEqualStrings(" a", wrapCutIgnoringAnsi(" abcd", 2));
     try std.testing.expectEqualStrings("aaaa bbbb cccc", wrapCutIgnoringAnsi("aaaa bbbb cccc", 20));
     try std.testing.expectEqualStrings("\x1b[31maaaa", wrapCutIgnoringAnsi("\x1b[31maaaa bbbb\x1b[0m", 6));
+    // A space inside an OSC 8 URL is not a break.
     try std.testing.expectEqualStrings(
         "see",
+        wrapCutIgnoringAnsi("see \x1b]8;id=1;https://x.io/a b\x1b\\docs more", 7),
+    );
+}
+
+test "wrapCutIgnoringAnsi keeps the whole word when a space or tab comes right after the width" {
+    try std.testing.expectEqualStrings("aaaa bbbb", wrapCutIgnoringAnsi("aaaa bbbb cccc", 9));
+    try std.testing.expectEqualStrings("aaaa bbbb", wrapCutIgnoringAnsi("aaaa bbbb\tcccc", 9));
+    // One cell short of the space, the cut still goes back to the last space.
+    try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa bbbb cccc", 8));
+    // An escape right before the space stays on the line.
+    try std.testing.expectEqualStrings(
+        "\x1b[31maaaa bbbb\x1b[0m",
+        wrapCutIgnoringAnsi("\x1b[31maaaa bbbb\x1b[0m cccc", 9),
+    );
+    try std.testing.expectEqualStrings(
+        "see \x1b]8;id=1;https://x.io/a b\x1b\\docs",
         wrapCutIgnoringAnsi("see \x1b]8;id=1;https://x.io/a b\x1b\\docs more", 8),
     );
 }
