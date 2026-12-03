@@ -11,14 +11,15 @@
 # tests/tla/drivers/sdk/, the shared driver code in tests/tla/drivers/lib/,
 # the shared TLC code in tests/tla/lib/, the Node-API and WebAssembly core
 # entry points, src/acp/, src/protocol/, src/core/hosts/,
-# src/core/session_manager/, or scripts/sdk-model-check.sh.
+# src/libfx/session_manager/, the storage it reaches through its socket in
+# src/core/session_storage/, or scripts/sdk-model-check.sh.
 #
 # mcp: the TLA+ MCP jobs, the engine models and driver and the host models and
 # drivers (three parts of one job: the SignIn model, the other models, and the
 # drivers), model-check tests/tla/mcp/ and tests/tla/mcp_host/ and drive the
 # MCP engine and fx along them. They run in parallel and take 7 to 28 minutes.
 # A pull request runs them only when it touches src/mcp/,
-# src/core/mcp_host/, src/core/mcp/, src/core/shared/net_connect.zig (the
+# src/core/mcp_host/, src/libfx/mcp/, src/core/shared/net_connect.zig (the
 # connect its model Connect.tla checks), those models, their drivers in
 # tests/tla/drivers/mcp/, tests/tla/drivers/mcp_host/, and
 # tests/tla/drivers/lib/, the shared TLC code in tests/tla/lib/ (the MCP
@@ -54,7 +55,13 @@
 # subagent: the TLA+ subagent and session-write models job model-checks the
 # design configs of tests/tla/subagent/ and the session-write, live sessions,
 # and accepted-input models in tests/tla/session/, and drives a built fx along
-# them, which takes a few minutes. A pull request runs it only when it touches
+# them, which takes a few minutes. It also checks the storage socket model,
+# tests/tla/session_manager/StorageSocket.tla with its planted bugs, and runs
+# the real session format over each planted storage defect
+# (tests/tla/drivers/session_manager/storage-socket.test.ts). A pull request
+# runs it only when it touches src/libfx/session_manager/,
+# src/core/session_storage/, that model and its check.sh, that driver and its
+# lab,
 # src/core/subagent/, src/core/session/, src/core/agent/worker_runtime.zig,
 # src/core/agent/runtime/parallel_execution.zig,
 # src/core/app/app_session_runtime.zig, those models, their drivers in
@@ -247,9 +254,12 @@ while IFS= read -r -d '' path; do
     src/core/hosts/native_keychain.zig)
       require_libfx "$path: code libfx owns changed"
       require_mcp "$path: the keychain timeout StoreLockBudget.tla checks changed" ;;
-    src/core/hosts/* | src/core/session_manager/*)
+    src/libfx/session_manager/* | src/core/session_storage/*)
+      require_libfx "$path: code libfx owns changed"
+      require_subagent "$path: the session format or its storage, which the storage socket driver runs, changed" ;;
+    src/core/hosts/*)
       require_libfx "$path: code libfx owns changed" ;;
-    src/mcp/* | src/core/mcp_host/* | src/core/mcp/* | src/core/shared/net_connect.zig)
+    src/mcp/* | src/core/mcp_host/* | src/libfx/mcp/* | src/core/shared/net_connect.zig)
       require_mcp "$path: MCP code changed" ;;
     # Each on a line of its own, so that a change to the list above never meets one to this.
     src/core/app/app_mcp_runtime.zig)
@@ -270,6 +280,10 @@ while IFS= read -r -d '' path; do
       require_subagent "$path: subagent, session, or accepted-input code changed" ;;
     tests/tla/subagent/* | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
       require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;
+    tests/tla/session_manager/StorageSocket* | tests/tla/session_manager/check.sh)
+      require_subagent "$path: the storage socket model or its checker changed" ;;
+    tests/tla/drivers/session_manager/storage-socket.test.ts | tests/tla/drivers/session_manager/storage_socket_lab.zig)
+      require_subagent "$path: the storage socket driver changed" ;;
     tests/tla/acp/*)
       require_acp "$path: ACP model changed" ;;
     tests/tla/lib/*)

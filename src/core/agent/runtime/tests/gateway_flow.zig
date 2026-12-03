@@ -5573,7 +5573,7 @@ test "a named skill's text stays in the turn once after an in-turn compaction cu
     try file.writeStreamingAll(std.testing.io, "---\nname: requested-workflow\ndescription: Requested workflow\n---\nREQUESTED_SKILL_CONTENT\n");
     const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "requested-workflow");
     defer alloc.free(path);
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = path,
@@ -6801,7 +6801,7 @@ test "processQueuedPrompt prepares skill metadata from the supplied inventory" {
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var config = fixture.config();
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "release",
         .description = "Release the package",
         .path = "/tmp/skills/release",
@@ -6822,7 +6822,7 @@ test "explicit skill loads publish one interactive summary without extra tool ca
     try file.writeStreamingAll(std.testing.io, "---\nname: requested-workflow\ndescription: Requested workflow\n---\nREQUESTED_SKILL_CONTENT\n");
     const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "requested-workflow");
     defer alloc.free(path);
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = path,
@@ -7039,7 +7039,7 @@ test "processQueuedPrompt waits out a 503 Retry-After, capped at 30 seconds" {
 
 test "unchanged skill catalog keeps its request prefix across user turns" {
     const alloc = std.testing.allocator;
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "release",
         .description = "Release the package",
         .path = "/tmp/skills/release",
@@ -7082,7 +7082,7 @@ test "processQueuedPrompt reports a retained skill binding when discovery become
 
 test "processQueuedPrompt skill catalog is invariant under harmless request expansion" {
     const alloc = std.testing.allocator;
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{
         .{ .name = "alpha", .description = "Unrelated instructions", .path = "/tmp/skills/alpha", .source = .global_fx },
         .{ .name = "release", .description = "Release the package", .path = "/tmp/skills/release", .source = .global_fx },
     };
@@ -7117,7 +7117,7 @@ test "processQueuedPrompt skill catalog is invariant under harmless request expa
 
 test "processQueuedPrompt prepares each origin skill catalog with its supplied model and workspace" {
     const alloc = std.testing.allocator;
-    const Skill = @import("../../../skills/skill_runtime.zig").Skill;
+    const Skill = @import("../../../../libfx/skills/skills.zig").skill_runtime.Skill;
     // Short enough for the catalog to show it whole, and enough skills that
     // only the smaller window's budget has to shorten them.
     const description = text_utils.repeat("Instruction detail. ", 9);
@@ -7203,7 +7203,7 @@ test "processQueuedPrompt keeps supplied system prompt components in stable orde
     var config = fixture.config();
     config.system_prompt = "base guidance-order prompt";
     config.custom_tool_guidance = "custom tool guidance unique needle";
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "order",
         .description = "skills guidance-order section",
         .path = "/tmp/skills/order",
@@ -13218,44 +13218,6 @@ test "Codex 401 replay keeps payload and semantic recovery unchanged for the cap
     try std.testing.expectEqualStrings("fresh-token", gateway.request_api_keys.items[1]);
     try std.testing.expectEqualStrings("acct-a", hooks.last_credential_refresh_expected_account.?);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
-}
-
-test "a lost session writer stops the turn before the completion's tool calls run" {
-    const alloc = std.testing.allocator;
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &.{toolCall("unsaved-tool", "read_file", "{\"path\":\"a.txt\"}")} },
-        .{ .content = "never requested" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.session_writer_error = error.SessionWriterParked;
-    var fixture = PromptFixture{};
-
-    try std.testing.expectError(error.SessionWriterParked, runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()));
-    try std.testing.expectEqual(@as(usize, 1), hooks.session_writer_checks);
-    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
-    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
-}
-
-test "a session writer check that fails for another reason does not stop the turn" {
-    const alloc = std.testing.allocator;
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &.{toolCall("saved-tool", "read_file", "{\"path\":\"a.txt\"}")} },
-        .{ .content = "Done." },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.session_writer_error = error.AccessDenied;
-    var fixture = PromptFixture{};
-
-    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
-    try std.testing.expectEqual(@as(usize, 2), hooks.session_writer_checks);
-    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
-    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
 }
 
 test "Codex 401 account change makes no second provider request" {

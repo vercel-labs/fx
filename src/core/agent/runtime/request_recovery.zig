@@ -1,4 +1,4 @@
-//! Carries out `src/core/recovery/` plans for one model request.
+//! Carries out `src/libfx/recovery/` plans for one model request.
 //!
 //! The recovery module decides and this file acts. The turn loop reports what
 //! happened to the request (`start`, `failed`, `responding`, `succeeded`,
@@ -36,7 +36,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const recovery = @import("../../recovery/recovery.zig");
+const recovery = @import("../../../libfx/recovery/recovery.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -289,9 +289,10 @@ pub const RequestRecovery = struct {
         return written;
     }
 
-    /// Closes this request for `closeActive`. Returns whether its clean
-    /// record was written.
-    fn close(self: *RequestRecovery) bool {
+    /// Closes this request for `closeActive`, or for a host that found nobody
+    /// to answer its question: the clean record keeps the question for the
+    /// next start. Returns whether its clean record was written.
+    pub fn close(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
         if (!lockWithin(&self.mutex, close_wait_ms)) {
             // Its record stays as it was, so the next launch counts a death.
@@ -390,6 +391,16 @@ pub const RequestRecovery = struct {
     /// Whether fx closed this request for a closed window, leaving its turn
     /// open with a clean record for the next launch to resume
     /// (`tests/tla/recovery/Resume.tla` Close).
+    /// The resume question this request waits on (`recovery.resumeQuestionText`),
+    /// or null when it waits on none.
+    pub fn resumeQuestionText(self: *RequestRecovery) ?[]const u8 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.state.phase != .need_user) return null;
+        return recovery.resumeQuestionText(self.state.need orelse return null);
+    }
+
     pub fn isClosed(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -555,7 +566,8 @@ pub const RequestRecovery = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (!self.recovery_shown) return self.clearShownLocked();
+        // A closed request did not fail: its record waits for the next start.
+        if (!self.recovery_shown or self.closed) return self.clearShownLocked();
         self.recovery_shown = false;
         self.host_showing = false;
         const failed_status: types.RouteRecoveryStatus = .{
@@ -639,8 +651,8 @@ pub const RequestRecovery = struct {
     ///
     /// - TUI (`app_callbacks.agentEmit`): copies the event
     ///   with `std.heap.c_allocator` and queues it under `worker_mutex`.
-    /// - ACP (`AcpContext.sendModelRecoveryStatus`): formats into a local
-    ///   writer and writes one frame under `transport.Writer.mutex`; libfx's
+    /// - ACP (`TurnUpdates.sendModelRecoveryStatus`): formats into a local
+    ///   writer and writes one frame under `Writer.mutex` (`src/protocol/libfx/writer.zig`); libfx's
     ///   writer callback queues under its own mutex. The allocator is the
     ///   server loop's (`processAllocator()` for `fx acp`, `c_allocator` for
     ///   libfx, and `state.alloc` for subagent children), never an arena, and

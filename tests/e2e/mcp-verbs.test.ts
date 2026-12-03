@@ -1768,7 +1768,7 @@ describe("fx ask", () => {
 
 // `fx mcp add` and `remove` never save an entry that fx's own reader skips, and
 // never rewrite a profile whose servers key looks misspelled. The reader owns
-// the rules (src/core/mcp/project_config.zig); these tests check what the
+// the rules (src/libfx/mcp/project_config.zig); these tests check what the
 // person sees and that a refused command leaves the file byte for byte as it was.
 // A test named "guard: ..." holds on the code before the change.
 describe("fx mcp add and remove refuse what fx would skip", () => {

@@ -15,16 +15,16 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
-const access_policy = @import("../mcp/access_policy.zig");
-const catalog_state = @import("../mcp/catalog_state.zig");
-const selected_schema = @import("../mcp/selected_schema.zig");
-const tool_names = @import("../mcp/tool_names.zig");
-const tool_result = @import("../mcp/tool_result.zig");
-const tool_search = @import("../mcp/tool_search.zig");
-const tools_feature = @import("../mcp/features/tools.zig");
+const access_policy = @import("../../libfx/mcp/mcp.zig").access_policy;
+const catalog_state = @import("../../libfx/mcp/mcp.zig").catalog_state;
+const selected_schema = @import("../../libfx/mcp/mcp.zig").selected_schema;
+const tool_names = @import("../../libfx/mcp/mcp.zig").tool_names;
+const tool_result = @import("../../libfx/mcp/mcp.zig").tool_result;
+const tool_search = @import("../../libfx/mcp/mcp.zig").tool_search;
+const tools_feature = @import("../../libfx/mcp/mcp.zig").features_tools;
 const dropped_tools = @import("dropped_tools.zig");
-const elicitation = @import("../mcp/elicitation.zig");
-const elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
+const elicitation = @import("../../libfx/mcp/mcp.zig").elicitation;
+const elicitation_interaction = @import("../../libfx/mcp/mcp.zig").elicitation_interaction;
 
 const Allocator = std.mem.Allocator;
 const Runtime = runtime_mod.Runtime;
@@ -1117,9 +1117,9 @@ const testing = std.testing;
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const Fixture = @import("fake_server.zig").Fixture;
 const login_words = @import("login_words.zig");
-const tool_lookup = @import("../mcp/tool_lookup.zig");
+const tool_lookup = @import("../../libfx/mcp/mcp.zig").tool_lookup;
 const lexical_relevance = @import("../shared/lexical_relevance.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
+const mcp_contract = @import("../../libfx/mcp/mcp.zig").mcp_contract;
 
 test "a subagent made before its parent's server starts may use the server's tools" {
     var f: Fixture = undefined;

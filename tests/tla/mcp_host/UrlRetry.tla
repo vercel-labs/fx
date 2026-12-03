@@ -7,7 +7,7 @@
 \*   - src/mcp/server.zig legacyDelivered: the URL elicitations a -32042
 \*     answer lists reach the host first, as `.elicit` with required = TRUE,
 \*     each in a free slot, then the call's `.called` failure.
-\*   - src/mcp/core/elicitation.zig Table.step: a completion while the host
+\*   - src/libfx/mcp/core/elicitation.zig Table.step: a completion while the host
 \*     shows the URL is kept (early) and told when the host accepts; one
 \*     while it waits is told and frees the slot; decline and cancel free
 \*     it; a session's end withdraws the shown ones and frees the rest
@@ -24,7 +24,7 @@
 \*     again or ends the call with the error. It reads the signal first, so
 \*     a Cancel chosen as the last completion came calls again: of the two
 \*     steps the model allows then, AutoRetry is the one the code takes.
-\*   - src/core/mcp/elicitation_interaction.zig answerLegacyUrlCompletion:
+\*   - src/libfx/mcp/elicitation_interaction.zig answerLegacyUrlCompletion:
 \*     the waiting question ends at the signal, the user's choice, or the
 \*     question deadline, which is Cancel.
 \*

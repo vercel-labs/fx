@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fx's recovery module in src/core/recovery decides what to do about one model
+# fx's recovery module in src/libfx/recovery decides what to do about one model
 # request and never acts: fx reports events to step() and carries out the
 # plan it returns. Code outside imports only the front door, recovery.zig. The
 # module imports only the standard library and its own files, and its
@@ -14,7 +14,7 @@ cd "$repo_root"
 # shellcheck source=scripts/zig-imports.sh
 source scripts/zig-imports.sh
 
-folder="src/core/recovery"
+folder="src/libfx/recovery"
 
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards; it is a generated, test-only list, not a dependency.

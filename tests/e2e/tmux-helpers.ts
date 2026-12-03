@@ -189,7 +189,7 @@ export function hasEmptyComposer(pane: string): boolean {
 
 const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
-// Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
+// Fixed-prefix recovery statuses from `src/libfx/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
   /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
@@ -199,7 +199,7 @@ const LIVE_TURN_RECOVERY_ROWS = [
 const MAX_STATUS_ROW_LINES = 3;
 // A steering message that waits for the next turn boundary sits between the status row and the composer (src/ui/footer/input_presentation.zig).
 const STEERING_BANNER_LINE = /^┋(?: |$)/;
-// Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
+// Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/libfx/recovery/recovery.zig.
 const LIVE_CAUSE_ROW_ENDINGS = [
   /· next try in \d+/,
   /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+/,

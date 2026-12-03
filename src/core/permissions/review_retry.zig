@@ -2,7 +2,7 @@
 //!
 //! A review that cannot reach its reviewer tries again for a while before fx
 //! holds the action or asks the person. The waits are the main chat's:
-//! `src/core/recovery/` decides them, with a budget of two minutes from the
+//! `src/libfx/recovery/` decides them, with a budget of two minutes from the
 //! review's first failure (`tests/tla/recovery/Recovery.tla` BudgetEnds,
 //! `tests/tla/auto_classifier/ReviewWait.tla` RetriesBounded). Only a
 //! temporary failure goes again: no path to the server, a lost or cut
@@ -15,7 +15,7 @@
 //! sends.
 
 const std = @import("std");
-const recovery = @import("../recovery/recovery.zig");
+const recovery = @import("../../libfx/recovery/recovery.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const types = @import("../shared/types.zig");
 

@@ -1,6 +1,6 @@
 ---- MODULE FieldRead ----
 \* The engine reading one field of a JSON object by name (U01,
-\* src/mcp/protocol/wire.zig objectFields).
+\* src/libfx/mcp/protocol/wire.zig objectFields).
 \*
 \* A server writes each member name plain or with JSON escapes: `isError` and
 \* `is\u0045rror` are one name once decoded, and `std.json`, which core and the

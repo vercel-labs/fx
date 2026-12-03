@@ -8,7 +8,7 @@
 // harness's steps are checked by TLC against RefreshLeaseTrace.tla, the
 // rules of RefreshLease.tla on the real clock, and each run asserts what it
 // must show. `fx mcp show` refreshes while it starts the server, which the
-// engine gives 10 s (src/mcp/core/era.zig probe_timeout_ms), so one that
+// engine gives 10 s (src/libfx/mcp/core/era.zig probe_timeout_ms), so one that
 // waits longer reports the server as retrying whatever the lock does: these
 // runs check the lock, and tests/e2e/mcp-auth.test.ts checks fx processes
 // already connected.

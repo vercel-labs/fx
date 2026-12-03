@@ -2,7 +2,7 @@
 //! takes and fx must not. It finds the last `]` and the last `:` of an authority that starts with `[`, so it takes
 //! `https://[]/x` and `https://[::1]:foo]/x`, and reads `http://[::1]evil.test:8080/x` as host `[::1]` and port 8080,
 //! dropping `evil.test`. It also keeps a space or a control character. The MCP engine imports only `std` and its own
-//! files, so `src/mcp/protocol/elicitation_url.zig` keeps its own copy of both rules; tests in
+//! files, so `src/libfx/mcp/protocol/elicitation_url.zig` keeps its own copy of both rules; tests in
 //! `src/core/mcp_host/wire_tests.zig` hold each pair together. Pure; nothing allocates.
 
 const std = @import("std");
