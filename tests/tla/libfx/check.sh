@@ -79,6 +79,9 @@ MCSockets sockets-mutation-power-off-runs PowerOffStops
 MCSockets sockets-mutation-answer-reused AskWithoutPolicy
 MCSockets sockets-mutation-post-tool-early HookOrder
 MCSockets sockets-mutation-post-tool-early-others -
+HostSteer host-steer -
+HostSteer host-steer-today NoLoss
+HostSteer host-steer-stuck HeldJoins
 EOF
 
 if [ "$run_driver" -eq 1 ]; then
