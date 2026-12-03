@@ -506,6 +506,32 @@ describe("fx hook", () => {
     expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("check", "changed"));
   });
 
+  test("a script that runs after an empty <& target and a | or & stays named, so a change to it needs trust again", async () => {
+    // The bad `<&""` stops only `echo`: /bin/sh still runs `./a.sh` after the `|` or `&`.
+    const commands: Record<string, string> = { pipe: 'echo <&"" | ./a.sh', background: "echo <&'' & ./a.sh; wait" };
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          { matcher: "shell", hooks: Object.entries(commands).map(([id, command]) => ({ type: "command", id, command })) },
+        ],
+      },
+    });
+    const script = join(root.workspace, "a.sh");
+    writeFileSync(script, "exit 0\n");
+    chmodSync(script, 0o755);
+
+    for (const id of Object.keys(commands)) {
+      const shown = await hook(root, ["hook", "show", id, "--json"]);
+      expect(shown.code).toBe(0);
+      expect(JSON.parse(shown.stdout).hook.named_files).toEqual([script]);
+      expect((await hook(root, ["hook", "trust", id])).code).toBe(0);
+    }
+
+    writeFileSync(script, "echo changed\nexit 0\n");
+    const listed = (await hook(root, ["hook", "list"])).stdout;
+    for (const id of Object.keys(commands)) expect(listed).toMatch(statusRow(id, "changed"));
+  });
+
   test(
     "SIGINT to fx hook test ends fx and the hook's process group",
     async () => {
