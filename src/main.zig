@@ -6255,10 +6255,10 @@ test {
     _ = @import("core/hosts/host.zig");
     _ = @import("core/hosts/native_keychain_reply_tests.zig");
     _ = @import("core/hosts/native.zig");
-    _ = @import("core/hooks/common.zig");
-    _ = @import("core/hooks/definitions.zig");
-    _ = @import("core/hooks/prompt.zig");
-    _ = @import("core/hooks/runtime.zig");
+    _ = @import("core/hooks/hooks.zig").common;
+    _ = @import("core/hooks/hooks.zig").definitions;
+    _ = @import("core/hooks/hooks.zig").prompt;
+    _ = @import("core/hooks/hooks.zig").runtime;
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
