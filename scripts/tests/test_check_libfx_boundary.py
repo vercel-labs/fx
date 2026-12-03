@@ -324,7 +324,7 @@ class HostThroughLibTests(unittest.TestCase):
             "src/core/subagent/authority.zig": "subagent",
             "src/libfx/skills/skill_runtime.zig": "skills",
             "src/libfx/mcp/mcp_contract.zig": "MCP core",
-            "src/core/tooling/tool_dispatch.zig": "tool runner",
+            "src/libfx/tools/tool_dispatch.zig": "tool runner",
             "src/libfx/permissions/permissions.zig": "permissions",
         }
         files = {path: "" for path in targets}
