@@ -181,7 +181,6 @@ pub fn build(b: *std.Build) void {
         });
         session_manager.addObject(tsan_mremap);
         session_manager_hook_tests.root_module.addObject(tsan_mremap);
-        session_manager_hook_surface_tests.root_module.addObject(tsan_mremap);
     }
     const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);
     const run_session_manager_hook_surface_tests = b.addRunArtifact(session_manager_hook_surface_tests);
