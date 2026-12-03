@@ -1219,6 +1219,62 @@ test "command notes read past the redirections after nice's own arguments" {
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice > out grep foo", 1, "").?);
 }
 
+test "the exit note skips a here-document's body but reads past a comment" {
+    // A `<<` in a comment opens nothing, so the grep's exit note stays.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo # <<bar", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("# <<bar\ngrep foo", 1, "").?);
+    // A quote in a comment hides no here-document after it, so the
+    // delimiter line `grep` gets no note, and neither does an
+    // assignment's here-document.
+    for ([_][]const u8{
+        "# don't\ncat <<grep\nhello\ngrep",
+        "echo ok # it's fine\ncat <<grep\nhello\ngrep",
+        "# \"\ncat <<grep\nhello\ngrep",
+        "# $(\ncat <<grep\nhello\ngrep",
+        "# don't\ncat <<grep\nhello\ngrep\n# won't",
+        "CI=1<<grep\nhello\ngrep",
+        "env CI=1<<grep\nhello\ngrep",
+    }) |command| {
+        std.testing.expect(semantic_exit_annotation(command, 1, "") == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "command notes read no command in the here-document of an assignment" {
+    // sh, bash, and zsh read the body as data and run no `rm`.
+    for ([_][]const u8{ "CI=1<<EOF\nrm -rf /tmp/x\nEOF", "env CI=1<<EOF\nrm -rf /tmp/x\nEOF" }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "command notes read the prefixes of each line" {
+    // sh, bash, and zsh run `rm` in each: the next line is a command of its
+    // own, and its prefixes are read from its start.
+    for ([_][]const u8{
+        "nice -n > out\nnice -n > out2\nrm -rf /tmp/x",
+        "nice -n > out\nnice rm -rf /tmp/x",
+        "stdbuf -o > out\nstdbuf -oL rm -rf /tmp/x",
+        "CI=1\nnice rm -rf /tmp/x",
+        "CI=1\nstdbuf -oL rm -rf /tmp/x",
+        "CI=1\ntimeout 5 rm -rf /tmp/x",
+        "CI=1\nnohup rm -rf /tmp/x",
+        "CI=1\nenv NODE_ENV=prod rm -rf /tmp/x",
+        "CI=1\nnice -n > out\nrm -rf /tmp/x",
+        "nice\nstdbuf -oL rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("CI=1\nnice grep foo", 1, "").?);
+}
+
 test "command notes read the word after a redirection and its blanks as the target" {
     // sh, bash, and zsh run no command for these: the redirection has no target,
     // or, in the last one, `rm` is the target and `-rf` is the program.
