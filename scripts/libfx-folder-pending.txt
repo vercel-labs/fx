@@ -28,13 +28,6 @@ src/core/subagent/
 !src/core/subagent/delivery_test_controls.zig
 
 src/core/tooling/
-# fx's tool pack: its executor, admission, file mutation checks, web tools and the bindings' host tools.
-!src/core/tooling/tool_runtime.zig
-!src/core/tooling/tool_admission.zig
-!src/core/tooling/file_mutation
-!src/core/tooling/web_fetch_
-!src/core/tooling/web_search_
-!src/core/tooling/host_tool_runtime.zig
 
 
 src/core/modes/

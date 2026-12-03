@@ -1,13 +1,13 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const tool_contracts = @import("../agent/runtime/tool_contracts.zig");
-const diff_mod = @import("../output/diff.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const tool_contracts = @import("../../core/agent/runtime/tool_contracts.zig");
+const diff_mod = @import("../../core/output/diff.zig");
 const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const tool_result_limits = @import("tool_result_limits.zig");
-const types = @import("../shared/types.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -348,7 +348,7 @@ fn fileMutationRejectionResult(
 }
 
 test "canonical file executor rejects aliased call and result owners before mutation" {
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
     const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
@@ -410,7 +410,7 @@ test "canonical file executor rejects aliased call and result owners before muta
 }
 
 test "file executor retains full review input after committing an interactive write" {
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
     const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
@@ -478,7 +478,7 @@ test "file executor retains full review input after committing an interactive wr
 }
 
 test "post-commit full view capture failure preserves the committed file" {
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
     const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = testing_allocator.no_resize;
@@ -564,7 +564,7 @@ test "post-commit full view capture failure preserves the committed file" {
 }
 
 test "file executor kinds semantic failures preflight and missing authority denied" {
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
     const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
@@ -647,7 +647,7 @@ test "file executor kinds semantic failures preflight and missing authority deni
 }
 
 test "1998_U3: prepared no-op rejects stale file bytes changed on disk after preview" {
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
     const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
@@ -790,7 +790,7 @@ fn prepareNoopFixture(
 test "2090_U2: prepared no-op target replaced with FIFO returns stale without hanging" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
@@ -881,7 +881,7 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
 test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with No changes" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -939,7 +939,7 @@ test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with N
 }
 
 test "2090_U6: prepared no-op target deleted or replaced with symlink rejects as stale" {
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
 
     const alloc = std.testing.allocator;
     // Part A: deleted after preview

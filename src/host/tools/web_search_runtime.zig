@@ -1,12 +1,12 @@
 const std = @import("std");
-const js_host_auth = @import("../auth/js_host_auth.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const diagnostics = @import("../workspace/diagnostics.zig");
-const io_mod = @import("../shared/io.zig");
-const types = @import("../shared/types.zig");
-const tool_dispatch = @import("tool_dispatch.zig");
-const tool_result_errors = @import("tool_result_errors.zig");
-const model_request_budget = @import("model_request_budget.zig");
+const js_host_auth = @import("../../core/auth/js_host_auth.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const diagnostics = @import("../../core/workspace/diagnostics.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const types = @import("../../core/shared/types.zig");
+const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
+const model_request_budget = @import("../../core/tooling/model_request_budget.zig");
 const web_search_contract = @import("web_search_contract.zig");
 const web_search_policy = @import("web_search_policy.zig");
 const web_search_provider = @import("web_search_provider.zig");
@@ -76,7 +76,7 @@ pub const Rejected = enum {
 
 /// A configured text the runtime owns. A caller's slice may be freed while
 /// another thread snapshots it, so `configure` copies what it sends
-/// (`src/core/tooling/web_search_runtime.zig` "web search keeps its own copy
+/// (`src/host/tools/web_search_runtime.zig` "web search keeps its own copy
 /// of what it is configured with").
 fn OwnedText(comptime capacity: usize) type {
     return struct {

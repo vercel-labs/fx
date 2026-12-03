@@ -15,7 +15,7 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 const mcp_tool_result = @import("../../../libfx/mcp/mcp.zig").tool_result;
 const result_store = @import("../../session/result_store.zig");
 const diff = @import("../../output/diff.zig");
-const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
+const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const tool_result_notice = @import("../../tooling/shell_result_notice.zig");
 const tool_result_display = @import("../../tooling/tool_result_display.zig");
@@ -2287,7 +2287,7 @@ const ProvisionalStatusTestCapture = struct {
     fn noopExecuteToolCall(_: *anyopaque, _: runtime_tool_contracts.ToolExecutionRequest) !ToolExecutionResult {
         return .{ .model_output = "" };
     }
-    fn noopPublishCommittedFileHandoff(_: *anyopaque, _: @import("../../tooling/file_mutation.zig").CommittedFileHandoff) runtime_tool_contracts.SecondaryPublicationReport {
+    fn noopPublishCommittedFileHandoff(_: *anyopaque, _: @import("../../../host/tools/file_mutation.zig").CommittedFileHandoff) runtime_tool_contracts.SecondaryPublicationReport {
         return .{ .diff = .skipped, .tracker = .skipped };
     }
     fn noopPropagateHistoryTurn(_: *anyopaque, _: types.HistoryTurn) !void {}

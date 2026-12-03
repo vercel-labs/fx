@@ -73,7 +73,7 @@ ENGINE_AREAS = (
 )
 # The plan keeps these on the host (docs: tool admission and file mutation checks).
 HOST_KEPT = (
-    "src/core/tooling/tool_admission.zig",
+    "src/host/tools/tool_admission.zig",
     "src/core/tooling/file_mutation",
 )
 # Screen code in engine folders; the TUI split moves it, so it gets no lib.zig name.

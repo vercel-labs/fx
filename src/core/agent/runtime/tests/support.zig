@@ -21,13 +21,13 @@ const lifecycle_hooks = @import("../../../../libfx/hooks/hooks.zig");
 const model_capabilities = @import("../../../config/model_capabilities.zig");
 const model_catalog = @import("../../../gateway/model_catalog.zig");
 const provider_set = @import("../../../gateway/provider_set.zig");
-const file_mutation = @import("../../../tooling/file_mutation.zig");
-const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
+const file_mutation = @import("../../../../host/tools/file_mutation.zig");
+const file_mutation_contract = @import("../../../../host/tools/file_mutation_contract.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
 const pathing = @import("../../../workspace/pathing.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
-const tool_runtime = @import("../../../tooling/tool_runtime.zig");
+const tool_runtime = @import("../../../../host/tools/tool_runtime.zig");
 const command_output_content = @import("../../../tooling/command_output_content.zig");
 const testing_write_file = if (builtin.is_test)
     @import("../../../../tools/filesystem/write_file.zig")

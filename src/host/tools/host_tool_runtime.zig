@@ -1,10 +1,10 @@
 const std = @import("std");
-const stream_provider = @import("../agent/stream_provider.zig");
-const mem_utils = @import("../shared/mem_utils.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const tool_dispatch = @import("tool_dispatch.zig");
-const tool_set = @import("tool_set.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const stream_provider = @import("../../core/agent/stream_provider.zig");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_set = @import("../../core/tooling/tool_set.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 

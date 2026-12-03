@@ -56,8 +56,8 @@ const libfx = @import("../libfx/lib.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const diff_mod = @import("../core/output/diff.zig");
-const file_mutation = @import("../core/tooling/file_mutation.zig");
-const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
+const file_mutation = @import("../host/tools/file_mutation.zig");
+const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
 const catalog_state = @import("../libfx/mcp/mcp.zig").catalog_state;
 const mcp_elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
 const request_recovery_rules = @import("../libfx/recovery/recovery.zig");
@@ -96,7 +96,7 @@ const display_width = @import("../core/shared/display_width.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const tool_projection_mod = @import("../core/tooling/tool_projection.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
-const tool_admission = @import("../core/tooling/tool_admission.zig");
+const tool_admission = @import("../host/tools/tool_admission.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_specs = @import("../core/tooling/tool_specs.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
@@ -105,7 +105,7 @@ const tool_presentation = @import("../core/tooling/tool_presentation.zig");
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
 const member_tools = @import("member_tools.zig");
 const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
-const tool_runtime = @import("../core/tooling/tool_runtime.zig");
+const tool_runtime = @import("../host/tools/tool_runtime.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const shell_projection = @import("../builtins/shell_projection.zig");
@@ -592,7 +592,7 @@ const AcpContext = struct {
         const provider_capabilities = self.host.cfg.provider_set.select(self.turn.provider).capabilities;
         // A subagent's turn leaves the session's runtime alone. The runtime
         // copies what it is configured with, so this turn's copy can be freed
-        // afterwards (`src/core/tooling/web_search_runtime.zig` "web search
+        // afterwards (`src/host/tools/web_search_runtime.zig` "web search
         // keeps its own copy of what it is configured with").
         if (provider_capabilities.fx_search and !self.isSubagentTurn()) {
             session.web_search_runtime.configure(.{
@@ -8228,7 +8228,7 @@ test "ACP deps reject malformed native web_search calls" {
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", result.failure);
 }
 
-const web_search_runtime_mod = @import("../core/tooling/web_search_runtime.zig");
+const web_search_runtime_mod = @import("../host/tools/web_search_runtime.zig");
 
 /// What the runtime holds now, read the way a request reads it: one owned
 /// snapshot taken under the config lock.
@@ -8250,8 +8250,8 @@ test "ACP prompt projection configures web search then blocks native execution" 
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
     defer test_host.deinit();
-    const web_search_contract = @import("../core/tooling/web_search_contract.zig");
-    const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
+    const web_search_contract = @import("../host/tools/web_search_contract.zig");
+    const web_search_runtime = @import("../host/tools/web_search_runtime.zig");
     const ProviderState = struct {
         calls: usize = 0,
     };
