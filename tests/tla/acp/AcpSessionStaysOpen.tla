@@ -44,15 +44,19 @@ Rules the model checks, in plain words:
   that could start in that step, was kept, on an input end
   (LastLeaveStopsUnkeptTurn). The other half: an input end where the leaver or
   the turn's sender kept leaves a turn of that sender running
-  (LastInputEndKeepsKeptTurn). A close answers the leaver's
-  own queued prompts as cancelled. After an input end they stay queued as left
-  work, which leaves the queue only by starting its turn (LastKeepQueueRuns).
+  (LastInputEndKeepsKeptTurn). The turn's sender is the client whose prompt or
+  steer started it, also a queued prompt's client, and the turn keeps by that
+  sender's keep, recorded as its input arrived (turnKeep). A close ends all
+  work in the session: it also ends every queued prompt, the leaver's and those
+  that an earlier last leave left to run, as closeSession drains the whole line
+  (LastCloseEndsQueuedWork). After an input end, the queued prompts still run,
+  and a kept turn finishes first.
 - Left work: a leave that leaves a member behind never cancels or answers
   another client's turn or queued prompt (LeaveAffectsOnlyOwnInput). Left work
   is a turn or queued prompt that an earlier last leave left behind, or a
   running turn whose sender left while others remained.
 - A queued prompt that a last leave left behind leaves the queue only by
-  starting its turn.
+  starting its turn, or by a last close.
 - A join does not change the queue, so a join never removes left work.
 - The session closes once no member remains and no left work runs or waits.
   No other step closes it: the last holder's leave closes it, or, when left
@@ -123,18 +127,30 @@ Pruned(left, q) == {d \in left : InQ(q, d)}
 \* which is the end of kept work (a kept turn, or the queued prompts a last input end leaves,
 \* which still run). A turn nobody kept was cancelled by the last leave (LeaveOwn). The queue
 \* clause is implied (IdleQueueEmpty) and kept so the close reads as its rule.
+\* The step only decides the close (closing; close_decided in src/acp/server.zig, set in the
+\* hold of keepIfLastHolder's final look): CloseStarts closes the session in a later step, as
+\* releaseMembershipAt calls closeSession after the decision.
 CloseIfLast(x) ==
-  IF x.members = <<>> /\ x.turn = "idle" /\ x.queue = <<>> THEN [x EXCEPT !.sess = FALSE] ELSE x
+  IF x.members = <<>> /\ x.turn = "idle" /\ x.queue = <<>> THEN [x EXCEPT !.closing = TRUE] ELSE x
 
 \* The two mutants of the last holder's close act on a standing their leaver read before the
 \* leave (ReadStanding), as two clients that end at once can.
-StaleMutant == Mutant \in {"holderKeepsOpen", "staleClose"}
+StaleMutant == Mutant \in {"holderKeepsOpen", "staleClose", "staleFollows"}
+
+\* The keep that the next turn carries (turnKeep, ActivePrompt.keep_turn in src/acp/server.zig):
+\* its own sender's, which the queued prompt recorded as it arrived. The mutants are fx before
+\* startNextTurn set it: the record kept the keep of the turn before. keepCarriesKept carries a
+\* kept turn's keep on to the next sender's turn, and keepCarriesUnkept carries an unkept one.
+NextKeep(x) ==
+  IF (Mutant = "keepCarriesKept" /\ x.turnKeep) \/ (Mutant = "keepCarriesUnkept" /\ ~x.turnKeep)
+  THEN x.turnKeep
+  ELSE x.keep[Head(x.queue)]
 
 \* The next queued prompt starts a turn, or the turn goes idle.
 StartNext(x) ==
   IF x.queue = <<>>
-  THEN [x EXCEPT !.turn = "idle", !.turnSender = "none", !.lastLeft = {}]
-  ELSE [x EXCEPT !.turn = "running", !.turnSender = Head(x.queue),
+  THEN [x EXCEPT !.turn = "idle", !.turnSender = "none", !.turnKeep = FALSE, !.lastLeft = {}]
+  ELSE [x EXCEPT !.turn = "running", !.turnSender = Head(x.queue), !.turnKeep = NextKeep(x),
                  !.queue = Tail(x.queue), !.lastLeft = Pruned(x.lastLeft, Tail(x.queue))]
 
 \* lastLeft holds the queued prompts that a last leave left behind. A queued prompt of a
@@ -144,18 +160,24 @@ Init ==
   \E k \in [Clients -> BOOLEAN] :
     s = [members |-> <<Owner>>, sess |-> TRUE, owner |-> Owner,
          conn |-> [c \in Clients |-> TRUE], keep |-> k,
-         turn |-> "idle", turnSender |-> "none", queue |-> <<>>, lastLeft |-> {},
+         turn |-> "idle", turnSender |-> "none", turnKeep |-> FALSE, queue |-> <<>>, lastLeft |-> {},
          askOpen |-> FALSE, askTo |-> "none", askEnd |-> "none",
          procAlive |-> TRUE, crashed |-> FALSE, modeSetBy |-> "none",
          joinsLeft |-> 2, promptsLeft |-> 3, asksLeft |-> 2,
-         saw |-> [c \in Clients |-> "none"]]
+         saw |-> [c \in Clients |-> "none"], pend |-> FALSE, held |-> {},
+         closing |-> FALSE, joinedClosing |-> FALSE]
 
 \* A client joins the open session. A join never changes the queue. The mutant
 \* joinWithdraws empties the queue, and the left work in it, when a client joins a
-\* session with no member.
+\* session with no member. A join never finds a session whose close was decided
+\* (joinSession reads close_decided in its audience hold and answers -32002); the mutant
+\* joinWhileClosing is fx before that mark, where a client joined between the last
+\* holder's decision and the close.
 Join(c) ==
-  /\ s.procAlive /\ s.sess /\ c \notin Mem(s) /\ s.conn[c] /\ s.joinsLeft > 0
+  /\ s.procAlive /\ s.sess /\ c \notin Mem(s) /\ c \notin s.held /\ s.conn[c] /\ s.joinsLeft > 0
+  /\ (~s.closing \/ Mutant = "joinWhileClosing")
   /\ s' = [s EXCEPT !.members = Append(s.members, c),
+                    !.joinedClosing = s.joinedClosing \/ s.closing,
                     !.owner = IF Design = "A" /\ s.members = <<>> THEN c ELSE s.owner,
                     !.queue = IF Mutant = "joinWithdraws" /\ s.members = <<>> THEN <<>> ELSE s.queue,
                     !.lastLeft = IF Mutant = "joinWithdraws" /\ s.members = <<>> THEN {} ELSE s.lastLeft,
@@ -174,26 +196,36 @@ CurrentOwnerLeave(c, kind) ==
 \* While another member remains, the leaver's queued prompts are withdrawn, and no turn is
 \* cancelled: the leaver's own running turn goes on. When the last member leaves, it cancels
 \* the running turn, whoever started it, on a close, and on an input end unless the leaver or
-\* the turn's sender kept; a close answers the leaver's queued prompts as cancelled, and after
-\* an input end they stay as left work. The mutant leftTurnRuns is the model before this rule:
-\* the last leave cancels only the leaver's own turn. The mutant closeCancelsOthers cancels a
+\* the turn's sender kept. A last close also ends every queued prompt, the leaver's and those
+\* that an earlier last leave left to run; after a last input end they stay as left work. The
+\* mutant lastCloseKeepsLeftWork withdraws only the closer's own on a last close, so a left
+\* prompt starts. The mutant leftTurnRuns is the model before the turn rule:
+\* the last leave cancels only the leaver's own turn. A turn keeps by the keep its record
+\* carries (turnKeep; runningTurnKeeps in src/acp/server.zig), which the rules state as its
+\* sender's keep. The mutant closeCancelsOthers cancels a
 \* running turn of another client on a close that leaves a member behind. The mutant
 \* leaveKeepsQueue keeps a leaver's queue on an input end while another member remains. The
 \* mutant lastStopsKept stops the running turn at the last input end even when it was kept.
 \* The mutant stopKeptQueued stops it there only while the turn's sender has a prompt queued.
 LeaveOwn(c, kind) ==
   LET rest == Without(s.members, c)
-      lastLeave == rest = <<>>
+      \* The mutant staleFollows is fx before the last leave decided by the members at that
+      \* moment: a leaver that read the session with another member leaves as a follower,
+      \* withdrawing its queued prompts, and then, with nobody left, closes at once unless it or
+      \* the turn's sender keeps (closeAllSessions, detachFollowerAt and releaseMembershipAt).
+      staleOthers == Mutant = "staleFollows" /\ kind = "input" /\ s.saw[c] = "others"
+      lastLeave == rest = <<>> /\ ~staleOthers
       cancelLast == lastLeave /\ s.turn = "running"
                     /\ (kind = "close" \/ Mutant = "lastStopsKept"
                         \/ (Mutant = "stopKeptQueued" /\ Queued(s, s.turnSender))
-                        \/ (~(s.keep[c] \/ s.keep[s.turnSender]) /\ Mutant # "lastNoCancel"))
+                        \/ (~(s.keep[c] \/ s.turnKeep) /\ Mutant # "lastNoCancel"))
                     /\ (Mutant # "leftTurnRuns" \/ s.turnSender = c)
       cancelOther == Mutant = "closeCancelsOthers" /\ kind = "close" /\ ~lastLeave
                      /\ s.turn = "running" /\ s.turnSender # c
       cancelRunning == cancelLast \/ cancelOther
       withdrawn == kind = "close" \/ (~lastLeave /\ Mutant # "leaveKeepsQueue")
-      q1 == IF withdrawn THEN Without(s.queue, c) ELSE s.queue
+      lastClose == lastLeave /\ kind = "close" /\ Mutant # "lastCloseKeepsLeftWork"
+      q1 == IF lastClose THEN <<>> ELSE IF withdrawn THEN Without(s.queue, c) ELSE s.queue
       left1 == Pruned(s.lastLeft, q1)
                \cup (IF lastLeave /\ kind = "input" /\ InQ(q1, c) THEN {c} ELSE {})
       x1 == [s EXCEPT !.members = rest,
@@ -219,10 +251,25 @@ LeaveOwn(c, kind) ==
       \* session with another member only lets go of it, even when nobody is left. The mutant
       \* staleClose closes the session when its leaver read it with no other member, even when a
       \* client joined since.
-      x4 == IF Mutant = "holderKeepsOpen" /\ s.saw[c] = "others" THEN x3
+      keepsAny == s.keep[c] \/ (s.turn = "running" /\ s.turnKeep)
+      x4 == IF staleOthers /\ rest = <<>> /\ ~keepsAny
+            THEN [x3 EXCEPT !.sess = FALSE, !.turn = "idle", !.turnSender = "none",
+                            !.queue = <<>>, !.lastLeft = {}, !.askOpen = FALSE, !.askTo = "none",
+                            !.askEnd = IF x3.askOpen THEN "denied" ELSE x3.askEnd]
+            ELSE IF Mutant = "holderKeepsOpen" /\ s.saw[c] = "others" THEN x3
             ELSE IF Mutant = "staleClose" /\ s.saw[c] = "alone" THEN [x3 EXCEPT !.sess = FALSE]
+            ELSE IF Mutant = "staleHolders" /\ rest = <<>> /\ s.held # {} THEN x3
             ELSE CloseIfLast(x3)
-  IN [x4 EXCEPT !.saw = [s.saw EXCEPT ![c] = "none"]]
+  \* The mutant waitNoRecheck is fx's last holder before it looked at the members again after
+  \* its wait: it decides to close as it leaves, and closes once the kept work ends, even when a
+  \* client joined during the wait (pend; releaseMembershipAt in src/acp/server.zig).
+  \* The mutant staleHolders is fx before keepIfLastHolder: a leaver that leaves a member behind
+  \* decides that it does not hold the session last, and lowers the holder count in a later step
+  \* (held, LetGo). A last member that looks at the count before that sees a hold besides its
+  \* own, so it only lets go too, and nobody closes the session.
+  IN [x4 EXCEPT !.saw = [s.saw EXCEPT ![c] = "none"],
+                !.pend = (Mutant = "waitNoRecheck" /\ x4.sess /\ rest = <<>>),
+                !.held = IF Mutant = "staleHolders" /\ rest # <<>> THEN s.held \cup {c} ELSE s.held]
 
 \* A member leaves, by session/close or by its input ending.
 Leave(c, kind) ==
@@ -236,6 +283,12 @@ ReadStanding(c) ==
   /\ StaleMutant /\ s.procAlive /\ c \in Mem(s) /\ s.saw[c] = "none"
   /\ s' = [s EXCEPT !.saw = [s.saw EXCEPT ![c] = IF Len(s.members) > 1 THEN "others" ELSE "alone"]]
 
+\* The mutant staleHolders: a leaver that decided it was not the last holder lowers the holder
+\* count. It does not look again, so it never closes the session.
+LetGo(c) ==
+  /\ Mutant = "staleHolders" /\ s.procAlive /\ c \in s.held
+  /\ s' = [s EXCEPT !.held = s.held \ {c}]
+
 \* A client's input ends. A client that is not a member only loses its connection.
 InputEnd(c) ==
   /\ Class = "all"
@@ -248,7 +301,8 @@ InputEnd(c) ==
 Prompt(c) ==
   /\ s.procAlive /\ s.sess /\ c \in Mem(s) /\ s.promptsLeft > 0 /\ ~Queued(s, c)
   /\ IF s.turn = "idle"
-     THEN s' = [s EXCEPT !.turn = "running", !.turnSender = c, !.promptsLeft = s.promptsLeft - 1]
+     THEN s' = [s EXCEPT !.turn = "running", !.turnSender = c, !.turnKeep = s.keep[c],
+                         !.promptsLeft = s.promptsLeft - 1]
      ELSE /\ Len(s.queue) < MaxQueue
           /\ s' = [s EXCEPT !.queue = Append(s.queue, c), !.promptsLeft = s.promptsLeft - 1]
 
@@ -269,7 +323,9 @@ Answer(c) ==
 \* (releaseMembershipAt in src/acp/server.zig).
 TurnFinish ==
   /\ s.procAlive /\ s.turn = "running" /\ ~s.askOpen
-  /\ s' = CloseIfLast(StartNext(s))
+  /\ s' = IF s.pend /\ StartNext(s).turn = "idle"
+          THEN [StartNext(s) EXCEPT !.sess = FALSE, !.pend = FALSE]
+          ELSE CloseIfLast(StartNext(s))
 
 \* A member sends session/cancel. The open question is cancelled, and the turn ends.
 CancelTurn(c) ==
@@ -283,13 +339,25 @@ SetMode(c) ==
   /\ (c = Main(s) \/ Mutant = "modeAny")
   /\ s' = [s EXCEPT !.modeSetBy = c]
 
+\* The close that the last holder decided (closeSession in src/acp/server.zig): the session
+\* closes, every member it has is dropped (closeMembers), and its turn, its queued prompts
+\* and its open question end. Without the join that the mark refuses, it has no member, turn
+\* or queue here.
+CloseStarts ==
+  /\ s.procAlive /\ s.closing
+  /\ s' = [s EXCEPT !.closing = FALSE, !.sess = FALSE, !.members = <<>>,
+                    !.owner = IF Design = "A" THEN "none" ELSE s.owner,
+                    !.turn = "idle", !.turnSender = "none", !.turnKeep = FALSE,
+                    !.queue = <<>>, !.lastLeft = {}, !.askOpen = FALSE, !.askTo = "none",
+                    !.askEnd = IF s.askOpen THEN "denied" ELSE s.askEnd]
+
 \* The process crashes. Its memory and its connections are gone (Class all only).
 Crash ==
   /\ Class = "all" /\ s.procAlive /\ ~s.crashed
   /\ s' = [s EXCEPT !.procAlive = FALSE, !.crashed = TRUE, !.members = <<>>,
                     !.sess = FALSE, !.owner = "none", !.conn = [c \in Clients |-> FALSE],
                     !.turn = "idle", !.turnSender = "none", !.queue = <<>>, !.lastLeft = {},
-                    !.askOpen = FALSE, !.askTo = "none"]
+                    !.askOpen = FALSE, !.askTo = "none", !.held = {}, !.closing = FALSE]
 
 \* Stdin has ended, no member, no turn, no session: the process exits.
 ProcExit ==
@@ -309,14 +377,16 @@ Next ==
   \/ AskPerm
   \/ \E c \in Clients : Answer(c)
   \/ TurnFinish
+  \/ CloseStarts
   \/ \E c \in Clients : CancelTurn(c)
   \/ \E c \in Clients : ReadStanding(c)
+  \/ \E c \in Clients : LetGo(c)
   \/ \E c \in Clients : SetMode(c)
   \/ Crash
   \/ ProcExit
   \/ ExitEarly
 
-Fairness == WF_s(TurnFinish) /\ WF_s(ProcExit) /\ WF_s(\E c \in Clients : Answer(c))
+Fairness == WF_s(TurnFinish) /\ WF_s(CloseStarts) /\ WF_s(ProcExit) /\ WF_s(\E c \in Clients : Answer(c))
 
 Spec == Init /\ [][Next]_s /\ Fairness
 
@@ -329,7 +399,15 @@ SessionFreedWhenIdle == (~s.sess) => (s.members = <<>> /\ s.turn = "idle" /\ s.q
 \* The last holder of a shared session closes it: an open session always has a member, or
 \* left work that runs or waits. Its turn has ended when it closes (NoDanglingClient). Its
 \* other half, that a session with a member left stays open, is StaysOpenWhileMember.
-LastHolderCloses == (s.sess /\ s.members = <<>>) => (s.turn = "running" \/ s.queue # <<>>)
+\* A session whose close was decided is closing (CloseStarts closes it).
+LastHolderCloses == (s.sess /\ ~s.closing /\ s.members = <<>>) => (s.turn = "running" \/ s.queue # <<>>)
+
+\* No client joins a session whose close was decided: a join comes before the decision, and the
+\* closer sees the member, or after it, and is refused (close_decided and joinSession in
+\* src/acp/server.zig and src/acp/sessions.zig). The mutant joinWhileClosing breaks it, and also
+\* LastKeepQueueRuns: a client that joined in the window and left its queued prompts as kept work
+\* loses them to the close the last holder decided.
+NoJoinWhileClosing == ~s.joinedClosing
 
 \* A queued prompt waits only behind a running turn: a turn's end starts the next one.
 IdleQueueEmpty == s.turn = "idle" => s.queue = <<>>
@@ -376,10 +454,14 @@ LeftInputNeverRuns ==
            /\ s'.turn = "running" /\ s'.turnSender = d /\ s'.procAlive) ]_s
 
 \* The last member's leave: a queued prompt that it left behind leaves the queue only by
-\* starting its turn. A join, a leave or a close of another client does not remove it. The
-\* name is kept from the keep case that started the rule.
+\* starting its turn, or by a later last close, which ends all work (LastCloseEndsQueuedWork).
+\* A join, or a leave or a close that leaves a member behind, does not remove it. The name is
+\* kept from the keep case that started the rule.
+LastCloseStep == \E c \in Clients : s.members = <<c>> /\ s'.members = <<>> /\ s.conn[c] /\ s'.conn[c]
+
 LastKeepQueueRuns ==
-  [][ \A d \in Clients :
+  [][ LastCloseStep \/
+      \A d \in Clients :
         (d \in s.lastLeft /\ Queued(s, d) /\ ~Queued(s', d) /\ s'.procAlive)
           => s'.turnSender = d ]_s
 
@@ -406,6 +488,25 @@ LastLeaveStopsUnkeptTurn ==
          /\ s.turn = "running" /\ ~Queued(s, s.turnSender)
          /\ s'.turn = "running" /\ s'.turnSender = s.turnSender)
           => (s.conn[c] /\ ~s'.conn[c] /\ (s.keep[c] \/ s.keep[s.turnSender])) ]_s
+
+\* The last member's input end keeps its queued prompts: they stay as left work and run, or one
+\* of them starts in the step ("Keeping turns after a disconnect" in src/protocol/spec/sh-fx.md:
+\* with keep and without it, "the prompts it queued still run"). The last member is the one that
+\* leaves no member behind at that moment, whatever standing it read before.
+LastInputEndKeepsQueue ==
+  [][ \A c \in Clients :
+        (s.members = <<c>> /\ s'.members = <<>> /\ s.conn[c] /\ ~s'.conn[c] /\ s'.procAlive /\ Queued(s, c))
+          => (Queued(s', c) \/ s'.turnSender = c) ]_s
+
+\* The last member's close ends every queued prompt in the session: its own, and those that an
+\* earlier last leave left to run. None is left, and none starts in the step ("Leaving a
+\* session" in src/protocol/spec/sh-fx.md; closeSession and cancelAndReapPrompt in
+\* src/acp/server.zig, which drain the whole line). A close keeps the leaver's connection. The
+\* running turn's stop is LastLeaveStopsUnkeptTurn's.
+LastCloseEndsQueuedWork ==
+  [][ \A c \in Clients :
+        (s.members = <<c>> /\ s'.members = <<>> /\ s.conn[c] /\ s'.conn[c] /\ s'.procAlive)
+          => (s'.queue = <<>> /\ (s'.turn = "running" => s'.turnSender = s.turnSender)) ]_s
 
 \* The last member's input end, when the leaver or the turn's sender kept the running turn,
 \* leaves that same turn running ("Keeping turns after a disconnect"; runServer's end loop with
