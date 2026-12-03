@@ -1,5 +1,6 @@
-//! The index of v1's sessions folder that earlier releases wrote, read only,
-//! to list the v1 sessions not converted yet without opening each one.
+//! The index of v1's sessions folder, written by every listing and read by the
+//! next one, so the v1 sessions not converted yet are listed without opening
+//! each one.
 //!
 //! Rows are bound to stat fingerprints of each session's classification
 //! inputs. A matching fingerprint reuses the row without opening the session;
@@ -16,6 +17,7 @@ const session_codec = @import("session_codec.zig");
 const session_discovery = @import("session_discovery.zig");
 const session_layout = @import("session_layout.zig");
 const session_store = @import("session_store.zig");
+const session_store_types = @import("session_store_types.zig");
 const summary_codec = @import("session_summary_codec.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -220,12 +222,8 @@ const Loaded = struct {
 /// it only while the folder still matches. Rows in id order, so an unchanged
 /// catalog encodes to the same bytes and is not written again.
 fn encode(alloc: Allocator, entries: []const Entry) ![]u8 {
-    var rows: std.ArrayList(Row) = .empty;
+    var rows = rowsOf(alloc, entries) orelse return error.OutOfMemory;
     defer rows.deinit(alloc);
-    try rows.ensureTotalCapacity(alloc, entries.len);
-    for (entries) |*entry| {
-        if (entryRow(entry)) |row| rows.appendAssumeCapacity(row);
-    }
     return encodeRows(alloc, rows.items);
 }
 
@@ -281,12 +279,17 @@ fn encodeRows(alloc: Allocator, rows_in: []const Row) ![]u8 {
             },
         }
     }
-    if (payload.items.len > max_bytes) return error.InvalidCatalogCache;
+    if (!fileFits(payload.items.len)) return error.InvalidCatalogCache;
     const out = try alloc.alloc(u8, magic.len + Sha256.digest_length + payload.items.len);
     @memcpy(out[0..magic.len], magic);
     Sha256.hash(payload.items, out[magic.len..][0..Sha256.digest_length], .{});
     @memcpy(out[magic.len + Sha256.digest_length ..], payload.items);
     return out;
+}
+
+/// A listing never fails because its rows could not be written; it says why.
+fn logNotWritten(err: anyerror) void {
+    debug_trace.logf("core", "session catalog cache not written err={s}", .{@errorName(err)});
 }
 
 fn putInt(alloc: Allocator, out: *std.ArrayList(u8), comptime T: type, value: T) !void {
@@ -314,13 +317,44 @@ fn putOptionalString(alloc: Allocator, out: *std.ArrayList(u8), value: ?[]const 
 /// time, while a failed write never fails the listing. `previous` is the file
 /// as it was read, and an unchanged catalog is not written again.
 fn save(alloc: Allocator, dir: ?io_mod.VerifiedDir, entries: []const Entry, previous: ?[]const u8) void {
-    const rows = std.ArrayList(Row).empty;
-    var list = rows;
-    defer list.deinit(alloc);
+    var rows = rowsOf(alloc, entries) orelse return logNotWritten(error.OutOfMemory);
+    defer rows.deinit(alloc);
+    saveRows(alloc, dir, rows.items, previous);
+}
+
+/// The reader's ceiling is the file's size, header and digest included, so the
+/// writer counts them too.
+fn fileFits(payload_len: usize) bool {
+    return magic.len + Sha256.digest_length + payload_len <= max_bytes;
+}
+
+/// Whether facts read this way may be written back.
+///
+/// A fenced read comes from `session.legacy.json`, a stable snapshot the
+/// fingerprint does not describe, so it may already be behind the session. A
+/// projection the log has moved past was not replayed, so its facts come from
+/// a manifest the fingerprint does not describe either. Everything else was
+/// read from files the fingerprint names, including a subagent role: the
+/// check reads the control and owner markers and the log's first event, and
+/// all of those are in it.
+fn cacheable(projection: session_store_types.ProjectionState, fenced: bool) bool {
+    if (fenced) return false;
+    return switch (projection) {
+        .current, .replayed, .missing, .invalid => true,
+        .stale => false,
+    };
+}
+
+/// The rows the entries carry, in the order they were read.
+fn rowsOf(alloc: Allocator, entries: []const Entry) ?std.ArrayList(Row) {
+    var rows: std.ArrayList(Row) = .empty;
+    errdefer rows.deinit(alloc);
+    rows.ensureTotalCapacity(alloc, entries.len) catch return null;
     for (entries) |*entry| {
-        if (entryRow(entry)) |row| list.append(alloc, row) catch return;
+        const row = entryRow(entry) orelse continue;
+        rows.appendAssumeCapacity(row);
     }
-    saveRows(alloc, dir, list.items, previous);
+    return rows;
 }
 
 /// Keeps what a cancelled pass verified, beside the rows it never reached.
@@ -332,20 +366,20 @@ fn saveCancelled(
 ) void {
     var rows: std.ArrayList(Row) = .empty;
     defer rows.deinit(alloc);
-    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    var visited: collections.StringArrayMap(void) = .empty;
     defer visited.deinit(alloc);
     for (workers) |worker| {
         for (worker.entries.items) |*entry| {
             const row = entryRow(entry) orelse continue;
-            rows.append(alloc, row) catch return;
-            visited.put(alloc, row.id, {}) catch return;
+            rows.append(alloc, row) catch return logNotWritten(error.OutOfMemory);
+            visited.put(alloc, row.id, {}) catch return logNotWritten(error.OutOfMemory);
         }
-        for (worker.invalid.items) |id| visited.put(alloc, id, {}) catch return;
+        for (worker.invalid.items) |id| visited.put(alloc, id, {}) catch return logNotWritten(error.OutOfMemory);
     }
     if (cached.parsed) |previous| {
         for (previous) |row| {
             if (visited.contains(row.id)) continue;
-            rows.append(alloc, row) catch return;
+            rows.append(alloc, row) catch return logNotWritten(error.OutOfMemory);
         }
     }
     saveRows(alloc, dir, rows.items, cached.bytes);
@@ -364,16 +398,11 @@ fn saveRows(alloc: Allocator, dir: ?io_mod.VerifiedDir, rows: []const Row, previ
     // A profile with no v1 sessions gets no file: there is nothing to say,
     // and a listing on a profile it does not own must leave it alone.
     if (rows.len == 0 and previous == null) return;
-    const bytes = encodeRows(alloc, rows) catch |err| {
-        debug_trace.logf("core", "session catalog cache not written err={s}", .{@errorName(err)});
-        return;
-    };
+    const bytes = encodeRows(alloc, rows) catch |err| return logNotWritten(err);
     defer alloc.free(bytes);
     if (previous) |old| if (std.mem.eql(u8, old, bytes)) return;
     var verified = root;
-    io_mod.durableReplaceVerified(alloc, &verified, file_name, bytes) catch |err| {
-        debug_trace.logf("core", "session catalog cache not written err={s}", .{@errorName(err)});
-    };
+    io_mod.durableReplaceVerified(alloc, &verified, file_name, bytes) catch |err| logNotWritten(err);
 }
 
 fn decodeRows(alloc: Allocator, payload: []const u8) ![]Row {
@@ -546,13 +575,22 @@ const CatalogRead = struct {
     iterator_mutex: std.Io.Mutex = .init,
     active_id: ?[]const u8,
     cancelled: *std.atomic.Value(bool),
+    /// The caller's own stop flag, so a menu that closes ends the scan too.
+    external: ?*const std.atomic.Value(bool) = null,
     cache: *const Loaded,
     reused: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     skipped_invalid: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
+    fn stopped(self: *const CatalogRead) bool {
+        if (self.cancelled.load(.acquire)) return true;
+        const external = self.external orelse return false;
+        return external.load(.acquire);
+    }
+
     fn nextId(self: *CatalogRead, alloc: Allocator) !?[]u8 {
         self.iterator_mutex.lockUncancelable(io_mod.getIo());
         defer self.iterator_mutex.unlock(io_mod.getIo());
+        if (self.stopped()) return error.Cancelled;
         return self.candidates.nextId(alloc, self.cancelled);
     }
 };
@@ -589,15 +627,19 @@ const CatalogWorker = struct {
                     continue;
                 }
             }
+            // A fenced session is listed from its stable snapshot, which its
+            // own name says may be behind; it is never written back.
+            var fenced = false;
             var candidate = self.read.store.readOnlyCandidate(self.alloc, id, self.read.cancelled) catch |err| switch (err) {
                 error.OutOfMemory, error.Cancelled => return err,
                 else => fallback: {
                     // A legacy upgrade interrupted mid-rename stays listed from
                     // its stable snapshot; opening it refuses it and keeps it
                     // for `fx session recover` (D70).
-                    if (self.read.store.readOnlyFencedLegacyCandidate(self.alloc, id, self.read.cancelled)) |value|
-                        break :fallback value
-                    else |fallback_err| switch (fallback_err) {
+                    if (self.read.store.readOnlyFencedLegacyCandidate(self.alloc, id, self.read.cancelled)) |value| {
+                        fenced = true;
+                        break :fallback value;
+                    } else |fallback_err| switch (fallback_err) {
                         error.OutOfMemory, error.Cancelled => return fallback_err,
                         else => {},
                     }
@@ -612,31 +654,39 @@ const CatalogWorker = struct {
             defer if (owned) candidate.deinit(self.alloc);
             const is_active = if (self.read.active_id) |active| std.mem.eql(u8, id, active) else false;
             if (is_active and !candidate.summary.hasResumableContent()) continue;
-            if (self.read.cancelled.load(.acquire)) return error.Cancelled;
+            if (self.read.stopped()) return error.Cancelled;
             // Empty sessions stay listed; the picker alone hides rows without
             // resumable content.
-            const managed = child_state.isDiscoveredManagedChildSession(self.read.store, self.alloc, candidate.summary.id, candidate.subagent_child) catch |err| switch (err) {
+            const managed: ?bool = child_state.isDiscoveredManagedChildSession(self.read.store, self.alloc, candidate.summary.id, candidate.subagent_child) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 // An unverifiable marker or first event stays listed, as
                 // `fx sessions` always did; exact resume still refuses a real
-                // child.
-                else => false,
+                // child. What cannot be verified is not written back.
+                else => null,
             };
             // Store the facts under the stamp taken after the read, and only when
             // the folder did not move while it was read: otherwise the summary
             // describes bytes the stamp no longer names, and a later listing
             // would trust it for the newer ones.
             const after = fingerprint(dir.dir, id) catch null;
+            // Facts worth keeping: read from the session's own current files,
+            // not from a fence's older snapshot, a projection that could not
+            // be replayed, or a child check that could not answer. A stamp
+            // taken on both sides of the read, unchanged, so the summary and
+            // the folder it names are the same version.
+            const authoritative = cacheable(candidate.projection_state, fenced);
             const verified: ?Fingerprint = blk: {
+                if (!authoritative) break :blk null;
                 const b = before orelse break :blk null;
                 const a = after orelse break :blk null;
                 break :blk if (std.mem.eql(u8, &b, &a)) a else null;
             };
+            const excluded = managed orelse false;
             var entry = Entry{
-                .value = if (managed) .{ .excluded = try self.alloc.dupe(u8, id) } else .{ .visible = candidate.summary },
+                .value = if (excluded) .{ .excluded = try self.alloc.dupe(u8, id) } else .{ .visible = candidate.summary },
                 .fingerprint = verified,
             };
-            if (!managed) owned = false;
+            if (!excluded) owned = false;
             errdefer entry.deinit(self.alloc);
             try self.entries.append(self.alloc, entry);
         }
@@ -658,19 +708,29 @@ fn holdsMoreSessionsThan(store: session_store.Store, alloc: Allocator, session_l
 
 /// Every listable v1 session, newest first, `active_id` left out. Rows whose
 /// fingerprints still match the index are reused without opening their
-/// sessions; the rest are classified by canonical discovery. The index is
-/// never written. Caller owns the returned catalog.
+/// sessions; the rest are classified by canonical discovery. The rows this
+/// pass verified are written back, so the next listing needs only a stat per
+/// session. Caller owns the returned catalog.
 pub fn listActionableCatalog(
     store: session_store.Store,
     alloc: Allocator,
     active_id: ?[]const u8,
+    external_cancel: ?*const std.atomic.Value(bool),
 ) !ActionableSessionCatalog {
     // A worker that fails stops the others.
     var stop = std.atomic.Value(bool).init(false);
+    if (external_cancel) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
     const stop_requested = &stop;
     var cached = try Loaded.load(std.heap.c_allocator, store.canonical_root.sessions);
     defer cached.deinit(std.heap.c_allocator);
-    var read = CatalogRead{ .store = store, .candidates = store.readOnlyCandidates(), .active_id = active_id, .cancelled = stop_requested, .cache = &cached };
+    var read = CatalogRead{
+        .store = store,
+        .candidates = store.readOnlyCandidates(),
+        .active_id = active_id,
+        .cancelled = stop_requested,
+        .external = external_cancel,
+        .cache = &cached,
+    };
     // Worker storage is independent of the caller's allocator and ends after the merge.
     const worker_alloc = std.heap.c_allocator;
     const start_helpers = try holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads);
@@ -970,4 +1030,30 @@ test "catalog save never fails the listing, even when the rows cannot be written
     var loaded = try Loaded.load(alloc, dir);
     defer loaded.deinit(alloc);
     try std.testing.expect(loaded.parsed == null);
+}
+
+test "only a session read from its own current files is written back" {
+    // A projection the log agrees with, or one replayed from the log itself,
+    // is a fact. A fence's snapshot, a projection the log has moved past, and
+    // a child whose role could not be checked are not.
+    try std.testing.expect(cacheable(.current, false));
+    try std.testing.expect(cacheable(.replayed, false));
+    // No projection at all still means the facts came from the session's own
+    // files, which the fingerprint names.
+    try std.testing.expect(cacheable(.missing, false));
+    try std.testing.expect(cacheable(.invalid, false));
+    // A projection the log has moved past was read from a manifest that is not
+    // in the fingerprint.
+    try std.testing.expect(!cacheable(.stale, false));
+    // A fenced read lists from its stable snapshot, which may be behind.
+    try std.testing.expect(!cacheable(.current, true));
+    try std.testing.expect(!cacheable(.replayed, true));
+}
+
+test "the writer's ceiling is the file the reader accepts, header included" {
+    const overhead = magic.len + Sha256.digest_length;
+    try std.testing.expect(fileFits(max_bytes - overhead));
+    try std.testing.expect(!fileFits(max_bytes - overhead + 1));
+    // The payload alone may not fill the budget the file has.
+    try std.testing.expect(!fileFits(max_bytes));
 }

@@ -7811,6 +7811,7 @@ test "request capabilities resolve before capacity planning and Vision routing" 
 /// lookup, because the catalog failed or does not list it, gets no anchor and
 /// no update, so its requests leave out what the session saved (R3.8).
 fn traceUnsentEffortState(arena: Allocator, model: []const u8, history: []const types.HistoryTurn) Allocator.Error!void {
+    if (!debug_trace.isScopeEnabled("agent")) return;
     const state = (try effort_anchor_state.savedState(arena, history)) orelse return;
     const anchor = if (state.anchor) |*named| named.label() else "none";
     debug_trace.logf("agent", "effort state left out model={s} anchor={s} saved_updates={d} reason=the model lists no efforts after the capability lookup, so the request names no reasoning and sends no update", .{ model, anchor, state.updates });
@@ -7826,6 +7827,43 @@ test "request capabilities resolve at any effort for a model that takes effort u
     }
     // Another model's default effort needs no efforts, as before.
     try std.testing.expect(!requiresResolvedRequestCapabilities(false, false, .auto, false, false, known_window));
+}
+
+test "traceUnsentEffortState skips savedState allocation when agent scope is disabled or filtered out" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const summary = "fx-compactor-v1\n{\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2,\"reasoning_anchor\":\"xhigh\"}}";
+    const history = [_]types.HistoryTurn{.{
+        .compacted_summary = .{ .summary = @constCast(summary), .removed_turn_count = 1, .compaction_count = 1 },
+    }};
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    try traceUnsentEffortState(std.testing.failing_allocator, "test/model", &history);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    try traceUnsentEffortState(std.testing.failing_allocator, "test/model", &history);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    try traceUnsentEffortState(arena_state.allocator(), "test/model", &history);
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[agent] effort state left out model=test/model anchor=xhigh ") != null);
 }
 
 const PreparedSkills = struct {
@@ -8544,7 +8582,11 @@ fn processQueuedPromptInner(
             finalization.state == .open and !stop_state.terminal_materializing)
         {
             runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
-            try persistCancelledTurn(deps, finalization, job, "", .turn, completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            // Before the first step restores a resumed turn's earlier text,
+            // only `earlier_run` holds it, so the turn keeps it as a cancel
+            // before that step does (`interruptBeforeFirstStep`).
+            try earlier_run.show(deps, semantic_presentation, turn_id, 0);
+            try persistCancelledTurn(deps, finalization, job, earlier_run.text(), .turn, completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");
             return;
         }
@@ -10411,13 +10453,15 @@ fn processQueuedPromptLoop(
             // The module asks before resending a resumed request. The turn
             // reaches the log now, with the question's record, so Esc ends
             // it and a relaunch asks again
-            // (`tests/tla/recovery/Resume.tla` CancelNeverResumes).
+            // (`tests/tla/recovery/Resume.tla` CancelNeverResumes). It keeps
+            // the text the earlier run wrote, which the step restored, for a
+            // relaunch after a crash while it asks.
             try persistRecoveryCheckpoint(
                 deps,
                 finalization,
                 job,
                 within_turn_suffix.items,
-                "",
+                stream_ctx.interruption_source_or(""),
                 gateway_model,
                 route_fast_mode,
                 route_fast_mode,
@@ -11119,6 +11163,14 @@ fn processQueuedPromptLoop(
                                 &finish_trace,
                             );
                             return;
+                        }
+                        // Steering that joined is the person's new request,
+                        // so the step starts again in place, with it: a first
+                        // try with no retries of the cut-off attempt, checked
+                        // again for its size, which the steering adds to.
+                        if (post_compaction_action == .continued) {
+                            steering_joins_step = true;
+                            continue :agent_steps_loop;
                         }
                         continue;
                     }

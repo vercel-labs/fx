@@ -2776,6 +2776,49 @@ test "a closed v2 child is gone for good, and an older fx still reads its log" {
     try std.testing.expect(!older.last_report_owed);
 }
 
+test "a folded child reads its spawn's agent and by, and its finish's by and cause, only from JSON strings" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fingerprint = std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower);
+    var entry: session_adapter.Child = .{
+        .id = try arena.dupe(u8, "1786460757753-0001"),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try arena.dupe(u8, try spawnData(arena, "reviewer", &fingerprint, null, null, .user, null, null, null)),
+        .finish_data = try arena.dupe(u8, (try finishData(arena, null, true, .{ .started_by = .user, .cause = .fx_quit })).?),
+        .seq = 1,
+    };
+    {
+        // As fx writes them.
+        var child = try childFromFolded(alloc, entry);
+        defer child.deinit(alloc);
+        try std.testing.expectEqualStrings("reviewer", child.kind.persistent.agent);
+        try std.testing.expectEqual(reports.StartedBy.user, child.last_end.started_by);
+        try std.testing.expectEqual(@as(?Cause, .fx_quit), child.last_end.cause);
+    }
+    // Each as an array of numbers, which fx never writes: "reviewer", "user"
+    // and "fx_quit" as bytes. The line reads as one this fx cannot read.
+    const spawn = entry.spawn_data;
+    for ([_][]const u8{
+        "{\"agent\":[114,101,118,105,101,119,101,114],\"fingerprint\":\"" ++ fingerprint ++ "\"}",
+        "{\"fingerprint\":\"" ++ fingerprint ++ "\",\"by\":[117,115,101,114]}",
+    }) |data| {
+        entry.spawn_data = @constCast(data);
+        try std.testing.expectError(error.InvalidState, childFromFolded(alloc, entry));
+    }
+    entry.spawn_data = spawn;
+    for ([_][]const u8{
+        "{\"report\":true,\"by\":[117,115,101,114],\"cause\":\"fx_quit\"}",
+        "{\"report\":true,\"by\":\"user\",\"cause\":[102,120,95,113,117,105,116]}",
+    }) |data| {
+        entry.finish_data = @constCast(data);
+        try std.testing.expectError(error.InvalidState, childFromFolded(alloc, entry));
+    }
+}
+
 test "a folded child keeps a saved purpose only when it is one line fx would write" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);

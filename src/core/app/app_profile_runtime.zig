@@ -472,3 +472,41 @@ test "a limited launch listing keeps the default profile first" {
     // Builtins remain usable even when no folder entries can be read.
     try std.testing.expectEqual(@as(usize, 3), completion.entries.len);
 }
+
+test "reportProfile skips allocation when profile scope is disabled or filtered out" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
+    };
+    const Rt = Runtime(FakeApp);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    var failing_app: FakeApp = .{ .alloc = std.testing.failing_allocator };
+    try Rt.reportProfile(&failing_app, &failing_app.main_agent, "main");
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    try Rt.reportProfile(&failing_app, &failing_app.main_agent, "main");
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "profile");
+    var ok_app: FakeApp = .{ .alloc = alloc };
+    try Rt.reportProfile(&ok_app, &ok_app.main_agent, "main");
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[profile] event=profile_resolved agent=main name=main ") != null);
+}

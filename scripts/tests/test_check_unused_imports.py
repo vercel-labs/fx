@@ -19,6 +19,17 @@ def unused(source: str) -> list[str]:
 
 
 class CheckUnusedImportsTests(unittest.TestCase):
+    def test_only_the_white_space_zig_reads_separates_tokens(self) -> None:
+        # The white space the import reader reads, and no other: Zig rejects
+        # a form feed, a vertical tab, or a no-break space between tokens, so
+        # each is a token of its own and never joins the names around it.
+        for gap in ("\f", "\v", "\u00a0"):
+            with self.subTest(gap=repr(gap)):
+                kinds = [token.kind for token in check_unused_imports.tokens(f"a{gap}b")]
+                self.assertEqual(["ident", "punct", "ident"], kinds)
+        kinds = [token.kind for token in check_unused_imports.tokens("a \t\r\nb")]
+        self.assertEqual(["ident", "ident"], kinds)
+
     def test_an_import_named_in_code_is_used(self) -> None:
         self.assertEqual(unused('const std = @import("std");\nconst x = std.mem;\n'), [])
 

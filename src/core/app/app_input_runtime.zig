@@ -3911,6 +3911,11 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
+            if (interrupt_rt.cancelScheduledCompaction(app, agent)) {
+                if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
+                _ = disarmEscapeClear(app);
+                return;
+            }
             if (interrupt_rt.dismissCompactionFeedback(app, agent)) {
                 _ = disarmEscapeClear(app);
                 return;
@@ -7900,7 +7905,7 @@ test "app_input_runtime staged model picker Enter ignores hidden slash skill mat
         .path = "/tmp/model-helper/SKILL.md",
         .source = .global_fx,
     }};
-    const completions = [_][]const u8{"xai/grok-build-1"};
+    const completions = [_][]const u8{"xai/grok-build-0.1"};
 
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -7914,8 +7919,8 @@ test "app_input_runtime staged model picker Enter ignores hidden slash skill mat
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
-    try std.testing.expectEqualStrings("xai/grok-build-1", app.selected_model.items);
-    try std.testing.expectEqualStrings("xai/grok-build-1", app.last_preference_model.items);
+    try std.testing.expectEqualStrings("xai/grok-build-0.1", app.selected_model.items);
+    try std.testing.expectEqualStrings("xai/grok-build-0.1", app.last_preference_model.items);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);

@@ -677,7 +677,7 @@ pub const V1Roots = struct {
 
 /// Reads v1's roots, sorted newest first. Caller owns the result.
 pub fn readV1Roots(store: *Store, alloc: Allocator) !V1Roots {
-    const catalog = try v1_conversion.listRoots(alloc, store.home, null);
+    const catalog = try v1_conversion.listRoots(alloc, store.home, null, null);
     session_summary_codec.sortSummariesNewestFirst(catalog.summaries.items);
     return .{ .catalog = catalog };
 }
@@ -7856,7 +7856,7 @@ pub fn listSummariesWith(
     first.v2Listed(list.items);
     // And v1's roots not converted yet (D59), which v2 wins on an id.
     if (cancel.load(.acquire)) return error.Cancelled;
-    var v1_roots = try v1_conversion.listRoots(alloc, store.home, active_id);
+    var v1_roots = try v1_conversion.listRoots(alloc, store.home, active_id, cancel);
     defer v1_roots.deinit(alloc);
     var held: collections.StringArrayMap(void) = .empty;
     try held.ensureTotalCapacity(scratch.allocator(), list.items.len);
@@ -8806,6 +8806,13 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "",
             "{}",
             "{\"text\":\"ok\"}",
+            // Text as an array of numbers, which fx never writes: "ok", the
+            // escape ESC [2J, a byte that is not UTF-8, and nested text.
+            "{\"text\":[111,107]}",
+            "{\"text\":[27,91,50,74]}",
+            "{\"text\":[255]}",
+            "{\"messages\":[[27,91,50,74]]}",
+            "{\"call_id\":[99]}",
             // A context note (D93) and a saved runtime context (D94), as v2 writes them.
             "{\"text\":\"<scoped-rules from=\\\"sub/AGENTS.md\\\" scope=\\\"sub\\\">\\nR\\n</scoped-rules>\",\"sources\":[{\"path\":\"/w/sub/AGENTS.md\",\"stamp\":7}]}",
             "{\"text\":\"n\",\"sources\":[{\"path\":\"\",\"stamp\":0}]}",
@@ -8849,6 +8856,7 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"by\":\"someone_new\"}",
             "{\"by\":\"user\",\"by\":\"parent\"}",
             "{\"by\":\"\\u0075ser\"}",
+            "{\"by\":[117,115,101,114]}",
             // A request's recovery record, in upper case, cleared, and one
             // that is not hex.
             "{\"record\":\"abababababababababababababababababababababababababababababababab\"}",
@@ -18800,7 +18808,7 @@ test "the listing shows v1 roots, an empty one too, and never a child, by its fl
     }
     const Listing = struct {
         fn run(failing: Allocator, home: []const u8) !void {
-            var roots = try v1_conversion.listRoots(failing, home, null);
+            var roots = try v1_conversion.listRoots(failing, home, null, null);
             defer roots.deinit(failing);
             // The sweep's own oracle is that a failing allocator neither
             // crashes nor leaks; the test above names these three sessions.

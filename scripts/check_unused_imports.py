@@ -41,7 +41,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import display, string_value
+from scripts.zig_imports import WHITESPACE, display, string_value
 
 ROOT_DIR = "src"
 
@@ -57,7 +57,9 @@ def _string_pattern(close: str) -> str:
 
 
 # One step of reading Zig source, tried in this order at each position. No
-# token runs past its line, except a run of space.
+# token runs past its line, except a run of space, which is the white space
+# Zig's tokenizer reads, as the import reader's is: any other character, such
+# as a form feed, is a token of its own, which Zig rejects.
 TOKEN = re.compile(
     rf"""
     (?P<comment>//[^\n]*)
@@ -68,7 +70,7 @@ TOKEN = re.compile(
     | (?P<builtin>@[A-Za-z_][A-Za-z0-9_]*)
     | (?P<number>[0-9][A-Za-z0-9_]*)
     | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
-    | (?P<space>\s+)
+    | (?P<space>{WHITESPACE}+)
     | (?P<punct>.)
     """,
     re.VERBOSE | re.MULTILINE,

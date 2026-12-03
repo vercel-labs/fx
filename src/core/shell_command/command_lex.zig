@@ -154,11 +154,31 @@ pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegme
     return segments.toOwnedSlice(alloc);
 }
 
+/// The segment without the blanks, newlines, and line continuations at its
+/// ends, which run no command. An escaped blank, as in `x\ `, is part of the
+/// last word, and a `\` and newline go together, so the segment never ends
+/// in a `\` that escapes nothing.
 fn trim_segment(command: []const u8, raw_start: usize, raw_end: usize) PipeSegment {
+    const segment = command[0..raw_end];
     var start = raw_start;
+    while (start < raw_end) {
+        const next = skipLineContinuations(segment, start);
+        if (next != start) {
+            start = next;
+        } else if (is_whitespace(command[start])) {
+            start += 1;
+        } else break;
+    }
     var end = raw_end;
-    while (start < end and is_whitespace(command[start])) : (start += 1) {}
-    while (end > start and is_whitespace(command[end - 1])) : (end -= 1) {}
+    while (end > start) {
+        const last = end - 1;
+        if (!escapedAt(command, last)) {
+            if (!is_whitespace(command[last])) break;
+            end = last;
+        } else if (command[last] == '\n' and last > start) {
+            end = last - 1;
+        } else break;
+    }
     return .{ .text = command[start..end], .start = start, .end = end };
 }
 
@@ -219,12 +239,12 @@ pub fn tokenize_argv(alloc: std.mem.Allocator, command: []const u8) !Argv {
                 continue;
             }
 
-            if (redirection_operator_len(command, i)) |op_len| {
+            if (redirection_operator(command, i)) |op| {
                 if (token_active) try finish_token(alloc, &tokens, &value, command, token_start, i, token_quoted);
-                try append_operator_token(alloc, &tokens, command, i, i + op_len, command[i .. i + op_len]);
+                try append_operator_token(alloc, &tokens, command, i, i + op.len, op.value);
                 token_active = false;
                 token_quoted = false;
-                i += op_len;
+                i += op.len;
                 continue;
             }
 
@@ -327,20 +347,22 @@ fn append_operator_token(
     });
 }
 
-fn redirection_operator_len(input: []const u8, start: usize) ?usize {
-    const ch = input[start];
-    if (ch == '&' and start + 1 < input.len and input[start + 1] == '>') {
-        if (start + 2 < input.len and input[start + 2] == '>') return 3;
-        return 2;
-    }
-    if (ch == '<') {
-        if (start + 2 < input.len and input[start + 1] == '<' and input[start + 2] == '<') return 3;
-        if (start + 1 < input.len and (input[start + 1] == '<' or input[start + 1] == '&' or input[start + 1] == '>')) return 2;
-        return 1;
-    }
-    if (ch == '>') {
-        if (start + 1 < input.len and (input[start + 1] == '>' or input[start + 1] == '|' or input[start + 1] == '&')) return 2;
-        return 1;
+/// A redirection operator at `start`: how many bytes it spans, with the
+/// line continuations between its bytes, and its value without them.
+const RedirectionOperator = struct { len: usize, value: []const u8 };
+
+/// The redirection operators, each before any that starts it.
+const redirection_operators = [_][]const u8{ "&>>", "<<<", "&>", "<<", "<&", "<>", ">>", ">|", ">&", "<", ">" };
+
+fn redirection_operator(input: []const u8, start: usize) ?RedirectionOperator {
+    for (redirection_operators) |operator| {
+        var at = start;
+        for (operator, 0..) |byte, n| {
+            // The shell removes each `\` and newline first, so `>\<newline>&` is `>&`.
+            if (n > 0) at = skipLineContinuations(input, at);
+            if (at >= input.len or input[at] != byte) break;
+            at += 1;
+        } else return .{ .len = at - start, .value = operator };
     }
     return null;
 }
@@ -712,6 +734,35 @@ test "operators split by a line continuation read as the shell reads them" {
     try std.testing.expectEqualStrings("&&", argv.tokens[4].value);
 }
 
+test "a redirection split by a line continuation is one operator token" {
+    const alloc = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "echo a >\\\n&2", "echo a >& 2" },
+        .{ "printf x >\\\n| out", "printf x >| out" },
+        .{ "echo a >\\\n>out", "echo a >> out" },
+        .{ "echo a &\\\n>out", "echo a &> out" },
+        .{ "echo a &\\\n>\\\n>out", "echo a &>> out" },
+        .{ "cat <\\\n<EOF", "cat << EOF" },
+        .{ "cat <\\\n<\\\n<hi", "cat <<< hi" },
+        .{ "cat <\\\n&0", "cat <& 0" },
+        .{ "cat <\\\n>f", "cat <> f" },
+    }) |case| {
+        var argv = try tokenize_argv(alloc, case[0]);
+        defer argv.deinit(alloc);
+        var values: std.ArrayList(u8) = .empty;
+        defer values.deinit(alloc);
+        for (argv.tokens, 0..) |token, n| {
+            if (n > 0) try values.append(alloc, ' ');
+            try values.appendSlice(alloc, token.value);
+        }
+        try std.testing.expectEqualStrings(case[1], values.items);
+    }
+    var argv = try tokenize_argv(alloc, "echo a >\\\n&2");
+    defer argv.deinit(alloc);
+    // The token's raw text keeps the bytes the shell read, continuation and all.
+    try std.testing.expectEqualStrings(">\\\n&", argv.tokens[2].raw);
+}
+
 test "pipe_segments reports unbalanced quotes" {
     try std.testing.expectError(error.UnbalancedQuote, pipe_segments(std.testing.allocator, "printf 'x | cat"));
 }
@@ -734,6 +785,40 @@ test "an escaped > before | or & is a plain byte, so | is a pipe and & a backgro
     defer alloc.free(clobber);
     try std.testing.expectEqual(@as(usize, 1), clobber.len);
     try std.testing.expect(!unsafe_compound_indicator("echo a \\\\>&2"));
+}
+
+test "pipe segments keep a line continuation and an escaped blank whole at their ends, so each one lexes" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "ls \\>| grep", &.{ "ls \\>", "grep" } },
+        .{ "printf x \\>\\\n| tr x y", &.{ "printf x \\>", "tr x y" } },
+        .{ "printf x \\>\\\n\\\n| tr x y", &.{ "printf x \\>", "tr x y" } },
+        .{ "echo a\\\\\\>| cat", &.{ "echo a\\\\\\>", "cat" } },
+        .{ "\\>| grep", &.{ "\\>", "grep" } },
+        .{ "printf x\\ | cat", &.{ "printf x\\ ", "cat" } },
+        .{ "ls |\\\n grep x", &.{ "ls", "grep x" } },
+    }) |case| {
+        const segments = try pipe_segments(alloc, case[0]);
+        defer alloc.free(segments);
+        try std.testing.expectEqual(case[1].len, segments.len);
+        for (segments, case[1]) |segment, text| {
+            try std.testing.expectEqualStrings(text, segment.text);
+            var argv = try tokenize_argv(alloc, segment.text);
+            argv.deinit(alloc);
+        }
+    }
+
+    // The shell runs `printf x '>'` and `printf 'x '`.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "printf x \\>\\\n| tr x y", ">" },
+        .{ "printf x\\ | cat", "x " },
+    }) |case| {
+        const segments = try pipe_segments(alloc, case[0]);
+        defer alloc.free(segments);
+        var argv = try tokenize_argv(alloc, segments[0].text);
+        defer argv.deinit(alloc);
+        try std.testing.expectEqualStrings(case[1], argv.tokens[argv.tokens.len - 1].value);
+    }
 }
 
 test "pipe_segments rejects embedded nul and invalid utf8" {

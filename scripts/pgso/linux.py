@@ -247,7 +247,7 @@ def _readelf(toolchain: Toolchain, binary: pathlib.Path, log_path: pathlib.Path,
 _SECTION_ROW = re.compile(r"^[ \t]*\[[ \t]*\d+\][ \t]+(\S+)", re.MULTILINE)
 
 
-def section_names(sections: str) -> set[str]:
+def _section_names(sections: str) -> set[str]:
     """The whole section names in a `readelf --sections --wide` table. A row
     with no name, such as the null section in row 0, gives its type instead,
     and no type starts with `__llvm_prf_`."""
@@ -286,7 +286,7 @@ def parse_elf_layout(headers: str, notes: str, sections: str) -> dict[str, objec
         "has_dynamic": any(s["type"] == "DYNAMIC" for s in segments),
         "has_tls": any(s["type"] == "TLS" for s in segments),
         "has_notes": bool(notes.strip()),
-        "profile_sections": sorted(name for name in section_names(sections) if name.startswith("__llvm_prf_")),
+        "profile_sections": sorted(name for name in _section_names(sections) if name.startswith("__llvm_prf_")),
     }
 
 
@@ -358,7 +358,7 @@ def link_instrumented(
         "--sections",
         "--wide",
     )
-    names = section_names(sections)
+    names = _section_names(sections)
     missing = [section for section in PROFILE_SECTIONS if section not in names]
     if missing:
         raise PgsoError(f"instrumented executable lacks profile sections: {missing}")
