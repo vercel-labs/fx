@@ -11089,6 +11089,14 @@ fn processQueuedPromptLoop(
                             );
                             return;
                         }
+                        // Steering that joined is the person's new request,
+                        // so the step starts again in place, with it: a first
+                        // try with no retries of the cut-off attempt, checked
+                        // again for its size, which the steering adds to.
+                        if (post_compaction_action == .continued) {
+                            steering_joins_step = true;
+                            continue :agent_steps_loop;
+                        }
                         continue;
                     }
                 }
