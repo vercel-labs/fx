@@ -576,10 +576,12 @@ fn skipArgumentBlanks(command: []const u8, start: usize) usize {
 
 /// The part of a shell word before its first redirection, which is all the
 /// program gets of it: `-o` of `-o> out`, and nothing of `> out`, `&> out`,
-/// or `2>&1`, whose digits name a file descriptor. A `<` or `>` after a `\`
-/// or in a quote or substitution, read as `word_end` reads them, is part of
-/// the argument, and a line continuation is no byte of it, as in
-/// `2\<newline>> out`.
+/// or `2>&1`, whose digit names a file descriptor. Two or more digits, as the
+/// `10` of `10>out`, are an argument: bash and zsh read a file descriptor,
+/// but dash, `/bin/sh` on Linux, reads the word, so `nice -n 10>out rm -rf x`
+/// runs `rm` there. A `<` or `>` after a `\` or in a quote or substitution,
+/// read as `word_end` reads them, is part of the argument, and a line
+/// continuation is no byte of it, as in `2\<newline>> out`.
 fn argumentPart(word: []const u8) []const u8 {
     var i: usize = 0;
     while (i < word.len) {
@@ -588,7 +590,7 @@ fn argumentPart(word: []const u8) []const u8 {
                 i += 2;
                 continue;
             },
-            '<', '>' => return if (isJoinedDigits(word[0..i])) "" else word[0..i],
+            '<', '>' => return if (isRedirectionPrefix(word[0..i])) "" else word[0..i],
             '&' => if (lex.byteAfterContinuations(word, i + 1) == '>') return word[0..i],
             else => {},
         }
@@ -644,13 +646,14 @@ pub fn opensHereDocument(command: []const u8) bool {
     return false;
 }
 
-/// Whether `text`, with its line continuations taken out, is only digits.
-fn isJoinedDigits(text: []const u8) bool {
+/// Whether `text`, with its line continuations taken out, is empty or one
+/// digit, so a `<` or `>` right after it is only a redirection in every
+/// shell. bash and zsh also read more digits as a file descriptor, but dash
+/// reads them as a word.
+fn isRedirectionPrefix(text: []const u8) bool {
     var bytes: JoinedBytes = .{ .text = text };
-    while (bytes.next()) |ch| {
-        if (!is_ascii_digit(ch)) return false;
-    }
-    return true;
+    const first = bytes.next() orelse return true;
+    return is_ascii_digit(first) and bytes.next() == null;
 }
 
 /// The bytes of `text` with its line continuations taken out, as the shell
@@ -1365,6 +1368,28 @@ test "nice and stdbuf read the arguments they get, and a redirection is none of 
     // A `>` in quotes or after a `\` is an argument, here the value of `-n`.
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n '>' rm -rf /tmp/x"));
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n \\> rm -rf /tmp/x"));
+}
+
+test "two or more digits before a redirection are an argument, as dash reads them" {
+    // dash, /bin/sh on Linux, reads the `10` of `10>/dev/null` as a word, so
+    // nice, stdbuf, and timeout get `10` and run `rm`. bash and zsh read a
+    // file descriptor there and fail, so the tail is the command dash runs.
+    for ([_][]const u8{
+        "nice -n 10>/dev/null rm -rf /tmp/x",
+        "nice -n 10</dev/null rm -rf /tmp/x",
+        "stdbuf -o 10>/dev/null rm -rf /tmp/x",
+        "timeout 10>/dev/null rm -rf /tmp/x",
+        // The shell removes a line continuation first, so `1\<newline>0` is `10`.
+        "nice -n 1\\\n0>/dev/null rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail(command)) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // One digit is a file descriptor in every shell, so `rm` is the value of
+    // `-n`, and nice fails.
+    try std.testing.expectEqualStrings("-rf /tmp/x", analysis_command_tail("nice -n 2>/dev/null rm -rf /tmp/x"));
 }
 
 test "the tail reads the prefixes of the next line from its start" {
