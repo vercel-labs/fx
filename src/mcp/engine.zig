@@ -7,15 +7,15 @@
 //! everything from one thread; only `wake` may come from another.
 
 const std = @import("std");
-const core = @import("core/engine.zig");
-const era = @import("core/era.zig");
-const request = @import("core/request.zig");
+const core = @import("core/core.zig").engine;
+const era = @import("core/core.zig").era;
+const request = @import("core/core.zig").request;
 const server_mod = @import("server.zig");
-const tools = @import("protocol/tools.zig");
-const mrtr = @import("protocol/mrtr.zig");
-const wire = @import("protocol/wire.zig");
-const elicitation = @import("protocol/elicitation.zig");
-const elicit_core = @import("core/elicitation.zig");
+const tools = @import("protocol/protocol.zig").tools;
+const mrtr = @import("protocol/protocol.zig").mrtr;
+const wire = @import("protocol/protocol.zig").wire;
+const elicitation = @import("protocol/protocol.zig").elicitation;
+const elicit_core = @import("core/core.zig").elicitation;
 const auth_client = @import("auth/client.zig");
 const trace = @import("io/trace.zig");
 const process = @import("io/process.zig");

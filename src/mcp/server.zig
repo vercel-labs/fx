@@ -30,27 +30,27 @@
 //! `call`, `cancel`, `next` or `poll`, and `close`; `engine.zig` does.
 
 const std = @import("std");
-const era = @import("core/era.zig");
-const catalog = @import("core/catalog.zig");
-const request = @import("core/request.zig");
-const http_modern = @import("core/http_modern.zig");
-const http_legacy = @import("core/http_legacy.zig");
-const mrtr_core = @import("core/mrtr.zig");
-const mrtr = @import("protocol/mrtr.zig");
+const era = @import("core/core.zig").era;
+const catalog = @import("core/core.zig").catalog;
+const request = @import("core/core.zig").request;
+const http_modern = @import("core/core.zig").http_modern;
+const http_legacy = @import("core/core.zig").http_legacy;
+const mrtr_core = @import("core/core.zig").mrtr;
+const mrtr = @import("protocol/protocol.zig").mrtr;
 const http = @import("io/http.zig");
 const process = @import("io/process.zig");
-const stdio_conn = @import("core/stdio_conn.zig");
-const http_headers = @import("protocol/http_headers.zig");
-const tools = @import("protocol/tools.zig");
+const stdio_conn = @import("core/core.zig").stdio_conn;
+const http_headers = @import("protocol/protocol.zig").http_headers;
+const tools = @import("protocol/protocol.zig").tools;
 const trace = @import("io/trace.zig");
-const wire = @import("protocol/wire.zig");
+const wire = @import("protocol/protocol.zig").wire;
 const auth_client = @import("auth/client.zig");
 const oauth = @import("auth/oauth.zig");
-const elicitation = @import("protocol/elicitation.zig");
-const elicit_core = @import("core/elicitation.zig");
-const auth_core = @import("core/auth.zig");
-const subscription = @import("core/subscription.zig");
-const subscriptions = @import("protocol/subscriptions.zig");
+const elicitation = @import("protocol/protocol.zig").elicitation;
+const elicit_core = @import("core/core.zig").elicitation;
+const auth_core = @import("core/core.zig").auth;
+const subscription = @import("core/core.zig").subscription;
+const subscriptions = @import("protocol/protocol.zig").subscriptions;
 
 /// Bytes of a line an excerpt keeps, before "...".
 const excerpt_max = 80;

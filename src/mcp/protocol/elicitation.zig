@@ -11,7 +11,7 @@ const std = @import("std");
 const wire = @import("wire.zig");
 const mrtr = @import("mrtr.zig");
 const elicitation_url = @import("elicitation_url.zig");
-const core = @import("../core/elicitation.zig");
+const core = @import("../core/core.zig").elicitation;
 
 pub const Mode = core.Mode;
 pub const Action = core.Action;

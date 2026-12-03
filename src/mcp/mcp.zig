@@ -6,19 +6,19 @@
 const std = @import("std");
 
 /// JSON-RPC message decoding and encoding.
-pub const wire = @import("protocol/wire.zig");
+pub const wire = @import("protocol/protocol.zig").wire;
 
 /// Tool list pages, the per-server tool store, and tool calls.
-pub const tools = @import("protocol/tools.zig");
+pub const tools = @import("protocol/protocol.zig").tools;
 
 /// Multi round-trip requests: input_required rounds and retries.
-pub const mrtr = @import("protocol/mrtr.zig");
+pub const mrtr = @import("protocol/protocol.zig").mrtr;
 
 /// Subscriptions: the listen request and what comes back on it.
-pub const subscriptions = @import("protocol/subscriptions.zig");
-pub const elicitation = @import("protocol/elicitation.zig");
+pub const subscriptions = @import("protocol/protocol.zig").subscriptions;
+pub const elicitation = @import("protocol/protocol.zig").elicitation;
 /// The one rule for the URL of an elicitation, which the host shares (`protocol/elicitation_url.zig`).
-pub const elicitation_url = @import("protocol/elicitation_url.zig");
+pub const elicitation_url = @import("protocol/protocol.zig").elicitation_url;
 
 /// OAuth: discovery and the authorization code flow (pure), and the
 /// client `server` uses for one HTTP server.
@@ -29,7 +29,7 @@ pub const auth = struct {
 };
 
 /// Streamable HTTP request headers and x-mcp-header checks.
-pub const http_headers = @import("protocol/http_headers.zig");
+pub const http_headers = @import("protocol/protocol.zig").http_headers;
 
 /// Runs one stdio server process.
 pub const stdio = @import("io/process.zig");
@@ -57,17 +57,17 @@ pub const trace = @import("io/trace.zig");
 /// Pure protocol machines, one per unit. Public so the dev labs and the
 /// Bun driver can exercise them directly; fx itself uses the engine API.
 pub const core = struct {
-    pub const request = @import("core/request.zig");
-    pub const stdio_conn = @import("core/stdio_conn.zig");
-    pub const era = @import("core/era.zig");
-    pub const catalog = @import("core/catalog.zig");
-    pub const http_modern = @import("core/http_modern.zig");
-    pub const http_legacy = @import("core/http_legacy.zig");
-    pub const mrtr = @import("core/mrtr.zig");
-    pub const auth = @import("core/auth.zig");
-    pub const subscription = @import("core/subscription.zig");
-    pub const elicitation = @import("core/elicitation.zig");
-    pub const engine = @import("core/engine.zig");
+    pub const request = @import("core/core.zig").request;
+    pub const stdio_conn = @import("core/core.zig").stdio_conn;
+    pub const era = @import("core/core.zig").era;
+    pub const catalog = @import("core/core.zig").catalog;
+    pub const http_modern = @import("core/core.zig").http_modern;
+    pub const http_legacy = @import("core/core.zig").http_legacy;
+    pub const mrtr = @import("core/core.zig").mrtr;
+    pub const auth = @import("core/core.zig").auth;
+    pub const subscription = @import("core/core.zig").subscription;
+    pub const elicitation = @import("core/core.zig").elicitation;
+    pub const engine = @import("core/core.zig").engine;
 };
 
 test {
@@ -83,7 +83,7 @@ test {
     _ = auth.oauth;
     _ = auth.client;
     _ = http_headers;
-    _ = @import("protocol/sse.zig");
+    _ = @import("protocol/protocol.zig").sse;
     _ = trace;
     _ = stdio;
     _ = http;

@@ -5,10 +5,10 @@
 //! and scope sets as the bits `core/auth.zig` keeps.
 
 const std = @import("std");
-const wire = @import("../protocol/wire.zig");
-const http_headers = @import("../protocol/http_headers.zig");
+const wire = @import("../protocol/protocol.zig").wire;
+const http_headers = @import("../protocol/protocol.zig").http_headers;
 const discovery = @import("discovery.zig");
-const core = @import("../core/auth.zig");
+const core = @import("../core/core.zig").auth;
 
 const Allocator = std.mem.Allocator;
 const b64 = std.base64.url_safe_no_pad.Encoder;

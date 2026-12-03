@@ -4,10 +4,10 @@ const capability_retrieval = @import("capability_retrieval.zig");
 const types = @import("../shared/types.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const context_limits = @import("../config/context_limits.zig");
-const elicitation = @import("../mcp/elicitation.zig");
-const mrtr = @import("../mcp/mrtr.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
-const access_policy = @import("../mcp/access_policy.zig");
+const elicitation = @import("../mcp/mcp.zig").elicitation;
+const mrtr = @import("../mcp/mcp.zig").mrtr;
+const mcp_contract = @import("../mcp/mcp.zig").mcp_contract;
+const access_policy = @import("../mcp/mcp.zig").access_policy;
 
 const Allocator = std.mem.Allocator;
 

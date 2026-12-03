@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const wire = @import("wire.zig");
-const core = @import("../core/subscription.zig");
+const core = @import("../core/core.zig").subscription;
 
 const id_key = "io.modelcontextprotocol/subscriptionId";
 /// The filter's list-changed fields, in `core.Kind` order.

@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const trace = @import("../io/trace.zig");
-const wire = @import("../protocol/wire.zig");
+const wire = @import("../protocol/protocol.zig").wire;
 
 pub const max_preferred = 8;
 

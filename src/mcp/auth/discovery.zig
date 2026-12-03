@@ -5,8 +5,8 @@
 //! checks.
 
 const std = @import("std");
-const elicitation_url = @import("../protocol/elicitation_url.zig");
-const wire = @import("../protocol/wire.zig");
+const elicitation_url = @import("../protocol/protocol.zig").elicitation_url;
+const wire = @import("../protocol/protocol.zig").wire;
 
 const Allocator = std.mem.Allocator;
 

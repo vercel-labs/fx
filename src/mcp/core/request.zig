@@ -26,7 +26,7 @@
 
 const std = @import("std");
 const trace = @import("../io/trace.zig");
-const wire = @import("../protocol/wire.zig");
+const wire = @import("../protocol/protocol.zig").wire;
 
 /// Request ids are allocated from 1 and never reused on a connection.
 /// A request's progress token equals its id, which keeps tokens unique among

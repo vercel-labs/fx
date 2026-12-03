@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
-const project_config = @import("../mcp/project_config.zig");
+const project_config = @import("../mcp/mcp.zig").project_config;
 const json_depth = @import("../shared/json_depth.zig");
 
 const Allocator = std.mem.Allocator;
@@ -808,7 +808,7 @@ fn writeTempFile(tmp: *testing.TmpDir, sub_path: []const u8, text: []const u8) !
 /// as loaded: the loader says why in a note, and `add` saves such a server.
 fn runtimeLoads(a: Allocator, file: File, text: []const u8, name: []const u8) !bool {
     const builtin_mcp = @import("../../builtins/mcp.zig");
-    const workspace_config = @import("../mcp/workspace_config.zig");
+    const workspace_config = @import("../mcp/mcp.zig").workspace_config;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(a, tmp.dir, ".");
