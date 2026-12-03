@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -355,7 +356,7 @@ fn writeJoinedLeadingSystem(alloc: std.mem.Allocator, writer: *std.Io.Writer, me
     const joined = try std.mem.join(alloc, "\n\n", parts.items);
     defer alloc.free(joined);
     try writer.writeAll("{\"role\":\"system\",\"content\":");
-    try std.json.Stringify.value(joined, .{}, writer);
+    try text_utils.writeJsonCompact(joined, writer);
     try writer.writeByte('}');
     return end;
 }
@@ -434,7 +435,7 @@ fn buildGatewayRequestBodyValidated(
     try out.writer.writeAll("],\"tools\":");
     try out.writer.writeAll(tools_json);
     try out.writer.writeAll(",\"toolChoice\":{\"type\":");
-    try std.json.Stringify.value(tool_choice, .{}, &out.writer);
+    try text_utils.writeJsonCompact(tool_choice, &out.writer);
     try out.writer.writeByte('}');
 
     if (response_format) |format| {
@@ -447,7 +448,7 @@ fn buildGatewayRequestBodyValidated(
 
     if (options.reasoning) |*reasoning| {
         try out.writer.writeAll(",\"reasoning\":");
-        try std.json.Stringify.value(reasoning.label(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(reasoning.label(), &out.writer);
     }
     try writeProviderOptions(&out.writer, options);
 
@@ -461,7 +462,7 @@ fn buildGatewayRequestBodyValidated(
 /// turn's own message. Two are never adjacent: each precedes a user message.
 fn writeEffortUpdate(writer: *std.Io.Writer, effort: *const types.ReasoningEffort) !void {
     try writer.writeAll("{\"role\":\"system\",\"content\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEffortUpdate\":");
-    try std.json.Stringify.value(effort.label(), .{}, writer);
+    try text_utils.writeJsonCompact(effort.label(), writer);
     try writer.writeAll("}}}");
 }
 
@@ -478,7 +479,7 @@ pub fn withRequestUserAgent(
     errdefer out.deinit();
     try out.writer.writeAll(body[0 .. body.len - 1]);
     try out.writer.writeAll(",\"headers\":{\"user-agent\":");
-    try std.json.Stringify.value(user_agent, .{}, &out.writer);
+    try text_utils.writeJsonCompact(user_agent, &out.writer);
     try out.writer.writeAll("}}");
     return try out.toOwnedSlice();
 }
@@ -492,11 +493,11 @@ fn writeStructuredResponseFormat(
     if (format.schema != .object) return error.InvalidStructuredResponseSchema;
 
     try writer.writeAll(",\"responseFormat\":{\"type\":\"json\",\"name\":");
-    try std.json.Stringify.value(format.name, .{}, writer);
+    try text_utils.writeJsonCompact(format.name, writer);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(format.description, .{}, writer);
+    try text_utils.writeJsonCompact(format.description, writer);
     try writer.writeAll(",\"schema\":");
-    try std.json.Stringify.value(format.schema, .{}, writer);
+    try text_utils.writeJsonCompact(format.schema, writer);
     try writer.writeByte('}');
 }
 
@@ -564,7 +565,7 @@ pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.
             try writer.writeAll(if (options.provider_strict) "\"only\":[" else "\"order\":[");
             for (options.provider_order, 0..) |slug, index| {
                 if (index > 0) try writer.writeByte(',');
-                try std.json.Stringify.value(slug, .{}, writer);
+                try text_utils.writeJsonCompact(slug, writer);
             }
             try writer.writeByte(']');
         }
@@ -825,7 +826,7 @@ fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMe
     }
     if (!has_images) return;
     try writer.writeAll(",{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.Stringify.value(tool_image_followup_text, .{}, writer);
+    try text_utils.writeJsonCompact(tool_image_followup_text, writer);
     try writer.writeByte('}');
     for (results) |result| {
         // Mirror the tool-result gate: images from permission-denied results
@@ -836,9 +837,9 @@ fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMe
         for (memory.tool_images) |image| {
             if (budget) |active| try active.check();
             try writer.writeAll(",{\"type\":\"file\",\"mediaType\":");
-            try std.json.Stringify.value(image.mime_type, .{}, writer);
+            try text_utils.writeJsonCompact(image.mime_type, writer);
             try writer.writeAll(",\"data\":{\"type\":\"data\",\"data\":");
-            try std.json.Stringify.value(image.data, .{}, writer);
+            try text_utils.writeJsonCompact(image.data, writer);
             try writer.writeAll("}}");
         }
     }
@@ -847,9 +848,9 @@ fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMe
 
 fn write_tool_result_part(scratch_alloc: std.mem.Allocator, writer: *std.Io.Writer, message: ChatMessage, ids: *const tool_call_ids.Projection) !void {
     try writer.writeAll("{\"type\":\"tool-result\",\"toolCallId\":");
-    try std.json.Stringify.value(ids.resolve(message.tool_call_id orelse ""), .{}, writer);
+    try text_utils.writeJsonCompact(ids.resolve(message.tool_call_id orelse ""), writer);
     try writer.writeAll(",\"toolName\":");
-    try std.json.Stringify.value(message.tool_name orelse "unknown", .{}, writer);
+    try text_utils.writeJsonCompact(message.tool_name orelse "unknown", writer);
     const content = message.content orelse "";
     const failed = if (message.tool_result_status) |status|
         status == .failure
@@ -866,7 +867,7 @@ fn write_tool_result_part(scratch_alloc: std.mem.Allocator, writer: *std.Io.Writ
         const text = if (failed) try scratch_alloc.print("Tool error: {s}", .{content}) else content;
         defer if (failed) scratch_alloc.free(text);
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try std.json.Stringify.value(text, .{}, writer);
+        try text_utils.writeJsonCompact(text, writer);
         try writer.writeAll("}]}}");
         return;
     }
@@ -877,7 +878,7 @@ fn write_tool_result_part(scratch_alloc: std.mem.Allocator, writer: *std.Io.Writ
     } else {
         try writer.writeAll(",\"output\":{\"type\":\"text\",\"value\":");
     }
-    try std.json.Stringify.value(content, .{}, writer);
+    try text_utils.writeJsonCompact(content, writer);
     try writer.writeAll("}}");
 }
 
@@ -891,7 +892,7 @@ fn writeChatMessageJsonInner(
     cache_markers: model_capabilities.CacheMarkers,
 ) !void {
     try writer.writeAll("{\"role\":");
-    try std.json.Stringify.value(roleName(message.role), .{}, writer);
+    try text_utils.writeJsonCompact(roleName(message.role), writer);
 
     if (message.role == .assistant) if (message.provider_replay) |replay| {
         try writeReplayContent(scratch_alloc, writer, message, replay, ids, budget);
@@ -903,7 +904,7 @@ fn writeChatMessageJsonInner(
         .system => {
             try writer.writeAll(",\"content\":");
             if (message.content) |content| {
-                try std.json.Stringify.value(content, .{}, writer);
+                try text_utils.writeJsonCompact(content, writer);
             } else {
                 try writer.writeAll("\"\"");
             }
@@ -920,7 +921,7 @@ fn writeChatMessageJsonInner(
             if (message.content) |content| {
                 if (content.len > 0) {
                     try writer.writeAll("{\"type\":\"text\",\"text\":");
-                    try std.json.Stringify.value(content, .{}, writer);
+                    try text_utils.writeJsonCompact(content, writer);
                     try writer.writeByte('}');
                     wrote_part = true;
                 }
@@ -965,7 +966,7 @@ fn writeChatMessageJsonInner(
             if (message.content) |content| {
                 if (content.len > 0) {
                     try writer.writeAll("{\"type\":\"text\",\"text\":");
-                    try std.json.Stringify.value(content, .{}, writer);
+                    try text_utils.writeJsonCompact(content, writer);
                     try writer.writeByte('}');
                     wrote_part = true;
                 }
@@ -989,9 +990,9 @@ fn writeChatMessageJsonInner(
 
 fn writeToolCallPart(writer: *std.Io.Writer, call: ToolCall, metadata: ?std.json.Value, ids: *const tool_call_ids.Projection) !void {
     try writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":");
-    try std.json.Stringify.value(ids.resolve(call.id), .{}, writer);
+    try text_utils.writeJsonCompact(ids.resolve(call.id), writer);
     try writer.writeAll(",\"toolName\":");
-    try std.json.Stringify.value(call.name, .{}, writer);
+    try text_utils.writeJsonCompact(call.name, writer);
     try writer.writeAll(",\"input\":");
     try writer.writeAll(call.arguments_json);
     try writeReplayMetadata(writer, metadata);
@@ -1003,7 +1004,7 @@ fn writeReplayMetadata(writer: *std.Io.Writer, metadata: ?std.json.Value) !void 
     if (value != .object) return error.InvalidProviderState;
     for (value.object.values()) |options| if (options != .object) return error.InvalidProviderState;
     try writer.writeAll(",\"providerOptions\":");
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
 /// Borrows unchanged replay, otherwise uses the caller's request arena. Selects
@@ -1043,7 +1044,7 @@ pub fn selectReplayParts(
     if (selected.items.len == parsed.value.array.items.len) return source;
     var out: std.Io.Writer.Allocating = .init(arena);
     errdefer out.deinit();
-    try std.json.Stringify.value(selected.items, .{}, &out.writer);
+    try text_utils.writeJsonCompact(selected.items, &out.writer);
     return .{ .source = source.source, .parts_json = try out.toOwnedSlice() };
 }
 
@@ -1124,6 +1125,10 @@ test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
             "\xff{",
         }) ++ @import("fuzz_corpus").provider_compaction_block.*),
     });
+}
+
+test "every saved input of the provider_compaction_block fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_compaction_block);
 }
 
 /// A reply fx takes for a block goes back to its provider as that block,
@@ -1225,7 +1230,7 @@ fn writeReplayContent(
             const text_value = part.object.get("text") orelse return error.InvalidProviderState;
             if (text_value != .string) return error.InvalidProviderState;
             try writer.writeAll("{\"type\":\"reasoning\",\"text\":");
-            try std.json.Stringify.value(text_value.string, .{}, writer);
+            try text_utils.writeJsonCompact(text_value.string, writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "text")) {
@@ -1238,7 +1243,7 @@ fn writeReplayContent(
             if (offset != text_end and !separatesReplayText(content, text_end, offset)) return error.InvalidProviderState;
             text_end = offset + length;
             try writer.writeAll("{\"type\":\"text\",\"text\":");
-            try std.json.Stringify.value(content[offset..text_end], .{}, writer);
+            try text_utils.writeJsonCompact(content[offset..text_end], writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "custom")) {
@@ -1247,7 +1252,7 @@ fn writeReplayContent(
             const custom_kind = part.object.get("kind") orelse return error.InvalidProviderState;
             if (custom_kind != .string or metadata == null) return error.InvalidProviderState;
             try writer.writeAll("{\"type\":\"custom\",\"kind\":");
-            try std.json.Stringify.value(custom_kind.string, .{}, writer);
+            try text_utils.writeJsonCompact(custom_kind.string, writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "tool-call")) {
@@ -1263,7 +1268,7 @@ fn writeReplayContent(
     if (text_end < content.len) {
         if (wrote_part) try writer.writeByte(',');
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try std.json.Stringify.value(content[text_end..], .{}, writer);
+        try text_utils.writeJsonCompact(content[text_end..], writer);
         try writer.writeByte('}');
         wrote_part = true;
     }

@@ -94,6 +94,10 @@ test "command output text is valid UTF-8 and matches the whole output however it
     });
 }
 
+test "every saved input of the acp_command_output_utf8 fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_command_output_utf8);
+}
+
 fn fuzzCommandOutputText(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     var buffer: [256]u8 = undefined;

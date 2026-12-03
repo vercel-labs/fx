@@ -20,6 +20,7 @@ pub const UserHooksRuntime = if (host_target.is_wasm) opaque {} else hooks_host.
 pub const LifecycleContext = struct {
     view: hooks.RuntimeView,
     scope: hooks.Scope,
+    /// Must be the same allocator that frees the `Agent` (owns the kept toolbox menu), never a per-turn arena.
     outcome_allocator: Allocator,
     /// The user's hooks runtime, or null when this surface runs none.
     user_hooks: ?*UserHooksRuntime = null,

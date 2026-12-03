@@ -92,6 +92,15 @@ pub const State = struct {
     questions: [max_questions]?Question = @splat(null),
     next_call: u32 = 1,
 
+    /// Initializes `state` in place without materializing a 90 KiB struct literal.
+    pub fn init(state: *State) void {
+        for (&state.clients) |*slot| slot.* = null;
+        for (&state.slots) |*slot| slot.* = null;
+        for (&state.calls) |*slot| slot.* = null;
+        for (&state.questions) |*slot| slot.* = null;
+        state.next_call = 1;
+    }
+
     pub fn clientOf(state: *const State, id: ClientId) ?*const Client {
         const index = @backingInt(id);
         if (index == 0 or index > max_clients) return null;
@@ -213,6 +222,10 @@ pub const Effect = union(enum) {
 pub const Output = struct {
     buffer: [max_effects]Effect = undefined,
     len: usize = 0,
+
+    pub fn reset(out: *Output) void {
+        out.len = 0;
+    }
 
     pub fn effects(out: *const Output) []const Effect {
         return out.buffer[0..out.len];

@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isRunning } from "./process-alive";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
@@ -13,7 +12,7 @@ import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, st
 
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 
-let cleanup: string | null = null;
+const cleanupRoots: string[] = [];
 let gateway: ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway> | null = null;
 let tui: TmuxSession | null = null;
 
@@ -22,13 +21,13 @@ afterEach(async () => {
   tui = null;
   gateway?.stop();
   gateway = null;
-  if (cleanup) rmSync(cleanup, { recursive: true, force: true });
-  cleanup = null;
+  for (const dir of cleanupRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 function createRoot(profile?: unknown, project?: unknown) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mcp-verbs-")));
-  cleanup = root;
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-verbs-")));
+  cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
@@ -330,6 +329,31 @@ describe("fx mcp", () => {
     });
     const shown = JSON.parse((await mcp(dropped, "show", "fixture", "--json")).stdout);
     expect(shown).toMatchObject({ status: "ready", tools_error: null, tools: [] });
+  }, 30_000);
+
+  test("show prints a tool's description as its first line, with the ASCII whitespace around it dropped, in text and in --json", async () => {
+    const reply =
+      '"result":{"resultType":"complete","tools":[' +
+      '{"name":"vt_only","description":"\\u000b","inputSchema":{"type":"object"}},' +
+      '{"name":"ff_first_line","description":"\\u000c\\nMore.","inputSchema":{"type":"object"}},' +
+      '{"name":"wrapped","description":" \\u000bReads a file.\\u000c","inputSchema":{"type":"object"}}]}';
+    const root = createRoot({ mcpServers: { fixture: fixtureServer({ env: { FX_MCP_LIST_REPLY: reply } }) } });
+    const text = await mcp(root, "show", "fixture");
+    expect(text.stderr).toBe("");
+    expect(text.code).toBe(0);
+    const lines = text.stdout.split("\n");
+    // A tool with no description line ends at its name: no padding follows it.
+    expect(lines).toContain("    vt_only");
+    expect(lines).toContain("    ff_first_line");
+    // `ff_first_line` is the widest name at 13 columns, so `wrapped` is padded to that column before its description.
+    expect(lines).toContain(`    wrapped${" ".repeat(8)}Reads a file.`);
+
+    const json = await mcp(root, "show", "fixture", "--json");
+    expect(json.code).toBe(0);
+    const shown = JSON.parse(json.stdout);
+    expect(shown.tools).toContainEqual({ name: "vt_only", description: "" });
+    expect(shown.tools).toContainEqual({ name: "ff_first_line", description: "" });
+    expect(shown.tools).toContainEqual({ name: "wrapped", description: "Reads a file." });
   }, 30_000);
 
   // What fx leaves out of a list is told beside the status, not only traced: how many, and the one reason they share.
@@ -1310,8 +1334,7 @@ describe("/mcp in the shell", () => {
       tui = null;
       gateway.stop();
       gateway = null;
-      rmSync(cleanup!, { recursive: true, force: true });
-      cleanup = null;
+      for (const dir of cleanupRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
     }
   }, 60_000);
 
@@ -1777,16 +1800,7 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   const fixFor = (key: string, real: string) =>
     `the key "${key}" looks like a misspelling of "${real}", so fx doesn't read it. Move its servers into "${real}", then delete "${key}", and run the command again`;
 
-  // createRoot keeps one folder to clean; a test with several roots would leak the earlier ones.
-  const earlier: string[] = [];
-  const fresh = (profile?: unknown, project?: unknown) => {
-    if (cleanup) earlier.push(cleanup);
-    cleanup = null;
-    return createRoot(profile, project);
-  };
-  afterEach(() => {
-    for (const dir of earlier.splice(0)) rmSync(dir, { recursive: true, force: true });
-  });
+  const fresh = createRoot;
 
   const bytesOf = (path: string): string | null => (existsSync(path) ? readFileSync(path, "utf8") : null);
   const loaded = async (root: Root) => {

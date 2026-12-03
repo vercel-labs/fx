@@ -31,6 +31,7 @@ import { parseBehavior, type State } from "./behavior";
 
 const helpers = await targetHelpers();
 const chat = await targetModule("fixtures/chat-completions.ts");
+const { parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 const SPECS = join(TLA_ROOT, "compaction");
 const PROMPT = "CANCEL_DRIVER_PROMPT continue";
 const LONG_REPLY = "alpha beta gamma ".repeat(14_000);
@@ -149,10 +150,10 @@ async function until(check: () => boolean, ms: number): Promise<boolean> {
 /// that a transport ends before it connects reaches nothing, but the log
 /// still records the turn's call, so a turn call past the `before` requests
 /// the turn sent before its compaction counts as sent too.
-function observe(home: string, id: string, reached: boolean, before: number, copy: string): End {
+function observe(home: string, id: string, reached: boolean, before: number, copy: string, killed: boolean): End {
   const text = readFileSync(join(home, ".fx", "sessions", "v2", id, "log.jsonl"), "utf8");
   writeFileSync(copy, text);
-  const lines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines: any[] = (killed ? parseCompleteJsonlLines : parseEndedJsonlLines)(text);
   const promptAt = lines.findIndex((line) => line.kind === "item" && JSON.stringify(line).includes(PROMPT));
   const after = promptAt < 0 ? [] : lines.slice(promptAt);
   const turnCalls = after.filter((line) => line.kind === "item" && line.type === "model_call" && line.data?.purpose === "turn").length;
@@ -250,7 +251,7 @@ async function drive(file: string, out: string): Promise<{ status: "pass" | "fai
     }
     await turn.exited;
     if (seen.followup > 0 !== steps.followUp && steps.stop?.at !== "notes") reasons.push(`follow-ups: ${seen.followup}, the behavior asks ${steps.followUp ? "one" : "none"}`);
-    const observed = observe(route.home, id, seen.sent > 0, turnRequests, join(root, "log.jsonl"));
+    const observed = observe(route.home, id, seen.sent > 0, turnRequests, join(root, "log.jsonl"), steps.stop?.signal === "SIGKILL");
     writeFileSync(join(root, "observed.json"), JSON.stringify({ plan: steps, observed, seen, turnRequests }, null, 1));
     if (JSON.stringify(observed) !== JSON.stringify(steps.end)) reasons.push(`log ${JSON.stringify(observed)}, the model ends ${JSON.stringify(steps.end)}`);
     // Binary to spec: the model must reach the end state fx left.

@@ -118,6 +118,9 @@ pub const Request = struct {
     /// the previous compaction is not folded away. The provider's own block
     /// stands for the turns; this text is what any other model reads.
     notes: bool = true,
+    /// The name of a call to fx's toolbox tool, or null where there is none
+    /// (`compactor.Request.toolbox_name`).
+    toolbox_name: ?[]const u8 = null,
 };
 
 /// What the model is asked. A `Model` sends it as one system message and one
@@ -635,7 +638,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     for (entries[earlier.entries.len..], written.entries) |*slot, entry| slot.* = .{ .id = try kept.dupe(u8, entry.id), .text = try kept.dupe(u8, entry.text) };
     const compacted: Compacted = .{
         .entries = entries,
-        .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns)),
+        .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns), request.toolbox_name),
         .earlier = if (fold) |folded| try kept.dupe(u8, foldSummary(folded, written)) else earlier.earlier,
         .ledger_count = earlier.ledger_count,
         .highest = checkpoint.highestIds(.{ .entries = entries, .highest = earlier.highest }),
@@ -1301,6 +1304,20 @@ const View = struct {
     added: []const checkpoint.Entry = &.{},
     /// The follow-up it asks, in place of the first request.
     follow_up: ?FollowUp = null,
+
+    /// The previous compaction that `plan` folds, when this request shows
+    /// it to summarize: the first request does, and a follow-up only when it
+    /// asks for that summary. Otherwise the entries so far stand in for it.
+    fn shownFold(view: View, plan: Plan) ?Fold {
+        const folded = plan.fold orelse return null;
+        const asked = view.follow_up orelse return folded;
+        return if (asked.fold > 0) folded else null;
+    }
+
+    fn showsTurn(view: View, index: usize) bool {
+        const shown = view.shown orelse return true;
+        return shown[index];
+    }
 };
 
 /// What a follow-up asks for: the complete turns `missing`, and with a
@@ -1349,9 +1366,9 @@ fn fittingTranscript(alloc: Allocator, out: Allocator, plan: Plan, view: View, s
             return out.dupe(u8, text);
         }
         if (clip > 0) {
-            clip = shorterClip(clip, longestText(plan));
+            clip = shorterClip(clip, longestText(plan, view));
         } else {
-            earlier_clip = shorterClip(earlier_clip, longestEarlierText(plan));
+            earlier_clip = shorterClip(earlier_clip, longestEarlierText(plan, view));
         }
     }
 }
@@ -1362,22 +1379,31 @@ fn shorterClip(clip: usize, longest: usize) usize {
     return if (next < min_clip_bytes) 0 else next;
 }
 
-/// Clipping what the previous compaction kept comes last; it stays whole in
-/// the checkpoint either way.
-fn longestEarlierText(plan: Plan) usize {
-    var longest = plan.earlier.earlier.len;
-    if (plan.fold) |folded| longest = @max(longest, folded.text.len);
-    for (plan.earlier.entries) |entry| longest = @max(longest, entry.text.len);
-    if (plan.turns.len > 0) if (plan.turns[0].continued) |part| {
+/// The longest text that `renderTranscript` clips to `earlier_clip`, of
+/// those `view` shows. Clipping what the previous compaction kept and the
+/// entries so far comes last; they stay whole in the checkpoint either way.
+fn longestEarlierText(plan: Plan, view: View) usize {
+    var longest: usize = 0;
+    if (view.shownFold(plan)) |folded| {
+        longest = folded.text.len;
+    } else {
+        longest = plan.earlier.earlier.len;
+        for (plan.earlier.entries) |entry| longest = @max(longest, entry.text.len);
+    }
+    for (view.added) |entry| longest = @max(longest, entry.text.len);
+    if (plan.turns.len > 0 and view.showsTurn(0)) if (plan.turns[0].continued) |part| {
         for (part.users) |user| longest = @max(longest, user.len);
         longest = @max(longest, part.work.len);
     };
     return longest;
 }
 
-fn longestText(plan: Plan) usize {
+/// The longest text of the turns `view` shows, which `renderTranscript`
+/// clips to `clip`.
+fn longestText(plan: Plan, view: View) usize {
     var longest: usize = 0;
-    for (plan.turns) |turn| {
+    for (plan.turns, 0..) |turn, index| {
+        if (!view.showsTurn(index)) continue;
         longest = @max(longest, turn.source.user.len);
         for (turn.source.items) |item| longest = @max(longest, switch (item) {
             .user, .assistant, .note => |text| text.len,
@@ -1493,7 +1519,7 @@ fn clippedTurn(alloc: Allocator, saved: bool, turn: checkpoint.Turn, clip: usize
 fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earlier_clip: usize) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;
     const earlier = plan.earlier;
-    if (plan.fold) |folded| {
+    if (view.shownFold(plan)) |folded| {
         // It holds the entries so far and the summary before it.
         try text.print(alloc, "[The earlier compacted conversation, to summarize; it is saved whole as L{d}]\n{s}\n\n", .{ folded.ledger, try clipped(alloc, folded.text, earlier_clip, "") });
         try writeEntries(alloc, &text, "[Rules, facts, decisions and status your notes added]\n", &.{view.added}, earlier_clip);
@@ -1503,10 +1529,10 @@ fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earli
     }
     var left_out: usize = 0;
     for (plan.turns, 0..) |turn, index| {
-        if (view.shown) |shown| if (!shown[index]) {
+        if (!view.showsTurn(index)) {
             left_out += 1;
             continue;
-        };
+        }
         try writeLeftOut(alloc, &text, left_out);
         left_out = 0;
         const turn_id = if (plan.saved and turn.number > 0) try alloc.print("M{d}", .{turn.number}) else "";
@@ -1951,6 +1977,152 @@ const notes_without_turn_15 = notes: {
         text = text ++ std.fmt.comptimePrint("Turn {d}\nIn between: Ran make.\nT{d}: build {d}\n\n", .{ n, n, n });
     }
     break :notes text ++ "Facts:\nF1 (T3): the third build passed";
+};
+
+test "a follow-up for only the skipped turns of a folding compaction leaves the folded compaction out" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const later = [_]Turn{ workedTurn("third", "call-3", "three"), workedTurn("fourth", "call-4", "four") };
+    var model = FakeModel{ .replies = &.{
+        sample_notes ++ "\n\nRules:\nR1 (M1): \"It fails on main\"",
+        "Turn 4\nIn between: Ran make again.\nT3: fourth build\n\nEarlier:\nFOLDED_SUMMARY",
+        "Turn 3\nIn between: Ran make.\nT2: third build",
+    } };
+    defer model.deinit();
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = &sample }, model.model(), store.store());
+    defer first.deinit();
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &later }, model.model(), store.store());
+    defer second.deinit();
+
+    // The first reply wrote the summary of the folded compaction and left
+    // out turn 3, so the follow-up asks for turn 3 only. The compaction it
+    // folded, saved whole as L1, is not sent again; the entries in force are.
+    try testing.expectEqual(@as(usize, 3), model.calls);
+    const follow_up = model.seen_user.items;
+    try testing.expect(std.mem.find(u8, follow_up, "[The earlier compacted conversation") == null);
+    try testing.expect(std.mem.find(u8, follow_up, "Fix the build.") == null);
+    try testing.expect(std.mem.startsWith(u8, follow_up, "[Rules, facts, decisions and status so far]\nR1 (M1): \"It fails on main\"\n\n[Turn 3]\n[User]\nthird\n"));
+    try testing.expectEqualStrings("FOLDED_SUMMARY", second.compacted.earlier);
+    try testing.expectEqualStrings("Ran make.", second.compacted.turns[0].work);
+}
+
+test "a follow-up over its room clips the entries the first notes added, keeping their IDs and ends" {
+    const big_fact = "F1 (T1): the first build printed " ++ text_utils.repeat("detail ", 12_000) ++ "END_OF_F1";
+    const turns = [_]Turn{ workedTurn("first", "call-1", "one"), workedTurn("second", "call-2", "two") };
+    var model = FakeModel{ .replies = &.{
+        "Turn 2\nIn between: Ran make again.\nT2: second build\n\nFacts:\n" ++ big_fact,
+        "Turn 1\nIn between: Ran make.\nT1: first build",
+    } };
+    defer model.deinit();
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns, .max_prompt_tokens = 9_000 }, model.model(), null);
+    defer result.deinit();
+
+    // The fact the first reply added does not fit the follow-up whole, so
+    // its middle is left out; its ID and both ends stay.
+    try testing.expectEqual(@as(usize, 2), model.calls);
+    const follow_up = model.seen_user.items;
+    try testing.expect(std.mem.startsWith(u8, follow_up, "[Rules, facts, decisions and status so far]\nF1 (T1): the first build printed detail "));
+    try testing.expect(std.mem.find(u8, follow_up, " bytes left out here]\n") != null);
+    try testing.expect(std.mem.find(u8, follow_up, "END_OF_F1\n") != null);
+    try testing.expect(model.sizes.items[1] <= 9_000);
+    try testing.expectEqualStrings("Ran make.", result.compacted.turns[0].work);
+}
+
+/// The follow-up `compact` sends for `turns` after `earlier` when the first
+/// reply is `first` and the follow-up's is `again`, in a room `short_by`
+/// tokens smaller than the whole follow-up, which a first run with no limit
+/// measures. The entries `first` adds make the follow-up larger than the
+/// first request, so that one still fits the room whole. The caller frees it
+/// with `testing.allocator`.
+fn followUpShortOfRoom(earlier: ?Compacted, turns: []const Turn, first: []const u8, again: []const u8, short_by: usize) ![]u8 {
+    const replies = [_][]const u8{ first, again };
+    var whole = FakeModel{ .replies = &replies };
+    defer whole.deinit();
+    var measured = try compact(testing.allocator, .{ .model = "m", .earlier = earlier, .turns = turns }, whole.model(), null);
+    measured.deinit();
+    try testing.expectEqual(@as(usize, 2), whole.calls);
+    try testing.expect(whole.sizes.items[1] > whole.sizes.items[0] + short_by);
+    var tight = FakeModel{ .replies = &replies };
+    defer tight.deinit();
+    var result = try compact(testing.allocator, .{ .model = "m", .earlier = earlier, .turns = turns, .max_prompt_tokens = whole.sizes.items[1] - short_by }, tight.model(), null);
+    result.deinit();
+    try testing.expectEqual(@as(usize, 2), tight.calls);
+    return testing.allocator.dupe(u8, tight.seen_user.items);
+}
+
+/// Notes for turns `first` to `last`, each with its one tool call, numbered
+/// `tool_offset` below the turn.
+fn notesForTurns(comptime first: usize, comptime last: usize, comptime tool_offset: usize) []const u8 {
+    comptime var text: []const u8 = "";
+    inline for (first..last + 1) |n| text = text ++ std.fmt.comptimePrint("Turn {d}\nIn between: Ran make.\nT{d}: build {d}\n\n", .{ n, n - tool_offset, n - tool_offset });
+    return text;
+}
+
+test "a follow-up over its room clips the turns it shows by their own length, not by a longer turn it leaves out" {
+    const shown_output = text_utils.repeat("data ", 1_600);
+    const turns = [_]Turn{
+        workedTurn("first", "call-1", text_utils.repeat("hidden ", 6_000)),
+        workedTurn("second", "call-2", shown_output),
+        workedTurn("third", "call-3", shown_output),
+        workedTurn("fourth", "call-4", shown_output),
+        workedTurn("fifth", "call-5", shown_output),
+        workedTurn("sixth", "call-6", shown_output),
+    };
+    const first = comptime notesForTurns(1, 5, 0) ++ "Facts:\nF1 (T1): " ++ text_utils.repeat("fact ", 20_000);
+    const follow_up = try followUpShortOfRoom(null, &turns, first, "Turn 6\nIn between: Ran make.\nT6: build 6", 50);
+    defer testing.allocator.free(follow_up);
+
+    // It shows turns 4 to 6, whose 8000-byte results are its longest turn
+    // texts, so the first clip, half of that, fits: each keeps 4000 bytes,
+    // and the fact stays whole. Halving from turn 1's 42000-byte result
+    // would keep 5250 bytes of each.
+    try testing.expect(std.mem.find(u8, follow_up, "[3 turns are left out here]\n\n[Turn 4]\n") != null);
+    try testing.expect(std.mem.find(u8, follow_up, "hidden ") == null);
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, follow_up, "\n[4000 bytes left out here]\n"));
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, follow_up, " bytes left out here]"));
+}
+
+test "a follow-up over its room clips the entries so far by their own length, not by a turn in progress it leaves out" {
+    // The previous compaction left a turn in progress, with long notes; the
+    // first new turn goes on with it.
+    const earlier: Compacted = .{
+        .turns = &.{.{ .number = 1, .users = &.{"u"}, .work = "w", .final = "f" }},
+        .open = .{ .users = &.{}, .work = text_utils.repeat("open work ", 10_000), .text = "running" },
+        .turn_count = 1,
+        .saved = false,
+    };
+    const turns = [_]Turn{
+        workedTurn("second", "call-1", "one"),
+        workedTurn("third", "call-2", "two"),
+        workedTurn("fourth", "call-3", "three"),
+        workedTurn("fifth", "call-4", "four"),
+        workedTurn("sixth", "call-5", "five"),
+        workedTurn("seventh", "call-6", "six"),
+    };
+    const first = comptime notesForTurns(2, 6, 1) ++ "Facts:\n" ++ ten_long_facts;
+    const follow_up = try followUpShortOfRoom(earlier, &turns, first, "Turn 7\nIn between: Ran make.\nT6: build 6", 50);
+    defer testing.allocator.free(follow_up);
+
+    // Its turns' texts are too short to clip, so its longest texts are the
+    // 15000-byte facts, and the first clip, half of that, fits: each keeps
+    // 7500 bytes. Halving from the 100000-byte notes of the turn in progress,
+    // which it leaves out, would keep 12500 bytes of each.
+    try testing.expect(std.mem.startsWith(u8, follow_up, "[Rules, facts, decisions and status so far]\nF1 (T2): fact "));
+    try testing.expect(std.mem.find(u8, follow_up, "[3 turns are left out here]\n\n[Turn 5]\n") != null);
+    try testing.expect(std.mem.find(u8, follow_up, "open work ") == null);
+    try testing.expectEqual(@as(usize, 10), std.mem.count(u8, follow_up, "\n[7500 bytes left out here]\n"));
+}
+
+/// Facts F1 to F10, 15000 bytes each, one to a line.
+const ten_long_facts = facts: {
+    @setEvalBranchQuota(400_000);
+    var text: []const u8 = "";
+    for (1..11) |n| {
+        const id = std.fmt.comptimePrint("F{d} (T2): ", .{n});
+        const rest = 15_000 - id.len;
+        text = text ++ id ++ text_utils.repeat("fact ", rest / 5 - 1) ++ "facts" ++ text_utils.repeat("x", rest % 5) ++ "\n";
+    }
+    break :facts text;
 };
 
 test "a follow-up shows only the skipped turns, the two on each side, and the entries so far" {

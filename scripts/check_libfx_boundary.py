@@ -6,11 +6,17 @@ screen, or src/core/app/, which runs the terminal app, even through other
 files: libfx has no terminal, and a host draws its own screen.
 
 The check follows every @import of a .zig path from those two files, the way
-the source reads: an import inside a test block or a comptime branch counts
-too, as does one that zig fmt splits over several lines or whose path uses
-string escapes, and an import in a comment does not. It prints each import
-that crosses into a banned folder, with the chain of imports that reaches it
-from an entry point.
+Zig reads the source: it finds them with the reader every repository script
+uses (scripts/zig_imports.py), so an @import inside a comment or a string never
+counts, and one in a test block, in a comptime branch, or with string escapes
+in its path does. Like Zig, it follows a path from the folder of the file as it
+was imported, even when that file is a link, and a file counts as banned when
+that path or the file it really is lies in a banned folder.
+
+It prints each import that crosses into a banned folder, with the chain of
+imports that reaches it from an entry point. A file it cannot follow, such as
+one outside the repository or one that is not UTF-8, fails the check with the
+reason.
 
 Run from the repository root: python3 -m scripts.check_libfx_boundary
 """
@@ -18,19 +24,16 @@ Run from the repository root: python3 -m scripts.check_libfx_boundary
 from __future__ import annotations
 
 import argparse
-import re
+import posixpath
 import sys
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.zig_imports import display, import_paths
+
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/")
-
-# zig fmt may split the call over lines, with a comma after the path.
-IMPORT = re.compile(r'@import\(\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
-ESCAPE = re.compile(r'\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)')
-SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
 
 
 @dataclass(frozen=True)
@@ -41,58 +44,43 @@ class Crossing:
     line: int
     target: str
     chain: tuple[str, ...]
+    # The file `target` really is, when it is a link to a banned file.
+    links_to: str | None = None
 
 
-def code_of(line: str) -> str:
-    """The part of a Zig source line that is code: no comment, no multiline string."""
-    if line.lstrip().startswith("\\\\"):
-        return ""
-    quote = None
-    index = 0
-    while index < len(line):
-        char = line[index]
-        if quote is not None:
-            if char == "\\":
-                index += 2
-                continue
-            if char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif line.startswith("//", index):
-            return line[:index]
-        index += 1
-    return line
+class CheckError(Exception):
+    """A file the check cannot follow, with the reason."""
 
 
-def string_value(literal: str) -> str:
-    """The text of a Zig string literal's contents, with its escapes decoded."""
+def read_source(repo: Path, source: str) -> str:
+    """The text of `source`, with its line breaks as written."""
+    try:
+        with open(repo / source, encoding="utf-8", newline="") as file:
+            return file.read()
+    except UnicodeDecodeError:
+        raise CheckError(f"{source} is not UTF-8") from None
+    except OSError as error:
+        raise CheckError(f"{source} cannot be read: {error.strerror}") from None
 
-    def decode(match: re.Match[str]) -> str:
-        escape = match.group(1)
-        if escape[0] == "x":
-            return chr(int(escape[1:], 16))
-        if escape[0] == "u" and len(escape) > 1:
-            return chr(int(escape[2:-1], 16))
-        return SIMPLE_ESCAPES.get(escape, match.group(0))
 
-    return ESCAPE.sub(decode, literal)
+def real_path(root: Path, path: str) -> str | None:
+    """The repository path of the file `path` really is, or None outside the
+    repository, whose resolved folder is `root`."""
+    real = (root / path).resolve()
+    return real.relative_to(root).as_posix() if real.is_relative_to(root) else None
 
 
 def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
-    """Each (line, repo-relative path) that `source` imports and that exists."""
+    """Each (line, repository path as written) that `source` imports and that exists."""
     found = []
-    text = (repo / source).read_text(encoding="utf-8")
-    code = "\n".join(code_of(line) for line in text.splitlines())
-    for match in IMPORT.finditer(code):
-        name = string_value(match.group(1))
+    for line, name in import_paths(read_source(repo, source)):
         if not name.endswith(".zig"):
             continue
-        target = (repo / source).parent / name
-        if not target.is_file():
-            continue
-        line = code.count("\n", 0, match.start()) + 1
-        found.append((line, target.resolve().relative_to(repo.resolve()).as_posix()))
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(source), name))
+        if posixpath.isabs(target) or target == ".." or target.startswith("../"):
+            raise CheckError(f"{source}:{line} imports {name}, which is outside the repository")
+        if (repo / target).is_file():
+            found.append((line, target))
     return found
 
 
@@ -101,11 +89,14 @@ def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...
     parent: dict[str, str | None] = {root: None for root in roots}
     queue = deque(roots)
     found = []
+    resolved = repo.resolve()
     while queue:
         source = queue.popleft()
         for line, target in imports_of(repo, source):
-            if target.startswith(banned):
-                found.append(Crossing(source, line, target, chain_to(parent, source)))
+            real = real_path(resolved, target)
+            if target.startswith(banned) or (real is not None and real.startswith(banned)):
+                links_to = real if real != target else None
+                found.append(Crossing(source, line, target, chain_to(parent, source), links_to))
             elif target not in parent:
                 parent[target] = source
                 queue.append(target)
@@ -126,7 +117,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", type=Path, default=Path("."), help="repository root (default: .)")
     args = parser.parse_args(argv)
-    found = crossings(args.repo)
+    try:
+        found = crossings(args.repo)
+    except CheckError as error:
+        # The reason holds paths and import paths from the repository.
+        print(f"libfx boundary check: {display(str(error))}", file=sys.stderr)
+        return 1
     if not found:
         return 0
     print(
@@ -134,8 +130,9 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
     for crossing in found:
-        print(f"  {crossing.source}:{crossing.line} imports {crossing.target}", file=sys.stderr)
-        print(f"    reached by {' -> '.join(crossing.chain)}", file=sys.stderr)
+        link = f", a link to {display(crossing.links_to)}" if crossing.links_to else ""
+        print(f"  {display(crossing.source)}:{crossing.line} imports {display(crossing.target)}{link}", file=sys.stderr)
+        print(f"    reached by {' -> '.join(display(step) for step in crossing.chain)}", file=sys.stderr)
     return 1
 
 

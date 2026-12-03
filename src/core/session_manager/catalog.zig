@@ -17,6 +17,7 @@ const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
 const diag = @import("diag.zig");
 const lock_wait = @import("lock_wait.zig");
+const testing_corpus = @import("testing_corpus.zig");
 
 const index_name = "index.jsonl";
 const index_tmp_name = "index.jsonl.tmp";
@@ -27,7 +28,7 @@ const index_lock_retry_ms: u64 = 5;
 /// A `.tmp` entry younger than this may be a publish in progress.
 const sweep_after_ms: i64 = 60 * 60 * 1000;
 
-pub const host_count = @typeInfo(schema.Host).@"enum".field_names.len;
+const host_count = @typeInfo(schema.Host).@"enum".field_names.len;
 
 pub const Summary = struct {
     id: []const u8,
@@ -55,7 +56,7 @@ pub const Summary = struct {
     log: session_mod.LogStamp = .{},
 };
 
-pub const Record = union(enum) {
+const Record = union(enum) {
     put: Summary,
     /// Read from indexes that older builds wrote; a resume now writes a
     /// whole `put` (D42).
@@ -67,7 +68,7 @@ pub const Record = union(enum) {
 // Pure core
 
 /// Appends one framed index line.
-pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record) log_mod.FrameError!void {
+fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record) log_mod.FrameError!void {
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(gpa);
     switch (record) {
@@ -190,14 +191,14 @@ fn plainTimes(raw: []const u8) ?[host_count]u64 {
     return if (it.next() == null) times else null;
 }
 
-pub const Entry = struct {
+const Entry = struct {
     summary: Summary,
     deleted: bool,
 };
 
 /// The folded index: the newest summary per id, and every tombstone.
 /// Owns everything through its arena.
-pub const Index = struct {
+const Index = struct {
     arena: std.heap.ArenaAllocator,
     entries: std.array_hash_map.String(Entry) = .empty,
     /// Lines that failed their checksum or did not parse.
@@ -205,14 +206,14 @@ pub const Index = struct {
     /// Lines folded.
     lines: u64 = 0,
 
-    pub fn deinit(index: *Index) void {
+    fn deinit(index: *Index) void {
         index.arena.deinit();
     }
 
     /// Pure: about how large the index is with one line per id, from the
     /// `folded_bytes` it was folded from and the share of its lines that
     /// are still the newest of their id.
-    pub fn liveBytes(index: *const Index, folded_bytes: usize) usize {
+    fn liveBytes(index: *const Index, folded_bytes: usize) usize {
         if (index.lines == 0) return 0;
         // At most `folded_bytes`, so the cast holds.
         return @intCast(@as(u128, folded_bytes) * @min(index.entries.count(), index.lines) / index.lines);
@@ -220,7 +221,7 @@ pub const Index = struct {
 
     /// Pure: folds index bytes. A bad line is counted and skipped; a torn
     /// final line is ignored.
-    pub fn fold(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Index {
+    fn fold(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Index {
         var index: Index = .{ .arena = .init(gpa) };
         errdefer index.deinit();
         const arena = index.arena.allocator();
@@ -236,7 +237,7 @@ pub const Index = struct {
         return index;
     }
 
-    pub fn apply(index: *Index, record: Record) error{OutOfMemory}!void {
+    fn apply(index: *Index, record: Record) error{OutOfMemory}!void {
         const arena = index.arena.allocator();
         switch (record) {
             .put => |summary| {
@@ -265,7 +266,7 @@ pub const Index = struct {
         }
     }
 
-    pub fn isDeleted(index: *const Index, id: []const u8) bool {
+    fn isDeleted(index: *const Index, id: []const u8) bool {
         const entry = index.entries.get(id) orelse return false;
         return entry.deleted;
     }
@@ -274,7 +275,7 @@ pub const Index = struct {
 // ---------------------------------------------------------------------------
 // Effectful shell
 
-pub const Error = error{ Busy, OutOfMemory } || storage.IoFault;
+const Error = error{ Busy, OutOfMemory } || storage.IoFault;
 
 pub const Filter = union(enum) { all, workspace: []const u8 };
 
@@ -284,7 +285,7 @@ pub const Cursor = struct {
     id_buffer: [255]u8 = undefined,
     id_len: usize = 0,
 
-    pub fn id(c: *const Cursor) []const u8 {
+    fn id(c: *const Cursor) []const u8 {
         return c.id_buffer[0..c.id_len];
     }
 };
@@ -346,8 +347,9 @@ pub const Catalog = struct {
     /// Reads and folds the index without its lock. The file only grows,
     /// or is replaced whole by a rename, so a reader always sees a prefix
     /// of whole lines plus at most one torn line, which the fold ignores.
-    /// Damaged lines are dropped by rewriting the index, reported once.
-    pub fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
+    /// Damaged lines are dropped by rewriting the index, reported once, and
+    /// a rewrite the store refuses clears `write_allowed` for the pass.
+    fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
         const bytes = try cat.readIndex(gpa);
         defer gpa.free(bytes);
         var index = try Index.fold(gpa, bytes);
@@ -833,14 +835,12 @@ fn copySummary(arena: std.mem.Allocator, s: Summary) error{OutOfMemory}!Summary 
 }
 
 /// The index record for a session read from its folder.
-pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) error{OutOfMemory}!Summary {
+fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) error{OutOfMemory}!Summary {
     const identity = &summary.identity;
     const state = &summary.state;
+    // A saved workspace that is not text leaves line 1's in effect.
     const workspace = if (state.workspace) |raw|
-        std.json.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => identity.workspace,
-        }
+        (try schema.jsonText(arena, raw)) orelse identity.workspace
     else
         identity.workspace;
     return .{
@@ -1016,7 +1016,7 @@ fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
     // A seed or a mutation often carries its own closing brace and newline,
     // which the framing adds again; take them off so the payload is what a
     // real line holds.
-    const payload = std.mem.trimEnd(u8, raw, " \t\r\n");
+    const payload = std.mem.trimEnd(u8, raw, schema.json_space);
     const body = if (payload.len > 0 and payload[payload.len - 1] == '}')
         payload[0 .. payload.len - 1]
     else
@@ -1090,6 +1090,10 @@ test "an index line with a malformed stamp is dropped, not read as unstamped (D1
 
 test "an index record decodes or is refused on fuzzed bytes" {
     try testing.fuzz({}, fuzzRecord, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_index_record.*) });
+}
+
+test "every saved input of the index_record fuzz target starts with the length of the bytes it holds" {
+    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_index_record);
 }
 
 const catalog_model_tests = struct {
@@ -1366,8 +1370,10 @@ const catalog_model_tests = struct {
         fault.next_write = .{ .keep = 0, .then = .fail };
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
-        // The listing still answers from the log it read.
+        // The listing still answers from the log it read, for the session it
+        // is about: a row count alone would let a wrong one pass.
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
         try testing.expectEqual(truth.updated, page.items[0].updated_ms);
         try testing.expectEqual(truth.turns, page.items[0].turns);
         // The write failed, so the file still holds the stale line: the
@@ -1409,6 +1415,7 @@ const catalog_model_tests = struct {
 
         var ids: [3][]u8 = undefined;
         for (&ids) |*id| id.* = try publish(m);
+        defer for (ids) |id| gpa.free(id);
         const truth = try listedFacts(m, ids[0]);
         const owned: []const []const u8 = &.{ ids[0], ids[1], ids[2] };
         var stale = try writeStaleEntries(&tmp, owned, truth.?.updated);
@@ -1421,12 +1428,20 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 3), page.items.len);
-        for (page.items) |item| try testing.expectEqual(truth.?.turns, item.turns);
+        // Each of the three appears exactly once, so a listing that answered
+        // with a wrong session, or the same one twice, cannot pass on counts.
+        for (ids) |id| {
+            var seen: usize = 0;
+            for (page.items) |item| if (std.mem.eql(u8, item.id, id)) {
+                seen += 1;
+                try testing.expectEqual(truth.?.turns, item.turns);
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
         // Not one line more: the first refusal stopped the rest of the pass.
         const after = try tmp.dir.readFileAlloc(io, "sessions/v2/index.jsonl", gpa, .limited(1 << 20));
         defer gpa.free(after);
         try testing.expectEqualStrings(stale.items, after);
-        for (ids) |id| gpa.free(id);
     }
 
     test "a listing with several gone folders waits out the store once (D107, R2.3)" {
@@ -1503,6 +1518,7 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
         // The damaged line is still there: the rewrite did not land.
         const after = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(after);
@@ -1512,6 +1528,7 @@ const catalog_model_tests = struct {
         var healed = try m.list(gpa, .all, null, 10);
         defer healed.deinit();
         try testing.expectEqual(@as(usize, 1), healed.items.len);
+        try testing.expectEqualStrings(id, healed.items[0].id);
         const rewritten = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(rewritten);
         try testing.expect(std.mem.find(u8, rewritten, "\"id\":\"abc\"") == null);

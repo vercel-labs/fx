@@ -756,10 +756,10 @@ pub fn Runtime(comptime App: type) type {
                 effort
             else if (pending_model != null and model_supports_effort)
                 pendingPickerEffort(visible_capabilities, model_query, app.input_runtime.picker.model_picker_effort_index)
-            else if (active_capabilities_pending or model_capabilities.reasoningEffortSupported(visible_capabilities, agent.effort))
+            else if (active_capabilities_pending)
                 agent.effort
             else
-                .auto;
+                model_capabilities.effectiveEffort(visible_capabilities, agent.effort);
             const active_fast_mode_model_bound = if (comptime @hasDecl(App, "fastModeModelBound"))
                 app.fastModeModelBound(agent)
             else
@@ -1238,7 +1238,7 @@ pub fn Runtime(comptime App: type) type {
         fn transcriptInputPending(context: *anyopaque) bool {
             const app: *App = @ptrCast(@alignCast(context));
             if (app.terminal_input_runtime.hasPendingTerminalInput()) return true;
-            const state = app.terminal.pollInput(0) catch |err| {
+            const state = app.terminal.peekInput() catch |err| {
                 debug_trace.logf(
                     "frame_schedule",
                     "input_poll_failed err={s}",
@@ -1909,6 +1909,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             else
                 presentation_shell.committedRowProvenance();
+            const frame_diff_trace = debug_trace.isScopeEnabled("frame_diff");
             var counters: render_engine.frame_builder.TraceCounters = .{};
             try build_checkpoint.poll(checkpoint);
             if (footer_frame.paint.reset_terminal) {
@@ -1947,7 +1948,7 @@ pub fn Runtime(comptime App: type) type {
                     } else null,
                     .footer_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintFooter },
                     .activity_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintActivity },
-                    .trace_counters = &counters,
+                    .trace_counters = if (frame_diff_trace) &counters else null,
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
                         .row_provenance = observation_rows,
@@ -1958,22 +1959,24 @@ pub fn Runtime(comptime App: type) type {
                 },
             );
             const scroll_commit = result.scrollCommit(scroll_plan);
-            debug_trace.logf(
-                "frame_diff",
-                "attempt_result transcript_body={s} body_paints={d} retained_changed_cells={d} document_append_bytes={d} planned_scroll_rows={d} committed_scroll_rows={d} accepted_scroll_rows={d} unplanned_scroll_rows={d} changed_cells={d} shadow_state={s}",
-                .{
-                    @tagName(transcript_body),
-                    counters.body_paints,
-                    counters.retained_transcript_changed_cells,
-                    document_append.bytes.len,
-                    scroll_commit.planned_terminal_scroll_rows,
-                    scroll_commit.physical_terminal_scroll_rows,
-                    scroll_commit.accepted_terminal_scroll_rows,
-                    scroll_commit.unplanned_terminal_scroll_rows,
-                    result.changed_cells,
-                    @tagName(result.state()),
-                },
-            );
+            if (frame_diff_trace) {
+                debug_trace.logf(
+                    "frame_diff",
+                    "attempt_result transcript_body={s} body_paints={d} retained_changed_cells={d} document_append_bytes={d} planned_scroll_rows={d} committed_scroll_rows={d} accepted_scroll_rows={d} unplanned_scroll_rows={d} changed_cells={d} shadow_state={s}",
+                    .{
+                        @tagName(transcript_body),
+                        counters.body_paints,
+                        counters.retained_transcript_changed_cells,
+                        document_append.bytes.len,
+                        scroll_commit.planned_terminal_scroll_rows,
+                        scroll_commit.physical_terminal_scroll_rows,
+                        scroll_commit.accepted_terminal_scroll_rows,
+                        scroll_commit.unplanned_terminal_scroll_rows,
+                        result.changed_cells,
+                        @tagName(result.state()),
+                    },
+                );
+            }
 
             if (presentation_commits_transcript) {
                 const transition_ptr: ?*transcript_runtime.TranscriptTransition =
@@ -3508,15 +3511,17 @@ fn sentMessageRow(screen: *const vt_emulator.Grid) !u16 {
     return error.TestExpectedSentMessage;
 }
 
-/// Every cell from the column after the rail to the screen's last column has
-/// `fill`, and the rail's column keeps the terminal's background.
+/// Every cell from the column after the rail to the column before the right
+/// edge has `fill`, and the rail's column and the last one keep the
+/// terminal's background.
 fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Color) !void {
     const row = try sentMessageRow(screen);
     try std.testing.expect(screen.cellAt(row, 1).?.style.bg.eql(.default));
     var col: u16 = 2;
-    while (col <= screen.cols) : (col += 1) {
+    while (col < screen.cols) : (col += 1) {
         try std.testing.expect(screen.cellAt(row, col).?.style.bg.eql(fill));
     }
+    try std.testing.expect(screen.cellAt(row, screen.cols).?.style.bg.eql(.default));
 }
 
 test "a new terminal background on the same side repaints sent messages in its fill" {
@@ -4090,7 +4095,7 @@ const BufferedInputCheckpointTestApp = struct {
     };
 
     const Terminal = struct {
-        fn pollInput(_: *Terminal, _: i32) !PollState {
+        fn peekInput(_: *Terminal) !PollState {
             return .{};
         }
     };
@@ -4107,6 +4112,32 @@ test "transcript checkpoint sees input retained above an empty terminal" {
     var checkpoint = Runtime(BufferedInputCheckpointTestApp).transcriptBuildCheckpoint(&app).?;
 
     try std.testing.expectError(error.InputPending, build_checkpoint.poll(&checkpoint));
+}
+
+const WakeKeepingTestApp = struct {
+    terminal: shell_runtime.TerminalState = .{},
+    input_runtime: core_input_runtime.Runtime = .{},
+    terminal_input_runtime: ui_input.Runtime = .{},
+};
+
+test "the transcript's input check leaves a resize wake for the event loop" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const wake_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (wake_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const wake = [_]u8{1};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(wake_pipe[1], &wake, 1));
+    var app = WakeKeepingTestApp{ .terminal = .{ .stdin_fd = stdin_pipe[0], .resize_wake_pipe = wake_pipe } };
+
+    try std.testing.expect(!Runtime(WakeKeepingTestApp).transcriptInputPending(&app));
+
+    var fds = [_]std.posix.pollfd{.{ .fd = wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 0));
 }
 
 const CoordinatorFaultTestApp = struct {

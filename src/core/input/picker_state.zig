@@ -48,6 +48,9 @@ const InlinePickerSuppression = union(enum) {
 
 pub const model_picker_speed_options = [_][]const u8{ "normal", "fast", "ultrafast" };
 
+/// `/copy` and its picker read at most this many of the newest replies.
+pub const max_copy_replies = 3;
+
 /// The composer text that opens the effort column for the current model.
 pub const effort_prefix = "/effort ";
 
@@ -149,8 +152,8 @@ pub const State = struct {
     copy_completion_all_labels: std.ArrayList([]const u8) = .empty,
     copy_completion_labels: std.ArrayList([]const u8) = .empty,
     copy_completion_cached: bool = false,
-    copy_snapshot_storage: std.ArrayList(u8) = .empty,
-    copy_snapshot_lengths: [3]usize = @splat(0),
+    copy_snapshot_lengths: [max_copy_replies]usize = @splat(0),
+    copy_snapshot_hashes: [max_copy_replies]u64 = @splat(0),
     copy_snapshot_count: ?usize = null,
     copy_snapshot_agent: usize = 0,
     copy_snapshot_stale: bool = false,
@@ -195,7 +198,6 @@ pub const State = struct {
         self.copy_completion_storage.deinit(alloc);
         self.copy_completion_all_labels.deinit(alloc);
         self.copy_completion_labels.deinit(alloc);
-        self.copy_snapshot_storage.deinit(alloc);
         self.model_picker_pending_model.deinit(alloc);
         self.provider_picker_pending_provider.deinit(alloc);
         self.provider_picker_pending_method.deinit(alloc);
@@ -285,23 +287,24 @@ pub const State = struct {
         const items = editor.input.items;
         const start = leadingWhitespaceLen(items);
         const trimmed = items[start..];
-        if (trimmed.len < 5 or !std.ascii.eqlIgnoreCase(trimmed[0..5], "/copy")) return null;
+        // The router runs only the lowercase command, so only it opens the picker.
+        if (!std.mem.startsWith(u8, trimmed, "/copy")) return null;
         if (trimmed.len > 5 and trimmed[5] != ' ') return null;
         const token_start = start + @min(trimmed.len, 6);
         return .{ .stage = .model, .query = items[token_start..], .token_start = token_start };
     }
 
-    /// Bind the picker to exact replies until the composer is edited or cleared.
-    pub fn reconcileCopySnapshot(self: *State, alloc: Allocator, agent: usize, replies: []const []const u8) !bool {
+    /// Bind the picker to its replies until the composer is edited or cleared.
+    /// It keeps each reply's length and hash, not its bytes, so its memory does
+    /// not grow with the replies (RULES.md R3.7). The hash only tells a changed
+    /// reply apart and guards no secret: a collision copies another target of
+    /// the same replies.
+    pub fn reconcileCopySnapshot(self: *State, agent: usize, replies: []const []const u8) bool {
         std.debug.assert(replies.len <= self.copy_snapshot_lengths.len);
         if (self.copy_snapshot_count == null) {
-            var bytes: usize = 0;
-            for (replies) |reply| bytes += reply.len;
-            self.copy_snapshot_storage.clearRetainingCapacity();
-            try self.copy_snapshot_storage.ensureTotalCapacity(alloc, bytes);
             for (replies, 0..) |reply, i| {
                 self.copy_snapshot_lengths[i] = reply.len;
-                self.copy_snapshot_storage.appendSliceAssumeCapacity(reply);
+                self.copy_snapshot_hashes[i] = std.hash.Wyhash.hash(0, reply);
             }
             self.copy_snapshot_count = replies.len;
             self.copy_snapshot_agent = agent;
@@ -309,20 +312,11 @@ pub const State = struct {
             return true;
         }
         if (self.copy_snapshot_stale) return false;
-        if (self.copy_snapshot_agent != agent or self.copy_snapshot_count.? != replies.len) {
-            self.copy_snapshot_stale = true;
-            return false;
-        }
-        var start: usize = 0;
-        for (replies, 0..) |reply, i| {
-            const end = start + self.copy_snapshot_lengths[i];
-            if (!std.mem.eql(u8, reply, self.copy_snapshot_storage.items[start..end])) {
-                self.copy_snapshot_stale = true;
-                return false;
-            }
-            start = end;
-        }
-        return true;
+        const same = self.copy_snapshot_agent == agent and self.copy_snapshot_count.? == replies.len and for (replies, 0..) |reply, i| {
+            if (reply.len != self.copy_snapshot_lengths[i] or std.hash.Wyhash.hash(0, reply) != self.copy_snapshot_hashes[i]) break false;
+        } else true;
+        if (!same) self.copy_snapshot_stale = true;
+        return same;
     }
 
     pub fn revealStaleCopyPicker(self: *State) void {
@@ -376,14 +370,15 @@ pub const State = struct {
         const items = editor.input.items;
         const trim_start = leadingWhitespaceLen(items);
         const trimmed = items[trim_start..];
-        if (trimmed.len >= effort_prefix.len and std.ascii.eqlIgnoreCase(trimmed[0..effort_prefix.len], effort_prefix)) return .{
+        // The router runs only the lowercase commands, so only they open these pickers.
+        if (std.mem.startsWith(u8, trimmed, effort_prefix)) return .{
             .stage = .effort,
             .command = .effort,
             .query = trimmed[effort_prefix.len..],
             .token_start = trim_start + effort_prefix.len,
         };
         const prefix = "/model ";
-        if (trimmed.len < prefix.len or !std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return null;
+        if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
 
         switch (self.model_picker_stage) {
             .model => return .{
@@ -618,13 +613,13 @@ fn suppressionAfterEdit(
 pub fn isBareModelCommandAtCursor(editor: *const editor_state.State) bool {
     if (editor.cursor != editor.input.items.len) return false;
     const trimmed = std.mem.trimStart(u8, editor.input.items, " \t");
-    return std.ascii.eqlIgnoreCase(trimmed, "/model");
+    return std.mem.eql(u8, trimmed, "/model");
 }
 
 pub fn isBareEffortCommandAtCursor(editor: *const editor_state.State) bool {
     if (editor.cursor != editor.input.items.len) return false;
     const trimmed = std.mem.trimStart(u8, editor.input.items, " \t");
-    return std.ascii.eqlIgnoreCase(trimmed, effort_prefix[0 .. effort_prefix.len - 1]);
+    return std.mem.eql(u8, trimmed, effort_prefix[0 .. effort_prefix.len - 1]);
 }
 
 /// Copies the options `query` keeps into `out`, in order, as every fx menu
@@ -711,7 +706,7 @@ fn findInlineSlashQuery(items: []const u8, cursor: usize) ?InlineSlashQuery {
 
 fn modelPickerTokenStart(trimmed: []const u8, model: []const u8, stage: ModelPickerStage) ?usize {
     const prefix = "/model ";
-    if (trimmed.len < prefix.len or !std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return null;
+    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
     if (model.len == 0) return null;
 
     const after_prefix = trimmed[prefix.len..];
@@ -730,8 +725,7 @@ fn modelPickerTokenStart(trimmed: []const u8, model: []const u8, stage: ModelPic
 
 fn providerPickerPrefixLen(trimmed: []const u8) ?usize {
     for (provider_picker_prefixes) |prefix| {
-        if (trimmed.len < prefix.len) continue;
-        if (std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return prefix.len;
+        if (std.mem.startsWith(u8, trimmed, prefix)) return prefix.len;
     }
     return null;
 }
@@ -857,6 +851,52 @@ test "skill query binds the nearest dollar anywhere at the cursor" {
     try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
     _ = editor.setCursor("price$10".len);
     try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
+}
+
+test "copy picker opens only for the lowercase command that runs" {
+    const alloc = std.testing.allocator;
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    var state: State = .{};
+    defer state.deinit(alloc);
+    for ([_][]const u8{ "/COPY", "/COPY ", "/Copy all", "/cOpY code" }) |text| {
+        try editor.setText(alloc, text);
+        try std.testing.expect(state.rawCopyPickerQuery(&editor) == null);
+        try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
+    }
+    try editor.setText(alloc, "/copy all");
+    try std.testing.expectEqualStrings("all", state.activeCopyPickerQuery(&editor).?.query);
+}
+
+test "model, effort, and provider pickers open only for the lowercase commands that run" {
+    const alloc = std.testing.allocator;
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    var state: State = .{};
+    defer state.deinit(alloc);
+    for ([_][]const u8{ "/MODEL ", "/Model gpt", "/EFFORT ", "/Effort high", "/PROVIDER ", "/Login " }) |text| {
+        try editor.setText(alloc, text);
+        try std.testing.expect(state.activeModelPickerQuery(&editor) == null);
+        try std.testing.expect(state.activeProviderPickerQuery(&editor) == null);
+        try std.testing.expect(!state.isModelShapedInput(&editor));
+    }
+    for ([_][]const u8{ "/MODEL", "/Model", "/EFFORT", "/Effort" }) |text| {
+        try editor.setText(alloc, text);
+        try std.testing.expect(!isBareModelCommandAtCursor(&editor));
+        try std.testing.expect(!isBareEffortCommandAtCursor(&editor));
+    }
+    try editor.setText(alloc, "/model");
+    try std.testing.expect(isBareModelCommandAtCursor(&editor));
+    try editor.setText(alloc, "/effort");
+    try std.testing.expect(isBareEffortCommandAtCursor(&editor));
+    try editor.setText(alloc, "/login ");
+    try std.testing.expect(state.activeProviderPickerQuery(&editor) != null);
+
+    try state.beginModelPickerFlow(alloc, "openai/gpt-5", 2, false, false, .effort);
+    try editor.setText(alloc, "/MODEL openai/gpt-5 ");
+    try std.testing.expect(state.activeModelPickerQuery(&editor) == null);
+    try editor.setText(alloc, "/model openai/gpt-5 ");
+    try std.testing.expectEqual(ModelPickerStage.effort, state.activeModelPickerQuery(&editor).?.stage);
 }
 
 test "copy history recall suppresses its picker until edit" {

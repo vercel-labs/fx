@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const io_mod = @import("../shared/io.zig");
@@ -138,7 +139,7 @@ fn readFileRangeInto(file: std.Io.File, start: u64, out: []u8) !usize {
 pub const EphemeralStore = struct {
     alloc: Allocator,
     temp_dir: []const u8,
-    files: std.StringHashMapUnmanaged(std.Io.File) = .empty,
+    files: collections.StringArrayMap(std.Io.File) = .empty,
     mutex: std.Io.Mutex = .init,
 
     pub fn init(alloc: Allocator) EphemeralStore {

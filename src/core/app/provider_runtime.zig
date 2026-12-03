@@ -180,7 +180,7 @@ pub fn replaceModelFor(app: anytype, agent: anytype, value: []const u8) !void {
             return;
         }
     }
-    return replaceModel(app, value);
+    return replaceAppModel(app, value);
 }
 
 pub fn replaceSelectionFor(
@@ -198,17 +198,23 @@ pub fn replaceSelectionFor(
             return;
         }
     }
-    return replaceSelection(app, selected_provider, value);
+    return replaceAppSelection(app, selected_provider, value);
 }
 
 pub fn replaceModel(app: anytype, value: []const u8) !void {
-    const App = @TypeOf(app.*);
     if (subagentPreferencesMut(app, screenAgentIfTracked(app))) |preferences| {
         const owned = try app.alloc.dupe(u8, value);
         app.alloc.free(preferences.model);
         preferences.model = owned;
         return;
     }
+    return replaceAppModel(app, value);
+}
+
+/// The app's own model: the main chat's selection, which every agent without
+/// its own choice runs. It changes no agent on screen.
+fn replaceAppModel(app: anytype, value: []const u8) !void {
+    const App = @TypeOf(app.*);
     if (comptime @hasField(App, "provider_selection")) {
         return app.provider_selection.replaceModel(value);
     }
@@ -228,18 +234,28 @@ pub fn replaceSelection(
     selected_provider: model_provider.ProviderId,
     value: []const u8,
 ) !void {
-    const App = @TypeOf(app.*);
     if (subagentPreferencesMut(app, screenAgentIfTracked(app))) |preferences| {
         try replaceModel(app, value);
         preferences.provider = selected_provider;
         return;
     }
+    return replaceAppSelection(app, selected_provider, value);
+}
+
+/// The app's own selection: the main chat's model and provider. It changes
+/// no agent on screen.
+fn replaceAppSelection(
+    app: anytype,
+    selected_provider: model_provider.ProviderId,
+    value: []const u8,
+) !void {
+    const App = @TypeOf(app.*);
     if (comptime @hasField(App, "provider_selection")) {
         return app.provider_selection.replaceSelection(selected_provider, value);
     }
     if (comptime builtin.is_test and @hasField(App, "selected_model")) {
         if (@hasField(App, "selected_provider")) app.selected_provider = selected_provider;
-        return replaceModel(app, value);
+        return replaceAppModel(app, value);
     }
     @compileError("app must own provider_selection");
 }
@@ -327,4 +343,23 @@ test "wait card: a model change for a subagent keeps to that subagent" {
     // The agent on screen keeps the app's selection.
     try replaceModelFor(&app, &app.main_agent, "main/next");
     try std.testing.expectEqualStrings("main/next", app.selected_model.items);
+}
+
+test "wait card: a change for the first instance never reaches the subagent on screen" {
+    const alloc = std.testing.allocator;
+    var app = ModelForTestApp{ .alloc = alloc };
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, "main/model");
+    var shown: agents.Agent = .{};
+    shown.session_persistence.session_preferences = try testPreferences(alloc, "shown/model");
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+    app.screen_owner = &shown;
+
+    // The first instance's choice moves; the subagent on screen keeps its own.
+    try replaceModelFor(&app, &app.main_agent, "main/next");
+    try replaceSelectionFor(&app, &app.main_agent, .grok, "main/other");
+    try std.testing.expectEqualStrings("main/other", app.selected_model.items);
+    try std.testing.expect(app.selected_provider.eql(.grok));
+    try std.testing.expectEqualStrings("shown/model", shown.session_persistence.session_preferences.?.model);
+    try std.testing.expect(shown.session_persistence.session_preferences.?.provider.eql(.gateway));
 }

@@ -33,7 +33,7 @@ pub fn validateEndpoint(url: []const u8) EndpointError!void {
     try validateEndpointParts(url);
     // `std.Uri.parse` takes some bracketed hosts that are no IPv6 literal; they come last, so a URL that was refused
     // for another reason keeps that reason.
-    if (url_authority.bracketedAuthorityIsBad(url)) return error.InvalidEndpoint;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return error.InvalidEndpoint;
 }
 
 fn validateEndpointParts(url: []const u8) EndpointError!void {
@@ -75,7 +75,7 @@ pub fn validateOAuthResource(url: []const u8) error{InvalidOAuthResource}!void {
 /// `client_id`, and the authorization server fetches it.
 pub fn validateClientMetadataUrl(url: []const u8) error{InvalidClientMetadataUrl}!void {
     if (url_authority.hasSpaceOrControl(url)) return error.InvalidClientMetadataUrl;
-    if (url_authority.bracketedAuthorityIsBad(url)) return error.InvalidClientMetadataUrl;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return error.InvalidClientMetadataUrl;
     const uri = std.Uri.parse(url) catch return error.InvalidClientMetadataUrl;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") or uri.host == null or
         uri.user != null or uri.password != null or uri.fragment != null)
@@ -277,7 +277,8 @@ test "an endpoint, an OAuth resource and a client metadata URL refuse a brackete
         "https://[::1]::1]/mcp",          "https://[::1]]/mcp",    "https://[::1]:80]/mcp",
         "http://[::1]evil.test:8080/mcp", "https://[]:80/mcp",     "https://[::1]]:80/mcp",
         "https://[::1]evil.test/mcp",     "https://[::1]:/mcp",    "https://[::1]:65536/mcp",
-        "https://[::1]:+80/mcp",          "https://[::1]:8_0/mcp",
+        "https://[::1]:+80/mcp",          "https://[::1]:8_0/mcp", "https://example.test:+80/mcp",
+        "https://example.test:8_0/mcp",
     };
     for (refused) |url| {
         std.testing.expectError(error.InvalidEndpoint, validateEndpoint(url)) catch |err| {

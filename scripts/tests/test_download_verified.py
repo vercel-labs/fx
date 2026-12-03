@@ -118,7 +118,7 @@ class BenchWorkflowTests(unittest.TestCase):
     def test_startup_latency_installs_hyperfine_through_the_verified_download(self) -> None:
         bench = BENCH.read_text(encoding="utf-8")
         self.assertRegex(bench, r"scripts/download-verified\.sh \\\n\s+\S+hyperfine\S+\.deb \\\n\s+[0-9a-f]{64} \\\n")
-        self.assertIsNone(re.search(r"(?m)^\s*wget\b.*hyperfine", bench))
+        self.assertIsNone(re.search(r"(?m)^[ \t]*wget\b.*hyperfine", bench))
 
     def test_the_pgso_runners_install_hyperfine_through_the_verified_download(self) -> None:
         action = SETUP_PGSO.read_text(encoding="utf-8")
@@ -127,7 +127,7 @@ class BenchWorkflowTests(unittest.TestCase):
         for step in steps:
             with self.subTest(step=step.splitlines()[2].strip()):
                 self.assertIn('"$GITHUB_WORKSPACE/scripts/download-verified.sh"', step)
-                self.assertIsNone(re.search(r"(?m)^\s*curl\b", step))
+                self.assertIsNone(re.search(r"(?m)^[ \t]*curl\b", step))
 
 
 if __name__ == "__main__":

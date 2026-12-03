@@ -174,6 +174,12 @@ jobs:
       - name: Check mod store boundary
         run: ./scripts/check-mods-store-boundary.sh
 
+      - name: Check for unused imports
+        run: ./scripts/check-unused-imports.sh
+
+      - name: Test the unused import check
+        run: python3 -m unittest scripts.tests.test_check_unused_imports
+
       - name: Model-check request recovery
         run: |
           set -euo pipefail
@@ -197,7 +203,7 @@ jobs:
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
       - name: Model-check ACP EOF outbound requests
-        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b design-a-libfx
       - name: Model-check web_fetch DNS cancellation
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/web_fetch_dns/check.sh design-b design-a
       - name: Model-check terminal hang-up
@@ -1640,6 +1646,7 @@ jobs:
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/check-unused-imports.sh
             scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh

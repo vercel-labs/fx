@@ -43,7 +43,7 @@ pub fn needsEncoding(value: []const u8) bool {
 /// `value`, or its `=?base64?...?=` form when it can't be sent as is.
 pub fn encodeValue(gpa: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error![]const u8 {
     if (!needsEncoding(value)) return value;
-    const encoder = std.base64.standard.Encoder;
+    const encoder = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
     const out = try gpa.alloc(u8, "=?base64?".len + encoder.calcSize(value.len) + "?=".len);
     @memcpy(out[0..9], "=?base64?");
     _ = encoder.encode(out[9 .. out.len - 2], value);

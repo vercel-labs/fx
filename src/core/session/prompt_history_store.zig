@@ -3,6 +3,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const session_codec = @import("session_codec.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -260,12 +261,13 @@ pub const Store = struct {
         if (self.durable_home == null) return null;
         const zio = io_mod.getIo();
         var created = false;
-        var file = self.durable_home.?.dir.openFile(zio, history_file, .{
-            .mode = if (writable) .read_write else .read_only,
+        // The read-only open goes through the regular-file helper, which refuses a FIFO without waiting for a writer.
+        var file = (if (writable) self.durable_home.?.dir.openFile(zio, history_file, .{
+            .mode = .read_write,
             .allow_directory = false,
             .follow_symlinks = false,
             .resolve_beneath = true,
-        }) catch |err| switch (err) {
+        }) else io_mod.openExistingReadOnlyRegularFile(self.durable_home.?.dir, history_file, .no_follow)) catch |err| switch (err) {
             error.FileNotFound => create: {
                 if (!create) return null;
                 const new_file = self.durable_home.?.dir.createFile(zio, history_file, .{
@@ -590,7 +592,7 @@ fn serializeRecord(
     try out.writer.writeAll("{\"schema_version\":1,\"timestamp_ms\":");
     try out.writer.print("{d}", .{timestamp_ms});
     try out.writer.writeAll(",\"workspace_root\":");
-    try std.json.Stringify.value(workspace_root, .{}, &out.writer);
+    try text_utils.writeJsonCompact(workspace_root, &out.writer);
     try out.writer.writeAll(",\"text\":");
     try session_codec.writeDurableBytes(&out.writer, text);
     try out.writer.writeAll("}\n");
@@ -1473,6 +1475,33 @@ test "first append creates only private prompt history layout and reports layout
         error.DurableLayoutFailed,
         sync_failed.append(alloc, 1, "/tmp/workspace", "nope"),
     );
+}
+
+test "FXC-2736: a FIFO history file fails a read-only load at once, and the load never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const fx_dir = try profile_paths.rootDir(alloc, home);
+    defer alloc.free(fx_dir);
+    try io_mod.makeDirRecursive(fx_dir);
+    const history = try profile_paths.promptHistoryPath(alloc, home);
+    defer alloc.free(history);
+    const history_z = try alloc.dupeSentinel(u8, history, 0);
+    defer alloc.free(history_z);
+    try testing_fifo.makeFifo(history_z.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(history_z.ptr);
+    defer guard.finish();
+
+    var store = try Store.initFromHome(alloc, home);
+    defer store.deinit(alloc);
+    const loaded = store.loadRecentForWorkspace(alloc, "/tmp/workspace", 100);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, loaded);
 }
 
 test "symlinked durable home is rejected before prompt history reads or writes" {

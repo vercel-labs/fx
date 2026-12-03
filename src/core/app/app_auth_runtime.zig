@@ -300,7 +300,7 @@ pub fn Runtime(comptime App: type) type {
                     .tone = .warning,
                     .body = switch (err) {
                         error.DisconnectNeedsGoogle => "/logout: --disconnect works only with google",
-                        else => "usage: /logout [vercel|google|codex|grok] [--disconnect]",
+                        else => "usage: /" ++ builtin_commands.logout_usage,
                     },
                 });
                 return;

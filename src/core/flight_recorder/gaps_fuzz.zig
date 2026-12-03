@@ -77,3 +77,7 @@ test "a flight recorder summary parses or is refused on fuzzed bytes, and a rend
         }) ++ @import("fuzz_corpus").flight_recorder_gaps.*),
     });
 }
+
+test "every saved input of the flight_recorder_gaps fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").flight_recorder_gaps);
+}

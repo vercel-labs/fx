@@ -20,7 +20,8 @@
 # behaviors with more calls and rebuilds. stream-continue.cfg must pass with
 # Ctrl+G yields, crashes and closed windows, and their continuations on; each stream-continue-mutant-*.cfg
 # plants one read-back bug, and each stream-continue-witness-*.cfg must be
-# violated.
+# violated. With failed commits on, fx may give up a continuation, and the
+# stopped turn must read back as it stopped (StoppedReadsBack).
 #
 # SessionWrite models how a session's writes list the compactor's records
 # (D50) when they run on more than one thread. session-write.cfg must pass
@@ -118,6 +119,8 @@ TurnStream stream-continue-mutant-reader-drops ReadsNoneLost
 TurnStream stream-continue-mutant-reader-drops-crashed ReadsNoneLost
 TurnStream stream-continue-witness-extends NeverExtends
 TurnStream stream-continue-witness-copy NeverCopiedAfterYield
+TurnStream stream-continue-witness-give-up NeverGivenUp
+TurnStream stream-continue-mutant-keeps-given-up StoppedReadsBack
 TurnStream stream-continue-simulate simulate $sim
 SessionWrite session-write -
 SessionWrite session-write-today NoStaleRemoval

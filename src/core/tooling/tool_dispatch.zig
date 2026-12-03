@@ -809,22 +809,22 @@ pub fn presentationLabelValue(presentation: CallPresentation, args: std.json.Obj
 fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
     return switch (kind) {
         .none => null,
-        .name => optionalStringArg(args, "name"),
-        .path => optionalStringArg(args, "path"),
-        .pattern => optionalStringArg(args, "pattern"),
-        .url => optionalStringArg(args, "url"),
-        .command => optionalStringArg(args, "command"),
-        .description => optionalStringArg(args, "description"),
-        .source => optionalStringArg(args, "source"),
-        .resource => optionalStringArg(args, "resource"),
-        .action => optionalStringArg(args, "action"),
-        .query => optionalStringArg(args, "query"),
-        .server => optionalStringArg(args, "server"),
-        .selector => optionalStringArg(args, "selector"),
-        .session_id => optionalStringArg(args, "session_id"),
-        .open => if (optionalStringArg(args, "open")) |value| openLabel(value) else null,
-        .run => optionalStringArg(args, "run"),
-        .search => optionalStringArg(args, "search"),
+        .name => tool_args.optionalStringArg(args, "name"),
+        .path => tool_args.optionalStringArg(args, "path"),
+        .pattern => tool_args.optionalStringArg(args, "pattern"),
+        .url => tool_args.optionalStringArg(args, "url"),
+        .command => tool_args.optionalStringArg(args, "command"),
+        .description => tool_args.optionalStringArg(args, "description"),
+        .source => tool_args.optionalStringArg(args, "source"),
+        .resource => tool_args.optionalStringArg(args, "resource"),
+        .action => tool_args.optionalStringArg(args, "action"),
+        .query => tool_args.optionalStringArg(args, "query"),
+        .server => tool_args.optionalStringArg(args, "server"),
+        .selector => tool_args.optionalStringArg(args, "selector"),
+        .session_id => tool_args.optionalStringArg(args, "session_id"),
+        .open => if (tool_args.optionalStringArg(args, "open")) |value| openLabel(value) else null,
+        .run => tool_args.optionalStringArg(args, "run"),
+        .search => tool_args.optionalStringArg(args, "search"),
     };
 }
 
@@ -852,12 +852,6 @@ test "an open row names the skill, not the path it was opened by" {
         .{ .value = "/", .label = "/" },
     };
     for (cases) |case| try std.testing.expectEqualStrings(case.label, openLabel(case.value));
-}
-
-fn optionalStringArg(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const value = args.get(key) orelse return null;
-    if (value != .string) return null;
-    return value.string;
 }
 
 /// Side-effect-free admission result for a registered tool call.
@@ -1269,6 +1263,7 @@ fn deniedToolResultBody(alloc: Allocator, tool_name: []const u8, decision: permi
 }
 
 pub fn traceDeniedWebSearch(ctx: debug_trace.TraceContext, call: message.ToolCall, reason: core_types.ToolPermissionDenialReason) void {
+    if (!debug_trace.isScopeEnabled("permission")) return;
     if (!core_permissions.isWebSearchToolName(call.name)) return;
 
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);

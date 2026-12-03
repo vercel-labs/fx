@@ -1730,7 +1730,7 @@ const StoryTally = struct {
             .read, .list => {
                 if (std.mem.eql(u8, name, "read_file")) {
                     if (storyArgString(scratch, record, "path")) |path| try addDistinct(&self.read_paths, scratch, path) else self.unnamed_reads += 1;
-                } else if (std.mem.eql(u8, name, "toolbox")) {
+                } else if (toolbox.isCall(name)) {
                     if (storyArgString(scratch, record, "open") == null) {
                         self.toolbox_searches += 1;
                     } else if (toolboxOpensSkill(scratch, record)) {
@@ -2004,6 +2004,16 @@ fn isShellCommandCall(scratch: std.mem.Allocator, record: *const ToolDetailRecor
 fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     const action = storyArgString(scratch, record, "action") orelse return false;
     return std.mem.eql(u8, action, "interact") or std.mem.eql(u8, action, "stop");
+}
+
+/// The command a call's own arguments run. A session follow-up runs none:
+/// it acts on its session's command, which its row reads from the session
+/// (`command_display`), and a `command` it carries, such as a strict-schema
+/// model's "null", is one the tool drops before it runs
+/// (src/tools/shell/shell.zig elideKnownNullFields).
+fn storyCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    if (isSessionFollowUp(scratch, record)) return null;
+    return storyArgString(scratch, record, "command");
 }
 
 /// Core's labels for a shell check, an `interact` call that sends no input:
@@ -2433,24 +2443,28 @@ fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
     return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
 }
 
-/// The site at `host`, in `scratch`.
-fn searchSiteAt(scratch: std.mem.Allocator, host: []const u8) !SearchSite {
+/// The site at `host`, in `scratch`. Null for a host that is only "www.",
+/// which names no site.
+fn searchSiteAt(scratch: std.mem.Allocator, host: []const u8) !?SearchSite {
     const bare = if (startsWithIgnoreCase(host, "www.")) host["www.".len..] else host;
+    if (bare.len == 0) return null;
     for (known_search_sites) |site| if (std.ascii.eqlIgnoreCase(site.host, bare)) return site;
     return .{ .host = bare, .name = try terminalSafeOrSame(scratch, bare) };
 }
 
 /// The sites the JSON list `field` of a search's site argument
-/// (`tool_presentation.webSearchSiteArgument`) names, in `scratch`. Empty for
-/// no list, an empty one, or one fx cannot read.
+/// (`tool_presentation.webSearchSiteArgument`) names, each once, in
+/// `scratch`. Empty for no list, one that names no site, or one fx cannot
+/// read.
 fn filterSearchSites(scratch: std.mem.Allocator, field: ?JsonField) ![]const SearchSite {
     const raw = switch (field orelse return &.{}) {
         .array => |raw| raw,
         else => return &.{},
     };
     if (plainSite(raw)) |host| {
+        const site = try searchSiteAt(scratch, host) orelse return &.{};
         const one = try scratch.alloc(SearchSite, 1);
-        one[0] = try searchSiteAt(scratch, host);
+        one[0] = site;
         return one;
     }
     if (json_depth.exceeds(raw)) return &.{};
@@ -2459,7 +2473,11 @@ fn filterSearchSites(scratch: std.mem.Allocator, field: ?JsonField) ![]const Sea
         else => return &.{},
     };
     var sites: std.ArrayList(SearchSite) = .empty;
-    for (hosts) |host| if (host.len > 0) try sites.append(scratch, try searchSiteAt(scratch, host));
+    next: for (hosts) |host| {
+        const site = try searchSiteAt(scratch, host) orelse continue;
+        for (sites.items) |named| if (std.ascii.eqlIgnoreCase(named.host, site.host)) continue :next;
+        try sites.append(scratch, site);
+    }
     return sites.items;
 }
 
@@ -2515,8 +2533,7 @@ fn namesSearchSite(word: []const u8, sites: []const SearchSite) bool {
 /// filter: a `site:` word first, then a site's own word, such as "github".
 fn querySearchSite(scratch: std.mem.Allocator, words: []const []const u8) !?SearchSite {
     for (words) |word| if (startsWithIgnoreCase(word, "site:")) {
-        const host = std.mem.trimEnd(u8, word["site:".len..], "/");
-        if (host.len > 0) return try searchSiteAt(scratch, host);
+        if (try searchSiteAt(scratch, std.mem.trimEnd(u8, word["site:".len..], "/"))) |site| return site;
     };
     for (words) |word| for (known_search_sites) |site| if (site.word) |site_word| {
         if (std.ascii.eqlIgnoreCase(word, site_word)) return site;
@@ -2675,15 +2692,67 @@ fn readWebSearches(scratch: std.mem.Allocator, rows: []StoryRow, read: *SearchSi
 
 /// How the web searches among a group's `rows` name themselves under its
 /// header: with no verb when the group holds only web searches, and with no
-/// site when the header names the one every search kept to.
-fn webSearchChildForm(rows: []const StoryRow, tally: StoryTally) WebSearchRowForm {
+/// site when `sites_in_header`, the header as drawn names the site every
+/// search kept to (`headerNamesSearchSite`).
+fn webSearchChildForm(rows: []const StoryRow, sites_in_header: bool) WebSearchRowForm {
     const only_searches = for (rows) |*row| {
         // A row with a search's words is a web search's.
         if (row.web_search != null) continue;
         const record = row.detail orelse break false;
         if (!tooling_presentation.isWebSearchName(record.tool_name)) break false;
     } else true;
-    return .{ .child = .{ .verb = !only_searches, .sites_in_header = tally.web_search_site == .shared } };
+    return .{ .child = .{ .verb = !only_searches, .sites_in_header = sites_in_header } };
+}
+
+/// Whether a group's drawn `header` names the site every web search kept to,
+/// whole, as "searched GitHub": only then do its search rows leave the site
+/// out. A header that folds the searches into ", and more", or that a
+/// narrow row cuts before the site, does not.
+fn headerNamesSearchSite(scratch: std.mem.Allocator, header: []const u8, tally: StoryTally) !bool {
+    const site = switch (tally.web_search_site) {
+        .shared => |shared| shared,
+        .none_yet, .the_web => return false,
+    };
+    var plain: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < header.len) {
+        if (header[index] == 0x1b and index + 1 < header.len and header[index + 1] == '[') {
+            index += 2;
+            while (index < header.len and !(header[index] >= 0x40 and header[index] <= 0x7e)) index += 1;
+            index += 1;
+            continue;
+        }
+        try plain.append(scratch, header[index]);
+        index += 1;
+    }
+    for ([_][]const u8{ "earched ", "earching " }) |verb| {
+        const phrase = try std.mem.concat(scratch, u8, &.{ verb, site });
+        var from: usize = 0;
+        while (std.mem.find(u8, plain.items[from..], phrase)) |at| {
+            const end = from + at + phrase.len;
+            if (end == plain.items.len or plain.items[end] == ' ' or plain.items[end] == ',') return true;
+            from = end;
+        }
+    }
+    return false;
+}
+
+/// Where the outermost parenthesis that `text` leaves open, from `from` on,
+/// opens, however many closed ones it holds; null when every one closes.
+fn firstUnclosedParen(text: []const u8, from: usize) ?usize {
+    var depth: usize = 0;
+    var outer: ?usize = null;
+    for (text[from..], from..) |byte, at| switch (byte) {
+        '(' => {
+            if (depth == 0) outer = at;
+            depth += 1;
+        },
+        ')' => if (depth > 0) {
+            depth -= 1;
+        },
+        else => {},
+    };
+    return if (depth > 0) outer else null;
 }
 
 /// Words a cut row never ends on, since what they lead to is cut away.
@@ -2714,18 +2783,20 @@ fn clipAtWordEnd(scratch: std.mem.Allocator, lead: []const u8, body: []const u8,
         if (space < words_start) return column_cut;
         cut = cut[0..space];
     }
+    // A trim can reach back past the words' start: past a dash right after
+    // it, or past the space before it once the parenthesis step cut back to
+    // a parenthesis that opens every word. Then no word is left to keep, and
+    // the row cuts where it ends.
     while (true) {
         const before = cut.len;
         cut = std.mem.trimEnd(u8, cut, " ,;:-");
-        if (std.mem.findScalarLast(u8, cut, '(')) |open| {
-            if (open >= words_start and std.mem.findScalar(u8, cut[open..], ')') == null) cut = cut[0..open];
-        }
+        if (cut.len <= words_start) return column_cut;
+        if (firstUnclosedParen(cut, words_start)) |open| cut = cut[0..open];
         if (std.mem.findScalarLast(u8, cut, ' ')) |space| {
             if (space >= words_start and isCutEndWord(cut[space + 1 ..])) cut = cut[0..space];
         }
         if (cut.len == before) break;
     }
-    if (cut.len <= words_start) return column_cut;
     return std.mem.concat(scratch, u8, &.{ lead, cut, "…", tail });
 }
 
@@ -3336,7 +3407,7 @@ fn pendingCallRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: Transcrip
 fn combinedCommandSteps(scratch: std.mem.Allocator, records: []const *const ToolDetailRecord) !ShortCommand {
     var ran: std.ArrayList([]const u8) = .empty;
     for (records) |record| {
-        const source = storyArgString(scratch, record, "command") orelse record.command_display orelse continue;
+        const source = storyCommandArg(scratch, record) orelse record.command_display orelse continue;
         const before = ran.items.len;
         var raw_steps: usize = 0;
         if (!try collectShortSteps(scratch, source, &ran, &raw_steps, 0) or ran.items.len == before) {
@@ -3707,7 +3778,7 @@ const OutputSourceName = struct { full: []const u8, short: []const u8 };
 
 fn outputSourceName(scratch: std.mem.Allocator, source: *const ToolDetailRecord) !?OutputSourceName {
     if (isShellCommandCall(scratch, source)) {
-        const command = storyArgString(scratch, source, "command") orelse source.command_display orelse return null;
+        const command = storyCommandArg(scratch, source) orelse source.command_display orelse return null;
         const trimmed = std.mem.trim(u8, command, " \t\r\n");
         return .{ .full = trimmed, .short = try shortCommand(scratch, command) orelse trimmed };
     }
@@ -4324,6 +4395,9 @@ test "a web search with no site filter names a site its query names, and its row
         .{ .query = "github", .row = "● Searched GitHub for github" },
         // A query that is only search syntax names its site, and no syntax.
         .{ .query = "site:github.com", .row = "● Searched GitHub" },
+        // A `site:` word with no host names no site, so a site's own word
+        // after it still does.
+        .{ .query = "site:www. github zig", .row = "● Searched GitHub for zig" },
     };
     inline for (cases) |case| try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", case.query, "", "", .completed)}, 120, case.row);
     // A cut row never ends on a small word, on punctuation, or inside an
@@ -4336,6 +4410,79 @@ test "a web search with no site filter names a site its query names, and its row
         .{ .query = "zaubacorpscrapercinlookupdirectoryexport", .cols = 40, .row = "● Searched the web for zaubacorpscraper…" },
     };
     inline for (cut_cases) |case| try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", case.query, "", "", .completed)}, case.cols, case.row);
+    // A cut never ends inside a parenthesis that is still open, however many
+    // closed ones come before the cut.
+    try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", "zig agents (crawl4ai (python) firecrawl camoufox)", "", "", .completed)}, 55, "● Searched the web for zig agents…");
+    try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", "zig agents (crawl4ai (python)) firecrawl camoufox and more tools", "", "", .completed)}, 60, "● Searched the web for zig agents (crawl4ai (python))…");
+}
+
+test "a cut search row whose words open with a parenthesis or a dash keeps a word, alone or among other work" {
+    const alloc = std.testing.allocator;
+    // Each word-end cut trims back past the space before the words: to the
+    // parenthesis that holds them all, or past a dash and the space before
+    // it. The row then cuts where it ends, as for one long word.
+    const paren = "(crawl4ai (python) firecrawl camoufox playwright)";
+    const dash = "- supercalifragilisticexpialidociousandsomemore words";
+    try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", paren, "", "", .completed)}, 45, "● Searched the web for (crawl4ai (python) fi…");
+    try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", dash, "", "", .completed)}, 45, "● Searched the web for - supercalifragilisti…");
+    const read = SearchCallForTest{ .entry = .{ .raw_bytes = .{ .id = 1, .bytes = "● Read src/main.zig\n", .class = .tool_status } }, .detail = storyReadDetailForTest(1, "src/main.zig") };
+    try expectSearchRowsForTest(alloc, &.{ read, webSearchCallForTest(2, "exa_search", paren, "", "", .completed) }, 40, "● Searched the web, read a file\n├ Read main.zig\n└ Searched (crawl4ai (python) firecrawl…");
+    try expectSearchRowsForTest(alloc, &.{ read, webSearchCallForTest(2, "exa_search", dash, "", "", .completed) }, 40, "● Searched the web, read a file\n├ Read main.zig\n└ Searched - supercalifragilisticexpial…");
+}
+
+test "a site filter names each site once, and a host that is only www. names none" {
+    const alloc = std.testing.allocator;
+    const Case = struct { domains: []const u8, row: []const u8 };
+    const cases = [_]Case{
+        .{ .domains = ",\"include_domains\":[\"www.\",\"github.com\"]", .row = "● Searched GitHub for zig tls" },
+        .{ .domains = ",\"include_domains\":[\"www.\",\"www.\"]", .row = "● Searched the web for zig tls" },
+        .{ .domains = ",\"include_domains\":[\"github.com\",\"www.github.com\",\"GitHub.com\"]", .row = "● Searched GitHub for zig tls" },
+    };
+    inline for (cases) |case| try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", "zig tls", case.domains, "", .completed)}, 120, case.row);
+}
+
+test "a search row names its site whenever the header it is drawn under does not" {
+    const alloc = std.testing.allocator;
+    const read = "● Read src/main.zig\n";
+    const reads = [_]SearchCallForTest{
+        .{ .entry = .{ .raw_bytes = .{ .id = 1, .bytes = read, .class = .tool_status } }, .detail = storyReadDetailForTest(1, "src/main.zig") },
+        .{ .entry = .{ .raw_bytes = .{ .id = 2, .bytes = "● Read src/net.zig\n", .class = .tool_status } }, .detail = storyReadDetailForTest(2, "src/net.zig") },
+    };
+    const page = "https://ziglang.org/download/";
+    const fetch = SearchCallForTest{ .entry = fetchEntryForTest(4, "● Fetched " ++ page ++ "\n"), .detail = fetchDetailForTest(4, page, .completed) };
+    const search = webSearchCallForTest(5, "exa_search", "zig tls client", ",\"include_domains\":[\"github.com\"]", "", .completed);
+    const command = SearchCallForTest{ .entry = .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran sh check.sh\n", .class = .tool_status } }, .detail = storyCommandDetail(3, "{\"action\":\"run\",\"command\":\"sh check.sh\"}", 0, null) };
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const Case = struct { calls: []const SearchCallForTest, cols: u16 };
+    // Three kinds of work fill the header, so ", and more" holds the
+    // searches; and a narrow header leaves the searches out.
+    const cases = [_]Case{
+        .{ .calls = &.{ reads[0], reads[1], command, fetch, search }, .cols = 120 },
+        .{ .calls = &.{ fetch, search }, .cols = 30 },
+    };
+    // Live, where the calls share one presentation group, and after a
+    // resume, where none has one.
+    for (cases) |case| for ([_]bool{ true, false }) |live| {
+        const entries = try scratch.alloc(TranscriptEntry, case.calls.len);
+        const details = try scratch.alloc(ToolDetailRecord, case.calls.len);
+        for (case.calls, entries, details) |call, *entry, *detail| {
+            entry.* = call.entry;
+            detail.* = call.detail;
+            if (live) detail.presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 };
+        }
+        const text = try visibleLinesForTest(scratch, try paintedGroupForTest(scratch, entries, details, case.cols), case.cols);
+        errdefer std.debug.print("{d} cols:\n{s}\n", .{ case.cols, text });
+        var lines = std.mem.splitScalar(u8, std.mem.trim(u8, text, "\n"), '\n');
+        const header = lines.first();
+        try std.testing.expect(std.mem.find(u8, header, "GitHub") == null);
+        var named = false;
+        while (lines.next()) |line| if (std.mem.find(u8, line, "Searched zig") != null) {
+            named = std.mem.endsWith(u8, std.mem.trimEnd(u8, line, " "), " · GitHub");
+        };
+        try std.testing.expect(named);
+    };
 }
 
 test "web searches kept to different sites name the web, and each row names its own site" {
@@ -5684,7 +5831,7 @@ fn shellCallNeverRan(scratch: std.mem.Allocator, record: *const ToolDetailRecord
     if (record.outcome != .failed or !isShellCommandCall(scratch, record)) return false;
     if (record.invalid_field_count > 0) return true;
     const result = record.result orelse return false;
-    const correction = tool_result_errors.inspectTerminalActionFieldCorrection(scratch, result) catch return false;
+    const correction = tool_result_errors.inspectTerminalActionFieldCorrection(result) catch return false;
     return correction != null;
 }
 
@@ -5703,7 +5850,7 @@ fn neverRanReason(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !
         record.invalid_field_count
     else blk: {
         const result = record.result orelse return null;
-        const correction = tool_result_errors.inspectTerminalActionFieldCorrection(scratch, result) catch return null;
+        const correction = tool_result_errors.inspectTerminalActionFieldCorrection(result) catch return null;
         break :blk (correction orelse return null).invalid_field_count;
     };
     if (count == 0) return null;
@@ -5714,7 +5861,7 @@ fn neverRanReason(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !
 /// form of its command, so a fixed request for the same steps counts as its
 /// retry even when the model also reworded the command.
 fn shellRetryKey(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
-    const command = storyArgString(scratch, record, "command") orelse record.command_display orelse return null;
+    const command = storyCommandArg(scratch, record) orelse record.command_display orelse return null;
     if (std.mem.trim(u8, command, " \t\r\n").len == 0) return null;
     const short = try shortCommand(scratch, command) orelse command;
     return try std.mem.concat(scratch, u8, &.{ "shell\x00", short });
@@ -5747,7 +5894,7 @@ fn statusFileIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail
 fn streamingToolboxIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*const ToolDetailRecord, identity: StoryIdentity) !StoryIdentity {
     if (identity.kind != .mcp) return identity;
     const record = detail orelse return identity;
-    if (record.outcome != null or !std.mem.eql(u8, record.tool_name, "toolbox")) return identity;
+    if (record.outcome != null or !toolbox.isCall(record.tool_name)) return identity;
     if (storyArgString(scratch, record, "run") != null) return identity;
     const phrase = try entryStatus(scratch, entry) orelse return identity;
     const prefix = tooling_presentation.mcp_running_label ++ " ";
@@ -5798,7 +5945,7 @@ pub fn extractProjectionFlagsFromResult(alloc: std.mem.Allocator, detail: *ToolD
     defer arena_state.deinit();
     const scratch = arena_state.allocator();
     if (detail.outcome == .failed and isShellCommandCall(scratch, detail)) {
-        if (tool_result_errors.inspectTerminalActionFieldCorrection(scratch, res) catch null) |correction| {
+        if (tool_result_errors.inspectTerminalActionFieldCorrection(res) catch null) |correction| {
             detail.invalid_field_count = @intCast(@min(correction.invalid_field_count, std.math.maxInt(u16)));
         }
     }
@@ -6212,13 +6359,17 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
             // run still joins, so a row can say "passed on the 3rd run".
             if (record.outcome) |outcome| if (outcome == .denied or outcome == .cancelled) return .{};
             if (shellCallNeverRan(scratch, record)) return .{};
-            if (storyArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
+            // A follow-up names the session it acts on. A run's session is
+            // the one its result names: a `session_id` the run carries, such
+            // as a strict-schema model's "null", is one the tool drops
+            // before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+            if (isSessionFollowUp(scratch, record)) if (storyArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
             if (record.command_session_id) |id| if (id.len > 0) return .{ .kind = .session, .key = id };
             if (record.result) |result| if (jsonField(scratch, result, "session_id")) |field| switch (field) {
                 .string => |id| if (id.len > 0) return .{ .kind = .session, .key = id },
                 else => {},
             };
-            const command = storyArgString(scratch, record, "command") orelse record.command_display orelse "";
+            const command = storyCommandArg(scratch, record) orelse record.command_display orelse "";
             if (command.len > 0) return .{ .kind = .command, .key = command };
             return .{};
         },
@@ -6595,7 +6746,7 @@ fn sessionLaunchCommand(scratch: std.mem.Allocator, details: []const ToolDetailR
         const run = &details[index];
         if (run.entry_id >= record.entry_id or isSessionFollowUp(scratch, run)) continue;
         const run_display = run.command_display orelse continue;
-        if (std.mem.eql(u8, run_display, display)) return storyArgString(scratch, run, "command");
+        if (std.mem.eql(u8, run_display, display)) return storyCommandArg(scratch, run);
     }
     return null;
 }
@@ -6734,7 +6885,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     // call the model got wrong, and leaves why to Ctrl+O, unless the turn
     // ended on it, as for any failure a turn ends on.
     if (row.detail) |record| if (shellCallNeverRan(scratch, record)) {
-        const command = storyArgString(scratch, record, "command") orelse row.launch_command orelse record.command_display orelse record.tool_name;
+        const command = storyCommandArg(scratch, record) orelse row.launch_command orelse record.command_display orelse record.tool_name;
         const short = try shortCommand(scratch, command) orelse try terminalSafeText(scratch, command);
         const phrase = try inFailureStyle(scratch, try std.mem.concat(scratch, u8, &.{ "Couldn't run ", short }), style);
         const reason = if (row.ends_turn) try neverRanReason(scratch, record) orelse "" else "";
@@ -7214,7 +7365,7 @@ fn programReports(line: []const u8, programs: []const []const u8) bool {
 /// The programs a command runs, by name, such as "sed" and "git" for
 /// "sed -n 2p f && git status", so its output can tell their own messages.
 fn commandPrograms(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ![]const []const u8 {
-    const command = storyArgString(scratch, record, "command") orelse record.command_display orelse return &.{};
+    const command = storyCommandArg(scratch, record) orelse record.command_display orelse return &.{};
     var steps: std.ArrayList([]const u8) = .empty;
     var raw_steps: usize = 0;
     if (!try collectShortSteps(scratch, command, &steps, &raw_steps, 0)) return &.{};
@@ -7392,7 +7543,7 @@ fn failedVerb(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]co
     };
     for (verbs) |entry| if (std.mem.eql(u8, record.tool_name, entry.tool)) return entry.verb;
     if (std.mem.eql(u8, record.tool_name, "subagent")) return null;
-    if (std.mem.eql(u8, record.tool_name, "toolbox")) {
+    if (toolbox.isCall(record.tool_name)) {
         for ([_][]const u8{ "open", "run", "search" }) |action| if (storyArgString(scratch, record, action) != null) return action;
         return "use";
     }
@@ -7671,7 +7822,7 @@ fn writeGroupBlock(
     if (collapse_tool_calls) return header;
     try out.writeAll(header);
 
-    const search_form = webSearchChildForm(rows.items, tally);
+    const search_form = webSearchChildForm(rows.items, try headerNamesSearchSite(scratch, header, tally));
     if (single_row) |row| {
         try writeRowDetails(alloc, scratch, out, lines, row, "  ", cols, style);
     } else for (rows.items, 0..) |*row, row_index| {
@@ -7958,7 +8109,7 @@ const short_command_max_len = 60;
 
 /// What a word means to the short form, from the lists below. A word can be
 /// in several, such as `sh`, a shell and an interpreter.
-const WordRoles = packed struct {
+const WordRoles = packed struct(u16) {
     shell_setup: bool = false,
     leading_keyword: bool = false,
     step_keyword: bool = false,
@@ -7969,28 +8120,58 @@ const WordRoles = packed struct {
     interpreter: bool = false,
     command_operator: bool = false,
     redirection: bool = false,
+    _pad: u6 = 0,
 };
 
-/// Every word of the lists below with its roles. One table, so a token costs
-/// one lookup and the binary holds one lookup's code.
-const word_roles = blk: {
-    const lists = .{
-        .{ "shell_setup", shell_setup_programs },
-        .{ "leading_keyword", leading_keywords },
-        .{ "step_keyword", step_keywords },
-        .{ "wrapper", wrapper_programs },
-        .{ "output_filter", output_filter_programs },
-        .{ "plain", plain_programs },
-        .{ "shell", shell_programs },
-        .{ "interpreter", interpreter_programs },
-        .{ "command_operator", command_operators },
-        .{ "redirection", redirection_operators },
-    };
-    @setEvalBranchQuota(100_000);
+const word_roles_lists = .{
+    .{ "shell_setup", shell_setup_programs },
+    .{ "leading_keyword", leading_keywords },
+    .{ "step_keyword", step_keywords },
+    .{ "wrapper", wrapper_programs },
+    .{ "output_filter", output_filter_programs },
+    .{ "plain", plain_programs },
+    .{ "shell", shell_programs },
+    .{ "interpreter", interpreter_programs },
+    .{ "command_operator", command_operators },
+    .{ "redirection", command_lex.redirection_operators },
+};
+
+const word_roles_meta = blk: {
+    @setEvalBranchQuota(200_000);
+    var words: [256][]const u8 = undefined;
+    var count: usize = 0;
+    var max_len: usize = 0;
+    var total_bytes: usize = 0;
+    for (word_roles_lists) |list| {
+        for (list[1]) |word| {
+            const seen = for (words[0..count]) |known| {
+                if (std.mem.eql(u8, known, word)) break true;
+            } else false;
+            if (!seen) {
+                words[count] = word;
+                count += 1;
+                if (word.len > max_len) max_len = word.len;
+                total_bytes += word.len + 2;
+            }
+        }
+    }
+    break :blk .{ .max_len = max_len, .total_bytes = total_bytes };
+};
+
+const WordRolesTable = struct {
+    offsets: [word_roles_meta.max_len + 2]u16,
+    bytes: [word_roles_meta.total_bytes]u8,
+};
+
+/// Every word of the lists below with its roles, packed into one pointer-free
+/// byte table grouped by word length so lookups need no `[]const []const u8`
+/// slice array in `__DATA_CONST,__const`.
+const word_roles_table: WordRolesTable = blk: {
+    @setEvalBranchQuota(200_000);
     var words: [256][]const u8 = undefined;
     var roles: [256]WordRoles = undefined;
     var count: usize = 0;
-    for (lists) |list| {
+    for (word_roles_lists) |list| {
         for (list[1]) |word| {
             const index = for (words[0..count], 0..) |known, at| {
                 if (std.mem.eql(u8, known, word)) break at;
@@ -8003,14 +8184,33 @@ const word_roles = blk: {
             @field(roles[index], list[0]) = true;
         }
     }
-    var entries: [count]struct { []const u8, WordRoles } = undefined;
-    for (&entries, words[0..count], roles[0..count]) |*entry, word, role| entry.* = .{ word, role };
-    const final = entries;
-    break :blk std.StaticStringMap(WordRoles).initComptime(&final);
+    var table: WordRolesTable = undefined;
+    var pos: usize = 0;
+    for (0..word_roles_meta.max_len + 1) |len| {
+        table.offsets[len] = @intCast(pos);
+        for (words[0..count], roles[0..count]) |w, role| {
+            if (w.len != len) continue;
+            @memcpy(table.bytes[pos..][0..len], w);
+            pos += len;
+            std.mem.writeInt(u16, table.bytes[pos..][0..2], @bitCast(role), .little);
+            pos += 2;
+        }
+    }
+    table.offsets[word_roles_meta.max_len + 1] = @intCast(pos);
+    break :blk table;
 };
 
 noinline fn wordRoles(word: []const u8) WordRoles {
-    return word_roles.get(word) orelse .{};
+    if (word.len == 0 or word.len > word_roles_meta.max_len) return .{};
+    const stride = word.len + 2;
+    var pos: usize = word_roles_table.offsets[word.len];
+    const end: usize = word_roles_table.offsets[word.len + 1];
+    while (pos < end) : (pos += stride) {
+        if (std.mem.eql(u8, word_roles_table.bytes[pos..][0..word.len], word)) {
+            return @bitCast(std.mem.readInt(u16, word_roles_table.bytes[pos + word.len ..][0..2], .little));
+        }
+    }
+    return .{};
 }
 
 /// Programs that change the shell's own state rather than run work, so a
@@ -8083,11 +8283,6 @@ const interpreter_programs = [_][]const u8{
 
 const command_operators = [_][]const u8{
     ";", "(", ")", "{", "}", "|", "||", "&", "&&",
-};
-
-const redirection_operators = [_][]const u8{
-    "<",  ">",  ">>", "<<",  "<<<", "<&", "<>",
-    ">|", ">&", "&>", "&>>",
 };
 
 /// One step of a shell command as the short form shows it.
@@ -8300,7 +8495,7 @@ fn expansionClose(command: []const u8, tokens: []const command_lex.ArgvToken, in
     const after_dollar = token.start > 0 and command[token.start - 1] == '$';
     return switch (token.value[0]) {
         '(' => if (after_dollar) ')' else null,
-        '{' => if (after_dollar or (token.end < command.len and !std.ascii.isWhitespace(command[token.end]))) '}' else null,
+        '{' => if (after_dollar or (token.end < command.len and !command_lex.is_whitespace(command[token.end]))) '}' else null,
         else => null,
     };
 }
@@ -8409,7 +8604,7 @@ const unnamed_command = "command";
 /// does not lex or only sets variables: the first program its lexed `text`
 /// names, such as "python3", or unnamed_command when it names none.
 fn unnamedCommandName(text: []const u8) []const u8 {
-    var words = std.mem.tokenizeAny(u8, text, " \t\r\n;&|(){}<>");
+    var words = std.mem.tokenizeAny(u8, text, command_lex.whitespace ++ ";&|(){}<>");
     while (words.next()) |word| {
         const roles = wordRoles(word);
         if (isEnvAssignment(word) or roles.leading_keyword or roles.wrapper) continue;
@@ -8653,6 +8848,11 @@ const ShortTextScan = struct {
     /// Here-documents whose bodies start on the next line.
     here_docs: std.ArrayList(HereDoc) = .empty,
     here_document: bool = false,
+    /// The bytes of the last run of line continuations that `escape`
+    /// dropped, for `atWordStart`. A `\` and newline that end a comment or a
+    /// here-document line are no continuation and never land here.
+    joined_from: usize = 0,
+    joined_until: usize = 0,
 
     const HereDoc = struct { delimiter: []const u8, strip_tabs: bool };
     const Error = std.mem.Allocator.Error;
@@ -8682,30 +8882,34 @@ const ShortTextScan = struct {
                     try self.escape(keep);
                     continue;
                 },
-                '$' => if (std.mem.startsWith(u8, rest, "$((")) {
-                    try self.arithmetic(keep);
-                    continue;
-                } else if (std.mem.startsWith(u8, rest, "$(")) {
-                    try self.substitution(keep);
-                    continue;
+                '$' => switch (self.dollarOpens()) {
+                    .arithmetic => {
+                        try self.arithmetic(keep);
+                        continue;
+                    },
+                    .substitution => {
+                        try self.substitution(keep);
+                        continue;
+                    },
+                    .other => {},
                 },
                 '#' => if (self.atWordStart()) {
                     // A comment runs to the end of its line.
                     self.index = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
                     continue;
                 },
-                '<', '>' => if (rest.len > 1 and rest[1] == '(') {
-                    self.index += 2;
+                '<', '>' => if (self.operatorEnd("<(") orelse self.operatorEnd(">(")) |end| {
+                    self.index = end;
                     _ = try self.skipToClose();
                     try self.emit(keep, "''");
                     continue;
-                } else if (std.mem.startsWith(u8, rest, "<<<")) {
+                } else if (self.operatorEnd("<<<")) |end| {
                     // A here-string opens no here-document.
                     try self.emit(keep, "<<<");
-                    self.index += 3;
+                    self.index = end;
                     continue;
-                } else if (std.mem.startsWith(u8, rest, "<<")) {
-                    try self.hereDoc(keep);
+                } else if (self.operatorEnd("<<")) |end| {
+                    try self.hereDoc(keep, end);
                     continue;
                 },
                 '(' => if (self.opensArray() or self.qualifiesWord()) {
@@ -8759,9 +8963,10 @@ const ShortTextScan = struct {
             }
             if (closers.last().? == '"') {
                 if (byte == '"') _ = closers.pop();
-                if (byte == '$' and self.index < command.len and command[self.index] == '(') {
+                const open = command_lex.skipLineContinuations(command, self.index);
+                if (byte == '$' and open < command.len and command[open] == '(') {
                     try closers.append(self.scratch, ')');
-                    self.index += 1;
+                    self.index = open + 1;
                 }
                 continue;
             }
@@ -8779,10 +8984,31 @@ const ShortTextScan = struct {
         return false;
     }
 
+    /// Where `operator` ends when it starts at the scan's byte, or null. A line
+    /// continuation may come between its bytes, as in `<\<newline><`, since
+    /// the shell removes it first.
+    fn operatorEnd(self: *const ShortTextScan, operator: []const u8) ?usize {
+        var at = self.index;
+        for (operator, 0..) |byte, position| {
+            if (position > 0) at = command_lex.skipLineContinuations(self.command, at);
+            if (at >= self.command.len or self.command[at] != byte) return null;
+            at += 1;
+        }
+        return at;
+    }
+
+    /// What the `$` at the scan opens. A line continuation may come between
+    /// its bytes, as in `$\<newline>(`, since the shell removes it first.
+    fn dollarOpens(self: *const ShortTextScan) enum { arithmetic, substitution, other } {
+        const open = command_lex.skipLineContinuations(self.command, self.index + 1);
+        if (open >= self.command.len or self.command[open] != '(') return .other;
+        return if (command_lex.byteAfterContinuations(self.command, open + 1) == '(') .arithmetic else .substitution;
+    }
+
     /// A `$( )`, which stays as `$()`. The scan keeps the script of one in
     /// the text it keeps, for the step the script belongs to.
     fn substitution(self: *ShortTextScan, keep: bool) Error!void {
-        self.index += "$(".len;
+        self.index = command_lex.skipLineContinuations(self.command, self.index + 1) + "(".len;
         const start = self.index;
         const closed = try self.skipToClose();
         const script_end = if (closed) self.index - 1 else self.index;
@@ -8814,12 +9040,16 @@ const ShortTextScan = struct {
                     try self.escape(keep);
                     continue;
                 },
-                '$' => if (std.mem.startsWith(u8, rest, "$((")) {
-                    try self.arithmetic(keep);
-                    continue;
-                } else if (std.mem.startsWith(u8, rest, "$(")) {
-                    try self.substitution(keep);
-                    continue;
+                '$' => switch (self.dollarOpens()) {
+                    .arithmetic => {
+                        try self.arithmetic(keep);
+                        continue;
+                    },
+                    .substitution => {
+                        try self.substitution(keep);
+                        continue;
+                    },
+                    .other => {},
                 },
                 else => {},
             }
@@ -8834,16 +9064,28 @@ const ShortTextScan = struct {
     /// quotes nothing, so both drop out.
     fn escape(self: *ShortTextScan, keep: bool) Error!void {
         const next = self.index + 1;
-        if (next < self.command.len and self.command[next] != '\n') try self.emit(keep, self.command[self.index .. next + 1]);
+        if (next < self.command.len and self.command[next] == '\n') {
+            if (self.index != self.joined_until) self.joined_from = self.index;
+            self.joined_until = next + 1;
+        } else if (next < self.command.len) {
+            try self.emit(keep, self.command[self.index .. next + 1]);
+        }
         self.index = @min(next + 1, self.command.len);
     }
 
-    /// `$(( ... ))`, whose `<<` is a shift, not a here-document.
+    /// `$(( ... ))`, whose `<<` is a shift, not a here-document. It stays as
+    /// `$(())`, as a `$( )` stays as `$()`: its words run no step, and a quote
+    /// of a `$( )` inside it, as in `"$(( $(printf "1") ))"`, must not end the
+    /// quotes around it. A `\` takes the byte after it, so a `)` after one
+    /// closes nothing.
     fn arithmetic(self: *ShortTextScan, keep: bool) Error!void {
-        const start = self.index;
         var depth: usize = 0;
         while (self.index < self.command.len) {
             const byte = self.command[self.index];
+            if (byte == '\\' and self.index + 1 < self.command.len) {
+                self.index += 2;
+                continue;
+            }
             self.index += 1;
             if (byte == '(') depth += 1;
             if (byte == ')') {
@@ -8851,20 +9093,26 @@ const ShortTextScan = struct {
                 if (depth == 0) break;
             }
         }
-        try self.emit(keep, self.command[start..self.index]);
+        try self.emit(keep, "$(())");
     }
 
     /// A here-document's `<<` and delimiter, which stay as `<< ''`. Its body
     /// is on the lines after the one that opens it, and drops out there. In
     /// a command core folded into one line, the body runs on from here to
     /// the delimiter as a word of its own, or to the end, and drops out, and
-    /// what comes after it starts a new line.
-    fn hereDoc(self: *ShortTextScan, keep: bool) Error!void {
+    /// what comes after it starts a new line. `operator_end` is where its `<<`
+    /// ends. A line continuation may come before the `-` of `<<-`, among the
+    /// blanks, and in the delimiter.
+    fn hereDoc(self: *ShortTextScan, keep: bool, operator_end: usize) Error!void {
         const command = self.command;
-        var scan = self.index + "<<".len;
+        var scan = command_lex.skipLineContinuations(command, operator_end);
         const strip_tabs = scan < command.len and command[scan] == '-';
         if (strip_tabs) scan += 1;
-        while (scan < command.len and (command[scan] == ' ' or command[scan] == '\t')) scan += 1;
+        while (true) {
+            scan = command_lex.skipLineContinuations(command, scan);
+            if (scan >= command.len or (command[scan] != ' ' and command[scan] != '\t')) break;
+            scan += 1;
+        }
         // The delimiter is one word, with its quotes and escapes taken out.
         var delimiter: std.ArrayList(u8) = .empty;
         var delimiter_quote: u8 = 0;
@@ -8878,8 +9126,15 @@ const ShortTextScan = struct {
                 delimiter_quote = c;
                 continue;
             }
-            if (c == '\\') continue;
-            if (std.ascii.isWhitespace(c) or std.mem.findScalar(u8, ";&|<>()", c) != null) break;
+            if (c == '\\') {
+                // A line continuation joins the word, and any other `\` quotes the byte after it.
+                if (scan + 1 < command.len) {
+                    scan += 1;
+                    if (command[scan] != '\n') try delimiter.append(self.scratch, command[scan]);
+                }
+                continue;
+            }
+            if (command_lex.is_whitespace(c) or std.mem.findScalar(u8, ";&|<>()", c) != null) break;
             try delimiter.append(self.scratch, c);
         }
         self.index = scan;
@@ -8900,7 +9155,9 @@ const ShortTextScan = struct {
             if (position > 0 and self.index < command.len) self.index += 1;
             while (self.index < command.len) {
                 const line_end = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
-                var line = std.mem.trimEnd(u8, command[self.index..line_end], "\r");
+                // A `\r` stays in the line, as in the delimiter: only a line
+                // that is the delimiter, `\r` and all, closes the document.
+                var line = command[self.index..line_end];
                 if (here_doc.strip_tabs) line = std.mem.trimStart(u8, line, "\t");
                 self.index = line_end;
                 if (std.mem.eql(u8, line, here_doc.delimiter)) break;
@@ -8914,29 +9171,44 @@ const ShortTextScan = struct {
     }
 
     /// Whether a word starts at the scan's byte, so a `#` there opens a
-    /// comment.
+    /// comment. A line continuation that `escape` dropped just before it
+    /// joins it to the word before, so `a\<newline>#b` is the word `a#b`.
+    /// A `\` that ends a comment or a here-document line joins nothing.
     fn atWordStart(self: *const ShortTextScan) bool {
-        return self.index == 0 or std.mem.findScalar(u8, " \t\n;&|()<>", self.command[self.index - 1]) != null;
+        const at = self.joinedAt();
+        return at == 0 or std.mem.findScalar(u8, word_delimiters, self.command[at - 1]) != null;
     }
+
+    /// The scan's byte, or the start of the line continuations that `escape`
+    /// dropped just before it, so the byte before that is the one the shell
+    /// reads before the scan's byte.
+    fn joinedAt(self: *const ShortTextScan) usize {
+        return if (self.index == self.joined_until) self.joined_from else self.index;
+    }
+
+    /// The bytes after which a new word starts: the shell's blanks and its operators.
+    const word_delimiters = command_lex.whitespace ++ ";&|()<>";
 
     /// Whether the `(` at the scan follows a word with no space, as a zsh
     /// glob qualifier or a ksh pattern does, and is no function's empty `()`.
+    /// A line continuation may come before or after the `(`.
     fn qualifiesWord(self: *const ShortTextScan) bool {
-        const next = self.index + 1;
-        if (self.index == 0 or next >= self.command.len or self.command[next] == ')') return false;
-        return std.mem.findScalar(u8, " \t\n;&|()<>", self.command[self.index - 1]) == null;
+        const at = self.joinedAt();
+        const next = command_lex.skipLineContinuations(self.command, self.index + 1);
+        if (at == 0 or next >= self.command.len or self.command[next] == ')') return false;
+        return std.mem.findScalar(u8, word_delimiters, self.command[at - 1]) == null;
     }
 
     /// Whether the `(` at the scan opens an array's words, as in
-    /// `files=(a b)`.
+    /// `files=(a b)`, where a line continuation may come before the `(`.
     fn opensArray(self: *const ShortTextScan) bool {
-        const before = self.command[0..self.index];
+        const before = self.command[0..self.joinedAt()];
         if (!std.mem.endsWith(u8, before, "=")) return false;
         var start = before.len - 1;
         if (start > 0 and before[start - 1] == '+') start -= 1;
         const name_end = start;
         while (start > 0 and (std.ascii.isAlphanumeric(before[start - 1]) or before[start - 1] == '_')) start -= 1;
-        return start < name_end and (start == 0 or std.mem.findScalar(u8, " \t\n;&|(", before[start - 1]) != null);
+        return start < name_end and (start == 0 or std.mem.findScalar(u8, command_lex.whitespace ++ ";&|(", before[start - 1]) != null);
     }
 };
 
@@ -8987,7 +9259,7 @@ fn shortPhraseParts(
     // Lex the command as the model sent it. The display folds its lines into
     // one, which would turn a comment line into a comment over the whole
     // command.
-    const source = storyArgString(scratch, record, "command") orelse launch_command orelse display;
+    const source = storyCommandArg(scratch, record) orelse launch_command orelse display;
     const short = try shortCommandSteps(scratch, source, display) orelse return null;
     return .{ .label = label, .short = short };
 }
@@ -15537,7 +15809,7 @@ fn checkStoryRows(input: []const u8) !void {
                 var out: std.Io.Writer.Allocating = .init(arena);
                 try out.writer.writeAll("{\"path\":");
                 const path = try arena.print("/w/{s}", .{fuzz.chunk(24)});
-                std.json.Stringify.value(path, .{}, &out.writer) catch try out.writer.writeAll("\"\"");
+                text_utils.writeJsonCompact(path, &out.writer) catch try out.writer.writeAll("\"\"");
                 try out.writer.print(",\"start_line\":{d},\"line_count\":{d}}}", .{ fuzz.int(), fuzz.int() });
                 break :blk out.written();
             },
@@ -15545,7 +15817,7 @@ fn checkStoryRows(input: []const u8) !void {
             2 => blk: {
                 var out: std.Io.Writer.Allocating = .init(arena);
                 try out.writer.print("{{\"action\":\"run\",\"{s}\":", .{tool.key});
-                std.json.Stringify.value(fuzz.chunk(48), .{}, &out.writer) catch try out.writer.writeAll("\"\"");
+                text_utils.writeJsonCompact(fuzz.chunk(48), &out.writer) catch try out.writer.writeAll("\"\"");
                 try out.writer.writeByte('}');
                 break :blk out.written();
             },
@@ -15560,7 +15832,7 @@ fn checkStoryRows(input: []const u8) !void {
                 for (0..agent_count) |agent_idx| {
                     if (agent_idx > 0) try out.writer.writeByte(',');
                     switch (fuzz.byte() % 4) {
-                        0 => std.json.Stringify.value(fuzz.chunk(16), .{}, &out.writer) catch try out.writer.writeAll("\"\""),
+                        0 => text_utils.writeJsonCompact(fuzz.chunk(16), &out.writer) catch try out.writer.writeAll("\"\""),
                         1 => try out.writer.writeAll("null"),
                         2 => try out.writer.print("{d}", .{fuzz.byte()}),
                         else => try out.writer.writeAll("\"alpha\""),
@@ -15636,7 +15908,7 @@ fn checkStoryRows(input: []const u8) !void {
         }
         var arguments: std.Io.Writer.Allocating = .init(arena);
         try arguments.writer.writeAll("{\"url\":");
-        std.json.Stringify.value(url.written(), .{}, &arguments.writer) catch try arguments.writer.writeAll("\"\"");
+        text_utils.writeJsonCompact(url.written(), &arguments.writer) catch try arguments.writer.writeAll("\"\"");
         try arguments.writer.writeByte('}');
         details[index].tool_name = @constCast("web_fetch");
         details[index].activity_kind = .read;
@@ -16340,6 +16612,131 @@ test "a command with a here-document shows its steps, whatever the document says
     // Core folds a command's lines into one for its row; the document still
     // ends its step at the delimiter.
     try std.testing.expectEqualStrings("cat, sleep", (try shortCommand(a, "cat <<'EOF' launch marker line EOF sleep 300")).?);
+    // A `\r` is part of the delimiter word, so a line that reads `EOF` does
+    // not close the document, and `ls` is in its body.
+    try std.testing.expectEqualStrings("cat", (try shortCommand(a, "cat <<EOF\rX\nEOF\nls -la")).?);
+}
+
+test "a line continuation joins the bytes around it in a short command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The shell removes each `\` and newline before it reads words, so
+    // `a\<newline>#b` is the word `a#b`, not a comment.
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo a\\\n#b; ls -la")).?);
+    // After an escaped `\`, the newline is a newline, and `#b` starts a comment.
+    try std.testing.expect(try shortCommand(a, "echo a\\\\\n#b; ls -la") == null);
+    // `$\<newline>((` opens arithmetic, whose `<<` is a shift, and a quoted
+    // `$\<newline>(` opens a substitution.
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $\\\n((1 << 2))\nls -la")).?);
+    try std.testing.expectEqualStrings("id, ls, wc", (try shortCommand(a, "x=\"$\\\n(id; ls)\"; wc -l x")).?);
+    // Each command reads as it does without the continuation, also past the
+    // depth the scan reads parts to (`short_text_max_depth`).
+    const deep = "$($($($($($($($($($($($($($($($($(";
+    const closed = ")))))))))))))))))";
+    for ([_][2][]const u8{
+        .{ "x=$\\\n(id; ls); wc -l x", "x=$(id; ls); wc -l x" },
+        .{ "echo " ++ deep ++ "\"$\\\n(echo \")\")\"" ++ closed ++ "; wc -l x", "echo " ++ deep ++ "\"$(echo \")\")\"" ++ closed ++ "; wc -l x" },
+    }) |pair| {
+        const joined = try shortCommand(a, pair[0]);
+        const plain = try shortCommand(a, pair[1]);
+        try std.testing.expectEqualStrings(plain orelse "(none)", joined orelse "(none)");
+    }
+}
+
+test "a backslash that ends a comment or a here-document line joins no lines in a short command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A comment and a here-document line run to their newline as written,
+    // so a `\` at their end is a plain byte, and the `#` on the next line
+    // starts another comment: only `echo` and `cat` run.
+    try std.testing.expect(try shortCommand(a, "echo hi # comment\\\n# second; ls -la") == null);
+    try std.testing.expectEqualStrings("cat", (try shortCommand(a, "cat <<'EOF\\'\nhi\nEOF\\\n# comment; ls -la")).?);
+}
+
+test "an escaped backslash before a newline in arithmetic is no line continuation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `\\` is an escaped `\`, so the newline after it is no continuation, and
+    // the quotes around it stay balanced.
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $(( $(printf \"\\\\\n\" | wc -c) ))\nls -la")).?);
+    // A continuation inside the arithmetic still drops out.
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $((1 <<\\\n 2))\nls -la")).?);
+}
+
+test "arithmetic in double quotes keeps the quotes around it in the short command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The quotes of the `$( )` inside the arithmetic are its own, so they do
+    // not end the quotes around it, and the command runs echo, then ls.
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo \"$(( $(printf \"\\\\\n\" | wc -c) ))\"\nls -la")).?);
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo \"$(( $(printf \"; rm x\") ))\"\nls -la")).?);
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo \"$(( 2 \\) ))\"\nls -la")).?);
+}
+
+test "a line continuation between the bytes of an operator changes no short command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // sh and bash remove each `\` and newline before they read words, so
+    // each command reads as the one with its line continuations taken out.
+    const Case = struct { joined: []const u8, split: []const u8 };
+    for ([_]Case{
+        .{ .joined = "cat <(ls a) b\nwc -l b", .split = "cat <\\\n(ls a) b\nwc -l b" },
+        .{ .joined = "tee >(wc -l) < a\nls -la", .split = "tee >\\\n\\\n(wc -l) < a\nls -la" },
+        .{ .joined = "grep x <<< \"it's\" && wc -l y", .split = "grep x <\\\n<\\\n< \"it's\" && wc -l y" },
+        .{ .joined = "cat <<'EOF'\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat <\\\n<'EOF'\nThe model's notes\nEOF\nwc -l notes.md" },
+        .{ .joined = "cat <<-EOF\n\tThe model's notes\n\tEOF\nwc -l notes.md", .split = "cat <<\\\n-EOF\n\tThe model's notes\n\tEOF\nwc -l notes.md" },
+        .{ .joined = "cat << EOF\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat << \\\nEOF\nThe model's notes\nEOF\nwc -l notes.md" },
+        .{ .joined = "cat <<EOF\nThe model's notes\nEOF\nwc -l notes.md", .split = "cat <<E\\\nOF\nThe model's notes\nEOF\nwc -l notes.md" },
+        .{ .joined = "files=(a b); ls -la; wc -l y", .split = "files=\\\n(a b); ls -la; wc -l y" },
+        .{ .joined = "ls *(N)\nwc -l y", .split = "ls *\\\n(N)\nwc -l y" },
+        .{ .joined = "ls *(N)\nwc -l y", .split = "ls *(\\\nN)\nwc -l y" },
+    }) |case| {
+        // Null means the row keeps the command's own text.
+        const joined = (try shortCommand(a, case.joined)) orelse "(own text)";
+        const split = (try shortCommand(a, case.split)) orelse "(own text)";
+        std.testing.expectEqualStrings(joined, split) catch |err| {
+            std.debug.print("split: {s}\n", .{case.split});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("cat, wc", (try shortCommand(a, "cat <\\\n<'EOF'\nThe model's notes\nEOF\nwc -l notes.md")).?);
+    try std.testing.expectEqualStrings("grep, wc", (try shortCommand(a, "grep x <\\\n<\\\n< \"it's\" && wc -l y")).?);
+    // A `\` at the end of a comment joins nothing, so the `(` on the next
+    // line opens a subshell, and an escaped `\` before a newline is no
+    // continuation either.
+    try std.testing.expectEqualStrings("ls, wc", (try shortCommand(a, "# a\\\n(ls)\nwc -l y")).?);
+    try std.testing.expectEqualStrings("echo, ls, wc", (try shortCommand(a, "echo a\\\\\n(ls)\nwc -l y")).?);
+}
+
+test "a here-document closes only on a line that is its delimiter, carriage return and all" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // In a script with CRLF line ends, the delimiter is `EOF\r`, and the
+    // line `EOF\r` closes the document, so `ls` runs after it.
+    try std.testing.expectEqualStrings("cat, ls", (try shortCommand(a, "cat <<EOF\r\nhello\r\nEOF\r\nls -la")).?);
+    try std.testing.expectEqualStrings("cat, ls", (try shortCommand(a, "cat <<-EOF\r\n\thello\r\n\tEOF\r\nls -la")).?);
+    try std.testing.expectEqualStrings("cat, ls", (try shortCommand(a, "cat <<'EOF\r'\nhello\nEOF\r\nls -la")).?);
+    // The line `EOF\r` does not close `<<EOF`, so `ls` is in the body.
+    try std.testing.expectEqualStrings("cat", (try shortCommand(a, "cat <<EOF\nhello\nEOF\r\nls -la")).?);
+}
+
+test "a carriage return stays inside the shell word a short command reads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `{\recho` is one word to the shell, not a `{ ... }` group, so the short
+    // form names no `echo a` step.
+    try std.testing.expect(try shortCommand(a, "{\recho a; }\nls -la") == null);
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "{ echo a; }\nls -la")).?);
+    // `CI=1\rpython3` is one assignment and names no program.
+    try std.testing.expectEqualStrings(unnamed_command, unnamedCommandName("CI=1\rpython3"));
+    try std.testing.expectEqualStrings("python3", unnamedCommandName("CI=1 python3"));
 }
 
 test "a failed command's reason is the error it reports, not code it printed" {

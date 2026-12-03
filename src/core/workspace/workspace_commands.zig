@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const workspace_access = @import("workspace_access.zig");
@@ -743,11 +744,11 @@ fn writeWorkspaceDirectoriesFixture(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"workspaces\":{");
-    try std.json.Stringify.value(workspace_root, .{}, &out.writer);
+    try text_utils.writeJsonCompact(workspace_root, &out.writer);
     try out.writer.writeAll(":{\"additional_directories\":[");
     for (directories, 0..) |directory, index| {
         if (index > 0) try out.writer.writeByte(',');
-        try std.json.Stringify.value(directory, .{}, &out.writer);
+        try text_utils.writeJsonCompact(directory, &out.writer);
     }
     try out.writer.writeAll("]}}}\n");
     try writeFixtureFile(dir, sub_path, out.written());

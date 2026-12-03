@@ -413,7 +413,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // A trusted hook that writes its pid, then sleeps: `/hook test` runs it and waits, so the TUI can be tried while it runs.
-function sleepingHookFixture(): { fixture: Fixture; pidFile: string; fifo: string } {
+function sleepingHookFixture(onFailure?: "block"): { fixture: Fixture; pidFile: string; fifo: string } {
   const fixture = makeFixture();
   const pidFile = join(fixture.workspace, "hook.pid");
   const fifo = join(fixture.workspace, "hook.fifo");
@@ -423,7 +423,7 @@ function sleepingHookFixture(): { fixture: Fixture; pidFile: string; fifo: strin
       PreToolUse: [
         {
           matcher: "shell",
-          hooks: [{ type: "command", id: "sleepy", command: `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`, timeout: 60 }],
+          hooks: [{ type: "command", id: "sleepy", command: `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`, timeout: 60, ...(onFailure ? { on_failure: onFailure } : {}) }],
         },
       ],
     },
@@ -482,6 +482,50 @@ test.skipIf(!tmuxAvailable())(
     expect(await hookGone).toBe(true);
     await session.waitForText("/hook test was cancelled", 5_000);
     expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
+  },
+  TEST_TIMEOUT,
+);
+
+// Whether the run log holds a whole line: fx writes each line with its newline in one append.
+function runLogWritten(path: string): boolean {
+  return existsSync(path) && readFileSync(path, "utf8").endsWith("\n");
+}
+
+test.skipIf(!tmuxAvailable())(
+  "Esc twice stops a /hook test of a block-on-failure hook: the transcript says only that it was cancelled, and the run log says cancelled",
+  async () => {
+    const { fixture, pidFile, fifo } = sleepingHookFixture("block");
+    await trust(fixture, "sleepy");
+    const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
+
+    // The reader must be open before the hook opens the FIFO's write end.
+    const hookGone = untilWritersGone(fifo);
+    await session.sendText("/hook test PreToolUse --match shell");
+    await untilChange(fixture.workspace, () => pidWritten(pidFile));
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(processGroupAlive(pid)).toBe(true);
+
+    await session.sendKeys("Escape");
+    await session.waitForText("esc again to interrupt", 5_000);
+    await session.sendKeys("Escape");
+    // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
+    expect(await hookGone).toBe(true);
+    await session.waitForText("/hook test was cancelled. Its hooks were stopped.", 5_000);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).toContain("/hook test was cancelled. Its hooks were stopped.");
+    expect(scrollback).not.toContain("decision: deny");
+    expect(scrollback).not.toContain("set to block on failure");
+    expect(scrollback).not.toContain("Ran 1 hook");
+
+    // The run log is written before the job ends, so it is on disk once the notice shows; the watch still waits for it.
+    const logs = join(fixture.home, ".fx", "logs");
+    const logPath = join(logs, "hooks.jsonl");
+    await untilChange(logs, () => runLogWritten(logPath));
+    const lines = readFileSync(logPath, "utf8").trimEnd().split("\n");
+    const last = JSON.parse(lines[lines.length - 1]);
+    expect(last.decision).toBe("cancelled");
+    expect(last.decided_by).toBeNull();
+    expect(last.reason).toBeNull();
   },
   TEST_TIMEOUT,
 );
@@ -990,6 +1034,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("esc again to interrupt", TIMEOUT);
     await session.sendKeys("Escape");
     await session.waitForText("The setting change was cancelled. Its hooks were stopped.", TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
     await session.waitForText("held answer", TIMEOUT);
     expect(gateway.requestCount()).toBe(1);
     expect(requestSpeed(gateway.requests[0]!.body)).not.toBe("fast");

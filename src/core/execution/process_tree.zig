@@ -6,6 +6,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const process_identity = @import("process_identity.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -3118,8 +3119,8 @@ test "ending a real session leaves the leader and a setsid daemon alone" {
     try waitReadable(reports, 15_000);
     const line_len = try std.posix.read(reports, &line);
     var pids = std.mem.tokenizeScalar(u8, std.mem.trim(u8, line[0..line_len], "\n"), ' ');
-    const member_pid = try std.fmt.parseInt(std.posix.pid_t, pids.next().?, 10);
-    const daemon_pid = try std.fmt.parseInt(std.posix.pid_t, pids.next().?, 10);
+    const member_pid = try testing_pid.parse(pids.next().?);
+    const daemon_pid = try testing_pid.parse(pids.next().?);
     const daemon_identity = (try captureSnapshot(alloc, daemon_pid)).identity;
     defer if (captureSnapshot(alloc, daemon_pid)) |now| {
         // Cleanup: the daemon may have ended already.
@@ -3219,7 +3220,7 @@ test "a real session is empty once its last member is gone" {
     var line: [32]u8 = undefined;
     try waitReadable(reports, 15_000);
     const line_len = try std.posix.read(reports, &line);
-    const member_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line[0..line_len], "\n"), 10);
+    const member_pid = try testing_pid.parse(line[0..line_len]);
 
     try std.testing.expect(!try sessionIsEmpty(alloc, leader_pid));
     try std.posix.kill(member_pid, std.posix.SIG.KILL);
@@ -4503,6 +4504,10 @@ test "Linux /proc stat and io write_bytes parsers stay bounded and valid on fuzz
     });
 }
 
+test "every saved input of the linux_proc_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").linux_proc_parse);
+}
+
 test "parseLinuxStat includes waited-for child cutime and cstime in cpu_time" {
     const stat = "42 ((a) b c)) S 7 42 42 0 -1 4194304 1 0 0 0 11 22 33 44 20 0 1 0 98765 0 0";
     const parsed = try parseLinuxStat(stat);
@@ -4633,8 +4638,8 @@ test "Linux sampleActivity keeps unreaped zombie child CPU with a busy sibling" 
         if (line_buf[filled - 1] == '\n') break;
     }
     var parts = std.mem.tokenizeAny(u8, line_buf[0..filled], " \r\n");
-    const p1_pid = try std.fmt.parseInt(std.posix.pid_t, parts.next().?, 10);
-    _ = try std.fmt.parseInt(std.posix.pid_t, parts.next().?, 10);
+    const p1_pid = try testing_pid.parse(parts.next().?);
+    _ = try testing_pid.parse(parts.next().?);
 
     const s1 = tracker.sampleActivity(parent.id.?, true);
     try std.testing.expect(s1.cpu_time > 0);

@@ -1,7 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
-const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
@@ -14,7 +13,6 @@ const secret = @import("../auth/secret.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
-const composer_stash = @import("../input/composer_stash.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
@@ -359,6 +357,7 @@ pub fn Bindings(comptime App: type) type {
                 .snapshot_mcp_definition = agentSnapshotMcpDefinition,
                 .resolve_unselected_mcp_tool = if (comptime @hasDecl(App, "resolveUnselectedMcpTool")) agentResolveUnselectedMcpTool else null,
                 .check_tool_availability = agentCheckToolAvailability,
+                .validate_tool_call_texts = agentValidateToolCallTexts,
                 .request_tool_permission = agentRequestToolPermission,
                 .request_prepared_file_mutation_permission = agentRequestPreparedFileMutationPermission,
                 .resolve_tool_action_display_target = if (comptime @hasDecl(App, "resolveToolActionDisplayTarget"))
@@ -476,9 +475,6 @@ pub fn Bindings(comptime App: type) type {
                     .removed = ui_render.diff_removed_marker_style,
                 },
             };
-            if (comptime @hasDecl(App, "validateToolCallTexts")) {
-                deps.validate_tool_call_texts = agentValidateToolCallTexts;
-            }
             if (comptime @hasDecl(App, "releaseAgentTerminalLease")) {
                 deps.release_agent_terminal_lease = agentReleaseTerminalLease;
             }
@@ -686,143 +682,16 @@ pub fn Bindings(comptime App: type) type {
             else
                 try app.shell.applyToolLifecycle(alloc, event);
             if (comptime @hasField(App, "workspace_root")) switch (event) {
-                .authoritative_started => |started| if (started.arguments_json) |arguments_json| {
-                    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| {
-                        debug_trace.logf(
-                            "ui_activity",
-                            "command metadata parse failed turn_id={d} err={s}",
-                            .{ started.id.turn_id, @errorName(err) },
-                        );
-                        return .{
-                            .previous_focused_entry_id = previous_focused_entry_id,
-                            .snapshot = worker_tool_lifecycle_snapshot(raw_ctx),
-                            .applied_activity_kind = applied_activity_kind,
-                            .terminal_record = null,
-                        };
-                    };
-                    defer parsed.deinit();
-                    if (parsed.value == .object) {
-                        if (parsed.value.object.get("command")) |command_value| {
-                            if (command_value == .string) {
-                                const workspace_root = if (comptime @hasDecl(App, "workspaceHostInfo"))
-                                    if (app.workspaceHostInfo()) |info| info.root() else app.workspace_root
-                                else
-                                    app.workspace_root;
-                                const display = tool_presentation.formatRunCommandDetailBounded(
-                                    alloc,
-                                    command_value.string,
-                                    workspace_root,
-                                    tool_presentation.max_run_command_reflow_bytes,
-                                ) catch |err| blk: {
-                                    debug_trace.logf(
-                                        "ui_activity",
-                                        "command display unavailable turn_id={d} err={s}",
-                                        .{ started.id.turn_id, @errorName(err) },
-                                    );
-                                    break :blk null;
-                                };
-                                defer if (display) |bytes| alloc.free(bytes);
-                                if (display == null) debug_trace.logf(
-                                    "ui_activity",
-                                    "command display withheld turn_id={d}",
-                                    .{started.id.turn_id},
-                                );
-                                const action_label = tool_presentation.runCommandCompletedActionLabel(
-                                    alloc,
-                                    app.toolRegistry(agent),
-                                    .{
-                                        .id = started.id.call_id,
-                                        .name = started.tool_name,
-                                        .arguments_json = arguments_json,
-                                    },
-                                ) catch |err| blk: {
-                                    debug_trace.logf(
-                                        "ui_activity",
-                                        "command action label unavailable turn_id={d} err={s}",
-                                        .{ started.id.turn_id, @errorName(err) },
-                                    );
-                                    break :blk null;
-                                };
-                                if (action_label == null) debug_trace.logf(
-                                    "ui_activity",
-                                    "command action label withheld turn_id={d}",
-                                    .{started.id.turn_id},
-                                );
-                                if (display != null and action_label != null) {
-                                    app.shell.setToolCommandMetadata(
-                                        alloc,
-                                        started.id,
-                                        display.?,
-                                        action_label.?,
-                                    ) catch |err| debug_trace.logf(
-                                        "ui_activity",
-                                        "command metadata unavailable turn_id={d} err={s}",
-                                        .{ started.id.turn_id, @errorName(err) },
-                                    );
-                                }
-                            }
-                        } else if (comptime @hasField(App, "terminal_client") and agents.hasAgentField(App, "managed_executions")) {
-                            // Terminal-session actions (interact, stop) carry no
-                            // command argument; their status line shows the launch
-                            // command resolved from the session registry, truncated
-                            // to the compact activity bound. Store the reflow-bound
-                            // display so group projection can reclip the phrase to
-                            // the live terminal width like any other command.
-                            if (app.toolRegistry(agent).lookup(started.tool_name)) |spec| {
-                                if (spec.executor_kind == .terminal) {
-                                    const workspace_root = if (comptime @hasDecl(App, "workspaceHostInfo"))
-                                        if (app.workspaceHostInfo()) |info| info.root() else app.workspace_root
-                                    else
-                                        app.workspace_root;
-                                    const session_call: ToolCall = .{
-                                        .id = started.id.call_id,
-                                        .name = started.tool_name,
-                                        .arguments_json = arguments_json,
-                                    };
-                                    const session_display = tool_presentation.resolveTerminalDisplayTargetBounded(
-                                        alloc,
-                                        app.toolRegistry(agent),
-                                        workspace_root,
-                                        &app.terminal_client,
-                                        &agent.managed_executions,
-                                        session_call,
-                                        tool_presentation.max_run_command_reflow_bytes,
-                                    ) catch |err| blk: {
-                                        debug_trace.logf(
-                                            "ui_activity",
-                                            "session command display unavailable turn_id={d} err={s}",
-                                            .{ started.id.turn_id, @errorName(err) },
-                                        );
-                                        break :blk null;
-                                    };
-                                    defer if (session_display) |bytes| alloc.free(bytes);
-                                    const session_label = tool_presentation.terminalSessionCompletedActionLabel(
-                                        app.toolRegistry(agent),
-                                        session_call,
-                                    ) catch |err| blk: {
-                                        debug_trace.logf(
-                                            "ui_activity",
-                                            "session command action label unavailable turn_id={d} err={s}",
-                                            .{ started.id.turn_id, @errorName(err) },
-                                        );
-                                        break :blk null;
-                                    };
-                                    if (session_display != null and session_label != null) {
-                                        app.shell.setToolCommandMetadata(
-                                            alloc,
-                                            started.id,
-                                            session_display.?,
-                                            session_label.?,
-                                        ) catch |err| debug_trace.logf(
-                                            "ui_activity",
-                                            "command metadata unavailable turn_id={d} err={s}",
-                                            .{ started.id.turn_id, @errorName(err) },
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
+                .authoritative_started => |started| {
+                    const workspace_root = if (comptime @hasDecl(App, "workspaceHostInfo"))
+                        if (app.workspaceHostInfo()) |info| info.root() else app.workspace_root
+                    else
+                        app.workspace_root;
+                    const sessions: ?tool_presentation.LiveSessions = if (comptime @hasField(App, "terminal_client") and agents.hasAgentField(App, "managed_executions"))
+                        .{ .terminal_client = &app.terminal_client, .managed_executions = &agent.managed_executions }
+                    else
+                        null;
+                    app.shell.nameStartedCommand(alloc, app.toolRegistry(agent), workspace_root, sessions, started);
                 },
                 else => {},
             };
@@ -1907,8 +1776,9 @@ pub fn Bindings(comptime App: type) type {
                 // picker already picks main's model for main's own worker.
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.card_model_picker_draft != null) return;
-                    if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
+                    if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
+                        if (picker == .agent_choice or agent.role != .subagent) return;
+                    }
                 }
                 // A picker this agent's own worker opened changes that agent's
                 // model, so the choice reaches the subagent that waits, not
@@ -1923,7 +1793,7 @@ pub fn Bindings(comptime App: type) type {
                 // The picker borrows the composer as its query box; the
                 // person's draft goes back when the pick or the close is done.
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_model_picker");
-                app.input_runtime.stashModelPickerDraft();
+                app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
             }
         }
@@ -1938,15 +1808,15 @@ pub fn Bindings(comptime App: type) type {
                 const reason = "worker_google_api_key_prompt";
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.card_model_picker_draft != null) return;
-                    // Main's own Ctrl+P picker already serves main's worker.
-                    if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
+                    // A picker opened for an agent's model holds the composer,
+                    // and main's own Ctrl+P picker already serves main's worker.
+                    if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
+                        if (picker == .agent_choice or agent.role != .subagent) return;
+                    }
                 }
-                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
-                // flow gives its draft back once its query is cleared above,
-                // as `openModelPickerForAgent` does.
-                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
+                // flow gives its draft back as its menus close.
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }
@@ -3451,9 +3321,7 @@ test "worker bridge model picker callback stays out of the borrowed composer" {
     app.model_completion_values = &completions;
     try app.selected_model.appendSlice(app.alloc, current_model);
     try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
-    app.input_runtime.model_picker_draft = composer_stash.State.capture(
-        app.input_runtime.composerStashView(),
-    );
+    app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
     const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
 
     try deps.open_model_picker(deps.ctx);
@@ -3476,18 +3344,16 @@ test "worker bridge model picker callback over a Ctrl+P picker serves a subagent
     try app.selected_model.appendSlice(app.alloc, current_model);
     app.agent().role = .subagent;
     try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
-    app.input_runtime.model_picker_draft = composer_stash.State.capture(
-        app.input_runtime.composerStashView(),
-    );
+    app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
     try app.input_runtime.textReplacementState().replace(app.alloc, "pro");
     const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
 
     try deps.open_model_picker(deps.ctx);
 
     try std.testing.expect(app.model_choice_target == app.agent());
-    try std.testing.expect(app.input_runtime.model_picker_draft == null);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("typed draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
 }
 
 test "worker bridge model picker callback stays out of a card's model picker" {
@@ -3501,7 +3367,7 @@ test "worker bridge model picker callback stays out of a card's model picker" {
     app.model_completion_values = &completions;
     try app.selected_model.appendSlice(app.alloc, current_model);
     try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
-    app.input_runtime.stashModelPickerDraft();
+    app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
     try app.input_runtime.textReplacementState().replace(app.alloc, "/model pro");
     const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
 
@@ -3509,7 +3375,7 @@ test "worker bridge model picker callback stays out of a card's model picker" {
 
     // The open picker keeps its query, and the draft it set aside stays.
     try std.testing.expectEqualStrings("/model pro", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("typed draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
 }
 
 test "B1829 T5: workerBridgeOpenModelPicker closes /usage, clears query, and restores usage_draft into model_picker_draft" {
@@ -3533,8 +3399,8 @@ test "B1829 T5: workerBridgeOpenModelPicker closes /usage, clears query, and res
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expect(app.input_runtime.usage_draft == null);
-    try std.testing.expect(app.input_runtime.card_model_picker_draft != null);
-    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
 }
 

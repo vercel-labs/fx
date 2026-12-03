@@ -29,6 +29,19 @@ const Allocator = std.mem.Allocator;
 pub const socket_env = "FX_MCP_CALL_SOCKET";
 /// The token of the command that runs `fx mcp call`, valid until that command ends.
 pub const token_env = "FX_MCP_CALL_TOKEN";
+/// The file beside the socket that the bridge holds an exclusive lock on while
+/// it runs. The system lets the lock go when fx ends, even when it is killed,
+/// so a client that is refused can tell a dead fx from a full listen queue.
+pub const live_file = "live";
+
+/// The path of the live file beside the socket at `socket_path`, written in
+/// `buffer`, or null when the socket path has no directory or does not fit.
+pub fn livePath(buffer: []u8, socket_path: []const u8) ?[]const u8 {
+    const dir = std.Io.Dir.path.dirname(socket_path) orelse return null;
+    var writer: std.Io.Writer = .fixed(buffer);
+    writer.print("{s}/{s}", .{ dir, live_file }) catch return null;
+    return writer.buffered();
+}
 
 /// The longest request line the bridge reads.
 pub const max_request_bytes: usize = 1024 * 1024;
@@ -112,7 +125,7 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
             const arguments = object.get("arguments") orelse return error.MalformedRequest;
             if (arguments != .object) return error.MalformedRequest;
             var out: std.Io.Writer.Allocating = .init(arena);
-            std.json.Stringify.value(arguments, .{}, &out.writer) catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(arguments, &out.writer) catch return error.OutOfMemory;
             break :blk .{ .call = .{ .tool = try nonEmptyString(object, "tool"), .arguments_json = out.written() } };
         },
         .list => .{ .list = try nonEmptyString(object, "server") },
@@ -139,7 +152,7 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
     switch (operation) {
         .call => |value| {
             try writer.writeAll(",\"tool\":");
-            try std.json.Stringify.value(value.tool, .{}, writer);
+            try text_utils.writeJsonCompact(value.tool, writer);
             try writer.writeAll(",\"arguments\":");
             try writer.writeAll(value.arguments_json);
         },
@@ -152,7 +165,7 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
 
 fn writeField(writer: *std.Io.Writer, comptime key: []const u8, text: []const u8) std.Io.Writer.Error!void {
     try writer.writeAll(",\"" ++ key ++ "\":");
-    try std.json.Stringify.value(text, .{}, writer);
+    try text_utils.writeJsonCompact(text, writer);
 }
 
 pub const Status = enum { ok, tool_error, failed, denied, refused };

@@ -1834,7 +1834,7 @@ fn buildTestIdToken(
     sub: []const u8,
     email: []const u8,
 ) ![]u8 {
-    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const encoder = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null);
     const header = "eyJhbGciOiJSUzI1NiJ9";
     const claims_json = try alloc.print(
         "{{\"iss\":\"{s}\",\"aud\":\"{s}\",\"exp\":{d},\"nonce\":\"{s}\",\"sub\":\"{s}\",\"email\":\"{s}\"}}",

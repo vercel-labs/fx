@@ -78,6 +78,8 @@ async function launch(options: {
   prepare?: (workspace: string) => void;
   /// Command-line arguments for fx, such as `--instances 2`.
   args?: string;
+  /// The profile's settings.json before fx starts, such as a saved effort.
+  settings?: Record<string, unknown>;
 } = {}): Promise<Shell> {
   const root = mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
   roots.push(root);
@@ -86,6 +88,10 @@ async function launch(options: {
   mkdirSync(home);
   mkdirSync(workspace);
   options.prepare?.(workspace);
+  if (options.settings) {
+    mkdirSync(join(home, ".fx"));
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(options.settings));
+  }
   let catalogServed = 0;
   const gateway = startDynamicFakeGateway(options.respond ?? (() => fakeGatewayFinalText("ANSWER")), {
     models: () => {
@@ -997,8 +1003,28 @@ test.skipIf(!tmuxAvailable())("on a custom connection, /effort lists the levels 
   }
 }, TIMEOUT);
 
-test.skipIf(!tmuxAvailable())("on a custom connection, an effort the model does not declare is not sent, and the screen says so once", async () => {
-  const notice = "Effort xhigh is not available for local-model, so it is not sent.";
+test.skipIf(!tmuxAvailable())("a saved effort the model does not list shows the level the model runs at, goes out with every message, and prints no notice", async () => {
+  // The catalog lists low to xhigh for the model, like Gemini 4 Neon, and the
+  // saved effort is max, as for a model that offers it.
+  const current = await launch({ settings: { effort: "max" } });
+  const { session, gateway } = current;
+  await session.waitForPane((pane) => /^auto · thinker · xhigh *$/m.test(pane), 5_000);
+  for (const prompt of ["first question", "second question"]) {
+    await session.sendText(prompt);
+    await session.waitForPane(() => gateway.requests.some((request) => request.body.includes(prompt)), 10_000);
+    await session.waitForComposer(10_000);
+  }
+  const chat = gateway.requests.filter((request) => request.body.includes("question"));
+  expect(chat).toHaveLength(2);
+  expect(chat.map((request) => JSON.parse(request.body).reasoning)).toEqual(["xhigh", "xhigh"]);
+  const scrollback = await session.captureFullScrollback();
+  expect(scrollback).not.toContain("is not available for");
+  // The saved wish stays max, for the models that offer it.
+  expect(savedEffort(current)).toBe("max");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("on a custom connection, an effort the model does not declare runs at the declared level it fits to, and no message prints a notice", async () => {
   const current = await launchCustom({ low: { reasoning_effort: "low" } }, { effort: "xhigh" });
   const { session, f } = current;
   try {
@@ -1007,13 +1033,13 @@ test.skipIf(!tmuxAvailable())("on a custom connection, an effort the model does 
       await session.waitForPane(() => f.requests.some((request) => JSON.stringify(request.body ?? {}).includes(prompt)), 10_000);
       await session.waitForComposer(10_000);
     }
-    await session.waitForText(notice, 5_000);
     const scrollback = await session.captureFullScrollback();
-    expect(count(scrollback, notice)).toBe(1);
+    expect(scrollback).not.toContain("is not available for");
     expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+    // low is the highest declared level at or below xhigh.
     const chat = f.requests.filter((request) => request.path === "/v1/chat/completions");
     expect(chat).toHaveLength(2);
-    expect(chat.every((request) => request.body.reasoning_effort === undefined)).toBe(true);
+    expect(chat.map((request) => request.body.reasoning_effort)).toEqual(["low", "low"]);
   } finally {
     await session.kill();
     f.close();

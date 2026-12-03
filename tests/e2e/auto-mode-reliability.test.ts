@@ -503,6 +503,36 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
+    "a review-free command whose last word ends in an escaped blank runs without review",
+    async () => {
+      const root = createIsolatedRoot();
+      // sh runs `which 'node '`: the `\` keeps the blank in the last word.
+      const gateway = startGateway(
+        [commandCall("which node\\ ", "escaped_blank"), fakeGatewayFinalText("lookup complete")],
+        [fakeGatewayHeldDecision("unused_review")],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Look up node."],
+        {
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway),
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(result.stdout).toContain("lookup complete");
+      const json = JSON.parse(result.stdout.trim()) as {
+        tool_calls: Array<{ name: string; status: string }>;
+      };
+      expect(json.tool_calls.map((call) => call.name)).toEqual(["shell"]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a transient reviewer transport failure retries once and clears",
     async () => {
       const root = createIsolatedRoot();

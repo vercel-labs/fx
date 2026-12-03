@@ -121,17 +121,26 @@ pub fn optionalIntArg(args: std.json.ObjectMap, key: []const u8) ?i64 {
 /// "path"`, and the read returns error.InvalidArguments; `takeFailure` hands
 /// that text, allocated in `alloc`, to the tool's decode result.
 pub const ArgsDecoder = struct {
+    /// Owns the failure text, which the decode result keeps. A decode copies
+    /// every string it keeps from the parse into this allocator.
     alloc: std.mem.Allocator,
+    /// Owns the parse tree, which the caller frees with the Parsed that parse
+    /// returns. A decode passes its call's scratch allocator here, so a large
+    /// argument does not stay in the turn.
+    scratch: std.mem.Allocator,
     tool: []const u8,
     failure: ?[]u8 = null,
 
     const Error = std.mem.Allocator.Error || error{InvalidArguments};
 
     /// The parsed arguments, which must be an object; the caller deinits them.
-    /// Any parse error, out of memory included, reads as invalid JSON.
+    /// The tree is allocated in `scratch`. A parse error reads as invalid JSON;
+    /// running out of memory is error.OutOfMemory.
     pub fn parse(self: *ArgsDecoder, args_json: []const u8) Error!std.json.Parsed(std.json.Value) {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, args_json, .{}) catch
-            return self.fail("{s} arguments must be valid JSON", .{self.tool});
+        var parsed = std.json.parseFromSlice(std.json.Value, self.scratch, args_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail("{s} arguments must be valid JSON", .{self.tool}),
+        };
         errdefer parsed.deinit();
         if (parsed.value != .object) return self.fail("{s} arguments must be an object", .{self.tool});
         return parsed;
@@ -374,7 +383,7 @@ test "composite normalization refuses text nested deeper than tool input may be"
 
 fn expectDecoderFailure(expected: []const u8, comptime read: fn (*ArgsDecoder, std.json.ObjectMap) ArgsDecoder.Error!void, args_json: []const u8) !void {
     const alloc = std.testing.allocator;
-    var decoder: ArgsDecoder = .{ .alloc = alloc, .tool = "demo_tool" };
+    var decoder: ArgsDecoder = .{ .alloc = alloc, .scratch = alloc, .tool = "demo_tool" };
     var parsed = decoder.parse(args_json) catch |err| {
         const failure = try decoder.takeFailure(err);
         defer alloc.free(failure);
@@ -413,7 +422,7 @@ test "ArgsDecoder reports each argument problem as the tool's failure text" {
 
 test "ArgsDecoder reads present strings and treats missing or null optional strings as absent" {
     const alloc = std.testing.allocator;
-    var decoder: ArgsDecoder = .{ .alloc = alloc, .tool = "demo_tool" };
+    var decoder: ArgsDecoder = .{ .alloc = alloc, .scratch = alloc, .tool = "demo_tool" };
     var parsed = try decoder.parse("{\"path\":\"a.txt\",\"mode\":null}");
     defer parsed.deinit();
     const args = parsed.value.object;
@@ -425,7 +434,7 @@ test "ArgsDecoder reads present strings and treats missing or null optional stri
 }
 
 fn decodeRequiredPathAllocation(alloc: std.mem.Allocator) !void {
-    var decoder: ArgsDecoder = .{ .alloc = alloc, .tool = "demo_tool" };
+    var decoder: ArgsDecoder = .{ .alloc = alloc, .scratch = alloc, .tool = "demo_tool" };
     var parsed = decoder.parse("{\"path\":3}") catch |err| {
         alloc.free(try decoder.takeFailure(err));
         return;
@@ -440,4 +449,18 @@ fn decodeRequiredPathAllocation(alloc: std.mem.Allocator) !void {
 
 test "ArgsDecoder keeps allocation failures as errors and leaks nothing" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, decodeRequiredPathAllocation, .{});
+}
+
+test "FXC-2206: ArgsDecoder.parse returns OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
+    var decoder: ArgsDecoder = .{ .alloc = std.testing.allocator, .scratch = once.allocator(), .tool = "demo_tool" };
+    try std.testing.expectError(error.OutOfMemory, decoder.parse("{\"path\":\"a.txt\"}"));
+    try std.testing.expect(once.induced);
+    try std.testing.expectEqual(null, decoder.failure);
+
+    var bad: ArgsDecoder = .{ .alloc = std.testing.allocator, .scratch = std.testing.allocator, .tool = "demo_tool" };
+    try std.testing.expectError(error.InvalidArguments, bad.parse("{"));
+    const failure = try bad.takeFailure(error.InvalidArguments);
+    defer std.testing.allocator.free(failure);
+    try std.testing.expectEqualStrings("demo_tool arguments must be valid JSON", failure);
 }
