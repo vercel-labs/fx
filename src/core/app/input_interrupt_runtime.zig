@@ -247,9 +247,9 @@ test "Esc cancels a /compact that waits for the next message, and the row says i
     try std.testing.expect(!InterruptRuntime(ScheduledCompactionApp).cancelScheduledCompaction(&app, app.agent()));
     try std.testing.expectEqual(@as(?@import("../output/compaction_activity.zig").Operation, null), app.agent().worker.compactionActivitySnapshot().operation);
 
-    app.agent().session.agent.compaction_requested = true;
+    app.agent().session.agent.requestCompaction("fixture/model");
     try std.testing.expect(InterruptRuntime(ScheduledCompactionApp).cancelScheduledCompaction(&app, app.agent()));
-    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
     const shown = app.agent().worker.compactionActivitySnapshot().operation.?;
     try std.testing.expectEqual(@import("../output/compaction_activity.zig").Outcome.cancelled, shown.phase.terminal.outcome);
     try std.testing.expect(shown.visible(@import("../shared/io.zig").milliTimestamp()));
@@ -259,10 +259,10 @@ test "Esc leaves a waiting /compact alone while a turn streams, since that turn 
     var app: ScheduledCompactionApp = .{};
     defer app.agent().worker.deinit(std.testing.allocator);
     defer app.agent().session.agent.deinit(std.testing.allocator);
-    app.agent().session.agent.compaction_requested = true;
+    app.agent().session.agent.requestCompaction("fixture/model");
     app.agent().stream.active = true;
     try std.testing.expect(!InterruptRuntime(ScheduledCompactionApp).cancelScheduledCompaction(&app, app.agent()));
-    try std.testing.expect(app.agent().session.agent.compaction_requested);
+    try std.testing.expect(app.agent().session.agent.requested_compaction != null);
 }
 
 test "idle compaction feedback dismissal is scoped and never cancels active work" {

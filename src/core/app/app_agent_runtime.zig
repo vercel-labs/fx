@@ -1565,9 +1565,9 @@ pub fn Runtime(comptime App: type) type {
             // right before the next message is sent: only that request can
             // go to the provider exactly as the conversation went before.
             if (job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null) {
-                // A /compact that repeats the one already waiting adds no compaction, so no second note.
-                if (!agent.session.agent.compaction_requested) showManualCompactionNote(arena, &deps, job.model);
-                agent.session.agent.compaction_requested = true;
+                // A /compact that repeats the one waiting on the same model adds no compaction, so no second note.
+                if (!agent.session.agent.compactionRequestedFor(job.model)) showManualCompactionNote(arena, &deps, job.model);
+                agent.session.agent.requestCompaction(job.model);
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
             }
@@ -1651,8 +1651,8 @@ pub fn Runtime(comptime App: type) type {
                 // This `/compact` is the newest request and found nothing to
                 // compact, so it also answers an earlier `/compact` that
                 // waited for the next turn.
-                if (agent.session.agent.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
-                agent.session.agent.compaction_requested = false;
+                if (agent.session.agent.requested_compaction != null) debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
+                agent.session.agent.requested_compaction = null;
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
             }
         }
@@ -3866,7 +3866,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     for (job.history) |turn| try app.agent().session.appendHistoryEntry(alloc, turn);
     // An earlier `/compact` on a model whose provider compacts asked the next
     // turn to compact; this one, after a switch to this model, does it.
-    app.agent().session.agent.compaction_requested = true;
+    app.agent().session.agent.requestCompaction("fixture/model");
 
     const Worker = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -3919,14 +3919,14 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     const pending_activity = app.agent().worker.compactionActivitySnapshot();
     try std.testing.expectEqual(compaction_activity.Stage.publication, pending_activity.operation.?.phase.running);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
-    try std.testing.expect(app.agent().session.agent.compaction_requested);
+    try std.testing.expect(app.agent().session.agent.requested_compaction != null);
     app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;
     // The committed compaction did what was asked: the next turn does not
     // compact again.
-    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
     var tail_events = app.agent().worker.takeEvents();
     defer tail_events.deinit(std.heap.c_allocator);
@@ -4103,14 +4103,14 @@ test "a manual compaction that finds nothing to compact settles an earlier pendi
     // An earlier `/compact` on a model whose provider compacts asked the next
     // turn to compact. This `/compact`, after a switch to a model without
     // provider compaction, answers it, though it finds nothing to compact.
-    app.agent().session.agent.compaction_requested = true;
+    app.agent().session.agent.requestCompaction("fixture/model");
     try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
-    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
     try std.testing.expectEqual(compaction_activity.Outcome.no_op, app.agent().worker.compactionActivitySnapshot().operation.?.phase.terminal.outcome);
 
     // With no request pending, nothing is dropped and nothing is traced.
     try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
-    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
     try std.testing.expectEqual(@as(usize, 0), gateway.requests);
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
     var events = app.agent().worker.takeEvents();
