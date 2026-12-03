@@ -17,8 +17,9 @@ export LC_ALL=C
 
 # This file's folder, found once while it is sourced: a caller may source it by
 # a relative path and then change folder, so the functions below must not
-# look it up again.
-zig_imports_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# look it up again. CDPATH is cleared for this cd, which would otherwise print
+# the folder it enters and add it to the path.
+zig_imports_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 zig_imports_in() {
   python3 "$zig_imports_dir/zig_imports.py" -- "$@"

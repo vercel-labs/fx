@@ -198,6 +198,20 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"Tracked personal paths found:\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
 
+    def test_a_finding_is_reported_with_cdpath_exported(self) -> None:
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        elsewhere = self.root / "elsewhere"
+        (elsewhere / "scripts").mkdir(parents=True)
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "scripts/check-public-surface.sh"], cwd=self.root,
+            env={**self.env, "CDPATH": f".:{elsewhere}"}, capture_output=True,
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"Tracked personal paths found:\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
     def test_every_finding_with_outside_text_goes_through_report(self) -> None:
         for number, line in enumerate(SCRIPT_PATH.read_text(encoding="utf-8").splitlines(), 1):
             if line.lstrip().startswith("printf") and "%s" in line:

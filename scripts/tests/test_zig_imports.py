@@ -263,6 +263,15 @@ class ZigImportsTests(unittest.TestCase):
                 self.assertIsNotNone(sourced)
                 self.assertTrue(all(n > sourced for n in reads), check.name)
 
+    def test_a_boundary_check_works_with_cdpath_exported(self) -> None:
+        # With CDPATH set, bash's cd prints the folder it enters, which must
+        # not become part of the helper's own folder.
+        self.add_compactor_check()
+        elsewhere = pathlib.Path(self.temp.name) / "elsewhere"
+        (elsewhere / "scripts").mkdir(parents=True)
+        result = self.compactor_check(env={**os.environ, "CDPATH": f".:{elsewhere}"})
+        self.assertEqual(0, result.returncode, result.stderr)
+
     def test_every_boundary_check_reports_through_report(self) -> None:
         for check in sorted((ROOT / "scripts").glob("check-*-boundary.sh")):
             for number, line in enumerate(check.read_text(encoding="utf-8").splitlines(), 1):
