@@ -45,7 +45,7 @@ pub const Header = struct {
     len: usize,
 };
 
-pub const HeaderError = error{BadHeader};
+const HeaderError = error{BadHeader};
 
 const max_kind_name_bytes = 32;
 
@@ -160,7 +160,7 @@ pub const Body = union(Kind) {
         parent: ?[]const u8 = null,
         forked_from: ?ForkOrigin = null,
     };
-    pub const Turn = struct { turn: u64 };
+    const Turn = struct { turn: u64 };
     pub const Piece = struct {
         turn: u64,
         /// fx's name for the piece (`steering`, `tool_call`, ...); checked
@@ -170,7 +170,7 @@ pub const Body = union(Kind) {
         /// Hashes of the blobs this piece refers to; each exists before the line.
         blobs: []const []const u8 = &.{},
     };
-    pub const Compacted = struct { turn: ?u64, data: []const u8 };
+    const Compacted = struct { turn: ?u64, data: []const u8 };
     pub const Interrupted = struct { turn: u64, reason: Reason };
     pub const Setting = struct {
         key: SetKey,
@@ -192,7 +192,7 @@ pub const Body = union(Kind) {
     /// `data` is fx's raw JSON about the child or the work (D22).
     pub const WorkItem = struct { child: []const u8, work_id: []const u8, data: ?[]const u8 = null };
     pub const Finished = struct { child: []const u8, work_id: []const u8, outcome: Outcome, data: ?[]const u8 = null };
-    pub const Snapshot = struct { covers_seq: u64, state: []const u8, compaction_offset: ?u64 };
+    const Snapshot = struct { covers_seq: u64, state: []const u8, compaction_offset: ?u64 };
 };
 
 /// Appends the fields of `body`. Strings must be valid UTF-8 and raw values
@@ -363,7 +363,7 @@ pub const Fields = struct {
     values: []const []const u8,
 
     /// `fields` is empty or `,"a":1,"b":...` as written by `appendBody`.
-    pub fn parse(arena: std.mem.Allocator, fields: []const u8) BodyError!Fields {
+    fn parse(arena: std.mem.Allocator, fields: []const u8) BodyError!Fields {
         if (fields.len == 0) return .{ .arena = arena, .names = &.{}, .values = &.{} };
         if (fields[0] != ',') return error.BadBody;
         const object = try arena.alloc(u8, fields.len + 1);
@@ -756,7 +756,7 @@ pub fn validItemType(name: []const u8) bool {
     return true;
 }
 
-pub const max_item_type_len = 32;
+const max_item_type_len = 32;
 
 pub fn validBlobHash(hash: []const u8) bool {
     if (hash.len != blob_hash_len) return false;
