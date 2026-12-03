@@ -55,7 +55,6 @@ const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const context_contract = @import("../workspace/context_contract.zig");
-const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const test_builtin_gateway = if (@import("builtin").is_test)
     @import("../../builtins/gateway.zig")
@@ -1357,23 +1356,6 @@ pub fn Runtime(comptime App: type) type {
                 app.writeDomainNotice(.{ .topic = "context", .tone = .neutral, .body = body }, true) catch |write_err|
                     debug_trace.logf("context", "event=missing_instructions_notice_failed err={s}", .{@errorName(write_err)});
             };
-        }
-
-        pub fn fetchModelIds(
-            app: *App,
-            provider: model_catalog.Provider,
-            catalog_endpoint: []const u8,
-        ) !std.ArrayList([]u8) {
-            const result = model_catalog.fetchWithPublicFallback(provider, app.alloc, .{
-                .access = app.auth.modelCatalogAccess(),
-                .endpoint = catalog_endpoint,
-            });
-            var catalog = switch (result) {
-                .loaded => |loaded| loaded.catalog,
-                .failed => |failed| return failed.failure.asError(),
-            };
-            defer model_catalog.freeModelCatalog(app.alloc, &catalog);
-            return model_catalog.projectModelIds(app.alloc, catalog.items);
         }
 
         pub fn processQueuedPrompt(
@@ -2715,68 +2697,6 @@ fn testAgentStreamProvider(stream_fn: agent_stream_provider.StreamFn) agent_stre
     var provider = test_builtin_gateway.agent_stream_provider;
     provider.stream_fn = stream_fn;
     return provider;
-}
-
-const TestCatalogProvider = struct {
-    saw_expected_input: bool = false,
-
-    fn appendEntry(
-        alloc: Allocator,
-        catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
-        id_text: []const u8,
-    ) !void {
-        const id = try alloc.dupe(u8, id_text);
-        errdefer alloc.free(id);
-        const model_type = try alloc.dupe(u8, "language");
-        errdefer alloc.free(model_type);
-        try catalog.append(alloc, .{ .id = id, .model_type = model_type });
-    }
-
-    fn fetch(
-        raw_context: ?*anyopaque,
-        alloc: Allocator,
-        input: model_catalog.FetchInput,
-    ) Allocator.Error!model_catalog.ProviderResult {
-        const self: *TestCatalogProvider = @ptrCast(@alignCast(raw_context.?));
-        self.saw_expected_input =
-            std.mem.eql(u8, input.access.authorizationCredential() orelse "", "api-key") and
-            input.access.teamContext() == null and
-            input.access.credentialSource() == .ai_gateway_api_key and
-            std.mem.eql(u8, input.endpoint, "/catalog") and
-            input.cancel_flag == null and
-            input.view == .full;
-
-        var catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
-        errdefer model_catalog.freeModelCatalog(alloc, &catalog);
-        try appendEntry(alloc, &catalog, "provider/first");
-        try appendEntry(alloc, &catalog, "provider/second");
-        return .{ .catalog = catalog };
-    }
-};
-
-test "app model id loading uses the injected catalog provider" {
-    const alloc = std.testing.allocator;
-    var app = try FakeApp.init(alloc);
-    defer app.deinit();
-    var test_provider = TestCatalogProvider{};
-
-    var ids = try Runtime(FakeApp).fetchModelIds(
-        &app,
-        .{
-            .context = @ptrCast(&test_provider),
-            .fetch_fn = TestCatalogProvider.fetch,
-        },
-        "/catalog",
-    );
-    defer {
-        for (ids.items) |id| alloc.free(id);
-        ids.deinit(alloc);
-    }
-
-    try std.testing.expect(test_provider.saw_expected_input);
-    try std.testing.expectEqual(@as(usize, 2), ids.items.len);
-    try std.testing.expectEqualStrings("provider/first", ids.items[0]);
-    try std.testing.expectEqualStrings("provider/second", ids.items[1]);
 }
 
 test "a saved write or edit call names the path its arguments give" {

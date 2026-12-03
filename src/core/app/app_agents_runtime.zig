@@ -3365,6 +3365,10 @@ pub fn Runtime(comptime App: type) type {
             // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
             // SwitchAway, OpenFromCard, ThemeNotWedged).
             if (comptime @hasDecl(App, "closeQueryMenus")) app.closeQueryMenus(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
+            // A `/model <name>` waiting for the catalog was for the agent
+            // leaving; its notice goes on that agent's screen, still shown.
+            // Only here: shutdown's own `attach` drops nothing.
+            if (comptime @hasDecl(App, "dropHeldModelQueryForScreenChange")) app.dropHeldModelQueryForScreenChange();
             attach(app, target);
             if (target) |child| {
                 // Attach the child's own saved session before rebuilding its
@@ -3433,8 +3437,6 @@ pub fn Runtime(comptime App: type) type {
             const leaving = screenOf(app, app.agent_on_screen);
             const arriving = screenOf(app, target);
             if (leaving == arriving) return;
-            // A `/model <name>` waiting for the catalog was for the agent leaving.
-            if (comptime @hasDecl(App, "dropHeldModelQueryForScreenChange")) app.dropHeldModelQueryForScreenChange();
             // The open list's search box lends the composer: each agent keeps
             // its own draft, and the arriving one's is set aside in turn. The
             // search typed in the box, with its cursor and selection, goes on

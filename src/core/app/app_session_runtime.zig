@@ -1377,6 +1377,9 @@ pub fn Runtime(comptime App: type) type {
             background_policy: BackgroundSessionPolicy,
             preserve_scrollback: bool,
         ) !void {
+            // A `/model <name>` still waiting for the catalog was for the chat
+            // that closes; the facts loop drops it with a notice.
+            if (comptime @hasDecl(App, "markHeldModelQueryStale")) app.markHeldModelQueryStale();
             // Read before the handoff moves the painted rows; applied only once
             // the switch goes ahead, since a deferred handoff paints again.
             const unpainted_save_failure = unpaintedSaveFailure(agent);
