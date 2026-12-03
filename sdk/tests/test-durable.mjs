@@ -1898,6 +1898,67 @@ test("an image read that fails while the engine opens runs the turn again instea
   await second.close();
 });
 
+// memory() hands out its backend by create(), so its session logs' image
+// reads go through this wrapper. local() builds its backend from its World,
+// which reads its images from the World's own streams, so these tests run on
+// memory() only; both backends run them.
+function faultyImageStore(base, fault) {
+  return Object.assign(Object.create(base), {
+    create: () => Object.assign(Object.create(base.create()), {
+      async session(id) {
+        const log = await base.create().session(id);
+        return {
+          ...log,
+          images: {
+            put: (name, bytes) => log.images.put(name, bytes),
+            get: async (name) => {
+              if (fault.lose) return undefined;
+              if (fault.corrupt) return fault.corrupt;
+              return log.images.get(name);
+            },
+          },
+        };
+      },
+    }),
+  });
+}
+
+const pngName = createHash("sha256").update(Buffer.from(pngBase64, "base64")).digest("hex");
+
+if (durabilityKind === "memory") test("an image the session's store no longer holds fails its turn, naming it", async () => {
+  const base = await durabilityFor();
+  const fault = { lose: false, corrupt: null };
+  const agent = createFxAgent(agentOptions(faultyImageStore(base, fault), { model: "durable/vision-model" }));
+  const session = agent.session();
+  fault.lose = true;
+  const requestsBefore = chats.length;
+  const { result } = await collect(session.prompt([{ type: "text", text: "look" }, { type: "image", data: pngBase64, mimeType: "image/png" }]));
+  assert.equal(result.stopReason, "error");
+  assert.match(result.error.message, new RegExp(`does not hold image ${pngName}`));
+  assert.equal(chats.length, requestsBefore, "the model never heard the failed prompt");
+  fault.lose = false;
+  assert.equal((await collect(session.prompt("after"))).result.stopReason, "end_turn");
+  await agent.close();
+});
+
+if (durabilityKind === "memory") test("an image whose stored bytes changed fails its turn, naming it", async () => {
+  const base = await durabilityFor();
+  const fault = { lose: false, corrupt: null };
+  const agent = createFxAgent(agentOptions(faultyImageStore(base, fault), { model: "durable/vision-model" }));
+  const session = agent.session();
+  const changed = Buffer.from(pngBase64, "base64");
+  changed[changed.length - 1] ^= 1;
+  fault.corrupt = new Uint8Array(changed);
+  const requestsBefore = chats.length;
+  const { result } = await collect(session.prompt([{ type: "text", text: "look" }, { type: "image", data: pngBase64, mimeType: "image/png" }]));
+  assert.equal(result.stopReason, "error");
+  assert.match(result.error.message, new RegExp(`holds other bytes under image ${pngName}`));
+  assert.equal(chats.length, requestsBefore, "the model never heard the failed prompt");
+  fault.corrupt = null;
+  assert.equal((await collect(session.prompt("after"))).result.stopReason, "end_turn");
+  await agent.close();
+});
+
 test("an engine given an image the log names refuses it, so a worker that can't read names fails the turn", async () => {
   // The log holds a stored image as `data: { sha256 }`, which an engine that
   // predates names can't read, with or without a sourceRef: such a worker
