@@ -7356,6 +7356,66 @@ test "a turn keeps the custom providers it started with while session/set_config
     try std.testing.expect(!reader.failed.load(.seq_cst));
 }
 
+/// Sends `initialize` on each connection in `states`, and then `then` on one
+/// that initialized, one connection after another on its own thread. It
+/// ignores the answers: a start override that the catalog rejects fails
+/// `initialize` after reading the catalog.
+const InitializeLoop = struct {
+    fixture: *ProviderProfileFixture,
+    states: []server.ServerState,
+    then: ?[]const u8 = null,
+    then_params: []const u8 = "",
+    done: std.atomic.Value(usize) = .init(0),
+
+    fn run(self: *InitializeLoop) void {
+        const alloc = std.testing.allocator;
+        for (self.states) |*state| {
+            state.* = .{ .alloc = alloc, .host = &self.fixture.host, .writer = frame_writer.Writer.initCallback(null, discardFrameForTest) };
+            var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "initialize", .params_raw = "{\"protocolVersion\":1}" };
+            server.dispatch(state, alloc, &msg) catch {};
+            if (self.then) |method| if (state.initialized) {
+                var next = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = method, .params_raw = self.then_params };
+                server.dispatch(state, alloc, &next) catch {};
+            };
+            _ = self.done.fetchAdd(1, .seq_cst);
+        }
+    }
+
+    fn deinit(self: *InitializeLoop) void {
+        for (self.states[0..self.done.load(.seq_cst)]) |*state| state.deinit();
+    }
+
+    /// Runs the loop while `first`'s Gateway session refreshes the catalog,
+    /// which is due at each refresh, so each refresh adopts a new catalog
+    /// under the catalog lock and frees the one before.
+    fn runBesideRefreshes(self: *InitializeLoop, first: *server.ServerState, session: *server.ActiveSessionState) !void {
+        session.provider = .gateway;
+        const thread = try std.Thread.spawn(.{}, InitializeLoop.run, .{self});
+        defer thread.join();
+        while (self.done.load(.seq_cst) < self.states.len) {
+            try server.refreshModelCatalogForOptions(first, session);
+        }
+    }
+};
+
+test "another client's fast start override checks its start model under the catalog lock" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+
+    // Read at `initialize` by the start model check and by the fast override.
+    fixture.host.cfg.fast_override = true;
+    var states: [8]server.ServerState = undefined;
+    var loop = InitializeLoop{ .fixture = &fixture, .states = &states };
+    defer loop.deinit();
+    try loop.runBesideRefreshes(&first, session);
+}
+
 test "a tool context sends its turn's own copy of the sign-in" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
