@@ -7706,7 +7706,11 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // Pass marks can change, so a check that reads the catalog takes its
         // first load and the answer first.
         if (startupChecksReadCatalog(state)) {
-            _ = try resolveSelectedModelCapabilities(state, startup_catalog);
+            {
+                lockCatalog(state.host);
+                defer unlockCatalog(state.host);
+                _ = try resolveSelectedModelCapabilities(state, startup_catalog);
+            }
             if (comptime !host_target.is_wasm) takeTokenPassAnswer(state);
         }
     }
@@ -7820,6 +7824,8 @@ fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
 /// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
 /// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
 /// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
+/// The caller holds the catalog lock: other connections' sessions load and
+/// read the catalog meanwhile.
 fn resolveSelectedModelCapabilities(
     state: *ServerState,
     provider: model_catalog.Provider,
@@ -7871,10 +7877,32 @@ fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!vo
     if (!state.initialized or state.host.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(state.providerSet(), state.provider) orelse return;
     const input = serverCatalogInput(state, null);
+    lockCatalog(state.host);
+    defer unlockCatalog(state.host);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the connection's own.
     if (state.host.capability_resolver.holdsCatalogFor(provider, input.access)) return;
     try state.host.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
+}
+
+/// The selected model's capabilities for a start override's check, or null
+/// when the catalog cannot say: there is no catalog for its first load, or the
+/// lookup failed, and the turn-time check is the backstop. The caller holds
+/// the catalog lock, and reads the borrowed effort list under it.
+fn overrideCapabilitiesLocked(state: *ServerState) model_capabilities.ResolveError!?model_capabilities.Capabilities {
+    var capabilities: model_capabilities.Capabilities = undefined;
+    if (state.host.capability_resolver.state == .idle) {
+        // `initialize` does not wait for the catalog's first load, and a
+        // libfx core starts none; explicit effort and fast overrides are the
+        // creation-time consumers that need it.
+        const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse return null;
+        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
+    } else {
+        const fallback = state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model);
+        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
+    }
+    if (state.host.capability_resolver.state == .failed) return null;
+    return capabilities;
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after
@@ -7886,23 +7914,14 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     state.effort = effort;
     if (effort.isDefault()) return true;
 
-    const bundle = state.providerSet().select(state.provider);
-    const fallback = bundle.fallbackModelCapabilities(state.selected_model);
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.host.capability_resolver.state == .idle) {
-        // `initialize` does not wait for the catalog's first load, and a
-        // libfx core starts none; explicit effort and fast overrides are the
-        // creation-time consumers that need it.
-        const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse return true;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
-    }
-    // A failed catalog lookup cannot name the supported set; the turn-time
-    // capability check remains the backstop.
-    if (state.host.capability_resolver.state == .failed) return true;
-
-    const rejection = effortOverrideRejection(alloc, capabilities, effort, state.selected_model) catch {
+    const checked: Allocator.Error!?[]u8 = checked: {
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        // A failed catalog lookup cannot name the supported set.
+        const capabilities = (try overrideCapabilitiesLocked(state)) orelse return true;
+        break :checked effortOverrideRejection(alloc, capabilities, effort, state.selected_model);
+    };
+    const rejection = checked catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate reasoning effort",
@@ -7993,21 +8012,14 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     state.fast_mode = fast;
     if (!fast) return true;
 
-    const bundle = state.providerSet().select(state.provider);
-    const fallback = bundle.fallbackModelCapabilities(state.selected_model);
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.host.capability_resolver.state == .idle) {
-        // Shares the effort override's one-shot catalog resolve: creation is
-        // the only point that can reject before any turn runs.
-        const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse return true;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
-    }
-    // A failed catalog lookup cannot confirm a fast path; the turn-time
-    // capability gate remains the backstop.
-    if (state.host.capability_resolver.state == .failed) return true;
-
+    // Shares the effort override's one-shot catalog resolve: creation is
+    // the only point that can reject before any turn runs.
+    const capabilities = capabilities: {
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        // A failed catalog lookup cannot confirm a fast path.
+        break :capabilities (try overrideCapabilitiesLocked(state)) orelse return true;
+    };
     const rejection = fastOverrideRejection(alloc, capabilities, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -8070,11 +8082,18 @@ fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     }
     const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
-    const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    if (state.host.capability_resolver.state == .failed) {
+    var verified = true;
+    const rejection = rejection: {
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
+        verified = state.host.capability_resolver.state != .failed;
+        if (!verified) break :rejection null;
+        break :rejection try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);
+    };
+    if (!verified) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode requires a verified Gateway model catalog");
     }
-    const rejection = try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);
     if (rejection) |message| {
         defer alloc.free(message);
         return writeUltrafastOverrideFailure(state, alloc, msg, message);
