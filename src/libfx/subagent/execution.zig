@@ -5,7 +5,6 @@ const permission_prompter = @import("../permissions/permissions.zig").permission
 const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
 const runtime_deps = @import("../../core/agent/runtime/deps.zig");
 const worker_runtime = @import("../../core/agent/worker_runtime.zig");
-const agents = @import("../../core/agents/agents.zig");
 const authority_mod = @import("authority.zig");
 const approval_registry_mod = @import("approval_registry.zig");
 const child_state = @import("child_state.zig");

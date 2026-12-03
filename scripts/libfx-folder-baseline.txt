@@ -7,7 +7,6 @@ src/libfx/compactor/model.zig -> src/core/config/model_capabilities.zig
 src/libfx/compactor/model.zig -> src/core/config/model_provider.zig
 src/libfx/compactor/window.zig -> src/core/config/model_capabilities.zig
 src/libfx/compactor/window.zig -> src/core/config/model_provider.zig
-src/libfx/lib.zig -> src/core/agents/agents.zig
 src/libfx/lib.zig -> src/core/auth/auth_runtime.zig
 src/libfx/lib.zig -> src/core/auth/oauth_transport.zig
 src/libfx/lib.zig -> src/core/auth/provider_catalog.zig
@@ -97,13 +96,11 @@ src/libfx/subagent/authority.zig -> src/host/tools/tool_admission.zig
 src/libfx/subagent/child_state.zig -> src/core/profiles/profiles.zig
 src/libfx/subagent/child_state.zig -> src/core/profiles/started_with.zig
 src/libfx/subagent/domain.zig -> src/core/config/model_provider.zig
-src/libfx/subagent/execution.zig -> src/core/agents/agents.zig
 src/libfx/subagent/execution.zig -> src/core/config/model_provider.zig
 src/libfx/subagent/execution.zig -> src/core/execution/managed_execution.zig
 src/libfx/subagent/execution.zig -> src/core/output/diff.zig
 src/libfx/subagent/execution.zig -> src/core/terminal/shell_snapshot.zig
 src/libfx/subagent/execution.zig -> src/core/workspace/turn_capture.zig
-src/libfx/subagent/managed_owner.zig -> src/core/agents/agents.zig
 src/libfx/subagent/model_contract.zig -> src/core/profiles/profiles.zig
 src/libfx/subagent/refusal.zig -> src/core/profiles/profiles.zig
 src/libfx/tools/command_policy.zig -> src/core/shell_command/command_classification.zig

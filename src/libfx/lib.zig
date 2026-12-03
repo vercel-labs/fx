@@ -1,23 +1,20 @@
 //! libfx's front door: the one public file over the engine.
 //!
-//! A host runs sessions through four names, `Engine`, `Session`, `Turn` and
-//! `Event`. It fills `Socket` with what a turn needs from it, and it gives
-//! libfx a `Store` for the session log. Each name here is today's owner, not
-//! a copy, so no second type stands beside an old one. The libfx roots and
-//! the fx host move onto these names one area at a time.
+//! A host runs sessions through three names, `Engine`, `Turn` and `Event`;
+//! `Session` comes when a session type holds no screen state (X131). It
+//! fills `Socket` with what a turn needs from it, and it gives libfx a
+//! `Store` for the session log. Each name here is today's owner, not a copy,
+//! so no second type stands beside an old one. The libfx roots and the fx
+//! host move onto these names one area at a time.
 
 const std = @import("std");
 pub const worker_runtime = @import("../core/agent/worker_runtime.zig");
-const agents = @import("../core/agents/agents.zig");
 const orchestrator = @import("../core/agent/runtime/orchestrator.zig");
 const turn_event = @import("../core/agent/runtime/turn_event.zig");
 pub const agent_deps = @import("../core/agent/runtime/deps.zig");
 
 /// Runs a session's turns on its own worker thread.
 pub const Engine = worker_runtime.WorkerRuntime;
-
-/// One conversation's own state: its session, worker, stream and prompts.
-pub const Session = agents.Agent;
 
 /// One turn of a session: the prompt in, the events out, until the turn ends.
 pub const Turn = struct {
