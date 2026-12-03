@@ -6895,6 +6895,28 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     }, 90_000);
   }
 
+  for (const instructions of [true, false]) {
+    test(`help calls a tool whose description is only whitespace an MCP tool, as one with none, ${instructions ? "with" : "without"} the server's instructions`, async () => {
+      const root = createRoot(`bridge-help-blank-description-${instructions ? "on" : "off"}`, MODERN_FIXTURE);
+      const profilePath = join(root.home, ".fx", "mcp.json");
+      const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+      if (!instructions) profile.mcp.fixture.environment.FX_MCP_NO_INSTRUCTIONS = "1";
+      profile.mcp.fixture.environment.FX_MCP_LIST_REPLY = listReply([
+        textTool("blank_none", ""),
+        textTool("blank_breaks", "\n\u000b"),
+        textTool("blank_mixed", "\t\r\n\u000c "),
+      ]);
+      writeFileSync(profilePath, JSON.stringify(profile));
+      const names = ["blank_none", "blank_breaks", "blank_mixed"];
+      const seen = shellOutput(await runBridgeCommand(root, names.map((name) => `"${FX_BIN}" mcp call help mcp_fixture_${name}; echo "${name}=$?"`).join("\n")));
+      const after = instructions ? "Server instructions: Use the modern echo tool.\n\n" : "";
+      for (const name of names) {
+        expect(seen).toContain(`mcp_fixture_${name}\nMCP tool\n\n${after}Arguments, as one JSON object:\n  text: string\n${name}=0\n`);
+      }
+      expect(seen).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
+    }, 90_000);
+  }
+
   // A server held back for an unset ${VAR} needs no login. A command's `list` and `search` say what `toolbox search`
   // and `toolbox open` say for it (`Catalog.unavailableText`, src/core/mcp_host/model.zig).
   const heldRoot = (label: string, variable: string) => {
