@@ -41,9 +41,12 @@ pub fn advanceSelection(index: *usize, window_start: *usize, count: usize, delta
     advanceSelectionWithin(index, window_start, count, delta, default_max_picker_rows);
 }
 
-/// `advanceSelection` for a picker that shows up to `max_rows` rows.
+/// `advanceSelection` for a picker that shows up to `max_rows` rows. The move
+/// starts from the window those rows draw, which differs from `window_start`
+/// when it was set for more rows, so the list does not jump on the first move.
 pub fn advanceSelectionWithin(index: *usize, window_start: *usize, count: usize, delta: i32, max_rows: u16) void {
     if (count == 0) return;
+    window_start.* = updateEdgeStart(window_start.*, count, index.* % count, max_rows);
     const current: i32 = @intCast(index.* % count);
     var next = current + delta;
     if (next < 0) next = @as(i32, @intCast(count)) - 1;
@@ -89,6 +92,19 @@ test "selection scrolls only past the picker's own row count" {
     start = 0;
     for (0..6) |_| advanceSelection(&index, &start, 30, 1);
     try std.testing.expectEqual(@as(usize, 1), start);
+}
+
+test "a window set for six rows moves from the three rows a short terminal draws" {
+    // Opened on the fifth item with six rows: the window starts at 0, and
+    // three rows draw it from 2.
+    var index: usize = 4;
+    var start = updateEdgeStart(0, 10, index, 6);
+    try std.testing.expectEqual(@as(usize, 0), start);
+    try std.testing.expectEqual(@as(usize, 2), updateEdgeStart(start, 10, index, 3));
+    // Up keeps the selection inside the drawn window, so it stays.
+    advanceSelectionWithin(&index, &start, 10, -1, 3);
+    try std.testing.expectEqual(@as(usize, 3), index);
+    try std.testing.expectEqual(@as(usize, 2), start);
 }
 
 test "edge window start lets selection move back up before reverse scrolling" {

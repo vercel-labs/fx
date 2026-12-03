@@ -228,7 +228,8 @@ pub fn Runtime(comptime App: type) type {
             return app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null;
         }
 
-        pub fn navigate(app: *App, delta: i32) void {
+        /// Moves the selection in the active column, a list `rows` rows tall.
+        pub fn navigate(app: *App, delta: i32, rows: u16) void {
             if (comptime !supported(App)) return;
             if (app.auth.sourceInventoryRefreshActive()) return;
             if (!hasQuery(app)) return;
@@ -237,10 +238,10 @@ pub fn Runtime(comptime App: type) type {
             const count = columnOptions(app, query, &column);
             const picker = &app.input_runtime.picker;
             switch (query.stage) {
-                .provider => list_window.advanceSelection(&picker.provider_column_index, &picker.provider_column_window_start, count, delta),
-                .method => list_window.advanceSelection(&picker.method_column_index, &picker.method_column_window_start, count, delta),
-                .team => list_window.advanceSelection(&picker.team_column_index, &picker.team_column_window_start, count, delta),
-                .key_source => list_window.advanceSelection(&picker.key_source_column_index, &picker.key_source_column_window_start, count, delta),
+                .provider => list_window.advanceSelectionWithin(&picker.provider_column_index, &picker.provider_column_window_start, count, delta, rows),
+                .method => list_window.advanceSelectionWithin(&picker.method_column_index, &picker.method_column_window_start, count, delta, rows),
+                .team => list_window.advanceSelectionWithin(&picker.team_column_index, &picker.team_column_window_start, count, delta, rows),
+                .key_source => list_window.advanceSelectionWithin(&picker.key_source_column_index, &picker.key_source_column_window_start, count, delta, rows),
                 .api_key => {},
             }
         }
@@ -1062,7 +1063,7 @@ test "provider picker loading preserves query and selection instead of exposing 
     try std.testing.expectEqual(@as(usize, 1), pending.count);
     try std.testing.expectEqualStrings("checking credentials...", pending.labels[0]);
     try Runtime(ColumnTestApp).autocomplete(&app);
-    Runtime(ColumnTestApp).navigate(&app, 1);
+    Runtime(ColumnTestApp).navigate(&app, 1, list_window.default_max_picker_rows);
     try std.testing.expectEqualStrings("/provider co", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.provider_column_index);
 

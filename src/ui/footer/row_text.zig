@@ -154,12 +154,51 @@ const measure_buffer_bytes = 12 * 1024;
 pub fn terminalSafeSingleLineWidth(text: []const u8) usize {
     var buffer: [measure_buffer_bytes]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-    const measured = text[0..@min(text.len, max_measured_bytes)];
+    const measured = measuredPrefix(text);
     // The buffer holds every measured prefix, so this never runs; a wide
     // guess only makes the column give up its room to the others.
     const encoded = text_utils.encodeTerminalSafeInline(fixed.allocator(), measured, safe_single_line_bytes) catch
         return max_measured_bytes;
     return display_width.visibleWidth(encoded.bytes);
+}
+
+/// The start of `text` that flattens to about `max_measured_bytes`. A run of
+/// whitespace flattens to one space, and leading whitespace to none, so a
+/// long run cannot hide the text after it.
+fn measuredPrefix(text: []const u8) []const u8 {
+    var kept: usize = 0;
+    var after_space = true;
+    for (text, 0..) |byte, index| {
+        if (std.ascii.isWhitespace(byte)) {
+            if (!after_space) kept += 1;
+            after_space = true;
+            continue;
+        }
+        after_space = false;
+        kept += 1;
+        if (kept >= max_measured_bytes) return text[0 .. index + 1];
+    }
+    return text;
+}
+
+test "a long whitespace run does not hide the text after it from the measure" {
+    const alloc = std.testing.allocator;
+    const run = try alloc.alloc(u8, max_measured_bytes + 100);
+    defer alloc.free(run);
+    @memset(run, ' ');
+    const leading = try std.mem.concat(alloc, u8, &.{ run, "after-spaces" });
+    defer alloc.free(leading);
+    const inner = try std.mem.concat(alloc, u8, &.{ "a", run, "b" });
+    defer alloc.free(inner);
+    @memset(run, '\n');
+    const lines = try std.mem.concat(alloc, u8, &.{ run, "x" });
+    defer alloc.free(lines);
+    for ([_][]const u8{ leading, inner, lines }) |text| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try appendTerminalSafeSingleLine(alloc, &row, text, std.math.maxInt(usize));
+        try std.testing.expectEqual(display_width.visibleWidth(row.items), terminalSafeSingleLineWidth(text));
+    }
 }
 
 test "a single line's measured width matches the drawn text" {
