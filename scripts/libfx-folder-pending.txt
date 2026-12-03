@@ -9,10 +9,6 @@
 
 src/core/session/
 # The terminal app's session commands, usage menu and prompt history; libfx never reaches them.
-!src/core/session/usage_menu.zig
-!src/core/session/js_host_prompt_history.zig
-!src/core/session/prompt_history_provider.zig
-!src/core/session/prompt_history_store.zig
 
 
 

@@ -73,7 +73,7 @@ const info_panel_presentation = @import("../../ui/footer/info_panel_presentation
 const paste_blocks = @import("../input/pasted_blocks.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const prompt_history_runtime = @import("prompt_history_runtime.zig");
-const prompt_history_store = @import("../session/prompt_history_store.zig");
+const prompt_history_store = @import("../../host/session/prompt_history_store.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
@@ -20658,7 +20658,7 @@ test "app input bridge installs durable history into the unified input owner" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };
     defer app.deinit();
-    const Entry = @import("../session/prompt_history_store.zig").LoadedPromptHistoryEntry;
+    const Entry = @import("../../host/session/prompt_history_store.zig").LoadedPromptHistoryEntry;
     var entries = [_]Entry{
         .{ .text = try alloc.dupe(u8, "older") },
         .{ .text = try alloc.dupe(u8, "newer") },

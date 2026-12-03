@@ -1,6 +1,6 @@
 const std = @import("std");
 const prompt_history_provider = @import("prompt_history_provider.zig");
-const json_decode = @import("../shared/json_decode.zig");
+const json_decode = @import("../../core/shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 const initial_capacity: usize = 4 * 1024;

@@ -4,8 +4,8 @@
 
 const std = @import("std");
 const usage = @import("../../usage/usage.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
-const list_window = @import("../shared/list_window.zig");
+const fuzzy_match = @import("../../core/shared/fuzzy_match.zig");
+const list_window = @import("../../core/shared/list_window.zig");
 
 const NameMatches = struct {
     source: union(enum) {

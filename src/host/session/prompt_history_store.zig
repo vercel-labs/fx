@@ -1,9 +1,9 @@
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const session_codec = @import("session_codec.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const profile_paths = @import("../../core/shared/profile_paths.zig");
+const session_codec = @import("../../core/session/session_codec.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const history_file = profile_paths.prompt_history_file_name;

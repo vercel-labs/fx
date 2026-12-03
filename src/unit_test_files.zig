@@ -427,7 +427,7 @@ test {
     _ = @import("core/session/command_replay_store.zig");
     _ = @import("core/session/history_snapshot.zig");
     _ = @import("core/session/js_host_session_store.zig");
-    _ = @import("core/session/prompt_history_store.zig");
+    _ = @import("host/session/prompt_history_store.zig");
     _ = @import("core/session/result_store.zig");
     _ = @import("core/session/session.zig");
     _ = @import("core/session/session_adapter.zig");
@@ -452,7 +452,7 @@ test {
     _ = @import("core/session/session_summary_codec.zig");
     _ = @import("core/session/session_title_generation.zig");
     _ = @import("core/session/submission_state.zig");
-    _ = @import("core/session/usage_menu.zig");
+    _ = @import("ui/session/usage_menu.zig");
     _ = @import("core/session/v1_conversion.zig");
     _ = @import("core/session/web_fetch_artifacts.zig");
     _ = @import("core/session/write_test_controls.zig");

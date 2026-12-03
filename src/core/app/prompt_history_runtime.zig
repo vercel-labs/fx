@@ -1,8 +1,8 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
-const prompt_history_provider = @import("../session/prompt_history_provider.zig");
-const prompt_history_store = @import("../session/prompt_history_store.zig");
+const prompt_history_provider = @import("../../host/session/prompt_history_provider.zig");
+const prompt_history_store = @import("../../host/session/prompt_history_store.zig");
 
 const Allocator = std.mem.Allocator;
 

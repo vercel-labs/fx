@@ -81,7 +81,7 @@ const collections = @import("core/shared/collections.zig");
 const agent_steps = @import("core/config/agent_steps.zig");
 const config_runtime = @import("core/config/config_runtime.zig");
 const model_provider = @import("core/config/model_provider.zig");
-const js_host_prompt_history = @import("core/session/js_host_prompt_history.zig");
+const js_host_prompt_history = @import("host/session/js_host_prompt_history.zig");
 const model_capabilities = @import("core/config/model_capabilities.zig");
 const prompt_policy = @import("core/config/prompt_policy.zig");
 const builtin_commands = @import("builtins/commands.zig");
@@ -6306,7 +6306,7 @@ test {
     _ = @import("libfx/lib.zig").v1_conversion;
     _ = @import("libfx/lib.zig").session_catalog_cache;
     _ = @import("libfx/lib.zig").session_layout;
-    _ = @import("core/session/prompt_history_store.zig");
+    _ = @import("host/session/prompt_history_store.zig");
     _ = @import("core/app/prompt_history_runtime.zig");
     _ = @import("libfx/lib.zig").web_fetch_artifacts;
     _ = @import("libfx/lib.zig").skill_runtime;

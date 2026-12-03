@@ -74,9 +74,9 @@ ENGINE_AREAS = (
 )
 # The plan keeps these on the host: the prompt history's storage and host adapter (decision 52).
 HOST_KEPT = (
-    "src/core/session/prompt_history_store.zig",
-    "src/core/session/prompt_history_provider.zig",
-    "src/core/session/js_host_prompt_history.zig",
+    "src/host/session/prompt_history_store.zig",
+    "src/host/session/prompt_history_provider.zig",
+    "src/host/session/js_host_prompt_history.zig",
 )
 # Areas whose host imports all go through lib.zig.
 CLOSED_AREAS: tuple[str, ...] = (
