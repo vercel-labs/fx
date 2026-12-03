@@ -132,7 +132,7 @@ done
 # a steer sent before the first turn starts runs as a turn of its own, and
 # without Dedupe a retried steer reaches the model twice.
 for pair in NoInterrupt:NoSteerWaitsOnReply NoHandBack:WithdrawOnlyToHost \
-    NoJoinBeforeStart:PreStartJoins NoDedupe:AtMostOnce; do
+    NoJoinBeforeStart:PreStartJoins NoDedupe:AtMostOnce RefuseLate:NothingLost; do
     witness="${pair%%:*}" invariant="${pair#*:}"
     if "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/sw-$witness" \
         -config "SteerWitness-$witness.cfg" DurableSteer.tla 2>&1 | grep -q -E "Invariant $invariant is violated"; then
@@ -148,6 +148,13 @@ echo "== steer witness NoHandBack-others"
 if ! "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/sw-others" \
     -config SteerWitness-NoHandBack-others.cfg DurableSteer.tla > "$work/sw-others.log" 2>&1; then
     cat "$work/sw-others.log"; status=1
+fi
+# A core that refuses a steer that came after the cancel breaks NothingLost
+# only: the -others run holds the other invariants.
+echo "== steer witness RefuseLate-others"
+if ! "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/sw-refuse-others" \
+    -config SteerWitness-RefuseLate-others.cfg DurableSteer.tla > "$work/sw-refuse-others.log" 2>&1; then
+    cat "$work/sw-refuse-others.log"; status=1
 fi
 # PromptIntake.tla: how a session object takes prompts in. Deadlock checking
 # stays on, since a prompt left waiting forever is a failure there; the
