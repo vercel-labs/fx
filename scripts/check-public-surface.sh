@@ -11,7 +11,7 @@ export LC_ALL=C
 # the terminal. It is sourced by this script's own folder, which the tests run
 # from outside of.
 # shellcheck source=scripts/zig-imports.sh
-source "$(dirname "${BASH_SOURCE[0]}")/zig-imports.sh"
+source "$(dirname -- "${BASH_SOURCE[0]}")/zig-imports.sh"
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
