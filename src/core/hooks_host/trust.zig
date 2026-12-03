@@ -611,14 +611,25 @@ const WordRole = enum {
 /// inside quotes stay in the word. An unclosed quote takes the rest of the text as one word, so the command names
 /// more files, not fewer. A command separator (a newline, `;`, `(`, `)`, a backquote, `|`, or `&`) ends a simple
 /// command, so the next word that is not a keyword or an assignment is that command's program. The `|` or `&` of
-/// `>|`, `>&`, or `<&` is no separator.
+/// `>|`, `>&`, or `<&` is no separator. Each operator sets what the next word is for, and an empty quoted word, such
+/// as the `""` of `<&""`, is the target of the redirect before it, so a redirect's role never reaches a later word.
 const ShellQuote = enum { none, single, double };
 
+/// What the next word is for, set by the operator before it.
+const NextWord = enum {
+    /// No redirect waits for a target: the word's place in the command gives its role.
+    any,
+    /// An output redirect waits for the file it writes.
+    output_target,
+    /// `<&` waits for a file descriptor, such as `0` or `-`.
+    descriptor,
+};
+
 const SplitState = struct {
-    /// Set by an output redirect until the next word ends.
-    output_next: bool = false,
-    /// Set by `<&` until the next word ends: that word is a file descriptor, such as `0` or `-`.
-    descriptor_next: bool = false,
+    /// Set by each operator, and back to `.any` when the next word ends, even an empty quoted one.
+    next: NextWord = .any,
+    /// True when the word being read has a quote, so it is a word even when it is empty.
+    quoted: bool = false,
     /// True until a program is read: the next word that is not a keyword or an assignment is one.
     command_start: bool = true,
 };
@@ -658,8 +669,14 @@ fn splitShellWords(
             .none => {},
         }
         switch (c) {
-            '\'' => quote = .single,
-            '"' => quote = .double,
+            '\'' => {
+                quote = .single;
+                state.quoted = true;
+            },
+            '"' => {
+                quote = .double;
+                state.quoted = true;
+            },
             '\\' => {
                 if (index + 1 < text.len) {
                     index += 1;
@@ -669,27 +686,26 @@ fn splitShellWords(
             ' ', '\t' => try finishShellWord(alloc, words, roles, owned, &current, &state),
             '\n', ';', '(', ')', '`' => {
                 try finishShellWord(alloc, words, roles, owned, &current, &state);
-                state.output_next = false;
-                state.descriptor_next = false;
+                state.next = .any;
                 state.command_start = true;
             },
             '>' => {
                 try finishShellWord(alloc, words, roles, owned, &current, &state);
-                state.output_next = true;
+                state.next = .output_target;
             },
             '<' => {
                 try finishShellWord(alloc, words, roles, owned, &current, &state);
-                state.output_next = false;
+                state.next = .any;
             },
             // `>|` and `>&` continue an output redirect, and `<&` an input one. Any other `|` or `&` ends the
             // command, `&>` too: hooks run in `/bin/sh`, and dash reads `cmd &>out x` as `cmd &` and then
             // `>out x`, which runs `x`.
             '|', '&' => {
                 if (c == '&' and previous == '<') {
-                    state.descriptor_next = true;
+                    state.next = .descriptor;
                 } else if (previous != '>') {
                     try finishShellWord(alloc, words, roles, owned, &current, &state);
-                    state.output_next = false;
+                    state.next = .any;
                     state.command_start = true;
                 }
             },
@@ -709,20 +725,22 @@ fn finishShellWord(
     current: *std.ArrayList(u8),
     state: *SplitState,
 ) std.mem.Allocator.Error!void {
-    if (current.items.len == 0) return;
-    const role: WordRole = if (state.output_next)
-        .output_target
-    else if (state.descriptor_next)
-        .descriptor
-    else if (state.command_start and !isKeywordOrAssignment(current.items))
-        .program
-    else
-        .argument;
+    const quoted = state.quoted;
+    state.quoted = false;
+    if (current.items.len == 0) {
+        // An empty quoted word, such as `""`, names no file, but it is still the target of the redirect before it.
+        if (quoted) state.next = .any;
+        return;
+    }
+    const role: WordRole = switch (state.next) {
+        .output_target => .output_target,
+        .descriptor => .descriptor,
+        .any => if (state.command_start and !isKeywordOrAssignment(current.items)) .program else .argument,
+    };
     if (role == .program) state.command_start = false;
     try keepWord(alloc, words, owned, current.items);
     try roles.append(alloc, role);
-    state.output_next = false;
-    state.descriptor_next = false;
+    state.next = .any;
     current.clearRetainingCapacity();
 }
 
@@ -1371,6 +1389,68 @@ test "the word after <& is a file descriptor, and &> still ends the command" {
         defer roles.deinit(alloc);
         try splitShellWords(alloc, &words, &roles, &owned, case.text);
         try std.testing.expectEqualSlices(WordRole, case.roles, roles.items);
+    }
+}
+
+test "an empty quoted word is the target of the redirect before it, so its role reaches no later word" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, roles: []const WordRole };
+    for ([_]Case{
+        // sh, bash, zsh, and dash run `./a.sh` after the `|` or `&`: the bad redirect stops only `echo`.
+        .{ .text = "echo <&\"\" | ./a.sh", .roles = &.{ .program, .program } },
+        .{ .text = "echo <&'' & ./a.sh", .roles = &.{ .program, .program } },
+        .{ .text = "echo <&\"\" || ./a.sh", .roles = &.{ .program, .program } },
+        // A later redirect sets the role of the word after it.
+        .{ .text = "echo <&\"\" < ./a.sh", .roles = &.{ .program, .argument } },
+        .{ .text = "echo <&\"\" > \"\" < ./a.sh", .roles = &.{ .program, .argument } },
+        .{ .text = "echo <&\"\">./out", .roles = &.{ .program, .output_target } },
+        // The empty word is the redirect's target, so the word after it is no file descriptor and no output.
+        .{ .text = "sh <&\"\" ./a.sh", .roles = &.{ .program, .argument } },
+        .{ .text = "cat >'' ./x", .roles = &.{ .program, .argument } },
+        .{ .text = "cat > \"\" ./x", .roles = &.{ .program, .argument } },
+        // A quote inside a word keeps the redirect waiting for that word.
+        .{ .text = "sh <&\"\"0 ./a.sh", .roles = &.{ .program, .descriptor, .argument } },
+        .{ .text = "cat >''out ./x", .roles = &.{ .program, .output_target, .argument } },
+    }) |case| {
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |text| alloc.free(text);
+            owned.deinit(alloc);
+        }
+        var words: std.ArrayList([]const u8) = .empty;
+        defer words.deinit(alloc);
+        var roles: std.ArrayList(WordRole) = .empty;
+        defer roles.deinit(alloc);
+        try splitShellWords(alloc, &words, &roles, &owned, case.text);
+        std.testing.expectEqualSlices(WordRole, case.roles, roles.items) catch |err| {
+            std.debug.print("command: {s}\n", .{case.text});
+            return err;
+        };
+    }
+}
+
+test "a script that runs after an empty <& target and an operator stays named" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "echo <&\"\" | /w/a.sh",
+        "echo <&'' | /w/a.sh",
+        "echo <&\"\" & /w/a.sh; wait",
+        "echo <&\"\" || /w/a.sh",
+        "echo <&\"\" && /w/a.sh",
+        "echo <&\"\" < /w/a.sh",
+        "echo <&\"\" > \"\" < /w/a.sh",
+        // The script is also written, so only its run keeps it named.
+        "echo x > /w/a.sh; echo <&\"\" | /w/a.sh",
+        "echo x > /w/a.sh; echo <&'' & /w/a.sh; wait",
+        "echo x > /w/a.sh; echo <&\"\" || sh /w/a.sh",
+    }) |text| {
+        var named = try namedFiles(alloc, shellCommand(text), "/w", null);
+        defer named.deinit(alloc);
+        std.testing.expectEqual(@as(usize, 1), named.files.len) catch |err| {
+            std.debug.print("command: {s}\n", .{text});
+            return err;
+        };
+        try std.testing.expectEqualStrings("/w/a.sh", named.files[0]);
     }
 }
 
