@@ -1,5 +1,4 @@
 const std = @import("std");
-const display_width = @import("display_width.zig");
 const text_utils = @import("text_utils.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 
@@ -545,43 +544,6 @@ test "formatHttpErrorNotice falls back to the param when the message is empty" {
     try std.testing.expectEqualStrings("Restricted.", notice.body);
 }
 
-pub fn formatMarkedLine(alloc: Allocator, marker_prefix: []const u8, message: []const u8, cols: u16) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-
-    const safe_cols = @max(@as(usize, cols), 1);
-    const prefix_width = display_width.visibleWidth(marker_prefix);
-    const continuation_width = @max(prefix_width, 1);
-    const continuation_indent = try alloc.alloc(u8, continuation_width);
-    defer alloc.free(continuation_indent);
-    @memset(continuation_indent, ' ');
-
-    var remaining = message;
-    var first = true;
-    while (remaining.len > 0) {
-        const prefix = if (first) marker_prefix else continuation_indent;
-        const available = if (safe_cols > display_width.visibleWidth(prefix))
-            safe_cols - display_width.visibleWidth(prefix)
-        else
-            1;
-        var chunk = wrapCut(remaining, available);
-        if (chunk.len == 0) {
-            const rune = display_width.decodeNextRune(remaining, 0);
-            chunk = remaining[0..@max(rune.len, 1)];
-        }
-
-        if (!first) try out.append(alloc, '\n');
-        try out.appendSlice(alloc, prefix);
-        try out.appendSlice(alloc, chunk);
-
-        remaining = trimBreakWhitespace(remaining[chunk.len..]);
-        first = false;
-    }
-
-    if (message.len == 0) try out.appendSlice(alloc, marker_prefix);
-    return try out.toOwnedSlice(alloc);
-}
-
 fn formatFallbackBounded(
     alloc: Allocator,
     status: std.http.Status,
@@ -733,25 +695,6 @@ fn providerFromGatewayMessage(message: ?[]const u8) ?[]const u8 {
     }
     if (end == 0) return null;
     return provider_text[0..end];
-}
-
-fn wrapCut(text: []const u8, max_width: usize) []const u8 {
-    const prefix = display_width.prefixByWidth(text, max_width);
-    if (prefix.len == text.len) return prefix;
-    // A cut right before a space or tab keeps the whole word before it.
-    if (text[prefix.len] == ' ' or text[prefix.len] == '\t') return prefix;
-
-    var last_space: ?usize = null;
-    var index: usize = 0;
-    while (index < prefix.len) {
-        const rune = display_width.decodeNextRune(prefix, index);
-        if (prefix[index] == ' ' or prefix[index] == '\t') last_space = index;
-        index += @max(rune.len, 1);
-    }
-    if (last_space) |space_index| {
-        if (space_index > 0) return text[0..space_index];
-    }
-    return prefix;
 }
 
 fn trimBreakWhitespace(text: []const u8) []const u8 {
@@ -997,28 +940,4 @@ test "formatSchemaDiagnostic ignores restricted provider body without schema pat
     ;
     const diagnostic = try formatSchemaDiagnostic(std.testing.allocator, detail);
     try std.testing.expect(diagnostic == null);
-}
-
-test "wrapCut keeps the whole word when a space or tab comes right after the width" {
-    try std.testing.expectEqualStrings("aaaa bbbb", wrapCut("aaaa bbbb cccc", 9));
-    try std.testing.expectEqualStrings("aaaa bbbb", wrapCut("aaaa bbbb\tcccc", 9));
-    try std.testing.expectEqualStrings("aaaa", wrapCut("aaaa bbbb cccc", 8));
-    try std.testing.expectEqualStrings("aaaa bbbb cccc", wrapCut("aaaa bbbb cccc", 14));
-}
-
-test "formatMarkedLine keeps the whole word when its line ends right before a space" {
-    const line = try formatMarkedLine(std.testing.allocator, "\u{25b2} ", "aaaa bbbb cccc", 11);
-    defer std.testing.allocator.free(line);
-    try std.testing.expectEqualStrings("\u{25b2} aaaa bbbb\n  cccc", line);
-}
-
-test "formatMarkedLine indents wrapped continuation under message text" {
-    const message = "API access denied · HTTP 403 · Provider: wafer · demo account is restricted from provider wafer";
-    const line = try formatMarkedLine(std.testing.allocator, "▲ ", message, 72);
-    defer std.testing.allocator.free(line);
-
-    try std.testing.expectEqualStrings(
-        "▲ API access denied · HTTP 403 · Provider: wafer · demo account is\n  restricted from provider wafer",
-        line,
-    );
 }
