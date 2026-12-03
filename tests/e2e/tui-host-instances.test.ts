@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { endedJsonlLineTexts, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedJsonlLineTexts, endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   composerContains,
@@ -2307,7 +2307,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForSessionEnd(15_000);
         });
         // slowpoke's work ended cancelled, and slowpoke stays in the old session.
-        const log = parseEndedJsonlLines<any>(readFileSync(join(home, ".fx", "sessions", "v2", oldId, "log.jsonl"), "utf8"));
+        const log = endedLogLines(home, oldId) as any[];
         const finishes = log.filter((line) => line.kind === "child_finished");
         expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
         expect(JSON.stringify(finishes[0].data ?? "")).not.toContain('\\"closed\\":true');
