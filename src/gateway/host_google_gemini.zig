@@ -3,7 +3,7 @@
 //! parsing are the CLI's own; only the HTTP client differs. The host adds the
 //! Gemini API key header; only the API key route is supported today.
 const std = @import("std");
-const stream_provider = @import("../core/agent/stream_provider.zig");
+const stream_provider = @import("../core/agent/agent.zig").stream_provider;
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");

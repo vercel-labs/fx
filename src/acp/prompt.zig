@@ -1,5 +1,5 @@
 const std = @import("std");
-const observation = @import("../core/agent/runtime/observation.zig");
+const observation = @import("../core/agent/agent.zig").runtime_observation;
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
@@ -52,10 +52,10 @@ const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
 const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
-const agent_runtime = @import("../core/agent/agent_runtime.zig");
+const agent_runtime = @import("../core/agent/agent.zig").agent_runtime;
 const libfx = @import("../libfx/lib.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
-const agent_execution_memory = @import("../core/agent/execution_memory.zig");
+const runtime_user_hooks = @import("../core/agent/agent.zig").runtime_user_hooks;
+const agent_execution_memory = @import("../core/agent/agent.zig").execution_memory;
 const diff_mod = @import("../core/output/diff.zig");
 const file_mutation = @import("../host/tools/file_mutation.zig");
 const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
@@ -75,7 +75,7 @@ const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
 const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
-const journal_events = @import("../core/agent/runtime/journal.zig");
+const journal_events = @import("../core/agent/agent.zig").runtime_journal;
 const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
 const session_child_store = @import("../core/session/session_child_store.zig");
 const session_runtime = @import("../core/session/session.zig");
@@ -116,12 +116,12 @@ else
     struct {};
 const types = @import("../core/shared/types.zig");
 const history_range = @import("../core/shared/history_range.zig");
-const worker_runtime = @import("../core/agent/worker_runtime.zig");
+const worker_runtime = @import("../core/agent/agent.zig").worker_runtime;
 const compaction_activity = @import("../core/output/compaction_activity.zig");
 const activity_status = @import("../core/output/activity_status.zig");
-const agent_stream_provider = @import("../core/agent/stream_provider.zig");
+const agent_stream_provider = @import("../core/agent/agent.zig").stream_provider;
 const libfx_hooks = @import("../protocol/libfx/libfx_hooks.zig");
-const runtime_gateway_step = @import("../core/agent/runtime/gateway_step.zig");
+const runtime_gateway_step = @import("../core/agent/agent.zig").runtime_gateway_step;
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -2692,7 +2692,7 @@ fn localFileTargetPath(alloc: Allocator, uri_text: []const u8) Allocator.Error!?
 /// The session's cache warmer, when the profile keeps it on. Unit tests
 /// share the real provider bundles and never ping, and a libfx host owns
 /// its sessions' lifetimes, so its kernel sends no requests of its own.
-fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@import("../core/agent/runtime/cache_warmer.zig").Warmer {
+fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@import("../core/agent/agent.zig").runtime_cache_warmer.Warmer {
     if (comptime @import("builtin").is_test or host_target.is_wasm) return null;
     if (proc.cfg.minimalKernel() or !session.cache_warming) return null;
     return session.session_rt.cacheWarmer(.{ .read_fn = auth_runtime.readStoredReplacementToken });

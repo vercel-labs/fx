@@ -5,7 +5,7 @@
 //! tests that two sockets are the same field for field.
 
 const std = @import("std");
-const deps = @import("../core/agent/runtime/deps.zig");
+const deps = @import("../core/agent/agent.zig").runtime_deps;
 
 const Socket = deps.AgentRuntimeDeps;
 

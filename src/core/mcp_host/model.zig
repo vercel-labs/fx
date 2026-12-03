@@ -1236,7 +1236,7 @@ test "an MCP server's tools reach the model under fx's names" {
     try testing.expectEqual(c.currentGeneration(), (try c.validateTool(a, "mcp_fake_echo", "{}", .unrestricted)).valid);
     try testing.expect((try c.validateTool(a, "mcp_fake_echo", "[", .unrestricted)) == .invalid);
 
-    var capture: @import("../agent/runtime/observation_testing.zig").Capture = .{ .expected_call = "mcp-call" };
+    var capture: @import("../agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "mcp-call" };
     var observer = capture.observer();
     const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = binding, .observer = &observer, .call_id = "mcp-call" })).?;
     try testing.expectEqual(@as(usize, 1), capture.count(.mcp_start));

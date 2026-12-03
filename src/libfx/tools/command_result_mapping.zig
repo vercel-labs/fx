@@ -4,7 +4,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const command_contract = @import("../../core/execution/command_contract.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
-const tool_contracts = @import("../../core/agent/runtime/tool_contracts.zig");
+const tool_contracts = @import("../../core/agent/agent.zig").runtime_tool_contracts;
 const tool_result_errors = @import("tool_result_errors.zig");
 
 const Allocator = std.mem.Allocator;

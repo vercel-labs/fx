@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 pub const permission_reviewer = @import("gateway/permission_reviewer.zig");
 
 const api_key_validator_contract = @import("../core/auth/api_key_validator.zig");
-const agent_stream_provider_contract = @import("../core/agent/stream_provider.zig");
+const agent_stream_provider_contract = @import("../core/agent/agent.zig").stream_provider;
 const credentials = @import("../core/auth/credentials.zig");
 const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const secret = @import("../core/auth/secret.zig");

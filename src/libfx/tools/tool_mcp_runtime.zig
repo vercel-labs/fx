@@ -1,5 +1,5 @@
 const std = @import("std");
-const observation = @import("../../core/agent/runtime/observation.zig");
+const observation = @import("../../core/agent/agent.zig").runtime_observation;
 const capability_retrieval = @import("capability_retrieval.zig");
 const types = @import("../../core/shared/types.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");

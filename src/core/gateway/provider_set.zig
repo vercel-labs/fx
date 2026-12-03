@@ -1,5 +1,5 @@
 const std = @import("std");
-const stream_provider = @import("../agent/stream_provider.zig");
+const stream_provider = @import("../agent/agent.zig").stream_provider;
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");

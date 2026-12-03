@@ -1,5 +1,5 @@
 const std = @import("std");
-const observation = @import("../agent/runtime/observation.zig");
+const observation = @import("../agent/agent.zig").runtime_observation;
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const auth_transition = @import("../auth/auth_transition.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -7,8 +7,8 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const session_display_metadata = @import("session_display_metadata.zig");
 const session = @import("session.zig");
-const stream_provider = @import("../agent/stream_provider.zig");
-const gateway_step = @import("../agent/runtime/gateway_step.zig");
+const stream_provider = @import("../agent/agent.zig").stream_provider;
+const gateway_step = @import("../agent/agent.zig").runtime_gateway_step;
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -727,7 +727,7 @@ test "run sanitizes provider content into a generated title" {
         }
     };
     var cancelled = std.atomic.Value(bool).init(false);
-    var capture: @import("../agent/runtime/observation_testing.zig").Capture = .{};
+    var capture: @import("../agent/agent.zig").runtime_observation_testing.Capture = .{};
     var observer = capture.observer();
     const outcome = try run(std.testing.allocator, .{
         .observer = &observer,

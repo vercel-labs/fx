@@ -2162,7 +2162,7 @@ const BriefCapture = struct {
 
 test "a follow-up sent during a capture leaves it running, and the user's cancel still ends it" {
     if (!supported) return error.SkipZigTest;
-    const worker_runtime = @import("../agent/worker_runtime.zig");
+    const worker_runtime = @import("../agent/agent.zig").worker_runtime;
     const types = @import("../shared/types.zig");
     const Turn = struct {
         fn followUp(worker: *worker_runtime.WorkerRuntime) void {

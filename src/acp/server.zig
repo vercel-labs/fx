@@ -7,8 +7,8 @@ const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
 const hooks_host = @import("../core/hooks_host/hooks_host.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
-const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
+const runtime_user_hooks = @import("../core/agent/agent.zig").runtime_user_hooks;
+const runtime_lifecycle = @import("../core/agent/agent.zig").runtime_lifecycle;
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
 const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 
@@ -60,7 +60,7 @@ const session_adapter = @import("../core/session/session_adapter.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
 const session_runtime = @import("../core/session/session.zig");
 const session_title_generation = @import("../core/session/session_title_generation.zig");
-const worker_runtime = @import("../core/agent/worker_runtime.zig");
+const worker_runtime = @import("../core/agent/agent.zig").worker_runtime;
 const terminal_client_runtime = @import("../core/terminal/client.zig");
 const subagent_tool_host = @import("../host/subagent/tool_host.zig");
 const subagent_reports = @import("../libfx/subagent/subagent.zig").reports;
@@ -76,13 +76,13 @@ const tool_mcp_runtime = @import("../libfx/tools/tools.zig").tool_mcp_runtime;
 const permissions = @import("../libfx/permissions/permissions.zig");
 const host_tool_runtime = @import("../host/tools/host_tool_runtime.zig");
 const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
-const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
+const agent_checkpoint = @import("../core/agent/agent.zig").runtime_checkpoint;
 const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
 const prompt_line = @import("../protocol/libfx/prompt_line.zig");
 const connection = @import("../protocol/libfx/connection.zig");
-const journal_events = @import("../core/agent/runtime/journal.zig");
+const journal_events = @import("../core/agent/agent.zig").runtime_journal;
 const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
@@ -1214,7 +1214,7 @@ test "ACP provider routes are host-managed only when configured and never leak i
 pub fn streamProviderFor(
     providers: provider_set.Set,
     provider: model_provider.ProviderId,
-) @import("../core/agent/stream_provider.zig").Provider {
+) @import("../core/agent/agent.zig").stream_provider.Provider {
     return providers.select(provider).agent_stream_or_unavailable();
 }
 

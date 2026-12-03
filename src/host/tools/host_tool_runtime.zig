@@ -1,5 +1,5 @@
 const std = @import("std");
-const stream_provider = @import("../../core/agent/stream_provider.zig");
+const stream_provider = @import("../../core/agent/agent.zig").stream_provider;
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;

@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const observation = @import("../../core/agent/runtime/observation.zig");
+const observation = @import("../../core/agent/agent.zig").runtime_observation;
 const auto_classifier_context = @import("auto_classifier_context.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -5180,7 +5180,7 @@ test "review response retries malformed completion once on the same deadline" {
         }
     };
     var fixture = Fixture{};
-    var capture: @import("../../core/agent/runtime/observation_testing.zig").Capture = .{ .expected_call = "pending" };
+    var capture: @import("../../core/agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "pending" };
     var observer = capture.observer();
     defer if (fixture.first_payload) |payload| std.testing.allocator.free(payload);
     var result = try Reviewer.withTransport(.{
@@ -5279,7 +5279,7 @@ test "review response recovery is bounded and releases every completion" {
         };
         for (0..cycles) |_| {
             var fixture = Fixture{ .mode = mode };
-            var capture: @import("../../core/agent/runtime/observation_testing.zig").Capture = .{ .expected_call = "pending" };
+            var capture: @import("../../core/agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "pending" };
             var observer = capture.observer();
             var observed_request = request;
             observed_request.review_turn.observer = &observer;

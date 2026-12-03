@@ -1,12 +1,12 @@
 const std = @import("std");
 const toolbox = @import("../../libfx/tools/tools.zig").toolbox;
-const observation = @import("../../core/agent/runtime/observation.zig");
+const observation = @import("../../core/agent/agent.zig").runtime_observation;
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
-const agent_stream_provider = @import("../../core/agent/stream_provider.zig");
+const agent_stream_provider = @import("../../core/agent/agent.zig").stream_provider;
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const oauth_transport = @import("../../core/auth/oauth_transport.zig");
 const host_mod = @import("../../core/hosts/host.zig");
@@ -18,10 +18,10 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const io_mod = @import("../../core/shared/io.zig");
-const tool_contracts = @import("../../core/agent/runtime/tool_contracts.zig");
+const tool_contracts = @import("../../core/agent/agent.zig").runtime_tool_contracts;
 const result_commit = @import("../../libfx/tools/tools.zig").result_commit;
-const vision_executor = @import("../../core/agent/runtime/vision_executor.zig");
-const image_provider = @import("../../core/agent/runtime/image_provider.zig");
+const vision_executor = @import("../../core/agent/agent.zig").runtime_vision_executor;
+const image_provider = @import("../../core/agent/agent.zig").runtime_image_provider;
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 const change_tracker = @import("../../core/workspace/change_tracker.zig");
@@ -80,7 +80,7 @@ const types = @import("../../core/shared/types.zig");
 const model_provider = @import("../../core/config/model_provider.zig");
 const provider_set = @import("../../core/gateway/provider_set.zig");
 const credential_authority = @import("../../core/auth/credential_authority.zig");
-const worker_runtime = @import("../../core/agent/worker_runtime.zig");
+const worker_runtime = @import("../../core/agent/agent.zig").worker_runtime;
 const context_contract = @import("../../core/workspace/context_contract.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
@@ -4519,7 +4519,7 @@ const FullQuestionBatchExecution = struct {
 };
 
 test "ask_user_question carries a full batch from model arguments through the worker prompt to the model result" {
-    const question_answer = @import("../../core/agent/question_answer.zig");
+    const question_answer = @import("../../core/agent/agent.zig").question_answer;
     const question_prompt = @import("../agent/question_prompt.zig");
     const alloc = std.testing.allocator;
     const batch_len = question_answer.max_questions;
@@ -6714,7 +6714,7 @@ test "typedDispatchContext copies the remote setup values: the flag, the session
 test "no-save terminal exec publishes one readable ephemeral replay" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
-    const runtime_execution_memory = @import("../../core/agent/runtime/execution_memory.zig");
+    const runtime_execution_memory = @import("../../core/agent/agent.zig").runtime_execution_memory;
     const read_tool_result = @import("../../tools/session/read_tool_result.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6919,9 +6919,9 @@ test "run_command timeout returns model-visible failure" {
     try std.testing.expect(saw_stdout);
     try std.testing.expect(saw_stderr);
 
-    const runtime_execution_memory = @import("../../core/agent/runtime/execution_memory.zig");
-    const runtime_config = @import("../../core/agent/runtime/config.zig");
-    const execution_memory = @import("../../core/agent/execution_memory.zig");
+    const runtime_execution_memory = @import("../../core/agent/agent.zig").runtime_execution_memory;
+    const runtime_config = @import("../../core/agent/agent.zig").runtime_config;
+    const execution_memory = @import("../../core/agent/agent.zig").execution_memory;
     const session_codec = @import("../../core/session/session_codec.zig");
 
     var cancel = std.atomic.Value(bool).init(false);
@@ -9200,7 +9200,7 @@ test "vision runtime resolves historical authorized images and batches twenty as
     };
     var fixture = VisionGatewayFixture{ .alloc = alloc, .responses = &responses };
     defer fixture.deinit();
-    var capture: @import("../../core/agent/runtime/observation_testing.zig").Capture = .{};
+    var capture: @import("../../core/agent/agent.zig").runtime_observation_testing.Capture = .{};
     var observer = capture.observer();
     var rt = TestRuntime{
         .observer = &observer,

@@ -6,7 +6,7 @@
 //! follow the Chat Completions codec (`chat_completions_protocol.zig`).
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const stream_provider = @import("../core/agent/stream_provider.zig");
+const stream_provider = @import("../core/agent/agent.zig").stream_provider;
 const types = @import("../core/shared/types.zig");
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const tool_result_errors = @import("../libfx/tools/tools.zig").tool_result_errors;

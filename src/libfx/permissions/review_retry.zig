@@ -16,7 +16,7 @@
 
 const std = @import("std");
 const recovery = @import("../recovery/recovery.zig");
-const stream_provider = @import("../../core/agent/stream_provider.zig");
+const stream_provider = @import("../../core/agent/agent.zig").stream_provider;
 const types = @import("../../core/shared/types.zig");
 
 /// How long one review tries again after its first failure.

@@ -1,5 +1,5 @@
 const std = @import("std");
-const vision_contracts = @import("../../core/agent/runtime/vision_contracts.zig");
+const vision_contracts = @import("../../core/agent/agent.zig").runtime_vision_contracts;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 
 const Allocator = std.mem.Allocator;
