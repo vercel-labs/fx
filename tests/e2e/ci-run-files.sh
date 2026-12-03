@@ -122,28 +122,65 @@ EOF
 }
 
 # Confirm a passing targeted retry actually ran and passed every failed test
-# from attempt 1, so a partial regex match can never produce a false green.
+# name from attempt 1 (and not just the same total count via a colliding name),
+# so a partial regex match can never produce a false green.
 targeted_retry_matched_all() {
-  local retry_log="$1"
-  local expected_count="$2"
+  local attempt_log="$1"
+  local retry_log="$2"
   local checker
   IFS= read -r -d '' checker <<'EOF' || true
     const fs = require("node:fs");
-    const expected = Number(process.argv[2]);
-    const text = fs.readFileSync(process.argv[1], "utf8");
+    const attemptText = fs.readFileSync(process.argv[1], "utf8");
+    const retryText = fs.readFileSync(process.argv[2], "utf8");
     const ansi = /\x1b\[[0-9;]*[A-Za-z]/g;
+    const failLine = /^(?:\(fail\)|✗) (.+?)(?: \[\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\])?$/;
+    const passLine = /^(?:\(pass\)|✓) (.+?)(?: \[\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\])?$/;
+    const recapHeaderLine = /^(\d+)\s+tests?\s+failed:$/;
     const passSummaryLine = /^\s*(\d+)\s+pass$/;
     const failSummaryLine = /^\s*(\d+)\s+fail$/;
     const errorSummaryLine = /^\s*([1-9]\d*)\s+errors?$/;
     const ranLine = /^Ran\s+(\d+)\s+tests?\s+across\s+1\s+file\./;
 
+    const needed = new Map();
+    let inRecap = false;
+    for (const raw of attemptText.split(/\r?\n/)) {
+      const line = raw.replace(ansi, "");
+      const trimmed = line.trim();
+      if (inRecap) {
+        if (trimmed === "") {
+          inRecap = false;
+          continue;
+        }
+        if (failLine.test(line) || /^\s+\^ /.test(line)) {
+          continue;
+        }
+        inRecap = false;
+      }
+      if (recapHeaderLine.test(trimmed)) {
+        inRecap = true;
+        continue;
+      }
+      const fm = line.match(failLine);
+      if (fm) {
+        needed.set(fm[1], (needed.get(fm[1]) || 0) + 1);
+      }
+    }
+
+    const passed = new Map();
+    let passedLineCount = 0;
     let passCount = null;
     let failCount = null;
     let ranCount = null;
     let sawErrorSummary = false;
 
-    for (const raw of text.split(/\r?\n/)) {
+    for (const raw of retryText.split(/\r?\n/)) {
       const line = raw.replace(ansi, "");
+      const plm = line.match(passLine);
+      if (plm) {
+        passedLineCount += 1;
+        passed.set(plm[1], (passed.get(plm[1]) || 0) + 1);
+        continue;
+      }
       const pm = line.match(passSummaryLine);
       if (pm) {
         passCount = Number(pm[1]);
@@ -164,14 +201,51 @@ targeted_retry_matched_all() {
       }
     }
 
-    const ok =
+    let ok =
+      needed.size > 0 &&
       !sawErrorSummary &&
-      passCount === expected &&
       failCount === 0 &&
-      ranCount === expected;
+      passCount !== null &&
+      ranCount !== null &&
+      passCount === ranCount &&
+      passedLineCount === passCount;
+
+    if (ok) {
+      for (const [name, count] of needed) {
+        if ((passed.get(name) || 0) < count) {
+          ok = false;
+          break;
+        }
+      }
+    }
     process.exit(ok ? 0 : 1);
 EOF
-  bun -e "$checker" "$retry_log" "$expected_count"
+  bun -e "$checker" "$attempt_log" "$retry_log"
+}
+
+# Detect when `bun test -t` exited non-zero because the filter matched 0 tests
+# (no tests ran or failed), so we can fall back to a whole-file retry.
+targeted_retry_matched_zero() {
+  local retry_log="$1"
+  local checker
+  IFS= read -r -d '' checker <<'EOF' || true
+    const fs = require("node:fs");
+    const text = fs.readFileSync(process.argv[1], "utf8");
+    const ansi = /\x1b\[[0-9;]*[A-Za-z]/g;
+    let sawZeroMatch = false;
+    let sawFailSummary = false;
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.replace(ansi, "");
+      if (/error:\s+regex\s+".*"\s+matched\s+0\s+tests\./.test(line)) {
+        sawZeroMatch = true;
+      }
+      if (/^\s*\d+\s+fail$/.test(line)) {
+        sawFailSummary = true;
+      }
+    }
+    process.exit(sawZeroMatch && !sawFailSummary ? 0 : 1);
+EOF
+  bun -e "$checker" "$retry_log"
 }
 
 tmux_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fx-e2e-tmux"
@@ -204,7 +278,7 @@ for test_file in "$@"; do
       TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 -t "$retry_filter" "./$test_file" 2>&1 | tee "$retry_log"
       retry_status=$?
       if [ "$retry_status" -eq 0 ]; then
-        if targeted_retry_matched_all "$retry_log" "$failed_count"; then
+        if targeted_retry_matched_all "$log_file" "$retry_log"; then
           printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$test_file"
         else
           printf 'Targeted E2E retry did not run all %s failed test(s); falling back to whole-file retry: %s\n' "$failed_count" "$test_file"
@@ -214,6 +288,14 @@ for test_file in "$@"; do
           else
             status=1
           fi
+        fi
+      elif targeted_retry_matched_zero "$retry_log"; then
+        printf 'Targeted E2E retry matched 0 tests; falling back to whole-file retry: %s\n' "$test_file"
+        TMUX_TMPDIR="$tmux_dir" tmux kill-server 2>/dev/null || true
+        if TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file"; then
+          printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$test_file"
+        else
+          status=1
         fi
       else
         status=1

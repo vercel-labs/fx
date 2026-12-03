@@ -949,4 +949,46 @@ test("flaky two", () => {
       expect(runs.filter((r) => r === "flaky-two")).toHaveLength(2);
     });
   });
+
+  test("falls back when an extra colliding name masks an unretried failure under stock Bun", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      const markerA = join(dir, "collide-a");
+      writeFileSync(
+        join(dir, "collide.test.ts"),
+        `import { describe, test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const markerA = ${JSON.stringify(markerA)};
+test("a b", () => {
+  appendFileSync(log, "flat-ab\\n");
+  expect(1).toBe(1);
+});
+describe("a", () => {
+  test("b", () => {
+    appendFileSync(log, "nested-ab\\n");
+    if (!existsSync(markerA)) {
+      writeFileSync(markerA, "1");
+      expect(1).toBe(2);
+    }
+  });
+});
+describe("", () => {
+  test("always fails empty describe", () => {
+    appendFileSync(log, "empty-describe\\n");
+    expect(1).toBe(2);
+  });
+});
+`,
+      );
+
+      const res = runScript(["collide.test.ts"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).not.toBe(0);
+      expect(out).toContain("falling back to whole-file retry: collide.test.ts");
+      expect(out).not.toContain("::warning title=E2E passed only on retry::");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs.filter((r) => r === "empty-describe")).toHaveLength(2);
+    });
+  });
 });
