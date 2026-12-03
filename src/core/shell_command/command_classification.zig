@@ -442,8 +442,7 @@ fn pieceEnd(input: []const u8, i: usize, text: ShellText, depth: usize) ?usize {
         return (std.mem.findScalarPos(u8, input, i + 1, '\'') orelse return null) + 1;
     } else if (ch == '$') {
         // Line continuations go before words are read, so `$\<newline>(` still opens `$(`.
-        var opener = i + 1;
-        while (joinsLines(input, opener)) opener += 2;
+        const opener = lex.skipLineContinuations(input, i + 1);
         const next: u8 = if (opener < input.len) input[opener] else 0;
         if (next == '\'' and text != .double_quote) return ansiCQuoteEnd(input, opener + 1);
         if (next == '(') return shellTextEnd(input, opener + 1, .command, depth + 1);
