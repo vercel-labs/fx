@@ -8253,6 +8253,7 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     var active: ActiveSessionState = undefined;
     active.client_writer = frame_writer.Writer.initCallback(&active, forwardToMain);
     active.provider = .gateway;
+    active.providers = null;
     active.subagent_host = null;
 
     try refreshModelCatalogForOptions(&state, &active);
@@ -11038,6 +11039,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     active.model = try alloc.dupe(u8, "old-model");
     defer alloc.free(active.model);
     active.provider = .gateway;
+    active.providers = null;
     active.effort = .auto;
     active.fast_mode = false;
     active.ultrafast_mode = false;
@@ -11045,7 +11047,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     try std.testing.expect(active.ultrafast_mode);
     active.ultrafast_mode = false;
     try commitActiveSessionModel(alloc, &active, "new-model");
-    try commitActiveSessionProvider(alloc, &active, .codex, "child-model");
+    try commitActiveSessionProvider(alloc, &active, .codex, null, "child-model");
     try commitActiveSessionEffort(alloc, &active, .literal("high"));
     {
         var preferences = try v2.currentPreferences(alloc);
