@@ -2655,9 +2655,14 @@ test.skipIf(!tmuxAvailable())(forkShrinkTest, async () => {
     }
     await app.session.waitForStableComposer();
 
-    // /fork opens on the newest prompt, with every prompt on screen.
+    // /fork opens on the newest prompt, with every prompt on screen. A move
+    // while they all fit keeps the list's window at its first prompt.
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await waitForRows(app.session, (rows) => rows.length === 7 && rows.at(-1)!.selected);
+    await app.session.sendKeys("Up");
+    await waitForRows(app.session, (rows) => rows.find((row) => row.selected)?.number === 6);
+    await app.session.sendKeys("Down");
     await waitForRows(app.session, (rows) => rows.length === 7 && rows.at(-1)!.selected);
 
     // A short terminal draws only the last prompts.
