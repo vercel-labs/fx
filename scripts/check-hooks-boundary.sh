@@ -24,7 +24,9 @@ normalize() {
   local -a kept=()
   local count=0
   local part
-  IFS='/' read -r -a parts <<<"$path"
+  # Read to the end, past any line break in a name. read fails at the end
+  # of its input, which has no NUL to stop at.
+  IFS='/' read -r -d '' -a parts < <(printf '%s' "$path") || true
   for part in "${parts[@]}"; do
     case "$part" in
       '' | '.') ;;
@@ -59,43 +61,39 @@ normalize() {
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards; it is a generated, test-only list, not a dependency.
 reaching_in=""
-outside_imports="$(zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig")"
-while IFS= read -r line; do
-  file="${line%%:*}"
-  target="${line#*@import(\"}"
-  target="${target%\")}"
-  case "${file%/*}/$target" in
+zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" > "$zig_imports_dir/outside"
+while read_import; do
+  [[ "$import_target" == *.zig ]] || continue
+  case "${import_file%/*}/$import_target" in
     *hooks*) ;;
     *) continue ;;
   esac
-  resolved="$(normalize "${file%/*}/$target")"
+  resolved="$(normalize "${import_file%/*}/$import_target")"
   case "$resolved" in
     "$folder/hooks.zig") ;;
-    "$folder"/*) reaching_in+="$line"$'\n' ;;
+    "$folder"/*) reaching_in+="$import_shown"$'\n' ;;
   esac
-done < <(saved_imports "$outside_imports" | grep -E '@import\("[^"]+\.zig"\)$' || true)
+done < "$zig_imports_dir/outside"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/hooks.zig may be imported from outside the hooks engine:\n%s' "$folder" "$reaching_in" | report
   exit 1
 fi
 
-allowed='^(std|[a-z_]+\.zig)$'
+allowed='^(std|[^/]+\.zig)$'
 reaching_out=""
-inside_imports="$(zig_imports --untracked -- "$folder")"
-while IFS= read -r line; do
-  target="${line#*@import(\"}"
-  target="${target%\")}"
-  if [[ ! "$target" =~ $allowed ]]; then
-    reaching_out+="$line"$'\n'
+zig_imports --untracked -- "$folder" > "$zig_imports_dir/inside"
+while read_import; do
+  if [[ ! "$import_target" =~ $allowed ]]; then
+    reaching_out+="$import_shown"$'\n'
   fi
-done < <(saved_imports "$inside_imports")
+done < "$zig_imports_dir/inside"
 if [[ -n "$reaching_out" ]]; then
   printf 'The hooks engine may import only std and its own files:\n%s' "$reaching_out" | report
   exit 1
 fi
 
 acting=""
-while IFS= read -r file; do
+while IFS= read -r -d '' file; do
   found="$(awk '
     /^test "/ { exit }
     /^[[:space:]]*\/\// { next }
@@ -110,13 +108,13 @@ while IFS= read -r file; do
       if (!bad && $0 ~ /std\.crypto\.random([^A-Za-z0-9_]|$)/) bad = 1
       if (!bad && $0 ~ /std\.debug\.print/) bad = 1
       if (!bad && $0 ~ /std\.heap\.(page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)([^A-Za-z0-9_]|$)/) bad = 1
-      if (bad) print FILENAME ":" FNR ": " $0
+      if (bad) print FNR ": " $0
     }
   ' "$file")"
   if [[ -n "$found" ]]; then
-    acting+="$found"$'\n'
+    acting+="$(printf '%s' "$found" | show_found "$file")"$'\n'
   fi
-done < <(git ls-files --cached --others --exclude-standard -- "$folder/*.zig")
+done < <(git ls-files -z --cached --others --exclude-standard -- "$folder/*.zig")
 if [[ -n "$acting" ]]; then
   printf 'The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:\n%s' "$acting" | report
   exit 1

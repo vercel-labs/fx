@@ -21,15 +21,12 @@ files=("$folder/store.zig" "$folder/pins.zig" "$folder/manifest.zig")
 
 allowed='^(std|builtin|store\.zig|pins\.zig|manifest\.zig|fuzz_seed|fuzz_corpus)$'
 reaching_out=""
-imports="$(zig_imports_in "${files[@]}")"
-while IFS= read -r line; do
-  [[ -z "$line" ]] && continue
-  target="${line#*@import(\"}"
-  target="${target%\")}"
-  if [[ ! "$target" =~ $allowed ]]; then
-    reaching_out+="$line"$'\n'
+zig_imports_in "${files[@]}" > "$zig_imports_dir/store"
+while read_import; do
+  if [[ ! "$import_target" =~ $allowed ]]; then
+    reaching_out+="$import_shown"$'\n'
   fi
-done <<< "$imports"
+done < "$zig_imports_dir/store"
 if [[ -n "$reaching_out" ]]; then
   printf 'The mod store builds standalone for its TLA+ labs, so store.zig, pins.zig, and manifest.zig may import only std, builtin, and each other:\n%s' "$reaching_out" | report
   exit 1
