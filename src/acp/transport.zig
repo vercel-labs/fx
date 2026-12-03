@@ -215,6 +215,53 @@ test "Reader propagates allocation failure without publishing a partial frame" {
     );
 }
 
+test "Reader.readLine takes a frame of exactly 8 MiB, answers one overflow for a longer one, then reads the next frame" {
+    const alloc = std.testing.allocator;
+    const limit = Reader.frame_resource_byte_limit;
+    const bytes = try alloc.alloc(u8, (limit + 1) + (limit + 2) + "{\"id\":3}\n".len);
+    defer alloc.free(bytes);
+    @memset(bytes[0..limit], 'a');
+    bytes[limit] = '\n';
+    @memset(bytes[limit + 1 .. limit + 1 + limit + 1], 'b');
+    bytes[2 * limit + 2] = '\n';
+    @memcpy(bytes[2 * limit + 3 ..], "{\"id\":3}\n");
+    var source = ChunkedTestSource{ .bytes = bytes, .max_chunk = 64 * 1024 };
+    var reader = Reader.initCallback(&source, ChunkedTestSource.read);
+
+    switch ((try reader.readLine(alloc)).?) {
+        .line => |line| {
+            defer alloc.free(line);
+            try std.testing.expectEqual(limit, line.len);
+        },
+        .overflow => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect((try reader.readLine(alloc)).? == .overflow);
+    switch ((try reader.readLine(alloc)).?) {
+        .line => |line| {
+            defer alloc.free(line);
+            try std.testing.expectEqualStrings("{\"id\":3}", line);
+        },
+        .overflow => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect((try reader.readLine(alloc)) == null);
+}
+
+test "Reader.readLine skips empty lines between frames" {
+    const alloc = std.testing.allocator;
+    var source = ChunkedTestSource{ .bytes = "\n\n{\"id\":1}\n\n\n{\"id\":2}\n\n", .max_chunk = 3 };
+    var reader = Reader.initCallback(&source, ChunkedTestSource.read);
+    for ([_][]const u8{ "{\"id\":1}", "{\"id\":2}" }) |expected| {
+        switch ((try reader.readLine(alloc)).?) {
+            .line => |line| {
+                defer alloc.free(line);
+                try std.testing.expectEqualStrings(expected, line);
+            },
+            .overflow => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expect((try reader.readLine(alloc)) == null);
+}
+
 test "ACP frames stay one parseable line and read the same however they are split" {
     try std.testing.fuzz({}, fuzzAcpFrames, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").acp_jsonrpc.*),
