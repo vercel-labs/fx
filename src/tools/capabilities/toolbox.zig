@@ -294,6 +294,7 @@ fn openTool(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispat
     defer arena_state.deinit();
     const described = runner.describe(arena_state.allocator(), input.target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Cancelled => return error.Cancelled,
         else => null,
     };
     const description = described orelse return null;
@@ -1227,4 +1228,27 @@ test "toolbox open routes hidden skill resources, whole reads, server collisions
         defer r.deinit(alloc);
         try std.testing.expect(std.mem.find(u8, r.success, "VISIBLE_REVIEW_BODY") != null and std.mem.find(u8, r.success, "HIDDEN_REVIEW_BODY") == null);
     }
+
+    // Cancellation from `runner.describe` propagates instead of falling through
+    // to "Nothing named ...".
+    const CancellingRunner = struct {
+        fn describe(_: *anyopaque, _: Allocator, _: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
+            return error.Cancelled;
+        }
+        fn search(_: *anyopaque, _: Allocator, _: *const lexical_relevance.PreparedQuery) anyerror![]const tool_dispatch.ToolboxMatch {
+            return &.{};
+        }
+        fn explain(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
+            return .{ .model = "" };
+        }
+    };
+    var cancel_state: u8 = 0;
+    var cancel_ctx = ctx;
+    cancel_ctx.toolbox_run = .{
+        .context = &cancel_state,
+        .describe_fn = CancellingRunner.describe,
+        .search_fn = CancellingRunner.search,
+        .explain_texts_fn = CancellingRunner.explain,
+    };
+    try std.testing.expectError(error.Cancelled, Helper.open(cancel_ctx, "{\"open\":\"mcp_fixture_echo\"}"));
 }
