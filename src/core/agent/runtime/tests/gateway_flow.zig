@@ -5338,6 +5338,49 @@ test "a cancel at the next attempt keeps the reply text an attempt wrote before 
     }
 }
 
+test "the save before a compaction keeps the text a cut-off attempt wrote" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const partial = [_][]const u8{"PARTIAL_BEFORE_DROP"};
+    // The first attempt writes part of its reply and loses its connection,
+    // and its resend is refused for its size, so the step compacts.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed },
+        size_refusal,
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "DONE_AFTER_COMPACTION" },
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_checkpoint = true;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.prompt = @constCast("CUT_ATTEMPT_PROMPT");
+    job.history = &turns.history;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // A crash during the compaction resumes from that save, so it keeps the
+    // text the screen showed.
+    var compaction_saves: usize = 0;
+    for (hooks.recovery_checkpoints.items) |checkpoint| {
+        if (checkpoint.cause != .compaction_prepared) continue;
+        compaction_saves += 1;
+        try std.testing.expectEqualStrings("PARTIAL_BEFORE_DROP", checkpoint.assistant_source);
+    }
+    try std.testing.expect(compaction_saves > 0);
+}
+
 test "steering at the next attempt drops the resend that a cut-off tool start asked for" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
