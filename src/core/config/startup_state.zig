@@ -640,20 +640,15 @@ fn loadStartupStateWithKeychainRead(
         }
     }
     // A rejected local profile cannot safely identify the destination of model data.
-    if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
-        if (diagnostic.layer != .user) continue;
-        switch (diagnostic.cause) {
-            .durable_path_unsafe => {
+    if (auth_mode == .local) {
+        if (profileUnreadable(detailed.diagnostics)) return error.InvalidProfileConfiguration;
+        for (detailed.diagnostics) |diagnostic| {
+            if (diagnostic.layer == .user and diagnostic.cause == .durable_path_unsafe) {
                 if (credential_mode != .stored) return error.InvalidProfileConfiguration;
                 state.model_requests_blocked = true;
-            },
-            .malformed_settings,
-            .settings_too_large,
-            .invalid_model_id,
-            => return error.InvalidProfileConfiguration,
-            else => {},
+            }
         }
-    };
+    }
 
     state.workspace_access = try workspace_access.WorkspaceAccess.init(
         alloc,
@@ -907,6 +902,31 @@ pub fn resolveFolderSettings(default_agent_step_limit: usize, settings: *const c
         .max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes),
         .context_enabled = settings.context orelse true,
     };
+}
+
+/// Whether the profile, or its entry for the workspace, did not parse, so fx
+/// with local credentials does not start in that workspace. `fx acp` refuses
+/// a session in such a folder for the same reason.
+pub fn profileUnreadable(diagnostics: []const config_runtime.ConfigDiagnostic) bool {
+    for (diagnostics) |diagnostic| {
+        if (diagnostic.layer != .user) continue;
+        switch (diagnostic.cause) {
+            .malformed_settings, .settings_too_large, .invalid_model_id => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+test "profileUnreadable counts only a profile that does not parse" {
+    try std.testing.expect(!profileUnreadable(&.{}));
+    try std.testing.expect(!profileUnreadable(&.{.{ .layer = .project, .cause = .malformed_settings }}));
+    try std.testing.expect(!profileUnreadable(&.{.{ .layer = .user, .cause = .private_state_permissions_tightened }}));
+    try std.testing.expect(profileUnreadable(&.{
+        .{ .layer = .project, .cause = .malformed_settings },
+        .{ .layer = .user, .cause = .malformed_settings },
+    }));
+    try std.testing.expect(profileUnreadable(&.{.{ .layer = .user, .cause = .invalid_model_id }}));
 }
 
 fn loadAgentStepLimit(fallback: usize, configured: ?usize) usize {
