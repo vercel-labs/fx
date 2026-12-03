@@ -5338,6 +5338,50 @@ test "a cancel at the next attempt keeps the reply text an attempt wrote before 
     }
 }
 
+test "steering that joins after a compaction goes out as its own first try, not as the cut-off attempt's retry" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const partial = [_][]const u8{"PARTIAL_BEFORE_DROP"};
+    const steering = [_][]const u8{"STEER_AFTER_COMPACTION"};
+    // The first attempt writes part of its reply and loses its connection,
+    // and its resend is refused for its size. Steering typed while the
+    // compaction and its follow-up run joins at the boundary after them.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed },
+        size_refusal,
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.steering_messages = &steering;
+    hooks.steering_take_at = 2;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.prompt = @constCast("CUT_ATTEMPT_PROMPT");
+    job.history = &turns.history;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 5), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 4, &.{ "PARTIAL_BEFORE_DROP", "STEER_AFTER_COMPACTION" });
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    // The steering is the person's new request, so it is its own first try
+    // and carries none of the cut-off attempt's retries.
+    const steered_call = hooks.model_calls.items[hooks.model_calls.items.len - 1];
+    try std.testing.expectEqual(@as(?u32, null), steered_call.recovered_on_try);
+}
+
 test "steering at the next attempt drops the resend that a cut-off tool start asked for" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
