@@ -306,17 +306,21 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
     return {**summary, "retried": True, "first_attempt": first}
 
 
+MAX_SHARD_DIGITS = 4
+MAX_SHARD_ERROR_PREVIEW = 40
+
+
 def parse_shard(text: str) -> tuple[int, int]:
     """Parse a 1-based `<index>/<count>` shard spec, such as `1/3`."""
+    preview = text if len(text) <= MAX_SHARD_ERROR_PREVIEW else f"{text[:MAX_SHARD_ERROR_PREVIEW - 3]}..."
     parts = text.split("/")
     if len(parts) != 2 or not all(part.isascii() and part.isdigit() for part in parts):
-        raise PgsoError(f"invalid --shard {text!r}: expected <index>/<count> such as 1/3")
-    try:
-        index, count = int(parts[0]), int(parts[1])
-    except ValueError:
-        raise PgsoError("invalid --shard: shard numbers are too large") from None
+        raise PgsoError(f"invalid --shard {preview!r}: expected <index>/<count> such as 1/3")
+    if any(len(part) > MAX_SHARD_DIGITS for part in parts):
+        raise PgsoError(f"invalid --shard {preview!r}: shard numbers exceed {MAX_SHARD_DIGITS} digits")
+    index, count = int(parts[0]), int(parts[1])
     if count < 1 or not 1 <= index <= count:
-        raise PgsoError(f"invalid --shard {text!r}: index must be from 1 to count")
+        raise PgsoError(f"invalid --shard {preview!r}: index must be from 1 to count")
     return (index, count)
 
 

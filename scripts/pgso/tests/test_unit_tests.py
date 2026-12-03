@@ -361,7 +361,25 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         self.assertEqual((1, 3), unit_tests.parse_shard("1/3"))
         self.assertEqual((3, 3), unit_tests.parse_shard("3/3"))
         self.assertEqual((1, 1), unit_tests.parse_shard("1/1"))
-        for bad in ("", "0/3", "4/3", "1/0", "-1/3", "1", "a/3", "1/b", "1/2/3", "²/³", "①/③", "١/٣", "１/３", "1/" + "9" * 5000, "9" * 5000 + "/1"):
+        for bad in (
+            "",
+            "0/3",
+            "4/3",
+            "1/0",
+            "-1/3",
+            "1",
+            "a/3",
+            "1/b",
+            "1/2/3",
+            "²/³",
+            "①/③",
+            "١/٣",
+            "１/３",
+            "1/10000",
+            "1/" + "9" * 4300,
+            "1/" + "9" * 5000,
+            "9" * 5000 + "/1",
+        ):
             with self.subTest(bad=bad if len(bad) < 40 else f"len={len(bad)}"), self.assertRaises(PgsoError):
                 unit_tests.parse_shard(bad)
 
