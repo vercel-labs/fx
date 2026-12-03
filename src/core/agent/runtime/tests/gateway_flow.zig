@@ -5539,8 +5539,8 @@ test "a resumed request that asks before it resends saves the text its earlier r
     var fixture = PromptFixture{};
     hooks.cancel_on_need_user = &fixture.cancel_flag;
     var job = fixture.job();
-    job.recovery_resume = .{ .record = quotaWaitRecord() };
-    job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+    job.resumed.request = .{ .record = quotaWaitRecord() };
+    job.resumed.checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
     var gateway = FakeGateway.init(alloc, &.{});
     defer gateway.deinit();
 
@@ -6024,8 +6024,8 @@ test "a resumed turn the crash-loop guard stops keeps the text its earlier run w
     var gateway = FakeGateway.init(alloc, &.{});
     defer gateway.deinit();
     var job = fixture.job();
-    job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
-    job.recovery_resume = .{ .crashes = recovery.crash_loop_after };
+    job.resumed.checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
+    job.resumed.request = .{ .crashes = recovery.crash_loop_after };
 
     try std.testing.expectError(error.CrashLoop, runFakePrompt(&gateway, &hooks, fixture.config(), job));
 
@@ -6148,8 +6148,8 @@ test "a cancel that ends a resumed turn's first step with an error keeps the tex
         var gateway = FakeGateway.init(alloc, &.{});
         defer gateway.deinit();
         var job = fixture.job();
-        job.recovery_checkpoint = earlierRunCheckpoint(job, action, .none);
-        job.recovery_resume = .{ .record = quotaWaitRecord() };
+        job.resumed.checkpoint = earlierRunCheckpoint(job, action, .none);
+        job.resumed.request = .{ .record = quotaWaitRecord() };
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
