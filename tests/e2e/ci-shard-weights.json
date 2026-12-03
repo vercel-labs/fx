@@ -87,6 +87,7 @@
   { "file": "tui-terminal-tool.test.ts", "weight": 59 },
   { "file": "tui-tool-story.test.ts", "weight": 96 },
   { "file": "tui-transcript-window.test.ts", "weight": 79 },
+  { "file": "tui-turn-screen.test.ts", "weight": 8 },
   { "file": "ultrafast-fake-gateway.test.ts", "weight": 35 },
   { "file": "vision-route-fake-gateway.test.ts", "weight": 38 },
   { "file": "web-fetch-fake-network.test.ts", "weight": 1 },
