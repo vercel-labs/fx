@@ -5939,18 +5939,20 @@ test "a configured switch draws escapes in the model id as text" {
     defer alloc.free(home);
     var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
     defer env.deinit(alloc);
-    // The connection's model is the person's own text, with a color in it.
+    // The connection's model is the person's own text. Settings refuse C0
+    // controls in it, but not U+009B, which some terminals read as the
+    // start of a color sequence.
     var app = try openConfiguredSwitchAppWith(alloc, &tmp, home, "{\"provider\":\"gateway\",\"providers\":{" ++
-        "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"acme\\u001b[31mred\":{}}}}," ++
-        "\"models\":{\"local\":\"acme\\u001b[31mred\"}}");
+        "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"acme\\u009b31mred\":{}}}}," ++
+        "\"models\":{\"local\":\"acme\\u009b31mred\"}}");
     defer app.deinit();
 
     const local = try bindConfiguredTest(&app, "local");
     try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
 
-    try std.testing.expectEqualStrings("acme\x1b[31mred", app.provider_selection.selection().model);
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with acme\\x1b[31mred.") != null);
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "\x1b[31mred") == null);
+    try std.testing.expectEqualStrings("acme\u{9b}31mred", app.provider_selection.selection().model);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with acme\\u{009b}31mred.") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "\u{9b}") == null);
 }
 
 test "a configured switch while a provider preparation is pending is refused and changes nothing" {
