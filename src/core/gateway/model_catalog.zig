@@ -1326,8 +1326,10 @@ test "catalog order lists newer gpt and grok releases before older ones" {
 }
 
 test "featured deepseek slot prefers the pro variant at equal recency" {
+    // deepseek/deepseek-v4-test is a test name for the family's plain model, shorter
+    // than the flash id, so it sorts first at an equal release date.
     const candidates = [_]ModelCatalogEntry{
-        .{ .id = @constCast("deepseek/deepseek-v4"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
+        .{ .id = @constCast("deepseek/deepseek-v4-test"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
         .{ .id = @constCast("deepseek/deepseek-v4-flash"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
         .{ .id = @constCast("deepseek/deepseek-v4-pro"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
     };
@@ -1337,7 +1339,7 @@ test "featured deepseek slot prefers the pro variant at equal recency" {
 
     try std.testing.expectEqual(@as(usize, 3), curated.items.len);
     try std.testing.expectEqualStrings("deepseek/deepseek-v4-pro", curated.items[0].id);
-    try std.testing.expectEqualStrings("deepseek/deepseek-v4", curated.items[1].id);
+    try std.testing.expectEqualStrings("deepseek/deepseek-v4-test", curated.items[1].id);
     try std.testing.expectEqualStrings("deepseek/deepseek-v4-flash", curated.items[2].id);
 }
 
