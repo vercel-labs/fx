@@ -39,7 +39,7 @@ CONSTANTS
     MaxCrashes,   \* upper bound on process crashes
     MaxSwitches,  \* upper bound on session switches
     Design,       \* "current" | "a" | "a2" | "b"
-    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer" | "a2_handback_withdraws" | "a2_merge_withdraw_first" | "a2_waiting_unrecorded" | "a2_withdraw_unshown" | "a2_withdraw_unseen"
+    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer" | "a2_handback_withdraws" | "a2_merge_withdraw_first" | "a2_waiting_unrecorded" | "a2_withdraw_unshown" | "a2_withdraw_unseen" | "a2_withdraw_stale_seen"
 
 ASSUME MaxPrompts \in Nat /\ MaxPrompts >= 1
 ASSUME MaxCrashes \in Nat
@@ -57,7 +57,8 @@ ASSUME Mutant \in {
     "a2_merge_withdraw_first",
     "a2_waiting_unrecorded",
     "a2_withdraw_unshown",
-    "a2_withdraw_unseen"
+    "a2_withdraw_unseen",
+    "a2_withdraw_stale_seen"
 }
 
 Prompts == 1..MaxPrompts
@@ -101,7 +102,8 @@ VARIABLES
     pendingRestoreComposer, \* Seq(Prompts): Mutant a2_withdraw_before_composer awaiting composer fill
     mergedInto,             \* [Prompts -> Prompts \cup {None}]: the record MergeGroup moved each id into
     unshown,                \* SUBSET Prompts: restored ids whose notice never reached the client
-    seenRestore             \* SUBSET Prompts: restored ids the person has seen (drawn or sent)
+    seenRestore,            \* SUBSET Prompts: restored ids the person has seen (drawn or sent)
+    shownSinceOpen          \* SUBSET Prompts: restored ids a frame has drawn since the last open
 
 vars == <<
     memQueue, composer, log, pendingFile, delivered, screen, everShown,
@@ -109,7 +111,7 @@ vars == <<
     inSession, afterRestart, submitted, acceptedOrder, crashes, switches,
     ambientTurns, inFlight, inFlightAccept, inFlightWithdraw,
     pendingRestoreWithdraw, pendingRestoreComposer, mergedInto, unshown,
-    seenRestore
+    seenRestore, shownSinceOpen
 >>
 
 -----------------------------------------------------------------------------
@@ -192,6 +194,7 @@ TypeOK ==
     /\ mergedInto \in [Prompts -> Prompts \cup {None}]
     /\ unshown \subseteq Prompts
     /\ seenRestore \subseteq Prompts
+    /\ shownSinceOpen \subseteq Prompts
 
 Init ==
     /\ memQueue = <<>>
@@ -222,6 +225,7 @@ Init ==
     /\ mergedInto = [id \in Prompts |-> None]
     /\ unshown = {}
     /\ seenRestore = {}
+    /\ shownSinceOpen = {}
 
 -----------------------------------------------------------------------------
 (* Actions *)
@@ -722,8 +726,11 @@ Reopen(isRestart) ==
        /\ inSession' = TRUE
        /\ afterRestart' = IF isRestart THEN TRUE ELSE afterRestart
        \* A restored id must be shown again by a new frame before it can be
-       \* withdrawn, so the restore forgets that the person saw it before.
-       /\ seenRestore' = seenRestore \ Range(restored)
+       \* withdrawn, so the restore forgets that the person saw it before. The
+       \* mutant a2_withdraw_stale_seen keeps it, as the TUI did before, so a
+       \* second restore could withdraw its prompts with no new frame.
+       /\ seenRestore' = IF Mutant = "a2_withdraw_stale_seen" THEN seenRestore ELSE seenRestore \ Range(restored)
+       /\ shownSinceOpen' = {}
        /\ UNCHANGED <<delivered, everShown, withdrawn, restoredToComposer,
                       failedAccept, submitted, acceptedOrder, crashes, switches,
                       ambientTurns, inFlight, inFlightAccept, inFlightWithdraw>>
@@ -749,8 +756,9 @@ ShowRestored ==
     /\ inSession
     /\ Design = "a2"
     /\ pendingRestoreWithdraw # <<>>
-    /\ ~(Range(pendingRestoreWithdraw) \subseteq seenRestore)
+    /\ ~(Range(pendingRestoreWithdraw) \subseteq shownSinceOpen)
     /\ seenRestore' = seenRestore \cup Range(pendingRestoreWithdraw)
+    /\ shownSinceOpen' = shownSinceOpen \cup Range(pendingRestoreWithdraw)
     /\ UNCHANGED <<memQueue, composer, log, pendingFile, delivered, screen, everShown,
                    withdrawn, restoredToComposer, failedAccept, notices, turnOpen, crashed,
                    inSession, afterRestart, submitted, acceptedOrder, crashes, switches,
@@ -767,7 +775,7 @@ FinishRestoreWithdraw ==
     /\ inFlight.kind = "none"
     /\ Design = "a2"
     /\ pendingRestoreWithdraw # <<>>
-    /\ Mutant = "a2_withdraw_unseen" \/ Range(pendingRestoreWithdraw) \subseteq seenRestore
+    /\ Mutant = "a2_withdraw_unseen" \/ Range(pendingRestoreWithdraw) \subseteq (IF Mutant = "a2_withdraw_stale_seen" THEN seenRestore ELSE shownSinceOpen)
     /\ log' = log \o [i \in 1..Len(pendingRestoreWithdraw) |->
                         LogRec("withdrawn", "none", pendingRestoreWithdraw[i])]
     /\ restoredToComposer' = restoredToComposer \cup Range(pendingRestoreWithdraw)
@@ -838,16 +846,15 @@ InputNext ==
     \/ \E id \in Prompts : FinishWithdrawWrite(id)
     \/ SessionSwitch
     \/ Crash
-    \/ Restart
-    \/ ResumeSession
     \/ FinishRestoreWithdraw
     \/ FinishRestoreComposer
 
 Next ==
-    \/ InputNext /\ UNCHANGED <<mergedInto, unshown, seenRestore>>
-    \/ \E new \in Prompts : MergeGroup(new) /\ UNCHANGED <<unshown, seenRestore>>
-    \/ RestoreShowFails /\ UNCHANGED seenRestore
+    \/ InputNext /\ UNCHANGED <<mergedInto, unshown, seenRestore, shownSinceOpen>>
+    \/ \E new \in Prompts : MergeGroup(new) /\ UNCHANGED <<unshown, seenRestore, shownSinceOpen>>
+    \/ RestoreShowFails /\ UNCHANGED <<seenRestore, shownSinceOpen>>
     \/ ShowRestored
+    \/ (Restart \/ ResumeSession) /\ UNCHANGED <<mergedInto, unshown>>
 
 Spec == Init /\ [][Next]_vars
 
@@ -926,6 +933,13 @@ NoSilentDrop ==
 ItemsInsideTurns ==
     \A i \in 1..Len(log) :
         log[i].kind = "item" => LogTurnOpen(SubSeq(log, 1, i - 1))
+
+\* A restored prompt leaves the log only after a frame has drawn it in this open
+\* (`shownSinceOpen`), so a second restore withdraws nothing that no frame has shown.
+WithdrawOnlyShown ==
+    [][ (pendingRestoreWithdraw # <<>> /\ pendingRestoreWithdraw' = <<>>
+         /\ Range(pendingRestoreWithdraw) \subseteq restoredToComposer')
+        => Range(pendingRestoreWithdraw) \subseteq shownSinceOpen ]_vars
 
 \* At most one turn is open at any point in the log.
 AtMostOneOpenTurn ==
