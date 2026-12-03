@@ -1568,7 +1568,8 @@ const App = struct {
     fn openUiWaitingForBackground(self: *App) bool {
         const picker = &self.input_runtime.picker.file_completion;
         const file_listing_in_flight = picker.active and !picker.indexed and picker.directory_request != null;
-        const model_loading = self.model_cache.menu.active and self.model_cache.isLoading();
+        // A held `/model <name>` applies as soon as its load ends.
+        const model_loading = (self.model_cache.menu.active or self.model_cache.holdsModelQuery()) and self.model_cache.isLoading();
         const mcp_loading = self.mcp.host_menu.active and self.mcp.host_menu_tools == .loading;
         const session_picker = &self.screenAgent().session_persistence.session_picker;
         const session_loading = session_picker.isLoading() or
@@ -2751,17 +2752,6 @@ const App = struct {
         );
     }
 
-    pub fn fetchModelIds(self: *App) !std.ArrayList([]u8) {
-        return AgentAppRuntime.fetchModelIds(
-            self,
-            if (comptime host_target.is_wasm)
-                js_host_model_catalog.provider
-            else
-                self.providerSet().select(provider_runtime.provider(self)).model_catalog orelse return error.ModelCatalogUnavailable,
-            builtin_gateway.models_path,
-        );
-    }
-
     pub fn startModelCacheWarmup(self: *App) void {
         self.loadModelCatalog(.activity);
         // The same credential's team may have Token Pass; ask once per team.
@@ -2814,11 +2804,30 @@ const App = struct {
     }
 
     /// Keeps a typed `/model <name>` until the catalog loads, and starts a
-    /// load when none runs. `app_commands` `collectHeldModelQueryFacts`
-    /// finishes it when the load ends.
-    pub fn holdModelQueryForCatalog(self: *App, query: []const u8) !void {
-        try self.model_cache.holdModelQuery(query);
+    /// load when none runs. Returns false, holding nothing, when no load runs
+    /// after that, such as in a failed list's retry backoff: the caller
+    /// resolves the name at once. `app_commands` `collectHeldModelQueryFacts`
+    /// finishes a held name when the load ends.
+    pub fn holdModelQueryForCatalog(self: *App, query: []const u8) !bool {
+        // Started first: a load under a new credential resets the catalog,
+        // which would leave a query held before it stale.
         if (!self.isModelCacheLoading()) self.startModelCacheWarmup();
+        if (!self.isModelCacheLoading()) return false;
+        try self.model_cache.holdModelQuery(query);
+        return true;
+    }
+
+    /// Drops a `/model <name>` still waiting for the catalog: a model chosen
+    /// since then wins over it.
+    pub fn dropHeldModelQuery(self: *App, reason: []const u8) void {
+        self.model_cache.dropHeldModelQuery(reason);
+    }
+
+    /// The chat changed, as on `/resume`, `/new`, or `/clear`: a
+    /// `/model <name>` still waiting was for the chat that closed.
+    /// `collectHeldModelQueryFacts` drops it and says so.
+    pub fn markHeldModelQueryStale(self: *App) void {
+        self.model_cache.markHeldModelQueryStale();
     }
 
     /// Drops a typed `/model <name>` still waiting for the catalog when the
@@ -3763,7 +3772,9 @@ const App = struct {
             TokenPassCheckRuntime.observeCatalog(self);
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
-        try app_commands.Handlers(App).collectHeldModelQueryFacts(self, self.screenAgent());
+        if (try app_commands.Handlers(App).collectHeldModelQueryFacts(self, self.screenAgent())) {
+            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        }
         if (try app_commands.Handlers(App).collectUsageDashboardFacts(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -13009,6 +13020,56 @@ test "wait card: a hidden first instance's sign-in wait is read from its own slo
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
     _ = app.main_screen.transcript.notebook.worker_status.clear();
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+}
+
+test "wait card: a closed first instance reads no sign-in wait, and the instance on show still does" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    app.instances.first_open = false;
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    defer {
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+    }
+
+    app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+    defer _ = app.shell.worker_status_state().clear();
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+    try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
+}
+
+test "wait card: a closed first instance's sign-in wait stays unread in its own slot" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    app.instances.first_open = false;
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    defer {
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+    }
+
+    app.main_screen.transcript.notebook.worker_status.set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+    defer _ = app.main_screen.transcript.notebook.worker_status.clear();
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
 }
 
 test "wait card: a model change from the card targets the subagent and keeps the screen's mode" {

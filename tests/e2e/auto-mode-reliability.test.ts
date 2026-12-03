@@ -910,6 +910,57 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
+    "a Token Pass session on a 300-byte or 1024-byte model is reviewed by a Token Pass model",
+    async () => {
+      for (const length of [300, 1024]) {
+        const root = createIsolatedRoot();
+        const marker = join(root.root, "deployment-ran");
+        const bin = installRecorder(root, "vercel", marker);
+        const deployCommand = `${join(bin, "vercel")} deploy --prod`;
+        const longModel = `zai/${"m".repeat(length - "zai/".length)}`;
+        expect(longModel.length).toBe(length);
+        const gateway = startGateway(
+          [
+            userCommandCall(deployCommand, "token_pass_long_model_deploy"),
+            fakeGatewayFinalText("deployment completed"),
+          ],
+          [fakeGatewayPermissionDecision("clear", "token_pass_long_model_clear")],
+          {
+            models: [
+              ...tokenPassCatalog(true),
+              { id: longModel, type: "language", tags: ["tool-use"], token_pass: true },
+            ],
+            usage: (url) => url.pathname === "/coding-agent/v1/credits"
+              ? Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } })
+              : null,
+          },
+        );
+
+        const result = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", "Deploy the site."],
+          {
+            cwd: root.workspace,
+            env: {
+              ...gatewayEnv(root, gateway),
+              FX_MODEL: longModel,
+              PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+        expect(gateway.classifierRequests).toHaveLength(1);
+        expect(
+          gateway.classifierRequests[0]!.headers.get("ai-language-model-id"),
+        ).toBe("deepseek/deepseek-v4.1-flash");
+        expect(existsSync(marker)).toBe(true);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "clean TTY reads require shell review before execution",
     async () => {
       const root = createIsolatedRoot();

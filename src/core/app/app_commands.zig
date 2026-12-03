@@ -707,12 +707,23 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Finishes a typed `/model <name>` that waited for the catalog, once
-        /// no load runs: the list loaded, failed, or could not start.
-        pub fn collectHeldModelQueryFacts(app: *App, agent: *AppAgent) !void {
-            if (!app.model_cache.holdsModelQuery() or app.isModelCacheLoading()) return;
-            const query = app.model_cache.takeHeldModelQuery() orelse return;
+        /// no load runs: the list loaded, failed, or could not start. A name
+        /// whose catalog was reset or replaced, or whose chat closed, is
+        /// dropped with a notice instead. Returns whether it did either, so
+        /// the footer repaints.
+        pub fn collectHeldModelQueryFacts(app: *App, agent: *AppAgent) !bool {
+            if (!app.model_cache.holdsModelQuery()) return false;
+            if (app.model_cache.heldModelQueryIsStale()) {
+                const query = app.model_cache.takeHeldModelQuery() orelse return false;
+                defer app.alloc.free(query);
+                try session_commands.Commands(App).dropStaleHeldModelQuery(app, query);
+                return true;
+            }
+            if (app.isModelCacheLoading()) return false;
+            const query = app.model_cache.takeHeldModelQuery() orelse return false;
             defer app.alloc.free(query);
             try session_commands.Commands(App).applyHeldModelQuery(app, agent, query);
+            return true;
         }
 
         /// Rebuilds the open `/status` or `/permissions` panel when a running

@@ -8132,7 +8132,7 @@ const word_roles_lists = .{
     .{ "plain", plain_programs },
     .{ "shell", shell_programs },
     .{ "interpreter", interpreter_programs },
-    .{ "command_operator", command_operators },
+    .{ "command_operator", command_lex.control_operators },
     .{ "redirection", command_lex.redirection_operators },
 };
 
@@ -8279,10 +8279,6 @@ const interpreter_programs = [_][]const u8{
     "sh",      "bash", "zsh", "dash", "fish", "python",
     "python3", "node", "bun", "deno", "ruby", "perl",
     "php",     "tsx",
-};
-
-const command_operators = [_][]const u8{
-    ";", "(", ")", "{", "}", "|", "||", "&", "&&",
 };
 
 /// One step of a shell command as the short form shows it.
@@ -9076,21 +9072,35 @@ const ShortTextScan = struct {
     /// `$(( ... ))`, whose `<<` is a shift, not a here-document. It stays as
     /// `$(())`, as a `$( )` stays as `$()`: its words run no step, and a quote
     /// of a `$( )` inside it, as in `"$(( $(printf "1") ))"`, must not end the
-    /// quotes around it. A `\` takes the byte after it, so a `)` after one
-    /// closes nothing.
+    /// quotes around it. A `\` outside single quotes takes the byte after it,
+    /// and a quoted `(` or `)`, as in `$(printf ")")`, opens or closes nothing.
     fn arithmetic(self: *ShortTextScan, keep: bool) Error!void {
         var depth: usize = 0;
+        var quote: u8 = 0;
         while (self.index < self.command.len) {
             const byte = self.command[self.index];
+            if (quote == '\'') {
+                self.index += 1;
+                if (byte == '\'') quote = 0;
+                continue;
+            }
             if (byte == '\\' and self.index + 1 < self.command.len) {
                 self.index += 2;
                 continue;
             }
             self.index += 1;
-            if (byte == '(') depth += 1;
-            if (byte == ')') {
-                depth -|= 1;
-                if (depth == 0) break;
+            if (quote == '"') {
+                if (byte == '"') quote = 0;
+                continue;
+            }
+            switch (byte) {
+                '\'', '"' => quote = byte,
+                '(' => depth += 1,
+                ')' => {
+                    depth -|= 1;
+                    if (depth == 0) break;
+                },
+                else => {},
             }
         }
         try self.emit(keep, "$(())");
@@ -9118,6 +9128,16 @@ const ShortTextScan = struct {
         var delimiter_quote: u8 = 0;
         while (scan < command.len and command[scan] != '\n') : (scan += 1) {
             const c = command[scan];
+            if (delimiter_quote == '"' and c == '\\' and scan + 1 < command.len) {
+                // In double quotes a line continuation goes, a `\` before `"`, `\`, `$`, or a
+                // backquote quotes it, and any other `\` stays.
+                const next = command[scan + 1];
+                if (next == '\n' or std.mem.findScalar(u8, "\"\\$`", next) != null) {
+                    scan += 1;
+                    if (next != '\n') try delimiter.append(self.scratch, next);
+                    continue;
+                }
+            }
             if (delimiter_quote != 0) {
                 if (c == delimiter_quote) delimiter_quote = 0 else try delimiter.append(self.scratch, c);
                 continue;
@@ -9134,7 +9154,7 @@ const ShortTextScan = struct {
                 }
                 continue;
             }
-            if (command_lex.is_whitespace(c) or std.mem.findScalar(u8, ";&|<>()", c) != null) break;
+            if (std.mem.findScalar(u8, word_delimiters, c) != null) break;
             try delimiter.append(self.scratch, c);
         }
         self.index = scan;
@@ -16711,6 +16731,43 @@ test "a line continuation between the bytes of an operator changes no short comm
     // continuation either.
     try std.testing.expectEqualStrings("ls, wc", (try shortCommand(a, "# a\\\n(ls)\nwc -l y")).?);
     try std.testing.expectEqualStrings("echo, ls, wc", (try shortCommand(a, "echo a\\\\\n(ls)\nwc -l y")).?);
+}
+
+test "a double-quoted here-document delimiter reads its escapes and line continuations as the shell does" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // sh, dash, bash, and zsh read the delimiters `EOF`, `E"F`, and `E\xF`,
+    // so the body never runs and `wc` does.
+    for ([_][]const u8{
+        "cat <<\"E\\\nOF\"\nThe model's notes\nEOF\nwc -l notes.md",
+        "cat <<\"E\\\"F\"\nThe model's notes\nE\"F\nwc -l notes.md",
+        "cat <<\"E\\\\F\"\nThe model's notes\nE\\F\nwc -l notes.md",
+        "cat <<\"E\\xF\"\nThe model's notes\nE\\xF\nwc -l notes.md",
+    }) |command| {
+        std.testing.expectEqualStrings("cat, wc", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a quoted parenthesis in arithmetic opens or closes nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "echo \"$(( $(printf \")))\" | wc -c) ))\"\nls -la",
+        "echo $(( $(printf \"(\" | wc -c) ))\nls -la",
+        "echo $(( $(printf ')' | wc -c) ))\nls -la",
+        // In single quotes a `\` is plain, so the `'` after it closes them.
+        "echo $(( $(printf '\\' | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
 }
 
 test "a here-document closes only on a line that is its delimiter, carriage return and all" {

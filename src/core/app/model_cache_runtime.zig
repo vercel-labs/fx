@@ -549,6 +549,10 @@ pub const Runtime = struct {
     /// waits here for the load, so the input loop never fetches the list
     /// (RULES.md R2.1). Owned; main thread only.
     held_model_query: ?[]u8 = null,
+    /// Set when the catalog is reset or replaced, or the chat changes, after
+    /// the query was held: the list it waits for is not the one it named a
+    /// model of, so the query is dropped, never applied.
+    held_model_query_stale: bool = false,
 
     pub fn init(alloc: Allocator, models_path: []const u8) Self {
         return .{
@@ -558,7 +562,7 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        if (self.held_model_query) |query| self.alloc.free(query);
+        self.dropHeldModelQuery("shutdown");
         self.cancelAndJoin();
         self.discardStagedLocked();
         self.menu.deinit(self.alloc);
@@ -745,6 +749,7 @@ pub const Runtime = struct {
     }
 
     pub fn reset(self: *Self) void {
+        self.markHeldModelQueryStale();
         self.cancelAndJoin();
 
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -804,12 +809,6 @@ pub const Runtime = struct {
 
     pub fn resetForProviderChange(self: *Self) void {
         debug_trace.logf("catalog", "model catalog reset reason=provider_changed", .{});
-        // A held `/model <name>` named a model of the provider that is going.
-        if (self.held_model_query) |query| {
-            debug_trace.logf("catalog", "held model query dropped reason=provider_changed bytes={d}", .{query.len});
-            self.alloc.free(query);
-            self.held_model_query = null;
-        }
         self.reset();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -830,6 +829,7 @@ pub const Runtime = struct {
         shows_display_names: bool,
         provider_id: model_provider.ProviderId,
     ) void {
+        self.markHeldModelQueryStale();
         self.cancelAndJoin();
 
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -930,8 +930,28 @@ pub const Runtime = struct {
     /// before it: the newest `/model <name>` wins.
     pub fn holdModelQuery(self: *Self, query: []const u8) !void {
         const copy = try self.alloc.dupe(u8, query);
-        if (self.held_model_query) |old| self.alloc.free(old);
+        self.dropHeldModelQuery("replaced");
         self.held_model_query = copy;
+        self.held_model_query_stale = false;
+    }
+
+    /// Frees a held query, if any, and says why in the trace.
+    pub fn dropHeldModelQuery(self: *Self, reason: []const u8) void {
+        const query = self.held_model_query orelse return;
+        debug_trace.logf("catalog", "held model query dropped reason={s} bytes={d}", .{ reason, query.len });
+        self.alloc.free(query);
+        self.held_model_query = null;
+        self.held_model_query_stale = false;
+    }
+
+    /// Marks a held query as one to drop: its catalog was reset or replaced,
+    /// or its chat closed.
+    pub fn markHeldModelQueryStale(self: *Self) void {
+        if (self.held_model_query != null) self.held_model_query_stale = true;
+    }
+
+    pub fn heldModelQueryIsStale(self: *const Self) bool {
+        return self.held_model_query != null and self.held_model_query_stale;
     }
 
     pub fn holdsModelQuery(self: *const Self) bool {
@@ -942,6 +962,7 @@ pub const Runtime = struct {
     pub fn takeHeldModelQuery(self: *Self) ?[]u8 {
         const query = self.held_model_query orelse return null;
         self.held_model_query = null;
+        self.held_model_query_stale = false;
         return query;
     }
 
@@ -1510,20 +1531,31 @@ const StaleCatalog = struct {
     }
 };
 
-test "a held model query keeps the newest one and is dropped on a provider change" {
+test "a held model query keeps the newest one and goes stale when its catalog resets" {
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     try std.testing.expect(!runtime.holdsModelQuery());
     try runtime.holdModelQuery("carbon");
     try runtime.holdModelQuery("neon");
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
     const taken = runtime.takeHeldModelQuery().?;
     defer std.testing.allocator.free(taken);
     try std.testing.expectEqualStrings("neon", taken);
     try std.testing.expect(runtime.takeHeldModelQuery() == null);
 
+    // A provider change, a new credential, and a chat change each leave the
+    // query stale; a newer query is not.
     try runtime.holdModelQuery("carbon");
     runtime.resetForProviderChange();
+    try std.testing.expect(runtime.heldModelQueryIsStale());
+    try runtime.holdModelQuery("hydrogen");
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
+    runtime.reset();
+    try std.testing.expect(runtime.heldModelQueryIsStale());
+    runtime.dropHeldModelQuery("model_chosen");
     try std.testing.expect(!runtime.holdsModelQuery());
+    runtime.markHeldModelQueryStale();
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
 
     // deinit frees a query still held.
     try runtime.holdModelQuery("hydrogen");

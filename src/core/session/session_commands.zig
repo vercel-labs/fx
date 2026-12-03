@@ -444,9 +444,10 @@ pub fn Commands(comptime App: type) type {
 
             const resolved = (try resolveModelQuery(app, query)) orelse {
                 // No catalog is loaded yet: the query waits for the load off
-                // the input loop, and `applyHeldModelQuery` finishes it.
+                // the input loop, and `applyHeldModelQuery` finishes it. When
+                // no load can start, it resolves now against what fx has.
                 if (comptime @hasDecl(App, "holdModelQueryForCatalog")) {
-                    try app.holdModelQueryForCatalog(query);
+                    if (!try app.holdModelQueryForCatalog(query)) return applyHeldModelQuery(app, agent, query);
                     const message = try app.alloc.print("Loading the model list to find {f}.", .{text_utils.terminalSafe(query)});
                     defer app.alloc.free(message);
                     try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = message }, true);
@@ -457,9 +458,20 @@ pub fn Commands(comptime App: type) type {
             try setResolvedModel(app, agent, resolved, true);
         }
 
+        /// Tells the person a `/model <name>` that waited for the catalog was
+        /// dropped: the chat, provider, or sign-in changed, so the list it
+        /// waited for would name another chat's or provider's models.
+        pub fn dropStaleHeldModelQuery(app: *App, query: []const u8) !void {
+            debug_trace.logf("catalog", "held model query dropped reason=stale bytes={d}", .{query.len});
+            const message = try app.alloc.print("Model not changed: the chat, provider, or sign-in changed before the model list loaded. Run /model {f} again.", .{text_utils.terminalSafe(query)});
+            defer app.alloc.free(message);
+            try app.writeDomainNotice(.{ .topic = "model", .tone = .warning, .body = message }, true);
+        }
+
         /// Finishes a `/model <name>` that waited for the catalog, once the
-        /// load has ended: the name resolves against the loaded list, or goes
-        /// as typed when the load failed, as a typed name no model matches does.
+        /// load has ended, or that could not wait: the name resolves against
+        /// the loaded list, or goes as typed when there is none, as a typed
+        /// name no model matches does.
         pub fn applyHeldModelQuery(app: *App, agent: *AppAgent, query: []const u8) !void {
             const resolved = (try resolveModelQueryFromCache(app, query)) orelse try app.alloc.dupe(u8, query);
             defer app.alloc.free(resolved);
@@ -1653,6 +1665,9 @@ pub fn Commands(comptime App: type) type {
         /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
         /// now; a change that a hook holds reads them again when it finishes.
         fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
+            // A `/model <name>` still waiting for the catalog is older than
+            // this choice, which wins. A held name being applied is taken first.
+            if (comptime @hasDecl(App, "dropHeldModelQuery")) app.dropHeldModelQuery("model_chosen");
             if (comptime !@hasField(App, "hook_gate")) return applyModelChange(app, agent, change, picked);
             if (std.mem.eql(u8, change.from, change.to)) return applyModelChange(app, agent, change, picked);
             const lifecycle = app_agent_runtime.Runtime(App).lifecycleContext(app, agent);
