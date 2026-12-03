@@ -2,7 +2,7 @@
 \* Trace wrapper for Subscription.tla (U10). tests/bun/bridge.ts generates
 \* TraceObs from the records of one remote (instance "remote").
 \*
-\* Mapping from the Zig core (src/mcp/core/subscription.zig):
+\* Mapping from the Zig core (src/libfx/mcp/core/subscription.zig):
 \*   - Records open, resend, cancel, ack, note, final, lost, crash, and restart
 \*     are the model's actions of those names. A backoff timer writes none.
 \*   - Subscriptions are numbered from 1. Each record carries the whole table

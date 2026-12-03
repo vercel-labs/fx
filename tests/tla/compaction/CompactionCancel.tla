@@ -25,7 +25,7 @@
 (*                                                                         *)
 (* Code: the save as the turn starts (`persistPromptAtStart` in           *)
 (* src/core/agent/runtime/orchestrator.zig), the follow-up                 *)
-(* (src/core/compactor/summarize.zig), a whole reply under a cancel        *)
+(* (src/libfx/compactor/summarize.zig), a whole reply under a cancel       *)
 (* (src/core/agent/runtime/text_completion.zig), the commit                *)
 (* (`compactWithProgress`, and in the TUI the main thread's save that a    *)
 (* cancel does not end, `awaitHistoryPublicationLocked` in                 *)

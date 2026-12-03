@@ -1,7 +1,7 @@
 ---- MODULE StdioConnTrace ----
 \* Trace wrapper for StdioConn.tla (U03). tests/bun/bridge.ts generates TraceObs.
 \*
-\* Mapping from the Zig core (src/mcp/core/stdio_conn.zig):
+\* Mapping from the Zig core (src/libfx/mcp/core/stdio_conn.zig):
 \*   - Each record is one client action, named as in the model in snake_case.
 \*     `arg` is the action's generation parameter; `timer` picks which timer
 \*     action a `timer_fired` record is.

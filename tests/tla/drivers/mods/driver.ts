@@ -1258,7 +1258,7 @@ async function waitForServeCondition<T>(
   throw new Error(`timed out waiting for ${what}`);
 }
 
-// Hold timing policy (matching `src/mcp/core/stdio_conn.zig` and `src/mcp/engine.zig`):
+// Hold timing policy (matching `src/libfx/mcp/core/stdio_conn.zig` and `src/mcp/engine.zig`):
 // - `stdio_conn.Config` waits `grace_ms = 1,500` ms after closing stdin before SIGTERM,
 //   then `term_ms = 1,500` ms before SIGKILL; `Engine.sweep` kills a retired slot after
 //   `3,500` ms.
@@ -1386,7 +1386,7 @@ function buildServeLab(
   writeFileSync(smBoPath, [
     "pub const hooks = false;",
     'pub const trace_dir = "/tmp/sm-traces";',
-    'pub const src_dir = "src/core/session_manager";',
+    'pub const src_dir = "src/libfx/session_manager";',
     "",
   ].join("\n"));
   writeFileSync(tpPath, [

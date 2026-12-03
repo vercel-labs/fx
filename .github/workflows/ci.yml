@@ -171,6 +171,18 @@ jobs:
       - name: Test the libfx boundary check
         run: python3 -m unittest scripts.tests.test_check_libfx_boundary
 
+      - name: Check the libfx folder boundary
+        run: ./scripts/check-libfx-folder-boundary.sh
+
+      - name: Test the libfx folder check and the engine move tool
+        run: python3 -m unittest scripts.tests.test_check_libfx_folder scripts.tests.test_move_engine_folder
+
+      - name: Check the session format boundary
+        run: ./scripts/check-session-format-boundary.sh
+
+      - name: Test the session format check
+        run: python3 -m unittest scripts.tests.test_check_session_format
+
       - name: Check protocol boundary
         run: ./scripts/check-protocol-boundary.sh
 
@@ -1349,6 +1361,14 @@ jobs:
           command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
           printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
           tmux -V
+      # The storage socket driver compiles its lab against the session manager.
+      - name: Setup Zig
+        id: zig
+        if: needs.ci-need.outputs.subagent == 'true'
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-tla-subagent
       - name: Model-check subagent messages, session writes, live sessions, and accepted input, and drive fx along the models
         if: needs.ci-need.outputs.subagent == 'true'
         run: |
@@ -1368,6 +1388,19 @@ jobs:
           bun test ./tests/tla/drivers/session/write.test.ts
           bun test ./tests/tla/drivers/session/live.test.ts
           bun test ./tests/tla/drivers/session/accepted-input.test.ts
+      - name: Model-check the storage socket with its planted bugs, and run the session format over each planted storage defect
+        if: needs.ci-need.outputs.subagent == 'true'
+        run: |
+          set -euo pipefail
+          export TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar"
+          sh tests/tla/session_manager/check.sh StorageSocket
+          bun test ./tests/tla/drivers/session_manager/storage-socket.test.ts
+      - name: Save Zig cache
+        if: needs.ci-need.outputs.subagent == 'true'
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
   # The shell quiet notice model, the Zig lab walk along quiet_notice.zig, and
   # the built fx driven along the model. Only the design configs and the code
@@ -1716,11 +1749,13 @@ jobs:
             scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
+            scripts/check-libfx-folder-boundary.sh
             scripts/check-mods-store-boundary.sh
             scripts/check-protocol-boundary.sh
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/check-session-format-boundary.sh
             scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
@@ -1748,6 +1783,7 @@ jobs:
             tests/tla/recovery/check.sh
             tests/tla/sdk/check.sh
             tests/tla/session/check.sh
+            tests/tla/session_manager/check.sh
             tests/tla/session_title/check.sh
             tests/tla/subagent/check.sh
             tests/tla/terminal/check.sh

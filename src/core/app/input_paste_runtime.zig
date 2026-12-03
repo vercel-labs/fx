@@ -18,7 +18,7 @@ const paste_framing = @import("../input/paste_framing.zig");
 const text_scalar = @import("../input/text_scalar.zig");
 const render_request = @import("../../ui/render_request.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
+const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
 const input_limit_feedback = @import("input_limit_feedback.zig");
 
 pub const PasteCaptureTarget = struct {

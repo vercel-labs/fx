@@ -1,8 +1,8 @@
 --------------------------- MODULE AcpCommandOutput ---------------------------
 (***************************************************************************)
 (* How fx acp turns a running command's output chunks into tool_call      *)
-(* progress text (CommandOutputText and AcpContext.sendCommandOutput in    *)
-(* src/acp/prompt.zig).                                                    *)
+(* progress text (CommandOutputText and TurnUpdates.sendCommandOutput in   *)
+(* src/protocol/libfx/turn_updates.zig).                                   *)
 (*                                                                         *)
 (* The command runner cuts output at line ends and byte counts, so a      *)
 (* chunk can end partway through a UTF-8 character. Each source, one      *)

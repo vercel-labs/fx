@@ -171,7 +171,7 @@ function toolResultText(
 const DEFAULT_RESULT_CAP_BYTES = 64 * 1024;
 
 /**
- * What the model gets for an MCP result over the cap (`src/core/mcp/tool_result.zig`
+ * What the model gets for an MCP result over the cap (`src/libfx/mcp/tool_result.zig`
  * `serialize_capped`): the longest start of the result's text that fits, then the cut marker.
  */
 function cutModelEnvelope(text: string, originalBytes: number): string {
