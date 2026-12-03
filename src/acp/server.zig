@@ -7669,8 +7669,13 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                 .message = "Selected provider is unavailable in this host",
             });
         // Nothing in the reply needs the catalog, so its first load runs
-        // while the client goes on (`awaitFirstCatalogLoad`).
-        state.host.capability_resolver.startLoad(state.host.alloc, startup_catalog, serverCatalogInput(state, null));
+        // while the client goes on (`awaitFirstCatalogLoad`). Other
+        // connections' sessions load and read the catalog meanwhile.
+        {
+            lockCatalog(state.host);
+            defer unlockCatalog(state.host);
+            state.host.capability_resolver.startLoad(state.host.alloc, startup_catalog, serverCatalogInput(state, null));
+        }
         // The checks below read the start model, which the catalog's Token
         // Pass marks can change, so a check that reads the catalog takes its
         // first load and the answer first.
