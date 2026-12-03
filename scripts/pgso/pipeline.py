@@ -144,7 +144,7 @@ class ArtifactSpec:
         if self.test_filters:
             if self.selector != "unit_tests":
                 raise PgsoError("test filters apply only to unit_tests")
-            if any(not item for item in self.test_filters):
+            if any(not item.strip() for item in self.test_filters):
                 raise PgsoError("test filters must not be empty")
 
 

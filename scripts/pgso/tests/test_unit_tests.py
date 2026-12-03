@@ -361,7 +361,7 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         self.assertEqual((1, 3), unit_tests.parse_shard("1/3"))
         self.assertEqual((3, 3), unit_tests.parse_shard("3/3"))
         self.assertEqual((1, 1), unit_tests.parse_shard("1/1"))
-        for bad in ("", "0/3", "4/3", "1/0", "-1/3", "1", "a/3", "1/b", "1/2/3"):
+        for bad in ("", "0/3", "4/3", "1/0", "-1/3", "1", "a/3", "1/b", "1/2/3", "²/³", "①/③", "١/٣", "１/３"):
             with self.subTest(bad=bad), self.assertRaises(PgsoError):
                 unit_tests.parse_shard(bad)
 
@@ -378,6 +378,10 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         from scripts import unit_test_shards
 
         files = unit_test_shards.test_files(repo / "src")
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text({"alpha/a": 1}))
+        with self.assertRaisesRegex(PgsoError, "out of date"):
+            unit_tests.shard_filters(repo, (1, 2))
+
         (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text(files))
 
         first = unit_tests.shard_filters(repo, (1, 2))
@@ -406,13 +410,14 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
                 selector="fx",
                 test_filters=("core.app.",),
             )
-        with self.assertRaisesRegex(PgsoError, "empty"):
-            ArtifactSpec(
-                repo_root=self.root,
-                target=linux.ARM64.TARGET,
-                selector=unit_tests.SELECTOR,
-                test_filters=("",),
-            )
+        for bad_filter in ("", "   "):
+            with self.subTest(bad_filter=bad_filter), self.assertRaisesRegex(PgsoError, "empty"):
+                ArtifactSpec(
+                    repo_root=self.root,
+                    target=linux.ARM64.TARGET,
+                    selector=unit_tests.SELECTOR,
+                    test_filters=(bad_filter,),
+                )
 
         verbose = (
             "info(verbose): /opt/zig/zig test -Osafe --test-filter core.app. "

@@ -309,7 +309,7 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
 def parse_shard(text: str) -> tuple[int, int]:
     """Parse a 1-based `<index>/<count>` shard spec, such as `1/3`."""
     parts = text.split("/")
-    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+    if len(parts) != 2 or not all(part.isascii() and part.isdigit() for part in parts):
         raise PgsoError(f"invalid --shard {text!r}: expected <index>/<count> such as 1/3")
     index, count = int(parts[0]), int(parts[1])
     if count < 1 or not 1 <= index <= count:
@@ -326,6 +326,12 @@ def shard_filters(repo_root: pathlib.Path, shard: tuple[int, int]) -> tuple[str,
     names = unit_test_shards.test_names(src)
     files = {namespace: len(found) for namespace, found in names.items()}
     issues = unit_test_shards.problems(files, count, names) + unit_test_shards.imports_problems(src, files)
+    imports_path = src / unit_test_shards.IMPORTS_FILE
+    if not issues and imports_path.read_text(encoding="utf-8", errors="surrogateescape") != unit_test_shards.imports_text(files):
+        issues.append(
+            f"src/{unit_test_shards.IMPORTS_FILE} is out of date; "
+            f"run python3 -m scripts.unit_test_shards imports > src/{unit_test_shards.IMPORTS_FILE}"
+        )
     if issues:
         detail = "; ".join(issues[:5])
         raise PgsoError(f"unit test sharding check failed: {detail}")
