@@ -484,6 +484,24 @@ describe("fx doctor local checks", () => {
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
     expect(result.stdout).toMatch(/^  ! skills +.*broken/m);
   }, TIMEOUT);
+
+  test("a skill link into a folder skill_symlink_authorities names is not reported", async () => {
+    const r = makeRoot();
+    const external = join(r.root, "external-store", "external-skill");
+    mkdirSync(external, { recursive: true });
+    writeFileSync(join(external, "SKILL.md"), "---\nname: external-skill\ndescription: skill outside every root\n---\nbody\n");
+    mkdirSync(join(r.home, ".agents", "skills"), { recursive: true });
+    symlinkSync(external, join(r.home, ".agents", "skills", "external-skill"), "dir");
+    const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
+    const linkWarning = /^  ! skills +.*external-skill/m;
+
+    const unauthorized = await doctor(r, environment);
+    expect(unauthorized.stdout).toMatch(linkWarning);
+
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({ skill_symlink_authorities: [join(r.root, "external-store")] }));
+    const authorized = await doctor(r, environment);
+    expect(authorized.stdout).not.toMatch(linkWarning);
+  }, TIMEOUT);
 });
 
 describe("fx doctor MCP", () => {
