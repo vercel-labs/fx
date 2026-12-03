@@ -5624,8 +5624,8 @@ test "steering while a resumed request asks before it resends joins that step, s
     var config = fixture.config();
     config.agent_step_limit = 1;
     var job = fixture.job();
-    job.recovery_resume = .{ .record = quotaWaitRecord() };
-    job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+    job.resumed.request = .{ .record = quotaWaitRecord() };
+    job.resumed.checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
 
@@ -5953,8 +5953,8 @@ test "a cancel before a resumed turn's first step still clears its checkpoint wh
             config.effort = types.ReasoningEffort.literal("high");
             job.model = @constCast("provider/new-reasoning-model");
         } else fixture.cancel_flag.store(true, .seq_cst);
-        job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
-        job.recovery_resume = .{ .record = quotaWaitRecord() };
+        job.resumed.checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
+        job.resumed.request = .{ .record = quotaWaitRecord() };
 
         try std.testing.expectError(error.TestHistoryPropagationFailed, runFakePrompt(&gateway, &hooks, config, job));
 
