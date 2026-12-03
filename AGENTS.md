@@ -94,7 +94,7 @@ Key rules:
 
 * `src/mcp/` is the MCP engine. Its files import only `std`, each other, and the engine's core and client protocol in `src/libfx/mcp/core/` and `src/libfx/mcp/protocol/`, and the host passes in `std.Io` and every other service through `src/mcp/host.zig`. fx connects to it through `src/core/mcp_host/`. `src/libfx/mcp/` holds the MCP types, config parsing, schema checks, search, and tool naming that the host, the tools, ACP, and the UI share. Outside code reaches `src/libfx/mcp/` only through its front door, `mcp.zig`, and the engine's core and client protocol only through `core/core.zig` and `protocol/protocol.zig`; the import rules driver rejects an import past them (`FrontDoorOnly` in `tests/tla/import_rules/ImportRules.tla`).
 
-* `src/hooks/` is the hooks engine. It parses hook files, matches hooks to fx events, runs them through its host, and merges their answers into one outcome. Its files import only `std` and each other, the host passes in every service through `src/hooks/host.zig`, and outside code imports only its front door, `hooks.zig`. `scripts/check-hooks-boundary.sh` enforces this in CI.
+* `src/hooks/` is the hooks engine. It parses hook files, matches hooks to fx events, runs them through its host, and merges their answers into one outcome. Its files import only `std` and each other, the host passes in every service through `src/hooks/host.zig`, and outside code imports only its front door, `hooks.zig`. `scripts/check-hooks-boundary.sh` enforces this in CI. `src/core/hooks/` holds fx's own hook kinds and their runtime, and outside code reaches it only through its front door, `hooks.zig`, which the import rules driver enforces (`FrontDoorOnly`).
 
 * `src/libfx/session_manager/` is the session store's format: it reads and writes session logs, the index and blobs, and reaches storage only through its storage socket, `storage_socket.zig`, which the host fills. `src/core/session_storage/`, the named module `session_storage`, fills it with the file system for fx, the Node addon and fx-core.wasm; the session manager imports it only in its own test builds. `tests/tla/session_manager/StorageSocket.tla` states the socket's rules, and `scripts/check-session-format-boundary.sh` enforces the boundary in CI.
 
@@ -183,7 +183,7 @@ Runtime state lives under `~/.fx/sessions/<session-id>/` (`session.json`, `backg
 
 ## Permissions
 
-Security is permission-first. All sensitive tool behavior must integrate with `src/core/permissions/permissions.zig`.
+Security is permission-first. All sensitive tool behavior must integrate with `src/core/permissions/permissions.zig`. It is the front door of `src/core/permissions/`: outside code imports only it, and the import rules driver rejects an import past it (`FrontDoorOnly` in `tests/tla/import_rules/ImportRules.tla`). The auto reviewer and the approval prompt are host code in `src/host/permissions/`.
 
 * `permission_mode` controls baseline (`ask`, `auto`, or `full-access`; `yolo` remains an alias). Full access bypasses fx permission policy
 
