@@ -1481,11 +1481,13 @@ pub fn composeListMoreRow(alloc: Allocator, start_col: u16, hidden_below: usize,
     errdefer row.deinit(alloc);
     if (width == 0 or hidden_below == 0) return row;
     const label_col: u16 = if (start_col > 1) start_col else 3;
+    const before_label_width: usize = label_col - 1;
+    if (before_label_width >= width) return row;
     try row_text.appendAbsoluteColumn(alloc, &row, label_col);
     var buf: [48]u8 = undefined;
     const more = std.mem.print(&buf, "↓ {d} more", .{hidden_below}) catch "↓ more";
     try row.appendSlice(alloc, ui_render.dim_style);
-    try row.appendSlice(alloc, more);
+    try row_text.appendClipped(alloc, &row, more, @intCast(@as(usize, width) - before_label_width));
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -1565,6 +1567,19 @@ test "an argument list that overflows shows one row fewer and says how many foll
     defer row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, row.items, "↓ 6 more") != null);
     var none = try composeListMoreRow(alloc, 8, 0, 80);
+    defer none.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), none.items.len);
+}
+
+test "an argument list's more row fits a narrow terminal" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 14, 10, 8 }) |width| {
+        var row = try composeListMoreRow(alloc, 8, 9, width);
+        defer row.deinit(alloc);
+        // The row starts in column 8, so it has the rest of the width.
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width - 7);
+    }
+    var none = try composeListMoreRow(alloc, 8, 9, 7);
     defer none.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), none.items.len);
 }
