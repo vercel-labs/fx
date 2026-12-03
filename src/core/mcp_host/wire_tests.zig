@@ -1096,6 +1096,72 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
     }
 }
 
+/// A saved credential of any shape: `restore` takes it or returns false, and
+/// a false keeps the credential in use.
+fn fuzzAuthRestore(_: void, smith: *testing.Smith) !void {
+    var client: mcp.http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: mcp.auth.client.Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    try testing.expect(try a.restore("{\"access\":\"at1\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}"));
+    var buffer: [1024]u8 = undefined;
+    const len = smith.sliceWeightedBytes(&buffer, &.{
+        .rangeAtMost(u8, 0x20, 0x7e, 8),
+        .rangeAtMost(u8, 0x00, 0xff, 1),
+        .value(u8, '{', 3),
+        .value(u8, '}', 3),
+        .value(u8, '"', 5),
+        .value(u8, '\\', 2),
+        .value(u8, ':', 3),
+        .value(u8, ',', 3),
+    });
+    const taken = a.restore(buffer[0..len]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.TestUnexpectedResult,
+    };
+    if (taken) {
+        try testing.expect(mcp.auth.oauth.validToken(a.access.?));
+        try testing.expect(a.cred != null);
+        // Whatever expiry and skew it saved, the next request asks for a
+        // refresh or goes out: the check never aborts.
+        a.actions.clearRetainingCapacity();
+        a.beforeSend(1) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expect(a.actions.items.len > 0);
+    } else {
+        try testing.expectEqualStrings("at1", a.access.?);
+        try testing.expectEqualStrings("http://127.0.0.1:9/token", a.cred.?.token_endpoint);
+    }
+}
+
+test "a saved credential of any shape is taken whole or not at all" {
+    try testing.fuzz({}, fuzzAuthRestore, .{
+        // Its first read is a slice, so each seed is saved with its length.
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            "not json",
+            "{\"access\":\"at2\"}",
+            "{\"access\":\"at\\r\\n2\",\"method\":\"none\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\"}",
+            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":\"soon\",\"skew_ms\":-1,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"r\",\"client_id\":\"c\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\",7],\"step_up\":{}}",
+            "{\"access\":\"at2\",\"token_endpoint\":\"https://0.0.0.0:1/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"dpop\"}",
+            // The expiry and skew at the edges of i64, which the next request adds to the clock.
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":9223372036854775807,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":-9223372036854775808,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":4102444800000,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+        }) ++ @import("fuzz_corpus").mcp_auth_restore.*),
+    });
+}
+
+test "every saved input of the mcp_auth_restore fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_auth_restore);
+}
+
 test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses" {
     try testing.fuzz({}, fuzzOauthAnswers, .{
         .corpus = &(@import("fuzz_seed").slices(.{
