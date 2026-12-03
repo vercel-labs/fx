@@ -154,11 +154,31 @@ pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegme
     return segments.toOwnedSlice(alloc);
 }
 
+/// The segment without the blanks, newlines, and line continuations at its
+/// ends, which run no command. An escaped blank, as in `x\ `, is part of the
+/// last word, and a `\` and newline go together, so the segment never ends
+/// in a `\` that escapes nothing.
 fn trim_segment(command: []const u8, raw_start: usize, raw_end: usize) PipeSegment {
+    const segment = command[0..raw_end];
     var start = raw_start;
+    while (start < raw_end) {
+        const next = skipLineContinuations(segment, start);
+        if (next != start) {
+            start = next;
+        } else if (is_whitespace(command[start])) {
+            start += 1;
+        } else break;
+    }
     var end = raw_end;
-    while (start < end and is_whitespace(command[start])) : (start += 1) {}
-    while (end > start and is_whitespace(command[end - 1])) : (end -= 1) {}
+    while (end > start) {
+        const last = end - 1;
+        if (!escapedAt(command, last)) {
+            if (!is_whitespace(command[last])) break;
+            end = last;
+        } else if (command[last] == '\n' and last > start) {
+            end = last - 1;
+        } else break;
+    }
     return .{ .text = command[start..end], .start = start, .end = end };
 }
 
@@ -734,6 +754,40 @@ test "an escaped > before | or & is a plain byte, so | is a pipe and & a backgro
     defer alloc.free(clobber);
     try std.testing.expectEqual(@as(usize, 1), clobber.len);
     try std.testing.expect(!unsafe_compound_indicator("echo a \\\\>&2"));
+}
+
+test "pipe segments keep a line continuation and an escaped blank whole at their ends, so each one lexes" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "ls \\>| grep", &.{ "ls \\>", "grep" } },
+        .{ "printf x \\>\\\n| tr x y", &.{ "printf x \\>", "tr x y" } },
+        .{ "printf x \\>\\\n\\\n| tr x y", &.{ "printf x \\>", "tr x y" } },
+        .{ "echo a\\\\\\>| cat", &.{ "echo a\\\\\\>", "cat" } },
+        .{ "\\>| grep", &.{ "\\>", "grep" } },
+        .{ "printf x\\ | cat", &.{ "printf x\\ ", "cat" } },
+        .{ "ls |\\\n grep x", &.{ "ls", "grep x" } },
+    }) |case| {
+        const segments = try pipe_segments(alloc, case[0]);
+        defer alloc.free(segments);
+        try std.testing.expectEqual(case[1].len, segments.len);
+        for (segments, case[1]) |segment, text| {
+            try std.testing.expectEqualStrings(text, segment.text);
+            var argv = try tokenize_argv(alloc, segment.text);
+            argv.deinit(alloc);
+        }
+    }
+
+    // The shell runs `printf x '>'` and `printf 'x '`.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "printf x \\>\\\n| tr x y", ">" },
+        .{ "printf x\\ | cat", "x " },
+    }) |case| {
+        const segments = try pipe_segments(alloc, case[0]);
+        defer alloc.free(segments);
+        var argv = try tokenize_argv(alloc, segments[0].text);
+        defer argv.deinit(alloc);
+        try std.testing.expectEqualStrings(case[1], argv.tokens[argv.tokens.len - 1].value);
+    }
 }
 
 test "pipe_segments rejects embedded nul and invalid utf8" {
