@@ -13790,6 +13790,8 @@ test "a claim reads the session's mode under the lock that session/set_mode writ
         .{ .id = "apply", .name = "Apply", .permission_mode = .auto },
     };
     pair.host.cfg.mode_registry = .{ .default_mode_id = "ask", .modes = modes[0..] };
+    // Each claim then finds one of the two modes, also before the first change.
+    _ = applySessionMode(pair.host.cfg.mode_registry, pair.session, "ask");
 
     var changer = ModeChanger{ .host = &pair.host, .session = pair.session };
     const thread = try std.Thread.spawn(.{}, ModeChanger.run, .{&changer});
