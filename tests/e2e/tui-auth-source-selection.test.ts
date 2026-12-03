@@ -4759,7 +4759,7 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     await session.sendKeys("C-p");
-    await session.waitForPane((pane) => !pane.includes("keep my draft") && pane.includes("Models"), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^models\s/m.test(pane), TIMEOUT);
     await session.sendLiteral("gpt");
     await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ gpt"), TIMEOUT);
     releaseRefresh();
