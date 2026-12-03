@@ -4000,7 +4000,7 @@ describe("acp: model-independent", () => {
   for (const { model, notices } of [
     { model: FAKE_GATEWAY_MODEL, notices: true },
     { model: FAKE_GATEWAY_MODEL, notices: false },
-    { model: "google/gemini-3-pro", notices: true },
+    { model: "google/gemini-3-flash", notices: true },
   ]) {
     test(
       `ACP /compact on ${model} ${notices ? "with" : "without"} client notices notes the saved thinking only for OpenAI and Anthropic models, and never to the model`,
