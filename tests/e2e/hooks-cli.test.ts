@@ -621,6 +621,43 @@ describe("fx hook", () => {
     for (const id of Object.keys(commands)) expect(listed).toMatch(statusRow(id, "changed"));
   });
 
+  test("a script that runs after an input redirect stays named though the command also writes it", async () => {
+    // An input redirect before the program, or between sh and its script, hides neither: bash runs ./a.sh in each,
+    // and dash runs ./12 where the digits come first.
+    const commands: Record<string, [string, string[], string]> = {
+      lead12: ["false && echo x > ./12; <./in.txt 12>&1 ./a.sh", ["12", "a.sh", "in.txt"], "12"],
+      leadA: ["false && echo x > ./a.sh; <./in.txt 12>&1 ./a.sh", ["12", "a.sh", "in.txt"], "a.sh"],
+      runner: ["false && echo x > ./a.sh; sh <./in.txt ./a.sh", ["a.sh", "in.txt"], "a.sh"],
+      digits: ["false && echo x > ./a.sh; sh 12<./in.txt ./a.sh", ["12", "a.sh", "in.txt"], "a.sh"],
+    };
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          { matcher: "shell", hooks: Object.entries(commands).map(([id, [command]]) => ({ type: "command", id, command })) },
+        ],
+      },
+    });
+    const files = ["12", "a.sh", "in.txt"];
+    for (const file of files) writeFileSync(join(root.workspace, file), "exit 0\n");
+
+    for (const [id, [, named]] of Object.entries(commands)) {
+      const shown = await hook(root, ["hook", "show", id, "--json"]);
+      expect(shown.code).toBe(0);
+      expect({ id, named: JSON.parse(shown.stdout).hook.named_files }).toEqual({
+        id,
+        named: named.map((file) => join(root.workspace, file)),
+      });
+      expect((await hook(root, ["hook", "trust", id])).code).toBe(0);
+    }
+
+    // A change to the file each command writes and runs needs trust again.
+    for (const [id, [, , written]] of Object.entries(commands)) {
+      writeFileSync(join(root.workspace, written), `echo changed ${id}\nexit 0\n`);
+      expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow(id, "changed"));
+      writeFileSync(join(root.workspace, written), "exit 0\n");
+    }
+  });
+
   test(
     "SIGINT to fx hook test ends fx and the hook's process group",
     async () => {

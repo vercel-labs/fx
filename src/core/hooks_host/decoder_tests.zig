@@ -37,6 +37,8 @@ test "a hook command's named files stay absolute, sorted, unique, and bounded fo
             "sh <\\\n> ./a.sh",
             "sh \"./a\\\n.sh\"",
             "python3 ./1- 2>&1-",
+            "<./in.txt 12>&1 ./a.sh",
+            "false && echo x > ./a.sh; sh 12<./in.txt ./a.sh",
         }) ++ @import("fuzz_corpus").hook_named_files.*),
     });
 }

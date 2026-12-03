@@ -1632,14 +1632,14 @@ fn hasTableCellText(text: []const u8) bool {
 }
 
 /// Cuts at the last space that fits, or at the width itself when the text
-/// continues with a space there. A word wider than the line breaks after its
-/// last path mark that fits (`tableTokenCut`).
+/// continues with a space there, without the spaces before the cut. A word
+/// wider than the line breaks after its last path mark that fits
+/// (`tableTokenCut`).
 fn tableCellCut(text: []const u8, width: usize) []const u8 {
     const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
     if (prefix.len == text.len) return prefix;
-    if (text[prefix.len] == ' ' or text[prefix.len] == '\t') return prefix;
     const at_space = display_width.wrapCutIgnoringAnsi(text, width);
-    if (at_space.len < prefix.len) return at_space;
+    if (text[prefix.len] == ' ' or at_space.len < prefix.len) return at_space;
     return tableTokenCut(text, prefix);
 }
 
@@ -5912,6 +5912,32 @@ test "wrapTableCell breaks at the column edge and never emits a blank line" {
         try wrapTableCell(alloc, leading, narrow, &lines);
         for (lines.items) |line| try std.testing.expect(hasTableCellText(line.text));
     }
+}
+
+test "a table cell line cut at a run of spaces ends at its last word" {
+    const alloc = std.testing.allocator;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+
+    // The run crosses the cut: the space after the last column is the break,
+    // and the space before it stays off the line.
+    try wrapTableCell(alloc, "aaaa  bbbb", 5, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expectEqualStrings("aaaa", lines.items[0].text);
+    try std.testing.expectEqual(@as(usize, 4), lines.items[0].width);
+    try std.testing.expectEqualStrings("bbbb", lines.items[1].text);
+
+    // A tab right before that space has no width, and it stays off too.
+    try wrapTableCell(alloc, "aaaa\t bbbb", 4, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expectEqualStrings("aaaa", lines.items[0].text);
+    try std.testing.expectEqualStrings("bbbb", lines.items[1].text);
+
+    // The run comes before the last space that fits.
+    try wrapTableCell(alloc, "aa  bbbbbb", 7, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expectEqualStrings("aa", lines.items[0].text);
+    try std.testing.expectEqualStrings("bbbbbb", lines.items[1].text);
 }
 
 test "wrapTableCell advances past zero-width units at a break" {

@@ -1682,9 +1682,12 @@ pub const SkillMenu = struct {
     fn moveVisibleRowsCount(self: *SkillMenu, item_count: usize, delta: i32, visible_rows: u16) bool {
         if (!self.active or item_count == 0) return false;
         const max_rows: u16 = @max(visible_rows, 1);
+        const current: i32 = @intCast(self.selected_index % item_count);
+        // The move starts from the window these rows draw, which differs
+        // from `window_start` when it was set for more rows.
+        self.window_start = list_window.updateEdgeStart(self.window_start, item_count, @intCast(current), max_rows);
         // Clamp at both ends instead of wrapping: at the top the selection
         // stays on the first skill, at the bottom on the last.
-        const current: i32 = @intCast(self.selected_index % item_count);
         var next = current + delta;
         if (next < 0) next = 0;
         if (next >= @as(i32, @intCast(item_count))) next = @as(i32, @intCast(item_count)) - 1;
@@ -4398,6 +4401,16 @@ test "skill menu empty query and source filters preserve source grouping" {
     try std.testing.expectEqualStrings("compat", skillMenuSkillAtQuery(&skills, .all, "", 2).?.name);
     try std.testing.expectEqualStrings("compat", skillMenuSkillAtQuery(&skills, .agents, "zig", 0).?.name);
     try std.testing.expectEqual(@as(usize, 1), skillMenuFilterQueryCount(&skills, .agents, "zig"));
+}
+
+test "a skill menu move starts from the rows a short terminal draws" {
+    var menu: SkillMenu = .{ .active = true };
+    // Opened on the fifth of ten skills with six rows, the window starts at
+    // 0; three rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    try std.testing.expect(menu.moveVisibleRowsCount(10, -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
 
 test "skill menu source tabs skip empty sources and stay put when none other has skills" {
