@@ -5,7 +5,8 @@
 // never gets it. A turn that ends on its own with the steer untaken is not
 // reachable from the plain SDK (no yield without a journal, and a steer during
 // a reply is taken), so the core tests cover that case.
-// Usage: node test-plain-steer-next-turn.mjs [native|wasm] [cancel-now]
+// A journaled session (`journal-cancel-now`) hands the steer back the same way: the journal holds it, and it runs next.
+// Usage: node test-plain-steer-next-turn.mjs [native|wasm] [cancel-now|journal-cancel-now]
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -37,6 +38,22 @@ function finish(response, text) {
     "data: [DONE]",
     "",
   ].join("\n\n"));
+}
+
+// A journal the session writes its records to: each record's bytes and the cursor of the last one.
+function memoryJournal() {
+  const records = [];
+  return {
+    async load() {
+      return { journal: records.map((data, index) => ({ cursor: String(index), data })) };
+    },
+    async append({ expected, data }) {
+      const head = records.length ? String(records.length - 1) : null;
+      if (expected !== head) throw new Error(`fenced: expected ${expected}, head ${head}`);
+      records.push(data.slice());
+      return { cursor: String(records.length - 1) };
+    },
+  };
 }
 
 async function scenario(mode) {
@@ -73,6 +90,7 @@ async function scenario(mode) {
     apiKey: "steer-key",
     gatewayChatUrl: `http://127.0.0.1:${port}/chat`,
     model: "steering/model",
+    ...(mode.startsWith("journal-") ? { persistence: memoryJournal() } : {}),
   });
 
   const turn = agent.prompt("start work");
@@ -83,7 +101,7 @@ async function scenario(mode) {
         (value) => ({ outcome: "resolved", value }),
         (error) => ({ outcome: "rejected", message: error.message }),
       );
-      if (mode === "cancel-now") turn.cancel();
+      if (mode.endsWith("cancel-now")) turn.cancel();
     }
   }
   const first = await turn.result;
