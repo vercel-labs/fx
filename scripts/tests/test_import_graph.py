@@ -22,6 +22,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 FRONT_DOORS = {
     "src/libfx/agent": "agent.zig",
     "src/core/agents": "agents.zig",
+    "src/core/session": "session.zig",
     "src/libfx/hooks": "hooks.zig",
     "src/libfx/permissions": "permissions.zig",
     "src/libfx/compactor": "compactor.zig",
