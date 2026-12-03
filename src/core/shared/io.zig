@@ -326,33 +326,46 @@ test "openDirAbsoluteNoFollow rejects unsafe path components" {
     try std.testing.expectError(error.NotDir, openDirAbsoluteNoFollow(wrong_kind, .{}));
 }
 
-/// Stats `path` relative to `base`, opening any parent directory first so a
-/// non-directory parent or ancestor returns `error.NotDir` on macOS as well
-/// as Linux. Zig 0.17's POSIX `statFile` maps `ENOTDIR` to
-/// `error.FileNotFound`, whereas `openDir` maps it to `error.NotDir`.
+/// Stats `path` relative to `base`, returning `error.NotDir` on macOS and
+/// other POSIX targets when a parent or ancestor is not a directory. Zig
+/// 0.17's Linux `statFile` (`statx`) already returns `error.NotDir`, whereas
+/// its POSIX `fstatat` path maps `ENOTDIR` to `error.FileNotFound`.
 pub fn statFile(
     base: std.Io.Dir,
     path: []const u8,
     options: std.Io.Dir.StatFileOptions,
-) (std.Io.Dir.OpenError || std.Io.Dir.StatFileError)!std.Io.File.Stat {
+) std.Io.Dir.StatFileError!std.Io.File.Stat {
     const io = getIo();
-    const trailing_sep = path.len > 1 and std.Io.Dir.path.isSep(path[path.len - 1]);
-    const parent_path = std.Io.Dir.path.dirname(path) orelse {
-        if (!trailing_sep) return base.statFile(io, path, options);
-        var target = try base.openDir(io, path, .{});
-        defer target.close(io);
-        return target.stat(io);
+    return base.statFile(io, path, options) catch |err| {
+        if (comptime builtin.target.os.tag != .linux and
+            builtin.target.os.tag != .windows and
+            builtin.target.os.tag != .wasi and
+            builtin.target.os.tag != .freestanding and
+            builtin.link_libc)
+        {
+            if (err == error.FileNotFound and isNotDirViaFstatat(base.handle, path, options.follow_symlinks)) {
+                return error.NotDir;
+            }
+        }
+        return err;
     };
-    const name = std.Io.Dir.path.basename(path);
-    if (name.len == 0) return base.statFile(io, path, options);
-    var parent = try base.openDir(io, parent_path, .{});
-    defer parent.close(io);
-    if (!trailing_sep) return parent.statFile(io, name, options);
-    // A trailing separator requires the entry itself to resolve to a directory;
-    // opening it as a directory keeps `NotDir` on a regular file on macOS.
-    var target = try parent.openDir(io, name, .{});
-    defer target.close(io);
-    return target.stat(io);
+}
+
+fn isNotDirViaFstatat(dir_fd: std.posix.fd_t, path: []const u8, follow_symlinks: bool) bool {
+    if (path.len == 0 or path.len >= std.posix.PATH_MAX) return false;
+    if (std.mem.findScalar(u8, path, 0) != null) return false;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const flags: u32 = if (!follow_symlinks) std.posix.AT.SYMLINK_NOFOLLOW else 0;
+    var st: std.c.Stat = std.mem.zeroes(std.c.Stat);
+    while (true) {
+        switch (std.posix.errno(std.c.fstatat(dir_fd, buf[0..path.len :0], &st, flags))) {
+            .INTR => continue,
+            .NOTDIR => return true,
+            else => return false,
+        }
+    }
 }
 
 test "statFile returns NotDir when parent or ancestor is a regular file" {
@@ -398,6 +411,30 @@ test "statFile returns NotDir when parent or ancestor is a regular file" {
     defer alloc.free(dangling_path);
     try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try statFile(std.Io.Dir.cwd(), dangling_path, .{ .follow_symlinks = false })).kind);
     try std.testing.expectError(error.FileNotFound, statFile(std.Io.Dir.cwd(), dangling_path, .{ .follow_symlinks = true }));
+
+    // Execute-only (0111) parent directory still allows statFile without +r.
+    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        try tmp.dir.createDirPath(io, "exec_only");
+        var secret = try tmp.dir.createFile(io, "exec_only/secret", .{});
+        secret.close(io);
+        const exec_dir = try std.Io.Dir.path.join(alloc, &.{ root, "exec_only" });
+        defer alloc.free(exec_dir);
+        try std.Io.Dir.cwd().setFilePermissions(io, exec_dir, std.Io.File.Permissions.fromMode(0o111), .{});
+        // Restore write/read permissions for tmpDir cleanup; ignore if already gone.
+        defer std.Io.Dir.cwd().setFilePermissions(io, exec_dir, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+
+        const exec_file = try std.Io.Dir.path.join(alloc, &.{ exec_dir, "secret" });
+        defer alloc.free(exec_file);
+        try std.testing.expectEqual(std.Io.File.Kind.file, (try statFile(std.Io.Dir.cwd(), exec_file, .{})).kind);
+
+        const exec_missing = try std.Io.Dir.path.join(alloc, &.{ exec_dir, "missing" });
+        defer alloc.free(exec_missing);
+        try std.testing.expectError(error.FileNotFound, statFile(std.Io.Dir.cwd(), exec_missing, .{}));
+
+        const exec_trailing = try alloc.print("{s}/", .{exec_dir});
+        defer alloc.free(exec_trailing);
+        try std.testing.expectEqual(std.Io.File.Kind.directory, (try statFile(std.Io.Dir.cwd(), exec_trailing, .{ .follow_symlinks = false })).kind);
+    }
 }
 
 /// Opens an existing regular file without following the final symlink and
