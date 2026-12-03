@@ -5,10 +5,6 @@ const lex = @import("command_lex.zig");
 const whitespace = lex.whitespace;
 const is_whitespace = lex.is_whitespace;
 
-/// The bytes after which a new word starts, so a `#` there starts a comment:
-/// the shell's blanks and its operators.
-pub const word_start_delimiters = whitespace ++ ";&|()<>";
-
 /// The operators that end a top-level word and the command in it. A
 /// redirection, `<` or `>`, also ends a word, but it does not change which
 /// command runs, so `word_end` keeps it in the word: `CI=a>out rm` still names `rm`.
@@ -279,7 +275,7 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
             continue;
         }
         // A line continuation keeps the state.
-        if (!joinsLines(command, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
+        if (!joinsLines(command, i)) word_start = std.mem.findScalar(u8, lex.word_delimiters, ch) != null;
         // The `&` or `|` of a redirection, as in `2>&1` or `>|out`, ends no command.
         const joined = (ch == '&' or ch == '|') and redirection.joins(command, i);
         if (!joined) switch (ch) {
@@ -381,7 +377,7 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             }
             // A line continuation keeps the state. Only the shell's blanks and
             // operators end a word: `\r` is part of one, so `a\r#` starts no comment.
-            if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
+            if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, lex.word_delimiters, ch) != null;
         }
         // Whether this `&` or `|` is part of a redirection, in a word.
         var joined = false;
@@ -640,7 +636,7 @@ pub fn opensHereDocument(command: []const u8) bool {
             }
         }
         const end = pieceEnd(command, i, .word, 0) orelse return false;
-        word_start = end == i + 1 and std.mem.findScalar(u8, word_start_delimiters, ch) != null;
+        word_start = end == i + 1 and std.mem.findScalar(u8, lex.word_delimiters, ch) != null;
         i = end;
     }
     return false;
