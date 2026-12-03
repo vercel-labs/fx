@@ -2241,10 +2241,9 @@ fn runNonInteractiveWithDeps(
                     error.TeamValidationFailed => "fx teams: selected team could not access AI Gateway\n",
                     error.TeamUnanswered => {
                         const unanswered = validation_context.unanswered.?;
-                        const text = if (unanswered.status == 0)
-                            try alloc.print("fx teams: fx could not reach AI Gateway to check {s}, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.\n", .{unanswered.slug})
-                        else
-                            try alloc.print("fx teams: AI Gateway did not answer for {s} (HTTP {d}), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.\n", .{ unanswered.slug, unanswered.status });
+                        const reason = try login_flow.teamUnansweredSwitchText(alloc, unanswered.slug, unanswered.status);
+                        defer alloc.free(reason);
+                        const text = try alloc.print("fx teams: {s}\n", .{reason});
                         defer alloc.free(text);
                         try writeStderr(deps, text);
                         return .handled_failure;
@@ -2268,10 +2267,9 @@ fn runNonInteractiveWithDeps(
                     },
                     .outcome => {},
                 }
-                const warning = if (unanswered.status == 0)
-                    try alloc.print("fx could not reach AI Gateway to check {s}. fx switched to it; check your network connection if your next prompt fails.\n", .{unanswered.slug})
-                else
-                    try alloc.print("AI Gateway did not answer for {s} (HTTP {d}). fx switched to it and retries on your next prompt.\n", .{ unanswered.slug, unanswered.status });
+                const reason = try login_flow.teamUnansweredText(alloc, unanswered.slug, unanswered.status);
+                defer alloc.free(reason);
+                const warning = try alloc.print("{s}\n", .{reason});
                 defer alloc.free(warning);
                 try writeStderr(deps, warning);
                 return .handled_success;
