@@ -26,9 +26,9 @@ const file_mutation_contract = @import("../../../../host/tools/file_mutation_con
 const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
 const pathing = @import("../../../workspace/pathing.zig");
-const tool_dispatch = @import("../../../../libfx/tools/tooling.zig").tool_dispatch;
+const tool_dispatch = @import("../../../../libfx/tools/tools.zig").tool_dispatch;
 const tool_runtime = @import("../../../../host/tools/tool_runtime.zig");
-const command_output_content = @import("../../../../libfx/tools/tooling.zig").command_output_content;
+const command_output_content = @import("../../../../libfx/tools/tools.zig").command_output_content;
 const testing_write_file = if (builtin.is_test)
     @import("../../../../tools/filesystem/write_file.zig")
 else

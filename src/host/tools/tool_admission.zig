@@ -27,10 +27,10 @@ const permission_prompter = @import("../../libfx/permissions/permissions.zig").p
 const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
 const permissions = @import("../../libfx/permissions/permissions.zig");
 const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
-const tool_args = @import("../../libfx/tools/tooling.zig").tool_args;
-const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
-const tool_mcp_runtime = @import("../../libfx/tools/tooling.zig").tool_mcp_runtime;
-const tool_presentation = @import("../../libfx/tools/tooling.zig").tool_presentation;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
+const tool_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
 const sandbox_policy = @import("../../core/runner/runner.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")

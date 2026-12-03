@@ -12,7 +12,7 @@ const responses_protocol = @import("responses_protocol.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse_stream = @import("sse.zig");
-const model_tool_schema = @import("../libfx/tools/tooling.zig").model_tool_schema;
+const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const provider_set = @import("../core/gateway/provider_set.zig");
 
 const Allocator = std.mem.Allocator;

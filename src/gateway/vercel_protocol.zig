@@ -4,7 +4,7 @@ const stream_provider = @import("../core/agent/stream_provider.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const io_mod = @import("../core/shared/io.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
-const tool_result_errors = @import("../libfx/tools/tooling.zig").tool_result_errors;
+const tool_result_errors = @import("../libfx/tools/tools.zig").tool_result_errors;
 const types = @import("../core/shared/types.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 

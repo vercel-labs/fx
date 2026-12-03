@@ -58,7 +58,7 @@ DOORS = {
     "src/libfx/continuation": "src/libfx/continuation/continuation.zig",
     "src/core/indexer": "src/core/indexer/indexer.zig",
     "src/libfx/modes": "src/libfx/modes/modes.zig",
-    "src/libfx/tools": "src/libfx/tools/tooling.zig",
+    "src/libfx/tools": "src/libfx/tools/tools.zig",
     "src/libfx/mcp": "src/libfx/mcp/mcp.zig",
     "src/libfx/mcp/core": "src/libfx/mcp/core/core.zig",
     "src/libfx/mcp/protocol": "src/libfx/mcp/protocol/protocol.zig",

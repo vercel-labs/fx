@@ -6,9 +6,9 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const image_data = @import("../../core/images/image_data.zig");
 const png_downscale = @import("../../core/images/png_downscale.zig");
 const core_types = @import("../../core/shared/types.zig");
-const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
-const tool_args = @import("../../libfx/tools/tooling.zig").tool_args;
-const tool_result_errors = @import("../../libfx/tools/tooling.zig").tool_result_errors;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
+const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
 
 const Allocator = std.mem.Allocator;
 

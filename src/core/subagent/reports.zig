@@ -4,13 +4,13 @@
 const std = @import("std");
 const child_state = @import("child_state.zig");
 const session_adapter = @import("../session/session_adapter.zig");
-const tool_result_limits = @import("../../libfx/tools/tooling.zig").tool_result_limits;
+const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
 const types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const tool_presentation = @import("../../libfx/tools/tooling.zig").tool_presentation;
+const tool_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
 
 const Allocator = std.mem.Allocator;
 

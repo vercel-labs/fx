@@ -21,7 +21,7 @@ const shared_theme = @import("../shared/theme.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const notification_sound = @import("../notifications/sound.zig");
-const tool_result_limits = @import("../../libfx/tools/tooling.zig").tool_result_limits;
+const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
 const compactor = @import("../../libfx/compactor/compactor.zig");
 const types = @import("../shared/types.zig");
 

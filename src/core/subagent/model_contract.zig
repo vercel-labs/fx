@@ -6,7 +6,7 @@ const profiles = @import("../profiles/profiles.zig");
 const reports = @import("reports.zig");
 const child_state = @import("child_state.zig");
 const model_score = @import("model_score.zig");
-const tool_projection = @import("../../libfx/tools/tooling.zig").tool_projection;
+const tool_projection = @import("../../libfx/tools/tools.zig").tool_projection;
 
 const Allocator = std.mem.Allocator;
 

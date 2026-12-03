@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin_tools = @import("../../../../builtins/tools.zig");
-const model_tool_schema = @import("../../../../libfx/tools/tooling.zig").model_tool_schema;
+const model_tool_schema = @import("../../../../libfx/tools/tools.zig").model_tool_schema;
 const types = @import("../../../shared/types.zig");
 const session_runtime = @import("../../../session/session.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");

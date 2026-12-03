@@ -9,8 +9,8 @@ const pathing = @import("../../workspace/pathing.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
 const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
-const tool_dispatch = @import("../../../libfx/tools/tooling.zig").tool_dispatch;
-const tool_result_errors = @import("../../../libfx/tools/tooling.zig").tool_result_errors;
+const tool_dispatch = @import("../../../libfx/tools/tools.zig").tool_dispatch;
+const tool_result_errors = @import("../../../libfx/tools/tools.zig").tool_result_errors;
 const test_builtin_tools = if (builtin.is_test)
     @import("../../../builtins/tools.zig")
 else
@@ -930,7 +930,7 @@ fn dynamicToolReviewSchema(
         std.json.Stringify.value(tool.input_schema, .{}, &input.writer) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
         };
-        const schema_json = @import("../../../libfx/tools/tooling.zig").model_tool_schema.dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written()) catch |err| switch (err) {
+        const schema_json = @import("../../../libfx/tools/tools.zig").model_tool_schema.dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written()) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         };
         return schema_json;

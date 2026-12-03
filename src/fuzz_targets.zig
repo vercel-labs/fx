@@ -53,8 +53,8 @@ test {
     _ = @import("core/images/image_route.zig");
     _ = @import("libfx/mcp/mcp.zig").elicitation;
     _ = @import("libfx/mcp/mcp.zig").features_tools;
-    _ = @import("libfx/tools/tooling.zig").toolbox;
-    _ = @import("libfx/tools/tooling.zig").tool_mcp_registry;
+    _ = @import("libfx/tools/tools.zig").toolbox;
+    _ = @import("libfx/tools/tools.zig").tool_mcp_registry;
     _ = @import("libfx/mcp/mcp.zig").tool_result;
     _ = @import("libfx/mcp/mcp.zig").tool_search;
     _ = @import("core/monitor/saved.zig");
@@ -93,7 +93,7 @@ test {
     _ = @import("core/subagent/reports.zig");
     _ = @import("core/terminal/engine.zig");
     _ = @import("core/terminal/shell_snapshot.zig");
-    _ = @import("libfx/tools/tooling.zig").command_output_content;
+    _ = @import("libfx/tools/tools.zig").command_output_content;
     _ = @import("host/tools/file_mutation.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/file_index.zig");

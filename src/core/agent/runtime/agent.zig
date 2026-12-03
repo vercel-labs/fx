@@ -6,7 +6,7 @@ const session_codec = @import("../../session/session_codec.zig");
 const runtime_prompt_context = @import("prompt_context.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const text_utils = @import("../../shared/text_utils.zig");
-const toolbox = @import("../../../libfx/tools/tooling.zig").toolbox;
+const toolbox = @import("../../../libfx/tools/tools.zig").toolbox;
 const compactor = @import("../../../libfx/compactor/compactor.zig");
 const io_mod = @import("../../shared/io.zig");
 

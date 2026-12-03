@@ -4,9 +4,9 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const builtin_skills = @import("../../builtins/skills.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
-const tool_args = @import("../../libfx/tools/tooling.zig").tool_args;
-const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
-const tool_result_errors = @import("../../libfx/tools/tooling.zig").tool_result_errors;
+const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
+const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
 
 const Allocator = std.mem.Allocator;
 

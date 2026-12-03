@@ -1,5 +1,5 @@
 const std = @import("std");
-const tool_dispatch = @import("../tools/tooling.zig").tool_dispatch;
+const tool_dispatch = @import("../tools/tools.zig").tool_dispatch;
 const Allocator = std.mem.Allocator;
 const collections = @import("../../core/shared/collections.zig");
 const core_types = @import("../../core/shared/types.zig");

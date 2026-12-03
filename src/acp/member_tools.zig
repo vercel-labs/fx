@@ -8,8 +8,8 @@ const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation
 const builtin_tools = @import("../builtins/tools.zig");
 const host_target = @import("../core/hosts/target.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const tool_dispatch = @import("../libfx/tools/tooling.zig").tool_dispatch;
-const tool_set_contract = @import("../libfx/tools/tooling.zig").tool_set;
+const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
+const tool_set_contract = @import("../libfx/tools/tools.zig").tool_set;
 const types = @import("../core/shared/types.zig");
 
 const ToolCall = types.ToolCall;

@@ -6,7 +6,7 @@ const permissions = @import("../../libfx/permissions/permissions.zig");
 const types = @import("../shared/types.zig");
 const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
 const tool_admission = @import("../../host/tools/tool_admission.zig");
-const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
+const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const workspace_access = @import("../workspace/workspace_access.zig");
 
 const Allocator = std.mem.Allocator;

@@ -1,5 +1,5 @@
 const std = @import("std");
-const toolbox = @import("../../../libfx/tools/tooling.zig").toolbox;
+const toolbox = @import("../../../libfx/tools/tools.zig").toolbox;
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const command_admission = @import("../../../libfx/permissions/permissions.zig").command_admission;
 const managed_execution = @import("../../execution/managed_execution.zig");
@@ -7,21 +7,21 @@ const permission_auto_classifier = @import("../../../host/permissions/auto_class
 const types = @import("../../shared/types.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const text_utils = @import("../../shared/text_utils.zig");
-const tool_dispatch = @import("../../../libfx/tools/tooling.zig").tool_dispatch;
-const tool_args = @import("../../../libfx/tools/tooling.zig").tool_args;
-const tool_specs = @import("../../../libfx/tools/tooling.zig").tool_specs;
-const tooling_presentation = @import("../../../libfx/tools/tooling.zig").tool_presentation;
+const tool_dispatch = @import("../../../libfx/tools/tools.zig").tool_dispatch;
+const tool_args = @import("../../../libfx/tools/tools.zig").tool_args;
+const tool_specs = @import("../../../libfx/tools/tools.zig").tool_specs;
+const tooling_presentation = @import("../../../libfx/tools/tools.zig").tool_presentation;
 const debug_trace = @import("../../shared/debug_trace.zig");
 const mcp_tool_result = @import("../../../libfx/mcp/mcp.zig").tool_result;
 const result_store = @import("../../session/result_store.zig");
 const diff = @import("../../output/diff.zig");
 const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
-const tool_result_errors = @import("../../../libfx/tools/tooling.zig").tool_result_errors;
-const tool_result_notice = @import("../../../libfx/tools/tooling.zig").shell_result_notice;
-const tool_result_display = @import("../../../libfx/tools/tooling.zig").tool_result_display;
-const read_result_presentation = @import("../../../libfx/tools/tooling.zig").read_tool_result_presentation;
+const tool_result_errors = @import("../../../libfx/tools/tools.zig").tool_result_errors;
+const tool_result_notice = @import("../../../libfx/tools/tools.zig").shell_result_notice;
+const tool_result_display = @import("../../../libfx/tools/tools.zig").tool_result_display;
+const read_result_presentation = @import("../../../libfx/tools/tools.zig").read_tool_result_presentation;
 const command_result_mapping = if (@import("builtin").is_test)
-    @import("../../../libfx/tools/tooling.zig").command_result_mapping
+    @import("../../../libfx/tools/tools.zig").command_result_mapping
 else
     struct {};
 const test_builtin_tools = if (@import("builtin").is_test)

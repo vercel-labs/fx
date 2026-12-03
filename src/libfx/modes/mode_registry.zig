@@ -1,10 +1,10 @@
 const std = @import("std");
 
 const mode_contract = @import("mode_contract.zig");
-const tool_projection = @import("../tools/tooling.zig").tool_projection;
-const tool_dispatch = @import("../tools/tooling.zig").tool_dispatch;
-const tool_result_errors = @import("../tools/tooling.zig").tool_result_errors;
-const tool_set_contract = @import("../tools/tooling.zig").tool_set;
+const tool_projection = @import("../tools/tools.zig").tool_projection;
+const tool_dispatch = @import("../tools/tools.zig").tool_dispatch;
+const tool_result_errors = @import("../tools/tools.zig").tool_result_errors;
+const tool_set_contract = @import("../tools/tools.zig").tool_set;
 
 pub const ModeSpec = mode_contract.ModeSpec;
 const PermissionMode = @FieldType(ModeSpec, "permission_mode");
