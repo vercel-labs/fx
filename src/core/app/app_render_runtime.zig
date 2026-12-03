@@ -549,6 +549,10 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .named => |name| {
                     shared_theme.setSource(name, .none);
+                    // Picking a theme finds its source again, so a file
+                    // added, fixed, or removed since the last pick applies.
+                    // Light and dark flips keep the source and its mod pin.
+                    if (comptime @hasField(App, "theme_source")) app.theme_source.deinit(app.alloc);
                     if (was_pinned) watchTerminalMode(app);
                     return redrawInTheme(app, terminalLight(), rgb);
                 },
@@ -565,7 +569,7 @@ pub fn Runtime(comptime App: type) type {
         /// or the applied theme's when fx never detected it (it started
         /// pinned); `watchTerminalMode` then corrects it from the terminal.
         fn terminalLight() bool {
-            return ui_render.terminalModeLight() orelse ui_render.is_light;
+            return ui_render.themeModeLight();
         }
 
         /// Leaving a light/dark pin, asks the terminal to report its mode, as
@@ -580,9 +584,6 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// Resolves the configured theme for a `light` or dark terminal and
-        /// redraws the transcript in it. Returns whether a named theme took
-        /// effect; false means fx's own theme for that mode is showing.
         /// Frees the themes the session kept. A named theme on screen points
         /// into them, and the resume line printed after shutdown reads its
         /// dim style, so fx's own theme for the same mode, whose text is
@@ -593,6 +594,9 @@ pub fn Runtime(comptime App: type) type {
             app.applied_themes.deinit();
         }
 
+        /// Resolves the configured theme for a `light` or dark terminal and
+        /// redraws the transcript in it. Returns whether a named theme took
+        /// effect; false means fx's own theme for that mode is showing.
         pub fn redrawInTheme(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !bool {
             // Resolve the target first so the retint rewrites the old theme's
             // escapes into the new theme's, custom pairs included.

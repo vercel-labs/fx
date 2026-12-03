@@ -179,6 +179,20 @@ pub fn terminalModeLight() ?bool {
     return terminal_light;
 }
 
+/// Test-only: forgets the detected mode, as a process that never asked the
+/// terminal has none.
+pub fn resetTerminalModeForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("resetTerminalModeForTest is test-only");
+    terminal_light = null;
+}
+
+/// The terminal's mode for resolving a theme: the last one fx detected, or
+/// the applied theme's when fx never detected one, as when it started
+/// pinned.
+pub fn themeModeLight() bool {
+    return terminal_light orelse is_light;
+}
+
 pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
     if (light != is_light) return true;
     const background = terminal_bg orelse return false;
