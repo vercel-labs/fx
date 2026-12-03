@@ -6,7 +6,7 @@
 (***************************************************************************)
 EXTENDS AcpTuiClient
 
-MCKinds == <<"event", "exec", "output", "local", "mcp", "web", "compaction", "report", "finish">>
+MCKinds == <<"event", "exec", "deferred", "output", "local", "mcp", "web", "compaction", "report", "finish">>
 
 \* Every turn is emitted and read in full.
 TurnRead == <>Done

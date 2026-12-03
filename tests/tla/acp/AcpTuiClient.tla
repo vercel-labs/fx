@@ -11,6 +11,8 @@
 (*  - "event": the loop's own event (text, notices, progress, a tool's    *)
 (*    card, diffs, model calls);                                           *)
 (*  - "exec": a tool call's completion, from the call's execution;         *)
+(*  - "deferred": a file edit's completion, which the loop sends after the *)
+(*    file's hand-off (`publish_deferred_tool_completion`);               *)
 (*  - "output": a command's output and its end, from the output callback;  *)
 (*  - "mcp": an MCP tool's progress;                                       *)
 (*  - "web": a web search's or fetch's progress;                           *)
@@ -44,24 +46,45 @@
 (*  - "local-leak": a local event is delivered to every client.            *)
 (*  - "draw-both": in protocol mode, the TUI also draws from its worker    *)
 (*    events.                                                              *)
-(* AcpTuiClientToday (Mode "none") violates SameMessages: the TUI reads    *)
-(* no messages.                                                            *)
+(*                                                                         *)
+(* ReachesDeferred says whether the TUI's loop reaches the deferred       *)
+(* completion point. Today it does not (X150): the TUI sets no             *)
+(* `publish_deferred_tool_completion` hook, so its messages lack the       *)
+(* edit's completion, and its turn's end closes that card as failed.       *)
+(* AcpTuiClientToday (shadow mode, ReachesDeferred FALSE) violates         *)
+(* SameMessages on that card alone, and AcpTuiClientBefore (Mode "none",  *)
+(* the TUI before S14c-1) violates it with no messages.                    *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
     Kinds,      \* The turn's events, as a sequence of the kinds above.
     Mode,       \* "none", "shadow" or "protocol".
-    Planted     \* "none", "worker-mapping", "local-leak" or "draw-both".
+    Planted,    \* "none", "worker-mapping", "local-leak" or "draw-both".
+    ReachesDeferred \* Whether the TUI's loop reaches the deferred completion point.
 
-HookKinds == {"event", "exec", "output", "mcp", "web", "compaction", "finish", "report"}
+HookKinds == {"event", "exec", "deferred", "output", "mcp", "web", "compaction", "finish", "report"}
 
 ASSUME Mode \in {"none", "shadow", "protocol"}
 ASSUME Planted \in {"none", "worker-mapping", "local-leak", "draw-both"}
+ASSUME ReachesDeferred \in BOOLEAN
 ASSUME \A i \in 1..Len(Kinds) : Kinds[i] \in HookKinds \cup {"local"}
 
 Ids == 1..Len(Kinds)
-Shared(i) == Kinds[i] # "local"
+\* The message that closes event i's card as failed at the turn's end, in
+\* place of its deferred completion.
+Closed(i) == Len(Kinds) + i
+MessageIds == Ids \cup {Closed(i) : i \in Ids}
+Shared(m) == m > Len(Kinds) \/ Kinds[m] # "local"
+\* The deferred completions the TUI never reaches, closed at the turn's end.
+Unreached == {i \in Ids : Kinds[i] = "deferred" /\ ~ReachesDeferred}
+
+\* `s` with the closing message of each event in `set`, in event order.
+RECURSIVE AppendClosed(_, _)
+AppendClosed(s, set) ==
+    IF set = {} THEN s
+    ELSE LET i == CHOOSE j \in set : \A k \in set : j <= k
+         IN AppendClosed(Append(s, Closed(i)), set \ {i})
 
 \* The messages a delivery sends for the turn's events up to `n`, in order.
 RECURSIVE MessagesUpTo(_)
@@ -86,10 +109,10 @@ vars == <<next, tuiQueue, socket, localQueue, tuiRead, joinerRead, drawn>>
 
 TypeOK ==
     /\ next \in 1..(Len(Kinds) + 1)
-    /\ tuiQueue \in Seq(Ids)
+    /\ tuiQueue \in Seq(MessageIds)
     /\ socket \in Seq(Ids)
     /\ localQueue \in Seq(Ids)
-    /\ tuiRead \in Seq(Ids)
+    /\ tuiRead \in Seq(MessageIds)
     /\ joinerRead \in Seq(Ids)
     /\ drawn \in [Ids -> Nat]
 
@@ -107,6 +130,13 @@ TuiGetsMessage(i) ==
     /\ Mode # "none"
     /\ Shared(i)
     /\ ~(Planted = "worker-mapping" /\ Kinds[i] = "exec")
+    /\ i \notin Unreached
+
+\* The TUI's queue after event `i`: at the turn's end, the cards whose
+\* deferred completion it never reached close as failed first.
+TuiQueueAfter(i) ==
+    LET closed == IF Mode # "none" /\ Kinds[i] = "finish" THEN AppendClosed(tuiQueue, Unreached) ELSE tuiQueue
+    IN IF TuiGetsMessage(i) THEN Append(closed, i) ELSE closed
 
 \* Whether the TUI draws event `i` from its worker events as the turn emits it.
 DrawsFromWorker(i) ==
@@ -118,7 +148,7 @@ DrawsFromWorker(i) ==
 Emit ==
     /\ next <= Len(Kinds)
     /\ LET i == next IN
-        /\ tuiQueue' = IF TuiGetsMessage(i) THEN Append(tuiQueue, i) ELSE tuiQueue
+        /\ tuiQueue' = TuiQueueAfter(i)
         /\ socket' = IF Shared(i) \/ Planted = "local-leak" THEN Append(socket, i) ELSE socket
         /\ localQueue' = IF Shared(i) THEN localQueue ELSE Append(localQueue, i)
         /\ drawn' = IF DrawsFromWorker(i) THEN [drawn EXCEPT ![i] = @ + 1] ELSE drawn
@@ -130,7 +160,7 @@ TuiReads ==
     /\ tuiQueue # <<>>
     /\ LET i == Head(tuiQueue) IN
         /\ tuiRead' = Append(tuiRead, i)
-        /\ drawn' = IF Mode = "protocol" THEN [drawn EXCEPT ![i] = @ + 1] ELSE drawn
+        /\ drawn' = IF Mode = "protocol" /\ i \in Ids THEN [drawn EXCEPT ![i] = @ + 1] ELSE drawn
     /\ tuiQueue' = Tail(tuiQueue)
     /\ UNCHANGED <<next, socket, localQueue, joinerRead>>
 
