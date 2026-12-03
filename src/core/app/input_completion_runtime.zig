@@ -179,14 +179,23 @@ pub fn CompletionRuntime(comptime App: type) type {
             return null;
         }
 
-        fn navigateSlashCompletion(app: *App, delta: i32, count: usize) void {
-            navigatePickerOptions(&app.input_runtime.picker.slash_completion_index, &app.input_runtime.picker.slash_completion_window_start, count, delta);
+        fn navigateSlashCompletion(app: *App, agent: *AppAgent, delta: i32, count: usize) !void {
+            const rows = try slashCompletionVisibleRows(app, agent, count);
+            list_window.advanceSelectionWithin(&app.input_runtime.picker.slash_completion_index, &app.input_runtime.picker.slash_completion_window_start, count, delta, rows);
         }
 
-        pub fn routeSlashCompletionMove(app: *App, agent: *AppAgent, delta: i32) bool {
+        /// The rows the footer shows slash completions in now, so the window
+        /// moves exactly as the drawn one does.
+        fn slashCompletionVisibleRows(app: *App, agent: *AppAgent, count: usize) !u16 {
+            const budget = try footerRowBudget(app, agent);
+            const prefix = command_specs.slashCompletionPrefix(app.slashRegistry(), app.input_runtime.edit_state.input.items) orelse "";
+            return picker_presentation.slashCompletionVisibleRows(prefix, count, app.shell.layout.rows, budget.input_extra, budget.banner_rows);
+        }
+
+        pub fn routeSlashCompletionMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             const count = visibleSlashCompletionCount(app, agent);
             if (count == 0) return false;
-            navigateSlashCompletion(app, delta, count);
+            try navigateSlashCompletion(app, agent, delta, count);
             return true;
         }
 
@@ -234,7 +243,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             const visible_slash_count = if (capped.input_extra == 0) visibleSlashCompletionCount(app, agent) else 0;
             if (visible_slash_count > 0) {
                 app.input_runtime.vertical_navigation.reset();
-                navigateSlashCompletion(app, picker_delta, visible_slash_count);
+                try navigateSlashCompletion(app, agent, picker_delta, visible_slash_count);
                 return;
             }
 
@@ -379,7 +388,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn routeVisiblePickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (try routeNonSlashPickerMove(app, agent, delta)) return true;
-            return routeSlashCompletionMove(app, agent, delta);
+            return try routeSlashCompletionMove(app, agent, delta);
         }
 
         fn routeNonSlashPickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {

@@ -3168,8 +3168,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("/help", 10_000);
       await waitForSelectedSlashLabel(session, "/help");
       const shrinkStage = await session.captureFullScrollback();
-      expect(shrinkStage).toContain("Commands 44 · type to filter");
-      expect(shrinkStage).toContain("1–4");
+      expect(shrinkStage).toMatch(/^commands\s*$/m);
+      expect(shrinkStage).toContain("↓ 41 more");
       writeFileSync(join(root, "scrollback-after-shrink.txt"), shrinkStage);
 
       await session.resizeWindow(120, 34, 250);
@@ -3181,7 +3181,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         10_000,
       );
       semanticMarkerRows(growStage, [beforeMarker]);
-      expect(growStage).toContain("1–6");
+      expect(growStage).toContain("↓ 39 more");
       writeFileSync(join(root, "scrollback-after-grow.txt"), growStage);
 
       await session.sendKeys("C-u");
