@@ -7237,6 +7237,30 @@ test "another client's initialize leaves a session's custom providers alone whil
     try std.testing.expect(!loop.failed.load(.seq_cst));
 }
 
+test "another client's initialize starts the catalog's first load under the catalog lock" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+    // A Gateway session, so its refresh reads no custom provider.
+    session.provider = .gateway;
+
+    var states: [8]server.ServerState = undefined;
+    var loop = ConnectLoop{ .fixture = &fixture, .states = &states };
+    const thread = try std.Thread.spawn(.{}, ConnectLoop.run, .{&loop});
+    while (loop.done.load(.seq_cst) < states.len and !loop.failed.load(.seq_cst)) {
+        // Each refresh is due, so each one adopts a new catalog under the catalog lock.
+        try server.refreshModelCatalogForOptions(&first, session);
+    }
+    thread.join();
+    defer loop.deinit();
+    try std.testing.expect(!loop.failed.load(.seq_cst));
+}
+
 test "a tool context sends its turn's own copy of the sign-in" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
