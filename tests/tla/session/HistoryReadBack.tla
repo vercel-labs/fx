@@ -50,16 +50,16 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS MaxTurns, MaxSteps, MaxCompactions, CompactOutside, IdleCompactAfterStop,
-          FailedRequests, StaleCloses, Design
+          FailedRequests, StaleCloses, Rewrites, Design
 
 Designs == {"current", "a", "a_restated", "b",
             "a_no_pre_cut", "a_log_number", "a_no_pending", "a_by_number",
-            "a_number_only", "a_pieces_only", "b_no_pre_cut"}
+            "a_number_only", "a_pieces_only", "a_one_turn", "b_no_pre_cut"}
 ASSUME Design \in Designs
-ASSUME {CompactOutside, IdleCompactAfterStop, FailedRequests, StaleCloses} \subseteq BOOLEAN
+ASSUME {CompactOutside, IdleCompactAfterStop, FailedRequests, StaleCloses, Rewrites} \subseteq BOOLEAN
 
 DesignA == Design \in {"a", "a_no_pre_cut", "a_log_number", "a_no_pending", "a_by_number",
-                       "a_number_only", "a_pieces_only"}
+                       "a_number_only", "a_pieces_only", "a_one_turn"}
 DesignB == Design \in {"b", "b_no_pre_cut"}
 (* A continuation's marker names the turn it continues, and the reader     *)
 (* joins only the held turn of that number. fx does not: with the wait     *)
@@ -70,7 +70,7 @@ ByNumber == Design \in {"a_by_number", "a_number_only"}
 (* compaction line, leave the stopped turn waiting, as fx's history keeps  *)
 (* it. The replay fix is the same for designs A and B.                     *)
 Deferred == Design \in {"a", "a_no_pre_cut", "a_log_number", "a_no_pending", "a_by_number",
-                        "b", "b_no_pre_cut"}
+                        "a_one_turn", "b", "b_no_pre_cut"}
 DeferPieces == Deferred \/ Design = "a_pieces_only"
 
 NoTrim == [keep |-> 0, cut |-> 0]
@@ -165,7 +165,26 @@ StartB(lg) ==
                      THEN [keep |-> r, cut |-> IF Design = "b" /\ p.keep = r THEN p.cut ELSE 0]
                      ELSE base
 
-FactsOf(lg, l) == {j \in (l + 1)..Len(lg) : lg[j].k = "givenup" /\ lg[j].t = lg[l].t}
+(* The log turn that ends continuation t: a turn that closed as          *)
+(* superseded with no start, followed by a turn that opens with the        *)
+(* marker, goes on in that turn, as a write that read back changed writes  *)
+(* it again (`Rewrite`) and as replay joins it (`Source.givenUpStart`).    *)
+NextStart(lg, i) ==
+  LET later == {j \in (i + 1)..Len(lg) : lg[j].k = "start"}
+  IN IF later = {} THEN 0 ELSE CHOOSE j \in later : \A x \in later : j <= x
+RECURSIVE Carried(_, _, _)
+Carried(lg, t, d) ==
+  LET ends == {i \in 1..Len(lg) : lg[i].k = "end" /\ lg[i].t = t /\ lg[i].how = "superseded"}
+      e == IF ends = {} THEN 0 ELSE CHOOSE i \in ends : TRUE
+      n == IF e = 0 THEN 0 ELSE NextStart(lg, e)
+  IN IF d = 0 \/ n = 0 \/ lg[n].cont = "none" \/ \E j \in 1..Len(lg) : lg[j].k = "givenup" /\ lg[j].t = t
+     THEN t ELSE Carried(lg, lg[n].t, d - 1)
+
+(* Planted defect a_one_turn: the read looks for the give-up only in the   *)
+(* compaction line's own log turn.                                         *)
+FactsOf(lg, l) ==
+  LET t == IF Design = "a_one_turn" THEN lg[l].t ELSE Carried(lg, lg[l].t, MaxTurns)
+  IN {j \in (l + 1)..Len(lg) : lg[j].k = "givenup" /\ lg[j].t = t}
 
 (* Where the reader starts the history after the summary. *)
 ReadStart(lg) ==
@@ -454,6 +473,25 @@ GiveUp ==
   /\ EndContinuation
   /\ UNCHANGED <<stale, pending, turns, steps, compactions>>
 
+(* A write that reads back changed, as a turn that decided its effort     *)
+(* again after a compaction inside it does (D106), closes the open         *)
+(* continuation's log turn as superseded and writes it again in full, as a *)
+(* copy with the next number (`streamedPrefix`). fx's history and the      *)
+(* continuation stay as they are.                                          *)
+Rewrite ==
+  /\ Rewrites
+  /\ ~Idle
+  /\ ~stale
+  /\ open.cont # "none"
+  /\ turns < MaxTurns
+  /\ LET n == turns + 1
+     IN /\ log' = log \o <<End(open.t, "superseded"), Start(n, "copy", IF ByNumber THEN from ELSE 0)>>
+                       \o [i \in 1..Len(view) |-> StepLine(n, view[i])]
+        /\ open' = [t |-> n, cont |-> "copy", num |-> n]
+        /\ turns' = n
+  /\ gaveUp' = NoGiveUp
+  /\ UNCHANGED <<live, view, taken, from, pre, cutChain, stale, pending, steps, compactions>>
+
 (* The write that closes the given-up continuation fails, as on a full     *)
 (* disk: the turn stays open and stale, and fx's history goes on without   *)
 (* it (D98).                                                               *)
@@ -493,6 +531,7 @@ Next ==
   \/ GiveUp
   \/ GiveUpStale
   \/ CloseStale
+  \/ Rewrite
 
 Spec == Init /\ [][Next]_vars
 

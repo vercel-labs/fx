@@ -5354,11 +5354,20 @@ const Source = struct {
         }
     }
 
-    /// The history start the give-up of `turn` wrote, when `turn` holds the
-    /// compaction line at `line` and fx gave it up (`Session.givenUpStart`);
-    /// null for a turn that ended any other way, or whose superseded item an
-    /// older fx wrote as `{}`.
+    /// The history start the give-up of the continuation that holds the
+    /// compaction line at `line`, in log turn `turn`, wrote
+    /// (`Session.givenUpStart`); null for a continuation that ended any other
+    /// way, or whose superseded item an older fx wrote as `{}`. A write that
+    /// read back changed closes the continuation's log turn as superseded and
+    /// writes it again as a copy that opens with the marker (D106), so the
+    /// read follows that copy to the turn that ends the continuation, as
+    /// `replay` joins it.
     fn givenUpStart(src: Source, sa: Allocator, line: sm.Cursor, turn: u64) !?HistoryStart {
+        var current = turn;
+        // `current` closed as superseded with no start; the next turn
+        // carries the continuation on only when it opens with the marker.
+        var closed_without_start = false;
+        var next_turn: ?u64 = null;
         var from: sm.From = .{ .at = line };
         while (true) {
             var page = try src.read(sa, from, replay_page_lines);
@@ -5366,16 +5375,29 @@ const Source = struct {
             for (page.entries) |entry| {
                 const body = entry.body orelse continue;
                 switch (body) {
-                    .item => |piece| if (piece.turn == turn and std.mem.eql(u8, piece.type, superseded_type)) {
+                    .item => |piece| {
+                        if (next_turn) |opened| if (piece.turn == opened) {
+                            if (!std.mem.eql(u8, piece.type, continued_type)) return null;
+                            current = opened;
+                            next_turn = null;
+                            closed_without_start = false;
+                            continue;
+                        };
+                        if (piece.turn != current or !std.mem.eql(u8, piece.type, superseded_type)) continue;
                         const data = try src.pieceData(sa, piece);
                         const start = json_decode.parseFromSliceLeaky(HistoryStart, sa, data, .{ .ignore_unknown_fields = true }) catch |err| {
-                            debug_trace.logf("session", "event=sessions_v2_given_up_start_unreadable session={s} turn={d} err={s}", .{ src.id, turn, @errorName(err) });
+                            debug_trace.logf("session", "event=sessions_v2_given_up_start_unreadable session={s} turn={d} err={s}", .{ src.id, current, @errorName(err) });
                             return null;
                         };
-                        return if (start.keep_from_turn != null) start else null;
+                        if (start.keep_from_turn != null) return start;
+                        closed_without_start = true;
                     },
-                    .turn_interrupted => |ended| if (ended.turn == turn) return null,
-                    .turn_committed => |ended| if (ended.turn == turn) return null,
+                    .turn_started => |opened| if (closed_without_start) {
+                        if (next_turn != null) return null;
+                        next_turn = opened.turn;
+                    },
+                    .turn_interrupted => |ended| if (ended.turn == current and !closed_without_start) return null,
+                    .turn_committed => |ended| if (ended.turn == current) return null,
                     else => {},
                 }
             }
@@ -11559,6 +11581,59 @@ test "a given-up continuation of a turn that crashed twice, or that a compaction
         try testing.expectEqualStrings(stopped_json, try historyJson(a, reread.history[1..2]));
         try testing.expectEqualDeep(cut_before_continuation, r.trim);
     }
+}
+
+test "a given-up continuation whose log turn a mismatch wrote again after its compaction reads back as fx's history kept it" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    var summary = "summary".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const steps = try stepsUpTo(a, 4);
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    // A compaction inside the turn's run takes its first two steps out of fx's view.
+    try s.appendProgress(user, .{ .tool_steps = steps[0..3] }, .{});
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 2 });
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    var restored = try c.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    var stopped = [_]types.HistoryTurn{restored.history[1]};
+    const cut_before_continuation = c.trim;
+    c.setContinuesYielded(&restored.history[1].interrupted.execution, 1);
+    try c.beginTurn();
+    try c.appendProgress(user, .{ .tool_steps = steps[2..4] }, .{});
+    try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 2 }, true, .{ .turns = 0, .tool_steps = 1 });
+    // The run's last call reads back changed, so the log turn is written
+    // again in full under a new number, after the compaction line.
+    const changed = try a.dupe(types.ToolExecutionStep, steps[2..4]);
+    const calls = try a.dupe(types.ToolCall, changed[1].tool_calls);
+    calls[0].arguments_json = "{\"path\":\"changed\"}";
+    changed[1].tool_calls = calls;
+    try c.appendProgress(user, .{ .tool_steps = changed }, .{});
+    c.endFailedContinuation();
+    try testing.expectEqualDeep(cut_before_continuation, c.trim);
+    const stopped_json = try historyJson(a, &stopped);
+    c.close();
+    try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, id, superseded_type));
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var reread = try r.restore(testing.allocator);
+    defer reread.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), reread.history.len);
+    try testing.expect(reread.history[0] == .compacted_summary);
+    try testing.expectEqualStrings(stopped_json, try historyJson(a, reread.history[1..2]));
+    try testing.expectEqualDeep(cut_before_continuation, r.trim);
 }
 
 test "a summary read while a stopped turn waits keeps its place, and a turn fx drops leaves the stopped turn to its continuation" {
