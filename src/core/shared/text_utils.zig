@@ -2460,12 +2460,13 @@ fn urlUserInfoEnd(url: []const u8, start: usize, end: usize) usize {
 /// or '#' in a password ends the authority before its '@'. Caller owns the
 /// result.
 pub fn redactUrlWithNoHost(alloc: std.mem.Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
-    const redacted = try redactUrlForDisplay(alloc, raw_url);
-    const start = if (urlAuthority(redacted)) |authority| authority.start else 0;
-    const user_info_end = urlUserInfoEnd(redacted, start, redacted.len);
-    if (user_info_end == start) return redacted;
-    defer alloc.free(redacted);
-    return std.mem.concat(alloc, u8, &.{ redacted[0..start], redacted_marker ++ "@", redacted[user_info_end..] });
+    const start = if (urlAuthority(raw_url)) |authority| authority.start else 0;
+    const user_info_end = urlUserInfoEnd(raw_url, start, raw_url.len);
+    if (user_info_end == start) return redactUrlForDisplay(alloc, raw_url);
+    // The user-info cut runs before the query redaction, so a query key cannot hide the '@' that ends a password.
+    const hidden = try std.mem.concat(alloc, u8, &.{ raw_url[0..start], redacted_marker ++ "@", raw_url[user_info_end..] });
+    defer alloc.free(hidden);
+    return redactUrlForDisplay(alloc, hidden);
 }
 
 /// Without a scheme, everything up to the last '@' before the first '?' or '#'
@@ -4254,6 +4255,20 @@ test "redactUrlWithNoHost hides a user name and password that hold a '/', '?', o
         const shown = try redactUrlWithNoHost(alloc, case.url);
         defer alloc.free(shown);
         try std.testing.expectEqualStrings(case.shown, shown);
+    }
+}
+
+test "redactUrlWithNoHost cuts a user name and password before a query key hides their '@'" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://user:pass?token=x@host/", .shown = "https://[redacted]@host/" },
+        .{ .url = "user:pass?sig=x@host/", .shown = "[redacted]@host/" },
+    };
+    for (cases) |case| {
+        const shown = try redactUrlWithNoHost(alloc, case.url);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expect(std.mem.find(u8, shown, "pass") == null);
     }
 }
 

@@ -920,7 +920,7 @@ pub fn gatewayBaseUrl() []const u8 {
         .accepted => |url| url,
         .unset => default_gateway_base_url,
         .refused => |refusal| {
-            debug_trace.logf("stream", "ignoring FX_GATEWAY_BASE_URL: {s}", .{@tagName(refusal)});
+            debug_trace.logf("stream", "ignoring {s}: {s}", .{ gateway_base_url.env_name, @tagName(refusal) });
             return default_gateway_base_url;
         },
     };

@@ -7,6 +7,7 @@ const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const slack = @import("slack.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
@@ -241,9 +242,12 @@ fn reuse(arena: Allocator, value: ?[]const u8, old: ?[]const u8) Allocator.Error
     return try arena.dupe(u8, v);
 }
 
-/// `url`'s scheme and authority, such as `https://mcp.slack.com`.
+/// `url`'s scheme and authority, such as `https://mcp.slack.com`. Text before a
+/// `://` that is not a URI scheme gives no cut, so `url` is returned whole.
 fn origin(url: []const u8) []const u8 {
-    const authority = (std.mem.find(u8, url, "://") orelse return url) + 3;
+    const scheme_end = std.mem.find(u8, url, "://") orelse return url;
+    if (!text_utils.isUriScheme(url[0..scheme_end])) return url;
+    const authority = scheme_end + "://".len;
     return url[0 .. std.mem.findScalarPos(u8, url, authority, '/') orelse url.len];
 }
 
@@ -559,6 +563,11 @@ test "oauth.scopes reach the sign-in space-separated, and without them the serve
     const r = try resolve(arena_state.allocator(), &configs, &inherited, "/Users/example/repo", "/Users/example");
     try testing.expectEqualStrings("custom.scope other.scope", r.engine[0].auth.scopes.?);
     try testing.expectEqual(@as(?[]const u8, null), r.engine[1].auth.scopes);
+}
+
+test "origin cuts the authority only after a URI scheme, and a non-scheme :// gives no cut" {
+    try testing.expectEqualStrings("https://mcp.slack.com", origin("https://mcp.slack.com/mcp"));
+    try testing.expectEqualStrings("user:SECRET://ss@example.com/v1", origin("user:SECRET://ss@example.com/v1"));
 }
 
 test "a variable a header can't carry holds its server back, named, and never reaches a request" {
