@@ -216,7 +216,7 @@ function sentOf(body: any, afterCut: boolean): Sent {
   const field = body.max_tokens !== undefined ? "max_tokens" : body.max_completion_tokens !== undefined ? "max_completion_tokens" : "none";
   const amount = body.max_tokens ?? body.max_completion_tokens;
   return {
-    effort: LEVELS.includes(body.reasoning_effort) ? body.reasoning_effort : "none",
+    effort: LEVELS.includes(body.reasoning_effort) ? body.reasoning_effort : "unset",
     body: { model: source("model"), temperature: source("temperature"), reasoning_effort: source("reasoning_effort") },
     limit: amount === undefined ? "none" : amount === 8192 ? "model" : amount === 32768 ? "raised" : "unknown",
     field,
@@ -339,7 +339,7 @@ async function requestPart(out: string): Promise<number> {
   const requests = sessions.reduce((sum, s) => sum + s.sent.length, 0);
   const rejected = sessions.filter((s) => s.loaded === "rejected").length;
   const noticed = sessions.filter((s) => s.notices > 0).length;
-  const efforts = sessions.filter((s) => s.sent.some((r) => r.effort !== "none")).length;
+  const efforts = sessions.filter((s) => s.sent.some((r) => r.effort !== "unset")).length;
   const notes = sessions.filter((s) => s.sent.some((r) => r.resend)).length;
   console.log(`request: ${sessions.length} sessions of ${binary} in ${seconds}s, ${requests} requests; ` +
     `${rejected} settings refused, ${efforts} sent a level, ${noticed} printed a notice, ${notes} sent a note after a cut`);

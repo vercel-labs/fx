@@ -1274,6 +1274,12 @@ pub fn Runtime(comptime App: type) type {
             // prompt when the turn started, so the turn context names what its
             // requests use. Null between turns.
             const turn_selection = agent.worker.activeTurnSelection();
+            // The level those requests run at for the turn's effort, read as
+            // the request reads the model's levels (`model_capabilities.effectiveEffort`).
+            var runs_at: types.ReasoningEffort = .auto;
+            if (turn_selection) |selection| {
+                runs_at = model_capabilities.effectiveEffort(app_callbacks.Bindings(App).agentAvailableModelCapabilities(@ptrCast(agent), model), selection.effort);
+            }
             try app.contextRegistry().appendDefaultTransient(.{
                 .workspace_root = workspace.root,
                 .host_workspace = if (host_workspace) |info| .{
@@ -1288,7 +1294,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagents = subagents,
                 .turn_selection = if (turn_selection) |*selection| .{
                     .provider = selection.provider.label(),
-                    .effort = selection.effort.label(),
+                    .effort = runs_at.label(),
                     .fast_mode = selection.fast_mode,
                     .ultrafast_mode = selection.ultrafast_mode,
                 } else null,
