@@ -8132,7 +8132,7 @@ const word_roles_lists = .{
     .{ "plain", plain_programs },
     .{ "shell", shell_programs },
     .{ "interpreter", interpreter_programs },
-    .{ "command_operator", command_operators },
+    .{ "command_operator", command_lex.control_operators },
     .{ "redirection", command_lex.redirection_operators },
 };
 
@@ -8279,10 +8279,6 @@ const interpreter_programs = [_][]const u8{
     "sh",      "bash", "zsh", "dash", "fish", "python",
     "python3", "node", "bun", "deno", "ruby", "perl",
     "php",     "tsx",
-};
-
-const command_operators = [_][]const u8{
-    ";", "(", ")", "{", "}", "|", "||", "&", "&&",
 };
 
 /// One step of a shell command as the short form shows it.
@@ -9158,7 +9154,7 @@ const ShortTextScan = struct {
                 }
                 continue;
             }
-            if (command_lex.is_whitespace(c) or std.mem.findScalar(u8, ";&|<>()", c) != null) break;
+            if (std.mem.findScalar(u8, word_delimiters, c) != null) break;
             try delimiter.append(self.scratch, c);
         }
         self.index = scan;
