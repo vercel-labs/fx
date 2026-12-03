@@ -6765,6 +6765,9 @@ test "a turn cancel stops a steered tty command while the terminal client is ful
         t.release(fillers[0..filled], 0);
         return error.SkipZigTest;
     };
+    // The release task borrows `t` and its fillers: a test that fails before
+    // the await leaves nothing running against them.
+    errdefer _ = releaser.await(io) catch {};
     try stopSteeringDetached(t.context(), 5);
     // The stops run in the background; a close's shutdown awaits them.
     t.runtime.shutdown();
