@@ -430,6 +430,10 @@ const ShellCommand = struct {
     /// of the next line is the one after the `$`, as in `$\<newline>(`. Its
     /// value says whether `$'` quotes there.
     pending_dollar: ?bool = null,
+    /// Set when a line ends in an unquoted `<` or `>` and a line
+    /// continuation, so a `(` that starts the next line opens a process
+    /// substitution, as bash reads `<\<newline>(`.
+    pending_angle: bool = false,
 
     /// What one byte does in the innermost open context.
     const Step = union(enum) {
@@ -449,8 +453,10 @@ const ShellCommand = struct {
     /// still open.
     fn continuesAfter(self: *ShellCommand, line: []const u8) bool {
         // Whether the byte before is a `<` or `>` that a command reads, so a
-        // `(` right after it opens a process substitution.
-        var after_angle = false;
+        // `(` right after it opens a process substitution. A line
+        // continuation carries it to the next line.
+        var after_angle = self.pending_angle;
+        self.pending_angle = false;
         var i: usize = 0;
         while (i < line.len) : (i += 1) {
             const byte = line[i];
@@ -459,7 +465,10 @@ const ShellCommand = struct {
             const innermost: ?Context = if (self.depth == 0) null else self.open[self.depth - 1];
             if (byte == '\\' and innermost != .single) {
                 // The removed newline joins the next line to this word.
-                if (i + 1 == line.len) return true;
+                if (i + 1 == line.len) {
+                    self.pending_angle = follows_angle;
+                    return true;
+                }
                 // An escaped byte after a `$`, as in `$\<newline>\(`, opens nothing.
                 self.pending_dollar = null;
                 i += 1;
@@ -1613,6 +1622,25 @@ test "a # after a subshell's ) starts a comment, and after a process substitutio
             "echo 2>(cat)#x 'a\nb'\n" ++
             "echo $(printf %s <(echo 1)#2)\n" ++
             "echo $(( 1 + 1 ))#2 'a\nb'\n" ++
+            "echo next\n",
+    );
+}
+
+test "a line continuation between a < or > and its ( keeps the process substitution" {
+    // bash reads `<\<newline>(` and `>\<newline>(` as `<(` and `>(`, also
+    // after two line continuations and inside `$(...)`, so the `#` after
+    // the `)` is part of the word: each `'a` opens a quote that the next
+    // line closes, and the `)` after `#2` closes its `$(...)`.
+    try expectPromptedCommands(
+        "$ echo b1 <\\\n(echo 1)#2 'a\nb'\n/dev/fd/63#2 a\nb\n" ++
+            "$ echo b2 >\\\n(cat >/dev/null)#2 'a\nb'\n/dev/fd/63#2 a\nb\n" ++
+            "$ echo b3 $(printf %s <\\\n(echo 1)#2)\n/dev/fd/63#2\n" ++
+            "$ echo b4 <\\\n\\\n(echo 1)#2 'a\nb'\n/dev/fd/63#2 a\nb\n" ++
+            "$ echo next\nnext\n",
+        "echo b1 <\\\n(echo 1)#2 'a\nb'\n" ++
+            "echo b2 >\\\n(cat >/dev/null)#2 'a\nb'\n" ++
+            "echo b3 $(printf %s <\\\n(echo 1)#2)\n" ++
+            "echo b4 <\\\n\\\n(echo 1)#2 'a\nb'\n" ++
             "echo next\n",
     );
 }
