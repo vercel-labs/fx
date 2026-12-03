@@ -294,9 +294,9 @@ def kept_prefixes(lines: list[str] | None) -> tuple[str, ...]:
 
 def shrink_pending(lines: list[str], moves: list[Move], files: Iterable[str]) -> list[str]:
     """`lines` without each moved folder's line and its ! lines, and without
-    each ! line that names part of a moved path, such as
-    !src/core/permissions/auto_classifier for a move of auto_classifier.zig,
-    once no file it keeps is left among `files`, the files after the move."""
+    each ! line that names the start of a moved path, such as a prefix that
+    keeps two files of one name stem, once no file it keeps is left among
+    `files`, the files after the move."""
     left = list(files)
     kept = []
     for line in lines:
