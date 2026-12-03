@@ -16,7 +16,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, tapTextStream } from "./eval-helpers";
@@ -1294,7 +1294,8 @@ const LATE_CALL_INDEX = 10;
 let nextPort = 18700 + Math.floor(Math.random() * 500);
 
 export async function runOne(arm: Arm, model: string, task: Task, trial: number, testKey: string, noSave = false): Promise<RunResult> {
-  const root = mkdtempSync(join(tmpdir(), `fx-schema-ab-${task.id}-`));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-schema-ab-${task.id}-`)));
   const { repo, home, trackerLog } = writeFixture(root);
   const port = nextPort++;
   task.setup?.(repo);

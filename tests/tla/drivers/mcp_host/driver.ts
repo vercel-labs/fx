@@ -12,9 +12,9 @@ export const BUN = process.execPath;
 
 export interface Fixture { base: string; home: string; workspace: string; control: string; serverLog: string; traceLog: string }
 
-export function fixture(root: string, name: string): Fixture {
+export function fixture(root: string, name: string, options?: { home?: string }): Fixture {
   const base = mkdtempSync(join(root, `${name}-`));
-  const home = join(base, "home");
+  const home = options?.home ?? join(base, "home");
   const workspace = join(base, "workspace");
   const control = join(base, "control");
   for (const dir of [join(home, ".fx"), workspace, control]) mkdirSync(dir, { recursive: true, mode: 0o700 });
