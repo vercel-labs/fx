@@ -94,12 +94,13 @@ const max_joined_command_bytes = 64 * 1024;
 /// it splits words, so `r\<newline>m` and `sudo \<newline>-u root rm` read
 /// as `rm` and `sudo -u root rm`. A pair stays in single quotes, in a
 /// comment, and after an escaping `\`. The joined command goes to `buffer`.
-/// `command` comes back as written when it has no pair, when it does not fit,
-/// or when it has a here-document or a `$'...'` quote, whose pairs the shells
-/// read differently.
+/// `command` comes back as written when it has no pair, when it does not
+/// fit, or when a `$`, a backquote, or a `<<` comes outside single quotes,
+/// even with a pair between its bytes: a substitution such as `"$(echo '"')"`
+/// nests quotes this scan does not follow, the shells read pairs in `$'...'`
+/// differently, and a here-document's body is no command.
 fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
     if (std.mem.find(u8, command, "\\\n") == null or command.len > buffer.len) return command;
-    if (std.mem.find(u8, command, "<<") != null or std.mem.find(u8, command, "$'") != null) return command;
 
     var len: usize = 0;
     var quote: enum { none, single, double } = .none;
@@ -123,9 +124,12 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
             len += 2;
             word_start = false;
             continue;
+        } else if (ch == '$' or ch == '`') {
+            return command;
         } else if (quote == .double) {
             if (ch == '"') quote = .none;
         } else {
+            if (ch == '<' and command_lex.byteAfterContinuations(command, i + 1) == '<') return command;
             in_comment = ch == '#' and word_start;
             if (ch == '\'') quote = .single;
             if (ch == '"') quote = .double;
@@ -233,7 +237,11 @@ fn warning_at_command_position(command: []const u8) ?DestructiveEffect {
     }
     const first = command_classification.next_token(command, cursor) orelse return null;
 
-    if (privileged_command_tail(command, first)) |tail| {
+    if (std.mem.eql(u8, first.text, "su")) {
+        if (su_command_tail(command, first.end)) |script| {
+            if (warning_in_su_script(script)) |risk| return risk;
+        }
+    } else if (privileged_command_tail(command, first)) |tail| {
         if (warning_at_command_position(tail)) |risk| return risk;
     }
 
@@ -258,10 +266,16 @@ fn privileged_command_tail(command: []const u8, first: command_classification.To
     if (std.mem.eql(u8, first.text, "sudo") or std.mem.eql(u8, first.text, "doas")) {
         return sudo_like_command_tail(command, first.end);
     }
-    if (std.mem.eql(u8, first.text, "su")) {
-        return su_command_tail(command, first.end);
-    }
     return null;
+}
+
+/// `su -c` hands its script to another shell, which removes the line
+/// continuations that the quotes kept, as `su -c 'r\<newline>m -rf x'` runs
+/// `rm`. Never inlined, so the join buffer stays out of the frames of
+/// `warning_at_command_position`, which calls itself once for each `sudo`.
+noinline fn warning_in_su_script(script: []const u8) ?DestructiveEffect {
+    var buffer: [max_joined_command_bytes]u8 = undefined;
+    return warning_at_command_position(joinLineContinuations(script, &buffer));
 }
 
 fn sudo_like_command_tail(command: []const u8, start: usize) ?[]const u8 {
@@ -1237,6 +1251,31 @@ test "a line continuation anywhere in a command with no quotes or comments leave
 fn expectSameNote(expected: ?[]const u8, actual: ?[]const u8) !void {
     const text = expected orelse return std.testing.expect(actual == null);
     try std.testing.expectEqualStrings(text, actual orelse return error.TestUnexpectedResult);
+}
+
+test "command notes read a command with a substitution, a $'...' quote, or a here-document as written" {
+    // A `$` or a `<<` stops the join, even with a pair between its bytes, so
+    // each comment ends at its newline and `rm` runs, as in sh, bash, and zsh.
+    for ([_][]const u8{
+        "CI=\"$(echo '\"')\" echo \"'\" # foo \\\nrm -rf /tmp/x",
+        "CI=\"${x:-\"'\"}\" echo \"'\" # foo \\\nrm -rf /tmp/x",
+        "CI=$\\\n'a\\'' echo \"'\" # foo \\\nrm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+        try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
+    }
+    // `<\<newline><` is `<<`, so `grep` is in the here-document and never runs.
+    for ([_][]const u8{ "cat <\\\n<E\necho \\\nE\ngr\\\nep foo bar", "cat <\\\n<E\n\\\nE\ngr\\\nep foo bar" }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+}
+
+test "command risk note joins the line continuations of an su -c script" {
+    // The quotes keep the pairs for su's shell, which removes them before it reads words.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c 'r\\\nm -rf /tmp/x'").?);
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c 'git \\\nreset --hard'").?);
+    try std.testing.expect(command_risk_note_for("su -c 'rm \\\n--help'") == null);
+    try std.testing.expect(command_risk_note_for("su -c 'rm \\\n'") == null);
 }
 
 test "command risk note sees a removal after a line continuation at the start of a command" {
