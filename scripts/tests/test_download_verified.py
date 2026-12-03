@@ -38,7 +38,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 case "$step" in
-  good) cp "$FAKE_CURL_DIR/payload" "$out" ;;
+  good) cp -- "$FAKE_CURL_DIR/payload" "$out" ;;
   bad) printf 'not the payload\\n' > "$out" ;;
   *) echo "curl: (22) The requested URL returned error: 503" >&2; exit 22 ;;
 esac
@@ -84,6 +84,35 @@ class DownloadVerifiedTests(unittest.TestCase):
         self.assertEqual(2, self.calls())
         self.assertIn(f"::warning::{URL}: attempt 1 failed", result.stdout)
         self.assertIn("downloaded on attempt 2", result.stdout)
+
+    def test_an_output_whose_name_starts_with_a_dash_is_a_path(self) -> None:
+        # sha256sum, rm and mv read a leading - as an option unless -- comes first.
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_CURL_DIR": str(self.tmp),
+            "DOWNLOAD_RETRY_DELAY_SECONDS": "0",
+        }
+        (self.tmp / "plan").write_text("bad\ngood\n")
+        for expected in ("downloaded on attempt 2", "already present with the pinned digest"):
+            result = subprocess.run(
+                ["bash", str(SCRIPT), URL, DIGEST, "-tool.deb"], cwd=self.tmp, env=env, capture_output=True, text=True
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertIn(expected, result.stdout)
+            self.assertEqual(PAYLOAD, (self.tmp / "-tool.deb").read_bytes())
+            self.assertFalse((self.tmp / "-tool.deb.partial").exists())
+        # The failure path removes its partial file too.
+        (self.tmp / "calls").unlink()
+        (self.tmp / "plan").write_text("bad\nbad\n")
+        result = subprocess.run(
+            ["bash", str(SCRIPT), URL, DIGEST, "-other.deb"],
+            cwd=self.tmp, env={**env, "DOWNLOAD_ATTEMPTS": "2"}, capture_output=True, text=True,
+        )
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"::error::{URL}: no verified download after 2 attempts", result.stdout)
+        self.assertFalse((self.tmp / "-other.deb").exists())
+        self.assertFalse((self.tmp / "-other.deb.partial").exists())
 
     def test_a_wrong_digest_is_retried_and_never_kept(self) -> None:
         result = self.run_script(["bad", "good"])

@@ -43,22 +43,30 @@ def records(output: str) -> list[tuple[str, str, str, str]]:
 COMMAND_START = r"(?:^|[;&|({!`]|\b(?:then|do|else|if|elif|while|until)\b)\s*"
 ASSIGNMENTS = r"((?:\w+=(?:'[^']*'|\"[^\"]*\"|[^\s;&|`()]*)\s+)*)"
 CD_COMMAND = re.compile(COMMAND_START + ASSIGNMENTS + r"(?:(?:builtin|command)\s+)?(?:cd|pushd)(?=[\s;&|)`]|$)(\s+--(?=\s))?")
-CLEARED_CDPATH = re.compile(r"(?:^|\s)CDPATH=(?:''|\"\")?(?=\s)")
-DIRNAME = re.compile(r"(?<![\w$-])dirname(?=\s)(?!\s+--\s)")
+CDPATH_ASSIGNMENT = re.compile(r"(?:^|\s)CDPATH=('[^']*'|\"[^\"]*\"|\S*)(?=\s)")
+PATH_NAME = re.compile(r"(?<![\w$-])(?:dirname|basename)(?=\s)(?!\s+--\s)")
+# source and . take no -- in POSIX sh, so a script sources by an absolute
+# folder or a literal path, never by a dirname that can start with -.
+SOURCE_COMMAND = re.compile(COMMAND_START + r"(?:source|\.)\s+(?:--\s|\"?\$\(dirname\b)")
 
 
 def shell_path_problems(line: str) -> list[str]:
-    """Names each cd that keeps CDPATH or has no --, and each dirname with no --."""
+    """Names each cd that keeps CDPATH or has no --, each dirname or basename
+    with no --, and each source or . of a dirname path or with --."""
     if line.lstrip().startswith("#"):
         return []
     problems = []
     for match in CD_COMMAND.finditer(line):
-        if not CLEARED_CDPATH.search(" " + match.group(1)):
+        # The last assignment wins, so it must be the one that clears CDPATH.
+        cdpath = CDPATH_ASSIGNMENT.findall(" " + match.group(1))
+        if not cdpath or cdpath[-1] not in ("", "''", '""'):
             problems.append("cd keeps CDPATH")
         if match.group(2) is None:
             problems.append("cd without --")
-    if DIRNAME.search(line):
-        problems.append("dirname without --")
+    if PATH_NAME.search(line):
+        problems.append("dirname or basename without --")
+    if SOURCE_COMMAND.search(line):
+        problems.append("source or . of a relative dirname, or with --")
     return problems
 
 
@@ -427,6 +435,11 @@ class ZigImportsTests(unittest.TestCase):
             '  cd -- "$x" || exit 1',
             'dir=$(dirname "$0")',
             'dir=`dirname $0`',
+            "CDPATH='' CDPATH=/tmp cd -- \"$x\"",
+            'name=$(basename "$x")',
+            'source "$(dirname -- "${BASH_SOURCE[0]}")/zig-imports.sh"',
+            '. "$(dirname -- "$0")/tlc.sh"',
+            '. -- "$here/../../lib/tlc.sh"',
         ):
             with self.subTest(line=line):
                 self.assertTrue(shell_path_problems(line))
@@ -438,6 +451,12 @@ class ZigImportsTests(unittest.TestCase):
             "# cd \"$x\"",
             "tr -cd '[:print:]'",
             'echo "$dirname" "$cdpath"',
+            "CDPATH=/tmp CDPATH='' cd -- \"$x\"",
+            'name=$(basename -- "$x")',
+            '. ../lib/tlc.sh',
+            'source scripts/zig-imports.sh',
+            '. "$here/../../lib/tlc.sh"',
+            "source \"$(CDPATH='' cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")\" && pwd)/zig-imports.sh\"",
         ):
             with self.subTest(line=line):
                 self.assertEqual([], shell_path_problems(line))
