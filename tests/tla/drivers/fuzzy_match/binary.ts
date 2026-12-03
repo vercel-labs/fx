@@ -21,7 +21,7 @@ export const MODEL_QUERIES = [
 ];
 
 // Global sources only: their matched labels are unambiguous
-// (`skillSourceShortLabel`, src/core/skills/skill_runtime.zig:1158). Six,
+// (`skillSourceShortLabel`, src/libfx/skills/skill_runtime.zig:1158). Six,
 // because the skills menu shows six rows at most.
 export const SKILLS = [
   { root: ".fx", label: "global .fx", dir: "fx-commit", name: "fx-commit", description: "Land work with a signed commit" },

@@ -2,7 +2,7 @@
 \* Trace wrapper for AuthFlow.tla (U09). tests/bun/bridge.ts generates TraceObs
 \* from the records of one remote (instance "remote").
 \*
-\* Mapping from the Zig core (src/mcp/core/auth.zig, Flow):
+\* Mapping from the Zig core (src/libfx/mcp/core/auth.zig, Flow):
 \*   - Each record is one action, named as in the model in snake_case, with
 \*     its parameters in the data. `discovered` with issuer 0 is a discovery
 \*     whose metadata failed a check; otherwise both checks passed.

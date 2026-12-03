@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* The project skill walk: which folders fx scans for workspace skill      *)
 (* roots, from the workspace up toward `/`                                 *)
-(* (src/core/skills/skill_runtime.zig appendWorkspaceRoots).              *)
+(* (src/libfx/skills/skill_runtime.zig appendWorkspaceRoots).              *)
 (*                                                                         *)
 (* The folders from the top of the chain (0, which stands for `/`) down to *)
 (* the workspace (depth) are numbered by depth. HOME is one of:            *)

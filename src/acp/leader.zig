@@ -9,6 +9,7 @@ const posix = std.posix;
 const builtin = @import("builtin");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const transport = @import("transport.zig");
+const frame_writer = @import("../protocol/libfx/writer.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 
@@ -83,7 +84,7 @@ pub const SessionList = struct {
 /// gives it, so this file stays free of server.zig.
 pub const ConnectionRunner = struct {
     context: ?*anyopaque,
-    run: *const fn (context: ?*anyopaque, reader: transport.Reader, writer: transport.Writer) void,
+    run: *const fn (context: ?*anyopaque, reader: transport.Reader, writer: frame_writer.Writer) void,
 };
 
 pub const Leader = struct {
@@ -225,7 +226,7 @@ pub const Leader = struct {
         defer self.finishConnection(stream);
         const fd = stream.socket.handle;
         var sink: Sink = .{ .fd = fd };
-        const writer = transport.Writer.initCallback(&sink, Sink.write);
+        const writer = frame_writer.Writer.initCallback(&sink, Sink.write);
         var source: SocketSource = .{ .stop_flag = &self.stop_flag, .fd = fd };
         const reader = transport.Reader.initCallback(&source, SocketSource.read);
         self.runner.run(self.runner.context, reader, writer);
@@ -409,7 +410,7 @@ const FakeRunner = struct {
     /// Set when the runner returns, so a test can see that the connection ended.
     done: std.atomic.Value(bool) = .init(false),
 
-    fn run(context: ?*anyopaque, reader: transport.Reader, writer: transport.Writer) void {
+    fn run(context: ?*anyopaque, reader: transport.Reader, writer: frame_writer.Writer) void {
         const self: *FakeRunner = @ptrCast(@alignCast(context.?));
         defer self.done.store(true, .release);
         var input = reader;
@@ -549,7 +550,7 @@ const FloodRunner = struct {
     first_failure: std.atomic.Value(bool) = .init(false),
     frames_after_failure: std.atomic.Value(usize) = .init(0),
 
-    fn run(context: ?*anyopaque, reader: transport.Reader, writer: transport.Writer) void {
+    fn run(context: ?*anyopaque, reader: transport.Reader, writer: frame_writer.Writer) void {
         const self: *FloodRunner = @ptrCast(@alignCast(context.?));
         var input = reader;
         var output = writer;

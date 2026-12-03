@@ -2,7 +2,7 @@
 \* Trace wrapper for Engine.tla (U12). tests/bun/bridge.ts generates TraceObs
 \* from the records of one server (one engine instance, named for the server).
 \*
-\* Mapping from the Zig core (src/mcp/core/engine.zig):
+\* Mapping from the Zig core (src/libfx/mcp/core/engine.zig):
 \*   - Records ask, need, cancel, drop, connect, up, down, backoff_over,
 \*     stable, idle, listed, answer, lose, and restart are the model's actions
 \*     for the one server. Calls are numbered from 1 in the order asked, and n
