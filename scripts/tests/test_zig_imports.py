@@ -494,6 +494,17 @@ class EveryBoundaryCheckReadsFieldsTests(unittest.TestCase):
                     self.assertIn(f'\n{folder}/{shown}:3:     std.debug.print("x", .{{}});\n', result.stderr)
                     self.assertFalse(any(ord(ch) < 0x20 and ch != "\n" or 0x7F <= ord(ch) < 0xA0 for ch in result.stderr))
 
+    def test_an_acting_check_reports_a_file_with_more_findings_than_an_argument_holds(self) -> None:
+        # The findings went to python3 as one argument, so a file with this
+        # many stopped the check with exit 126 and no finding.
+        acting = "var a: u8 = 0;\n" * 60_000
+        for name in ("continuation", "hooks", "recovery"):
+            folder, _ = BOUNDARY_CHECKS[name]
+            with self.subTest(name):
+                result = self.run_check(name, {f"{folder}/big.zig": acting})
+                self.assertEqual(1, result.returncode, result.stderr[-2000:])
+                self.assertIn(f"\n{folder}/big.zig:60000: var a: u8 = 0;\n", result.stderr)
+
     # Names an inner file may have that the checks' patterns once left out:
     # a digit, other punctuation, and a byte that is not UTF-8, as the
     # literal writes it, the name of the file, and the name shown.

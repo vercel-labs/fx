@@ -65,18 +65,19 @@ read_import() {
     IFS= read -r -d '' import_shown
 }
 
-# Prints each line of $2, which a scan of the file $1 found, after the name of
-# that file, as lines safe to print: the reader's display rule writes their
-# control bytes and the bytes that are not UTF-8 as \xNN.
+# Prints each line of its input, which a scan of the file $1 found, after the
+# name of that file, as lines safe to print: the reader's display rule writes
+# their control bytes and the bytes that are not UTF-8 as \xNN. The lines come
+# on stdin, which has no size limit, as an argument has.
 show_found() {
   python3 -B -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 from zig_imports import display
 name = display(sys.argv[2])
-for line in sys.argv[3].split("\n"):
-    print(f"{name}:{display(line)}")
-' "$(dirname "${BASH_SOURCE[0]}")" "$1" "$2"
+text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+sys.stdout.buffer.write("".join(f"{name}:{display(line)}\n" for line in text.split("\n")).encode("utf-8"))
+' "$(dirname "${BASH_SOURCE[0]}")" "$1"
 }
 
 # report prints its input to stderr with each line's control bytes and the

@@ -112,7 +112,7 @@ while IFS= read -r -d '' file; do
     }
   ' "$file")"
   if [[ -n "$found" ]]; then
-    acting+="$(show_found "$file" "$found")"$'\n'
+    acting+="$(printf '%s' "$found" | show_found "$file")"$'\n'
   fi
 done < <(git ls-files -z --cached --others --exclude-standard -- "$folder/*.zig")
 if [[ -n "$acting" ]]; then
