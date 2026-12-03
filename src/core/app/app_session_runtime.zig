@@ -13506,6 +13506,31 @@ test "session picker navigation clamps at both ends instead of wrapping" {
     try std.testing.expectEqual(@as(usize, 1), picker.selected);
 }
 
+test "a session picker move starts from the rows a short terminal draws" {
+    const alloc = std.testing.allocator;
+    var picker: SessionPicker = .{ .active = true, .load_state = .ready };
+    defer picker.deinit(alloc);
+    for ([_][]const u8{ "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9" }) |id| {
+        var summary = session_store.SessionSummary{
+            .id = try alloc.dupe(u8, id),
+            .created_at_ms = 0,
+            .updated_at_ms = 0,
+            .conversation_language = session_runtime.ConversationLanguage.literal("en"),
+            .history_len = 1,
+        };
+        defer summary.deinit(alloc);
+        try picker.appendSummary(alloc, &summary);
+    }
+
+    // Opened on the fifth session with six rows, the window starts at 0;
+    // three rows draw it from the third. Up stays inside the drawn rows.
+    picker.selected = 4;
+    picker.window_start = 0;
+    try std.testing.expect(picker.moveVisibleItems(-1, 3));
+    try std.testing.expectEqual(@as(usize, 3), picker.selected);
+    try std.testing.expectEqual(@as(usize, 2), picker.window_start);
+}
+
 test "session picker selects the first visible session from a loaded page" {
     try std.testing.expectEqual(
         @as(usize, 10),
