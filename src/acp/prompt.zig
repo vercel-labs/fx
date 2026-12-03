@@ -487,6 +487,13 @@ const AcpContext = struct {
         return self.captured_mcp_host != null;
     }
 
+    /// The permission mode the turn captured at its start, or else the session's
+    /// mode now, read under the lock `session/set_mode` writes it under. It takes
+    /// `subagent_authority_mutex`, so the caller holds no lock from it on.
+    fn permissionMode(self: *const AcpContext) PermissionMode {
+        return self.captured_permission_mode orelse server.liveSessionPermissionMode(self.host, self.session);
+    }
+
     /// The MCP host this turn's tools and approvals use.
     fn mcpHost(self: *const AcpContext) ?*mcp_host.Host {
         if (comptime host_target.is_wasm) return null;
@@ -1963,7 +1970,7 @@ pub fn runSubagentChild(
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
         .host = subagent_host,
-        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.captured_permission_mode orelse ctx.session.permission_mode),
+        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.permissionMode()),
         .provider_set = turn_settings.providerSet(state.host),
         .system_prompt = state.host.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .model_prompt_overlay = state.host.cfg.prompt_policy.modelPromptOverlay(admission.model),
@@ -2031,7 +2038,7 @@ fn initialDynamicTools(
     const session_mcp_host = if (ctx.host.cfg.allowsAcpMcp()) session.mcp_host else null;
     const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
         arena,
-        permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
+        permissions.mcpRules(ctx.permissionMode(), session.permission_rules),
         ctx.session.context_limits,
         .unrestricted,
         &session.turn.cancel_flag,
