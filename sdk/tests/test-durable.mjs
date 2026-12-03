@@ -10,6 +10,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { handoffEntries } from "../durable.js";
 import { fileURLToPath } from "node:url";
 import { createFxAgent, createFxEngine, memory } from "../node.js";
 import { createFxEngine as createWasmEngine } from "../fx-sdk.js";
@@ -623,6 +624,24 @@ const queuedDurability = async () => {
   dirs.push(dir);
   return (await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000 })).durability;
 };
+
+test("handoffEntries hands the worker the sender's read and its own appended entries, or nothing", () => {
+  const read = [{ cursor: 1, entry: { k: "prompt" } }, { cursor: 2, entry: { k: "claim" } }];
+  const appended = [
+    { cursor: 3, entry: { k: "input", text: "a" } },
+    { cursor: 4, entry: { k: "input", text: "b" } },
+  ];
+  assert.deepEqual(handoffEntries(read, 2, appended), [
+    ...read,
+    { cursor: 3, entry: { k: "input", text: "a" } },
+    { cursor: 4, entry: { k: "input", text: "b" } },
+  ]);
+  assert.notEqual(handoffEntries(read, 2, appended)[2].entry, appended[0].entry, "an appended entry is handed over as its stored JSON");
+  assert.equal(handoffEntries(read, 2, []), null, "nothing appended, nothing to hand off");
+  assert.equal(handoffEntries(read, 3, appended), null, "an entry landed after the read, so the view is missing it");
+  assert.equal(handoffEntries(read, 2, [appended[1]]), null, "the first appended entry must take the slot after the read");
+  assert.equal(handoffEntries(read, Number.NaN, appended), null, "a read position that is not an integer");
+});
 
 test("a queued prompt's worker takes the sender's read of the log, and each turn sees its own prompt once", async () => {
   const agent = createFxAgent(agentOptions(await queuedDurability()));
