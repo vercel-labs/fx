@@ -1,5 +1,5 @@
 const std = @import("std");
-const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
+const permission_auto_classifier = @import("../host/permissions/auto_classifier.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");

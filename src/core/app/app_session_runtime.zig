@@ -1,18 +1,18 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
-const agent_runtime = @import("../agent/agent_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
+const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const input_restore_test_controls = @import("input_restore_test_controls.zig");
-const question_answer = @import("../agent/question_answer.zig");
+const question_answer = @import("../../libfx/lib.zig").question_answer;
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
-const tool_admission = @import("../agent/runtime/tool_admission.zig");
-const tool_presentation = @import("../agent/runtime/tool_presentation.zig");
-const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
+const tool_admission = @import("../../libfx/lib.zig").agent_tool_admission;
+const tool_presentation = @import("../../libfx/lib.zig").agent_tool_presentation;
+const runtime_execution_memory = @import("../../libfx/lib.zig").agent_execution_memory;
 const debug_trace = @import("../shared/debug_trace.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -32,44 +32,44 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const session_runtime = @import("../session/session.zig");
-const session_catalog = @import("../session/session_catalog.zig");
-const session_codec = @import("../session/session_codec.zig");
-const continuation = @import("../continuation/continuation.zig");
-const js_host_session_store = @import("../session/js_host_session_store.zig");
-const session_child_store = @import("../session/session_child_store.zig");
-const result_store = @import("../session/result_store.zig");
-const command_replay_store = @import("../session/command_replay_store.zig");
-const command_output_content = @import("../tooling/command_output_content.zig");
-const tooling_presentation = @import("../tooling/tool_presentation.zig");
-const tool_args = @import("../tooling/tool_args.zig");
-const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-const toolbox = @import("../tooling/toolbox.zig");
-const captured_command = @import("../tooling/captured_command.zig");
-const tool_result_errors = @import("../tooling/tool_result_errors.zig");
-const session_display_metadata = @import("../session/session_display_metadata.zig");
-const session_title_generation = @import("../session/session_title_generation.zig");
-const session_adapter = @import("../session/session_adapter.zig");
+const session_runtime = @import("../../libfx/lib.zig").session;
+const session_catalog = @import("../../libfx/lib.zig").session_catalog;
+const session_codec = @import("../../libfx/lib.zig").session_codec;
+const continuation = @import("../../libfx/continuation/continuation.zig");
+const js_host_session_store = @import("../../libfx/lib.zig").js_host_session_store;
+const session_child_store = @import("../../libfx/lib.zig").session_child_store;
+const result_store = @import("../../libfx/lib.zig").result_store;
+const command_replay_store = @import("../../libfx/lib.zig").command_replay_store;
+const command_output_content = @import("../../libfx/lib.zig").command_output_content;
+const tooling_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_args = @import("../../libfx/lib.zig").tool_args;
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+const toolbox = @import("../../libfx/lib.zig").toolbox;
+const captured_command = @import("../../libfx/lib.zig").captured_command;
+const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
+const session_display_metadata = @import("../../libfx/lib.zig").session_display_metadata;
+const session_title_generation = @import("../../libfx/lib.zig").session_title_generation;
+const session_adapter = @import("../../libfx/lib.zig").session_adapter;
 const turn_capture = @import("../workspace/turn_capture.zig");
-const session_store = @import("../session/session_store.zig");
-const session_catalog_cache = @import("../session/session_catalog_cache.zig");
-const session_summary_codec = @import("../session/session_summary_codec.zig");
-const subagent_tool_host = @import("../subagent/tool_host.zig");
-const subagent_child_state = @import("../subagent/child_state.zig");
-const subagent_reports = @import("../subagent/reports.zig");
+const session_store = @import("../../libfx/lib.zig").session_store;
+const session_catalog_cache = @import("../../libfx/lib.zig").session_catalog_cache;
+const session_summary_codec = @import("../../libfx/lib.zig").session_summary_codec;
+const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
+const subagent_child_state = @import("../../libfx/lib.zig").subagent_child_state;
+const subagent_reports = @import("../../libfx/lib.zig").subagent_reports;
 const agent_frame = @import("../shared/agent_frame.zig");
 const recovery_prompt = @import("../shared/recovery_prompt.zig");
-const subagent_authority = @import("../subagent/authority.zig");
-const tool_set_contract = @import("../tooling/tool_set.zig");
+const subagent_authority = @import("../../libfx/lib.zig").subagent_authority;
+const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
 const builtin_tools = @import("../../builtins/tools.zig");
 const types = @import("../shared/types.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const history_range = @import("../shared/history_range.zig");
-const permissions = @import("../permissions/permissions.zig");
-const session_permission_state = @import("../permissions/session_permission_state.zig");
-const mcp_access = @import("../mcp/access_policy.zig");
-const operation_control = @import("../mcp/operation_control.zig");
+const permissions = @import("../../libfx/lib.zig").permissions;
+const session_permission_state = @import("../../libfx/lib.zig").session_permission_state;
+const mcp_access = @import("../../libfx/lib.zig").mcp_access_policy;
+const operation_control = @import("../../libfx/lib.zig").mcp_operation_control;
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const resume_projection = @import("../../ui/transcript/resume_projection.zig");
@@ -79,7 +79,7 @@ const ui_input = @import("../../ui/input/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const update_notes = @import("../upgrade/update_notes.zig");
 const update_target = @import("../upgrade/update_target.zig");
-const session_persistence = @import("../session/session_persistence.zig");
+const session_persistence = @import("../../libfx/lib.zig").session_persistence;
 const BackgroundSessionPolicy = session_persistence.BackgroundSessionPolicy;
 const LiveSessionWait = session_persistence.LiveSessionWait;
 pub const SessionPickerScope = session_persistence.SessionPickerScope;
@@ -14111,7 +14111,7 @@ const TitleGenerationFakeApp = struct {
         self.alloc.free(self.workspace_root);
     }
 
-    pub fn agentStreamProvider(self: *TitleGenerationFakeApp) @import("../agent/stream_provider.zig").Provider {
+    pub fn agentStreamProvider(self: *TitleGenerationFakeApp) @import("../../libfx/lib.zig").stream_provider.Provider {
         return .{ .context = self, .stream_fn = titleStream };
     }
 
@@ -14119,7 +14119,7 @@ const TitleGenerationFakeApp = struct {
         return "test/title-model";
     }
 
-    fn titleStream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+    fn titleStream(raw: ?*anyopaque, _: Allocator, request: @import("../../libfx/lib.zig").stream_provider.ModelRequest) anyerror!@import("../../libfx/lib.zig").stream_provider.Result {
         const self: *TitleGenerationFakeApp = @ptrCast(@alignCast(raw.?));
         try std.testing.expectEqualStrings("test/title-model", request.model);
         try std.testing.expectEqual(@as(usize, 1), request.messages.len);

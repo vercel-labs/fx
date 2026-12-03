@@ -25,7 +25,7 @@ const session_layout = @import("session_layout.zig");
 const session_child_store = @import("session_child_store.zig");
 const relationship_index_codec = @import("session_relationship_index_codec.zig");
 const result_store = @import("result_store.zig");
-const session_permission_state = @import("../permissions/session_permission_state.zig");
+const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
 const child_state = @import("../subagent/child_state.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -332,6 +332,18 @@ pub fn rememberedId(alloc: Allocator, home: []const u8, workspace: []const u8) !
             return error.RememberedSessionUnavailable;
         },
     };
+}
+
+/// Whether v1's listing shows the root `id`, as `listRoots` does: a root, or a folder whose kind
+/// cannot be told, which it lists as one. It reads only: nothing converts and nothing is written.
+pub fn listsRoot(alloc: Allocator, home: []const u8, id: []const u8) bool {
+    var store = session_store.Store.initReadOnlyFromHome(alloc, home, "/") catch return false;
+    defer store.deinit(alloc);
+    const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
+        error.OutOfMemory => return false,
+        else => return true,
+    };
+    return kind == .root;
 }
 
 /// v1's read-only detail of the root `id`, for `fx session {id}` (D61), or

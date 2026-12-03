@@ -2,7 +2,8 @@
 (***************************************************************************)
 (* Session state, status, and list changes in the sh.fx extension to ACP: *)
 (* the "Session status and list changes" section of                        *)
-(* src/protocol/spec/sh-fx.md, which hasn't landed in src/acp/ yet.        *)
+(* src/protocol/spec/sh-fx.md, which fx acp follows. Hints = FALSE is fx  *)
+(* with the state and status rules and before the list hints.             *)
 (*                                                                         *)
 (* fx writes messages to each connection in order; the client reads them  *)
 (* later (Deliver). A message is a session's state, an update of a turn,  *)
@@ -19,18 +20,24 @@
 (*  - session/list answers at once, even during a turn.                   *)
 (*  - After a session in a folder is saved for the first time, saves a    *)
 (*    turn, gets a title, or is deleted, fx sends a hint to every         *)
-(*    connection that listed that folder or every folder.                 *)
+(*    connection that listed that folder or every folder, in the step    *)
+(*    that writes the session index, so the hint comes after the write.   *)
+(*  - session/status reads the state fx reported last (rep), which fx     *)
+(*    sets in the step that changes the state, before the state update    *)
+(*    goes out, so status never says running after idle went out.         *)
 (*                                                                         *)
-(* Today (Rules = FALSE): fx sends no state and no hint, and session/status *)
-(* is an unknown method, which gets -32601, or -32600 while the session it *)
-(* names runs a turn. session/list answers during a turn: since fx acp     *)
+(* Today (Rules = FALSE): fx before these rules sent no state and no     *)
+(* hint, and session/status was an unknown method, which got -32601, or   *)
+(* -32600 while the session it names ran a turn. session/list answers     *)
+(* during a turn either way: since fx acp                                  *)
 (* holds many sessions (AcpSessions.tla), a turn holds up only requests    *)
 (* for its own session. Before, list got -32600 while any turn ran.        *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
-    Rules,          \* TRUE: the sh.fx rules; FALSE: fx's ACP path today
+    Rules,          \* TRUE: the sh.fx rules; FALSE: fx's ACP path before them
+    Hints,          \* with Rules, whether fx sends list hints: FALSE is fx with the state rules only
     Conns,          \* the client connections
     Sessions,       \* the sessions
     FolderOf,       \* [Sessions -> folder]
@@ -57,10 +64,12 @@ VARIABLES
     hinted,     \* [Conns -> SUBSET Folders]: hints read since the client last listed the folder
     refused,    \* the last session/list got -32600
     badOrder,   \* an update was read while the client's view said the session wasn't running
+    due,        \* [Folders -> {"none", "late"}]: an index write a planted bug left until after its hint
+    rep,        \* [Sessions -> States]: the state session/status reads
     turns, changes
 
 vars == <<exists, open, st, owner, saved, deleted, ver, chan, view, subs, seen,
-          hinted, refused, badOrder, turns, changes>>
+          hinted, refused, badOrder, due, rep, turns, changes>>
 
 Held(s) == \E c \in Conns : s \in open[c]
 Covers(c, f) == f \in subs[c] \/ All \in subs[c]
@@ -74,7 +83,7 @@ UpdateMsg(s) == [kind |-> "update", s |-> s, state |-> "none", stop |-> "none", 
 \* a hint for its folder when the list changed too.
 Out(c, s, state, stop, listChanged) ==
     LET stateOut == IF Rules /\ state # "none" /\ s \in open[c] THEN <<StateMsg(s, state, stop)>> ELSE <<>>
-        hintOut == IF Rules /\ listChanged /\ Covers(c, FolderOf[s]) THEN <<HintMsg(FolderOf[s])>> ELSE <<>>
+        hintOut == IF Rules /\ Hints /\ listChanged /\ Covers(c, FolderOf[s]) THEN <<HintMsg(FolderOf[s])>> ELSE <<>>
     IN stateOut \o hintOut
 
 Write(s, state, stop, listChanged) ==
@@ -97,6 +106,8 @@ Init ==
     /\ hinted = [c \in Conns |-> {}]
     /\ refused = FALSE
     /\ badOrder = FALSE
+    /\ due = [f \in Folders |-> "none"]
+    /\ rep = [s \in Sessions |-> "idle"]
     /\ turns = 0
     /\ changes = 0
 
@@ -108,7 +119,7 @@ Open(c, s) ==
     /\ exists' = [exists EXCEPT ![s] = TRUE]
     /\ open' = [open EXCEPT ![c] = @ \cup {s}]
     /\ chan' = [chan EXCEPT ![c] = IF Rules THEN Append(@, StateMsg(s, st[s], "none")) ELSE @]
-    /\ UNCHANGED <<st, owner, saved, deleted, ver, view, subs, seen, hinted, refused, badOrder, turns, changes>>
+    /\ UNCHANGED <<st, owner, saved, deleted, ver, view, subs, seen, hinted, refused, badOrder, due, rep, turns, changes>>
 
 \* session/close: the session closes on this connection only. Its response
 \* comes after every message fx wrote for the session before it, so the
@@ -119,7 +130,7 @@ Close(c, s) ==
     /\ open' = [open EXCEPT ![c] = @ \ {s}]
     /\ view' = [view EXCEPT ![c][s] = "none"]
     /\ UNCHANGED <<exists, st, owner, saved, deleted, ver, chan, subs, seen, hinted,
-                   refused, badOrder, turns, changes>>
+                   refused, badOrder, due, rep, turns, changes>>
 
 \* session/prompt on an idle session starts a turn. fx writes the turn's start
 \* to disk before it asks the model, so the first prompt also saves the
@@ -127,13 +138,14 @@ Close(c, s) ==
 Prompt(c, s) ==
     /\ s \in open[c] /\ st[s] = "idle" /\ turns < MaxTurns
     /\ st' = [st EXCEPT ![s] = "running"]
+    /\ rep' = [rep EXCEPT ![s] = "running"]
     /\ owner' = [owner EXCEPT ![s] = c]
     /\ turns' = turns + 1
     /\ saved' = [saved EXCEPT ![s] = TRUE]
     /\ IF saved[s] THEN UNCHANGED ver ELSE Bump(s)
     /\ Write(s, "running", "none", ~saved[s])
     /\ UNCHANGED <<exists, open, deleted, view, subs, seen, hinted,
-                   refused, badOrder, changes>>
+                   refused, badOrder, due, changes>>
 
 \* An update of the running turn, such as a message chunk, to every
 \* connection that has the session open.
@@ -141,31 +153,35 @@ Content(s) ==
     /\ st[s] = "running"
     /\ chan' = [c \in Conns |-> IF s \in open[c] THEN Append(chan[c], UpdateMsg(s)) ELSE chan[c]]
     /\ UNCHANGED <<exists, open, st, owner, saved, deleted, ver, view, subs, seen, hinted,
-                   refused, badOrder, turns, changes>>
+                   refused, badOrder, due, rep, turns, changes>>
 
 \* The turn waits for a permission answer, and goes on after it.
 Block(s) ==
     /\ AllowApproval /\ st[s] = "running"
     /\ st' = [st EXCEPT ![s] = "requires_action"]
+    /\ rep' = [rep EXCEPT ![s] = "requires_action"]
     /\ Write(s, "requires_action", "none", FALSE)
     /\ UNCHANGED <<exists, open, owner, saved, deleted, ver, view, subs, seen, hinted,
-                   refused, badOrder, turns, changes>>
+                   refused, badOrder, due, turns, changes>>
 
 Unblock(s) ==
     /\ st[s] = "requires_action"
     /\ st' = [st EXCEPT ![s] = "running"]
+    /\ rep' = [rep EXCEPT ![s] = "running"]
     /\ Write(s, "running", "none", FALSE)
     /\ UNCHANGED <<exists, open, owner, saved, deleted, ver, view, subs, seen, hinted,
-                   refused, badOrder, turns, changes>>
+                   refused, badOrder, due, turns, changes>>
 
-\* The turn ends and is saved, which changes its folder's list.
+\* The turn ends and is saved, which changes its folder's list. The state that
+\* session/status reads turns idle in this step, before idle goes out.
 EndTurn(s, stop) ==
     /\ st[s] # "idle"
     /\ stop = "end_turn" => st[s] = "running"
     /\ st' = [st EXCEPT ![s] = "idle"]
+    /\ rep' = [rep EXCEPT ![s] = "idle"]
     /\ owner' = [owner EXCEPT ![s] = "none"]
     /\ saved' = [saved EXCEPT ![s] = TRUE]
-    /\ Bump(s)
+    /\ Bump(s) /\ UNCHANGED due \* the index write, in the step that sends the hint
     /\ Write(s, "idle", stop, TRUE)
     /\ UNCHANGED <<exists, open, deleted, view, subs, seen, hinted, refused, badOrder, turns, changes>>
 
@@ -176,7 +192,7 @@ Retitle(s) ==
     /\ Bump(s)
     /\ Write(s, "none", "none", TRUE)
     /\ UNCHANGED <<exists, open, st, owner, saved, deleted, view, subs, seen, hinted,
-                   refused, badOrder, turns>>
+                   refused, badOrder, due, rep, turns>>
 
 \* session/delete of a saved session that no connection has open.
 Delete(s) ==
@@ -185,7 +201,25 @@ Delete(s) ==
     /\ changes' = changes + 1
     /\ Bump(s)
     /\ Write(s, "none", "none", TRUE)
-    /\ UNCHANGED <<exists, open, st, owner, saved, view, subs, seen, hinted, refused, badOrder, turns>>
+    /\ UNCHANGED <<exists, open, st, owner, saved, view, subs, seen, hinted, refused, badOrder, due, rep, turns>>
+
+\* The index write that a planted bug left until after its hint. Under the
+\* rules nothing is left late, so this step is never enabled.
+IndexWrite(f) ==
+    /\ due[f] = "late"
+    /\ ver' = [ver EXCEPT ![f] = @ + 1]
+    /\ due' = [due EXCEPT ![f] = "none"]
+    /\ UNCHANGED <<exists, open, st, owner, saved, deleted, chan, view, subs, seen, hinted,
+                   refused, badOrder, rep, turns, changes>>
+
+\* The state session/status reads catches up with the session's state. Under
+\* the rules it never lags, so this step is never enabled; a planted bug that
+\* sets it after the state update goes out uses it.
+CatchUp(s) ==
+    /\ rep[s] # st[s]
+    /\ rep' = [rep EXCEPT ![s] = st[s]]
+    /\ UNCHANGED <<exists, open, st, owner, saved, deleted, ver, chan, view, subs, seen, hinted,
+                   refused, badOrder, due, turns, changes>>
 
 \* session/list of one folder, or of every folder. The client then holds the
 \* current version of each folder it read.
@@ -202,13 +236,13 @@ List(c, f) ==
             /\ seen' = [seen EXCEPT ![c] = [g \in Folders |-> IF f = All \/ f = g THEN ver[g] ELSE @[g]]]
             /\ hinted' = [hinted EXCEPT ![c] = IF f = All THEN {} ELSE @ \ {f}]
             /\ refused' = FALSE
-    /\ UNCHANGED <<exists, open, st, owner, saved, deleted, ver, chan, view, badOrder, turns, changes>>
+    /\ UNCHANGED <<exists, open, st, owner, saved, deleted, ver, chan, view, badOrder, due, rep, turns, changes>>
 
 \* fx knows session s: it was created, is not deleted, and is saved or held.
 Known(s) == exists[s] /\ ~deleted[s] /\ (saved[s] \/ Held(s))
 \* The status and state that session/status reports for a known session.
 StatusOf(s) == IF Held(s) THEN "open" ELSE "saved"
-StateOf(s) == IF Held(s) THEN st[s] ELSE "none"
+StateOf(s) == IF Held(s) THEN rep[s] ELSE "none"
 
 \* What session/status should answer for session s.
 Truth(s) ==
@@ -231,11 +265,12 @@ Deliver(c) ==
        /\ badOrder' = (badOrder \/ (m.kind = "update" /\ m.s \in open[c]
                                     /\ view[c][m.s] \notin {"running", "requires_action"}))
     /\ UNCHANGED <<exists, open, st, owner, saved, deleted, ver, subs, seen, refused,
-                   turns, changes>>
+                   due, rep, turns, changes>>
 
 Next ==
     \/ \E c \in Conns, s \in Sessions : Open(c, s) \/ Close(c, s) \/ Prompt(c, s)
-    \/ \E s \in Sessions : Content(s) \/ Block(s) \/ Unblock(s) \/ Retitle(s) \/ Delete(s)
+    \/ \E s \in Sessions : Content(s) \/ Block(s) \/ Unblock(s) \/ Retitle(s) \/ Delete(s) \/ CatchUp(s)
+    \/ \E f \in Folders : IndexWrite(f)
     \/ \E s \in Sessions, stop \in {"end_turn", "cancelled"} : EndTurn(s, stop)
     \/ \E c \in Conns, f \in Folders \cup {All} : List(c, f)
     \/ \E c \in Conns : Deliver(c)
@@ -249,6 +284,8 @@ TypeOK ==
     /\ st \in [Sessions -> States]
     /\ \A c \in Conns : open[c] \subseteq Sessions
     /\ \A c \in Conns, s \in Sessions : view[c][s] \in States \cup {"none"}
+    /\ due \in [Folders -> {"none", "late"}]
+    /\ rep \in [Sessions -> States]
 
 PendingState(c, s) == \E i \in 1..Len(chan[c]) : chan[c][i].kind = "state" /\ chan[c][i].s = s
 PendingHint(c, f) == \E i \in 1..Len(chan[c]) : chan[c][i].kind = "hint" /\ chan[c][i].f = f
@@ -283,6 +320,6 @@ StatusTruthful ==
     \A c \in Conns, s \in Sessions :
         LET a == Answer(c, s) IN
         IF Known(s)
-        THEN a.kind = "ok" /\ a.status = StatusOf(s) /\ a.state = StateOf(s)
+        THEN a.kind = "ok" /\ a.status = StatusOf(s) /\ a.state = (IF Held(s) THEN st[s] ELSE "none")
         ELSE a.kind = "unknown"
 =============================================================================

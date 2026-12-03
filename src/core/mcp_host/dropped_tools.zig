@@ -17,7 +17,7 @@
 
 const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
-const tools_feature = @import("../mcp/features/tools.zig");
+const tools_feature = @import("../../libfx/mcp/mcp.zig").features_tools;
 
 const Allocator = std.mem.Allocator;
 const tools = mcp.tools;

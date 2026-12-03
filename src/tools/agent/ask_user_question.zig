@@ -7,8 +7,8 @@ const core_types = @import("../../core/shared/types.zig");
 const subagent_model_contract = @import("../../core/subagent/model_contract.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_args = @import("../../core/tooling/tool_args.zig");
-const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
+const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
 
 const Allocator = std.mem.Allocator;
 

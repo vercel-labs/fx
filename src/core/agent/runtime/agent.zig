@@ -6,8 +6,8 @@ const session_codec = @import("../../session/session_codec.zig");
 const runtime_prompt_context = @import("prompt_context.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const text_utils = @import("../../shared/text_utils.zig");
-const toolbox = @import("../../tooling/toolbox.zig");
-const compactor = @import("../../compactor/compactor.zig");
+const toolbox = @import("../../tooling/tooling.zig").toolbox;
+const compactor = @import("../../../libfx/compactor/compactor.zig");
 const io_mod = @import("../../shared/io.zig");
 
 const Allocator = std.mem.Allocator;

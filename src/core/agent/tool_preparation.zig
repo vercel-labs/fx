@@ -2,11 +2,11 @@ const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const io_mod = @import("../shared/io.zig");
-const permissions = @import("../permissions/permissions.zig");
+const permissions = @import("../../libfx/permissions/permissions.zig");
 const types = @import("../shared/types.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
-const tool_admission = @import("../tooling/tool_admission.zig");
-const tool_dispatch = @import("../tooling/tool_dispatch.zig");
+const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
+const tool_admission = @import("../../host/tools/tool_admission.zig");
+const tool_dispatch = @import("../tooling/tooling.zig").tool_dispatch;
 const workspace_access = @import("../workspace/workspace_access.zig");
 
 const Allocator = std.mem.Allocator;

@@ -1,17 +1,18 @@
 const std = @import("std");
-const toolbox = @import("../tooling/toolbox.zig");
+const toolbox = @import("../../libfx/lib.zig").toolbox;
 const command_specs = @import("../slash_commands/command_specs.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
-const command_admission = @import("../permissions/command_admission.zig");
-const agent_runtime = @import("../agent/agent_runtime.zig");
-const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
-const agent_stream_provider = @import("../agent/stream_provider.zig");
+const command_admission = @import("../../libfx/lib.zig").command_admission;
+const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
+const libfx = @import("../../libfx/lib.zig");
+const runtime_user_hooks = @import("../../libfx/lib.zig").user_hooks;
+const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
 const startup_state = @import("../config/startup_state.zig");
 const shared_theme = @import("../shared/theme.zig");
 const ui_render = @import("../../ui/render.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
-const skill_loading = @import("../skills/skill_loading.zig");
+const skill_loading = @import("../../libfx/lib.zig").skill_loading;
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const command_auth = @import("../auth/command_auth.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -31,18 +32,18 @@ const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const diff_mod = @import("../output/diff.zig");
-const file_mutation = @import("../tooling/file_mutation.zig");
+const file_mutation = @import("../../host/tools/file_mutation.zig");
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const http_pool = @import("../shared/http_pool.zig");
 const gateway_client = @import("../../gateway/client.zig");
 const image_attachments = @import("../images/image_attachments.zig");
-const hooks = @import("../hooks/hooks.zig");
+const hooks = @import("../../libfx/hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
-const session_title_generation = @import("../session/session_title_generation.zig");
-const compactor = @import("../compactor/compactor.zig");
+const session_title_generation = @import("../../libfx/lib.zig").session_title_generation;
+const compactor = @import("../../libfx/lib.zig").compactor;
 const config_runtime = @import("../config/config_runtime.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const cli_config = @import("cli_config.zig");
@@ -56,38 +57,38 @@ const token_pass_check = @import("../gateway/token_pass_check.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../slash_commands/cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
-const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
-const mcp_elicitation = @import("../mcp/elicitation.zig");
-const mcp_access_policy = @import("../mcp/access_policy.zig");
+const mcp_elicitation_interaction = @import("../../libfx/lib.zig").mcp_elicitation_interaction;
+const mcp_elicitation = @import("../../libfx/lib.zig").mcp_elicitation;
+const mcp_access_policy = @import("../../libfx/lib.zig").mcp_access_policy;
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
+const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
 const mode_registry = @import("../modes/mode_registry.zig");
-const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
+const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
-const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
-const permission_gate = @import("../permissions/permission_gate.zig");
-const permission_request = @import("../permissions/permission_request.zig");
-const permissions = @import("../permissions/permissions.zig");
-const recovery_policy = @import("../recovery/recovery.zig");
-const session_runtime = @import("../session/session.zig");
-const command_replay_store = @import("../session/command_replay_store.zig");
-const session_codec = @import("../session/session_codec.zig");
-const session_store = @import("../session/session_store.zig");
-const session_adapter = @import("../session/session_adapter.zig");
+const auto_classifier_context = @import("../../host/permissions/auto_classifier_context.zig");
+const permission_gate = @import("../../libfx/lib.zig").permission_gate;
+const permission_request = @import("../../libfx/lib.zig").permission_request;
+const permissions = @import("../../libfx/lib.zig").permissions;
+const recovery_policy = @import("../../libfx/recovery/recovery.zig");
+const session_runtime = @import("../../libfx/lib.zig").session;
+const command_replay_store = @import("../../libfx/lib.zig").command_replay_store;
+const session_codec = @import("../../libfx/lib.zig").session_codec;
+const session_store = @import("../../libfx/lib.zig").session_store;
+const session_adapter = @import("../../libfx/lib.zig").session_adapter;
 const turn_capture = @import("../workspace/turn_capture.zig");
-const session_child_store = @import("../session/session_child_store.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
-const subagent_agent_adapter = @import("../subagent/agent_adapter.zig");
-const subagent_authority = @import("../subagent/authority.zig");
-const subagent_domain = @import("../subagent/domain.zig");
-const subagent_execution = @import("../subagent/execution.zig");
-const subagent_tool_host = @import("../subagent/tool_host.zig");
-const subagent_reports = @import("../subagent/reports.zig");
-const subagent_child_state = @import("../subagent/child_state.zig");
-const subagent_model_contract = @import("../subagent/model_contract.zig");
-const subagent_usage = @import("../subagent/usage_ledger.zig");
+const session_child_store = @import("../../libfx/lib.zig").session_child_store;
+const skill_contract = @import("../../libfx/lib.zig").skill_contract;
+const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
+const subagent_agent_adapter = @import("../../libfx/lib.zig").subagent_agent_adapter;
+const subagent_authority = @import("../../libfx/lib.zig").subagent_authority;
+const subagent_domain = @import("../../libfx/lib.zig").subagent_domain;
+const subagent_execution = @import("../../libfx/lib.zig").subagent_execution;
+const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
+const subagent_reports = @import("../../libfx/lib.zig").subagent_reports;
+const subagent_child_state = @import("../../libfx/lib.zig").subagent_child_state;
+const subagent_model_contract = @import("../../libfx/lib.zig").subagent_model_contract;
+const subagent_usage = @import("../../libfx/lib.zig").subagent_usage_ledger;
 const text_utils = @import("../shared/text_utils.zig");
 const test_builtin_gateway = if (std_builtin.is_test)
     @import("../../builtins/gateway.zig")
@@ -95,25 +96,25 @@ else
     struct {};
 const builtin_tools = @import("../../builtins/tools.zig");
 const shell_projection = @import("../../builtins/shell_projection.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
-const tool_projection_mod = @import("../tooling/tool_projection.zig");
-const tool_admission = @import("../tooling/tool_admission.zig");
-const tool_args = @import("../tooling/tool_args.zig");
-const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-const command_output_content = @import("../tooling/command_output_content.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
-const tool_presentation = @import("../tooling/tool_presentation.zig");
-const tool_result_errors = @import("../tooling/tool_result_errors.zig");
-const tool_runtime = @import("../tooling/tool_runtime.zig");
+const model_tool_schema = @import("../../libfx/lib.zig").model_tool_schema;
+const tool_projection_mod = @import("../../libfx/lib.zig").tool_projection;
+const tool_admission = @import("../../host/tools/tool_admission.zig");
+const tool_args = @import("../../libfx/lib.zig").tool_args;
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+const command_output_content = @import("../../libfx/lib.zig").command_output_content;
+const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
+const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
+const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
-const tool_set_contract = @import("../tooling/tool_set.zig");
-const tool_specs = @import("../tooling/tool_specs.zig");
-const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
-const web_search_runtime = @import("../tooling/web_search_runtime.zig");
+const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
+const tool_specs = @import("../../libfx/lib.zig").tool_specs;
+const web_fetch_runtime = @import("../../libfx/lib.zig").web_fetch_runtime;
+const web_search_runtime = @import("../../libfx/lib.zig").web_search_runtime;
 const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const ask_presentation = @import("../../ui/ask_presentation.zig");
 const url_opener = @import("../hosts/url_opener.zig");
 
@@ -842,7 +843,7 @@ const AskContext = struct {
     context_enabled: bool = true,
     /// The ask's MCP servers; null when none are configured.
     mcp_host: ?*mcp_host.Host = null,
-    mcp_elicitation_capabilities: @import("../mcp/elicitation.zig").Capabilities = .{},
+    mcp_elicitation_capabilities: @import("../../libfx/lib.zig").mcp_elicitation.Capabilities = .{},
     failed: bool = false,
     /// Set when a write of the answer to stdout failed, or found its reader
     /// gone, as `head` leaves it. The stream drops the write's error, so the
@@ -1310,6 +1311,7 @@ const AskContext = struct {
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
+                .catalog_failure_fn = modelCatalogFailure,
             },
             .model_override_resolver = .{
                 .context = @ptrCast(self),
@@ -1562,7 +1564,7 @@ fn askElicitationCapabilities(
     output_mode: OutputMode,
     stdin_is_tty: bool,
     stderr_is_tty: bool,
-) @import("../mcp/elicitation.zig").Capabilities {
+) @import("../../libfx/lib.zig").mcp_elicitation.Capabilities {
     if (!output_mode.isTerminal() or !stdin_is_tty or !stderr_is_tty) return .{};
     return .{ .form = true, .url = true };
 }
@@ -2683,17 +2685,15 @@ fn takeToolCallRecords(ctx: *AskContext, alloc: Allocator) ![]ToolCallRecord {
 }
 
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
+    return libfx.socket.build(askSocketCore(ctx), askSocketConfig(ctx), askSocketOptions(ctx));
+}
+
+fn askSocketCore(ctx: *AskContext) libfx.socket.Core {
+    const captures_workspace = ctx.workspaceCaptureContext() != null;
     return .{
         .ctx = @ptrCast(ctx),
-        .agent_stream_provider = ctx.agentStreamProvider(),
-        .render_assistant_text = ctx.output_mode.isTerminal(),
-        .tool_registry = ctx.toolRegistry(),
-        .context_registry = ctx.deps.context_registry,
-        .context_enabled = ctx.context_enabled,
-        .image_folder_rules = true,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
-        .release_agent_terminal_lease = releaseAgentTerminalLease,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
@@ -2703,34 +2703,57 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
-        .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
-        .resolve_command_placement = resolveCommandPlacement,
-        .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolActionCompleted,
-        .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .append_turn_piece = if (ctx.v2 != null) appendTurnPiece else null,
-        .save_recovery_record = if (ctx.v2 != null) saveRecoveryRecord else null,
-        .session_log_turns = ctx.v2 != null,
-        .save_route_recovery_status = if (ctx.v2 != null) saveRouteRecoveryStatus else null,
-        .record_usage = if (ctx.v2 != null) recordUsage else null,
-        .save_prompt_images = if (ctx.v2 != null) savePromptImages else null,
-        .start_workspace_capture = if (ctx.workspaceCaptureContext() != null) startWorkspaceCapture else null,
-        .reach_workspace = if (ctx.workspaceCaptureContext() != null) reachWorkspace else null,
-        .propagate_grant = propagateGrant,
         .emit_event = emitEvent,
-        .begin_route_recovery_request = beginRouteRecoveryRequest,
         .refresh_gateway_credential = refreshGatewayCredential,
+        .format_tool_execution_error = formatToolExecutionError,
+        .propagate_grant = propagateGrant,
+        .start_workspace_capture = if (captures_workspace) startWorkspaceCapture else null,
+        .reach_workspace = if (captures_workspace) reachWorkspace else null,
         .available_model_capabilities = availableModelCapabilities,
         .resolve_model_capabilities = resolveModelCapabilities,
-        .model_catalog_failure = modelCatalogFailure,
-        .format_tool_execution_error = formatToolExecutionError,
-        .record_tool_call_rejected = recordToolCallRejected,
-        .record_tool_call_failed = recordToolCallFailed,
+    };
+}
+
+fn askSocketConfig(ctx: *AskContext) libfx.socket.SocketConfig {
+    return .{
+        .agent_stream_provider = ctx.agentStreamProvider(),
+        .tool_registry = ctx.toolRegistry(),
+        .context_registry = ctx.deps.context_registry,
+        .context_enabled = ctx.context_enabled,
+    };
+}
+
+fn askSocketOptions(ctx: *AskContext) libfx.socket.HostOptions {
+    const saves = ctx.v2 != null;
+    return .{
+        .store = if (saves) .{ .session_log = .{
+            .append_turn_piece = appendTurnPiece,
+            .save_recovery_record = saveRecoveryRecord,
+            .record_usage = recordUsage,
+            .save_prompt_images = savePromptImages,
+        } } else .none,
+        .images_by_path = true,
+        .catalog_failure = modelCatalogFailure,
+        .route_recovery_status = if (saves) saveRouteRecoveryStatus else null,
+        .terminals = releaseAgentTerminalLease,
+        .reports = .{
+            .record_tool_call_rejected = recordToolCallRejected,
+            .record_tool_call_failed = recordToolCallFailed,
+            .begin_route_recovery_request = beginRouteRecoveryRequest,
+        },
+        .presentation = .{
+            .render_assistant_text = ctx.output_mode.isTerminal(),
+            .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
+            .resolve_command_placement = resolveCommandPlacement,
+            .describe_tool_action = describeToolAction,
+            .describe_tool_action_completed = describeToolActionCompleted,
+            .describe_tool_action_denied = describeToolActionDenied,
+        },
     };
 }
 
@@ -3844,7 +3867,7 @@ fn pushWorkerEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             ctx.final_source.clearRetainingCapacity();
             if (finished.terminal_outcome == .completed) switch (finished.turn) {
                 .assistant => |turn| {
-                    const presentation = @import("../agent/runtime/assistant_stream.zig");
+                    const presentation = @import("../../libfx/lib.zig").assistant_stream;
                     const text = finished.presentation_text orelse turn.assistant;
                     const normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, text);
                     defer ctx.alloc.free(normalized);
@@ -6294,7 +6317,7 @@ test "fx ask deps validate malformed registered calls" {
 
 test "CLI prompt projection configures web search then blocks native execution" {
     const alloc = std.testing.allocator;
-    const web_search_contract = @import("../tooling/web_search_contract.zig");
+    const web_search_contract = @import("../../libfx/lib.zig").web_search_contract;
     const ProviderState = struct {
         calls: usize = 0,
     };
@@ -11148,6 +11171,128 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
     defer reopened.close();
     const interrupted = (try reopened.interruptedRequest()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualSlices(u8, &rec2, &(interrupted.record orelse return error.TestUnexpectedResult));
+}
+
+/// `fx ask`'s socket as `agentRuntimeDeps` built it by hand before the shared
+/// builder. L15 changes no field of it.
+fn handBuiltAskSocket(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
+    return .{
+        .ctx = @ptrCast(ctx),
+        .agent_stream_provider = ctx.agentStreamProvider(),
+        .render_assistant_text = ctx.output_mode.isTerminal(),
+        .tool_registry = ctx.toolRegistry(),
+        .context_registry = ctx.deps.context_registry,
+        .context_enabled = ctx.context_enabled,
+        .image_folder_rules = true,
+        .finalize_turn = finalizeTurn,
+        .take_steering_boundary = takeSteeringBoundary,
+        .release_agent_terminal_lease = releaseAgentTerminalLease,
+        .append_runtime_context = appendRuntimeContext,
+        .append_static_context = appendStaticContext,
+        .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
+        .snapshot_mcp_definition = snapshotMcpDefinition,
+        .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
+        .check_tool_availability = checkToolAvailability,
+        .request_tool_permission = requestToolPermissionOutcomeWithRequest,
+        .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
+        .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
+        .resolve_command_placement = resolveCommandPlacement,
+        .describe_tool_action = describeToolAction,
+        .describe_tool_action_completed = describeToolActionCompleted,
+        .describe_tool_action_denied = describeToolActionDenied,
+        .permission_target_for_call = permissionTargetForCall,
+        .execute_tool_call = executeToolCallAuthorized,
+        .publish_committed_file_handoff = publishCommittedFileHandoff,
+        .propagate_history_turn = propagateHistoryTurn,
+        .commit_context_compaction = .{ .commit = commitContextCompaction },
+        .append_turn_piece = if (ctx.v2 != null) appendTurnPiece else null,
+        .save_recovery_record = if (ctx.v2 != null) saveRecoveryRecord else null,
+        .session_log_turns = ctx.v2 != null,
+        .save_route_recovery_status = if (ctx.v2 != null) saveRouteRecoveryStatus else null,
+        .record_usage = if (ctx.v2 != null) recordUsage else null,
+        .save_prompt_images = if (ctx.v2 != null) savePromptImages else null,
+        .start_workspace_capture = if (ctx.workspaceCaptureContext() != null) startWorkspaceCapture else null,
+        .reach_workspace = if (ctx.workspaceCaptureContext() != null) reachWorkspace else null,
+        .propagate_grant = propagateGrant,
+        .emit_event = emitEvent,
+        .begin_route_recovery_request = beginRouteRecoveryRequest,
+        .refresh_gateway_credential = refreshGatewayCredential,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+        .model_catalog_failure = modelCatalogFailure,
+        .format_tool_execution_error = formatToolExecutionError,
+        .record_tool_call_rejected = recordToolCallRejected,
+        .record_tool_call_failed = recordToolCallFailed,
+    };
+}
+
+/// Fails when `fx ask`'s socket, or the shared builder's from `fx ask`'s
+/// parts, differs from the hand-built one.
+fn expectAskSocketIsBuilders(ctx: *AskContext) !void {
+    try libfx.socket.expectSameSocket(handBuiltAskSocket(ctx), agentRuntimeDeps(ctx));
+    try libfx.socket.expectSameSocket(
+        handBuiltAskSocket(ctx),
+        libfx.socket.build(askSocketCore(ctx), askSocketConfig(ctx), askSocketOptions(ctx)),
+    );
+}
+
+test "fx ask's socket is the shared builder's, field for field, for text and JSON output, with and without a v2 session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), workspace);
+    defer ctx.deinit();
+
+    ctx.output_mode = .terminal;
+    try expectAskSocketIsBuilders(&ctx);
+    const text_socket = agentRuntimeDeps(&ctx);
+    ctx.output_mode = .json;
+    try expectAskSocketIsBuilders(&ctx);
+    // The comparison sees the output mode.
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(text_socket, agentRuntimeDeps(&ctx)));
+    const without_session = agentRuntimeDeps(&ctx);
+
+    // `ctx.deinit` frees the store, after the session closes below.
+    ctx.v2_store = try session_adapter.Store.open(alloc, home);
+    var permission_state = try ctx.session.snapshotPermissionState(alloc);
+    defer permission_state.deinit(alloc);
+    const v2 = try session_adapter.Session.create(alloc, &ctx.v2_store.?, workspace, .ask, .{
+        .preferences = .{ .provider = .gateway, .model = @constCast("model"), .effort = .auto, .fast_mode = false, .ultrafast_mode = false },
+        .language = ctx.session.languageSnapshot(),
+        .permission_state = permission_state,
+    });
+    defer v2.close();
+    ctx.v2 = v2;
+    defer ctx.v2 = null;
+
+    try expectAskSocketIsBuilders(&ctx);
+    ctx.output_mode = .terminal;
+    try expectAskSocketIsBuilders(&ctx);
+    // The comparison sees the session log.
+    ctx.output_mode = .json;
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_session, agentRuntimeDeps(&ctx)));
+    const without_capture = agentRuntimeDeps(&ctx);
+
+    // A run that captures the workspace for its session.
+    ctx.workspace_capture = true;
+    try std.testing.expect(ctx.workspaceCaptureContext() != null);
+    try expectAskSocketIsBuilders(&ctx);
+    ctx.output_mode = .terminal;
+    try expectAskSocketIsBuilders(&ctx);
+    ctx.output_mode = .json;
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_capture, agentRuntimeDeps(&ctx)));
 }
 
 const RefusedStderr = struct {

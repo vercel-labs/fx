@@ -9,9 +9,9 @@ const std = @import("std");
 const monitor = @import("../../core/monitor/monitor.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_args = @import("../../core/tooling/tool_args.zig");
-const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
-const result_commit = @import("../../core/tooling/result_commit.zig");
+const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
+const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
+const result_commit = @import("../../core/tooling/tooling.zig").result_commit;
 const shell_impl = @import("../shell/shell.zig");
 
 const Allocator = std.mem.Allocator;
@@ -455,7 +455,7 @@ test "the session id comes from a running shell result" {
 test "a quiet stop releases its own hold and leaves the caller's sink empty" {
     if (comptime @import("builtin").target.os.tag == .wasi) return;
     const managed_execution = @import("../../core/execution/managed_execution.zig");
-    const command_admission = @import("../../core/permissions/command_admission.zig");
+    const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
     const alloc = std.testing.allocator;
     var runtime = managed_execution.Runtime.init(alloc);
     defer runtime.deinit();

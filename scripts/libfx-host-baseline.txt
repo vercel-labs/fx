@@ -1,0 +1,4 @@
+# The host's direct imports of libfx engine files, one line per import (plan row L16).
+# scripts/check_libfx_boundary.py fails on an import missing here and on a line here that
+# matches no import, so this list only shrinks. Regenerate it with:
+#   python3 -m scripts.check_libfx_boundary --write-host-baseline

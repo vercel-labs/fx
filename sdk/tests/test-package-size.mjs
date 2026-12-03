@@ -107,7 +107,7 @@ function zigLibDirectory() {
 // addon's TLS client gets from Zig's standard library.
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const leftOutOfLibfx = [
-  { text: "Mcp-Session-Id", source: resolve(repoRoot, "src/mcp/protocol/http_headers.zig") },
+  { text: "Mcp-Session-Id", source: resolve(repoRoot, "src/libfx/mcp/protocol/http_headers.zig") },
   { text: "c hs traffic", source: join(zigLibDirectory(), "std/crypto/tls/Client.zig") },
 ];
 for (const { text, source } of leftOutOfLibfx) {
@@ -119,7 +119,7 @@ const nativeFeatureTexts = [
   { text: "the login shell could not start", source: "src/core/terminal/shell_snapshot.zig" },
   { text: "UnsupportedTerminalSchema", source: "src/core/terminal/store.zig" },
   { text: "Runtime context: your subagents. Each keeps its own conversation until you close it.", source: "src/core/subagent/tool_host.zig" },
-  { text: "Skills provide task instructions. Use named skills and clearly matching skills before substantive work.", source: "src/core/skills/skill_runtime.zig" },
+  { text: "Skills provide task instructions. Use named skills and clearly matching skills before substantive work.", source: "src/libfx/skills/skill_runtime.zig" },
   { text: "UnsupportedIndex", source: "src/core/workspace/capture_store.zig" },
   { text: "fx did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.", source: "src/core/execution/command_runner.zig" },
   { text: "--decorate=short", source: "src/core/shell_command/command_effect.zig" },

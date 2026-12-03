@@ -16,13 +16,13 @@ const host = @import("../hosts/host.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
+const skill_runtime = @import("../../libfx/skills/skills.zig").skill_runtime;
 const shared_theme = @import("../shared/theme.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const notification_sound = @import("../notifications/sound.zig");
-const tool_result_limits = @import("../tooling/tool_result_limits.zig");
-const compactor = @import("../compactor/compactor.zig");
+const tool_result_limits = @import("../tooling/tooling.zig").tool_result_limits;
+const compactor = @import("../../libfx/compactor/compactor.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;

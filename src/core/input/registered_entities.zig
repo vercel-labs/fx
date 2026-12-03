@@ -5,7 +5,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const paste_blocks = @import("pasted_blocks.zig");
 const editor_state = @import("editor_state.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
+const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
 
 const Allocator = std.mem.Allocator;
 

@@ -7,11 +7,11 @@ const app_agent_runtime = @import("app_agent_runtime.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
-const permissions = @import("../permissions/permissions.zig");
+const permissions = @import("../../libfx/lib.zig").permissions;
 const render_request = @import("../../ui/render_request.zig");
-const session_commands = @import("../session/session_commands.zig");
+const session_commands = @import("session_commands.zig");
 const types = @import("../shared/types.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 
 pub const State = struct {
     authority_mutex: std.Io.Mutex = .init,

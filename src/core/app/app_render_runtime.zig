@@ -8,7 +8,7 @@ const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const terminal_ui_projection = @import("../terminal/ui_projection.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -22,9 +22,9 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const permission_request = @import("../permissions/permission_request.zig");
-const subagent_execution = @import("../subagent/execution.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
+const permission_request = @import("../../libfx/lib.zig").permission_request;
+const subagent_execution = @import("../../libfx/lib.zig").subagent_execution;
+const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
 const types = @import("../shared/types.zig");
 const file_index = @import("../workspace/file_index.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
@@ -34,7 +34,7 @@ const event_loop = @import("../../ui/event_loop.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const surface_invalidation = @import("../../ui/footer/surface_invalidation.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
-const approval_prompt = @import("../permissions/approval_prompt.zig");
+const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
@@ -43,7 +43,7 @@ const ui_input = @import("../../ui/input/runtime.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const approval_screen = @import("../../ui/approval_screen.zig");
 const full_transcript_screen = @import("../../ui/full_transcript_screen.zig");
-const session_child_store = @import("../session/session_child_store.zig");
+const session_child_store = @import("../../libfx/lib.zig").session_child_store;
 const render_engine = @import("../../ui/render_engine.zig");
 const build_checkpoint = @import("../../ui/render_engine/build_checkpoint.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
@@ -4569,8 +4569,8 @@ const CoordinatorTestWorker = struct {
     pub fn snapshotSteeringPresentation(
         self: *const @This(),
         alloc: std.mem.Allocator,
-    ) !@import("../agent/worker_runtime.zig").SteeringPresentationSnapshot {
-        var snapshot: @import("../agent/worker_runtime.zig").SteeringPresentationSnapshot = .{};
+    ) !@import("../../libfx/lib.zig").worker_runtime.SteeringPresentationSnapshot {
+        var snapshot: @import("../../libfx/lib.zig").worker_runtime.SteeringPresentationSnapshot = .{};
         errdefer snapshot.deinit(alloc);
         if (self.steering_messages.len == 0) return snapshot;
         snapshot.messages = try alloc.alloc([]u8, self.steering_messages.len);
@@ -4593,7 +4593,7 @@ const CoordinatorTestWorker = struct {
         self: *@This(),
         _: u64,
         response: permission_request.OwnedPermissionResponse,
-    ) @import("../agent/worker_runtime.zig").PermissionSubmissionResult {
+    ) @import("../../libfx/lib.zig").worker_runtime.PermissionSubmissionResult {
         var owned = response;
         defer owned.deinit();
         self.submitted_permission = owned.decision;
@@ -7055,7 +7055,7 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
     var file = try tmp.dir.createFile(std.testing.io, "resume-twenty-inline.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var summaries: [25]@import("../session/session_store.zig").SessionSummary = undefined;
+    var summaries: [25]@import("../../libfx/lib.zig").session_store.SessionSummary = undefined;
     for (&summaries) |*summary| {
         summary.* = .{
             .id = @constCast("session-id"),
@@ -7196,7 +7196,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
         .{ .name = "six", .description = "", .path = "/skills/six/SKILL.md", .source = .global_fx },
         .{ .name = "seven", .description = "", .path = "/skills/seven/SKILL.md", .source = .global_fx },
     };
-    var summaries: [25]@import("../session/session_store.zig").SessionSummary = undefined;
+    var summaries: [25]@import("../../libfx/lib.zig").session_store.SessionSummary = undefined;
     for (&summaries) |*summary| {
         summary.* = .{
             .id = @constCast("session-id"),

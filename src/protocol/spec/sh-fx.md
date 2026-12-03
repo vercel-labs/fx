@@ -71,7 +71,7 @@ After `initialize`, these rules apply to the connection:
 - Each side ignores the names it doesn't know in the other side's list.
 - A request that would make fx send a client an extension's messages, such as `_sh.fx/journal/open` or a session's hook settings, fails with `-32602` when that client doesn't list the extension.
 
-Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/logPosition` and `sh.fx/sessionClients`, the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`, the subagents section defines `sh.fx/subagentPrompts`, the fork section defines `sh.fx/fork` and `sh.fx/rewind`, the turn diff section defines `sh.fx/turnDiff`, the turn events section defines `sh.fx/turnProgress`, `sh.fx/modelCalls`, and `sh.fx/usage`, the section on keeping turns after a disconnect defines `sh.fx/keepTurnOnDisconnect`, the sections for a host define `sh.fx/journal`, `sh.fx/hooks`, and `sh.fx/hostTools`, and the section on details defines `sh.fx/toolCall`, `sh.fx/permissionMode`, and `sh.fx/modelResponseRecovery`.
+Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/logPosition` and `sh.fx/sessionClients`, the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`, the subagents section defines `sh.fx/subagentPrompts`, the fork section defines `sh.fx/fork` and `sh.fx/rewind`, the turn diff section defines `sh.fx/turnDiff`, the turn events section defines `sh.fx/turnProgress`, `sh.fx/modelCalls`, and `sh.fx/usage`, the section on keeping turns after a disconnect defines `sh.fx/keepTurnOnDisconnect`, the sections for a host define `sh.fx/journal`, `sh.fx/hooks`, and `sh.fx/hostTools`, and the section on details defines `sh.fx/toolCall`, `sh.fx/permissionMode`, `sh.fx/modelResponseRecovery`, and `sh.fx/contextNotice`.
 
 ## Extensions
 
@@ -353,9 +353,10 @@ These rules apply on each connection that has the session open:
 - `running` comes before the first update of a turn. `idle` comes after the turn's last update and before the `session/prompt` response, and its `stopReason` is the turn's.
 - A turn that goes on with steers, as "Steering and queued prompts" says, stays `running`. When a queued prompt or a steer runs as the next turn, fx sends `idle` for the turn that ended, then `running`.
 - A permission request that the turn waits for makes it `requires_action`, and fx sends `running` when the turn goes on.
+- A turn whose `session/prompt` is answered with an error ends `idle` with `stopReason` `"error"` and the JSON-RPC error as `error`, as ACP's unstable schema says. An `idle` that no turn ended, such as after `session/new` or a load, has no `stopReason`, which ACP reads as not reported.
 - When the client opens the session with `session/load` or `session/resume`, fx sends the current state after any replay and before its response, as ACP v2's resume does, so the client never holds an old one. The client doesn't reset the state when the response arrives. After `session/new`, fx sends `idle` after its response, which gives the client the session's id.
 
-A client that receives a state it doesn't know shows the session as busy until a known state arrives, as ACP v2 says.
+A client that receives a state it doesn't know shows the session as busy until a known state arrives, as ACP v2 says. libfx's WebAssembly core doesn't list `sh.fx/sessionState` and sends no state.
 
 When a turn ends, fx sends:
 
@@ -372,7 +373,7 @@ When a turn ends, fx sends:
 
 #### Session status
 
-fx supports ACP's unstable `session/status`, and lists `sessionCapabilities.status` in its `initialize` response. `status` is `"open"` when this fx process holds the session in memory, for any connection, and `"saved"` when the session exists only on disk. A session that fx doesn't know gets `-32002` with `data.sessionId`.
+fx supports ACP's unstable `session/status`, and lists `sessionCapabilities.status` in its `initialize` response. `status` is `"open"` when this fx process holds the session in memory, for any connection, and `"saved"` when the session exists only on disk, including a session an older fx saved, which `session/list` shows and a load converts; the status read converts nothing. A session that fx doesn't know gets `-32002` with `data.sessionId`, and a request without a `sessionId` gets `-32602`. As the schema says, `session/status` has no side effects: fx doesn't load, resume, create, close, or change the session, and doesn't attach the connection to it. libfx's WebAssembly core holds one session and keeps no store, so it doesn't list `sessionCapabilities.status` and answers `session/status` with `-32601`.
 
 For a client that lists `sh.fx/sessionState`, the response to an open session gives its state as `sh.fx/state` in `_meta`. A response is a snapshot: the state can change right after it, and the state notification tells a client that has the session open when it does.
 
@@ -399,6 +400,8 @@ A client that lists `sh.fx/listChanges` receives `_sh.fx/session/list_changed`, 
 - A list changes when a session in the folder is saved for the first time, saves a turn, gets a new title, or is deleted. fx saves a session for the first time when its first prompt starts, as fx does today. A change of state isn't a list change, because the state notification reports it.
 - fx sends the hint after it saves the change, so a `session/list` that the client sends after the hint returns the change.
 - One hint can stand for several changes. The client reads the first page again and drops the pages after it, as the draft says.
+- A hint reports the changes this fx process saves, for its own connections. A change that another fx process saves, such as a turn in the terminal, sends no hint here.
+- libfx's WebAssembly core doesn't list `sh.fx/listChanges` and sends no hint.
 
 ```json
 {
@@ -408,7 +411,7 @@ A client that lists `sh.fx/listChanges` receives `_sh.fx/session/list_changed`, 
 }
 ```
 
-`tests/tla/acp/AcpSessionState.tla` models these rules, and TLC checks that a connection's view of a session's state is current whenever no state update is on its way, and that a list a connection holds is out of date only while a hint is on its way or after one arrived. Its `Today` configs show where fx breaks them now, and `tests/tla/drivers/acp/session_state/driver.ts` runs `fx acp` along the model.
+`tests/tla/acp/AcpSessionState.tla` models these rules, and TLC checks that a connection's view of a session's state is current whenever no state update is on its way, and that a list a connection holds is out of date only while a hint is on its way or after one arrived. Its `Today` configs show fx before these rules, and `tests/tla/drivers/acp/session_state/driver.ts` runs `fx acp` along the model.
 
 The model leaves out these parts of this section: steers and queued prompts that move a session from idle to running; capability gating; `sessionCapabilities.status`; the order of a `session/new` response against a load's; the `sessionId` in `-32002`'s data; the client's rule for an unknown state; and the row state, which only the trace checks.
 
@@ -703,13 +706,14 @@ A client that runs tools for fx lists them in the value of its `sh.fx/hostTools`
 
 ### Details on standard messages
 
-Four keys add fx's details to standard ACP messages. Each has a capability of the same name, which fx always lists and a client lists to receive the key:
+Five keys add fx's details to standard ACP messages. Each has a capability of the same name, which fx always lists and a client lists to receive the key:
 
 | Key | Where | What it carries |
 | --- | --- | --- |
 | `sh.fx/toolCall` | `tool_call` updates | Whether the call is fx's own bookkeeping step, and the server and tool name of an MCP call |
 | `sh.fx/permissionMode` | each value of the `mode` config option | The permission mode that the session mode applies, with fx's original names, such as `yolo` for full access |
 | `sh.fx/modelResponseRecovery` | `session_info_update` | A model request that an earlier fx process was running when it stopped. fx sends this update only to a client that lists the key |
+| `sh.fx/contextNotice` | `agent_message_chunk` | A context notice that a client without ACP notices receives as text. The key marks that text as a notice, so a client that lists it can hide the text and keep the model's own text. fx sends the key only to a client that lists it |
 | `sh.fx/commandResult` | the `tool_call_update` that ends a shell call | The command, its folder, how it ended, how long it ran, the size of its output, and where fx saved the whole output |
 
 `sh.fx/commandResult` lets a client show a shell call's result without reading the call's text. Values fx doesn't know, such as the exit code of a command that a signal stopped, are left out, and so are `terminationIndeterminate` and `outputIncomplete` when they are false:
@@ -748,6 +752,12 @@ Four keys add fx's details to standard ACP messages. Each has a capability of th
 | `stdoutBytes`, `stderrBytes` | The bytes it wrote to standard output and standard error |
 | `truncated` | The output was larger than fx keeps in the call's text; the saved output holds all of it |
 | `outputFile`, `stdoutFile`, `stderrFile` | The names under which fx saved the whole output, and each stream, in the session's own store. They are names, not paths |
+
+#### A resumed request that crashed fx twice
+
+A `session/prompt` with `sh.fx/continueRecovery` resumes the turn that an earlier fx process left interrupted. When that turn's model request was on the wire as fx died twice, fx asks before it sends the request again, as fx's terminal app does. It sends the session's main client an `elicitation/create` request whose `message` is `fx asks: This request crashed fx twice`, as for fx's other questions, and whose form has one field, `choice`, with the values `Retry` and `Cancel`. While it asks, `sh.fx/modelResponseRecovery` reports `need_user` with `need` `crash_loop` and the `message` `This request crashed fx twice`, without the keys that fx's terminal app names. Retry sends the request. Cancel, any other answer, and a `session/cancel` end the prompt with `cancelled` and end the request for good, as Esc does in fx's terminal app, so a later `continueRecovery` fails with "No interrupted turn to resume". A `session/cancel` also withdraws the open `elicitation/create` with `$/cancel_request`, as for an MCP server's question.
+
+fx asks only a client that lists `elicitation.form`. With no such client, the prompt fails at once with `-32602`, "This request crashed fx twice. Resume it from a client that takes questions (elicitation.form), or send a new prompt.", and the turn stays interrupted with its request. When the asked client leaves before it answers, with or without `sh.fx/keepTurnOnDisconnect`, fx keeps the request with its question, and the next `continueRecovery` asks again.
 
 ### Keys a client sends
 

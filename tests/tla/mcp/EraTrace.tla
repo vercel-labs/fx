@@ -1,7 +1,7 @@
 ---- MODULE EraTrace ----
 \* Trace wrapper for Era.tla (U04). tests/bun/bridge.ts generates TraceObs.
 \*
-\* Mapping from the Zig core (src/mcp/core/era.zig):
+\* Mapping from the Zig core (src/libfx/mcp/core/era.zig):
 \*   - Each record is one client action, named as in the model in snake_case.
 \*     `probe_timer_fired` is ProbeTimedOut; a timer from an earlier probe is
 \*     no step, and the core writes no record for it.

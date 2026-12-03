@@ -11,13 +11,13 @@ OpenTelemetry SDK, or a collector.
 
 ## Separate observation from control
 
-`src/core/hooks/hooks.zig` already owns product hooks such as `PreToolUse` that
+`src/libfx/hooks/hooks.zig` already owns product hooks such as `PreToolUse` that
 can modify or reject work. Instrumentation must not reuse that control contract.
 The existing SDK `onEvent` reports diagnostics, and turn iterators report UI
 output. Neither is a complete semantic execution stream.
 
 `src/core/agent/runtime/observation.zig` defines the optional borrowed typed sink.
-`src/acp/libfx_hooks.zig` projects safe fields onto versioned `_sh.fx/hooks/event`
+`src/protocol/libfx/libfx_hooks.zig` projects safe fields onto versioned `_sh.fx/hooks/event`
 notifications. Both native and Wasm libfx use that same adapter. The JavaScript
 host dispatches them through `hooks.onEvent`; disabled hooks don't serialize or
 send semantic events. The standalone CLI doesn't install an observer sink.
