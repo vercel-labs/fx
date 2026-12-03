@@ -37,8 +37,7 @@ pub fn Runtime(comptime App: type) type {
         /// already asked about its team. Applies the saved answer at once.
         pub fn start(app: *App) void {
             if (comptime builtin.single_threaded or !@hasField(App, "token_pass_check")) return;
-            // The first instance's provider: the start model is its own, whichever instance is on show.
-            if (provider_runtime.providerOf(app, &app.main_agent) != .gateway) return;
+            if (!gatewayInUse(app)) return;
             const credential = app.auth.queuedPromptCredential() orelse return;
             // A login due for renewal waits for it, as `/credits` does: its
             // renewal starts the warmup, and so the check, again.
@@ -109,6 +108,15 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Whether an instance that the Token Pass state serves runs on AI
+        /// Gateway: the first instance, whose start model it decides, or the
+        /// instance on show. The answer and the catalog marks belong to the
+        /// whole process, so an AI Gateway instance needs them either way;
+        /// `applyStartModel` moves only an AI Gateway first instance.
+        fn gatewayInUse(app: *App) bool {
+            return provider_runtime.providerOf(app, &app.main_agent) == .gateway or provider_runtime.provider(app) == .gateway;
+        }
+
         /// Adopts a Token Pass answer already fetched during team preparation,
         /// so team selection does not wait for or repeat the background check.
         pub fn adoptPrepared(
@@ -117,7 +125,7 @@ pub fn Runtime(comptime App: type) type {
             catalog_has_marks: bool,
         ) !void {
             if (comptime !@hasField(App, "model_cache") or !@hasDecl(@FieldType(App, "model_cache"), "observeTokenPassAnswer")) return;
-            if (provider_runtime.providerOf(app, &app.main_agent) != .gateway) return;
+            if (!gatewayInUse(app)) return;
 
             if (credits_answer) |fresh| {
                 if (comptime @hasField(App, "token_pass_check")) {
@@ -139,7 +147,8 @@ pub fn Runtime(comptime App: type) type {
                     record(app, fresh, "credits_check");
                     try applyStartModel(app);
                     try noteStartModel(app);
-                    state.start_settled = true;
+                    // Only an AI Gateway first instance has a start model to settle.
+                    if (provider_runtime.providerOf(app, &app.main_agent) == .gateway) state.start_settled = true;
                     return;
                 }
                 app.model_cache.observeTokenPassAnswer(fresh, "credits_check");
@@ -181,7 +190,7 @@ pub fn Runtime(comptime App: type) type {
         /// Gateway answers in this run (`token_pass_team.catalogAnswers`).
         pub fn observeCatalog(app: *App) void {
             if (comptime !@hasField(App, "model_cache") or !@hasField(App, "token_pass_check")) return;
-            if (provider_runtime.providerOf(app, &app.main_agent) != .gateway) return;
+            if (!gatewayInUse(app)) return;
             if (app.model_cache.tokenPassStatus() == .active or !token_pass_team.catalogAnswers()) return;
             record(app, .has_pass, token_pass_team.catalog_source);
             applyStartModel(app) catch |err| {
@@ -211,6 +220,8 @@ pub fn Runtime(comptime App: type) type {
             if (state.start_settled) return .current;
             // Another instance's prompt never settles the first instance's start model.
             if (agent != &app.main_agent) return .current;
+            // A first instance on another provider has no Token Pass start model to wait for.
+            if (provider_runtime.providerOf(app, agent) != .gateway) return .current;
             if (agent.session.agent.history.items.len != 0 or state.start_model_source != .compiled_default) {
                 state.start_settled = true;
                 return .current;
@@ -423,8 +434,9 @@ const ClosedFirstStartFakeApp = struct {
             return self.status;
         }
 
-        pub fn observeTokenPassAnswer(self: *@This(), _: token_pass.Answer, _: []const u8) void {
+        pub fn observeTokenPassAnswer(self: *@This(), answer: token_pass.Answer, _: []const u8) void {
             self.observed += 1;
+            self.status = if (answer == .has_pass) .active else .unknown;
         }
 
         pub fn adoptSavedTokenPass(_: *@This(), _: ?token_pass.Answer) void {}
@@ -646,6 +658,7 @@ test "token pass check: start checks the first instance's credential while a Cod
 test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {
     const FakeApp = struct {
         token_pass_check: State = .{},
+        selected_provider: @import("../config/model_provider.zig").ProviderId = .gateway,
         main_agent: struct {
             session: struct {
                 agent: struct {
@@ -686,4 +699,116 @@ test "token pass check: collectPendingPrompt settles at once when a model was al
     };
     try std.testing.expectEqual(Readiness.pending, Runtime(FakeApp).collectPendingPrompt(&default_app, &default_app.main_agent));
     try std.testing.expect(!default_app.token_pass_check.start_settled);
+}
+
+/// A launched instance on AI Gateway, shown while the first instance runs on Codex.
+fn showGatewayInstance(app: *ClosedFirstStartFakeApp, shown: *@import("../agents/agents.zig").Agent) !void {
+    shown.session_persistence.session_preferences = .{
+        .provider = .gateway,
+        .model = try std.testing.allocator.dupe(u8, "google/gemini-4-neon"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    app.screen_owner = shown;
+}
+
+test "token pass check: a credits answer from team preparation reaches an AI Gateway instance on show while the first instance is on Codex" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |first_open| {
+        var app: ClosedFirstStartFakeApp = .{
+            .selected_provider = .codex,
+            .instances = .{ .first_open = first_open },
+            .model_cache = .{ .status = .unknown },
+        };
+        defer app.token_pass_check.deinit();
+        defer app.selected_model.deinit(alloc);
+        try app.selected_model.appendSlice(alloc, "gpt-5.4-mini");
+        var shown: @import("../agents/agents.zig").Agent = .{};
+        try showGatewayInstance(&app, &shown);
+        defer alloc.free(shown.session_persistence.session_preferences.?.model);
+
+        try Runtime(ClosedFirstStartFakeApp).adoptPrepared(&app, .has_pass, false);
+
+        try std.testing.expectEqual(@as(usize, 1), app.model_cache.observed);
+        try std.testing.expectEqual(token_pass.Status.active, app.model_cache.status);
+        // The Codex first instance keeps its own model and its start stays open.
+        try std.testing.expectEqualStrings("gpt-5.4-mini", app.selected_model.items);
+        try std.testing.expect(!app.token_pass_check.start_settled);
+    }
+}
+
+test "token pass check: catalog marks from team preparation reach an AI Gateway instance on show while the first instance is on Codex" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{ .selected_provider = .codex, .model_cache = .{ .status = .unknown } };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, "gpt-5.4-mini");
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    try showGatewayInstance(&app, &shown);
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+
+    try Runtime(ClosedFirstStartFakeApp).adoptPrepared(&app, null, true);
+
+    try std.testing.expectEqual(@as(usize, 1), app.model_cache.observed);
+    try std.testing.expectEqual(token_pass.Status.active, app.model_cache.status);
+    try std.testing.expectEqualStrings("gpt-5.4-mini", app.selected_model.items);
+}
+
+test "token pass check: start checks the credential for an AI Gateway instance on show while the first instance is on Codex" {
+    const alloc = std.testing.allocator;
+    // A login due for renewal stops the check before its lookup starts, so
+    // the trace shows that the start gate passed without a network call.
+    var app: ClosedFirstStartFakeApp = .{
+        .selected_provider = .codex,
+        .auth = .{ .credential = .{ .source = .fx_login, .api_key = "key" }, .needs_refresh = true },
+    };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    try showGatewayInstance(&app, &shown);
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+
+    var capture = try TokenPassTrace.start(alloc);
+    defer capture.deinit(alloc);
+    Runtime(ClosedFirstStartFakeApp).start(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expect(std.mem.find(u8, trace, "check deferred reason=credential_refresh_required") != null);
+}
+
+test "token pass check: a catalog with Token Pass marks answers for an AI Gateway instance on show while the first instance is on Codex" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.publishCatalog(&entries);
+    var app: ClosedFirstStartFakeApp = .{ .selected_provider = .codex, .model_cache = .{ .status = .unknown } };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, "gpt-5.4-mini");
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    try showGatewayInstance(&app, &shown);
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+
+    Runtime(ClosedFirstStartFakeApp).observeCatalog(&app);
+
+    try std.testing.expectEqual(@as(usize, 1), app.model_cache.observed);
+    try std.testing.expectEqual(token_pass.Status.active, app.model_cache.status);
+    try std.testing.expectEqualStrings("gpt-5.4-mini", app.selected_model.items);
+}
+
+test "token pass check: a first instance on Codex sends its first prompt without waiting for the check" {
+    var app: ClosedFirstStartFakeApp = .{
+        .selected_provider = .codex,
+        .token_pass_check = .{ .started_ms = io_mod.awakeMilliTimestamp() },
+    };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(Readiness.current, Runtime(ClosedFirstStartFakeApp).collectPendingPrompt(&app, &app.main_agent));
+    try std.testing.expect(!app.token_pass_check.start_settled);
 }
