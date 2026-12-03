@@ -22191,16 +22191,18 @@ test(
       client = undefined;
 
       // Saved tool_result piece keeps main's exact bytes (no display_output field);
-      // tool_display_output item is written beside it.
-      const logPath = join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
-      const logBytes = readFileSync(logPath, "utf8");
+      // tool_display_output item is written beside it, with the plain text.
       // fx exited on its own, so the log is read strictly: a torn or blank line fails here.
-      const toolResults = (endedLogLines(root.home, sessionId) as any[]).filter((record) => record.type === "tool_result");
+      const records = endedLogLines(root.home, sessionId) as any[];
+      const toolResults = records.filter((record) => record.type === "tool_result");
       expect(toolResults.length).toBeGreaterThanOrEqual(1);
       for (const record of toolResults) {
         expect(JSON.stringify(record)).not.toContain('"display_output":');
       }
-      expect(logBytes).toContain('"type":"tool_display_output"');
+      const displays = records.filter((record) => record.kind === "item" && record.type === "tool_display_output");
+      expect(displays.map((record) => record.data?.call_id)).toEqual(["call_glob_quote"]);
+      expect(displays[0].data.display_output).toContain('Path not found: nowhere"dir');
+      expect(displays[0].data.display_output).not.toContain("nowhere&quot;dir");
 
       // ACP session/load replays plain text as well.
       reloaded = await AcpClient.create({
