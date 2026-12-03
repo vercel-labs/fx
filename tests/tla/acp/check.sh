@@ -55,7 +55,11 @@
 # takes a finished turn out and joins it, and a close refuses new starts, unregisters,
 # waits for the uses, waits for the running turn to end in its slot, and frees. Its Today config shows
 # fx today, where two starts can both see an empty slot. The design (Rules TRUE)
-# is not landed yet, and the model says so at its top.
+# is not landed yet, and the model says so at its top. The model also holds the
+# configured provider lists: a list is freed only when no connection, session or
+# turn holds it (NoProviderListReadAfterFree). mutant-free-at-conn-end frees a
+# connection's list at its end, and mutant-free-at-conn-end-others shows that it
+# breaks no other rule.
 # AcpSharedInput: two clients on one session, the owner and a follower, and the
 # input each one sends: prompts with delivery none, steer or queue, cancels,
 # and a follower's load, close, and disconnect. One order serves all clients,
@@ -331,6 +335,8 @@ MCAcpJoin MCAcpJoin -
 MCAcpJoin AcpJoinToday temporal
 MCAcpSessionReaders MCAcpSessionReaders -
 MCAcpSessionReaders AcpSessionReadersToday AtMostOneWorker
+MCAcpSessionReaders AcpSessionReaders-mutant-free-at-conn-end NoProviderListReadAfterFree
+MCAcpSessionReaders AcpSessionReaders-mutant-free-at-conn-end-others -
 MCAcpSharedInput MCAcpSharedInput -
 MCAcpSharedInput AcpSharedInputToday temporal
 AcpSessionStaysOpen current-stays-open StaysOpenWhileMember
