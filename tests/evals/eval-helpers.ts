@@ -129,7 +129,8 @@ export function cleanupWorkDir(dir: string): void {
 }
 
 export function createIsolatedTestHome(): string {
-  return mkdtempSync(join(tmpdir(), TEST_HOME_PREFIX));
+  // Keep test homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  return mkdtempSync(join("/tmp", TEST_HOME_PREFIX));
 }
 
 export function cleanupIsolatedTestHome(home: string): void {
@@ -137,7 +138,8 @@ export function cleanupIsolatedTestHome(home: string): void {
 }
 
 function createEvalHome(): string {
-  const home = mkdtempSync(join(tmpdir(), HOME_PREFIX));
+  // Keep eval homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const home = mkdtempSync(join("/tmp", HOME_PREFIX));
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   writeFileSync(
     join(home, ".fx", "settings.json"),
