@@ -2,7 +2,7 @@
 //! catalog (`model_contract.zig`).
 
 const std = @import("std");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const containsIgnoreCase = text_utils.containsIgnoreCase;
 

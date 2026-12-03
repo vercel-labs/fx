@@ -64,19 +64,19 @@ const mutants: Mutant[] = [
   },
   {
     name: "call-never-ends",
-    file: "src/core/subagent/live_metrics.zig",
+    file: "src/libfx/subagent/live_metrics.zig",
     from: "if (self.call.active and std.mem.eql(u8, self.call.id(), id)) self.call = .{};",
     to: "if (false and self.call.active and std.mem.eql(u8, self.call.id(), id)) self.call = .{};",
   },
   {
     name: "label-past-its-bound",
-    file: "src/core/subagent/live_metrics.zig",
+    file: "src/libfx/subagent/live_metrics.zig",
     from: "head, max_label_bytes - ellipsis.len)",
     to: "head, max_label_bytes)",
   },
   {
     name: "label-shows-secrets",
-    file: "src/core/subagent/live_metrics.zig",
+    file: "src/libfx/subagent/live_metrics.zig",
     from: "const masked = text_utils.maskSecrets(alloc, searched) catch return storeFallback(out);",
     to: "const masked = searched;",
   },

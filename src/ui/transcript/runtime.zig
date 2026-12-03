@@ -7446,7 +7446,7 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Attaches the detail of a row that shows a subagent's report or
-    /// message to main (src/core/subagent/reports.zig, Row), marked so the
+    /// message to main (src/libfx/subagent/reports.zig, Row), marked so the
     /// compact projection never takes it for a call main made.
     pub fn attachSubagentReportDetail(
         self: *TranscriptRuntime,

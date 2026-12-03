@@ -12,10 +12,10 @@
 //! worked in an earlier run shows only what it used since.
 
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const types = @import("../shared/types.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 

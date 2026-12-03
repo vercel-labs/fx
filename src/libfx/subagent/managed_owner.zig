@@ -1,26 +1,26 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const approval_registry = @import("approval_registry.zig");
 const reports = @import("reports.zig");
-const agents = @import("../agents/agents.zig");
+const agents = @import("../../core/agents/agents.zig");
 const authority = @import("authority.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
 const execution = @import("execution.zig");
 const live_metrics = @import("live_metrics.zig");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const end_test_controls = @import("end_test_controls.zig");
 const start_test_controls = @import("start_test_controls.zig");
 const publish_test_controls = @import("publish_test_controls.zig");
-const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
-const session_adapter = @import("../session/session_adapter.zig");
-const session_codec = @import("../session/session_codec.zig");
-const session_store = @import("../session/session_store.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
-const types = @import("../shared/types.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const permission_request = @import("../permissions/permissions.zig").permission_request;
+const session_adapter = @import("../../core/session/session_adapter.zig");
+const session_codec = @import("../../core/session/session_codec.zig");
+const session_store = @import("../../core/session/session_store.zig");
+const worker_runtime = @import("../../core/agent/worker_runtime.zig");
+const types = @import("../../core/shared/types.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1594,7 +1594,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         .outcome = .cancelled,
     } else failedOutcome(work_id, "hosted_agent", err);
     // A test can hold the start here, after the turn is built and before its
-    // worker attaches (src/core/subagent/start_test_controls.zig).
+    // worker attaches (src/libfx/subagent/start_test_controls.zig).
     if (start_test_controls.armed()) start_test_controls.holdStart(slot.child_id, &slot.cancel);
     owner.mutex.lockUncancelable(io_mod.getIo());
     slot.worker = turn.workerRuntime();
@@ -1629,7 +1629,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         .work_id = work_id,
         .outcome = .cancelled,
     } else admissionFailure(owner, work_id, slot.child_id, err);
-    @import("../shared/debug_trace.zig").logf(
+    @import("../../core/shared/debug_trace.zig").logf(
         "subagent",
         "child turn admitted child_id={s} work_id={s} provider={s} model={s} effort={s}",
         .{
@@ -2132,7 +2132,7 @@ test "an admission that failed for the child's profile names the profile, and an
 }
 
 fn debugFailure(child_id: []const u8, stage: []const u8, err: anyerror) void {
-    @import("../shared/debug_trace.zig").logf(
+    @import("../../core/shared/debug_trace.zig").logf(
         "subagent",
         "managed child state update failed child_id={s} stage={s} err={s}",
         .{ child_id, stage, @errorName(err) },

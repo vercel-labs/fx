@@ -1,9 +1,9 @@
 const std = @import("std");
-const mcp_access = @import("../../libfx/mcp/mcp.zig").access_policy;
-const model_provider = @import("../config/model_provider.zig");
-const session_layout = @import("../session/session_layout.zig");
-const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
-const types = @import("../shared/types.zig");
+const mcp_access = @import("../mcp/mcp.zig").access_policy;
+const model_provider = @import("../../core/config/model_provider.zig");
+const session_layout = @import("../../core/session/session_layout.zig");
+const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 

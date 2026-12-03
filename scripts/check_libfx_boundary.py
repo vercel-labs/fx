@@ -64,7 +64,7 @@ ENGINE_AREAS = (
     ("agent and worker", ("src/core/agent/",)),
     ("session", ("src/core/session/",)),
     ("compactor", ("src/libfx/compactor/",)),
-    ("subagent", ("src/core/subagent/",)),
+    ("subagent", ("src/libfx/subagent/",)),
     ("skills", ("src/libfx/skills/",)),
     ("MCP core", ("src/libfx/mcp/",)),
     ("tool runner", ("src/libfx/tools/",)),

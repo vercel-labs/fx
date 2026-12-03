@@ -20,7 +20,6 @@ src/core/session/
 !src/core/session/prompt_history_provider.zig
 !src/core/session/prompt_history_store.zig
 
-src/core/subagent/
 
 
 

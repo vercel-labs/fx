@@ -1,20 +1,20 @@
 const std = @import("std");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
-const mcp_access = @import("../../libfx/mcp/mcp.zig").access_policy;
-const permissions = @import("../../libfx/permissions/permissions.zig");
-const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
-const session_store = @import("../session/session_store.zig");
-const types = @import("../shared/types.zig");
-const profiles = @import("../profiles/profiles.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const started_with_mod = @import("../profiles/started_with.zig");
-const tool_placement = @import("../config/tool_placement.zig");
+const mcp_access = @import("../mcp/mcp.zig").access_policy;
+const permissions = @import("../permissions/permissions.zig");
+const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
+const session_store = @import("../../core/session/session_store.zig");
+const types = @import("../../core/shared/types.zig");
+const profiles = @import("../../core/profiles/profiles.zig");
+const profile_paths = @import("../../core/shared/profile_paths.zig");
+const started_with_mod = @import("../../core/profiles/started_with.zig");
+const tool_placement = @import("../../core/config/tool_placement.zig");
 const tool_admission = @import("../../host/tools/tool_admission.zig");
-const toolbox = @import("../../libfx/tools/tools.zig").toolbox;
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const toolbox = @import("../tools/tools.zig").toolbox;
+const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1033,7 +1033,7 @@ test "FXC-2119: decideToolAuthority maps shell run to run_command and shell inte
 }
 
 test "FXC-2262: decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
-    const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+    const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
     const alloc = std.testing.allocator;
     const workspace = "/tmp/workspace";
     const run_target = "/tmp/workspace::echo hi";
@@ -1978,7 +1978,7 @@ test "a saved profile reads its prompt from the folder of the source it started 
 
 test "a child started from a mod restores its prompt from that mod only" {
     if (comptime @import("build_options").libfx) return error.SkipZigTest;
-    const mods_mod = @import("../mods/mods.zig");
+    const mods_mod = @import("../../core/mods/mods.zig");
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

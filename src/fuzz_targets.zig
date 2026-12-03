@@ -88,9 +88,9 @@ test {
     _ = @import("core/shell_command/command_lex.zig");
     _ = @import("libfx/skills/skills.zig").skill_contract;
     _ = @import("libfx/skills/skills.zig").skill_invocation;
-    _ = @import("core/subagent/subagent.zig").child_state;
-    _ = @import("core/subagent/subagent.zig").live_metrics;
-    _ = @import("core/subagent/subagent.zig").reports;
+    _ = @import("libfx/subagent/subagent.zig").child_state;
+    _ = @import("libfx/subagent/subagent.zig").live_metrics;
+    _ = @import("libfx/subagent/subagent.zig").reports;
     _ = @import("core/terminal/engine.zig");
     _ = @import("core/terminal/shell_snapshot.zig");
     _ = @import("libfx/tools/tools.zig").command_output_content;

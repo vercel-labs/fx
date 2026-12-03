@@ -62,7 +62,7 @@
 # runs it only when it touches src/libfx/session_manager/,
 # src/core/session_storage/, that model and its check.sh, that driver and its
 # lab,
-# src/core/subagent/, its host files in src/host/subagent/, src/core/session/,
+# src/libfx/subagent/, its host files in src/host/subagent/, src/core/session/,
 # src/core/agent/worker_runtime.zig,
 # src/core/agent/runtime/parallel_execution.zig,
 # src/core/app/app_session_runtime.zig, those models, their drivers in
@@ -277,7 +277,7 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: shell quiet notice code changed" ;;
     tests/tla/managed_execution/*)
       require_managed_execution "$path: shell quiet notice model changed" ;;
-    src/core/subagent/* | src/host/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
+    src/libfx/subagent/* | src/host/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
       require_subagent "$path: subagent, session, or accepted-input code changed" ;;
     tests/tla/subagent/* | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
       require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;

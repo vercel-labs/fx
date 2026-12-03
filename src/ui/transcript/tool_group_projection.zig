@@ -315,7 +315,7 @@ test "a question fx stopped before the person answered says so after a resume" {
 }
 
 /// Whether a row shows a subagent's report or message to main, which its
-/// detail marks (src/core/subagent/reports.zig, Row).
+/// detail marks (src/libfx/subagent/reports.zig, Row).
 fn isSubagentUpdateRow(detail: ?*const ToolDetailRecord) bool {
     const record = detail orelse return false;
     return record.subagent_report;
@@ -1564,7 +1564,7 @@ const StoryTally = struct {
     /// built, so the header names what they show.
     subagent_rows: SubagentRowTally = .{},
     /// Reports and messages from subagents, which show as subagent calls
-    /// that their details mark (src/core/subagent/reports.zig, Row).
+    /// that their details mark (src/libfx/subagent/reports.zig, Row).
     subagent_updates: usize = 0,
     mcp_calls: usize = 0,
     opens: usize = 0,

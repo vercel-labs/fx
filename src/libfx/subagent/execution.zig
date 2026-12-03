@@ -1,29 +1,29 @@
 const std = @import("std");
-const managed_execution = @import("../execution/managed_execution.zig");
-const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
-const permission_prompter = @import("../../libfx/permissions/permissions.zig").permission_prompter;
-const shell_snapshot = @import("../terminal/shell_snapshot.zig");
-const runtime_deps = @import("../agent/runtime/deps.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
-const agents = @import("../agents/agents.zig");
+const managed_execution = @import("../../core/execution/managed_execution.zig");
+const permission_request = @import("../permissions/permissions.zig").permission_request;
+const permission_prompter = @import("../permissions/permissions.zig").permission_prompter;
+const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
+const runtime_deps = @import("../../core/agent/runtime/deps.zig");
+const worker_runtime = @import("../../core/agent/worker_runtime.zig");
+const agents = @import("../../core/agents/agents.zig");
 const authority_mod = @import("authority.zig");
 const approval_registry_mod = @import("approval_registry.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
 const live_metrics = @import("live_metrics.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const session = @import("../session/session.zig");
-const session_adapter = @import("../session/session_adapter.zig");
-const turn_capture = @import("../workspace/turn_capture.zig");
-const session_child_store = @import("../session/session_child_store.zig");
-const session_codec = @import("../session/session_codec.zig");
-const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
-const session_store = @import("../session/session_store.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
-const types = @import("../shared/types.zig");
-const history_range = @import("../shared/history_range.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const session = @import("../../core/session/session.zig");
+const session_adapter = @import("../../core/session/session_adapter.zig");
+const turn_capture = @import("../../core/workspace/turn_capture.zig");
+const session_child_store = @import("../../core/session/session_child_store.zig");
+const session_codec = @import("../../core/session/session_codec.zig");
+const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
+const session_store = @import("../../core/session/session_store.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const tool_dispatch = @import("../tools/tools.zig").tool_dispatch;
+const types = @import("../../core/shared/types.zig");
+const history_range = @import("../../core/shared/history_range.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -140,7 +140,7 @@ test "child compaction preserves work identity and permits final commit" {
 }
 
 pub const TurnPreferences = struct {
-    provider: @import("../config/model_provider.zig").ProviderId = .gateway,
+    provider: @import("../../core/config/model_provider.zig").ProviderId = .gateway,
     model: []const u8,
     effort: types.ReasoningEffort,
     /// The durable child preference wins when work resumes. Parent defaults are
@@ -509,7 +509,7 @@ pub const TurnContext = struct {
         alloc: Allocator,
         request: permission_request.PermissionRequest,
         call: types.ToolCall,
-        review: ?*const @import("../output/diff.zig").FileReview,
+        review: ?*const @import("../../core/output/diff.zig").FileReview,
         grant_offer: ?[]const types.PermissionGrant,
     ) !permission_request.OwnedPermissionResponse {
         const self: *TurnContext = @ptrCast(@alignCast(raw));

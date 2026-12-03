@@ -1,9 +1,9 @@
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
-const types = @import("../shared/types.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const permission_request = @import("../permissions/permissions.zig").permission_request;
+const types = @import("../../core/shared/types.zig");
+const worker_runtime = @import("../../core/agent/worker_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 pub const max_pending: usize = 64;
