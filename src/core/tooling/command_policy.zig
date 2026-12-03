@@ -67,9 +67,8 @@ pub fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr
 
     var buffer: [max_joined_command_bytes]u8 = undefined;
     const analysis = command_classification.analysis_command_tail(joinLineContinuations(command_text, &buffer));
-    // The terminal segment is read line by line, but a here-document's body
-    // is no command, so a command that opens one gets no note.
-    if (command_classification.opensHereDocument(analysis)) return null;
+    // A command that opens a here-document has no terminal segment, as its
+    // body is no command, so it gets no note.
     const terminal = command_classification.terminal_exit_segment(analysis) orelse return null;
     const base = command_classification.base_command_token(terminal) orelse return null;
 
@@ -282,7 +281,10 @@ fn readCommandPosition(command: []const u8) CommandPosition {
         var cursor = skipBlanks(current, 0);
         while (command_classification.next_token(current, cursor)) |token| {
             if (!command_classification.is_env_assignment(token.text)) break;
-            cursor = skipBlanks(current, command_classification.word_end(current, token.start) orelse return .{ .effect = null });
+            const end = command_classification.word_end(current, token.start) orelse return .{ .effect = null };
+            // `CI=1<<EOF` opens a here-document, whose body is no command.
+            if (command_classification.opensHereDocument(current[token.start..end])) return .{ .effect = null };
+            cursor = skipBlanks(current, end);
         }
         const first = command_classification.next_token(current, cursor) orelse return .{ .effect = null };
 
@@ -336,11 +338,44 @@ noinline fn warning_in_su_script(outer: SuScript) ?DestructiveEffect {
             if (joined.ptr == copy.ptr) free = 1 - free;
             break :blk joined;
         } else script.text;
-        switch (readCommandPosition(text)) {
+        // The script's first command ends with its first line, as
+        // `su -c 'sudo -u<newline>root rm -rf x'` runs `sudo -u` and then
+        // `root`, and a here-document's body on the lines after it is no
+        // command, so a first line that opens one gets no note.
+        const first_line = text[0..firstLineEnd(text)];
+        if (command_classification.opensHereDocument(first_line)) return null;
+        switch (readCommandPosition(first_line)) {
             .effect => |effect| return effect,
             .su_script => |next| script = next,
         }
     }
+}
+
+/// Where the first line of `script` ends: at its first newline outside
+/// quotes, substitutions, and line continuations, or at the newline that
+/// ends a comment. A word that never closes takes the rest of the script.
+fn firstLineEnd(script: []const u8) usize {
+    var at: usize = 0;
+    while (at < script.len) {
+        const joined = command_lex.skipLineContinuations(script, at);
+        if (joined != at) {
+            at = joined;
+            continue;
+        }
+        switch (script[at]) {
+            ' ', '\t' => {
+                at += 1;
+                continue;
+            },
+            '\n' => return at,
+            '#' => return std.mem.findScalarPos(u8, script, at, '\n') orelse script.len,
+            else => {},
+        }
+        const end = command_classification.word_end(script, at) orelse return script.len;
+        // An operator, such as the `;` of `a; b`, is a word of no bytes.
+        at = if (end == at) at + 1 else end;
+    }
+    return script.len;
 }
 
 /// The script as su gets it, copied to `buffer`. In double quotes the outer
@@ -388,7 +423,10 @@ fn sudo_like_command_tail(command: []const u8, start: usize) ?[]const u8 {
             return command[next.start..];
         }
         if (command_classification.is_env_assignment(token.text)) {
-            cursor = command_classification.word_end(command, token.start) orelse return null;
+            const end = command_classification.word_end(command, token.start) orelse return null;
+            // `sudo CI=1<<EOF` opens a here-document, whose body is no command.
+            if (command_classification.opensHereDocument(command[token.start..end])) return null;
+            cursor = end;
             continue;
         }
         if (std.mem.startsWith(u8, token.text, "-")) {
@@ -1125,6 +1163,23 @@ test "command notes read nice's and stdbuf's arguments past their redirections" 
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice -n > out 5 grep foo", 1, "").?);
 }
 
+test "command notes read two or more digits before a redirection as an argument, as dash does" {
+    // dash, /bin/sh on Linux, passes `10` to nice, stdbuf, or timeout and
+    // runs the program after it. bash and zsh read a file descriptor and fail.
+    for ([_][]const u8{
+        "nice -n 10>/dev/null rm -rf /tmp/x",
+        "stdbuf -o 10>/dev/null rm -rf /tmp/x",
+        "timeout 10>/dev/null rm -rf /tmp/x",
+    }) |command| {
+        const note = command_risk_note_for(command) orelse {
+            std.debug.print("command: {s}\n", .{command});
+            return error.TestExpectedNote;
+        };
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", note);
+    }
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice -n 10>/dev/null grep foo", 1, "").?);
+}
+
 test "nice's and stdbuf's arguments end at a newline, a comment, or an operator, so the next command is read" {
     const removal = "note: command may remove files forcefully";
     // sh, dash, bash, and zsh run `rm` or `grep` after nice or stdbuf fails.
@@ -1280,6 +1335,91 @@ test "command notes read no command in the here-document of an assignment" {
             return err;
         };
     }
+}
+
+test "command notes read no command in the here-document of an assignment in an su -c script" {
+    // su hands the script to a shell, and sh, bash, and zsh read the body as
+    // data and run no `rm`, also after sudo or doas, which get no command.
+    for ([_][]const u8{
+        "su -c 'CI=1<<EOF\nrm -rf /tmp/x\nEOF'",
+        "su -c \"CI=1<<EOF\nrm -rf /tmp/x\nEOF\"",
+        "su -c 'CI=1 A=2<<-EOF\nrm -rf /tmp/x\nEOF'",
+        "su -c 'sudo CI=1<<EOF\nrm -rf /tmp/x\nEOF'",
+        "su -c 'doas CI=1<<EOF\nrm -rf /tmp/x\nEOF'",
+    }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // Without a here-document the script runs `rm`: a here-string, `<<<`,
+    // only gives it its input.
+    for ([_][]const u8{
+        "su -c 'CI=1 rm -rf /tmp/x'",
+        "su -c 'sudo CI=1 rm -rf /tmp/x'",
+        "su -c 'CI=1<<<word rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "an su -c script's first command ends with its first line, and a here-document after it is data" {
+    // The shell that su starts ends the first command at its first newline,
+    // and reads a here-document's body as data, so none of these runs `rm`
+    // or `git reset --hard`: sudo, git, rm, or su gets no more words.
+    for ([_][]const u8{
+        "su -c 'sudo -n<<EOF\nrm -rf /tmp/x\nEOF'",
+        "su -c 'sudo -u root<<EOF\nrm -rf /tmp/x\nEOF'",
+        "su -c 'sudo -u\nroot rm -rf /tmp/x'",
+        "su -c 'git reset -q<<EOF\n--hard\nEOF'",
+        "su -c 'git reset\n--hard'",
+        "su -c 'rm -rf<<EOF\nfoo\nEOF'",
+        "su -c 'rm -rf\nfoo'",
+        "su -c \"su -c\n'rm -rf /tmp/x'\"",
+        // A comment ends with its line, so the next line is a command of its own.
+        "su -c 'sudo -u # root\nroot rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // A newline in quotes, or one that a line continuation removes, is part
+    // of the first line, so these run `rm`.
+    for ([_][]const u8{
+        "su -c 'rm -rf \"/tmp/a\nb\"'",
+        "su -c 'sudo -u root rm -rf /tmp/x\necho done'",
+        "su -c 'sudo -u \\\nroot rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c 'git reset --hard\necho done'").?);
+}
+
+test "timeout's and env's arguments end at a newline" {
+    // `timeout` on a line of its own runs no command, and sh, bash, and zsh
+    // read the next line as a command of its own, so `5 rm` runs `5`.
+    try std.testing.expect(command_risk_note_for("timeout\n5 rm -rf /tmp/x") == null);
+    try std.testing.expect(semantic_exit_annotation("timeout\n5 grep foo", 1, "") == null);
+    // The next line's own command still gets its notes.
+    for ([_][]const u8{
+        "timeout\nrm -rf /tmp/x",
+        "timeout 5\nrm -rf /tmp/x",
+        "env\nCI=1 rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("env\nCI=1 grep foo", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("timeout 5 grep foo", 1, "").?);
 }
 
 test "command notes read the prefixes of each line" {
@@ -1800,6 +1940,51 @@ test "the join reads a # right after a process substitution's ) as part of the w
     try std.testing.expect(command_risk_note_for("su -c 'sudo -p <(pwd) #2 r\\\nm -rf /tmp/x'") == null);
 }
 
+test "the join holds a nest of 64 parentheses, and a ) that closes nothing or hides in quotes keeps it in step" {
+    var buffer: [512]u8 = undefined;
+    // bash reads 64 process substitutions, one inside the next, and removes
+    // the pair after the last `)#2`. The join keeps one bit for each, so a
+    // 65th leaves the command as written.
+    var command_buffer: [512]u8 = undefined;
+    var expected_buffer: [512]u8 = undefined;
+    for ([_]usize{ 64, 65 }) |depth| {
+        var command: std.Io.Writer = .fixed(&command_buffer);
+        try command.writeAll("cat ");
+        for (0..depth) |_| try command.writeAll("<(");
+        try command.writeAll("echo 1");
+        for (0..depth) |_| try command.writeAll(")");
+        try command.writeAll("#2 r\\\nm");
+        const written = command.buffered();
+        var expected: std.Io.Writer = .fixed(&expected_buffer);
+        if (depth == 64) {
+            try expected.print("{s}rm", .{written[0 .. written.len - "r\\\nm".len]});
+        } else {
+            try expected.writeAll(written);
+        }
+        std.testing.expectEqualStrings(expected.buffered(), joinLineContinuations(written, &buffer)) catch |err| {
+            std.debug.print("depth: {d}\n", .{depth});
+            return err;
+        };
+    }
+    // bash removes each pair after the `#2`.
+    for ([_][2][]const u8{
+        // A `)` that closes nothing, as a case pattern's, leaves the nest as it was.
+        .{ "case x in x) cat <(echo 1)#2 r\\\nm;; esac", "case x in x) cat <(echo 1)#2 rm;; esac" },
+        // A line continuation, or two, between the `>` or `<` and its `(` keeps it.
+        .{ "cat >\\\n(cat)#2 r\\\nm", "cat >(cat)#2 rm" },
+        .{ "cat <\\\n\\\n(echo 1)#2 r\\\nm", "cat <(echo 1)#2 rm" },
+        // A `)` in quotes or in a comment inside one closes nothing.
+        .{ "cat <(echo ')')#2 r\\\nm", "cat <(echo ')')#2 rm" },
+        .{ "cat <(echo \")\")#2 r\\\nm", "cat <(echo \")\")#2 rm" },
+        .{ "cat <(echo 1 # )\n)#2 r\\\nm", "cat <(echo 1 # )\n)#2 rm" },
+    }) |case| {
+        std.testing.expectEqualStrings(case[1], joinLineContinuations(case[0], &buffer)) catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
 test "semantic annotation ignores unknown base command" {
     try std.testing.expect(semantic_exit_annotation("python3 myscript.py", 1, "") == null);
 }
@@ -1824,7 +2009,8 @@ const fuzz_fragments = [_][]const u8{
     "--hard", "clean", "-fd",    "checkout", ".",    "-C",     "sudo",    "doas",
     "su",     "-c",    "-u",     "root",     "env",  "nice",   "timeout", "5",
     "CI=1",   "FOO=",  "--help", "grep",     "find", "diff",   "test",    "[",
-    "cat",    "ls",
+    "cat",    "ls",    "stdbuf", "<<",       "<<-",  "<<<",    "$'",      "(",
+    "<(",     ">(",
 };
 
 const fuzz_exit_codes = [_]i64{ 0, 1, 2, 127, -1 };

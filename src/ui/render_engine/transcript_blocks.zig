@@ -1632,14 +1632,14 @@ fn hasTableCellText(text: []const u8) bool {
 }
 
 /// Cuts at the last space that fits, or at the width itself when the text
-/// continues with a space there. A word wider than the line breaks after its
-/// last path mark that fits (`tableTokenCut`).
+/// continues with a space there, without the spaces before the cut. A word
+/// wider than the line breaks after its last path mark that fits
+/// (`tableTokenCut`).
 fn tableCellCut(text: []const u8, width: usize) []const u8 {
     const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
     if (prefix.len == text.len) return prefix;
-    if (text[prefix.len] == ' ' or text[prefix.len] == '\t') return prefix;
     const at_space = display_width.wrapCutIgnoringAnsi(text, width);
-    if (at_space.len < prefix.len) return at_space;
+    if (text[prefix.len] == ' ' or at_space.len < prefix.len) return at_space;
     return tableTokenCut(text, prefix);
 }
 
@@ -5914,6 +5914,32 @@ test "wrapTableCell breaks at the column edge and never emits a blank line" {
     }
 }
 
+test "a table cell line cut at a run of spaces ends at its last word" {
+    const alloc = std.testing.allocator;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+
+    // The run crosses the cut: the space after the last column is the break,
+    // and the space before it stays off the line.
+    try wrapTableCell(alloc, "aaaa  bbbb", 5, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expectEqualStrings("aaaa", lines.items[0].text);
+    try std.testing.expectEqual(@as(usize, 4), lines.items[0].width);
+    try std.testing.expectEqualStrings("bbbb", lines.items[1].text);
+
+    // A tab right before that space has no width, and it stays off too.
+    try wrapTableCell(alloc, "aaaa\t bbbb", 4, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expectEqualStrings("aaaa", lines.items[0].text);
+    try std.testing.expectEqualStrings("bbbb", lines.items[1].text);
+
+    // The run comes before the last space that fits.
+    try wrapTableCell(alloc, "aa  bbbbbb", 7, &lines);
+    try std.testing.expectEqual(@as(usize, 2), lines.items.len);
+    try std.testing.expectEqualStrings("aa", lines.items[0].text);
+    try std.testing.expectEqualStrings("bbbbbb", lines.items[1].text);
+}
+
 test "wrapTableCell advances past zero-width units at a break" {
     const alloc = std.testing.allocator;
     var lines: std.ArrayList(TableCellLine) = .empty;
@@ -6797,4 +6823,64 @@ test "markdown rules and table edges take the theme's rule color" {
     out.clearRetainingCapacity();
     try ansi.writeMarked(alloc, &out, shared_theme.current().rule_open, "│", .plain);
     try std.testing.expectEqualStrings("\x1b[38;5;4m│\x1b[39m", out.items);
+}
+
+const themed_marker_sources = [_][]const u8{
+    "How the rules are enforced\n" ++
+        "- The list says what to do: each item gets its group's rule next to it, for example \"NEW: ask Pranit\".\n" ++
+        "- **No merge for New:** the board cannot stop the merge itself, so the New chats get the rule never merge.\n" ++
+        "  - A nested item with enough words in it to wrap onto another row\n",
+    "1. The board finds the chief by its chat, not by its tab, so a moved tab never stops it.\n" ++
+        "12. A launch command starts a chat in the right group and delivers the task with a check.\n" ++
+        "3. [ ] An open task with enough words in it to wrap onto another row\n",
+    "> A quoted line that is long enough to wrap at every width we test, with more words.\n" ++
+        "> > A nested quote that is also long enough to wrap at the widths we test here.\n",
+};
+
+fn themedMarkerRows(alloc: Allocator, theme: shared_theme.Theme, source: []const u8, cut: usize, cols: u16) ![][]u8 {
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    try processor.push(alloc, source[0..cut], &committed);
+    var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+    defer assistant_presentation.deinitEvents(alloc, &tail);
+    if (cut == source.len) {
+        try processor.flush(alloc, &committed);
+    } else {
+        _ = try processor.renderProvisional(alloc, &tail);
+    }
+    return streamedRowsForTest(alloc, committed.items, tail.items, cols);
+}
+
+test "a theme's marker colors never change where wrapped list and quote rows start" {
+    const alloc = std.testing.allocator;
+    var truecolor = shared_theme.fx_dark;
+    truecolor.list_marker_open = "\x1b[38;2;214;214;221m";
+    truecolor.quote_open = "\x1b[38;2;240;240;240m";
+    var styled = shared_theme.fx_dark;
+    styled.list_marker_open = "\x1b[1;38;5;2m";
+    styled.quote_open = "\x1b[3;38;5;3m";
+    for (themed_marker_sources) |source| for ([_]u16{ 20, 33, 44, 60, 80, 120 }) |cols| {
+        for (1..source.len + 1) |cut| {
+            const plain = try themedMarkerRows(alloc, shared_theme.fx_dark, source, cut, cols);
+            defer alloc.free(plain);
+            defer freeRowsForTest(alloc, plain);
+            for ([_]shared_theme.Theme{ truecolor, styled }) |theme| {
+                const rows = try themedMarkerRows(alloc, theme, source, cut, cols);
+                defer alloc.free(rows);
+                defer freeRowsForTest(alloc, rows);
+                std.testing.expectEqual(plain.len, rows.len) catch |err| {
+                    std.debug.print("cols={d} cut={d} list_marker={f}\n", .{ cols, cut, std.zig.fmtString(theme.list_marker_open) });
+                    return err;
+                };
+                for (plain, rows) |want, got| std.testing.expectEqualStrings(want, got) catch |err| {
+                    std.debug.print("cols={d} cut={d} list_marker={f}\n", .{ cols, cut, std.zig.fmtString(theme.list_marker_open) });
+                    return err;
+                };
+            }
+        }
+    };
 }

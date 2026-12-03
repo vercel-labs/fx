@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardownSync } from "../evals/eval-helpers";
 import { waitForRootTurnCommitted } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -69,28 +69,33 @@ const OLD_REX_SCRIPT = [
 
 function createFixture(options: FixtureOptions = {}): Fixture {
   const root = realpathSync(createIsolatedTestHome());
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  const rexBin = join(root, "rexbin");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  mkdirSync(rexBin, { recursive: true });
-  // A model-written title would replace the first prompt's title later.
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false, ...options.settings }));
-  if (options.script !== null) {
-    writeFileSync(join(rexBin, "rex"), options.script ?? fakeRexScript());
-    chmodSync(join(rexBin, "rex"), 0o755);
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const rexBin = join(root, "rexbin");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(rexBin, { recursive: true });
+    // A model-written title would replace the first prompt's title later.
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false, ...options.settings }));
+    if (options.script !== null) {
+      writeFileSync(join(rexBin, "rex"), options.script ?? fakeRexScript());
+      chmodSync(join(rexBin, "rex"), 0o755);
+    }
+    writeFileSync(join(rexBin, "status.json"), options.status ?? NAMING_ON);
+    writeFileSync(join(rexBin, "label"), options.sessionLabel ?? MADE_UP_LABEL);
+    return {
+      root,
+      home,
+      workspace: realpathSync(workspace),
+      rexBin,
+      trace: join(root, "trace.log"),
+      stderr: join(root, "stderr.log"),
+    };
+  } catch (err) {
+    runTeardownSync([["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(root)]], true);
+    throw err;
   }
-  writeFileSync(join(rexBin, "status.json"), options.status ?? NAMING_ON);
-  writeFileSync(join(rexBin, "label"), options.sessionLabel ?? MADE_UP_LABEL);
-  return {
-    root,
-    home,
-    workspace: realpathSync(workspace),
-    rexBin,
-    trace: join(root, "trace.log"),
-    stderr: join(root, "stderr.log"),
-  };
 }
 
 function launchFx(fixture: Fixture, gateway: Gateway, args = ""): Promise<TmuxSession> {

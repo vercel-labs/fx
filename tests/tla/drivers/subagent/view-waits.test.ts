@@ -22,6 +22,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runTeardown } from "../../../evals/eval-helpers";
 import { binary, targetHelpers, worktree } from "../lib/context";
 
 const TIMEOUT = 120_000;
@@ -146,49 +147,70 @@ class View {
   async start() {
     const helpers = this.helpers;
     const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
-    // fx's own profile, as the E2E helpers and the agents_menu driver make it.
-    this.home = evals.createIsolatedTestHome();
-    this.workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-view-ws-")));
-    this.tracePath = join(this.home, TRACE_FILE_NAME);
-    // The catalog the picker lists: main's model first, the payer's second.
-    this.gateway = helpers.startDynamicFakeGateway((body: string) => this.respond(body), {
-      models: [
-        { id: helpers.FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
-        { id: SECOND_MODEL, type: "language", tags: ["tool-use"] },
-      ],
-    });
-    this.session = await helpers.TmuxSession.create({
-      cmd: binary,
-      cwd: this.workspace,
-      env: {
-        HOME: this.home,
-        AI_GATEWAY_API_KEY: "fake-view-waits-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
-        FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
-        FX_PERMISSION_MODE: "auto",
-        FX_AUTO_UPGRADE: "0",
-        FX_SOUND: "0",
-        FX_TRACE_LOG: this.tracePath,
-        FX_TRACE_SCOPES: TRACE_SCOPES,
-        ...(this.instances > 1 ? { FX_TEST_INSTANCES: String(this.instances) } : {}),
-      },
-      width: 120,
-      height: 40,
-    });
-    await this.session.waitForComposer(30_000);
+    try {
+      // fx's own profile, as the E2E helpers and the agents_menu driver make it.
+      this.home = evals.createIsolatedTestHome();
+      this.workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-view-ws-")));
+      this.tracePath = join(this.home, TRACE_FILE_NAME);
+      // The catalog the picker lists: main's model first, the payer's second.
+      this.gateway = helpers.startDynamicFakeGateway((body: string) => this.respond(body), {
+        models: [
+          { id: helpers.FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+          { id: SECOND_MODEL, type: "language", tags: ["tool-use"] },
+        ],
+      });
+      this.session = await helpers.TmuxSession.create({
+        cmd: binary,
+        cwd: this.workspace,
+        env: {
+          HOME: this.home,
+          AI_GATEWAY_API_KEY: "fake-view-waits-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
+          FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: this.tracePath,
+          FX_TRACE_SCOPES: TRACE_SCOPES,
+          ...(this.instances > 1 ? { FX_TEST_INSTANCES: String(this.instances) } : {}),
+        },
+        width: 120,
+        height: 40,
+      });
+      await this.session.waitForComposer(30_000);
+    } catch (err) {
+      await this.stop(true);
+      throw err;
+    }
   }
 
-  async stop() {
-    try {
-      await this.session?.kill();
-    } finally {
-      this.gateway?.stop();
-      const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
-      if (this.home) evals.cleanupIsolatedTestHome(this.home);
-      if (this.workspace) rmSync(this.workspace, { recursive: true, force: true });
-    }
+  async stop(bodyFailed = false) {
+    const session = this.session;
+    const gateway = this.gateway;
+    const home = this.home;
+    const workspace = this.workspace;
+    this.session = undefined;
+    this.gateway = undefined;
+    this.home = "";
+    this.workspace = "";
+    await runTeardown(
+      [
+        ["session.kill", () => session?.kill()],
+        ["gateway.stop", () => gateway?.stop()],
+        [
+          "cleanupIsolatedTestHome",
+          async () => {
+            if (!home) return;
+            const evals = await import(join(worktree, "tests", "evals", "eval-helpers.ts"));
+            evals.cleanupIsolatedTestHome(home);
+          },
+        ],
+        ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+      ],
+      bodyFailed,
+    );
   }
 
   seen(): Seen[] {

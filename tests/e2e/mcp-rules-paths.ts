@@ -8,6 +8,7 @@
 // tests/tla/drivers/mcp_host/mcp-rules.test.ts.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runTeardownSync } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { fakeGatewayFinalText, fakeGatewayToolCall, startDynamicFakeGateway } from "./tmux-helpers";
@@ -130,6 +131,8 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
   let many: ReturnType<typeof startManyMcpHttpServers> | undefined;
   let locked: ReturnType<typeof Bun.serve> | null = null;
   let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let bodyFailed = false;
   try {
     const home = join(root, "home");
     const workspace = join(root, "workspace");
@@ -241,18 +244,28 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
         ...(options.mode === "ask" ? { FX_PERMISSION_MODE: "ask" } : {}),
       },
     });
-    const timer = setTimeout(() => proc.kill(), 150_000);
+    timer = setTimeout(() => proc.kill(), 150_000);
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     clearTimeout(timer);
+    timer = undefined;
     const observations = all
       .filter((s) => texts[s.id] !== undefined)
       .map((s) => ({ path: s.path, tool: s.tool, shown: s.shown(texts[s.id]!), text: texts[s.id]! }));
     return { code, stdout, stderr, observations, texts, fixtureCalls: fixtureCalls(wireLog) };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    gateway?.stop();
-    many?.stop();
-    locked?.stop(true);
-    rmSync(root, { recursive: true, force: true });
+    runTeardownSync(
+      [
+        ["clearTimeout", () => { if (timer) clearTimeout(timer); }],
+        ["gateway.stop", () => gateway?.stop()],
+        ["many.stop", () => many?.stop()],
+        ["locked.stop", () => locked?.stop(true)],
+        ["rmSync(root)", () => rmSync(root, { recursive: true, force: true })],
+      ],
+      bodyFailed,
+    );
   }
 }
 

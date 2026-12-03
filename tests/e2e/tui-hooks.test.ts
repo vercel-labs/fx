@@ -5,7 +5,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
 import {
   type FakeGatewayResponse,
@@ -54,28 +54,47 @@ let shell: Shell | null = null;
 const fixtures: Fixture[] = [];
 
 afterEach(async () => {
+  const steps: Array<readonly [string, () => void | Promise<void>]> = [];
   if (shell) {
-    await shell.session.kill();
-    shell.gateway.stop();
+    const active = shell;
     shell = null;
+    steps.push(
+      ["session.kill", () => active.session.kill()],
+      ["gateway.stop", () => active.gateway.stop()],
+    );
   }
   for (const fixture of fixtures.splice(0)) {
-    cleanupIsolatedTestHome(fixture.home);
-    rmSync(fixture.root, { recursive: true, force: true });
+    steps.push(
+      ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(fixture.home)],
+      ["rmSync(root)", () => rmSync(fixture.root, { recursive: true, force: true })],
+    );
   }
+  await runTeardown(steps);
 });
 
 // An isolated profile with hooks on, and an empty workspace. The test writes its hook files.
 function makeFixture(): Fixture {
   const home = createIsolatedTestHome();
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
-  const root = mkdtempSync(join(tmpdir(), "fx-tui-hooks-"));
-  const workspace = join(root, "workspace");
-  mkdirSync(workspace, { recursive: true });
-  const fixture = { home, workspace: realpathSync(workspace), root };
-  fixtures.push(fixture);
-  return fixture;
+  let root: string | undefined;
+  try {
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    root = mkdtempSync(join(tmpdir(), "fx-tui-hooks-"));
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const fixture = { home, workspace: realpathSync(workspace), root };
+    fixtures.push(fixture);
+    return fixture;
+  } catch (err) {
+    runTeardownSync(
+      [
+        ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+        ["rmSync(root)", () => { if (root) rmSync(root, { recursive: true, force: true }); }],
+      ],
+      true,
+    );
+    throw err;
+  }
 }
 
 function writeProjectHooks(fixture: Fixture, hooks: object): void {

@@ -4455,6 +4455,16 @@ test "status reports where the model came from alongside the model" {
     try std.testing.expect(std.mem.startsWith(u8, json, "{\"kind\":\"status\",\"model\":\"gpt-5.4\",\"model_origin\":\"FX_MODEL\","));
 }
 
+/// Checks that `actual` is `full` with its one `part` taken out, so the
+/// render that leaves `part` out still draws everything else.
+fn expectSnapshotWithout(full: []const u8, part: []const u8, actual: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const at = std.mem.find(u8, full, part) orelse return error.TestExpectedEqual;
+    const expected = try std.mem.concat(alloc, u8, &.{ full[0..at], full[at + part.len ..] });
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
 fn hooksTestStatus(hooks: HooksStatus) StatusSnapshot {
     return .{
         .model = "gpt-5.4",
@@ -4534,6 +4544,7 @@ test "status says whether hooks run here, and what is wrong, in text" {
     const unchecked = try hooksTestStatus(.not_checked).renderText(alloc);
     defer alloc.free(unchecked);
     try std.testing.expect(std.mem.find(u8, unchecked, "hooks=") == null);
+    try expectSnapshotWithout(unavailable, "[status] hooks=unavailable\n", unchecked);
 }
 
 test "status JSON carries the hook counts, and null when they could not be read" {
@@ -4579,6 +4590,7 @@ test "status JSON carries the hook counts, and null when they could not be read"
     const unchecked = try hooksTestStatus(.not_checked).renderJson(alloc);
     defer alloc.free(unchecked);
     try std.testing.expect(std.mem.find(u8, unchecked, "\"hooks\"") == null);
+    try expectSnapshotWithout(unavailable, ",\"hooks\":null", unchecked);
 }
 
 test "status reports the effort a new session starts with after the model" {
@@ -4605,6 +4617,7 @@ test "status reports the effort a new session starts with after the model" {
     const plain = try unresolved.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "effort") == null);
+    try expectSnapshotWithout(json, "\"effort\":\"xhigh\",", plain);
 }
 
 test "status JSON lists the session modes after the permission mode" {
@@ -4632,11 +4645,17 @@ test "status JSON lists the session modes after the permission mode" {
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.find(u8, text, "careful") == null);
+    try std.testing.expect(std.mem.startsWith(u8, text, "[status] model=provider/model\n"));
 
     snapshot.modes = null;
     const plain = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "\"modes\"") == null);
+    try expectSnapshotWithout(json, ",\"mode\":\"open\",\"modes\":[{\"id\":\"careful\",\"name\":\"Careful\",\"description\":\"Asks first\"},{\"id\":\"open\",\"name\":\"Open\",\"description\":\"\"}]", plain);
+    // The text never lists the modes, so it is the same without them.
+    const no_modes_text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(no_modes_text);
+    try std.testing.expectEqualStrings(no_modes_text, text);
 }
 
 test "status JSON lists ACP slash commands when present and omits them when empty" {
@@ -4661,6 +4680,7 @@ test "status JSON lists ACP slash commands when present and omits them when empt
     const plain = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "\"commands\"") == null);
+    try expectSnapshotWithout(json, "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],", plain);
 }
 
 test "config entries from the environment name their variable" {
@@ -4708,9 +4728,25 @@ test "MCP config diagnostic renders in status text and JSON but not interactive 
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    for (try snapshot.panelRows(arena.allocator())) |row| {
+    const rows = try snapshot.panelRows(arena.allocator());
+    var shown: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (rows) |row| {
         try std.testing.expect(std.mem.find(u8, row.value, "McpConfigInvalidJson") == null);
+        try shown.writer.print("{s}{s}: {s}\n", .{ if (row.item) "- " else "", row.label, row.value });
     }
+    try std.testing.expectEqualStrings(
+        \\Model: alpha
+        \\Auth: missing
+        \\Permissions: ask
+        \\Workspace: /tmp/fx
+        \\Turns: 0
+        \\Session grants: 0
+        \\Step limit: 24
+        \\Ultrafast: not requested
+        \\Updates: stable
+        \\Build: stable
+        \\
+    , shown.written());
 }
 
 test "MCP config warning renders bounded status text and JSON" {
@@ -4922,9 +4958,11 @@ test "model list explains public-only and rejected-credential catalogs" {
     const quiet_text = try shown.renderText(alloc);
     defer alloc.free(quiet_text);
     try std.testing.expect(std.mem.find(u8, quiet_text, "team-private") == null);
+    try std.testing.expectEqualStrings("[models] 1 available\n - alpha\n", quiet_text);
     const quiet_body = try shown.renderInteractiveBody(alloc);
     defer alloc.free(quiet_body);
     try std.testing.expect(std.mem.find(u8, quiet_body, "team-private") == null);
+    try std.testing.expectEqualStrings("1 available\n - alpha", quiet_body);
 }
 
 test "model list json describes each shown model when details are known" {
@@ -5451,6 +5489,29 @@ test "core session detail JSON includes assistant execution memory" {
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.find(u8, text, "started_at_ms") == null);
     try std.testing.expect(std.mem.find(u8, text, "input_tokens") == null);
+    try std.testing.expectEqualStrings(
+        \\[session] sess-exec
+        \\created_at_ms: 1
+        \\updated_at_ms: 2
+        \\language: en
+        \\history_len: 1
+        \\
+        \\[turn 1]
+        \\[user]
+        \\fetch pdf
+        \\[execution]
+        \\assistant:
+        \\Fetching artifact.
+        \\tool_call: fetch_1 web_fetch
+        \\arguments:
+        \\{"url":"https://example.com/file.pdf","prompt":"[REDACTED]"}
+        \\tool_result: fetch_1 web_fetch success
+        \\output:
+        \\<artifact_handle>artifact-file.pdf</artifact_handle>
+        \\[assistant]
+        \\artifact saved
+        \\
+    , text);
 }
 
 test "core session recovery snapshot text and json stay stable" {
@@ -5806,6 +5867,10 @@ test "core credits snapshot never lets Gateway text add lines or reach the termi
     const failed_text = try failed.renderText(std.testing.allocator);
     defer std.testing.allocator.free(failed_text);
     try std.testing.expect(std.mem.findScalar(u8, failed_text, 0x1b) == null);
+    try std.testing.expectEqualStrings(
+        \\[credits] error: denied\x1b[2J
+        \\
+    , failed_text);
 }
 
 test "core credits snapshot renders the Token Pass balance on every surface" {
@@ -6591,6 +6656,14 @@ test "hook text escapes control bytes from the hook's own text in each text rend
     const list_text = try list.render(alloc, .text);
     defer alloc.free(list_text);
     try std.testing.expect(std.mem.findScalar(u8, list_text, 0x1b) == null);
+    try std.testing.expectEqualStrings(
+        \\Hooks for /fixture
+        \\ID           EVENT       MATCHER        STATUS   FILE
+        \\bad\x1b[31m  PreToolUse  shell\x1b[31m  waiting  /fixture/.fx/hooks.json
+        \\
+        \\1 hook: 0 trusted, 1 waiting for trust. Run fx hook trust bad\x1b[31m to trust one.
+        \\
+    , list_text);
 
     const test_result: HookTestSnapshot = .{
         .event = "PreToolUse",
@@ -7007,10 +7080,12 @@ test "a mod description of only spaces gets no description row in show or the in
     defer alloc.free(preview);
     try std.testing.expect(std.mem.find(u8, preview, "Mod: glm (1.0.0)\n") != null);
     try std.testing.expect(std.mem.find(u8, preview, "description") == null);
+    try std.testing.expectEqualStrings("Mod: glm (1.0.0)\n  source       /tmp/glm\n", preview);
     const show = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = "   ", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
     defer alloc.free(show);
     try std.testing.expect(std.mem.find(u8, show, "glm\n  status       on\n") != null);
     try std.testing.expect(std.mem.find(u8, show, "description") == null);
+    try std.testing.expectEqualStrings("glm\n  status       on\n  path         /tmp/.fx/mods/glm\n", show);
     // A description with words keeps its row, in the install preview and in show.
     const worded_preview = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .description = " Coding plan", .source = "/tmp/glm" }).renderText(alloc);
     defer alloc.free(worded_preview);
@@ -7051,6 +7126,7 @@ test "ModAssetsView lists mod MCP servers after the other assets, in text and js
     const no_servers_text = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .source = "/tmp/glm" }).renderText(alloc);
     defer alloc.free(no_servers_text);
     try std.testing.expect(std.mem.find(u8, no_servers_text, "mcp") == null);
+    try std.testing.expectEqualStrings("Mod: glm (1.0.0)\n  source       /tmp/glm\n", no_servers_text);
 
     const args = [_][]const u8{"--stdio"};
     const variables = [_][]const u8{"GLM_TOKEN"};

@@ -5179,6 +5179,18 @@ const full_transcript_snapshot_clone_max_bytes: usize = 8 * 1024 * 1024;
 /// owed above the live view, so a key waits for at most one such frame
 /// (`tests/tla/flow_ledger/FlowLedger.tla` FrameBudget).
 pub const history_bytes_per_frame: usize = 128 * 1024;
+/// The smallest per-frame history budget `FX_TEST_HISTORY_SLICE_BYTES` may set.
+pub const min_test_history_bytes_per_frame: usize = 256;
+const history_slice_bytes_env = "FX_TEST_HISTORY_SLICE_BYTES";
+
+/// Returns `history_bytes_per_frame`, or `value` parsed as base-10 bytes
+/// and clamped to `[min_test_history_bytes_per_frame, history_bytes_per_frame]`.
+/// Unset or non-integer values keep the default.
+pub fn historySliceBytesFromValue(value: ?[]const u8) usize {
+    const text = value orelse return history_bytes_per_frame;
+    const parsed = std.fmt.parseInt(usize, text, 10) catch return history_bytes_per_frame;
+    return std.math.clamp(parsed, min_test_history_bytes_per_frame, history_bytes_per_frame);
+}
 
 pub const PaintTraceState = struct {
     transcript_top: u16 = 0,
@@ -5773,9 +5785,11 @@ pub const TranscriptRuntime = struct {
     /// every row above it; later frames write those rows a slice at a time
     /// (`tests/tla/flow_ledger/FlowLedger.tla` SessionSwitch).
     installed_flow_unwritten: bool = false,
-    /// The most history bytes one frame writes while rows are owed. Tests
-    /// make it small, so a short history takes many slices.
-    history_slice_bytes: usize = history_bytes_per_frame,
+    /// The most history bytes one frame writes while rows are owed. Null uses
+    /// `FX_TEST_HISTORY_SLICE_BYTES` (resolved once on viewport init) or
+    /// `history_bytes_per_frame`. Tests may assign it directly so a short
+    /// history takes many slices.
+    history_slice_bytes: ?usize = null,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
     footer_reserved_base_rows: u16 = 3,
@@ -9279,6 +9293,9 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn initViewportWithReservedRows(self: *TranscriptRuntime, metrics: *Metrics, requested_start_row: u16, min_body_rows: u16) !void {
+        if (self.history_slice_bytes == null) {
+            self.history_slice_bytes = historySliceBytesFromValue(io_mod.getenv(history_slice_bytes_env));
+        }
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
     }
 
@@ -10388,7 +10405,7 @@ pub const TranscriptRuntime = struct {
         // FrameBudget). Rows a taller footer displaces join the debt in
         // flow order.
         const owed_slice_end: u32 = if (history_behind_viewport or anchor.normal_buffer_recovery_pending)
-            anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes)
+            anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
         else
             std.math.maxInt(u32);
         const geometry_history_end = @min(target_offset, owed_slice_end);
@@ -17243,4 +17260,50 @@ test "staged assistant tail FIFO applies matching id and frees older staged entr
 
     runtime.discardStagedAssistantTail();
     try std.testing.expectEqual(@as(usize, 0), runtime.staged_assistant_tails.items.len);
+}
+
+test "historySliceBytesFromValue parses and clamps FX_TEST_HISTORY_SLICE_BYTES" {
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue(null));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue(""));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("not-a-number"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("8kb"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("-256"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("99999999999999999999999999999"));
+
+    try std.testing.expectEqual(min_test_history_bytes_per_frame, historySliceBytesFromValue("0"));
+    try std.testing.expectEqual(min_test_history_bytes_per_frame, historySliceBytesFromValue("1"));
+    try std.testing.expectEqual(min_test_history_bytes_per_frame, historySliceBytesFromValue("255"));
+    try std.testing.expectEqual(min_test_history_bytes_per_frame, historySliceBytesFromValue("256"));
+
+    try std.testing.expectEqual(@as(usize, 8192), historySliceBytesFromValue("8192"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("131072"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("131073"));
+    try std.testing.expectEqual(history_bytes_per_frame, historySliceBytesFromValue("1048576"));
+}
+
+test "initViewport resolves FX_TEST_HISTORY_SLICE_BYTES once and preserves explicit overrides" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put(history_slice_bytes_env, "8192");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var runtime: TranscriptRuntime = .{};
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    try runtime.initViewport(&metrics, 1);
+    try std.testing.expectEqual(@as(?usize, 8192), runtime.history_slice_bytes);
+
+    // Changing the env afterwards does not re-read once resolved.
+    try env.put(history_slice_bytes_env, "4096");
+    try runtime.initViewport(&metrics, 1);
+    try std.testing.expectEqual(@as(?usize, 8192), runtime.history_slice_bytes);
+
+    // An explicit assignment before initViewport is preserved.
+    var explicit: TranscriptRuntime = .{};
+    defer explicit.deinit(alloc);
+    explicit.history_slice_bytes = 1024;
+    try explicit.initViewport(&metrics, 1);
+    try std.testing.expectEqual(@as(?usize, 1024), explicit.history_slice_bytes);
 }

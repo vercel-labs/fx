@@ -593,6 +593,27 @@ pub fn sourceShown() bool {
     return source_name_set and source_shown;
 }
 
+/// The whole recorded source, kept by value so a switch that fails can put
+/// it back with the theme it leaves on screen.
+pub const Source = struct {
+    name_buf: @TypeOf(source_name_buf) = undefined,
+    name_len: usize = 0,
+    name_set: bool = false,
+    pin: Pin = .none,
+    shown: bool = false,
+};
+
+pub fn currentSource() Source {
+    var saved: Source = .{ .name_len = source_name_len, .name_set = source_name_set, .pin = source_pin, .shown = source_shown };
+    @memcpy(saved.name_buf[0..source_name_len], source_name_buf[0..source_name_len]);
+    return saved;
+}
+
+pub fn restoreSource(saved: Source) void {
+    setSource(if (saved.name_set) saved.name_buf[0..saved.name_len] else null, saved.pin);
+    source_shown = saved.shown;
+}
+
 pub fn variantPinned() bool {
     return source_pin != .none;
 }
@@ -1870,6 +1891,25 @@ test "closingFor resets exactly what the open set" {
     try std.testing.expectEqualStrings("\x1b[39m\x1b[22m\x1b[23m", closingFor("\x1b[1;3;38;2;1;2;3m"));
     try std.testing.expectEqualStrings("\x1b[39m\x1b[49m\x1b[22m", closingFor("\x1b[48;5;255m\x1b[38;5;235m\x1b[1m"));
     try std.testing.expectEqualStrings("\x1b[39m\x1b[49m", closingFor(fx_dark.approval_button_inactive_style));
+}
+
+test "a saved source comes back whole" {
+    defer setSource(null, .none);
+    setSource("geist", .none);
+    noteSourceShown(true);
+    const saved = currentSource();
+    setSource(null, .dark);
+    restoreSource(saved);
+    try std.testing.expectEqualStrings("geist", sourceName().?);
+    try std.testing.expectEqual(Pin.none, sourcePin());
+    try std.testing.expect(sourceShown());
+
+    setSource(null, .off);
+    const pinned = currentSource();
+    setSource("geist", .none);
+    restoreSource(pinned);
+    try std.testing.expect(sourceName() == null);
+    try std.testing.expectEqual(Pin.off, sourcePin());
 }
 
 test "a named source shows only once the theme applied for it is recorded as its own" {

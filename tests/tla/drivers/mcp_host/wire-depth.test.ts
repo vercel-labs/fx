@@ -15,6 +15,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runTeardownSync } from "../../../evals/eval-helpers";
 import { artifacts, binary, targetHelpers, worktree } from "../lib/context";
 import { fixture, fxEnv, save, writeProfile } from "./driver";
 import { checkTrace, type TraceRecord, type Verdict } from "./trace";
@@ -53,6 +54,7 @@ async function run(c: Case, index: number): Promise<TraceRecord> {
   const home = realpathSync(mkdtempSync(join("/tmp", "fx-tla-mcp-")));
   let gateway: { baseUrl: string; chatUrl: string; requests: Array<{ body: string }>; stop: () => void } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let bodyFailed = false;
   try {
     const f = fixture(artifacts, `wire-depth-${index}`, { home });
     writeProfile(f, {
@@ -107,10 +109,18 @@ async function run(c: Case, index: number): Promise<TraceRecord> {
     };
     save(join(f.base, "record.json"), { record, stdout: stdout.slice(0, 200), stderr: stderr.slice(0, 300), log: existsSync(traceLog) ? readFileSync(traceLog, "utf8").split("\n").filter((l) => l.includes("JSON refused")).slice(0, 3) : [] });
     return record;
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    if (timer) clearTimeout(timer);
-    gateway?.stop();
-    rmSync(home, { recursive: true, force: true });
+    runTeardownSync(
+      [
+        ["clearTimeout", () => { if (timer) clearTimeout(timer); }],
+        ["gateway.stop", () => gateway?.stop()],
+        ["rmSync(home)", () => rmSync(home, { recursive: true, force: true })],
+      ],
+      bodyFailed,
+    );
   }
 }
 

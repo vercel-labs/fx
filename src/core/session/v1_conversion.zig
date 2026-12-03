@@ -205,6 +205,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
         // Asked only when a folder is left, so a scan with nothing to read
         // is complete however late it starts.
         if (stopNow(stop)) {
+            debug_trace.logf("convert", "action=ScanCancelled session={s} scan=roots", .{id});
             alloc.free(id);
             complete.* = false;
             break;
@@ -267,6 +268,7 @@ pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete
         const id = (try candidates.nextId(alloc, null)) orelse break;
         defer alloc.free(id);
         if (stopNow(stop)) {
+            debug_trace.logf("convert", "action=ScanCancelled session={s} scan=strays", .{id});
             complete.* = false;
             break;
         }
@@ -364,7 +366,10 @@ pub fn listRoots(
     errdefer catalog.deinit(alloc);
     for (catalog.invalid_ids.items) |id| {
         // Reading each one costs I/O, so a closed menu ends this loop too.
-        if (cancel) |stop| if (stop.load(.acquire)) return error.Cancelled;
+        if (cancel) |stop| if (stop.load(.acquire)) {
+            debug_trace.logf("convert", "action=ListUnreadableCancelled session={s}", .{id});
+            return error.Cancelled;
+        };
         const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
@@ -2034,4 +2039,33 @@ test "hasFolder distinguishes absent v1 folders from non-directory profile paths
         try tmp.dir.createDirPath(io, ".fx/sessions/v1-session-id");
         try std.testing.expectEqual(true, try hasFolder(home, "v1-session-id"));
     }
+}
+
+test "listRoots ends as cancelled when the caller has already stopped" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/two");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "roots-cancel.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, listRoots(alloc, home, null, &cancel));
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 65536);
+    defer alloc.free(trace);
+    // The stop is said out loud, so a closed menu leaves a record.
+    try std.testing.expect(std.mem.find(u8, trace, "session catalog cache cancelled read=0") != null);
 }
