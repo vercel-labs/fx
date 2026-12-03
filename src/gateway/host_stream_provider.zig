@@ -80,6 +80,7 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
         // The host writes no compaction block, but its replies bind their
         // reasoning as the native Gateway's do.
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+        .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
         // The host sends the native Gateway's request body, so a GPT-6 turn
         // keeps the session's first effort and names a change as an update.
         .effort_updates_fn = vercel_model_policy.effortUpdates,

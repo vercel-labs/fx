@@ -121,6 +121,16 @@ async function withSession(model: string, options: Partial<ProviderGatewayOption
   }
 }
 
+/** A pane's text as one line: a notice wraps at the pane's width. */
+function flat(pane: string): string {
+  return pane.replace(/\s+/g, " ");
+}
+
+/** How many times the pane shows the note a manual compaction on `model` shows first. */
+function noteCount(pane: string, model: string): number {
+  return flat(pane).split(`Compaction can drop the saved thinking of ${model}, so the next reply may miss some context. Press Esc to cancel.`).length - 1;
+}
+
 /** The first agent request whose newest user message names `turn`. */
 function agentRequestFor(observed: { body: Body }[], from: number, turn: number) {
   return observed.slice(from).map((request) => request.body).find((body) => !isCompactionRequest(body) && !isFxSummaryRequest(body) && lastUserText(body).includes(`TURN ${turn}`));
@@ -1743,6 +1753,75 @@ describe("provider compaction", () => {
       expect(JSON.stringify(conversationOf(seventh))).toContain(`model: ${claude}`);
       expect(eighth.prompt.slice(0, seventh.prompt.length).map(withoutCacheMarkers)).toEqual(seventh.prompt.map(withoutCacheMarkers));
       expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on Claude, /compact first notes that the saved thinking can drop, and Esc then cancels the compaction the next message would run", async () => {
+    const claude = FAMILIES.anthropic.model;
+    await withTerminal(claude, {}, async (terminal, { observed, counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      const scheduled = await terminal.waitForPane((text) => text.includes("Context will be compacted before your next message."), 15_000);
+      expect(noteCount(scheduled, claude)).toBe(1);
+      // A second /compact only repeats the one that waits, so it notes nothing new.
+      await terminal.waitForStableComposer(10_000);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      expect(noteCount(await terminal.captureFullScrollback(), claude)).toBe(1);
+      await terminal.sendKeys("Escape");
+      await terminal.waitForText("Compaction cancelled. Try /compact again when ready.", 10_000);
+      await terminal.waitForStableComposer(10_000);
+      const before = observed.length;
+      await runTurns(terminal, 7, 7);
+      // Nothing compacted: turn 7 sends the conversation as it was.
+      expect(counts.provider).toBe(0);
+      expect(counts.fx).toBe(0);
+      const seventh = agentRequestFor(observed, before, 7)!;
+      expect(JSON.stringify(conversationOf(seventh))).toContain("TURN 1");
+      expect(conversationOf(seventh).some(isFxSummary)).toBe(false);
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on GPT-6, /compact notes that the saved thinking can drop, and without Esc the next message compacts as before", async () => {
+    const gpt = FAMILIES.openai.model;
+    await withTerminal(gpt, {}, async (terminal, { observed, counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      const scheduled = await terminal.waitForPane((text) => text.includes("Context will be compacted before your next message."), 15_000);
+      expect(noteCount(scheduled, gpt)).toBe(1);
+      const before = observed.length;
+      await runTurns(terminal, 7, 7);
+      expect(counts.provider).toBe(1);
+      expect(observed.slice(before).find((request) => request.kind === "compaction")!.model).toBe(gpt);
+      // The note is the person's, never the model's.
+      expect(JSON.stringify(agentRequestFor(observed, before, 7)!)).not.toContain("saved thinking");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on Claude 4.5, a /compact that finds nothing to compact shows no note about saved thinking", async () => {
+    const sonnet = "anthropic/claude-sonnet-4.5";
+    await withTerminal(sonnet, {}, async (terminal, { counts }) => {
+      await runTurns(terminal, 1, 1);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("No context to compact.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      expect(noteCount(await terminal.captureFullScrollback(), sonnet)).toBe(0);
+      expect(counts.fx).toBe(0);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on Gemini, /compact compacts with no note about saved thinking", async () => {
+    const gemini = "google/gemini-3-pro";
+    await withTerminal(gemini, {}, async (terminal, { counts }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      const compacted = await terminal.waitForText("Context compacted", 30_000);
+      expect(flat(compacted)).not.toContain("saved thinking");
+      expect(flat(await terminal.captureFullScrollbackEscapes())).not.toContain("saved thinking");
+      expect(counts.provider).toBe(0);
     });
   }, 240_000);
 

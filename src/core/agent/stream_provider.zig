@@ -853,6 +853,14 @@ pub const Provider = struct {
     /// `model` takes a change of reasoning effort as a message in the
     /// conversation through this provider (D106).
     effort_updates_fn: ?*const fn (model: []const u8) bool = null,
+    /// OpenAI or Anthropic made `model`, in any form this provider names it
+    /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
+    from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+
+    pub fn fromOpenAIOrAnthropic(self: Provider, model: []const u8) bool {
+        const made = self.from_openai_or_anthropic_fn orelse return false;
+        return made(model);
+    }
 
     pub fn effortUpdates(self: Provider, model: []const u8) bool {
         const takes = self.effort_updates_fn orelse return false;
@@ -1256,4 +1264,20 @@ test "a provider's replies bind where its compaction policy compacts, unless it 
     try std.testing.expect(host.bindsReasoning("google/gemini-3-pro"));
     const neither: Provider = .{ .stream_fn = Policy.stream };
     try std.testing.expect(!neither.bindsReasoning("anthropic/claude-opus-5.1"));
+}
+
+test "a provider says which models OpenAI or Anthropic made, and one that does not say claims none" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn anthropicOnly(model: []const u8) bool {
+            return std.mem.startsWith(u8, model, "anthropic/");
+        }
+    };
+    const said: Provider = .{ .stream_fn = Policy.stream, .from_openai_or_anthropic_fn = Policy.anthropicOnly };
+    try std.testing.expect(said.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
+    try std.testing.expect(!said.fromOpenAIOrAnthropic("google/gemini-3-pro"));
+    const silent: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expect(!silent.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
 }

@@ -76,6 +76,36 @@ pub fn bindsReasoningAnyForm(model: []const u8) bool {
     return false;
 }
 
+/// Whether OpenAI or Anthropic made `model`, at any version and in every form
+/// a route names it: a Gateway id, a bare id, a Codex id, a Bedrock or Vertex
+/// id, or a custom connection's id. Their APIs keep a reply's saved thinking
+/// only while the conversation before it goes out unchanged, which a manual
+/// compaction does not keep. Wider than `bindsReasoningAnyForm` on purpose:
+/// older versions count too.
+pub fn fromOpenAIOrAnthropic(model: []const u8) bool {
+    for (openai_anthropic_vendors) |vendor| {
+        if (std.ascii.startsWithIgnoreCase(model, vendor)) return true;
+    }
+    const last_slash = std.mem.findScalarLast(u8, model, '/');
+    const name = if (last_slash) |slash| model[slash + 1 ..] else model;
+    if (ascii_case.containsIgnoreCase(name, bedrock_anthropic_vendor)) return true;
+    for (openai_anthropic_families) |family| {
+        if (std.ascii.startsWithIgnoreCase(name, family)) return true;
+    }
+    return isOpenAIReasoningSeries(name);
+}
+
+const openai_anthropic_vendors = [_][]const u8{ "anthropic/", "openai/" };
+/// Bedrock names Anthropic's models "anthropic.claude-…", with an optional
+/// region before it, as in "us.anthropic.claude-…".
+const bedrock_anthropic_vendor = "anthropic.";
+const openai_anthropic_families = [_][]const u8{ "claude", "gpt-", "chatgpt-", "codex-" };
+
+/// OpenAI's "o1", "o3-mini", "o4-mini": an "o" and then a digit.
+fn isOpenAIReasoningSeries(name: []const u8) bool {
+    return name.len >= 2 and std.ascii.toLower(name[0]) == 'o' and std.ascii.isDigit(name[1]);
+}
+
 /// `model` without the vendor prefix of its own family: "anthropic/" before
 /// "claude-" and "openai/" before "gpt-". Another vendor's prefix stays, so
 /// "openai/claude-opus-4.6" names no Claude model.
@@ -182,6 +212,32 @@ test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
     }
     try std.testing.expect(bindsReasoningAnyForm("anthropic/claude-opus-5.1"));
     try std.testing.expect(bindsReasoningAnyForm("openai/gpt-6.1-sol"));
+}
+
+test "every OpenAI and Anthropic model is theirs, at any version and in any form a route names it" {
+    for ([_][]const u8{
+        "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5",  "anthropic/claude-sonnet-4.5", "anthropic/claude-3-haiku",
+        "openai/gpt-6.2-sol",         "openai/gpt-6.1-astra",       "openai/gpt-5.4-mini",         "openai/gpt-oss-120b",
+        "openai/o3",                  "openai/text-embedding-3",    "claude-opus-4-6",             "claude-3-7-sonnet-20250219",
+        "Claude-Opus-4-6",            "gpt-6.1-sol",                "gpt-5.3-codex",               "chatgpt-4o-latest",
+        "codex-mini-latest",          "o1",                         "o3-mini",                     "o4-mini",
+        "anthropic.claude-opus-4-6",  "us.anthropic.claude-sonnet", "bedrock/anthropic.claude-3",  "vertex/claude-opus-4@20260115",
+        "openrouter/openai/gpt-6",    "azure/gpt-6.1-sol",
+    }) |model| {
+        try std.testing.expect(fromOpenAIOrAnthropic(model));
+    }
+    for ([_][]const u8{
+        "google/gemini-3-pro", "gemini-4-hydrogen", "xai/grok-5",        "grok-4.20",    "deepseek/deepseek-r1", "moonshotai/kimi-k2",
+        "zai/glm-5.3",         "local-model",       "mistral/codestral", "oxygen-1",     "o",                    "",
+        "claud",               "gpt",               "fixture/model",     "meta/llama-5",
+    }) |model| {
+        try std.testing.expect(!fromOpenAIOrAnthropic(model));
+    }
+    // Wider than the models whose provider compacts: older versions count too.
+    for ([_][]const u8{ "anthropic/claude-sonnet-4.5", "openai/gpt-5.6-sol", "claude-3-7-sonnet-20250219", "gpt-5.4-mini" }) |model| {
+        try std.testing.expect(!bindsReasoningAnyForm(model));
+        try std.testing.expect(fromOpenAIOrAnthropic(model));
+    }
 }
 
 test "only GPT-6 and later take effort changes as messages" {

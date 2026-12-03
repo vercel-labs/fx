@@ -154,6 +154,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .project_replay_fn = vercel_protocol.selectReplayParts,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+    .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
     .effort_updates_fn = vercel_model_policy.effortUpdates,
 };
@@ -402,6 +403,13 @@ test "the Gateway stream says which replies bind their reasoning in every form, 
     for ([_][]const u8{ "claude-sonnet-4-5-20250929", "gemini-4-hydrogen", "grok-4.20", "local-model" }) |model| {
         try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
     }
+}
+
+test "the Gateway stream names every OpenAI and Anthropic model as theirs, whatever its version" {
+    try std.testing.expect(agent_stream_provider.from_openai_or_anthropic_fn == &vercel_model_policy.fromOpenAIOrAnthropic);
+    try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
+    try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic("openai/gpt-5.4-mini"));
+    try std.testing.expect(!agent_stream_provider.fromOpenAIOrAnthropic("google/gemini-3-pro"));
 }
 
 test "configured credentials cannot authorize the Gateway transport" {

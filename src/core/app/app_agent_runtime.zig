@@ -1518,6 +1518,32 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// A compaction that runs at once shows its note once the compactor
+        /// has found turns to compact, before any request: one that finds
+        /// none drops nothing, so it shows none.
+        const ManualCompactionNote = struct {
+            arena: std.mem.Allocator,
+            deps: *const runtime_deps.AgentRuntimeDeps,
+            model: []const u8,
+
+            fn show(context: *anyopaque) anyerror!void {
+                const self: *const ManualCompactionNote = @ptrCast(@alignCast(context));
+                showManualCompactionNote(self.arena, self.deps, self.model);
+            }
+        };
+
+        /// Shows before the compaction sends anything, so the Esc it names
+        /// still cancels it with nothing lost. The note is display only.
+        fn showManualCompactionNote(arena: std.mem.Allocator, deps: *const runtime_deps.AgentRuntimeDeps, model: []const u8) void {
+            const note = agent_runtime.manualCompactionNote(arena, deps.agent_stream_provider, model, .escape_key) catch |err| {
+                debug_trace.logf("context_compaction", "manual compaction note not built: {s}", .{@errorName(err)});
+                return;
+            } orelse return;
+            deps.pushContextInformation(note) catch |err| {
+                debug_trace.logf("context_compaction", "manual compaction note not shown: bytes={d} err={s}", .{ note.len, @errorName(err) });
+            };
+        }
+
         fn compactWithActivity(
             app: *App,
             agent: *AppAgent,
@@ -1539,6 +1565,8 @@ pub fn Runtime(comptime App: type) type {
             // right before the next message is sent: only that request can
             // go to the provider exactly as the conversation went before.
             if (job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null) {
+                // A /compact that repeats the one already waiting adds no compaction, so no second note.
+                if (!agent.session.agent.compaction_requested) showManualCompactionNote(arena, &deps, job.model);
                 agent.session.agent.compaction_requested = true;
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
@@ -1594,11 +1622,13 @@ pub fn Runtime(comptime App: type) type {
             // go into a new summary with every other turn, however small, as
             // the next turn would compact them.
             const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
             // The summary works in the allocator under the arena, which
             // frees as the summary goes (`compactor.compact`).
             const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
                 .operation_id = operation_id,
                 .activity_origin = .manual,
+                .before_summary = .{ .context = &note, .run_fn = ManualCompactionNote.show },
                 .instructions = pre_compact.instructions,
                 .compactor = .{
                     .history = job.history,

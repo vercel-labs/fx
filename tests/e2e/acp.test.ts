@@ -3977,6 +3977,8 @@ describe("acp: model-independent", () => {
         expect(tinyCompact.promptResult.error?.code).toBe(-32600);
         expect(tinyCompact.promptResult.error?.message).toBe("No context to compact.");
         expect(gateway.requests).toHaveLength(1);
+        // Nothing compacts, so nothing can drop: no note about saved thinking.
+        expect(JSON.stringify(tinyCompact.messages)).not.toContain("saved thinking");
 
         // Next turn still sends the untouched first turn without compaction or /compact.
         expect((await runPrompt(client, "Still here?", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
@@ -3993,6 +3995,58 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  for (const { model, notices } of [
+    { model: FAKE_GATEWAY_MODEL, notices: true },
+    { model: FAKE_GATEWAY_MODEL, notices: false },
+    { model: "google/gemini-3-pro", notices: true },
+  ]) {
+    test(
+      `ACP /compact on ${model} ${notices ? "with" : "without"} client notices notes the saved thinking only for OpenAI and Anthropic models, and never to the model`,
+      async () => {
+        const note = `Compaction can drop the saved thinking of ${model}, so the next reply may miss some context. Stop this prompt to cancel.`;
+        const root = createIsolatedRoot("fx-acp-manual-compact-note-");
+        writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_NOTE_LINE\n".repeat(3_500));
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("compact_note_read", "read_file", { path: "notes.txt" }),
+          finalText("Read notes.txt."),
+          finalText("Second reply."),
+          finalText("Condensed notes from reading notes.txt."),
+          finalText("ACP_AFTER_COMPACT_NOTE"),
+        ], {
+          models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+        });
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: model } });
+          await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+          expect((await noticeTurn(client, "Read notes.txt.")).stopReason).toBe("end_turn");
+          expect((await noticeTurn(client, "Short follow-up.")).stopReason).toBe("end_turn");
+
+          const compact = await noticeTurn(client, "/compact");
+          expect(compact.stopReason).toBe("end_turn");
+          expect(gateway.requests).toHaveLength(4);
+          const shown = [...compact.notices.map((notice) => notice.title), ...compact.messages.map((message) => message.text)];
+          if (model === FAKE_GATEWAY_MODEL) {
+            expect(shown).toEqual([note]);
+            if (notices) expect(compact.notices).toEqual([{ severity: "info", title: note }]);
+            else expect(compact.notices).toEqual([]);
+          } else {
+            expect(shown.join("\n")).not.toContain("saved thinking");
+          }
+          expect(gateway.requests[3]!.body).not.toContain("saved thinking");
+
+          expect((await noticeTurn(client, "Continue after compact.")).stopReason).toBe("end_turn");
+          expect(gateway.requests[4]!.body).not.toContain("saved thinking");
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "ACP /compact that names calls to rerun is an ordinary prompt, not a compaction",
@@ -4129,6 +4183,10 @@ describe("acp: model-independent", () => {
         const cancelDone = await readUntilResponses(client, [32, 33], TIMEOUT);
         releaseCompact.resolve();
         expect(cancelDone.responses.get(32)?.result?.stopReason).toBe("cancelled");
+        // The note came before the summary was asked for, so the cancel had it to act on.
+        expect(noticeUpdates([...steerDuringCompact.messages, ...cancelDone.messages]).messages.map((message) => message.text)).toEqual([
+          `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Stop this prompt to cancel.`,
+        ]);
 
         // Session stays healthy after cancelled compaction and keeps uncompacted history.
         const followUp = await runPrompt(client, "Still working?", TIMEOUT);
