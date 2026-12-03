@@ -378,6 +378,69 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
   );
 
   test(
+    "/copy ends a command whose $ a line continuation carries onto an empty line at its closing quote",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      // sh, dash, bash, and zsh read `$\<newline><newline>(` as a plain `$`
+      // and a newline, so each command ends at its closing quote, and the
+      // `$` and `(hello` lines after it are its output.
+      const reply =
+        "Two commands\n" +
+        "```bash\n$ echo \"$\\\n\n(hello\"\n$\n(hello\n$ echo done\ndone\n```\n" +
+        "```bash\n$ printf \"${x:-$\\\n\n(hello}\"\n$\n(hello\n$ echo done\ndone\n```\n";
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("show the commands");
+        await session.waitForReplyAndTurnEnd("Two commands", 10_000);
+        for (const [target, text] of [
+          ["cmd_echo", "echo \"$\\\n\n(hello\"\necho done\n"],
+          ["cmd_printf_x", "printf \"${x:-$\\\n\n(hello}\"\necho done\n"],
+        ]) {
+          if (existsSync(capturePath)) rmSync(capturePath);
+          await session.sendText(`/copy ${target}`);
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000).catch(() => {});
+          expect({ target, copied: existsSync(capturePath) ? readFileSync(capturePath, "utf8") : null }).toEqual({ target, copied: text });
+        }
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "/copy copies the newest reply after a moved or space-padded picker was dismissed",
     async () => {
       if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");

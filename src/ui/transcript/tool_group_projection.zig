@@ -9074,36 +9074,85 @@ const ShortTextScan = struct {
     /// of a `$( )` inside it, as in `"$(( $(printf "1") ))"`, must not end the
     /// quotes around it. A `\` outside single quotes takes the byte after it,
     /// and a quoted `(` or `)`, as in `$(printf ")")`, opens or closes nothing.
+    /// In a `$( )` inside it the words are a command's: a `#` that starts a
+    /// word starts a comment, as in `$(( 1 + $(echo 2 # don't) ))`, and a
+    /// quote in the comment opens nothing. In the arithmetic itself a `#` is
+    /// part of a number, as in `16#ff`.
     fn arithmetic(self: *ShortTextScan, keep: bool) Error!void {
-        var depth: usize = 0;
-        var quote: u8 = 0;
-        while (self.index < self.command.len) {
-            const byte = self.command[self.index];
-            if (quote == '\'') {
-                self.index += 1;
-                if (byte == '\'') quote = 0;
+        const command = self.command;
+        // Each part open at the scan, innermost last: one entry for each `(`
+        // of arithmetic, one for each `(` of a command, and one for each pair
+        // of double quotes, so quotes inside a `$( )` in double quotes are
+        // their own.
+        const Part = enum { arithmetic, command, double };
+        var parts: std.ArrayList(Part) = .empty;
+        // The scan is at the `$` of `$((`.
+        self.index = arithmeticOpener(command, self.index) orelse self.index + 1;
+        try parts.appendSlice(self.scratch, &.{ .arithmetic, .arithmetic });
+        // Whether the byte at the scan starts a word of a command.
+        var word_start = false;
+        while (self.index < command.len and parts.items.len > 0) {
+            const byte = command[self.index];
+            if (byte == '\\') {
+                // A line continuation joins the word around it.
+                if (self.index + 1 < command.len and command[self.index + 1] != '\n') word_start = false;
+                self.index = @min(self.index + 2, command.len);
                 continue;
             }
-            if (byte == '\\' and self.index + 1 < self.command.len) {
-                self.index += 2;
-                continue;
+            if (byte == '$') {
+                if (arithmeticOpener(command, self.index)) |end| {
+                    try parts.appendSlice(self.scratch, &.{ .arithmetic, .arithmetic });
+                    self.index = end;
+                    word_start = false;
+                    continue;
+                }
+                const open = command_lex.skipLineContinuations(command, self.index + 1);
+                if (open < command.len and command[open] == '(') {
+                    try parts.append(self.scratch, .command);
+                    self.index = open + 1;
+                    word_start = true;
+                    continue;
+                }
             }
             self.index += 1;
-            if (quote == '"') {
-                if (byte == '"') quote = 0;
-                continue;
-            }
-            switch (byte) {
-                '\'', '"' => quote = byte,
-                '(' => depth += 1,
-                ')' => {
-                    depth -|= 1;
-                    if (depth == 0) break;
+            switch (parts.items[parts.items.len - 1]) {
+                .double => if (byte == '"') {
+                    _ = parts.pop();
                 },
-                else => {},
+                .arithmetic => switch (byte) {
+                    '(' => try parts.append(self.scratch, .arithmetic),
+                    ')' => _ = parts.pop(),
+                    '"' => try parts.append(self.scratch, .double),
+                    '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
+                    else => {},
+                },
+                .command => {
+                    switch (byte) {
+                        '#' => if (word_start) {
+                            self.index = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
+                        },
+                        '(' => try parts.append(self.scratch, .command),
+                        ')' => _ = parts.pop(),
+                        '"' => try parts.append(self.scratch, .double),
+                        '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
+                        else => {},
+                    }
+                    word_start = std.mem.findScalar(u8, " \t\n;&|<>()", byte) != null;
+                },
             }
         }
         try self.emit(keep, "$(())");
+    }
+
+    /// Where the `$((` that starts at `at` ends, or null when `at` starts
+    /// none. A line continuation may come between its bytes.
+    fn arithmeticOpener(command: []const u8, at: usize) ?usize {
+        if (at >= command.len or command[at] != '$') return null;
+        const first = command_lex.skipLineContinuations(command, at + 1);
+        if (first >= command.len or command[first] != '(') return null;
+        const second = command_lex.skipLineContinuations(command, first + 1);
+        if (second >= command.len or command[second] != '(') return null;
+        return second + 1;
     }
 
     /// A here-document's `<<` and delimiter, which stay as `<< ''`. Its body
@@ -16737,13 +16786,16 @@ test "a double-quoted here-document delimiter reads its escapes and line continu
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // sh, dash, bash, and zsh read the delimiters `EOF`, `E"F`, and `E\xF`,
+    // sh, dash, bash, and zsh read the delimiters `EOF`, `E"F`, `E\xF`,
+    // `E$F`, and ``E`F``,
     // so the body never runs and `wc` does.
     for ([_][]const u8{
         "cat <<\"E\\\nOF\"\nThe model's notes\nEOF\nwc -l notes.md",
         "cat <<\"E\\\"F\"\nThe model's notes\nE\"F\nwc -l notes.md",
         "cat <<\"E\\\\F\"\nThe model's notes\nE\\F\nwc -l notes.md",
         "cat <<\"E\\xF\"\nThe model's notes\nE\\xF\nwc -l notes.md",
+        "cat <<\"E\\$F\"\nThe model's notes\nE$F\nwc -l notes.md",
+        "cat <<\"E\\`F\"\nThe model's notes\nE`F\nwc -l notes.md",
     }) |command| {
         std.testing.expectEqualStrings("cat, wc", (try shortCommand(a, command)).?) catch |err| {
             std.debug.print("command: {s}\n", .{command});
@@ -16762,6 +16814,45 @@ test "a quoted parenthesis in arithmetic opens or closes nothing" {
         "echo $(( $(printf ')' | wc -c) ))\nls -la",
         // In single quotes a `\` is plain, so the `'` after it closes them.
         "echo $(( $(printf '\\' | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a comment in a $( ) inside arithmetic runs to its newline, and its quotes open nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // dash, bash, and zsh read `# don't` as a comment, so its `'` opens
+    // nothing, and each command runs echo, then ls. In the arithmetic itself
+    // `#` starts no comment: bash and zsh read `16#ff` as a number, and dash
+    // refuses it. Inside a word it starts no comment either.
+    for ([_][]const u8{
+        "echo $(( 1 + $(echo 2 # don't\n) ))\nls -la",
+        "echo $(( 1 + $( # don't\necho 2\n) ))\nls -la",
+        "echo $(( 16#ff + 1 ))\nls -la",
+        "echo $(( 1 + $(echo 2#1) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "quotes of a $( ) in double quotes inside arithmetic are their own" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The `"` after `printf` opens new quotes inside the inner `$( )`, so its
+    // `)))` closes nothing, and the command runs echo, then ls.
+    for ([_][]const u8{
+        "echo \"$(( $(echo \"$(printf \")))\" | wc -c)\") ))\"\nls -la",
+        "echo $(( $(echo \"$(printf \")\")\" | wc -c) ))\nls -la",
+        "echo $(( $(echo \"$(( 1 + $(printf \")\" | wc -c) ))\") ))\nls -la",
     }) |command| {
         std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
             std.debug.print("command: {s}\n", .{command});
