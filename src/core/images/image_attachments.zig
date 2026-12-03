@@ -429,7 +429,7 @@ pub fn openVisionRegularFile(canonical_path: []const u8) !VisionRegularFile {
     if (!std.Io.Dir.path.isAbsolute(canonical_path)) return error.InvalidPath;
 
     const cwd = std.Io.Dir.cwd();
-    const initial = cwd.statFile(io_mod.getIo(), canonical_path, .{
+    const initial = io_mod.statFile(cwd, canonical_path, .{
         .follow_symlinks = false,
     }) catch |err| switch (err) {
         error.NotDir, error.SymLinkLoop => return error.NotRegularFile,
@@ -5452,4 +5452,34 @@ test "clipboard image bytes reject oversized and unknown data" {
     defer alloc.free(oversized);
     try std.testing.expectError(error.ImageTooLarge, clipboardImageAttachmentFromBytes(alloc, oversized));
     try std.testing.expectError(error.UnsupportedImageType, clipboardImageAttachmentFromBytes(alloc, "not an image"));
+}
+
+test "openVisionRegularFile returns NotRegularFile when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/img.png", .data = "png" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "img.png" });
+    defer alloc.free(missing);
+    try std.testing.expectError(error.FileNotFound, openVisionRegularFile(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "img.png" });
+    defer alloc.free(present);
+    var opened = try openVisionRegularFile(present);
+    opened.close();
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "img.png" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotRegularFile, openVisionRegularFile(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "img.png" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotRegularFile, openVisionRegularFile(ancestor_blocked));
 }
