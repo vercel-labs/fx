@@ -237,12 +237,9 @@ fn open(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.D
     if (try openTool(ctx, input)) |result| return result;
     if (try openServer(ctx, input)) |result| return result;
     if (try changedServer(ctx, input.target)) |result| return result;
-    if (alsoListedAs(ctx, input.target)) |listed| return nothingNamed(
-        ctx,
-        if (listed == .mcp_server) "MCP server" else "tool",
-        input.target,
-    );
-    if (core_types.isMcpToolName(input.target)) return nothingNamed(ctx, "tool", input.target);
+    if (alsoListedAs(ctx, input.target) != null or core_types.isMcpToolName(input.target)) {
+        return nothingInMenu(ctx, input.target);
+    }
     // A skill installed since the turn started, or a manual-only skill, isn't
     // in the visible menu; reading it by name finds it (and lookupOf admitted
     // it under `skill`).
@@ -279,6 +276,14 @@ fn nothingNamed(ctx: tool_dispatch.DispatchContext, noun: []const u8, name: []co
         ctx,
         "No {s} named {f} is in the toolbox menu. Use toolbox search to find it.",
         .{ noun, model_context_encoding.scalar(name) },
+    );
+}
+
+fn nothingInMenu(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator.Error!tool_dispatch.ToolResult {
+    return tool_dispatch.failureWithScalar(
+        ctx,
+        "Nothing named {f} is in the toolbox menu. Use toolbox search to find it.",
+        .{model_context_encoding.scalar(name)},
     );
 }
 
@@ -400,11 +405,7 @@ fn openSkillOrNothing(ctx: tool_dispatch.DispatchContext, input: *const Input) t
     const result = try openSkill(ctx, input);
     if (result != .failure or !skill_invocation.isNotFound(result.failure)) return result;
     result.deinit(ctx.allocator);
-    return tool_dispatch.failureWithScalar(
-        ctx,
-        "Nothing named {f} is in the toolbox menu. Use toolbox search to find it.",
-        .{model_context_encoding.scalar(input.target)},
-    );
+    return nothingInMenu(ctx, input.target);
 }
 
 fn openSkill(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
@@ -1192,7 +1193,7 @@ test "toolbox open routes hidden skill resources, whole reads, server collisions
     server_ctx.toolbox_mcp_servers = &.{"manual-only"};
     const unavail = try Helper.open(server_ctx, "{\"open\":\"manual-only\"}");
     defer unavail.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, unavail.failure, "No MCP server named manual-only") != null);
+    try std.testing.expect(std.mem.find(u8, unavail.failure, "Nothing named manual-only") != null);
 
     server_ctx.mcp_call_capability = BallastFixture.mcp;
     const srv = try Helper.open(server_ctx, "{\"open\":\"manual-only\"}");
