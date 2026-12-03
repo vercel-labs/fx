@@ -38,7 +38,7 @@ const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_host = @import("tool_host.zig");
 const child_state = @import("../../libfx/subagent/subagent.zig").child_state;
 const turn_capture = @import("../../core/workspace/turn_capture.zig");
-const session_adapter = @import("../../core/session/session_adapter.zig");
+const session_adapter = @import("../../core/session/session.zig").session_adapter;
 const libfx = @import("../../libfx/lib.zig");
 
 const Allocator = std.mem.Allocator;

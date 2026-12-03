@@ -897,7 +897,7 @@ test "execution memory persists secret-bearing arguments results and provider ou
 
 test "execution memory removes token-shaped call ids from JSON" {
     const runtime_execution_memory = @import("runtime/execution_memory.zig");
-    const testing_session_json = @import("../../core/session/session_json.zig");
+    const testing_session_json = @import("../../core/session/session.zig").session_json;
     const ChatMessage = types.ChatMessage;
     const alloc = std.testing.allocator;
     const secret_id = "sk-abcdefghijklmnop";

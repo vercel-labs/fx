@@ -46,9 +46,9 @@ const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_tool_provider = @import("../../libfx/subagent/subagent.zig").tool_provider;
 const session_runtime = @import("../../core/session/session.zig");
 const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
-const session_child_store = @import("../../core/session/session_child_store.zig");
-const command_replay_store = @import("../../core/session/command_replay_store.zig");
-const session_store = @import("../../core/session/session_store.zig");
+const session_child_store = @import("../../core/session/session.zig").session_child_store;
+const command_replay_store = @import("../../core/session/session.zig").command_replay_store;
+const session_store = @import("../../core/session/session.zig").session_store;
 const text_utils = @import("../../core/shared/text_utils.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const mcp_access_policy = @import("../../libfx/mcp/mcp.zig").access_policy;
@@ -75,7 +75,7 @@ const shell_impl = @import("../../tools/shell/shell.zig");
 const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_search_contract = @import("web_search_contract.zig");
-const web_fetch_artifacts = @import("../../core/session/web_fetch_artifacts.zig");
+const web_fetch_artifacts = @import("../../core/session/session.zig").web_fetch_artifacts;
 const types = @import("../../core/shared/types.zig");
 const model_provider = @import("../../core/config/model_provider.zig");
 const provider_set = @import("../../core/gateway/provider_set.zig");
@@ -122,8 +122,8 @@ const terminal_managed_observer = @import("../../core/terminal/managed_observer.
 test {
     _ = tool_admission;
     _ = command_result_mapping;
-    _ = @import("../../core/session/command_replay_store.zig");
-    _ = @import("../../core/session/result_store.zig");
+    _ = @import("../../core/session/session.zig").command_replay_store;
+    _ = @import("../../core/session/session.zig").result_store;
     _ = file_mutation_execution;
     _ = tool_presentation;
 }
@@ -6610,7 +6610,7 @@ test "saved noninteractive terminal exec captures replay by capability" {
 }
 
 test "registered read_tool_result restores an omitted stored-result suffix" {
-    const result_store = @import("../../core/session/result_store.zig");
+    const result_store = @import("../../core/session/session.zig").result_store;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6922,7 +6922,7 @@ test "run_command timeout returns model-visible failure" {
     const runtime_execution_memory = @import("../../libfx/agent/agent.zig").runtime_execution_memory;
     const runtime_config = @import("../../libfx/agent/agent.zig").runtime_config;
     const execution_memory = @import("../../libfx/agent/agent.zig").execution_memory;
-    const session_codec = @import("../../core/session/session_codec.zig");
+    const session_codec = @import("../../core/session/session.zig").session_codec;
 
     var cancel = std.atomic.Value(bool).init(false);
     const config = runtime_config.Config{

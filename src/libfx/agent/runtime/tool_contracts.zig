@@ -6,7 +6,7 @@ const types = @import("../../../core/shared/types.zig");
 const diff = @import("../../../core/output/diff.zig");
 const file_mutation = @import("../../../host/tools/file_mutation.zig");
 const session_permission_state = @import("../../permissions/permissions.zig").session_permission_state;
-const command_replay_store = @import("../../../core/session/command_replay_store.zig");
+const command_replay_store = @import("../../../core/session/session.zig").command_replay_store;
 const result_commit = @import("../../tools/tools.zig").result_commit;
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
 

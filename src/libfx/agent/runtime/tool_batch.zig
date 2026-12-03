@@ -6,7 +6,7 @@ const io_mod = @import("../../../core/shared/io.zig");
 const diff = @import("../../../core/output/diff.zig");
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
-const result_store = @import("../../../core/session/result_store.zig");
+const result_store = @import("../../../core/session/session.zig").result_store;
 
 const runtime_config = @import("config.zig");
 const runtime_execution_memory = @import("execution_memory.zig");

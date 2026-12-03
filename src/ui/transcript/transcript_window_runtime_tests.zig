@@ -11,10 +11,10 @@ const types = @import("../../core/shared/types.zig");
 const render_engine = @import("../render_engine.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const full_transcript_screen = @import("../full_transcript_screen.zig");
-const session_child_store = @import("../../core/session/session_child_store.zig");
-const command_replay_store = @import("../../core/session/command_replay_store.zig");
-const result_store = @import("../../core/session/result_store.zig");
-const session_adapter = @import("../../core/session/session_adapter.zig");
+const session_child_store = @import("../../core/session/session.zig").session_child_store;
+const command_replay_store = @import("../../core/session/session.zig").command_replay_store;
+const result_store = @import("../../core/session/session.zig").result_store;
+const session_adapter = @import("../../core/session/session.zig").session_adapter;
 
 const TranscriptRuntime = runtime_mod.TranscriptRuntime;
 const Allocator = std.mem.Allocator;

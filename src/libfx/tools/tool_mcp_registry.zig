@@ -2,7 +2,7 @@ const std = @import("std");
 const core_types = @import("../../core/shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
-const result_store = @import("../../core/session/result_store.zig");
+const result_store = @import("../../core/session/session.zig").result_store;
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 
 const Allocator = std.mem.Allocator;

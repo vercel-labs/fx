@@ -42,8 +42,8 @@ const context_limits = @import("../../core/config/context_limits.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const current_branch = @import("../../core/workspace/current_branch.zig");
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
-const result_store = @import("../../core/session/result_store.zig");
-const session_child_store = @import("../../core/session/session_child_store.zig");
+const result_store = @import("../../core/session/session.zig").result_store;
+const session_child_store = @import("../../core/session/session.zig").session_child_store;
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;

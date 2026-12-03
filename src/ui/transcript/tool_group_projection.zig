@@ -17,11 +17,11 @@ const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
 const toolbox = @import("../../libfx/tools/tools.zig").toolbox;
 const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
-const command_replay_store = @import("../../core/session/command_replay_store.zig");
+const command_replay_store = @import("../../core/session/session.zig").command_replay_store;
 const read_tool_result_presentation = @import("../../libfx/tools/tools.zig").read_tool_result_presentation;
 const mcp_tool_names = @import("../../libfx/mcp/mcp.zig").tool_names;
 const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
-const session_adapter = @import("../../core/session/session_adapter.zig");
+const session_adapter = @import("../../core/session/session.zig").session_adapter;
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const TranscriptEntry = transcript_blocks.TranscriptEntry;

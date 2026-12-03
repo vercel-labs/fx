@@ -5,9 +5,9 @@ const debug_trace = @import("../../../core/shared/debug_trace.zig");
 const types = @import("../../../core/shared/types.zig");
 const image_data = @import("../../../core/images/image_data.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");
-const result_store = @import("../../../core/session/result_store.zig");
-const command_replay_store = @import("../../../core/session/command_replay_store.zig");
-const session_child_store = @import("../../../core/session/session_child_store.zig");
+const result_store = @import("../../../core/session/session.zig").result_store;
+const command_replay_store = @import("../../../core/session/session.zig").command_replay_store;
+const session_child_store = @import("../../../core/session/session.zig").session_child_store;
 const command_output_content = @import("../../tools/tools.zig").command_output_content;
 const io_mod = @import("../../../core/shared/io.zig");
 const continuation = @import("../../continuation/continuation.zig");
@@ -242,7 +242,7 @@ test "restored steering survives execution memory round trips" {
 
 /// `execution` as a saved turn encodes it.
 fn encodedTurn(alloc: Allocator, execution: types.ExecutionMemory) ![]u8 {
-    const session_codec = @import("../../../core/session/session_codec.zig");
+    const session_codec = @import("../../../core/session/session.zig").session_codec;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try session_codec.writeHistoryTurn(&out.writer, .{ .assistant = .{

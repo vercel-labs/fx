@@ -44,8 +44,8 @@ const assistant_presentation = @import("../../host/agent/assistant_presentation.
 const captured_command = @import("../../libfx/tools/tools.zig").captured_command;
 const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
 const vt_emulator = @import("../../core/terminal/engine.zig");
-const result_store = @import("../../core/session/result_store.zig");
-const session_child_store = @import("../../core/session/session_child_store.zig");
+const result_store = @import("../../core/session/session.zig").result_store;
+const session_child_store = @import("../../core/session/session.zig").session_child_store;
 
 const Allocator = std.mem.Allocator;
 const Layout = types.Layout;
@@ -2828,7 +2828,7 @@ test "full transcript opening follows the tail instead of consuming its compact 
 }
 
 test "synchronous full transcript paint keeps pinned command line past row cap" {
-    const command_replay_store = @import("../../core/session/command_replay_store.zig");
+    const command_replay_store = @import("../../core/session/session.zig").command_replay_store;
     const alloc = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});

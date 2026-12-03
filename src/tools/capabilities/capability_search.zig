@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const result_store = @import("../../core/session/result_store.zig");
+const result_store = @import("../../core/session/session.zig").result_store;
 const capability_retrieval = @import("../../libfx/tools/tools.zig").capability_retrieval;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
