@@ -76,8 +76,9 @@ const Model = struct {
     id: []const u8,
     alias: ?[]const u8 = null,
     name: []const u8,
+    /// The thinking levels Google documents for the model. fx keeps no
+    /// default level: a request on `auto` names none, and Google picks.
     levels: []const ThinkingLevel,
-    default_level: ThinkingLevel,
 };
 
 /// Listed in the order fx shows them; `catalogEntries` and the live list put
@@ -87,26 +88,22 @@ const models = [_]Model{
         .id = neon_id,
         .name = "Gemini 4 Neon",
         .levels = &.{ .low, .medium, .high, .xhigh },
-        .default_level = .high,
     },
     .{
         .id = carbon_id,
         .name = "Gemini 4 Carbon",
         .levels = &.{ .low, .medium, .high },
-        .default_level = .medium,
     },
     .{
         .id = hydrogen_id,
         .name = "Gemini 4 Hydrogen",
         .levels = &.{ .low, .medium, .high, .xhigh },
-        .default_level = .high,
     },
     .{
         .id = flash_lite_id,
         .alias = flash_lite_alias,
         .name = "Gemini 3.5 Flash-Lite",
         .levels = &.{ .minimal, .low, .medium, .high },
-        .default_level = .low,
     },
 };
 
@@ -136,22 +133,18 @@ pub const cli_model_catalog_provider = gateway_provider.CliModelCatalogProvider{
     .fetch_fn = fetchCliModelCatalog,
 };
 
-/// Maps fx's effort to the thinking level sent to `model_id`. `auto` asks for
-/// the model's default level. A named effort maps to the level of the same
-/// name, and gives null when the model does not list that level.
+/// Maps fx's effort to the thinking level sent to `model_id`. `auto` gives
+/// null: the request names no level and Google uses the model's own default.
+/// A named effort maps to the level of the same name, and gives null when the
+/// model does not list that level.
 pub fn thinkingLevel(model_id: []const u8, effort: types.ReasoningEffort) ?ThinkingLevel {
     const model = findModel(model_id) orelse return null;
     const level = switch (effort) {
-        .auto => model.default_level,
+        .auto => return null,
         .named => std.meta.stringToEnum(ThinkingLevel, effort.label()) orelse return null,
     };
     if (std.mem.findScalar(ThinkingLevel, model.levels, level) == null) return null;
     return level;
-}
-
-/// True when the fixed table gives `model_id` its thinking levels.
-pub fn knowsLevels(model_id: []const u8) bool {
-    return findModel(model_id) != null;
 }
 
 fn findModel(model_id: []const u8) ?Model {
@@ -590,12 +583,11 @@ test "each catalog model lists its thinking levels" {
     }
 }
 
-test "each model's auto effort maps to its recommended default level" {
+test "auto names no thinking level on any model, so Google uses the model's own default" {
     const auto: types.ReasoningEffort = .auto;
-    try std.testing.expectEqual(@as(?ThinkingLevel, .high), thinkingLevel(hydrogen_id, auto));
-    try std.testing.expectEqual(@as(?ThinkingLevel, .high), thinkingLevel(neon_id, auto));
-    try std.testing.expectEqual(@as(?ThinkingLevel, .medium), thinkingLevel(carbon_id, auto));
-    try std.testing.expectEqual(@as(?ThinkingLevel, .low), thinkingLevel(flash_lite_id, auto));
+    for ([_][]const u8{ neon_id, carbon_id, hydrogen_id, flash_lite_id, flash_lite_alias }) |id| {
+        try std.testing.expectEqual(@as(?ThinkingLevel, null), thinkingLevel(id, auto));
+    }
 }
 
 test "thinkingLevel refuses minimal on gemini-4-hydrogen" {
@@ -617,7 +609,7 @@ test "gemini-flash-lite-latest maps like gemini-3.5-flash-lite" {
     const minimal = types.ReasoningEffort.literal("minimal");
     const auto: types.ReasoningEffort = .auto;
     try std.testing.expectEqual(@as(?ThinkingLevel, .minimal), thinkingLevel(flash_lite_alias, minimal));
-    try std.testing.expectEqual(@as(?ThinkingLevel, .low), thinkingLevel(flash_lite_alias, auto));
+    try std.testing.expectEqual(@as(?ThinkingLevel, null), thinkingLevel(flash_lite_alias, auto));
 }
 
 test "thinkingLevel gives no level for an id outside the list" {

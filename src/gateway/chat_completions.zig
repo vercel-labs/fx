@@ -30,7 +30,7 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
     return .{
         // The image fallback asks the connection's own vision model, so it
         // is on only when the settings name one.
-        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .declares_effort_levels = true },
+        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model },
         .title_model = definition.title_model,
         // Each protocol sends signed or encrypted reasoning back, so a model
         // that binds it does here too.

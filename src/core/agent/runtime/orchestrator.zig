@@ -549,13 +549,6 @@ fn turnStartContext(arena: Allocator, context: ?[]const u8, notes: ?[]const u8) 
     return try arena.print("{s}\n\n{s}", .{ first, second });
 }
 
-const ignored_effort_notice =
-    "Effort {s} is not available for {s}, so it is not sent.";
-/// Only a custom connection offers a level through its settings, so only its
-/// notice says where to add one.
-const custom_effort_hint =
-    " To offer it, add it to the model's reasoning_efforts in settings.json.";
-
 const assistant_prefill_recovery_prompt =
     "Continue from the preceding tool result.";
 pub const assistant_tail_continuation_prompt =
@@ -10058,7 +10051,6 @@ fn processQueuedPromptLoop(
         selected_fast_mode;
     var fast_unavailable_notified = false;
     var ultrafast_unconfirmed_notified = false;
-    var ignored_effort_notified = false;
     // Attachment pixel sizes probed during this turn, so each step does not
     // reread every attachment snapshot. Entries live in the turn arena.
     var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
@@ -10666,34 +10658,12 @@ fn processQueuedPromptLoop(
             provider_opts.provider_order = config.provider_order;
             provider_opts.provider_strict = config.provider_strict;
             runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
-            // A custom connection sends an effort level only when the model's
-            // settings declare it, and providers whose catalog declares effort
-            // levels only when that catalog lists it. One the person set and
-            // the model does not declare is left out, and the session says so
-            // once (`tests/tla/configured_provider/ConfiguredRequest.tla`
-            // IgnoredEffortNoticed, NoticeOncePerSession). A catalog that
-            // failed cannot say what it lists, so its drop stays quiet
-            // (`deps.zig` model_catalog_failure), and so does one still
-            // loading that has not listed the model, as for fast mode
-            // (`model_capabilities.fastAvailability`).
-            const catalog_settled = !request_capabilities.catalog_loading or request_capabilities.catalog_listed;
-            const effort_catalog_known = job.provider == .configured or
-                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null and catalog_settled);
-            if (effort_catalog_known and !step_effort.isDefault() and provider_opts.reasoning == null and !ignored_effort_notified) {
-                ignored_effort_notified = true;
-                if (deps.push_session_notice) |push| {
-                    // The model name comes from the command line, so it shows its
-                    // control bytes as escapes, as other terminal lines do (RULES.md R4.6).
-                    const shown_effort = try overlay_arena.print("{f}", .{text_utils.terminalSafe(step_effort.label())});
-                    const shown_model = try overlay_arena.print("{f}", .{text_utils.terminalSafe(gateway_model)});
-                    const sentence = try overlay_arena.print(ignored_effort_notice, .{ shown_effort, shown_model });
-                    const notice = if (job.provider == .configured)
-                        try overlay_arena.print("{s}{s}", .{ sentence, custom_effort_hint })
-                    else
-                        sentence;
-                    try push(deps.ctx, "effort", notice);
-                }
-            }
+            // An effort the model does not list runs at the level it fits to
+            // (`model_capabilities.effectiveEffort`), or names none when
+            // nothing fits, and no turn prints a notice about it
+            // (`tests/tla/configured_provider/ConfiguredRequest.tla`
+            // EffortFitsTheWish, NoEffortNotice). The footer and the effort
+            // menus show the level the model runs at.
             // Fast drops silently when the catalog cannot confirm support.
             // Tell the user once per turn, but only when the catalog itself is
             // known to be down; a reachable catalog that simply lacks fast

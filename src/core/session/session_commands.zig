@@ -1808,17 +1808,20 @@ pub fn Commands(comptime App: type) type {
                 "fast"
             else
                 "normal";
+            // The level the new model runs at: a saved effort it does not
+            // list shows the level it fits to (`model_capabilities.effectiveEffort`).
+            const runs_at = model_capabilities.effectiveEffort(capabilities, agent.effort);
             if (agent != agents.screenAgentOf(app)) {
                 return app.alloc.print("{s} continues with {s} (effort: {s}, speed: {s})", .{
                     subagentNameOf(app, agent),
                     selected,
-                    agent.effort.displayLabel(),
+                    runs_at.displayLabel(),
                     speed,
                 });
             }
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
-            return app.alloc.print("{s}{s} (effort: {s}, speed: {s})", .{ prefix, selected, agent.effort.displayLabel(), speed });
+            return app.alloc.print("{s}{s} (effort: {s}, speed: {s})", .{ prefix, selected, runs_at.displayLabel(), speed });
         }
 
         /// The view's name for `agent`, when the app names its subagents.
