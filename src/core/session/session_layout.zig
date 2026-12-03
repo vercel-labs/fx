@@ -3,7 +3,7 @@ const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 const session_id_random_bytes: usize = 9;
-const session_id_encoded_bytes = std.base64.url_safe_no_pad.Encoder.calcSize(session_id_random_bytes);
+const session_id_encoded_bytes = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(session_id_random_bytes);
 const terminal_session_id_prefix = "shell-";
 const terminal_session_id_random_bytes: usize = 16;
 
@@ -58,7 +58,7 @@ pub fn generateSessionId(alloc: Allocator) ![]u8 {
     const id = try alloc.alloc(u8, session_id_encoded_bytes);
     while (true) {
         io_mod.getIo().random(&random_bytes);
-        _ = std.base64.url_safe_no_pad.Encoder.encode(id, &random_bytes);
+        _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(id, &random_bytes);
         if (id[0] != '-') return id;
     }
 }
@@ -66,10 +66,10 @@ pub fn generateSessionId(alloc: Allocator) ![]u8 {
 pub fn generateTerminalSessionId(alloc: Allocator) ![]u8 {
     var random_bytes: [terminal_session_id_random_bytes]u8 = undefined;
     io_mod.getIo().random(&random_bytes);
-    const encoded_len = std.base64.url_safe_no_pad.Encoder.calcSize(random_bytes.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(random_bytes.len);
     const id = try alloc.alloc(u8, terminal_session_id_prefix.len + encoded_len);
     @memcpy(id[0..terminal_session_id_prefix.len], terminal_session_id_prefix);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(
         id[terminal_session_id_prefix.len..],
         &random_bytes,
     );

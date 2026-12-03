@@ -166,7 +166,6 @@ const Bridge = struct {
     changed: std.Io.Condition = .init,
     /// One permission prompt at a time: an agent's worker shows one.
     prompt: std.Io.Mutex = .init,
-    state: mcp_call.State = .init(mcp_call.default_capacity, mcp_call.max_entries),
     phase: Phase = .idle,
     dir_path: ?[]u8 = null,
     socket_path: ?[]u8 = null,
@@ -183,7 +182,7 @@ const Bridge = struct {
     stop: std.atomic.Value(bool) = .init(false),
     registrations: std.ArrayList(*Registration) = .empty,
     live: std.ArrayList(*Live) = .empty,
-    next_owner: u32 = 1,
+    next_owner: u32 = 0,
     connections: u32 = 0,
     /// The pipe that ends the accept loop's wait: read end, then write end.
     /// It lives as long as the listener, and `closeListenerLocked` closes it.
@@ -201,6 +200,9 @@ const Bridge = struct {
 };
 
 var bridge: Bridge = .{};
+// Stored separately with all-zero initial value so the 10 KiB owner/slot table
+// lives in .bss instead of .data; `startLocked` sets `capacity` and `entry_limit` on first start.
+var bridge_state: mcp_call.State = .{ .capacity = 0, .entry_limit = 0 };
 
 /// Registers a command a shell call is about to start, starting the bridge
 /// if this is the first, with that call as its follower. The caller must
@@ -449,6 +451,10 @@ fn startLocked(io: std.Io) !void {
     var main_token: mcp_call.Token = undefined;
     io.random(&main_token);
     // The bridge's own registration: no command ever receives this token.
+    if (bridge_state.capacity == 0) {
+        bridge_state.capacity = mcp_call.default_capacity;
+        bridge_state.entry_limit = mcp_call.max_entries;
+    }
     _ = step(.{ .started = main_token });
     bridge.phase = .running;
     debug_trace.logf("mcp-call", "bridge listening socket={s}", .{socket_path});
@@ -541,7 +547,7 @@ fn liveLocked(id: mcp_call.RequestId) ?*Live {
 
 fn step(event: mcp_call.Event) mcp_call.Output {
     bridge.steps += 1;
-    const out = mcp_call.step(&bridge.state, event);
+    const out = mcp_call.step(&bridge_state, event);
     applyLocked(out, @tagName(event));
     return out;
 }
@@ -944,7 +950,7 @@ fn admit(io: std.Io, stream: std.Io.net.Stream, request: wire.Request) ?Admitted
 
 /// Starts a request's follow wait. Called with `bridge.mutex` held.
 fn startWaitLocked(io: std.Io, token: mcp_call.Token) Waiting {
-    const owner = mcp_call.ownerOf(&bridge.state, token);
+    const owner = mcp_call.ownerOf(&bridge_state, token);
     const owner_id: u32 = if (owner) |id| @backingInt(id) else 0;
     var registration: ?*Registration = null;
     if (owner) |id| {
@@ -1101,7 +1107,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
             break;
         }
         // Gone: its client left while it waited, so nothing ran and nothing is owed.
-        if (mcp_call.stageOf(&bridge.state, work.id) == null) break;
+        if (mcp_call.stageOf(&bridge_state, work.id) == null) break;
         const waited_ms = io_mod.awakeMilliTimestamp() - queued_ms;
         if (waited_ms >= wait_ms) {
             debug_trace.logf("mcp-call", "request={d} waited {d} ms for room; nothing ran", .{ @backingInt(work.id), waited_ms });
@@ -2123,7 +2129,7 @@ fn waitForAtLeast(value: *const std.atomic.Value(u32), want: u32) !void {
 
 /// The requests the core holds now in `stage`. Called with the bridge mutex held.
 fn entriesInLocked(stage: mcp_call.Stage) usize {
-    const view = mcp_call.abstract(&bridge.state);
+    const view = mcp_call.abstract(&bridge_state);
     var count: usize = 0;
     for (view.entries()) |entry| count += @intFromBool(entry.stage == stage);
     return count;
@@ -2271,7 +2277,7 @@ test "a reply its client stops reading is given up after the stall limit, and fr
     try waitForAtLeast(&tool.calls, 1);
     try waitForConnections(io, 0);
     try std.testing.expectEqual(@as(u32, 0), registration.hold.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), mcp_call.abstract(&bridge.state).entries().len);
+    try std.testing.expectEqual(@as(usize, 0), mcp_call.abstract(&bridge_state).entries().len);
 }
 
 test "a queued request its command's end lets go hears that it ended, and runs nothing" {

@@ -24,6 +24,7 @@ const provider_runtime = @import("provider_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const oauth_transport = @import("../auth/oauth_transport.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
@@ -147,34 +148,40 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
     };
 }
 
-/// The agent a finished hook check is for (`Change.owner`). A screen change is the screen agent's. A pick and the
-/// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
-/// or showed while its hooks ran, and null once that agent is gone. One exception: main's model choice is the screen's
-/// selection, so main's pick applies only while main is on screen, and is dropped otherwise. A subagent keeps its own
-/// choice in its session, and a switch's notices and context need no screen, so those reach their agent wherever the
-/// screen is.
-pub fn gatedAgent(app: anytype, taken: *const app_hook_gate_runtime.Taken) ?@TypeOf(agents.screenAgentOf(app)) {
-    const App = @TypeOf(app.*);
-    const owner = taken.change.owner();
-    const screen = agents.screenAgentOf(app);
-    if (owner == .screen) return screen;
-    if (@intFromPtr(screen) == taken.agent_key) return screen;
-    if (comptime @hasField(App, "child_agents")) {
-        for (app.child_agents.items) |child| {
-            if (@intFromPtr(&child.agent) == taken.agent_key) return &child.agent;
-        }
-    }
-    if (comptime @hasField(App, "main_agent")) {
-        if (owner == .switched and @intFromPtr(&app.main_agent) == taken.agent_key) return &app.main_agent;
-    }
-    return null;
+/// What a finished hook check reaches: the agent it is for, or why it reaches none (`Reach`).
+pub fn GatedTarget(comptime Agent: type) type {
+    return union(enum) {
+        agent: Agent,
+        dropped: app_hook_gate_runtime.Reach,
+    };
 }
 
-/// Whether a finished hook check still targets the agent it was made for (`gatedAgent`) and that agent's session.
-pub fn gatedTargetIsCurrent(app: anytype, taken: *const app_hook_gate_runtime.Taken) bool {
+/// The one decision of where a finished hook check lands (R2.1), so every finish applies it to the right agent or
+/// names why it was dropped. A screen change is the screen agent's, in the session it was made in. A pick and the
+/// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
+/// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`); an agent or instance that
+/// closed took its check with it (`forgetAgent`). One exception: main's model choice is the screen's selection, so
+/// main's pick applies only while main is on screen. A subagent keeps its own choice in its session, and a switch's
+/// notices and context need no screen, so those reach their agent wherever the screen is.
+pub fn gatedTarget(app: anytype, taken: *const app_hook_gate_runtime.Taken) GatedTarget(@TypeOf(agents.screenAgentOf(app))) {
     const App = @TypeOf(app.*);
-    const agent = gatedAgent(app, taken) orelse return false;
-    return app_hook_gate_runtime.isCurrentTarget(taken, @intFromPtr(agent), app_session_runtime.Runtime(App).activeSessionId(agent));
+    const owner = taken.change.owner();
+    const key = taken.agent_key orelse return .{ .dropped = .agent_closed };
+    const screen = agents.screenAgentOf(app);
+    const agent = switch (owner) {
+        .screen => screen,
+        .pick, .switched => (if (comptime @hasDecl(App, "openAgentAt"))
+            app.openAgentAt(key)
+        else if (@intFromPtr(screen) == key) screen else null) orelse return .{ .dropped = .agent_closed },
+    };
+    if (@intFromPtr(agent) != key) return .{ .dropped = .screen_changed };
+    if (comptime @hasField(App, "main_agent")) {
+        if (owner == .pick and agent == &app.main_agent and agent != screen) return .{ .dropped = .screen_changed };
+    }
+    if (!app_hook_gate_runtime.sameSession(taken, app_session_runtime.Runtime(App).activeSessionId(agent))) {
+        return .{ .dropped = .session_changed };
+    }
+    return .{ .agent = agent };
 }
 
 /// The instruction filter state for a context gather on this agent: the lifecycle that the user's
@@ -1511,6 +1518,32 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// A compaction that runs at once shows its note once the compactor
+        /// has found turns to compact, before any request: one that finds
+        /// none drops nothing, so it shows none.
+        const ManualCompactionNote = struct {
+            arena: std.mem.Allocator,
+            deps: *const runtime_deps.AgentRuntimeDeps,
+            model: []const u8,
+
+            fn show(context: *anyopaque) anyerror!void {
+                const self: *const ManualCompactionNote = @ptrCast(@alignCast(context));
+                showManualCompactionNote(self.arena, self.deps, self.model);
+            }
+        };
+
+        /// Shows before the compaction sends anything, so the Esc it names
+        /// still cancels it with nothing lost. The note is display only.
+        fn showManualCompactionNote(arena: std.mem.Allocator, deps: *const runtime_deps.AgentRuntimeDeps, model: []const u8) void {
+            const note = agent_runtime.manualCompactionNote(arena, deps.agent_stream_provider, model, .escape_key) catch |err| {
+                debug_trace.logf("context_compaction", "manual compaction note not built: {s}", .{@errorName(err)});
+                return;
+            } orelse return;
+            deps.pushContextInformation(note) catch |err| {
+                debug_trace.logf("context_compaction", "manual compaction note not shown: bytes={d} err={s}", .{ note.len, @errorName(err) });
+            };
+        }
+
         fn compactWithActivity(
             app: *App,
             agent: *AppAgent,
@@ -1532,6 +1565,8 @@ pub fn Runtime(comptime App: type) type {
             // right before the next message is sent: only that request can
             // go to the provider exactly as the conversation went before.
             if (job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null) {
+                // A /compact that repeats the one already waiting adds no compaction, so no second note.
+                if (!agent.session.agent.compaction_requested) showManualCompactionNote(arena, &deps, job.model);
                 agent.session.agent.compaction_requested = true;
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
@@ -1587,11 +1622,13 @@ pub fn Runtime(comptime App: type) type {
             // go into a new summary with every other turn, however small, as
             // the next turn would compact them.
             const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
             // The summary works in the allocator under the arena, which
             // frees as the summary goes (`compactor.compact`).
             const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
                 .operation_id = operation_id,
                 .activity_origin = .manual,
+                .before_summary = .{ .context = &note, .run_fn = ManualCompactionNote.show },
                 .instructions = pre_compact.instructions,
                 .compactor = .{
                     .history = job.history,
@@ -1602,6 +1639,7 @@ pub fn Runtime(comptime App: type) type {
                     .cancel_flag = &agent.worker.worker_cancel_requested,
                     .trace_ctx = .{ .turn_id = job.turn_id },
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
+                    .toolbox_name = toolbox.call_name,
                     .fold_every_turn = refold != null,
                 },
             }) catch |err| {
@@ -1690,7 +1728,7 @@ pub fn Runtime(comptime App: type) type {
         ) subagent_execution.ServiceError!subagent_execution.RunOutcome {
             const app: *App = @ptrCast(@alignCast(raw.?));
             if (turn.hosted_worker == null) return error.ProviderFailed;
-            var run = try prepareChildRun(app, turn, message, admission);
+            var run = try prepareChildRun(app, turn, message, admission, cancel);
             var completion: agents.ChildRunCompletion = .{};
             run.completion = &completion;
             var post = app_agents_runtime.Post{
@@ -1734,6 +1772,7 @@ pub fn Runtime(comptime App: type) type {
             overlay: []const u8,
             admission: subagent_domain.AdmissionSnapshot,
             turn: ?*subagent_execution.TurnContext,
+            cancel: ?*std.atomic.Value(bool),
         ) subagent_execution.ServiceError!ChildRunBase {
             const alloc = app.alloc;
             // The tool context and prompt are those of the instance at the
@@ -1746,9 +1785,16 @@ pub fn Runtime(comptime App: type) type {
             if (admission.provider == .configured or
                 !model_provider.authorizesCredential(admission.provider, base_context.credential_source))
             {
+                // A child run's cancel ends its refresh before the refresh sends.
+                // The own-turn path has no cancel in reach, so it keeps the raw transport.
+                var refresh_transport: oauth_transport.Cancellable = undefined;
+                const transport: oauth_transport.Provider = if (cancel) |flag| blk: {
+                    refresh_transport = .{ .inner = base_context.oauth_transport, .cancel_flag = flag, .cancel_until_sent = true };
+                    break :blk refresh_transport.provider();
+                } else base_context.oauth_transport;
                 credential = auth_runtime.prepareCredential(
                     alloc,
-                    base_context.oauth_transport,
+                    transport,
                     base_context.secret_store,
                     admission.provider,
                     base_context.credential_source,
@@ -1835,12 +1881,13 @@ pub fn Runtime(comptime App: type) type {
             turn: *subagent_execution.TurnContext,
             message: subagent_domain.QueuedMessage,
             admission: subagent_domain.AdmissionSnapshot,
+            cancel: *std.atomic.Value(bool),
         ) subagent_execution.ServiceError!agents.ChildRun {
             const alloc = app.alloc;
             const child_id = turn.child_id orelse return error.AdmissionFailed;
             const work_id = turn.active_work_id orelse return error.AdmissionFailed;
             const resolver = turn.live_authority orelse return error.AdmissionFailed;
-            var base = try prepareChildRunBase(app, child_id, resolver, message.system_prompt_overlay, admission, turn);
+            var base = try prepareChildRunBase(app, child_id, resolver, message.system_prompt_overlay, admission, turn, cancel);
             errdefer freeChildRunBase(alloc, &base);
             const owned_child_id = try alloc.dupe(u8, child_id);
             errdefer alloc.free(owned_child_id);
@@ -1883,7 +1930,7 @@ pub fn Runtime(comptime App: type) type {
             instructions: []const u8,
             admission: subagent_domain.AdmissionSnapshot,
         ) subagent_execution.ServiceError!agents.ChildRun {
-            var base = try prepareChildRunBase(app, child_id, resolver, instructions, admission, null);
+            var base = try prepareChildRunBase(app, child_id, resolver, instructions, admission, null, null);
             errdefer freeChildRunBase(app.alloc, &base);
             return .{
                 .child_id = try app.alloc.dupe(u8, child_id),
@@ -1908,6 +1955,22 @@ pub fn Runtime(comptime App: type) type {
             try writer.writeAll(body);
         }
 
+        /// The parent's run that `job` is a turn of, or null. Work the parent
+        /// started runs as a subagent turn, as it does without a child agent:
+        /// the parent's steering is labeled as its feedback, and the reviewer
+        /// judges it against the root user's requests. Its turns carry the
+        /// run's work id: the parent's message, and the continuation of a
+        /// turn it stopped. A turn that carries none is not the parent's, even
+        /// while the run is still installed: the user's prompt that runs after
+        /// the parent's turn, such as an image or `$skill` it handed off to,
+        /// or a report from the subagent's own child.
+        fn parentRunOf(child_run: ?*agents.ChildRun, job: worker_runtime.QueuedPrompt) ?*agents.ChildRun {
+            const run = child_run orelse return null;
+            if (!run.startedByParent()) return null;
+            const work_id = job.work_id orelse return null;
+            return if (std.mem.eql(u8, work_id, run.work_id)) run else null;
+        }
+
         fn buildQueuedPromptConfig(
             app: *App,
             agent: *AppAgent,
@@ -1922,11 +1985,7 @@ pub fn Runtime(comptime App: type) type {
             const prompt_policy = app.promptPolicy(agent);
             const workspace = turnWorkspace(app);
             const child_run = childRun(agent);
-            // Work the parent started runs as a subagent turn, as it does
-            // without a child agent: the parent's steering is labeled as
-            // its feedback, and the reviewer judges it against the root
-            // user's requests.
-            const parent_run: ?*agents.ChildRun = if (child_run) |run| (if (run.startedByParent()) run else null) else null;
+            const parent_run = parentRunOf(child_run, job);
             return .{
                 .system_prompt = if (child_run) |run|
                     if (run.system_prompt.len > 0) run.system_prompt else prompt_policy.system_prompt
@@ -3926,7 +3985,7 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     // oldest, so with one turn it finds nothing to compact: only the repair
     // compacts it.
     var job = worker_runtime.ContextCompactionTask{
-        .model = try alloc.dupe(u8, "google/gemini-3-pro"),
+        .model = try alloc.dupe(u8, "google/gemini-3-flash"),
         .api_key = try alloc.dupe(u8, "api-key"),
         .credential_source = .ai_gateway_api_key,
         .history = try alloc.alloc(types.HistoryTurn, 2),
@@ -4029,7 +4088,7 @@ test "a manual compaction that finds nothing to compact settles an earlier pendi
     // One short turn: a compaction keeps the newest turns, so it finds
     // nothing to compact.
     var job = worker_runtime.ContextCompactionTask{
-        .model = try alloc.dupe(u8, "google/gemini-3-pro"),
+        .model = try alloc.dupe(u8, "google/gemini-3-flash"),
         .api_key = try alloc.dupe(u8, "api-key"),
         .credential_source = .ai_gateway_api_key,
         .history = try alloc.alloc(types.HistoryTurn, 1),
@@ -4334,6 +4393,57 @@ test "subagent tool context uses immutable admission authority" {
     );
 }
 
+test "a cancel during a child's expired Codex login refresh ends the child's run as a cancel" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+        }
+    };
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "gpt-5.4-mini",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .provider = .codex,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(true);
+
+    try std.testing.expectError(error.Cancelled, Runtime(FakeApp).prepareChildRunBase(
+        &app,
+        "cancelled-refresh-child",
+        &resolver,
+        "",
+        admission,
+        null,
+        &cancel,
+    ));
+}
+
 test "app agent runtime settles queued snapshot ownership when prompt admission fails" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4497,6 +4607,8 @@ test "a subagent's turn its parent started trusts the run's root request, never 
     var job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, job);
     job.author = .parent;
+    // The parent's message carries the run's work id (`startInContext`).
+    job.work_id = try alloc.dupe(u8, "work-1");
     var tool_projection = tool_projection_mod.EffectiveToolProjection{
         .advertised_names = try alloc.alloc([]const u8, 0),
         .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
@@ -4508,6 +4620,57 @@ test "a subagent's turn its parent started trusts the run's root request, never 
 
     try std.testing.expect(config.origin == .subagent);
     try std.testing.expectEqualStrings("current_request: ROOT_REQUEST\n", config.root_user_intent_context);
+}
+
+test "a turn on a subagent that carries no work id of its parent's run is a root turn, though the run stays installed" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .rules = .{},
+    });
+    // The parent's run ended, and the app installs no other run until the
+    // user's own turn needs one, so the parent's stays installed.
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child"),
+        .admission = admission,
+        .authority_resolver = undefined,
+        .root_user_intent_context = try alloc.dupe(u8, "current_request: ROOT_REQUEST\n"),
+        .work_id = try alloc.dupe(u8, "work-1"),
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    var tool_projection = tool_projection_mod.EffectiveToolProjection{
+        .advertised_names = try alloc.alloc([]const u8, 0),
+        .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
+        .custom_guidance = try alloc.dupe(u8, ""),
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
+    };
+    defer tool_projection.deinit(alloc);
+    // The user's prompt that the parent's turn handed off to, and a report
+    // from the subagent's own child, each start a turn of their own.
+    for ([_]types.MessageAuthor{ .user, .child }) |author| {
+        var job = try makeQueuedPrompt(alloc);
+        defer worker_runtime.freeQueuedPrompt(alloc, job);
+        job.author = author;
+        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+        try std.testing.expect(config.origin == .root);
+        try std.testing.expectEqualStrings("", config.root_user_intent_context);
+    }
+    // A turn of another work of the parent's is not this run's either.
+    var other = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, other);
+    other.author = .parent;
+    other.work_id = try alloc.dupe(u8, "work-0");
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    try std.testing.expect(config.origin == .root);
 }
 
 test "app agent runtime highlights shell command rows over the tool text base" {

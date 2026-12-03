@@ -703,19 +703,19 @@ pub const RouteRecoveryStatus = struct {
 
         pub fn writeJson(self: Report, writer: *std.Io.Writer) !void {
             try writer.writeAll("{\"state\":");
-            try std.json.Stringify.value(@tagName(self.state), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(self.state), writer);
             try writer.print(",\"attempt\":{d}", .{self.attempt});
             if (self.cause) |cause| {
                 try writer.writeAll(",\"cause\":");
-                try std.json.Stringify.value(@tagName(cause), .{}, writer);
+                try text_utils.writeJsonCompact(@tagName(cause), writer);
             }
             if (self.need) |need| {
                 try writer.writeAll(",\"need\":");
-                try std.json.Stringify.value(@tagName(need), .{}, writer);
+                try text_utils.writeJsonCompact(@tagName(need), writer);
             }
             if (self.message) |message| {
                 try writer.writeAll(",\"message\":");
-                try std.json.Stringify.value(message, .{}, writer);
+                try text_utils.writeJsonCompact(message, writer);
             }
             try writer.writeByte('}');
         }
@@ -3296,11 +3296,13 @@ pub const AssistantHistoryTurn = struct {
 };
 
 /// A model request a previous fx process left unfinished, which a turn
-/// resumes: the record its turn saved last, if any, and whether it was
-/// interrupted more than a day ago.
+/// resumes: the record its turn saved last, if any, and the turn's abrupt
+/// deaths that the host counted.
 pub const RecoveryResume = struct {
     record: ?[32]u8 = null,
-    stale: bool = false,
+    /// The turn's abrupt deaths that the host counted (`recovery.zig`
+    /// `Start.crashes`).
+    crashes: u8 = 0,
     /// The request continues a turn that stopped between steps for the
     /// host's restart (`recovery.zig` `Start.continues`).
     continues: bool = false,

@@ -45,7 +45,7 @@ pub const Header = struct {
     len: usize,
 };
 
-pub const HeaderError = error{BadHeader};
+const HeaderError = error{BadHeader};
 
 const max_kind_name_bytes = 32;
 
@@ -160,7 +160,7 @@ pub const Body = union(Kind) {
         parent: ?[]const u8 = null,
         forked_from: ?ForkOrigin = null,
     };
-    pub const Turn = struct { turn: u64 };
+    const Turn = struct { turn: u64 };
     pub const Piece = struct {
         turn: u64,
         /// fx's name for the piece (`steering`, `tool_call`, ...); checked
@@ -170,7 +170,7 @@ pub const Body = union(Kind) {
         /// Hashes of the blobs this piece refers to; each exists before the line.
         blobs: []const []const u8 = &.{},
     };
-    pub const Compacted = struct { turn: ?u64, data: []const u8 };
+    const Compacted = struct { turn: ?u64, data: []const u8 };
     pub const Interrupted = struct { turn: u64, reason: Reason };
     pub const Setting = struct {
         key: SetKey,
@@ -192,7 +192,7 @@ pub const Body = union(Kind) {
     /// `data` is fx's raw JSON about the child or the work (D22).
     pub const WorkItem = struct { child: []const u8, work_id: []const u8, data: ?[]const u8 = null };
     pub const Finished = struct { child: []const u8, work_id: []const u8, outcome: Outcome, data: ?[]const u8 = null };
-    pub const Snapshot = struct { covers_seq: u64, state: []const u8, compaction_offset: ?u64 };
+    const Snapshot = struct { covers_seq: u64, state: []const u8, compaction_offset: ?u64 };
 };
 
 /// Appends the fields of `body`. Strings must be valid UTF-8 and raw values
@@ -363,7 +363,7 @@ pub const Fields = struct {
     values: []const []const u8,
 
     /// `fields` is empty or `,"a":1,"b":...` as written by `appendBody`.
-    pub fn parse(arena: std.mem.Allocator, fields: []const u8) BodyError!Fields {
+    fn parse(arena: std.mem.Allocator, fields: []const u8) BodyError!Fields {
         if (fields.len == 0) return .{ .arena = arena, .names = &.{}, .values = &.{} };
         if (fields[0] != ',') return error.BadBody;
         const object = try arena.alloc(u8, fields.len + 1);
@@ -532,15 +532,19 @@ pub const Fields = struct {
     }
 
     /// A field's value as `T`, or null when the field is absent or `null`.
-    /// Text is read only from a JSON string, and every text the value holds
-    /// is valid UTF-8, as `appendJsonString` needs to write it again.
+    /// Every text the value holds is read only from a JSON string, the form
+    /// fx writes, at any depth. A JSON string's text is valid UTF-8, as
+    /// `appendJsonString` needs to write it again.
     pub fn opt(f: Fields, comptime T: type, field_name: []const u8) BodyError!?T {
         const value = f.raw(field_name) orelse return null;
         if (std.mem.eql(u8, value, "null")) return null;
         if (T == []const u8) return (try jsonText(f.arena, value)) orelse error.BadBody;
         if (fastValue(T, value)) |fast| return fast;
         const parsed = std.json.parseFromSliceLeaky(T, f.arena, value, .{}) catch |err| return bodyError(err);
-        if (!textIsUtf8(T, parsed)) return error.BadBody;
+        if (comptime holdsText(T)) {
+            const tree = std.json.parseFromSliceLeaky(std.json.Value, f.arena, value, .{}) catch |err| return bodyError(err);
+            if (!textFromStrings(T, tree)) return error.BadBody;
+        }
         return parsed;
     }
 };
@@ -566,11 +570,10 @@ pub fn rawElements(arena: std.mem.Allocator, array: []const u8) BodyError![]cons
 }
 
 /// Pure: `value` decoded without a second JSON parse, for the common shapes:
-/// a plain unsigned integer, a boolean, or a string with no escapes (its
-/// bytes are its content). Null means "take the full parse", which then
-/// decides. For every value the full parse accepts, both give the same
-/// result. A string's bytes are not checked, which holds for lines fx wrote,
-/// as `Fields.splitObject` says.
+/// a plain unsigned integer, a boolean, or an enum's name in a plain string
+/// (`plainString`). Text takes `jsonText`. Null means "take the full
+/// parse", which then decides. For every value the full parse accepts, both
+/// give the same result.
 fn fastValue(comptime T: type, value: []const u8) ?T {
     switch (@typeInfo(T)) {
         .int => |int| {
@@ -581,21 +584,18 @@ fn fastValue(comptime T: type, value: []const u8) ?T {
         },
         .bool => return if (std.mem.eql(u8, value, "true")) true else if (std.mem.eql(u8, value, "false")) false else null,
         .@"enum" => return std.meta.stringToEnum(T, plainString(value) orelse return null),
-        .pointer => |ptr| {
-            if (ptr.size != .slice or ptr.child != u8 or !ptr.attrs.@"const") return null;
-            return plainString(value);
-        },
         else => return null,
     }
 }
 
-/// The content of a JSON string that needs no unescaping, or null. The
-/// full parse refuses a string with a control byte or bytes that are not
-/// UTF-8, so this one does too.
+/// The content of a JSON string that needs no unescaping, or null. A
+/// backslash starts an escape and a quote ends the string, so neither is
+/// plain. The full parse refuses a string with a control byte or bytes that
+/// are not UTF-8, so this one does too.
 fn plainString(value: []const u8) ?[]const u8 {
     if (value.len < 2 or value[0] != '"' or value[value.len - 1] != '"') return null;
     const inner = value[1 .. value.len - 1];
-    if (std.mem.findScalar(u8, inner, '\\') != null) return null;
+    if (std.mem.findAny(u8, inner, "\\\"") != null) return null;
     for (inner) |c| if (c < 0x20) return null;
     if (!std.unicode.utf8ValidateSlice(inner)) return null;
     return inner;
@@ -615,24 +615,36 @@ pub fn jsonText(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[
     };
 }
 
-/// Whether every text in `value` is valid UTF-8. A parse of a list or an
-/// object takes an array of numbers as the bytes of a text in it.
-fn textIsUtf8(comptime T: type, value: T) bool {
+/// Whether a value of `T` holds text.
+fn holdsText(comptime T: type) bool {
+    switch (@typeInfo(T)) {
+        .pointer => |ptr| return ptr.size == .slice and (ptr.child == u8 or holdsText(ptr.child)),
+        .optional => |optional| return holdsText(optional.child),
+        .@"struct" => |info| {
+            inline for (info.field_types) |field_type| if (holdsText(field_type)) return true;
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Whether every text in a `T` that the full parse read from `tree` came
+/// from a JSON string. That parse checked the rest of the shape, and it
+/// also takes an array of numbers as the bytes of a text.
+fn textFromStrings(comptime T: type, tree: std.json.Value) bool {
     switch (@typeInfo(T)) {
         .pointer => |ptr| {
             if (ptr.size != .slice) return true;
-            if (ptr.child == u8) return std.unicode.utf8ValidateSlice(value);
-            for (value) |item| if (!textIsUtf8(ptr.child, item)) return false;
+            if (ptr.child == u8) return tree == .string;
+            if (tree != .array) return false;
+            for (tree.array.items) |item| if (!textFromStrings(ptr.child, item)) return false;
             return true;
         },
-        .array => |array| {
-            for (value) |item| if (!textIsUtf8(array.child, item)) return false;
-            return true;
-        },
-        .optional => |optional| return if (value) |inner| textIsUtf8(optional.child, inner) else true,
+        .optional => |optional| return tree == .null or textFromStrings(optional.child, tree),
         .@"struct" => |info| {
+            if (tree != .object) return false;
             inline for (info.field_names, info.field_types) |name, field_type| {
-                if (!textIsUtf8(field_type, @field(value, name))) return false;
+                if (tree.object.get(name)) |field| if (!textFromStrings(field_type, field)) return false;
             }
             return true;
         },
@@ -744,7 +756,7 @@ pub fn validItemType(name: []const u8) bool {
     return true;
 }
 
-pub const max_item_type_len = 32;
+const max_item_type_len = 32;
 
 pub fn validBlobHash(hash: []const u8) bool {
     if (hash.len != blob_hash_len) return false;
@@ -768,7 +780,7 @@ pub fn newId(io: std.Io, out: *[new_id_len]u8) void {
     var random_bytes: [9]u8 = undefined;
     while (true) {
         io.random(&random_bytes);
-        _ = std.base64.url_safe_no_pad.Encoder.encode(out, &random_bytes);
+        _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(out, &random_bytes);
         if (out[0] != '-') return;
     }
 }
@@ -1326,14 +1338,35 @@ test "a text field reads only from a JSON string of valid UTF-8, at any depth" {
     // A parse of text also takes an array of numbers as its bytes, and the
     // fast path took a string's bytes as they were: neither is text fx can
     // write again (`appendJsonString`).
-    const f = try Fields.parseObject(arena, "{\"array\":[255],\"escape\":[27,91,50,74],\"raw\":\"/wn\x8f\xb8\",\"text\":\"/w\",\"list\":[[255]],\"names\":[\"a\",\"b\"],\"origin\":{\"id\":[255],\"seq\":1}}");
+    // Inside a list or an object, bytes that are valid UTF-8, such as a
+    // terminal's escape sequence, are still not text fx wrote.
+    const f = try Fields.parseObject(arena, "{\"array\":[255],\"escape\":[27,91,50,74],\"raw\":\"/wn\x8f\xb8\",\"text\":\"/w\",\"list\":[[255]],\"list_escape\":[[27,91,50,74]],\"names\":[\"a\",\"b\"],\"origin\":{\"id\":[255],\"seq\":1},\"origin_escape\":{\"id\":[27,91,50,74],\"seq\":1},\"origin_text\":{\"id\":\"p\",\"seq\":1}," ++
+        "\"images\":[{\"id\":1,\"path\":[47,119],\"media_type\":\"image/png\",\"snapshot_path\":\"/s\",\"snapshot_sha256\":\"h\"}],\"images_text\":[{\"id\":1,\"path\":\"/w\",\"media_type\":\"image/png\",\"snapshot_path\":\"/s\",\"snapshot_sha256\":\"h\"}]}");
     try std.testing.expectError(error.BadBody, f.opt([]const u8, "array"));
     try std.testing.expectError(error.BadBody, f.opt([]const u8, "escape"));
     try std.testing.expectError(error.BadBody, f.opt([]const u8, "raw"));
     try std.testing.expectEqualStrings("/w", (try f.opt([]const u8, "text")).?);
     try std.testing.expectError(error.BadBody, f.opt([]const []const u8, "list"));
+    try std.testing.expectError(error.BadBody, f.opt([]const []const u8, "list_escape"));
     try std.testing.expectEqual(@as(usize, 2), (try f.opt([]const []const u8, "names")).?.len);
     try std.testing.expectError(error.BadBody, f.opt(ForkOrigin, "origin"));
+    try std.testing.expectError(error.BadBody, f.opt(ForkOrigin, "origin_escape"));
+    try std.testing.expectEqualStrings("p", (try f.opt(ForkOrigin, "origin_text")).?.id);
+    try std.testing.expectError(error.BadBody, f.opt([]const Body.InputAcceptedImage, "images"));
+    try std.testing.expectEqualStrings("/w", (try f.opt([]const Body.InputAcceptedImage, "images_text")).?[0].path);
+}
+
+test "jsonText reads one whole JSON string, and nothing else" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("ok", (try jsonText(arena, " \"ok\" ")).?);
+    try std.testing.expectEqualStrings("a\"b", (try jsonText(arena, "\"a\\\"b\"")).?);
+    // Two strings, and a quote no backslash escapes: the full parse refuses
+    // both, so no text is read from them.
+    try std.testing.expectEqual(@as(?[]const u8, null), try jsonText(arena, "\"a\" \"b\""));
+    try std.testing.expectEqual(@as(?[]const u8, null), try jsonText(arena, "\"a\"b\""));
+    try std.testing.expectEqual(@as(?[]const u8, null), try jsonText(arena, "[97]"));
 }
 
 test "Fields fast paths decode exactly what the full parse decodes" {
@@ -1344,21 +1377,22 @@ test "Fields fast paths decode exactly what the full parse decodes" {
     const Cases = struct {
         fn check(comptime T: type, a: std.mem.Allocator, raw: []const u8) !void {
             const full: ?T = std.json.parseFromSliceLeaky(T, a, raw, .{}) catch null;
-            const fast = fastValue(T, raw);
-            if (fast) |got| {
-                const want = full orelse return error.FastAcceptedInvalid;
-                if (T == []const u8) try std.testing.expectEqualStrings(want, got) else try std.testing.expectEqual(want, got);
-            }
+            if (fastValue(T, raw)) |got| try std.testing.expectEqual(full orelse return error.FastAcceptedInvalid, got);
+        }
+        /// `jsonText`'s fast path.
+        fn checkString(a: std.mem.Allocator, raw: []const u8) !void {
+            const full: ?[]const u8 = std.json.parseFromSliceLeaky([]const u8, a, raw, .{}) catch null;
+            if (plainString(raw)) |got| try std.testing.expectEqualStrings(full orelse return error.FastAcceptedInvalid, got);
         }
     };
     for ([_][]const u8{ "0", "7", "18446744073709551615", "18446744073709551616", "01", "-1", "1.5", "1e3", "" }) |raw| try Cases.check(u64, arena, raw);
     for ([_][]const u8{ "true", "false", "null", "1" }) |raw| try Cases.check(bool, arena, raw);
     for ([_][]const u8{ "\"app\"", "\"ask\"", "\"sdk\"", "\"a\\u0070p\"", "3" }) |raw| try Cases.check(E, arena, raw);
-    for ([_][]const u8{ "\"plain\"", "\"\"", "\"with \\\"quote\\\" inside\"", "\"tab\\t\"", "\"caf\u{e9}\"", "\"/wn\x8f\xb8\"", "\"a\x01b\"" }) |raw| try Cases.check([]const u8, arena, raw);
+    for ([_][]const u8{ "\"plain\"", "\"\"", "\"with \\\"quote\\\" inside\"", "\"tab\\t\"", "\"caf\u{e9}\"", "\"/wn\x8f\xb8\"", "\"a\x01b\"", "\"a\" \"b\"", "\"a\"b\"" }) |raw| try Cases.checkString(arena, raw);
     // Every fast answer above was checked; these must take the fast path.
     try std.testing.expectEqual(@as(?u64, 42), fastValue(u64, "42"));
-    try std.testing.expectEqualStrings("plain", fastValue([]const u8, "\"plain\"").?);
-    try std.testing.expect(fastValue([]const u8, "\"a\\nb\"") == null);
+    try std.testing.expectEqualStrings("plain", plainString("\"plain\"").?);
+    try std.testing.expect(plainString("\"a\\nb\"") == null);
 }
 
 test "Fields fast path refuses damaged brackets, and agrees with the strict parse on every object that parse accepts" {

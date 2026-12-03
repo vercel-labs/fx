@@ -24,7 +24,7 @@ import { artifacts, binary, targetModule, testEnvironment } from "../lib/context
 import { runTlc, sha256File, sha256Text, TLA_ROOT, writeJson } from "../lib/tlc";
 
 const { startDynamicFakeGateway, fakeGatewayFinalText, fakeGatewayToolCall, FAKE_GATEWAY_MODEL } = await targetModule("tmux-helpers.ts");
-const { firstCompleteJsonlLine, parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
+const { firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
 const TIMEOUT = 600_000;
 const PROCS = ["p1", "p2"] as const;
@@ -191,6 +191,11 @@ class Profile {
 
   log(id: string): any[] {
     return parseCompleteJsonlLines(readFileSync(join(this.store(), id, "log.jsonl"), "utf8"));
+  }
+
+  /// The log once every fx that wrote it exited 0 on its own: a torn last line is a bug.
+  endedLog(id: string): any[] {
+    return parseEndedJsonlLines(readFileSync(join(this.store(), id, "log.jsonl"), "utf8"));
   }
 
   isHeld(key: string): boolean {
@@ -492,7 +497,7 @@ test("scans in a tight loop never make an open of the same sessions fail", async
     writeJson(join(artifacts, "race.json"), { rounds, scans, failures });
     expect(failures).toEqual([]);
     expect(scans).toBeGreaterThan(rounds);
-    for (const id of ids) expect(profile.log(id).filter((line) => line.kind === "turn_committed")).toHaveLength(rounds + 1);
+    for (const id of ids) expect(profile.endedLog(id).filter((line) => line.kind === "turn_committed")).toHaveLength(rounds + 1);
   } finally {
     profile.close();
   }

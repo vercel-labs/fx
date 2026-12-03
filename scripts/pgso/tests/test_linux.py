@@ -6,6 +6,7 @@ import pathlib
 import shlex
 import tempfile
 import types
+import time
 import unittest
 from unittest import mock
 
@@ -133,6 +134,19 @@ class LinuxPlatformTests(unittest.TestCase):
         argv = linux._zig_cc_argv(toolchain, (self.root / "a.o",), self.root / "out")
         self.assertEqual("x86_64-linux", argv[argv.index("-target") + 1])
 
+    def test_elf_layout_fields_stay_on_their_line(self) -> None:
+        headers = CONTROL_HEADERS.replace("  Type:                              EXEC (Executable file)\n", "  Type:\n")
+        self.assertIsNone(linux.parse_elf_layout(headers, "", CONTROL_SECTIONS)["type"])
+
+    def test_elf_layout_reading_is_linear_on_blank_lines(self) -> None:
+        # An indent that may cross lines retries every later blank line from
+        # each line start, which is quadratic: seconds at this size.
+        start = time.perf_counter()
+        layout = linux.parse_elf_layout(" \n" * 40_000 + CONTROL_HEADERS, "", CONTROL_SECTIONS)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+        self.assertEqual("AArch64", layout["machine"])
+
     def test_elf_layout_reads_the_static_control_contract(self) -> None:
         layout = linux.parse_elf_layout(CONTROL_HEADERS, "", CONTROL_SECTIONS)
 
@@ -150,6 +164,46 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertTrue(layout["has_tls"])
         self.assertFalse(layout["has_notes"])
         self.assertEqual([], layout["profile_sections"])
+
+    def link_instrumented_with_sections(self, sections: str) -> None:
+        paths = types.SimpleNamespace(
+            selector="seed", root=pathlib.Path("/tmp"), logs=pathlib.Path("/tmp"),
+            instrumented_object=pathlib.Path("/tmp/fx.o"), instrumented_binary=pathlib.Path("/tmp/fx"),
+        )
+        toolchain = types.SimpleNamespace(profile_runtime=pathlib.Path("/tmp/rt.a"))
+        with mock.patch.object(linux, "_zig_cc_argv", return_value=("cc",)), \
+                mock.patch.object(linux, "run_checked"), \
+                mock.patch.object(linux, "_require_nonempty_file"), \
+                mock.patch.object(linux, "_readelf", return_value=sections):
+            linux.link_instrumented(toolchain, paths, {})
+
+    def test_instrumented_profile_sections_match_whole_names(self) -> None:
+        table = (
+            "Section Headers:\n"
+            "  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al\n"
+            "  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0\n"
+            "  [ 1] .text             PROGBITS        0000000000001000 001000 000100 00  AX  0   0 16\n"
+            "  [ 2] {cnts}   PROGBITS        0000000000002000 002000 000010 00  WA  0   0  8\n"
+            "  [ 3] {data}   PROGBITS        0000000000002010 002010 000010 00  WA  0   0  8\n"
+        )
+        self.link_instrumented_with_sections(table.format(cnts="__llvm_prf_cnts", data="__llvm_prf_data"))
+        for cnts, data in (
+            ("__llvm_prf_cnts_x", "__llvm_prf_data_x"),
+            ("__llvm_prf_cnts", ".rodata.__llvm_prf_data"),
+        ):
+            with self.subTest(cnts=cnts, data=data), self.assertRaisesRegex(PgsoError, "lacks profile sections"):
+                self.link_instrumented_with_sections(table.format(cnts=cnts, data=data))
+        # A row with no name gives its type, which is no profile section.
+        with self.assertRaisesRegex(PgsoError, "lacks profile sections"):
+            self.link_instrumented_with_sections(table.format(cnts="               ", data="__llvm_prf_data"))
+        # A name that only mentions a section, outside the table, does not count.
+        with self.assertRaisesRegex(PgsoError, "lacks profile sections"):
+            self.link_instrumented_with_sections(
+                table.format(cnts=".text.1", data=".text.2") + "Key: __llvm_prf_cnts __llvm_prf_data\n"
+            )
+        # The layout lists the profile sections by their whole names.
+        layout = linux.parse_elf_layout(CONTROL_HEADERS, "", table.format(cnts="__llvm_prf_cnts_x", data=".data"))
+        self.assertEqual(["__llvm_prf_cnts_x"], layout["profile_sections"])
 
     def test_candidate_must_match_the_control_layout_without_profile_sections(self) -> None:
         control = {"elf_layout": linux.parse_elf_layout(CONTROL_HEADERS, "", CONTROL_SECTIONS)}

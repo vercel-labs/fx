@@ -1246,7 +1246,7 @@ const ToolboxRunState = struct {
 /// schema and its server's instructions.
 fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) return null;
+    if (toolbox.isCall(tool)) return null;
     const spec = state.runtime.tool_registry.lookup(tool) orelse return switch (try lookupToolboxMcpTool(state.runtime, arena, tool)) {
         .found => |found| .{ .definition = .{ .json = found.tool.schema_json, .notice = found.notice } },
         .rejected => |why| .{ .unavailable = .{ .model = why } },
@@ -1296,7 +1296,7 @@ fn searchToolboxBuiltins(raw: *anyopaque, arena: Allocator, query: *const lexica
 fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) return .{ .model = try arena.dupe(u8, "toolbox can't run toolbox.") };
+    if (toolbox.isCall(tool)) return .{ .model = try arena.dupe(u8, "toolbox can't run toolbox.") };
     if (ctx.tool_registry.lookup(tool)) |spec| {
         if (!toolbox.runs(spec.*)) return model_context_encoding.formatModelAndDisplay(arena, "{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
         return model_context_encoding.formatModelAndDisplay(arena, "{f} didn't run: toolbox runs a tool only as part of the agent's turn.", .{model_context_encoding.scalar(tool)});
@@ -1337,7 +1337,7 @@ fn bridgeReviewSchema(arena: Allocator, resolved: tool_mcp_runtime.SelectedTool)
     const input_schema = schema.object.get("inputSchema") orelse return error.InvalidToolSchema;
     if (description != .string or input_schema != .object) return error.InvalidToolSchema;
     var input: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(input_schema, .{}, &input.writer);
+    try text_utils.writeJsonCompact(input_schema, &input.writer);
     return model_tool_schema.dynamicFunctionSchemaJsonAlloc(arena, resolved.name, description.string, input.written());
 }
 
@@ -3892,7 +3892,7 @@ fn runCommandArgsForTest(alloc: Allocator, command: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"action\":\"run\",\"command\":");
-    try std.json.Stringify.value(command, .{}, &out.writer);
+    try text_utils.writeJsonCompact(command, &out.writer);
     try out.writer.writeAll(",\"timeout_ms\":600000}");
     return out.toOwnedSlice();
 }
@@ -3932,7 +3932,7 @@ fn terminalExecCallForTest(arena: Allocator, call: ToolCall) !ToolCall {
     try args.object.put(arena, "timeout_ms", .{ .integer = 600_000 });
     var out: std.Io.Writer.Allocating = .init(arena);
     defer out.deinit();
-    try std.json.Stringify.value(args, .{}, &out.writer);
+    try text_utils.writeJsonCompact(args, &out.writer);
     var migrated = call;
     migrated.name = "shell";
     migrated.arguments_json = try out.toOwnedSlice();
@@ -7871,7 +7871,7 @@ fn testFileMutationArgs(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"path\":");
-    try std.json.Stringify.value(path, .{}, &out.writer);
+    try text_utils.writeJsonCompact(path, &out.writer);
     switch (kind) {
         .write => {
             try out.writer.writeAll(",\"content\":\"after\\n\"}");
@@ -8905,9 +8905,9 @@ fn visionArgs(alloc: Allocator, image_ids: []const usize, focus: []const u8) ![]
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"image_ids\":");
-    try std.json.Stringify.value(image_ids, .{}, &out.writer);
+    try text_utils.writeJsonCompact(image_ids, &out.writer);
     try out.writer.writeAll(",\"focus\":");
-    try std.json.Stringify.value(focus, .{}, &out.writer);
+    try text_utils.writeJsonCompact(focus, &out.writer);
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
 }
@@ -9725,7 +9725,7 @@ test "vision runtime honors configured provider bounds without a hidden twenty K
     try large_out.writer.writeAll("{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"large\",\"visible_text\":[");
     for (0..7) |index| {
         if (index > 0) try large_out.writer.writeByte(',');
-        try std.json.Stringify.value(evidence, .{}, &large_out.writer);
+        try text_utils.writeJsonCompact(evidence, &large_out.writer);
     }
     try large_out.writer.writeAll("],\"details\":[]}]}");
     const large_json = try large_out.toOwnedSlice();
@@ -9852,7 +9852,7 @@ fn nestedBridgeStatus(rt: *TestRuntime, grants: []const PermissionGrant, tool: [
     var arguments: std.Io.Writer.Allocating = .init(arena);
     // The command's own timeout ends the thread if the test cannot.
     try arguments.writer.writeAll("{\"action\":\"run\",\"yield_time_ms\":30000,\"timeout_ms\":20000,\"command\":");
-    try std.json.Stringify.value(command, .{}, &arguments.writer);
+    try text_utils.writeJsonCompact(command, &arguments.writer);
     try arguments.writer.writeAll("}");
     const call: ToolCall = .{ .id = "hold", .name = "shell", .arguments_json = try arguments.toOwnedSlice() };
     // The shell tool reaches the bridge only through the host's managed runtime.

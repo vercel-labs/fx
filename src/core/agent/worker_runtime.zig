@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
@@ -695,7 +696,7 @@ pub const WorkerRuntime = struct {
     /// after an answer does. Guarded by `worker_mutex`.
     began_work: bool = false,
     active_turn_id: u64 = 0,
-    active_tool_calls: std.StringHashMapUnmanaged(void) = .empty,
+    active_tool_calls: collections.StringArrayMap(void) = .empty,
     /// Allocator used for active call IDs. Allocator handles are capabilities,
     /// not comparable identities; callers guarantee compatible ownership.
     active_tool_allocator: ?std.mem.Allocator = null,
@@ -2083,10 +2084,11 @@ pub const WorkerRuntime = struct {
         }
     }
 
-    /// Whether the user typed `prompt` on this agent's screen. Main's
-    /// messages to a subagent are queued as the user's too, but carry the
-    /// work id of main's request; another agent's report or steering has its
-    /// own author.
+    /// Whether the user typed `prompt` on this agent's screen. Another
+    /// agent's message, report, or steering has its own author. A turn an
+    /// older fx saved for main's message has the user as its author, but it
+    /// carries the work id of main's request, so its continuation does not
+    /// count.
     fn typedByUser(prompt: QueuedPrompt) bool {
         return prompt.author == .user and prompt.work_id == null;
     }

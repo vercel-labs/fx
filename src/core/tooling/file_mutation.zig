@@ -2066,9 +2066,9 @@ fn writeArgumentsJson(
     defer out.deinit();
 
     try out.writer.writeAll("{\"path\":");
-    try std.json.Stringify.value(path, .{}, &out.writer);
+    try text_utils.writeJsonCompact(path, &out.writer);
     try out.writer.writeAll(",\"content\":");
-    try std.json.Stringify.value(content, .{}, &out.writer);
+    try text_utils.writeJsonCompact(content, &out.writer);
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
 }
@@ -2083,11 +2083,11 @@ fn editArgumentsJson(
     defer out.deinit();
 
     try out.writer.writeAll("{\"path\":");
-    try std.json.Stringify.value(path, .{}, &out.writer);
+    try text_utils.writeJsonCompact(path, &out.writer);
     try out.writer.writeAll(",\"old_string\":");
-    try std.json.Stringify.value(old_string, .{}, &out.writer);
+    try text_utils.writeJsonCompact(old_string, &out.writer);
     try out.writer.writeAll(",\"new_string\":");
-    try std.json.Stringify.value(new_string, .{}, &out.writer);
+    try text_utils.writeJsonCompact(new_string, &out.writer);
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
 }

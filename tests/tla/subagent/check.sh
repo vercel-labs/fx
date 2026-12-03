@@ -362,6 +362,8 @@ TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -d
 #                                                    CardYieldsToHeldPick
 #     lend-beside-hook  a view lends another card beside a held pick
 #                                            NothingLentBesideHeldPick
+#     check-outlives-close  a child's hook check runs on after it closed
+#                                                    HeldOnlyWhileOpen
 #     stale-pick        a continue keeps its pick       OnceForTheWait
 #     own-model-keeps-pick  the own-screen model does not beat an older pick
 #                                                    LatestChoiceWins
@@ -392,6 +394,7 @@ ViewWaits view-waits-mutant-row-as-wait ShownOnlyWhileWaiting
 ViewWaits view-waits-mutant-lend-under-picker CardYieldsToPicker
 ViewWaits view-waits-mutant-lend-under-hook CardYieldsToHeldPick
 ViewWaits view-waits-mutant-lend-beside-hook NothingLentBesideHeldPick
+ViewWaits view-waits-mutant-check-outlives-close HeldOnlyWhileOpen
 ViewWaits view-waits-mutant-stale-pick OnceForTheWait
 ViewWaits view-waits-mutant-own-model-keeps-pick LatestChoiceWins
 ViewWaits view-waits-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1

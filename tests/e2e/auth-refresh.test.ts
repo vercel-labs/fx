@@ -1918,6 +1918,80 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
   TIMEOUT,
 );
 
+// A saved Codex session resumed under an expired login refreshes that login
+// before its first send. Ctrl-C must end that refresh at once, as it does for a
+// fresh ask, and the saved login must stay as it was.
+test.skipIf(!existsSync("/proc/net/tcp"))(
+  "Ctrl-C ends an ask that resumes a saved Codex session whose expired login refresh is stalled before its send, and leaves the login as it was",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-resume-stalled-e2e-"));
+    const tokenEndpoint = await startStalledListener();
+    const gateway = await startStalledListener();
+    const codex = startFakeSubscription("codex", "unused-refreshed-access-token", async () => {});
+    try {
+      writeExpiredSubscriptionLogin(home, "codex", subscriptionAccessToken("codex", "fresh"), String(Date.now() + 3_600_000));
+      const first = Bun.spawn([FX_BIN, "ask", "--json", "hello"], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: fxChildEnv({
+          HOME: home,
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: "1",
+          ...codex.env,
+        }),
+      });
+      const firstOut = await new Response(first.stdout).text();
+      const firstErr = await new Response(first.stderr).text();
+      expect(await first.exited, firstErr).toBe(0);
+      const sessionId = /"session_id":"([^"]+)"/.exec(firstOut)?.[1];
+      expect(sessionId, firstOut).toBeDefined();
+
+      writeExpiredSubscriptionLogin(home, "codex", subscriptionAccessToken("codex", "expired"));
+      const authFile = subscriptionAuthPath(home, "codex");
+      const before = readFileSync(authFile);
+      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--resume", sessionId!, "hello"], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: fxChildEnv({
+          HOME: home,
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: "1",
+          AI_GATEWAY_API_KEY: "test-gateway-key",
+          FX_TEST_CHATGPT_TOKEN_URL: `${tokenEndpoint.url}/token`,
+          FX_TEST_GATEWAY_CHAT_URL: `${gateway.url}/v1/chat/completions`,
+        }),
+      });
+      try {
+        await waitForSynSent(tokenEndpoint.port, 10_000);
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        const stderr = await new Response(proc.stderr).text();
+        expect(exitCode, stderr).toBe(130);
+        expect(elapsedMs).toBeLessThan(2_000);
+        expect(readFileSync(authFile).equals(before)).toBe(true);
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      codex.stop();
+      tokenEndpoint.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
 // xAI has retired the old refresh token by the time it answers, so the
 // refresh must still ask userinfo for the account and save the new login.
 test(

@@ -252,6 +252,7 @@ const FieldValue = struct {
 
 /// Traces the answers a form drops without sending them: how many and why, never their text (RULES.md R3.8).
 fn traceDroppedFormAnswers(values: []const FieldValue, reason: []const u8) void {
+    if (!debug_trace.isScopeEnabled("mcp")) return;
     var answered: usize = 0;
     for (values) |value| {
         if (value.answered) answered += 1;
@@ -874,7 +875,7 @@ fn answerMultiSelect(
     try out.writer.writeByte('[');
     for (selected.items, 0..) |value, index| {
         if (index > 0) try out.writer.writeByte(',');
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     }
     try out.writer.writeByte(']');
     return .{ .value = try out.toOwnedSlice() };
@@ -985,7 +986,7 @@ fn buildAcceptedFormResponse(alloc: Allocator, values: []const FieldValue) Error
     for (values) |value| {
         const json = value.json orelse continue;
         if (wrote) try out.writer.writeByte(',');
-        try std.json.Stringify.value(value.name, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value.name, &out.writer);
         try out.writer.writeByte(':');
         try out.writer.writeAll(json);
         wrote = true;
@@ -1035,7 +1036,7 @@ fn buildReviewQuestion(
 fn stringifyString(alloc: Allocator, value: []const u8) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    try text_utils.writeJsonCompact(value, &out.writer);
     return out.toOwnedSlice();
 }
 
@@ -2530,3 +2531,39 @@ const Fixture = struct {
         return self.open_results[index];
     }
 };
+
+test "traceDroppedFormAnswers emits lines only when mcp scope is enabled" {
+    const io_mod = @import("../shared/io.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const values = [_]FieldValue{
+        .{ .name = "first", .answered = true, .json = null },
+        .{ .name = "second", .answered = false, .json = null },
+    };
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    traceDroppedFormAnswers(&values, "cancelled");
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "paint");
+    traceDroppedFormAnswers(&values, "cancelled");
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    traceDroppedFormAnswers(&values, "cancelled");
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] mcp elicitation dropped form answers count=1 reason=cancelled") != null);
+}

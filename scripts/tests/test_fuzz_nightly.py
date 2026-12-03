@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import pathlib
+import posixpath
 import re
 import tempfile
 import unittest
@@ -28,6 +29,7 @@ from scripts.fuzz_nightly import (
     recover_inputs,
     report,
 )
+from scripts.zig_imports import import_paths
 
 TARGET = Target(
     name="sse_framing",
@@ -54,6 +56,18 @@ FAILED_ROUND = (
 def write_input_file(path: pathlib.Path, payload: bytes, padding: int = 64) -> None:
     header = INPUT_HEADER.pack(0x153F9EE4D2A0F02A, 0, 0, len(payload))
     path.write_bytes(header + payload + b"\x00" * padding)
+
+
+def root_imports(text: str) -> list[str]:
+    """Each file a Zig source imports, in order, as one normalized path, so
+    `./a.zig` and `a.zig` name the same file."""
+    return [posixpath.normpath(path) for _, path in import_paths(text)]
+
+
+def duplicate_imports(text: str) -> list[str]:
+    """Each file that Zig source `text` imports more than once."""
+    imports = root_imports(text)
+    return sorted({path for path in imports if imports.count(path) > 1})
 
 
 class FakeRunner:
@@ -94,7 +108,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_every_target_names_one_fuzz_test_its_binary_reaches(self) -> None:
         src = fuzz_nightly.REPO_ROOT / "src"
-        fuzz_root = (src / "fuzz_targets.zig").read_text()
+        imported = set(root_imports((src / "fuzz_targets.zig").read_text()))
         session_manager = src / "core" / "session_manager"
         sources = {path: path.read_text() for path in src.rglob("*.zig")}
         for target in load_targets():
@@ -107,7 +121,26 @@ class RegistryTests(unittest.TestCase):
                 in_session_manager = files[0].is_relative_to(session_manager)
                 self.assertEqual(target.module == "session_manager", in_session_manager)
                 if target.module == "fx":
-                    self.assertIn(f'@import("{files[0].relative_to(src).as_posix()}")', fuzz_root)
+                    path = files[0].relative_to(src).as_posix()
+                    self.assertTrue(path in imported, f"{target.name}: src/fuzz_targets.zig must import {path}")
+
+    def test_fuzz_root_imports_each_file_once(self) -> None:
+        # The membership check above passes when a file is imported twice, so
+        # a copied import line would go unseen.
+        fuzz_root = (fuzz_nightly.REPO_ROOT / "src" / "fuzz_targets.zig").read_text()
+        self.assertEqual([], duplicate_imports(fuzz_root))
+
+    def test_a_commented_out_import_is_not_an_import(self) -> None:
+        self.assertEqual(["b.zig"], root_imports('// _ = @import("a.zig");\n_ = @import("b.zig");\n'))
+
+    def test_an_import_named_again_in_a_trailing_comment_is_imported_once(self) -> None:
+        self.assertEqual([], duplicate_imports('_ = @import("a.zig"); // replaces @import("a.zig")\n'))
+
+    def test_a_dot_slash_path_names_the_same_file(self) -> None:
+        self.assertEqual(["a.zig"], duplicate_imports('_ = @import("a.zig");\n_ = @import("./a.zig");\n'))
+
+    def test_a_multiline_import_counts(self) -> None:
+        self.assertEqual(["a.zig"], duplicate_imports('_ = @import("a.zig");\n_ = @import(\n    "a.zig",\n);\n'))
 
     def test_every_target_filter_selects_only_its_fuzz_test(self) -> None:
         # `zig build fuzz` keeps each test whose name contains a registered

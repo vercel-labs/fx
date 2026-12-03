@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 pub const permission_reviewer = @import("gateway/permission_reviewer.zig");
@@ -51,7 +52,6 @@ const credits_path = "/coding-agent/v1/credits";
 pub const retry_count: usize = 3;
 pub const chat_url_env = "FX_GATEWAY_CHAT_URL";
 pub const default_model_catalog_base_url = "https://ai-gateway.vercel.sh";
-const base_url_env = "FX_GATEWAY_BASE_URL";
 const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
 const oauth_request_timeout_ms = oauth_transport.default_request_timeout_ms;
 const oauth_response_max_bytes: usize = 64 * 1024;
@@ -154,6 +154,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
     .project_replay_fn = vercel_protocol.selectReplayParts,
     .provider_compaction_fn = vercel_model_policy.providerCompaction,
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+    .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
     .holds_compaction_block_fn = vercel_protocol.holdsCompactionBlock,
     .effort_updates_fn = vercel_model_policy.effortUpdates,
 };
@@ -360,11 +361,11 @@ fn writeDynamicFunctionTool(
     tool: agent_stream_provider_contract.DynamicFunctionTool,
 ) !void {
     try writer.writeAll("{\"type\":\"function\",\"name\":");
-    try std.json.Stringify.value(tool.name, .{}, writer);
+    try text_utils.writeJsonCompact(tool.name, writer);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(tool.description, .{}, writer);
+    try text_utils.writeJsonCompact(tool.description, writer);
     try writer.writeAll(",\"inputSchema\":");
-    try std.json.Stringify.value(tool.input_schema, .{}, writer);
+    try text_utils.writeJsonCompact(tool.input_schema, writer);
     try writer.writeByte('}');
 }
 
@@ -389,11 +390,11 @@ test "the Gateway stream says which replies bind their reasoning in every form, 
     // `vercel_model_policy` "every Gateway id binds its reasoning exactly when
     // its provider compacts it" keeps the two answers equal for Gateway ids.
     try std.testing.expect(agent_stream_provider.binds_reasoning_fn == &vercel_model_policy.bindsReasoningAnyForm);
-    for ([_][]const u8{ "anthropic/claude-opus-5.1", "openai/gpt-6.1-sol", "google/gemini-3-pro", "anthropic/claude-sonnet-4.5", "xai/grok-4" }) |model| {
+    for ([_][]const u8{ "anthropic/claude-opus-5.5", "openai/gpt-6.1-sol", "google/gemini-3-flash", "anthropic/claude-sonnet-4.5", "xai/grok-4" }) |model| {
         try std.testing.expectEqual(agent_stream_provider.providerCompaction(model) != null, agent_stream_provider.bindsReasoning(model));
     }
-    try std.testing.expect(agent_stream_provider.bindsReasoning("anthropic/claude-opus-5.1"));
-    try std.testing.expect(!agent_stream_provider.bindsReasoning("google/gemini-3-pro"));
+    try std.testing.expect(agent_stream_provider.bindsReasoning("anthropic/claude-opus-5.5"));
+    try std.testing.expect(!agent_stream_provider.bindsReasoning("google/gemini-3-flash"));
     // A reply a custom connection or Codex wrote names its model its own way.
     for ([_][]const u8{ "claude-opus-4-6", "claude-opus-4-6@20260115", "gpt-6.1-sol" }) |model| {
         try std.testing.expect(agent_stream_provider.bindsReasoning(model));
@@ -402,6 +403,13 @@ test "the Gateway stream says which replies bind their reasoning in every form, 
     for ([_][]const u8{ "claude-sonnet-4-5-20250929", "gemini-4-hydrogen", "grok-4.20", "local-model" }) |model| {
         try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
     }
+}
+
+test "the Gateway stream names every OpenAI and Anthropic model as theirs, whatever its version" {
+    try std.testing.expect(agent_stream_provider.from_openai_or_anthropic_fn == &vercel_model_policy.fromOpenAIOrAnthropic);
+    try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
+    try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic("openai/gpt-5.4-mini"));
+    try std.testing.expect(!agent_stream_provider.fromOpenAIOrAnthropic("google/gemini-3-pro"));
 }
 
 test "configured credentials cannot authorize the Gateway transport" {
@@ -1715,9 +1723,9 @@ fn writePerplexityDomains(alloc: Allocator, writer: *std.Io.Writer, domains: []c
         if (blocked) {
             const prefixed = try alloc.print("-{s}", .{domain});
             defer alloc.free(prefixed);
-            try std.json.Stringify.value(prefixed, .{}, writer);
+            try text_utils.writeJsonCompact(prefixed, writer);
         } else {
-            try std.json.Stringify.value(domain, .{}, writer);
+            try text_utils.writeJsonCompact(domain, writer);
         }
     }
     try writer.writeByte(']');
@@ -1727,7 +1735,7 @@ fn writeExaDomains(writer: *std.Io.Writer, name: []const u8, domains: []const []
     try writer.print(",\"{s}\":[", .{name});
     for (domains, 0..) |domain, index| {
         if (index > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(domain, .{}, writer);
+        try text_utils.writeJsonCompact(domain, writer);
     }
     try writer.writeByte(']');
 }
@@ -1736,7 +1744,7 @@ fn writeParallelDomains(writer: *std.Io.Writer, name: []const u8, domains: []con
     try writer.print(",\"sourcePolicy\":{{\"{s}\":[", .{name});
     for (domains, 0..) |domain, index| {
         if (index > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(domain, .{}, writer);
+        try text_utils.writeJsonCompact(domain, writer);
     }
     try writer.writeAll("]}");
 }
@@ -2869,7 +2877,7 @@ fn fetchModelCatalogResponse(
     const model_catalog_url = try modelCatalogUrl(
         alloc,
         team_path orelse path,
-        io_mod.getenv(base_url_env),
+        io_mod.getenv(gateway_base_url.env_name),
     );
     defer alloc.free(model_catalog_url);
 
@@ -3098,7 +3106,7 @@ fn modelCatalogUrl(alloc: Allocator, path: []const u8, base_url_override: ?[]con
         .accepted => |url| url,
         .unset => default_model_catalog_base_url,
         .refused => |refusal| blk: {
-            debug_trace.logf("gateway", "ignoring {s}: {s}", .{ base_url_env, @tagName(refusal) });
+            debug_trace.logf("gateway", "ignoring {s}: {s}", .{ gateway_base_url.env_name, @tagName(refusal) });
             break :blk default_model_catalog_base_url;
         },
     };
@@ -3546,7 +3554,7 @@ fn parseWebSearchPrice(alloc: std.mem.Allocator, pricing: ?std.json.Value) !?[]u
         .integer, .float => blk: {
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
-            try std.json.Stringify.value(price, .{}, &out.writer);
+            try text_utils.writeJsonCompact(price, &out.writer);
             break :blk try out.toOwnedSlice();
         },
         else => null,
@@ -3614,8 +3622,8 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
         \\  {"id":"anthropic/claude-opus-4.6","type":"language","released":30,"tags":["tool-use"]},
         \\  {"id":"anthropic/claude-opus-4.5","type":"language","released":20,"tags":["tool-use"]},
         \\  {"id":"anthropic/claude-sonnet-4.6","type":"language","released":60,"tags":["tool-use"]},
-        \\  {"id":"alibaba/qwen-3.7-max","type":"language","released":130,"tags":["tool-use"]},
-        \\  {"id":"alibaba/qwen-3.7-plus","type":"language","released":120,"tags":["tool-use"]},
+        \\  {"id":"alibaba/qwen3.7-max","type":"language","released":130,"tags":["tool-use"]},
+        \\  {"id":"alibaba/qwen3.7-plus","type":"language","released":120,"tags":["tool-use"]},
         \\  {"id":"openai/gpt-5.5","type":"language","released":90,"tags":["tool-use"]},
         \\  {"id":"openai/gpt-5.5-pro","type":"language","released":90,"tags":["tool-use"]},
         \\  {"id":"openai/gpt-5.4","type":"language","released":85,"tags":["tool-use"]},
@@ -3626,7 +3634,7 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
         \\  {"id":"openai/o3","type":"language","released":110,"tags":["tool-use"]},
         \\  {"id":"openai/gpt-oss-120b","type":"language","released":100,"tags":["tool-use"]},
         \\  {"id":"xai/grok-build-0.1","type":"language","released":95,"tags":["tool-use"]},
-        \\  {"id":"google/gemini-3.1-pro","type":"language","released":120,"tags":["tool-use"]},
+        \\  {"id":"google/gemini-3.1-pro-preview","type":"language","released":120,"tags":["tool-use"]},
         \\  {"id":"zai/glm-5.2","type":"language","released":100,"tags":["tool-use"]},
         \\  {"id":"zai/glm-5.2-fast","type":"language","released":100,"tags":["tool-use"]},
         \\  {"id":"zai/glm-5.1","type":"language","released":90,"tags":["tool-use"]},
@@ -3653,8 +3661,8 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
     for (expected_featured, 0..) |model, index| {
         try std.testing.expectEqualStrings(model, ids.items[index]);
     }
-    try std.testing.expectEqualStrings("alibaba/qwen-3.7-max", ids.items[expected_featured.len]);
-    try std.testing.expectEqualStrings("alibaba/qwen-3.7-plus", ids.items[expected_featured.len + 1]);
+    try std.testing.expectEqualStrings("alibaba/qwen3.7-max", ids.items[expected_featured.len]);
+    try std.testing.expectEqualStrings("alibaba/qwen3.7-plus", ids.items[expected_featured.len + 1]);
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.7", ids.items[expected_featured.len + 2]);
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", ids.items[expected_featured.len + 3]);
 
@@ -3664,8 +3672,8 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
         "anthropic/claude-opus-4.6",
         "anthropic/claude-opus-4.5",
         "anthropic/claude-sonnet-4.6",
-        "alibaba/qwen-3.7-max",
-        "alibaba/qwen-3.7-plus",
+        "alibaba/qwen3.7-max",
+        "alibaba/qwen3.7-plus",
         "openai/gpt-5.5",
         "openai/gpt-5.5-pro",
         "openai/gpt-5.4",
@@ -3676,7 +3684,7 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
         "openai/o3",
         "openai/gpt-oss-120b",
         "xai/grok-build-0.1",
-        "google/gemini-3.1-pro",
+        "google/gemini-3.1-pro-preview",
         "zai/glm-5.2",
         "zai/glm-5.2-fast",
         "zai/glm-5.1",

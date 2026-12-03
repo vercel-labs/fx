@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -570,28 +571,6 @@ pub const PreferenceCommitResult = struct {
         self.* = undefined;
     }
 };
-
-/// A request saved this long ago, or dated this far in the future, asks
-/// before it is sent again (`tests/tla/recovery/Resume.tla` OldAsks).
-const resume_max_age_ms: i64 = 24 * std.time.ms_per_hour;
-const resume_clock_slack_ms: i64 = 5 * std.time.ms_per_min;
-
-fn resumeIsStale(now_ms: i64, saved_ms: u64) bool {
-    const saved = std.math.cast(i64, saved_ms) orelse return true;
-    return now_ms -| saved > resume_max_age_ms or saved -| now_ms > resume_clock_slack_ms;
-}
-
-test "a resumed request older than a day, or dated ahead, asks first" {
-    const now: i64 = 10 * std.time.ms_per_day;
-    const now_u: u64 = @intCast(now);
-    try std.testing.expect(!resumeIsStale(now, now_u));
-    try std.testing.expect(!resumeIsStale(now, now_u - 23 * std.time.ms_per_hour));
-    try std.testing.expect(resumeIsStale(now, now_u - 25 * std.time.ms_per_hour));
-    // A clock a little ahead is noise; a record from the future is not.
-    try std.testing.expect(!resumeIsStale(now, now_u + std.time.ms_per_min));
-    try std.testing.expect(resumeIsStale(now, now_u + 10 * std.time.ms_per_min));
-    try std.testing.expect(resumeIsStale(now, std.math.maxInt(u64)));
-}
 
 /// Whether a saved result's file change shows after a resume as it did live,
 /// with its counts and its diff: a change that `call`, the call fx ran, made
@@ -1666,7 +1645,6 @@ pub fn Runtime(comptime App: type) type {
 
             // A checkpoint is a turn the page reloaded during: it stopped, and
             // the resume sends its request again once the session is up.
-            const resend_saved_ms: u64 = std.math.cast(u64, loaded.state.updated_at_ms) orelse 0;
             const resend = loaded.state.recovery_checkpoint != null;
             if (resend) {
                 appendCheckpointInterruptedTurn(app, &loaded.state) catch |err| {
@@ -1700,9 +1678,9 @@ pub fn Runtime(comptime App: type) type {
             loaded = undefined;
             try app.commitStartupResumeReplayAnchor();
             if (resend) {
+                // A reload here reads as a close: this host keeps no session log to count crashes in.
                 agent.session_persistence.pending_request_resume = .{
                     .record = null,
-                    .stale = resumeIsStale(io_mod.milliTimestamp(), resend_saved_ms),
                     .continues = false,
                 };
             }
@@ -2587,10 +2565,9 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }) orelse return;
             const now_ms = io_mod.milliTimestamp();
-            const stale = resumeIsStale(now_ms, found.saved_ms);
-            agent.session_persistence.pending_request_resume = .{ .record = found.record, .stale = stale };
+            agent.session_persistence.pending_request_resume = .{ .record = found.record, .crashes = found.crashes };
             agent.session_persistence.pending_resume_yielded = found.yielded;
-            debug_trace.logf("recovery", "event=resume_pending record={} stale={} yielded={} saved_ms={d} now_ms={d}", .{ found.record != null, stale, found.yielded, found.saved_ms, now_ms });
+            debug_trace.logf("recovery", "event=resume_pending record={} yielded={} saved_ms={d} now_ms={d}", .{ found.record != null, found.yielded, found.saved_ms, now_ms });
         }
 
         /// Sends the noted request again: the turn a previous process stopped
@@ -2657,9 +2634,9 @@ pub fn Runtime(comptime App: type) type {
             );
             defer checkpoint.deinit(app.alloc);
             const v2 = agent.session_persistence.v2;
-            if (v2) |v2_session| v2_session.setContinuesYielded(&entry.execution);
+            if (v2) |v2_session| v2_session.setContinuesYielded(&entry.execution, resumed.crashes);
             app.queueContinuedTurn(agent, &checkpoint, resumed, stop) catch |err| {
-                if (v2) |v2_session| v2_session.setContinuesYielded(null);
+                if (v2) |v2_session| v2_session.setContinuesYielded(null, 0);
                 return err;
             };
             taken_owned_elsewhere = true;
@@ -3883,7 +3860,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn reportProgramResume(app: *App) void {
             if (comptime (!@hasField(App, "program_resume") or !@hasDecl(App, "programResumeToken"))) return;
             const token = App.programResumeToken() orelse return;
-            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse return;
+            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("program_resume", "report dropped reason=no_open_instance", .{});
+                return;
+            };
             const session_id = savedSessionId(agent) orelse return;
             if (!app.program_resume.changed(session_id)) return;
             const folder = sessionFolderRealPath(app.alloc, agent) catch |err| blk: {
@@ -4042,7 +4022,11 @@ pub fn Runtime(comptime App: type) type {
         /// background and decides there whether Rex lets agents rename.
         fn renameRexSession(app: *App, agent: *AppAgent) void {
             if (comptime !@hasField(App, "rex_rename") or !@hasField(App, "main_agent")) return;
-            if (agent != &app.main_agent) return;
+            const first = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("rex_rename", "rename dropped reason=no_open_instance", .{});
+                return;
+            };
+            if (agent != first) return;
             if (firstFramePending(app)) return app.rex_rename.deferUntilFirstFrame();
             requestRexRename(app, agent);
         }
@@ -4053,7 +4037,11 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "rex_rename") or !@hasField(App, "main_agent")) return;
             if (firstFramePending(app)) return;
             if (!app.rex_rename.takeDeferred()) return;
-            requestRexRename(app, &app.main_agent);
+            const first = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("rex_rename", "rename dropped reason=no_open_instance", .{});
+                return;
+            };
+            requestRexRename(app, first);
         }
 
         fn firstFramePending(app: *App) bool {
@@ -5008,7 +4996,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             workspace_root: []const u8,
-            map: std.StringHashMapUnmanaged(Label) = .empty,
+            map: collections.StringArrayMap(Label) = .empty,
             /// Calls whose saved output later `read_tool_result` rows read, so
             /// those rows name them as the live session did.
             saved_output_sources: tool_presentation.ReplayedSavedOutputSources = .{},
@@ -6024,7 +6012,7 @@ pub fn Runtime(comptime App: type) type {
             // A shell run that returned its command running, captured or tty,
             // has no exit status and reads "Still running", as it did live.
             const outcome_decision = command_decision orelse terminal_action_decision orelse
-                try tool_presentation.runningCommandDecision(action_arena.allocator(), call, result.output);
+                try tool_presentation.runningCommandDecision(call, result.output);
             const formatted_action_base = if (deferred)
                 try app.describeToolActionDeniedWithAdvertised(
                     agent,
@@ -16184,6 +16172,223 @@ test "the Rex rule takes its state folder from the first open instance once the 
     defer alloc.free(expected);
     try std.testing.expect(app.rex_rule.state_dir != null);
     try std.testing.expectEqualStrings(expected, app.rex_rule.state_dir.?);
+}
+
+/// Traces one scope into a temporary file while a test runs, and reads back what it wrote.
+const TraceCapture = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    fn start(alloc: std.mem.Allocator, scope: []const u8) !TraceCapture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(dir_path);
+        const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, "trace.log" });
+        errdefer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, path, scope);
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    /// Stops the trace and returns what it wrote. The caller frees it.
+    fn finish(self: *const TraceCapture, alloc: std.mem.Allocator) ![]u8 {
+        debug_trace.shutdown();
+        var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{});
+        defer file.close(io_mod.getIo());
+        return io_mod.readFileToEnd(alloc, &file, 4096);
+    }
+
+    fn deinit(self: *TraceCapture, alloc: std.mem.Allocator) void {
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
+const RexRenameChild = struct { agent: agents.Agent };
+
+const RexRenameFake = struct {
+    deferred: bool = true,
+    requests: usize = 0,
+    title: []const u8 = "",
+
+    pub fn deferUntilFirstFrame(self: *@This()) void {
+        self.deferred = true;
+    }
+
+    pub fn takeDeferred(self: *@This()) bool {
+        const deferred = self.deferred;
+        self.deferred = false;
+        return deferred;
+    }
+
+    pub fn request(self: *@This(), _: std.mem.Allocator, args: anytype) void {
+        self.requests += 1;
+        self.title = args.title;
+    }
+};
+
+const RexRenameApp = struct {
+    alloc: std.mem.Allocator = std.testing.allocator,
+    workspace_root: []const u8 = "/Users/example/project",
+    rex_session_rename_enabled: bool = true,
+    main_agent: agents.Agent = .{},
+    child_agents: std.ArrayList(*RexRenameChild) = .empty,
+    instances: struct { first_open: bool = true } = .{},
+    rex_rename: RexRenameFake = .{},
+};
+
+test "a resume report with no open instance writes nothing and traces the drop" {
+    const alloc = std.testing.allocator;
+    const ui_program_resume = @import("../../ui/terminal/program_resume.zig");
+    const Session = struct {
+        id_text: []const u8,
+
+        pub fn saved(_: *const @This()) bool {
+            return true;
+        }
+
+        pub fn id(self: *const @This()) []const u8 {
+            return self.id_text;
+        }
+
+        pub fn folderPath(_: *const @This(), _: std.mem.Allocator) ![]u8 {
+            return error.FolderUnavailable;
+        }
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        session_persistence: struct { v2: ?Session = null } = .{},
+    };
+    const Child = struct { agent: Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/Users/example/project",
+        main_agent: Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        program_resume: ui_program_resume.Reporter = .{},
+        writes: usize = 0,
+
+        pub fn programResumeToken() ?[]const u8 {
+            return "fx-test-resume-token-0123456789";
+        }
+
+        pub fn programResumeExecutable(_: anytype) ?[]const u8 {
+            return "/Users/example/bin/fx";
+        }
+
+        pub fn writeProgramResume(self: *@This(), _: []const u8) void {
+            self.writes += 1;
+        }
+    };
+    var app: FakeApp = .{ .main_agent = .{ .session_persistence = .{ .v2 = .{ .id_text = "first-session" } } }, .instances = .{ .first_open = false } };
+    defer app.child_agents.deinit(alloc);
+
+    var capture = try TraceCapture.start(alloc, "program_resume");
+    defer capture.deinit(alloc);
+    defer debug_trace.resetForTest();
+    Runtime(FakeApp).reportProgramResume(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqual(@as(usize, 0), app.writes);
+    try std.testing.expect(std.mem.find(u8, trace, "report dropped reason=no_open_instance") != null);
+}
+
+test "the Rex rule start is traced and starts nothing when no instance is open" {
+    const alloc = std.testing.allocator;
+    const Session = struct {
+        store: struct { home: []const u8 },
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        session_persistence: struct { v2: ?Session = null } = .{},
+    };
+    const Child = struct { agent: Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/Users/example/project",
+        main_agent: Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_resume_rule_enabled: bool = false,
+        rex_rule: struct {
+            state_dir: ?[]u8 = null,
+
+            pub fn start(self: *@This(), start_alloc: std.mem.Allocator, args: @import("../rex_rule/installer.zig").StartArgs) void {
+                self.state_dir = start_alloc.dupe(u8, args.state_dir) catch unreachable;
+            }
+        } = .{},
+    };
+    var app: FakeApp = .{
+        .main_agent = .{ .session_persistence = .{ .v2 = .{ .store = .{ .home = "/Users/example/.fx" } } } },
+        .instances = .{ .first_open = false },
+    };
+    defer app.child_agents.deinit(alloc);
+    defer if (app.rex_rule.state_dir) |dir| alloc.free(dir);
+
+    var capture = try TraceCapture.start(alloc, "rex_rule");
+    defer capture.deinit(alloc);
+    defer debug_trace.resetForTest();
+    Runtime(FakeApp).startRexRule(&app, "/Users/example/.fx/sessions/second-session");
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expect(app.rex_rule.state_dir == null);
+    try std.testing.expect(std.mem.find(u8, trace, "start dropped reason=no_open_instance") != null);
+}
+
+test "the Rex session rename follows the first open instance once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    var second: RexRenameChild = .{ .agent = .{} };
+    defer second.agent.session_title.deinit(alloc);
+    try second.agent.session_title.appendSlice(alloc, "second title");
+    var app: RexRenameApp = .{ .instances = .{ .first_open = false }, .rex_rename = .{ .deferred = false } };
+    defer app.main_agent.session_title.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+    try app.main_agent.session_title.appendSlice(alloc, "first title");
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(RexRenameApp).renameRexSession(&app, &second.agent);
+
+    try std.testing.expectEqual(@as(usize, 1), app.rex_rename.requests);
+    try std.testing.expectEqualStrings("second title", app.rex_rename.title);
+}
+
+test "the deferred Rex session rename after the first frame follows the first open instance once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    var second: RexRenameChild = .{ .agent = .{} };
+    defer second.agent.session_title.deinit(alloc);
+    try second.agent.session_title.appendSlice(alloc, "second title");
+    var app: RexRenameApp = .{ .instances = .{ .first_open = false } };
+    defer app.main_agent.session_title.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+    try app.main_agent.session_title.appendSlice(alloc, "first title");
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(RexRenameApp).renameRexSessionAfterFirstFrame(&app);
+
+    try std.testing.expectEqual(@as(usize, 1), app.rex_rename.requests);
+    try std.testing.expectEqualStrings("second title", app.rex_rename.title);
+}
+
+test "a deferred Rex session rename with no open instance is traced and sent nowhere" {
+    const alloc = std.testing.allocator;
+    var app: RexRenameApp = .{ .instances = .{ .first_open = false } };
+    defer app.main_agent.session_title.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+    try app.main_agent.session_title.appendSlice(alloc, "first title");
+
+    var capture = try TraceCapture.start(alloc, "rex_rename");
+    defer capture.deinit(alloc);
+    defer debug_trace.resetForTest();
+    Runtime(RexRenameApp).renameRexSessionAfterFirstFrame(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqual(@as(usize, 0), app.rex_rename.requests);
+    try std.testing.expect(std.mem.find(u8, trace, "rename dropped reason=no_open_instance") != null);
 }
 
 test "app_session_runtime says again that persistence is degraded when the warning could not be written" {

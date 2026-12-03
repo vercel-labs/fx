@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../../shared/collections.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
@@ -166,7 +167,7 @@ pub const ProvisionalToolStatuses = struct {
         }
 
         var buf: [512]u8 = undefined;
-        var scratch = std.heap.ArenaAllocator.init(alloc);
+        var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
         defer scratch.deinit();
         // A toolbox call's row, once its arguments arrive, reads as what it
         // opens, runs, or searches, since the first string in them may be
@@ -1083,7 +1084,7 @@ pub const TurnSavedOutputSources = struct {
 /// recorded while a saved conversation replays in order and keyed by output
 /// handle. Owns its keys and names; free them with `deinit`.
 pub const ReplayedSavedOutputSources = struct {
-    map: std.StringHashMapUnmanaged([]const u8) = .empty,
+    map: collections.StringArrayMap([]const u8) = .empty,
 
     pub fn deinit(self: *ReplayedSavedOutputSources, alloc: Allocator) void {
         var it = self.map.iterator();
@@ -1374,7 +1375,7 @@ pub fn finishCancelledToolStatus(
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     if (!status_started) return;
-    const label = if (try isShellWaitCall(arena, call))
+    const label = if (try isShellWaitCall(call))
         "Stopped waiting for"
     else
         "Cancelled";
@@ -1415,11 +1416,11 @@ pub fn finishCancelledToolStatus(
     } });
 }
 
-fn isShellWaitCall(arena: Allocator, call: ToolCall) Allocator.Error!bool {
+fn isShellWaitCall(call: ToolCall) Allocator.Error!bool {
     if (!std.mem.eql(u8, call.name, "shell")) return false;
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        arena,
+        tool_dispatch.presentation_scratch_allocator,
         call.arguments_json,
         .{},
     ) catch |err| return switch (err) {
@@ -1499,7 +1500,7 @@ pub fn finishExecutedToolStatus(
     const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
     const command_decision = if (activity_kind == .command)
         (try commandOutcomeDecision(arena, result_memory.command_process_presentation)) orelse
-            try runningCommandDecision(arena, call, result.model_output)
+            try runningCommandDecision(call, result.model_output)
     else
         null;
     const terminal_action_decision = if (std.mem.eql(u8, call.name, "shell"))
@@ -1550,11 +1551,10 @@ pub fn finishExecutedToolStatus(
                 advertised_dynamic_tool_names,
             );
             if (std.mem.eql(u8, call.name, "shell")) {
-                if (try tool_result_errors.isTerminalEndedFailure(arena, display_result)) {
+                if (try tool_result_errors.isTerminalEndedFailure(display_result)) {
                     break :blk try arena.print("{s} · ended when fx exited", .{base});
                 }
                 if (try tool_result_errors.inspectTerminalActionFieldCorrection(
-                    arena,
                     display_result,
                 )) |correction| {
                     break :blk try arena.print(
@@ -1628,7 +1628,7 @@ pub fn finishExecutedToolStatus(
             .result = presentation_result,
             .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,
-            .check_found_command_ended = shell_command and try checkFoundCommandEnded(arena, call, result.model_output),
+            .check_found_command_ended = shell_command and try checkFoundCommandEnded(call, result.model_output),
             .resolved_path = readFileResolvedPath(call, result.status == .success, safe_result),
         },
     });
@@ -1815,21 +1815,23 @@ pub const still_running_label = "Still running";
 /// The outcome of a shell `run` call whose result `output` reports
 /// `"state":"running"`, or null for any other call or result.
 pub fn runningCommandDecision(
-    arena: Allocator,
     call: ToolCall,
     output: []const u8,
 ) !?ToolOutcomeDecision {
     if (!std.mem.eql(u8, call.name, "shell")) return null;
     if (std.mem.find(u8, output, "\"running\"") == null) return null;
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
     // Only text that is not JSON gives no decision; running out of memory is
     // reported, so the row does not read "Ran" for a command that still runs.
-    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+    const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     const action = tool_args.optionalStringArg(args, "action") orelse "run";
     if (!std.mem.eql(u8, action, "run")) return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, output, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -1840,25 +1842,22 @@ pub fn runningCommandDecision(
 }
 
 test "a shell run that returns its command running reads Still running" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const run = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\"}" };
     const running = "{\"session_id\":\"shell-1\",\"state\":\"running\",\"steering_notice\":\"New steering arrived\"}";
-    const decision = (try runningCommandDecision(arena, run, running)).?;
+    const decision = (try runningCommandDecision(run, running)).?;
     try std.testing.expectEqualStrings(still_running_label, decision.label);
     try std.testing.expectEqual(types.ToolOutcomeKind.completed, decision.outcome);
 
     const no_action = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"command\":\"sleep 30\"}" };
-    try std.testing.expect((try runningCommandDecision(arena, no_action, running)) != null);
+    try std.testing.expect((try runningCommandDecision(no_action, running)) != null);
 
     const finished = "{\"session_id\":\"shell-1\",\"state\":\"completed\",\"exit_code\":0,\"output_delta\":\"running\"}";
-    try std.testing.expect((try runningCommandDecision(arena, run, finished)) == null);
+    try std.testing.expect((try runningCommandDecision(run, finished)) == null);
     const interact = ToolCall{ .id = "i", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
-    try std.testing.expect((try runningCommandDecision(arena, interact, running)) == null);
+    try std.testing.expect((try runningCommandDecision(interact, running)) == null);
     const read = ToolCall{ .id = "r", .name = "read_file", .arguments_json = "{}" };
-    try std.testing.expect((try runningCommandDecision(arena, read, running)) == null);
-    try std.testing.expect((try runningCommandDecision(arena, run, "not json \"running\"")) == null);
+    try std.testing.expect((try runningCommandDecision(read, running)) == null);
+    try std.testing.expect((try runningCommandDecision(run, "not json \"running\"")) == null);
 }
 
 /// Whether a shell check, an `interact` call that sends no input, found its
@@ -1866,17 +1865,20 @@ test "a shell run that returns its command running reads Still running" {
 /// found it passed reads `Observed`, as one does while the command runs on,
 /// since the shell gives a check an exit status only when the command failed
 /// (publishSnapshotMetadata in src/tools/shell/shell.zig).
-pub fn checkFoundCommandEnded(arena: Allocator, call: ToolCall, output: []const u8) !bool {
+pub fn checkFoundCommandEnded(call: ToolCall, output: []const u8) !bool {
     if (!std.mem.eql(u8, call.name, "shell")) return false;
     if (std.mem.find(u8, output, "\"completed\"") == null) return false;
-    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     if (!std.mem.eql(u8, action, "interact")) return false;
     if (tool_args.optionalStringArg(args, "chars")) |chars| if (chars.len > 0) return false;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, output, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -1885,29 +1887,87 @@ pub fn checkFoundCommandEnded(arena: Allocator, call: ToolCall, output: []const 
     return state == .string and std.mem.eql(u8, state.string, "completed");
 }
 
+test "publish parses its arguments in the scratch allocator and leaves only the row in the turn" {
+    const alloc = std.testing.allocator;
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    var statuses: ProvisionalToolStatuses = .{};
+    defer statuses.deinit(turn.allocator());
+    const arguments = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}}";
+    try statuses.publish(&hooks, turn.allocator(), 4, "call-1", toolbox.tool_name, .write, "Running", null, arguments);
+    try std.testing.expect(capture.events.items.len > 0);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "isShellWaitCall parses its arguments in the scratch allocator and leaves only the answer in the turn" {
+    const arguments = "{\"action\":\"wait\",\"session_id\":\"shell-1\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const call: ToolCall = .{ .id = "wait", .name = "shell", .arguments_json = arguments };
+    try std.testing.expect(try isShellWaitCall(call));
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "runningCommandDecision parses its arguments in the scratch allocator and leaves only the decision in the turn" {
+    const arguments = "{\"action\":\"run\",\"command\":\"sleep 30\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const run: ToolCall = .{ .id = "run", .name = "shell", .arguments_json = arguments };
+    const decision = (try runningCommandDecision(run, "{\"session_id\":\"shell-1\",\"state\":\"running\"}")).?;
+    try std.testing.expectEqualStrings(still_running_label, decision.label);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "checkFoundCommandEnded parses its arguments in the scratch allocator and leaves only the answer in the turn" {
+    const arguments = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const check: ToolCall = .{ .id = "check", .name = "shell", .arguments_json = arguments };
+    try std.testing.expect(try checkFoundCommandEnded(check, "{\"state\":\"completed\",\"exit_code\":0}"));
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "mcpFailureEnvelopeText parses its result in the scratch allocator and leaves only its text in the turn" {
+    const envelope = "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const text = (try mcpFailureEnvelopeText(turn.allocator(), envelope)).?;
+    try std.testing.expectEqualStrings("boom", text);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "commandArtifactHandle parses its result in the scratch allocator and leaves only its handle in the turn" {
+    const json = "{\"kind\":\"command\",\"output_file\":\"/tmp/work/fx-command-abc.log\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const handle = (try commandArtifactHandle(turn.allocator(), json)).?;
+    try std.testing.expectEqualStrings("fx-command-abc.log", handle);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 test "a shell check finds its command ended only from a completed result" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const check = ToolCall{ .id = "c", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
     const passed = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":2004,\"output_delta\":\"CAPTURED_DONE\"}";
-    try std.testing.expect(try checkFoundCommandEnded(arena, check, passed));
+    try std.testing.expect(try checkFoundCommandEnded(check, passed));
     const empty_chars = ToolCall{ .id = "c", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"\"}" };
-    try std.testing.expect(try checkFoundCommandEnded(arena, empty_chars, passed));
+    try std.testing.expect(try checkFoundCommandEnded(empty_chars, passed));
     const failed = "{\"state\":\"completed\",\"exit_code\":1,\"output_delta\":\"\"}";
-    try std.testing.expect(try checkFoundCommandEnded(arena, check, failed));
+    try std.testing.expect(try checkFoundCommandEnded(check, failed));
 
     const running = "{\"session_id\":\"shell-1\",\"state\":\"running\",\"running_ms\":30008,\"output_delta\":\"completed\"}";
-    try std.testing.expect(!try checkFoundCommandEnded(arena, check, running));
+    try std.testing.expect(!try checkFoundCommandEnded(check, running));
     const stopped = "{\"state\":\"stopped\",\"signal\":15,\"output_delta\":\"completed\"}";
-    try std.testing.expect(!try checkFoundCommandEnded(arena, check, stopped));
+    try std.testing.expect(!try checkFoundCommandEnded(check, stopped));
     const send = ToolCall{ .id = "s", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"y\\n\"}" };
-    try std.testing.expect(!try checkFoundCommandEnded(arena, send, passed));
+    try std.testing.expect(!try checkFoundCommandEnded(send, passed));
     const run = ToolCall{ .id = "r", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"true\"}" };
-    try std.testing.expect(!try checkFoundCommandEnded(arena, run, passed));
+    try std.testing.expect(!try checkFoundCommandEnded(run, passed));
     const read = ToolCall{ .id = "f", .name = "read_file", .arguments_json = "{\"action\":\"interact\"}" };
-    try std.testing.expect(!try checkFoundCommandEnded(arena, read, passed));
-    try std.testing.expect(!try checkFoundCommandEnded(arena, check, "not json \"completed\""));
+    try std.testing.expect(!try checkFoundCommandEnded(read, passed));
+    try std.testing.expect(!try checkFoundCommandEnded(check, "not json \"completed\""));
 }
 
 test "a check tells the transcript it found its command ended and keeps its own status" {
@@ -1950,7 +2010,7 @@ fn checkRunningCommandDecisionAllocationFailures(alloc: Allocator) !void {
     defer arena_state.deinit();
     const run = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\"}" };
     const running = "{\"session_id\":\"shell-1\",\"state\":\"running\"}";
-    const decision = (try runningCommandDecision(arena_state.allocator(), run, running)).?;
+    const decision = (try runningCommandDecision(run, running)).?;
     try std.testing.expectEqualStrings(still_running_label, decision.label);
 }
 
@@ -2066,7 +2126,7 @@ fn mcpFailureEnvelopeText(
 ) Allocator.Error!?[]const u8 {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        arena,
+        tool_dispatch.presentation_scratch_allocator,
         safe_result,
         .{},
     ) catch |err| switch (err) {
@@ -2114,7 +2174,7 @@ fn commandArtifactHandle(
     command_result_json: ?[]const u8,
 ) !?[]const u8 {
     const json = command_result_json orelse return null;
-    var parsed = try std.json.parseFromSlice(std.json.Value, arena, json, .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, json, .{});
     defer parsed.deinit();
     const object = switch (parsed.value) {
         .object => |value| value,
@@ -4164,9 +4224,6 @@ test "cancelled command ignores malformed artifact metadata" {
 }
 
 test "a shell wait is read from top-level arguments and from either request wrapper" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const cases = [_]struct { arguments_json: []const u8, wait: bool }{
         .{ .arguments_json = "{\"action\":\"wait\",\"session_id\":\"shell-1\"}", .wait = true },
         .{ .arguments_json = "{\"request\":{\"action\":\"wait\",\"session_id\":\"shell-1\"}}", .wait = true },
@@ -4176,7 +4233,7 @@ test "a shell wait is read from top-level arguments and from either request wrap
         .{ .arguments_json = "not json", .wait = false },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.wait, try isShellWaitCall(arena, .{
+        try std.testing.expectEqual(case.wait, try isShellWaitCall(.{
             .id = "shell-wait",
             .name = "shell",
             .arguments_json = case.arguments_json,

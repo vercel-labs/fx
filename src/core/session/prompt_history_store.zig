@@ -592,7 +592,7 @@ fn serializeRecord(
     try out.writer.writeAll("{\"schema_version\":1,\"timestamp_ms\":");
     try out.writer.print("{d}", .{timestamp_ms});
     try out.writer.writeAll(",\"workspace_root\":");
-    try std.json.Stringify.value(workspace_root, .{}, &out.writer);
+    try text_utils.writeJsonCompact(workspace_root, &out.writer);
     try out.writer.writeAll(",\"text\":");
     try session_codec.writeDurableBytes(&out.writer, text);
     try out.writer.writeAll("}\n");

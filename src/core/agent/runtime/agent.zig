@@ -112,7 +112,9 @@ pub const Agent = struct {
     /// The toolbox menu this conversation sent first. Later requests send the
     /// same bytes until the conversation is cleared, compactions included,
     /// whatever the skills and MCP servers do meanwhile
-    /// (`tests/tla/toolbox/Toolbox.tla` MenuFixed). Plain value state.
+    /// (`tests/tla/toolbox/Toolbox.tla` MenuFixed). Owned by the agent, freed
+    /// with its allocator in `clearHistory`, `restoreHistory`, and `deinit`,
+    /// and kept across `dropHistory`.
     toolbox_menu: ToolboxMenu = .{},
 
     pub fn deinit(self: *Agent, alloc: Allocator) void {
@@ -181,6 +183,14 @@ pub const Agent = struct {
         errdefer types.freeHistoryTurn(alloc, copy);
         try self.history.append(alloc, copy);
         self.fresh = false;
+    }
+
+    /// Drops the `/compact` that waits for the next message. True when one waited.
+    pub fn cancelRequestedCompaction(self: *Agent) bool {
+        if (!self.compaction_requested) return false;
+        debug_trace.logf("agent", "dropping the requested compaction: the person cancelled it", .{});
+        self.compaction_requested = false;
+        return true;
     }
 
     pub fn clearHistory(self: *Agent, alloc: Allocator) void {
@@ -753,6 +763,16 @@ test "an Agent that kept one history's menu sends the menu of the history restor
     try agent.restoreHistory(alloc, &unsaved);
     try agent.restoreToolboxMenu(alloc, arena, agent.history.items, null);
     try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+}
+
+test "a /compact that waits for the next message can be cancelled, once" {
+    var agent: Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    try std.testing.expect(!agent.cancelRequestedCompaction());
+    agent.compaction_requested = true;
+    try std.testing.expect(agent.cancelRequestedCompaction());
+    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expect(!agent.cancelRequestedCompaction());
 }
 
 test "a restored history compacts only when it is due and measures its own fixed request part" {

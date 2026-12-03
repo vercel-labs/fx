@@ -117,8 +117,9 @@ const Pending = struct {
     /// Owns the change's strings and the session copy. It is freed when the change is taken and finished, or on deinit.
     arena: std.heap.ArenaAllocator,
     change: Change,
-    /// The screen agent the change was made for. It is compared by address and never read.
-    agent_key: usize,
+    /// The agent the change was made for, by address; it is compared and never read. Null once that agent left
+    /// (`State.forgetAgent`).
+    agent_key: ?usize,
     /// The session the change was made in, copied into `arena`. Null when that session has no id yet.
     session_id: ?[]const u8,
 };
@@ -127,7 +128,8 @@ const Pending = struct {
 pub const Taken = struct {
     arena: std.heap.ArenaAllocator,
     change: Change,
-    agent_key: usize,
+    /// Null when the agent the change was made for left while its hooks ran.
+    agent_key: ?usize,
     session_id: ?[]const u8,
     result: user_hooks.HookGate.Result,
 
@@ -220,6 +222,16 @@ pub const State = struct {
         return if (pending.change.owner() == .pick) pending.agent_key else null;
     }
 
+    /// The agent at `agent_key` left. A change it started can no longer reach it, so its hooks are asked to stop, and
+    /// the change keeps no owner: its answer is dropped as one whose agent is gone (R2.1), and an agent that takes the
+    /// same address later is never taken for it.
+    pub fn forgetAgent(self: *State, agent_key: usize) void {
+        const pending = if (self.pending) |*pending| pending else return;
+        if (pending.agent_key != agent_key) return;
+        pending.agent_key = null;
+        _ = self.gate.requestCancel();
+    }
+
     /// Whether the waiting change is a pick the person submitted for the agent at `agent_key`. Until its hooks decide,
     /// that agent's request is being answered, not waiting for the person.
     pub fn holdsPickFor(self: *const State, agent_key: usize) bool {
@@ -252,10 +264,28 @@ pub const State = struct {
     }
 };
 
-/// Whether a finished check still targets the screen agent and its session, as it did when it started. A session
-/// without an id matches only a check that had none. Otherwise the change is dropped (R2.1).
-pub fn isCurrentTarget(taken: *const Taken, agent_key: usize, current_session: ?[]const u8) bool {
-    if (taken.agent_key != agent_key) return false;
+/// Why a finished change did not reach the agent it was made for (R2.1). A change that reaches it is
+/// `GatedTarget.agent` (`app_agent_runtime.gatedTarget`), so it has no reason here.
+pub const Reach = enum {
+    /// The agent or the instance that started the change closed while its hooks ran.
+    agent_closed,
+    /// The change belongs to the screen, and another agent is on screen now.
+    screen_changed,
+    /// Its agent is in another session now.
+    session_changed,
+
+    /// The notice a dropped `change` shows, naming why it was dropped: the one text every finish shows.
+    pub fn droppedNotice(self: Reach, comptime change: []const u8) []const u8 {
+        return switch (self) {
+            .agent_closed => "The " ++ change ++ " was dropped: its agent closed while its hooks ran.",
+            .screen_changed, .session_changed => "The " ++ change ++ " was dropped: the session changed while its hooks ran.",
+        };
+    }
+};
+
+/// Whether `current_session` is the session a finished change was made in. A session without an id matches only a
+/// change that had none.
+pub fn sameSession(taken: *const Taken, current_session: ?[]const u8) bool {
     const was = taken.session_id orelse return current_session == null;
     const now = current_session orelse return false;
     return std.mem.eql(u8, now, was);
@@ -382,7 +412,7 @@ test "a refusing ConfigChange hook answers a waiting change as refused, with its
         "A hook refused this setting change: no mode change",
         taken.result.refusal orelse return error.MissingRefusal,
     );
-    try testing.expectEqual(@as(usize, 7), taken.agent_key);
+    try testing.expectEqual(@as(?usize, 7), taken.agent_key);
     try testing.expectEqualStrings("s-1", taken.session_id orelse return error.MissingSession);
     try testing.expect(!state.isPending());
     try testing.expectEqualStrings("", state.statusText());
@@ -557,5 +587,65 @@ test "a refusing ConfigChange hook answers a waiting effort change as refused, a
     try testing.expectEqualStrings("high", effort.label());
     try testing.expectEqual(setting_change.SettingFeedback.named, setting.feedback);
     try testing.expect(setting.picked == null);
-    try testing.expectEqual(@as(usize, 5), taken.agent_key);
+    try testing.expectEqual(@as(?usize, 5), taken.agent_key);
+}
+
+/// A model pick, as the picker submits one: it belongs to the agent it was made for.
+fn pickChange() Change {
+    return .{ .model = .{
+        .from = "acme/thinker",
+        .to = "acme/other",
+        .announce = false,
+        .picker = .{ .effort = types.ReasoningEffort.literal("high"), .fast_mode = false, .ultrafast_mode = false },
+    } };
+}
+
+test "forgetting the agent of a waiting pick stops its hooks and keeps no owner, and another agent's forget changes nothing" {
+    var hooks = try TestHooks.init(testing.allocator, eventHooks("PreModelSwitch", "exec sleep 30"));
+    defer hooks.deinit(testing.allocator);
+    try hooks.start(testing.allocator);
+
+    var state: State = .{};
+    defer state.deinit();
+    try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), pickChange(), 7, "s-1"));
+    try testing.expectEqual(@as(?usize, 7), state.heldPickAgent());
+
+    // Another agent leaves: the pick stays held, and its hooks run on.
+    state.forgetAgent(8);
+    try testing.expect(state.holdsPickFor(7));
+    try testing.expect(state.cancelable());
+
+    // Its own agent leaves: no agent holds the pick, not even one that takes the same address later.
+    state.forgetAgent(7);
+    try testing.expect(state.heldPickAgent() == null);
+    try testing.expect(!state.holdsPickFor(7));
+    var taken = try waitTaken(&state);
+    defer taken.deinit();
+    try testing.expectEqual(user_hooks.HookGate.Outcome.cancelled, taken.result.outcome);
+    try testing.expect(taken.agent_key == null);
+}
+
+test "forgetting an agent after its check finished still leaves the change with no owner" {
+    var hooks = try TestHooks.init(testing.allocator, eventHooks("PreModelSwitch", "true"));
+    defer hooks.deinit(testing.allocator);
+    try hooks.start(testing.allocator);
+
+    var state: State = .{};
+    defer state.deinit();
+    try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), pickChange(), 7, null));
+    const job = state.gate.current orelse return error.CheckDidNotStart;
+    try testing.expect(testing_listener.waitFor(&job.done, 5000));
+    // The hooks allowed it, but the tick has not taken it yet when the agent leaves.
+    state.forgetAgent(7);
+    try testing.expect(!state.holdsPickFor(7));
+    var taken = state.take() orelse return error.CheckDidNotFinish;
+    defer taken.deinit();
+    try testing.expectEqual(user_hooks.HookGate.Outcome.allowed, taken.result.outcome);
+    try testing.expect(taken.agent_key == null);
+}
+
+test "a dropped change names why: its agent closed, or its session or screen changed" {
+    try testing.expectEqualStrings("The model change was dropped: its agent closed while its hooks ran.", Reach.agent_closed.droppedNotice("model change"));
+    try testing.expectEqualStrings("The setting change was dropped: the session changed while its hooks ran.", Reach.session_changed.droppedNotice("setting change"));
+    try testing.expectEqualStrings("The permission mode change was dropped: the session changed while its hooks ran.", Reach.screen_changed.droppedNotice("permission mode change"));
 }

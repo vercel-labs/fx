@@ -313,6 +313,8 @@ const InterruptedReadServer = struct {
     fn run(self: *InterruptedReadServer) void {
         defer self.serving.done.store(true, .seq_cst);
         const z = io_mod.getIo();
+        // A listener closed by `deinit` accepts nothing; the test has its
+        // result, and its own wait reports a connection that never came.
         const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
         defer self.serving.close(z, conn);
         self.slot.publish(conn.socket.handle);
@@ -1540,6 +1542,112 @@ fn downloadCancelable(client: *std.http.Client, url: []const u8, dest: []const u
     return downloadFileWithin(client, url, dest, null, control, 30_000);
 }
 
+/// A loopback listener that reads one byte of a TLS ClientHello, holds the
+/// connection until `released`, then closes it: a handshake that fails with a
+/// TLS error rather than a cancel.
+const HandshakeHangup = struct {
+    server: std.Io.net.Server = undefined,
+    serving: testing_listener.ServerThread = .{},
+    /// Set once the first byte of the hello has arrived.
+    greeted: std.atomic.Value(bool) = .init(false),
+    /// Set by the test to end the connection.
+    released: std.Io.Event = .unset,
+    port_buffer: [8]u8 = undefined,
+    port: []const u8 = "",
+
+    fn start(self: *HandshakeHangup) !void {
+        const zio = io_mod.getIo();
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        self.server = try addr.listen(zio, .{});
+        errdefer self.server.deinit(zio);
+        self.port = try std.mem.print(&self.port_buffer, "{d}", .{self.server.socket.address.getPort()});
+        self.serving.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn deinit(self: *HandshakeHangup) void {
+        self.released.set(io_mod.getIo());
+        // The test has its result; a server thread that does not stop in time
+        // fails no assertion.
+        self.serving.stop(&self.server, 5_000) catch {};
+        self.server.deinit(io_mod.getIo());
+    }
+
+    fn run(self: *HandshakeHangup) void {
+        defer self.serving.done.store(true, .seq_cst);
+        const z = io_mod.getIo();
+        const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
+        defer self.serving.close(z, conn);
+        var buf: [1]u8 = undefined;
+        var reader = conn.reader(z, &buf);
+        // A client that hangs up before a byte is no test failure: the test
+        // waits for `greeted`, and its own wait reports it.
+        _ = reader.interface.takeByte() catch return;
+        self.greeted.store(true, .seq_cst);
+        // Holds the half-read hello until the test ends it: `deinit` sets
+        // `released`, and the test has its result by then.
+        self.released.wait(z) catch {};
+    }
+};
+
+test "a TLS handshake that hangs up while the user is canceling is a cancel" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var server: HandshakeHangup = .{};
+    try server.start();
+    defer server.deinit();
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+    var stopping: std.atomic.Value(bool) = .init(false);
+    var slot: TransferInterrupt = .{};
+    const control: TransferControl = .{ .cancel = &stopping, .interrupt = &slot };
+    var hop: HopCall = .{ .client = &client, .port = server.port, .control = control };
+    var task = try io_mod.getIo().concurrent(hopTo, .{&hop});
+    // A test that fails before the answer lets the listener go and leaves
+    // nothing running against this stack.
+    errdefer {
+        server.released.set(io_mod.getIo());
+        _ = task.cancel(io_mod.getIo()) catch {};
+    }
+    // The hello is in; the user cancels; the handshake fails for the hang-up,
+    // which is no cancel of its own.
+    try std.testing.expect(testing_listener.waitFor(&server.greeted, 5_000));
+    stopping.store(true, .release);
+    server.released.set(io_mod.getIo());
+    try std.testing.expectError(error.Cancelled, task.await(io_mod.getIo()));
+
+    // The same hang-up for a transfer nobody is canceling is a failed fetch.
+    var second_server: HandshakeHangup = .{};
+    try second_server.start();
+    defer second_server.deinit();
+    var second_hop: HopCall = .{ .client = &client, .port = second_server.port, .control = .{} };
+    var second_task = try io_mod.getIo().concurrent(hopTo, .{&second_hop});
+    // The same guard as the first: a test that fails before this answer
+    // leaves nothing running against this stack.
+    errdefer {
+        second_server.released.set(io_mod.getIo());
+        _ = second_task.cancel(io_mod.getIo()) catch {};
+    }
+    try std.testing.expect(testing_listener.waitFor(&second_server.greeted, 5_000));
+    second_server.released.set(io_mod.getIo());
+    try std.testing.expectError(error.Failed, second_task.await(io_mod.getIo()));
+}
+
+const HopCall = struct {
+    client: *std.http.Client,
+    port: []const u8,
+    control: TransferControl,
+};
+
+fn hopTo(call: *HopCall) anyerror!void {
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://127.0.0.1:{s}/latest.txt", .{call.port});
+    var location_buf: [redirect_location_bytes]u8 = undefined;
+    var watch: IdleWatch = .{};
+    var req: std.http.Client.Request = undefined;
+    _ = try getFollowingRedirects(call.client, url, &location_buf, call.control, &watch, &req);
+    req.deinit();
+}
+
 test "a canceling transfer whose first hop fails ends as a cancel, and fails otherwise" {
     const alloc = std.testing.allocator;
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
@@ -1550,12 +1658,14 @@ test "a canceling transfer whose first hop fails ends as a cancel, and fails oth
     var watch: IdleWatch = .{};
     var location_buf: [redirect_location_bytes]u8 = undefined;
     var req: std.http.Client.Request = undefined;
-    // A scheme the proxy reader refuses, so the hop fails before a socket.
+    // Each hop checks the cancel before it opens anything, so a cancel that is
+    // already set answers here, before any socket.
     try std.testing.expectError(
         error.Cancelled,
         getFollowingRedirects(&client, "ftp://example.test/latest.txt", &location_buf, control, &watch, &req),
     );
-    // The same failure, for a transfer nobody is canceling, is a failure.
+    // A scheme the proxy reader refuses, for a transfer nobody is canceling,
+    // is a failed fetch.
     stopping.store(false, .release);
     try std.testing.expectError(
         error.Failed,

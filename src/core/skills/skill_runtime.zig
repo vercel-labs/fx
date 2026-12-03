@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
@@ -355,7 +356,7 @@ fn collectSkillEntries(
 /// share metadata names. Ordered discovery makes the first logical root the
 /// stable source and display path for each canonical candidate directory.
 const CanonicalSkillPaths = struct {
-    paths: std.StringHashMapUnmanaged(void) = .empty,
+    paths: collections.StringArrayMap(void) = .empty,
 
     fn deinit(self: *CanonicalSkillPaths, alloc: Allocator) void {
         var keys = self.paths.keyIterator();
@@ -3762,7 +3763,7 @@ fn catalogDescriptionCut(text: []const u8, max_characters: usize) DescriptionCut
             if (space >= room / 2) end = space;
         }
     }
-    return .{ .end = std.mem.trimEnd(u8, text[0..end], " ,;:").len, .shortened = true };
+    return .{ .end = std.mem.trimEnd(u8, text[0..end], ",;:" ++ std.ascii.whitespace).len, .shortened = true };
 }
 
 fn skillDescriptionPrefix(text: []const u8, max_characters: usize) usize {
@@ -4639,7 +4640,7 @@ fn tmpDirOutsideRepositoryOrSkip(alloc: Allocator) !std.testing.TmpDir {
     var random_bytes: [12]u8 = undefined;
     io_mod.getIo().random(&random_bytes);
     var sub_path: @FieldType(std.testing.TmpDir, "sub_path") = undefined;
-    _ = std.base64.url_safe.Encoder.encode(&sub_path, &random_bytes);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, '=').encode(&sub_path, &random_bytes);
     const dir = try parent_dir.createDirPathOpen(io_mod.getIo(), &sub_path, .{});
     return .{ .dir = dir, .parent_dir = parent_dir, .sub_path = sub_path };
 }
@@ -5166,6 +5167,21 @@ test "catalog descriptions end at a whole word and mark the cut" {
     const accented_cut = catalogDescriptionCut(accented, limit);
     try std.testing.expect(std.unicode.utf8ValidateSlice(accented[0..accented_cut.end]));
     try std.testing.expect(std.mem.endsWith(u8, accented[0..accented_cut.end], "café"));
+}
+
+test "catalog descriptions drop a line break and the punctuation before it at a cut" {
+    const limit = context_limits.catalog_skill_description_characters;
+    const room = limit - description_cut_marker.len;
+    // A block description keeps its line breaks. Each cut below lands right
+    // after the break, so the break and the punctuation before it go too.
+    const after_newline = text_utils.repeat("n", room - 1) ++ "\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 1, .shortened = true }, catalogDescriptionCut(after_newline, limit));
+    const after_comma = text_utils.repeat("c", room - 2) ++ ",\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_comma, limit));
+    const after_semicolon = text_utils.repeat("s", room - 2) ++ ";\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_semicolon, limit));
+    const after_colon = text_utils.repeat("o", room - 2) ++ ":\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_colon, limit));
 }
 
 test "skill catalog marks a description it shortened" {

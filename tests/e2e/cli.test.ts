@@ -251,6 +251,20 @@ function startLogoutIssuer(
   };
 }
 
+// The v1 listing keeps a derived index of what it read, so a listing leaves
+// every session file as it was and may add this one row file beside them.
+const derivedSessionIndex = `sessions${sep}.resume-catalog`;
+
+function snapshotSessionData(root: string): string[] {
+  return (
+    snapshotTree(root)
+      .filter((entry) => !entry.startsWith(`${derivedSessionIndex}|`))
+      // A directory's size counts its entries, so the index changes it. Its
+      // mode and the entries beside it are what must not move.
+      .map((entry) => entry.replace(/^(.*\|dir\|[^|]+)\|.*$/, "$1"))
+  );
+}
+
 function snapshotTree(root: string): string[] {
   const entries: string[] = [];
   const visit = (path: string, relative: string): void => {
@@ -1091,7 +1105,9 @@ describe("cli: closed terminal", () => {
           mode: "ask_stream",
           argv: ["ask", "--auto", "Read note.txt and reply."],
           cwd: workspace,
-          needle: "First chunk paragraph.",
+          // The last word of the first step: fx paints a streamed line in
+          // parts, so the whole line never shows in one write.
+          needle: "paragraph.",
           onPtyClosed: () => releaseTurn2(),
           env: {
             HOME: home,
@@ -1579,6 +1595,40 @@ describe("cli: closed terminal", () => {
 });
 
 describe("cli: status", () => {
+  // A refused FX_GATEWAY_BASE_URL is a warning on every surface (`ConfigDiagnostic.isWarning`), as `fx ask` and the
+  // TUI show it, and the JSON on stdout stays clean.
+  test("status labels a refused FX_GATEWAY_BASE_URL as a warning on stderr", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-e2e-status-base-url-warning-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    mkdirSync(workspace);
+    try {
+      const env = {
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "status-base-url-warning-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_GATEWAY_BASE_URL: "https://example.com/v1",
+        FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+        FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      };
+      const cwd = realpathSync(workspace);
+      for (const args of [["status"], ["status", "--json"]]) {
+        const result = await runFx(args, { cwd, env });
+        expect(result.code).toBe(0);
+        const lines = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+        expect(lines).toEqual([
+          "fx: warning: FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+        ]);
+        if (args.includes("--json")) expect(JSON.parse(result.stdout).kind).toBe("status");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test(
     "status and doctor expose the MCP profile error that blocks ask startup",
     async () => {
@@ -5054,7 +5104,7 @@ describe("cli: sessions", () => {
         );
         expect(fixture.status).toBe(0);
 
-        const before = snapshotTree(join(home, ".fx"));
+        const before = snapshotSessionData(join(home, ".fx"));
         const listed = await runFx(["sessions", "--json"], {
           cwd: workspaceRoot,
           env: { HOME: home },
@@ -5089,7 +5139,7 @@ describe("cli: sessions", () => {
             },
           ],
         });
-        expect(snapshotTree(join(home, ".fx"))).toEqual(before);
+        expect(snapshotSessionData(join(home, ".fx"))).toEqual(before);
 
         const latest = await runFx(["session", "last", "--json"], {
           cwd: workspaceRoot,
@@ -5109,7 +5159,7 @@ describe("cli: sessions", () => {
           history_len: 1,
           conversation_language: "en",
         });
-        expect(snapshotTree(join(home, ".fx"))).toEqual(before);
+        expect(snapshotSessionData(join(home, ".fx"))).toEqual(before);
 
         const detail = await runFx(
           ["session", "--id", "benchmark-session-00", "--json"],
@@ -5126,7 +5176,10 @@ describe("cli: sessions", () => {
         expect(failure.code).toBe("InvalidSessionFormat");
         expect(failure.error).toContain("AccessDenied");
         expect(failure.error).toContain("run `fx doctor`");
-        expect(snapshotTree(join(home, ".fx"))).toEqual(before);
+        expect(snapshotSessionData(join(home, ".fx"))).toEqual(before);
+        // The rows the listing read are kept, so the next one need not read
+        // these sessions again; no session file changed.
+        expect(existsSync(join(home, ".fx", "sessions", ".resume-catalog"))).toBe(true);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -6850,6 +6903,88 @@ describe("cli: ask input validation", () => {
     },
     TIMEOUT,
   );
+
+  // A child saves its model, so its model override is held to the saved model rule before any child exists. With no
+  // catalog to check it against, a CR LF in the override reached the child and failed it only on its resume.
+  test("a subagent model override with a control byte is refused at admission and starts no child", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const gateway = startDynamicFakeGateway((body: string) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("CHILD_DONE\n");
+      if (body.includes('"override_call"')) return fakeGatewayFinalText("PARENT_DONE\n");
+      return fakeGatewayToolCall("override_call", "subagent", {
+        request: { action: "message", agent: "worker", model: "x\r\ny", message: "Reply CHILD_DONE." },
+      });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "override-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      });
+      const result = await runFx(["ask", "--json", "Delegate one reply."], { cwd: home, env, timeoutMs: 60_000 });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      expect(gateway.requests.filter((request) => request.body.includes("You are the subagent"))).toHaveLength(0);
+      const told = gateway.requests[1]!.body;
+      expect(told).toContain('\\"error_code\\":\\"invalid_model\\"');
+      expect(told).toContain("no control character and no space at either end");
+      expect(JSON.parse(result.stdout).output).toBe("PARENT_DONE\n");
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  // A profile's model is held to the saved model rule when the profile loads, before any child exists. A profile with
+  // a CR LF model used to start a child that failed only on its resume.
+  test("a subagent started from a profile with a control byte in its model is refused and starts no child", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const profileDir = join(home, ".fx", "agents", "badmodel");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(
+      join(profileDir, "profile.json"),
+      JSON.stringify({ description: "Profile with CRLF model", model: "x\r\ny" }),
+    );
+    const gateway = startDynamicFakeGateway((body: string) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("CHILD_DONE\n");
+      if (body.includes('"profile_call"')) return fakeGatewayFinalText("PARENT_DONE\n");
+      return fakeGatewayToolCall("profile_call", "subagent", {
+        request: { action: "message", agent: "worker", profile: "badmodel", message: "Reply CHILD_DONE." },
+      });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "profile-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      });
+      const result = await runFx(["ask", "--json", "Delegate one reply."], { cwd: home, env, timeoutMs: 60_000 });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      expect(gateway.requests.filter((request) => request.body.includes("You are the subagent"))).toHaveLength(0);
+      const told = gateway.requests[1]!.body;
+      expect(told).toContain('\\"error_code\\":\\"profile_unavailable\\"');
+      expect(told).toContain("model must be 1 to 1024 bytes of valid text with no control character and no space at either end");
+      expect(JSON.parse(result.stdout).output).toBe("PARENT_DONE\n");
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
 });
 
 describe("cli: session", () => {
@@ -9295,11 +9430,11 @@ const PICKER_TEAMS: PickerTeam[] = [
 ];
 
 /// Answers a Vercel sign-in and its team list with `teams`. `onTeams` runs as fx asks for the list, before the list is sent.
-function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void) {
+function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void | Promise<void>) {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request) {
+    async fetch(request) {
       const url = new URL(request.url);
       const issuer = `http://127.0.0.1:${server.port}`;
       if (url.pathname === "/.well-known/openid-configuration") {
@@ -9330,7 +9465,7 @@ function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void) {
         });
       }
       if (url.pathname === "/v2/teams") {
-        onTeams();
+        await onTeams();
         return Response.json({ teams });
       }
       return new Response("not found", { status: 404 });
@@ -9492,13 +9627,25 @@ describe("fx login team picker on a hung-up terminal", () => {
     mkdirSync(dir);
     const gateway = startLoginGateway();
     let pty: PtySession | null = null;
+    let resolvePty!: (session: PtySession) => void;
+    let rejectPty!: (err: unknown) => void;
+    const ptyReady = new Promise<PtySession>((resolve, reject) => {
+      resolvePty = resolve;
+      rejectPty = reject;
+    });
+    ptyReady.catch(() => {});
     // fx asks for the teams once the sign-in is done, so the hang-up comes right before the team choice.
-    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {
-      if (!pty) throw new Error("fx asked for the teams before its terminal was open");
-      pty.hangUp();
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, async () => {
+      (await ptyReady).hangUp();
     });
     try {
-      pty = await PtySession.launch({ bin: FX_BIN, args: ["login", "vercel"], env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl), cwd: home, dir });
+      try {
+        pty = await PtySession.launch({ bin: FX_BIN, args: ["login", "vercel"], env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl), cwd: home, dir });
+        resolvePty(pty);
+      } catch (err) {
+        rejectPty(err);
+        throw err;
+      }
       expect(await pty.waitForExit(45_000)).toEqual({ code: 129, signal: null });
       expect(pty.stderr()).toBe("");
       expect(pty.output()).not.toContain("Select a Vercel team");

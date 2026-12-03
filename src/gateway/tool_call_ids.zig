@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const types = @import("../core/shared/types.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
@@ -13,7 +14,7 @@ const max_id_bytes = 64;
 pub const Projection = struct {
     const Entry = struct { wire: []const u8, protected: bool };
 
-    ids: std.StringHashMapUnmanaged(Entry) = .empty,
+    ids: collections.StringArrayMap(Entry) = .empty,
     owned: std.ArrayList([]u8) = .empty,
 
     pub fn init(alloc: std.mem.Allocator, messages: []const types.ChatMessage) !Projection {
@@ -128,11 +129,11 @@ const fx_id_prefix = "fx_call_";
 /// returns until then.
 pub const ReplyIds = struct {
     arena: std.heap.ArenaAllocator,
-    taken: std.StringHashMapUnmanaged(void) = .empty,
+    taken: collections.StringArrayMap(void) = .empty,
     /// The conversation's calls, borrowed, for telling a call sent again.
     earlier_calls: std.ArrayList(types.ToolCall) = .empty,
     /// The ids this reply's calls kept as calls sent again.
-    sent_again: std.StringHashMapUnmanaged(void) = .empty,
+    sent_again: collections.StringArrayMap(void) = .empty,
     next_number: usize = 1,
 
     /// Fails with `InvalidToolCallId` where the request builders' projection
@@ -421,7 +422,7 @@ fn fuzzReplyIds(_: void, smith: *std.testing.Smith) anyerror!void {
     var ids = try ReplyIds.init(std.testing.allocator, .{ .messages = &messages });
     defer ids.deinit();
 
-    var used: std.StringHashMapUnmanaged(void) = .empty;
+    var used: collections.StringArrayMap(void) = .empty;
     for (history) |call| try used.put(arena, call.id, {});
     const projection = try Projection.init(arena, &messages);
     for (projection.owned.items) |alias| try used.put(arena, alias, {});

@@ -3839,9 +3839,9 @@ fn compactText(a: Allocator, raw: []const u8, buffer: []u8) Allocator.Error!?Com
         else => return null,
     };
     var counted: std.Io.Writer.Discarding = .init(&.{});
-    std.json.Stringify.value(value, .{}, &counted.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &counted.writer) catch return error.OutOfMemory;
     var held: std.Io.Writer = .fixed(buffer);
-    std.json.Stringify.value(value, .{}, &held) catch |err| switch (err) {
+    text_utils.writeJsonCompact(value, &held) catch |err| switch (err) {
         error.WriteFailed => {}, // `buffer` is full: the rest is only counted
     };
     return .{ .head = held.buffered(), .len = @intCast(counted.fullCount()) };
@@ -3930,6 +3930,7 @@ test {
 }
 
 const testing = std.testing;
+const testing_pid = @import("../shared/testing_pid.zig");
 
 const Fixture = @import("fake_server.zig").Fixture;
 const owner = @import("owner.zig");
@@ -4598,13 +4599,20 @@ fn pidOf(r: *Runtime, a: Allocator, name: []const u8) ![]const u8 {
 }
 
 /// Whether process `pid` still runs; the engine reaps its servers, so an
-/// exited one is gone.
+/// exited one is gone. A pid that does not name one process fails before the
+/// probe: signal 0 to 0 or -1 would probe a whole group.
 fn running(pid: std.posix.pid_t) !bool {
-    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+    std.posix.kill(try testing_pid.check(pid), @fromBackingInt(@intCast(0))) catch |err| switch (err) {
         error.ProcessNotFound => return false,
         else => return err,
     };
     return true;
+}
+
+test "running refuses a pid that names no one process before it probes" {
+    try testing.expectError(error.NotOneProcess, running(1));
+    try testing.expectError(error.NotOneProcess, running(0));
+    try testing.expectError(error.NotOneProcess, running(-1));
 }
 
 test "an idle server stops, a tool list comes from the kept list, and the next call starts it again" {
@@ -4622,7 +4630,7 @@ test "an idle server stops, a tool list comes from the kept list, and the next c
     const a = arena.allocator();
 
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
-    const first = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "fake"), 10);
+    const first = try testing_pid.parse(try pidOf(&r, a, "fake"));
     // Idle for 300 ms, then the stop: stdin closes and the fake exits.
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 5_000;
     while (try running(first)) {
@@ -4638,7 +4646,7 @@ test "an idle server stops, a tool list comes from the kept list, and the next c
     try testing.expectEqual(State.idle, (try r.statuses(a))[0].state);
 
     // The next call starts a new process and gets its answer.
-    const second = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "fake"), 10);
+    const second = try testing_pid.parse(try pidOf(&r, a, "fake"));
     try testing.expect(second != first);
     try testing.expectEqual(State.ready, (try r.statuses(a))[0].state);
 }
@@ -4656,7 +4664,7 @@ test "a call in flight keeps an idle server up" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const pid = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "fake"), 10);
+    const pid = try testing_pid.parse(try pidOf(&r, a, "fake"));
 
     // The fake never answers a call that mentions "slow".
     const Caller = struct {
@@ -4853,12 +4861,12 @@ test "a changed server's new process starts only once the old one is gone" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const old = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "slow-exit"), 10);
+    const old = try testing_pid.parse(try pidOf(&r, a, "slow-exit"));
 
     const after = [_]mcp_contract.McpServerConfig{.{ .name = "slow-exit", .command = f.server, .args = &.{ "linger", "again" } }};
     const reloaded_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     _ = try r.reload(&after, &f.inherited);
-    const new = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "slow-exit"), 10);
+    const new = try testing_pid.parse(try pidOf(&r, a, "slow-exit"));
     try testing.expect(new != old);
     // The old one lingers a second after its stdin ends; the new one waited.
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - reloaded_ms >= 900);
@@ -6611,7 +6619,7 @@ test "two runtimes share one server through one owner, and one leaving keeps the
     const first_pid = try pidOf(&first, a, "fake");
     const second_pid = try pidOf(&second, a, "fake");
     try testing.expectEqualStrings(first_pid, second_pid);
-    const pid = try std.fmt.parseInt(std.posix.pid_t, first_pid, 10);
+    const pid = try testing_pid.parse(first_pid);
 
     const Caller = struct {
         fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome) void {

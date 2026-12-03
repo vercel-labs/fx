@@ -120,6 +120,9 @@ pub fn closeOnHangup(turn_running: bool) void {
         process_group.stopAll();
         return;
     }
+    // The window's SIGHUP often comes with the hang-up. Only one of the two
+    // closes: when the signal came first, its closer ends fx.
+    closer.claimClose(std.posix.SIG.HUP);
     const saved = closer.saveAndStop();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
     if (io_mod.getenv("TMUX") != null) {
@@ -169,6 +172,10 @@ pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) 
 /// (`tests/tla/tui_close/TuiClose.tla` `ShutdownNotCut`).
 pub fn uninstallAbnormalExitHandlers() void {
     if (!shell_runtime.supports_resize_signal) return;
+    if (old_sigterm_action == null and old_sighup_action == null) return;
+    // fx ends next. A close signal that came first ends it instead, after its
+    // save, and this waits for that (`closer.claimExit`).
+    closer.claimExit();
 
     if (old_sigterm_action) |old| {
         std.posix.sigaction(std.posix.SIG.TERM, &old, null);
@@ -1542,6 +1549,38 @@ test "uninstalling the close handlers keeps SIGINT's close handler" {
     var int_action: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.INT, null, &int_action);
     try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_action.handler.handler);
+}
+
+test "uninstalling the close handlers waits for the closer once fx took a close signal, even before its save" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    var saved_int: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
+    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    closer.resetForTest();
+    defer closer.resetForTest();
+    // The handler takes SIGTERM before any closer thread can wake, so the
+    // save has not begun: the moment between the handler and the closer.
+    closer.handler(.TERM);
+    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    const Uninstaller = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            uninstallAbnormalExitHandlers();
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var uninstaller = Uninstaller{};
+    const thread = try std.Thread.spawn(.{}, Uninstaller.run, .{&uninstaller});
+    while (closer.heldClaimsForTest() == 0 and !uninstaller.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const held = closer.heldClaimsForTest() == 1 and !uninstaller.returned.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the uninstall ends.
+    closer.resetForTest();
+    thread.join();
+    // The shutdown neither ended fx nor gave SIGTERM and SIGHUP back.
+    try std.testing.expect(held);
 }
 
 test "the close path puts back the tty mode fx found at startup" {

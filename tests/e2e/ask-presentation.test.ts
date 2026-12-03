@@ -334,6 +334,30 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  // A `://` later in a password or a query is no scheme: the warning still hides everything up to the last `@`.
+  test("a FX_GATEWAY_BASE_URL with no scheme shows no credentials or query before a later ://", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "user:SECRET_ALPHA@example.com/v1?cb=https://other.com"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted]@example.com/v1?[redacted] is ignored:");
+    expect(result.stderr).not.toContain("SECRET_ALPHA");
+    expect(result.stderr).not.toContain("other.com");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
   // std.http writes a base URL's path into the request line as it is, so a CR LF there would start a header of the
   // value's own. fx refuses such a value even on a loopback host, and its warning keeps the bytes escaped on one line.
   for (const [name, path] of [
@@ -979,9 +1003,13 @@ describe("fx ask presentation", () => {
       const held = heldFakeGatewayFinalText();
       const gateway = startFakeGateway([() => held.response]);
       gateways.push(gateway);
+      // The terminal's own `^C` echo lands at the cursor, in a cell fx thinks
+      // is blank, and stays there (FXC-2858). This test is about fx's rows, so
+      // the terminal does not echo the key.
+      const fx = [FX_BIN, "ask", "--auto", "--no-save", "Cancel mid line."].map(shellQuote).join(" ");
       const session = await TmuxSession.create({
         isolated: true,
-        cmd: terminalCommand(["ask", "--auto", "--no-save", "Cancel mid line."]),
+        cmd: `/bin/sh -c ${shellQuote(`stty -echoctl; exec ${fx}`)}`,
         cwd: root.workspace,
         env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
         width: 120,
@@ -990,7 +1018,8 @@ describe("fx ask presentation", () => {
       });
       sessions.push(session);
       held.send("Streaming **bold");
-      await session.waitForText("Streaming bold", TIMEOUT);
+      // The open bold run waits for its close, so only the word before it shows.
+      await session.waitForText("Streaming", TIMEOUT);
       await session.sendKeys("C-c");
       await session.waitForText("Streaming **bold", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
@@ -1094,10 +1123,11 @@ describe("fx ask presentation", () => {
       const root = createRoot();
       const prompt = "Stream the formatted reply.";
       const calibration = "Calibration **bold** line.\n\n";
-      const streamedLine = "Streaming **bold";
-      const streamedRest = " words** and `code` here.\n\n| a | b |";
+      const openRun = "Streaming **bold";
+      const closedRun = " words** and";
+      const streamedRest = " `code` here.\n\n| a | b |";
       const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
-      const fullReply = `${calibration}${streamedLine}${streamedRest}${ending}`;
+      const fullReply = `${calibration}${openRun}${closedRun}${streamedRest}${ending}`;
       const boldSgr = /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/;
       const sgrBeforeBold = (row: string) =>
         row.slice(0, row.indexOf("bold")).match(/(?:\x1b\[[0-9;]*m)+$/)?.[0] ?? "";
@@ -1127,8 +1157,15 @@ describe("fx ask presentation", () => {
       const { session, stderrPath } = await startAsk(heldGateway, "streamed");
       held.send(calibration);
       await session.waitForText("Calibration bold line.", TIMEOUT);
-      held.send(streamedLine);
-      await session.waitForText("Streaming bold", 5_000);
+      held.send(openRun);
+      // An open bold run waits for its close, so no raw marker or unstyled word shows.
+      // The screen settles once fx has shown all it will of the open run.
+      const plainOpen = await session.waitForStableScrollback((value) => value.includes("Streaming"), 5_000, 300);
+      expect(plainOpen).not.toContain("**");
+      expect(plainOpen.split("\n").some((row) => row.includes("Streaming bold"))).toBe(false);
+
+      held.send(closedRun);
+      await session.waitForText("Streaming bold words", 5_000);
 
       const escapedMid = await session.captureFullScrollbackEscapes();
       const plainMid = await session.captureFullScrollback();
@@ -1463,6 +1500,63 @@ describe("fx ask presentation", () => {
       expect(lines).toContain("crates/pg-gateway/src/http/pg.rs:290");
       expect(lines.filter((line) => /^─{20,}$/.test(line))).toHaveLength(1);
       expect(Math.max(...scrollback.split("\n").map((line) => line.trimEnd().length))).toBeLessThanOrEqual(44);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY tables on a four-column pane keep their styles and links out of the text after them",
+    async () => {
+      const root = createRoot();
+      // At four columns a table gets two cells, so each field is cut to fit.
+      // A cut that drops a close would carry the bold or the link into the
+      // paragraph after the table.
+      const answer = [
+        "| **Alpha** | PlainCol |",
+        "|---|---|",
+        "",
+        "After1",
+        "",
+        "| [Alpha](https://example.com) | PlainCol |",
+        "|---|---|",
+        "",
+        "After2",
+        "",
+        "| **Gamma** | x |",
+        "|---|---|",
+        "| [Delta](https://example.com/d) | y |",
+        "",
+        "After3",
+      ].join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(answer)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Render the narrow styled tables."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 4,
+        height: 8,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      // The exit marker wraps across rows on a four-column pane.
+      await session.waitForPane((pane) => pane.replace(/\n/g, "").includes("__FX_EXIT_0__"), TIMEOUT);
+      const lines = (await session.captureFullScrollbackEscapes()).split("\n");
+      const visible = (line: string) =>
+        line.replace(/\x1b\[[0-9;]*m|\x1b\]8;[^\x1b\x07]*(?:\x1b\\|\x07)/g, "").trim();
+      // The paragraphs wrap two cells a row ("Af", "te", "r1"), and the plain
+      // fields are cut to "Pl" and "x:". tmux may start a row with a reset;
+      // any other escape on these rows is a style or link carried over.
+      const plain = lines.filter((line) => ["Af", "te", "r1", "r2", "r3", "Pl", "x:"].includes(visible(line)));
+      expect(plain).toHaveLength(12);
+      expect(plain.filter((line) => line.replace(/\x1b\[0?m/g, "").includes("\x1b"))).toEqual([]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,

@@ -130,7 +130,7 @@ pub fn read(arena: Allocator, spawn_data: []const u8) Allocator.Error!Read {
     const canonical = try encode(arena, started);
     if (!fits(canonical)) return .invalid;
     var again: std.Io.Writer.Allocating = .init(arena);
-    std.json.Stringify.value(block, .{}, &again.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(block, &again.writer) catch return error.OutOfMemory;
     if (!std.mem.eql(u8, again.written(), canonical)) return .invalid;
     return .{ .started = started };
 }

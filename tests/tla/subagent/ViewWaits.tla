@@ -50,6 +50,8 @@
 (*                                                    CardYieldsToHeldPick *)
 (*   lend-beside-hook  another child's card is lent while a hook checks a    *)
 (*                    pick made in the view       NothingLentBesideHeldPick *)
+(*   check-outlives-close  a child's hook check runs on after the child      *)
+(*                    closed                              HeldOnlyWhileOpen *)
 (*                                                                         *)
 (* A view's `/model` picker for a subagent's wait is not an item of its own: *)
 (* it stands where the card would (src/core/app/app_agents_runtime.zig       *)
@@ -166,7 +168,7 @@ ASSUME Mutant \in {"none", "no-wait-card", "footer-blind", "picker-to-screen",
                    "own-model-keeps-pick", "no-settle", "lend-under-alt", "two-shown", "cross-tree",
                    "note-content", "main-answers", "view-only", "row-as-wait",
                    "lend-under-picker", "stale-pick", "lend-under-hook",
-                   "lend-beside-hook"}
+                   "lend-beside-hook", "check-outlives-close"}
 ASSUME MaxClock \in Nat
 ASSUME Hazards \in {"none", "all"}
 
@@ -450,7 +452,10 @@ StopOrClose(k, how) ==
   /\ main_did' = how
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
-  /\ UNCHANGED <<screen, alt, own_prompt, served, note_text, own_blocked, used, own_seen, held>>
+  (* A hook check belongs to the child it started for, so the close ends it
+     (`forgetAgent` in `dropHosted`); `check-outlives-close` keeps it. *)
+  /\ held' = IF Mutant = "check-outlives-close" THEN held ELSE [held EXCEPT ![k] = FALSE]
+  /\ UNCHANGED <<screen, alt, own_prompt, served, note_text, own_blocked, used, own_seen>>
 
 \* The alternate screen takes and gives back the terminal.
 AltOpen ==
@@ -507,7 +512,10 @@ MainStops(k) ==
   /\ main_did' = "stop"
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
-  /\ UNCHANGED <<screen, alt, own_prompt, served, note_text, own_blocked, used, own_seen, held>>
+  (* A hook check belongs to the child it started for, so the close ends it
+     (`forgetAgent` in `dropHosted`); `check-outlives-close` keeps it. *)
+  /\ held' = IF Mutant = "check-outlives-close" THEN held ELSE [held EXCEPT ![k] = FALSE]
+  /\ UNCHANGED <<screen, alt, own_prompt, served, note_text, own_blocked, used, own_seen>>
 
 \* A defect: main answers the item itself.
 MainAnswers(k) ==
@@ -614,7 +622,7 @@ PickHeld(v) ==
                  main_did, note_text, own_blocked, pick, used, own_seen>>
 
 \* The hooks decide (`collectHookGateFacts`). An allowed pick reaches the
-\* child it was made for, wherever the screen is (`gatedAgent`), and its
+\* child it was made for, wherever the screen is (`gatedTarget`), and its
 \* waiting request takes it as after `ModelChosen`; a refused or stopped one
 \* changes nothing, and a request that still waits waits for the person again.
 HookDecides(k, allowed) ==
@@ -747,6 +755,10 @@ CardYieldsToHeldPick ==
 \* prompt is its own agent's, not a lend, so it may still show.
 NothingLentBesideHeldPick ==
   \A v \in Views : (\E k \in KidsOf(v) : held[k]) => Shown(v) = {}
+
+\* A hook check holds a pick only for a child that is still open: closing the
+\* child ends its check, so its answer is dropped and no view waits on it.
+HeldOnlyWhileOpen == \A k \in Kids : held[k] => alive[k] = "open"
 
 \* A view shows its tree's oldest waiting item.
 OldestFirst ==

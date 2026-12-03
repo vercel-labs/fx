@@ -179,12 +179,12 @@ pub fn writePasteReadRequest(
     if (password.len > 0) {
         try writer.writeAll(":pw=");
         const chunk_cap = 3 * 32;
-        var b64_buf: [std.base64.standard.Encoder.calcSize(chunk_cap)]u8 = undefined;
+        var b64_buf: [std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(chunk_cap)]u8 = undefined;
         defer std.crypto.secureZero(u8, &b64_buf);
         var raw_offset: usize = 0;
         while (raw_offset < password.len) {
             const chunk_len = @min(chunk_cap, password.len - raw_offset);
-            const encoded = std.base64.standard.Encoder.encode(
+            const encoded = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(
                 &b64_buf,
                 password[raw_offset .. raw_offset + chunk_len],
             );
@@ -980,7 +980,7 @@ pub const Reader = struct {
     }
 
     fn appendListingMimeData(self: *Reader, alloc: Allocator, payload: []const u8, now_ms: i64) void {
-        const decoder = std.base64.standard.Decoder;
+        const decoder = @import("../../core/shared/base64_decode.zig").standard;
         const size = decoder.calcSizeForSlice(payload) catch return self.failListing(alloc, .malformed, now_ms);
         if (size > max_paste_mime_list_bytes - self.listing_mimes.items.len) {
             return self.failListing(alloc, .malformed, now_ms);
@@ -997,7 +997,7 @@ pub const Reader = struct {
     }
 
     fn appendData(self: *Reader, alloc: Allocator, payload: []const u8, now_ms: i64) void {
-        const decoder = std.base64.standard.Decoder;
+        const decoder = @import("../../core/shared/base64_decode.zig").standard;
         const size = decoder.calcSizeForSlice(payload) catch return self.failRequest(alloc, .malformed, now_ms);
         if (size > self.max_payload_bytes - self.payload.items.len) return self.failRequest(alloc, .too_large, now_ms);
         self.payload.ensureUnusedCapacity(alloc, size) catch {
@@ -1193,7 +1193,7 @@ fn parsePasteLocation(loc: ?[]const u8) ?PasteLocation {
 }
 
 fn decodeBoundedBase64(out: []u8, encoded: []const u8) ?usize {
-    const decoder = std.base64.standard.Decoder;
+    const decoder = @import("../../core/shared/base64_decode.zig").standard;
     const size = decoder.calcSizeForSlice(encoded) catch return null;
     if (size > out.len) return null;
     decoder.decode(out[0..size], encoded) catch return null;
@@ -1292,7 +1292,7 @@ fn deliverPacket(reader: *Reader, body: []const u8, terminator: []const u8, now_
 
 fn deliverData(reader: *Reader, chunk: []const u8, now_ms: i64) !void {
     var encoded: [256]u8 = undefined;
-    const payload = std.base64.standard.Encoder.encode(&encoded, chunk);
+    const payload = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&encoded, chunk);
     var body: [320]u8 = undefined;
     const text = try std.mem.print(&body, "type=read:status=DATA:mime={s};{s}", .{ png_mime_base64, payload });
     deliverPacket(reader, text, "\x1b\\", now_ms);
@@ -1673,7 +1673,7 @@ test "reader reports allocation failure without leaking" {
     try testing.expect(reader.feedOwnedByte(alloc, 0x07, 2));
 
     var encoded: [64]u8 = undefined;
-    const payload = std.base64.standard.Encoder.encode(&encoded, test_png);
+    const payload = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&encoded, test_png);
     reader.beginPacket(alloc, 3);
     for ("type=read:status=DATA:mime=" ++ png_mime_base64 ++ ";") |byte| try testing.expect(reader.feedOwnedByte(alloc, byte, 3));
     for (payload) |byte| try testing.expect(reader.feedOwnedByte(alloc, byte, 3));
@@ -1862,8 +1862,8 @@ const FuzzDrive = struct {
 };
 
 fn encodeBase64Alloc(alloc: Allocator, bytes: []const u8) ![]u8 {
-    const out = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
-    _ = std.base64.standard.Encoder.encode(out, bytes);
+    const out = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len));
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(out, bytes);
     return out;
 }
 

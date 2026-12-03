@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
@@ -816,7 +817,7 @@ const SnapshotFileReader = struct {
 /// Cached header dimensions of immutable snapshots, keyed by snapshot digest.
 /// File size is checked again on each request. Keys are owned by the allocator
 /// passed alongside the cache.
-pub const AttachmentDimensionCache = std.StringHashMapUnmanaged(?image_data.Dimensions);
+pub const AttachmentDimensionCache = collections.StringArrayMap(?image_data.Dimensions);
 
 /// Pixel size of an attachment, or null when it cannot be read. Unreadable
 /// snapshots are reported where the request loads them.
@@ -1089,7 +1090,7 @@ pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types
 fn writeSavedImageNote(writer: *std.Io.Writer, image: types.ImageAttachment, path: []const u8) std.Io.Writer.Error!void {
     // Quoted, because a home folder can hold spaces or brackets.
     try writer.print("[Image #{d} ({s}) is saved at ", .{ image.id, image.media_type });
-    try std.json.Stringify.value(path, .{}, writer);
+    try text_utils.writeJsonCompact(path, writer);
     try writer.writeAll(".]");
 }
 
@@ -2179,7 +2180,7 @@ pub fn writeVerifiedImageFilePartJsonWithBudget(
     while (offset < snapshot.bytes.len) {
         try budget.check();
         const end = @min(offset + 3 * 1024, snapshot.bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, snapshot.bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, snapshot.bytes[offset..end]);
         offset = end;
     }
 
@@ -4769,9 +4770,9 @@ test "native serialization keeps verified bytes after same-inode mutation" {
     try writer.interface.flush();
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, original);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, original);
     var unexpected_buf: [128]u8 = undefined;
-    const unexpected = std.base64.standard.Encoder.encode(&unexpected_buf, replacement);
+    const unexpected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&unexpected_buf, replacement);
     try std.testing.expect(writer.mutated);
     try std.testing.expect(!writer.mutation_failed);
     try std.testing.expect(std.mem.find(u8, writer.written(), expected) != null);
@@ -4885,7 +4886,7 @@ test "writeImageFilePartJson preserves attached bytes after source replacement" 
     try writeImageFilePartJson(alloc, &out.writer, attachment);
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, png_a);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, png_a);
     try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "aW1hZ2UtYg==") == null);
 }
@@ -4962,7 +4963,7 @@ test "writeImageFilePartJson preserves attached bytes after source deletion" {
     try writeImageFilePartJson(alloc, &out.writer, attachment);
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, png);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, png);
     try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
 }
 

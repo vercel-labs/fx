@@ -27,12 +27,18 @@ pub const built = build_options.builtin_tools;
 /// The name of the tool that opens and runs what the menu lists.
 pub const tool_name = "toolbox";
 
+/// The name a call has when it is the toolbox tool, or null in a build
+/// without it, where a host's own tool may have the name. Code that cannot
+/// import this file, such as the compactor, is handed it; every other reader
+/// of a call's name asks `isCall`.
+pub const call_name: ?[]const u8 = if (built) tool_name else null;
+
 /// Whether a call or tool named `name` is the toolbox tool. Never in a build
 /// without it, where a host's own tool may have the name: there this is false
 /// at compile time, so every toolbox branch after it drops out of the build.
 pub inline fn isCall(name: []const u8) bool {
-    if (comptime !built) return false;
-    return std.mem.eql(u8, name, tool_name);
+    if (comptime call_name == null) return false;
+    return std.mem.eql(u8, name, call_name.?);
 }
 
 /// Whether a request's advertised tools include toolbox.
@@ -165,7 +171,7 @@ pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u
     if (parsed.object.get("arguments")) |value| {
         const object = (try runArguments(arena, value)) orelse return null;
         from_text = value == .string;
-        std.json.Stringify.value(object, .{}, &arguments.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(object, &arguments.writer) catch return error.OutOfMemory;
     } else arguments.writer.writeAll("{}") catch return error.OutOfMemory;
     return .{ .name = target.string, .arguments_json = arguments.written(), .arguments_from_text = from_text };
 }
@@ -642,7 +648,7 @@ pub const ShortLine = struct {
 /// The first sentence of `description`, trimmed, and no longer than
 /// `max_bytes`, cut at a UTF-8 boundary and a word where it can be.
 pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
-    const trimmed = std.mem.trim(u8, description, " \t\r\n");
+    const trimmed = std.mem.trim(u8, description, &std.ascii.whitespace);
     var end = trimmed.len;
     var index: usize = 0;
     while (index < trimmed.len) : (index += 1) {
@@ -659,7 +665,8 @@ pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
         if (space > prefix.len / 2) prefix[0..space] else prefix
     else
         prefix;
-    return .{ .text = std.mem.trimEnd(u8, at_word, " ,;:"), .cut = true };
+    // The cut drops the punctuation and every kind of whitespace that ends it.
+    return .{ .text = std.mem.trimEnd(u8, at_word, ",;:" ++ std.ascii.whitespace), .cut = true };
 }
 
 test "the menu lists each kind under its own title with one short line" {
@@ -837,6 +844,21 @@ test "a short line keeps the first sentence and cuts long ones at a word" {
     // A cut never splits a UTF-8 sequence.
     const unicode = shortLine("Ünïcödé ünïcödé ünïcödé ünïcödé", 9);
     try std.testing.expect(std.unicode.utf8ValidateSlice(unicode.text));
+}
+
+test "a short line cut after a vertical tab or form feed drops it, and the punctuation before it" {
+    const vt = shortLine("abcdefgh\x0bmore", 9);
+    try std.testing.expectEqualStrings("abcdefgh", vt.text);
+    try std.testing.expect(vt.cut);
+    try std.testing.expectEqualStrings("Reads files", shortLine("Reads files,\x0b and more words here", 13).text);
+    try std.testing.expectEqualStrings("abcdefgh", shortLine("abcdefgh\x0cmore", 9).text);
+}
+
+test "a short line trims vertical tabs and form feeds as the rest of the menu does" {
+    try std.testing.expectEqualStrings("", shortLine("\x0b\x0c", 80).text);
+    try std.testing.expectEqualStrings("Reads a file.", shortLine("\x0bReads a file.\x0c More.", 80).text);
+    try std.testing.expectEqualStrings("Reads a file", shortLine("Reads a file\x0b\x0c", 80).text);
+    try std.testing.expectEqualStrings("Reads a file.", shortLine("Reads a file.", 80).text);
 }
 
 fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
