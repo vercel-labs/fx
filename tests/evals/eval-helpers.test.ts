@@ -1,18 +1,25 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { basename, join } from "node:path";
+import { runPaths } from "../e2e/mcp-rules-paths";
 import {
   buildEvalArgs,
   buildEvalProcessEnv,
+  cleanupEvalHome,
+  cleanupIsolatedTestHome,
+  createEvalHome,
+  createIsolatedTestHome,
   FX_BIN,
   fxChildEnv,
   runEval,
   shouldLoadDotEnv,
 } from "./eval-helpers";
 
+const MAX_MACOS_OWNER_SOCKET_PATH = 103;
+
 function evalHomes(): Set<string> {
   return new Set(
-    readdirSync(tmpdir()).filter((name) => name.startsWith("fx-eval-home-")),
+    readdirSync("/tmp").filter((name) => name.startsWith("fx-eval-home-")),
   );
 }
 
@@ -159,5 +166,50 @@ describe("eval helpers", () => {
   test("does not load repository dotenv files in a hermetic run", () => {
     expect(shouldLoadDotEnv({ FX_E2E_DISABLE_DOTENV: "1" })).toBe(false);
     expect(shouldLoadDotEnv({})).toBe(true);
+  });
+
+  test("createIsolatedTestHome and createEvalHome stay under /tmp within macOS's 103-byte owner socket limit", () => {
+    const previousTmpdir = process.env.TMPDIR;
+    const longTmp = mkdtempSync("/tmp/fx-eval-helpers-long-tmpdir-0123456789abcdef-");
+    process.env.TMPDIR = longTmp;
+    let isolatedHome: string | undefined;
+    let evalHome: string | undefined;
+    try {
+      const homesBefore = evalHomes();
+      isolatedHome = createIsolatedTestHome();
+      evalHome = createEvalHome();
+
+      expect(isolatedHome.startsWith("/tmp/fx-test-home-")).toBe(true);
+      expect(evalHome.startsWith("/tmp/fx-eval-home-")).toBe(true);
+      expect(evalHomes().has(basename(evalHome))).toBe(true);
+      expect(homesBefore.has(basename(evalHome))).toBe(false);
+
+      for (const home of [isolatedHome, evalHome]) {
+        const macSocketPath = join("/private/tmp", basename(home), ".fx", "run", "mcp-owner-v2.sock");
+        expect(macSocketPath.length).toBeLessThanOrEqual(MAX_MACOS_OWNER_SOCKET_PATH);
+      }
+    } finally {
+      if (isolatedHome) cleanupIsolatedTestHome(isolatedHome);
+      if (evalHome) cleanupEvalHome(evalHome);
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+      rmSync(longTmp, { recursive: true, force: true });
+    }
+  });
+
+  test("runPaths removes its /tmp root and stops started servers on a setup throw", async () => {
+    const prefix = "fx-mcp-rules-setup-throw-check-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    await expect(
+      runPaths({
+        mode: "full-access",
+        rules: {},
+        label: "setup-throw-check",
+        extraServers: ["locked"],
+        parentFirst: ["bogus:step"],
+      }),
+    ).rejects.toThrow("no built-in step bogus:step");
+    const leaked = readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name));
+    expect(leaked).toEqual([]);
   });
 });

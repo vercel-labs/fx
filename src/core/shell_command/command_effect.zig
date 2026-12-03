@@ -66,14 +66,7 @@ fn isUnsupportedAutoOperator(token: command_lex.ArgvToken) bool {
 fn isUnsupportedAutoControlOperator(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
     if (std.mem.eql(u8, token.value, "&&")) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, ";") or
-        std.mem.eql(u8, token.value, "(") or
-        std.mem.eql(u8, token.value, ")") or
-        std.mem.eql(u8, token.value, "{") or
-        std.mem.eql(u8, token.value, "}");
+    return command_lex.isControlOperator(token.value);
 }
 
 /// `tokens` without a trailing unquoted `2>&1`, the one redirection a
@@ -652,11 +645,7 @@ fn parseStage(
 
 fn isOperatorToken(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, "&&") or
-        std.mem.eql(u8, token.value, ";") or
+    return command_lex.isListOperator(token.value) or
         command_lex.redirection_kind(token.value) != null;
 }
 

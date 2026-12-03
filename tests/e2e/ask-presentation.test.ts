@@ -18,6 +18,7 @@ import { dirname, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -89,21 +90,21 @@ afterEach(async () => {
 function createRoot() {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", "fx-e2e-ask-presentation-")));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  roots.push(root);
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
 function createShortRoot() {
   const root = realpathSync(mkdtempSync("/tmp/fx-ask-terminal-"));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  roots.push(root);
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
@@ -2549,6 +2550,65 @@ describe("fx ask presentation", () => {
       expect(scrollback).toContain("Reading approval-fixture.txt");
       expect(scrollback).toContain("Approval flow complete.");
       expect(existsSync(marker)).toBe(true);
+    },
+    MCP_TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a theme's text color is reset at exit after an approval prompt, with no frame after the prompt",
+    async () => {
+      const root = createAskPermissionRoot();
+      const themesDir = join(root.home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      writeFileSync(join(themesDir, "fgtest.json"), JSON.stringify({ type: "dark", colors: { foreground: "#c80df5" } }));
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission_mode: "ask", sandbox: "none", theme: "fgtest" }),
+      );
+      // The answer after the prompt is an error fx does not retry, so fx ask
+      // ends without drawing its live area again.
+      const gateway = startFakeGateway([
+        fakeShellRun("deny_shell", "echo hi"),
+        new Response(JSON.stringify({ error: { message: "stop after the prompt" } }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      ]);
+      gateways.push(gateway);
+
+      const rawPath = join(root.root, "pane-output.raw");
+      const ready = join(root.root, "capture-ready");
+      const fx = [FX_BIN, "ask", "--no-save", "Run echo hi."].map(shellQuote).join(" ");
+      // fx starts only once the pane's raw output goes to the file, so the
+      // file holds its first OSC 10.
+      const script = `while [ ! -e ${shellQuote(ready)} ]; do sleep 0.05; done; ${fx}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: `/bin/sh -c ${shellQuote(script)}`,
+        cwd: root.workspace,
+        env: { ...permissionAskEnv(root.home, gateway), COLORTERM: "truecolor", COLORFGBG: "15;0" },
+        width: 120,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      session.startPaneOutputCapture(rawPath);
+      writeFileSync(ready, "");
+
+      await session.waitForText("Approve? [y/N]", MCP_TIMEOUT);
+      await session.sendText("n");
+      await session.waitForText("__FX_EXIT_", MCP_TIMEOUT);
+      const raw = () => (existsSync(rawPath) ? readFileSync(rawPath, "latin1") : "");
+      expect(await waitForCondition(() => raw().includes("__FX_EXIT_"), 5_000)).toBe(true);
+
+      const output = raw();
+      const setColor = output.indexOf("\x1b]10;#c80df5\x1b\\");
+      const prompt = output.indexOf("Approve?");
+      const resetColor = output.lastIndexOf("\x1b]110\x1b\\");
+      expect(setColor).toBeGreaterThanOrEqual(0);
+      expect(prompt).toBeGreaterThan(setColor);
+      expect(resetColor).toBeGreaterThan(prompt);
+      expect(resetColor).toBeGreaterThan(output.lastIndexOf("\x1b]10;"));
     },
     MCP_TIMEOUT,
   );
