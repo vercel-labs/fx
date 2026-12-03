@@ -33,7 +33,8 @@ pub const State = struct {
         return self.files_for_buf[0..self.files_for_len];
     }
 
-    fn noteFiles(self: *State, name: []const u8, stamp: ?u64) void {
+    /// Records `stamp` as `name`'s files as last seen.
+    pub fn noteFiles(self: *State, name: []const u8, stamp: ?u64) void {
         self.files_stamp = stamp;
         self.files_for_len = @min(name.len, self.files_for_buf.len);
         @memcpy(self.files_for_buf[0..self.files_for_len], name[0..self.files_for_len]);

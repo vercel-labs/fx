@@ -1189,6 +1189,55 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "an edit to a theme's file right after /theme picks it applies",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-early-edit-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const themesDir = join(home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      writeFileSync(join(themesDir, "mine.json"), JSON.stringify({ type: "dark", colors: { hint: "#00FF00" } }));
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 40,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendText("/theme mine");
+      await s.waitForText("theme: mine", 5_000);
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;2;0;255;0m");
+
+      // fx looks at the theme's files every 2 s; this edit comes before its
+      // first look after the pick, and still applies.
+      writeFileSync(join(themesDir, "mine.json"), JSON.stringify({ type: "dark", colors: { hint: "#0000FF" } }));
+      const deadline = Date.now() + 8_000;
+      let escapes = await s.capturePaneEscapes();
+      while (!escapes.includes("\x1b[38;2;0;0;255m") && Date.now() < deadline) {
+        await Bun.sleep(100);
+        escapes = await s.capturePaneEscapes();
+      }
+      expect(escapes).toContain("\x1b[38;2;0;0;255m");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "/theme marks the theme in use current only while it shows in the terminal's mode",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-shown-")));
