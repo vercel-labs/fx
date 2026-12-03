@@ -36,14 +36,9 @@ pub fn edgeFromStart(count: usize, start: usize, max_rows: u16) Window {
 }
 
 /// Moves a picker selection by `delta`, wrapping at both ends, and scrolls the
-/// window to keep it visible.
-pub fn advanceSelection(index: *usize, window_start: *usize, count: usize, delta: i32) void {
-    advanceSelectionWithin(index, window_start, count, delta, default_max_picker_rows);
-}
-
-/// `advanceSelection` for a picker that shows up to `max_rows` rows. The move
-/// starts from the window those rows draw, which differs from `window_start`
-/// when it was set for more rows, so the list does not jump on the first move.
+/// window of `max_rows` rows to keep it visible. The move starts from the
+/// window those rows draw, which differs from `window_start` when it was set
+/// for more rows, so the list does not jump on the first move.
 pub fn advanceSelectionWithin(index: *usize, window_start: *usize, count: usize, delta: i32, max_rows: u16) void {
     if (count == 0) return;
     window_start.* = updateEdgeStart(window_start.*, count, index.* % count, max_rows);
@@ -90,7 +85,7 @@ test "selection scrolls only past the picker's own row count" {
     // Other pickers keep six rows.
     index = 0;
     start = 0;
-    for (0..6) |_| advanceSelection(&index, &start, 30, 1);
+    for (0..6) |_| advanceSelectionWithin(&index, &start, 30, 1, default_max_picker_rows);
     try std.testing.expectEqual(@as(usize, 1), start);
 }
 
