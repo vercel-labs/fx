@@ -8494,3 +8494,33 @@ test "core.app_render_runtime coordinator physically scrolls preserved shell row
     try std.testing.expect(try coordinatorGridContains(terminal, "WRAPPED_TAIL"));
     try std.testing.expect(try coordinatorGridContains(terminal, "run /login"));
 }
+
+test "a committed footer frame under an alternate-screen owner leaves the restore count unchanged" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "footer-count.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+
+    // The composer is on screen, so a committed footer frame counts.
+    app.shell.render_requests.request(.footer);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const composer_frames = app.shell.render_requests.committed_footer_frames;
+    try std.testing.expect(composer_frames > 0);
+
+    // A full-transcript screen has the terminal, so the composer is hidden and
+    // the committed footer frame does not count.
+    app.terminal.alternate_screen_owner = .full_transcript;
+    app.shell.render_requests.request(.footer);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expectEqual(composer_frames, app.shell.render_requests.committed_footer_frames);
+}
