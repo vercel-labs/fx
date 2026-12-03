@@ -250,8 +250,10 @@ fn composeHeaderRow(alloc: Allocator, projection: ModelMenuProjection, width: u1
 }
 
 /// Whether Tab can move the model menu to another provider.
+/// Whether Tab can move to another provider, as `ModelMenu.moveProvider`
+/// allows only for a loaded catalog.
 pub fn hasOtherProvider(projection: ModelMenuProjection) bool {
-    return ProviderTabs.build(projection.items).len > 1;
+    return projection.load_state == .ready and ProviderTabs.build(projection.items).len > 1;
 }
 
 const ProviderTabs = struct {
@@ -323,7 +325,7 @@ const FactColumns = struct {
         var tab_has_token_pass = false;
         for (projection.items) |item| {
             if (!model_cache_runtime.modelProviderFilterKeeps(item, filter)) continue;
-            longest_id = @max(longest_id, display_width.visibleWidth(projection.itemLabel(item)));
+            longest_id = @max(longest_id, row_text.terminalSafeSingleLineWidth(projection.itemLabel(item)));
             if (projection.token_pass and item.token_pass) tab_has_token_pass = true;
             var buf: [32]u8 = undefined;
             if (item.capabilities.context_window) |tokens| {
@@ -830,6 +832,28 @@ test "model menu draws a catalog's escape bytes as text" {
     var item_row = try composeModelMenuRow(alloc, projection, 2, 80, rows);
     defer item_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, item_row.items, "acme/\\x1b[31mred") != null);
+}
+
+test "model menu sizes the id column by the escaped id it draws" {
+    const alloc = std.testing.allocator;
+    const items = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("acme/\x1b[31mred-model"), .provider = "acme", .capabilities = .{ .context_window = 64_000 } },
+    };
+    const projection: ModelMenuProjection = .{ .active = true, .load_state = .ready, .items = &items };
+    const rows = menuRowCount(projection, 110, 10);
+    var item_row = try composeModelMenuRow(alloc, projection, 2, 110, rows);
+    defer item_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, item_row.items, "acme/\\x1b[31mred-model") != null);
+    try std.testing.expect(std.mem.find(u8, item_row.items, "…") == null);
+}
+
+test "model menu offers another provider only once its catalog loads" {
+    const items = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("anthropic/model-a"), .provider = "anthropic", .capabilities = .{} },
+        .{ .id = @constCast("openai/model-b"), .provider = "openai", .capabilities = .{} },
+    };
+    try std.testing.expect(hasOtherProvider(.{ .active = true, .load_state = .ready, .items = &items }));
+    try std.testing.expect(!hasOtherProvider(.{ .active = true, .load_state = .loading, .items = &items }));
 }
 
 test "model menu holds its height while a query or a provider tab narrows it" {
