@@ -2300,7 +2300,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       steers.set(id, local);
       const apply = () => {
         if (local.withdrawn) return Promise.resolve({ id, withdrawn: true });
-        if (finished || cancelled || activeTurn !== turn) {
+        // A steer the app sent before cancel() is still sent: the core keeps it for the next turn. Only a turn that
+        // has already ended refuses it here.
+        if (activeTurn !== turn) {
           return Promise.reject(new Error("no prompt is running"));
         }
         if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
