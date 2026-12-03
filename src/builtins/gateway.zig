@@ -409,7 +409,7 @@ test "the Gateway stream names every OpenAI and Anthropic model as theirs, whate
     try std.testing.expect(agent_stream_provider.from_openai_or_anthropic_fn == &vercel_model_policy.fromOpenAIOrAnthropic);
     try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
     try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic("openai/gpt-5.4-mini"));
-    try std.testing.expect(!agent_stream_provider.fromOpenAIOrAnthropic("google/gemini-3-pro"));
+    try std.testing.expect(!agent_stream_provider.fromOpenAIOrAnthropic("google/gemini-3-flash"));
 }
 
 test "configured credentials cannot authorize the Gateway transport" {

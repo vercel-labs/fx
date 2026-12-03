@@ -1277,7 +1277,7 @@ test "a provider says which models OpenAI or Anthropic made, and one that does n
     };
     const said: Provider = .{ .stream_fn = Policy.stream, .from_openai_or_anthropic_fn = Policy.anthropicOnly };
     try std.testing.expect(said.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
-    try std.testing.expect(!said.fromOpenAIOrAnthropic("google/gemini-3-pro"));
+    try std.testing.expect(!said.fromOpenAIOrAnthropic("google/gemini-3-flash"));
     const silent: Provider = .{ .stream_fn = Policy.stream };
     try std.testing.expect(!silent.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
 }

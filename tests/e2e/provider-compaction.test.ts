@@ -1814,7 +1814,7 @@ describe("provider compaction", () => {
   }, 240_000);
 
   test.skipIf(!tmuxAvailable())("on Gemini, /compact compacts with no note about saved thinking", async () => {
-    const gemini = "google/gemini-3-pro";
+    const gemini = "google/gemini-3-flash";
     await withTerminal(gemini, {}, async (terminal, { counts }) => {
       await runTurns(terminal, 1, 6);
       await terminal.sendText("/compact");

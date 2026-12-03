@@ -51,14 +51,14 @@ test "a manual compaction on an OpenAI or Anthropic model notes that their saved
 
 test "a manual compaction on another maker's model, or on a route that names no maker, shows no note" {
     const alloc = std.testing.allocator;
-    try std.testing.expectEqual(@as(?[]u8, null), try manualCompactionNote(alloc, TestRoute.route, "google/gemini-3-pro", .escape_key));
+    try std.testing.expectEqual(@as(?[]u8, null), try manualCompactionNote(alloc, TestRoute.route, "google/gemini-3-flash", .escape_key));
     const silent: stream_provider.Provider = .{ .stream_fn = TestRoute.stream };
     try std.testing.expectEqual(@as(?[]u8, null), try manualCompactionNote(alloc, silent, "anthropic/claude-fable-5.2", .escape_key));
 }
 
 test "the note shows a model id that holds control bytes without them" {
     const alloc = std.testing.allocator;
-    const note = (try manualCompactionNote(alloc, TestRoute.route, "openai/gpt-6\x1b[2J", .escape_key)).?;
+    const note = (try manualCompactionNote(alloc, TestRoute.route, "openai/gpt-6.1-sol\x1b[2J", .escape_key)).?;
     defer alloc.free(note);
     try std.testing.expect(std.mem.findScalar(u8, note, 0x1b) == null);
 }
