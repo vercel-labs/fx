@@ -7451,6 +7451,23 @@ test "another client's effort start override reads the catalog's effort list und
     try loop.runBesideRefreshes(&first, session);
 }
 
+test "another client's ultrafast start override reads the catalog under the catalog lock" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+
+    fixture.host.cfg.ultrafast_override = true;
+    var states: [8]server.ServerState = undefined;
+    var loop = InitializeLoop{ .fixture = &fixture, .states = &states };
+    defer loop.deinit();
+    try loop.runBesideRefreshes(&first, session);
+}
+
 test "a tool context sends its turn's own copy of the sign-in" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
