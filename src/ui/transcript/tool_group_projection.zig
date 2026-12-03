@@ -8706,7 +8706,7 @@ const unnamed_command = "command";
 /// does not lex or only sets variables: the first program its lexed `text`
 /// names, such as "python3", or unnamed_command when it names none.
 fn unnamedCommandName(text: []const u8) []const u8 {
-    var words = std.mem.tokenizeAny(u8, text, command_lex.whitespace ++ ";&|(){}<>");
+    var words = std.mem.tokenizeAny(u8, text, command_lex.word_delimiters ++ "{}");
     while (words.next()) |word| {
         const roles = wordRoles(word);
         if (isEnvAssignment(word) or roles.leading_keyword or roles.wrapper) continue;
