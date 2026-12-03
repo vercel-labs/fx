@@ -528,8 +528,10 @@ const V2Start = struct {
 /// them, for a session in the launch folder, which `initialize` read, and when
 /// the folder saves no model for the provider. Where nothing chose the model,
 /// the session starts on the model the connection's Token Pass answer gives new
-/// sessions, as `initialize` does. The strings are borrowed from `state` and
-/// `workspace`.
+/// sessions, as `initialize` does. When the launch folder chose the
+/// connection's model and nothing chose the folder's, it starts on the Token
+/// Pass default when `has_pass`, as the TUI starts there. The strings are
+/// borrowed from `state` and `workspace`.
 const NewSessionChoice = struct {
     configured_model: []u8,
     model: []const u8,
@@ -539,7 +541,7 @@ const NewSessionChoice = struct {
     configured_ultrafast_mode: bool,
 };
 
-fn newSessionChoice(state: *const server.ServerState, workspace: ?*const workspace_binding.Binding) NewSessionChoice {
+fn newSessionChoice(state: *const server.ServerState, workspace: ?*const workspace_binding.Binding, has_pass: bool) NewSessionChoice {
     var choice = NewSessionChoice{
         .configured_model = state.configured_model,
         .model = state.selected_model,
@@ -558,17 +560,30 @@ fn newSessionChoice(state: *const server.ServerState, workspace: ?*const workspa
     choice.configured_model = folder.model;
     choice.configured_ultrafast_mode = folder.configured_ultrafast_mode;
     choice.model = folder.model;
-    if (folder.source == .compiled_default) if (state.token_pass_start) |start| {
-        choice.model = state.selected_model;
+    if (folder.source == .compiled_default) {
+        const pass = if (state.token_pass_start) |start| start.has_pass else has_pass;
+        choice.model = if (state.token_pass_start != null) state.selected_model else server.tokenPassStartModel(folder.model, pass);
         // Token Pass credit pays only for standard speed (`applyTokenPassStartModel`).
-        if (start.has_pass) {
+        if (pass) {
             fast_mode = false;
             ultrafast_mode = false;
         }
-    };
+    }
     if (state.host.cfg.fast_override == null) choice.fast_mode = fast_mode;
     if (state.process_ultrafast_override == null) choice.ultrafast_mode = ultrafast_mode;
     return choice;
+}
+
+/// Whether a new session's start model follows the team's Token Pass answer
+/// though the connection's does not: a Gateway session in another folder
+/// where nothing chose the model, on a connection whose launch folder chose
+/// one, so `initialize` recorded no Token Pass start.
+fn folderStartFollowsTokenPass(state: *const server.ServerState, workspace: ?*const workspace_binding.Binding) bool {
+    if (state.provider != .gateway or state.token_pass_start != null or state.process_model_override) return false;
+    const binding = workspace orelse return false;
+    if (std.mem.eql(u8, binding.root, state.launch.root)) return false;
+    const folder = binding.model orelse return false;
+    return folder.source == .compiled_default;
 }
 
 /// `session/new` on v2. The session stays in memory until its first prompt,
@@ -587,8 +602,9 @@ fn startV2Session(
     const workspace_root = if (start.workspace) |binding| binding.root else state.launch.root;
     // The new session copies the selected model below, so it starts on the
     // Token Pass default when the team has one.
-    try server.awaitTokenPassForNewSession(state);
-    const choice = newSessionChoice(state, start.workspace);
+    const folder_follows_pass = folderStartFollowsTokenPass(state, start.workspace);
+    try server.awaitTokenPassForSessionStart(state, state.token_pass_start != null or folder_follows_pass);
+    const choice = newSessionChoice(state, start.workspace, folder_follows_pass and server.teamHasTokenPass(state));
     const v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
         .preferences = .{
             .provider = state.provider,

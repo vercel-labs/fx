@@ -7134,10 +7134,32 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// that has arrived, so the reader stays free for that prompt's cancel and EOF.
 /// A catalog with Token Pass marks answers for the team, so the catalog comes first.
 pub fn awaitTokenPassForNewSession(state: *ServerState) model_capabilities.ResolveError!void {
+    return awaitTokenPassForSessionStart(state, state.token_pass_start != null);
+}
+
+/// `awaitTokenPassForNewSession` for a session whose start model may follow
+/// the answer when the connection's does not, such as one in a folder where
+/// nothing chose the model: it waits when `start_follows_answer`.
+pub fn awaitTokenPassForSessionStart(state: *ServerState, start_follows_answer: bool) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     try awaitFirstCatalogLoad(state);
-    const wait = state.token_pass_start != null and !connectionPromptRuns(state);
+    const wait = start_follows_answer and !connectionPromptRuns(state);
     settleTokenPassAnswer(state, if (wait) .wait else .take);
+}
+
+/// Whether the team of this connection's Gateway credential has Token Pass,
+/// by the answer the process's check has taken. False before it answers.
+pub fn teamHasTokenPass(state: *const ServerState) bool {
+    if (state.provider != .gateway) return false;
+    const check = tokenPassCheck(state.host) orelse return false;
+    return check.hasPass();
+}
+
+/// The model a session on `builtin_default` that nothing chose a model for
+/// starts on: the Token Pass default for a team with Token Pass, as
+/// `applyTokenPassStartModel` starts the connection's.
+pub fn tokenPassStartModel(builtin_default: []const u8, has_pass: bool) []const u8 {
+    return token_pass.startModelFor(builtin_default, builtin_default, has_pass) orelse builtin_default;
 }
 
 /// Whether a turn runs in a session this connection has open.
