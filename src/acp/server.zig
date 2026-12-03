@@ -14769,6 +14769,50 @@ test "handleKernelHandoff marks the open turn's steering for handoff and answers
     try std.testing.expect(std.mem.find(u8, frames.since(before), "\"error\"") != null);
 }
 
+test "handleKernelYield asks the running turn to yield when its session has a journal, and refuses without one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var frames = SteerFrames{};
+    defer frames.bytes.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg.minimal_kernel = true;
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&frames, SteerFrames.write),
+    };
+    defer state.deinit();
+
+    const plain_value = try acceptedInputTestSession(alloc, "s-yield-plain", null);
+    const plain = try openSession(&state, plain_value, null);
+    const plain_msg = jsonrpc.Message{
+        .id = .{ .integer = 6 },
+        .method = sh_fx.method.session_yield,
+        .params_raw = "{\"sessionId\":\"s-yield-plain\"}",
+    };
+    try handleKernelYield(&state, arena, &plain_msg);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "\"code\":-32602") != null);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "needs a journal to keep the turn in") != null);
+    try std.testing.expect(!plain.turn.yield_requested.load(.seq_cst));
+
+    var value = try acceptedInputTestSession(alloc, "s-yield", null);
+    value.journal = .{ .writer = &state.writer };
+    const session = try openSession(&state, value, null);
+    const before = frames.bytes.items.len;
+    const msg = jsonrpc.Message{
+        .id = .{ .integer = 7 },
+        .method = sh_fx.method.session_yield,
+        .params_raw = "{\"sessionId\":\"s-yield\"}",
+    };
+    try handleKernelYield(&state, arena, &msg);
+    try std.testing.expect(std.mem.find(u8, frames.since(before), "\"result\":null") != null);
+    try std.testing.expect(session.turn.yield_requested.load(.seq_cst));
+}
+
 test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, and answers it cancelled" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
