@@ -96,7 +96,7 @@ TypeOK ==
     /\ faults \in 0..MaxFaults
     /\ prepAtClose \subseteq Prompts
     /\ act \in [name: {"Init", "Make", "Released", "Prepared", "PrepareFail", "Store", "StoreFail",
-                       "Abort", "CancelStore", "Close", "Start", "Skip", "CancelRun", "End", "Finished"},
+                       "Abort", "CancelById", "CancelStore", "Close", "Start", "Skip", "CancelRun", "End", "Finished"},
                 p: 0..N, kind: Kinds \cup {None}, early: BOOLEAN]
 
 Init ==
@@ -202,13 +202,14 @@ StoreFail(i) ==
     /\ act' = Act("StoreFail", i)
     /\ UNCHANGED <<made, kind, early, before, aborted, cancel, log, ran, open, done, active, closed, prepAtClose>>
 
-\* The signal aborts while the prompt's result is still pending. Before the
+\* The signal aborts before the result or any cancel for the prompt. Before the
 \* prompt's send begins, it is withdrawn: never stored, its `accepted`
 \* resolved and its result cancelled, and no cancel goes out. Once the send
 \* has begun, or the prompt is stored, a cancel naming it goes out.
 Abort(i) ==
     /\ ph[i] \notin {"unmade", "early"}
     /\ ~aborted[i] /\ res[i] = "pending"
+    /\ cancel[i] = "none"
     /\ aborted' = [aborted EXCEPT ![i] = TRUE]
     /\ IF ph[i] = "preparing" /\ AbortWithdraws
          THEN /\ ph' = [ph EXCEPT ![i] = "withdrawn"]
@@ -219,6 +220,14 @@ Abort(i) ==
               /\ UNCHANGED <<ph, acc, res>>
     /\ act' = Act("Abort", i)
     /\ UNCHANGED <<made, kind, early, before, log, ran, open, done, active, closed, faults, prepAtClose>>
+
+\* The caller can name a stored prompt even after losing its AbortSignal.
+CancelById(i) ==
+    /\ ~closed /\ ph[i] = "stored" /\ res[i] = "pending" /\ cancel[i] = "none"
+    /\ cancel' = [cancel EXCEPT ![i] = "held"]
+    /\ act' = Act("CancelById", i)
+    /\ UNCHANGED <<made, kind, early, before, ph, acc, res, aborted, log, ran,
+                   open, done, active, closed, faults, prepAtClose>>
 
 CancelStore(i) ==
     /\ cancel[i] = "held"
@@ -278,7 +287,7 @@ Next ==
     \/ \E i \in Prompts, k \in Kinds, e \in BOOLEAN : Make(i, k, e)
     \/ \E i \in Prompts :
          \/ Released(i) \/ Prepared(i) \/ PrepareFail(i) \/ Store(i) \/ StoreFail(i)
-         \/ Abort(i) \/ CancelStore(i) \/ Start(i) \/ Skip(i) \/ CancelRun(i) \/ End(i)
+         \/ Abort(i) \/ CancelById(i) \/ CancelStore(i) \/ Start(i) \/ Skip(i) \/ CancelRun(i) \/ End(i)
     \/ Close
     \/ Finished
 
@@ -292,7 +301,7 @@ Quiet == ~ENABLED Auto
 DriverStep ==
     \/ \E i \in Prompts, k \in Kinds, e \in BOOLEAN : Make(i, k, e)
     \/ \E i \in Prompts :
-         Prepared(i) \/ PrepareFail(i) \/ Store(i) \/ StoreFail(i) \/ Abort(i) \/ CancelStore(i) \/ End(i)
+         Prepared(i) \/ PrepareFail(i) \/ Store(i) \/ StoreFail(i) \/ Abort(i) \/ CancelById(i) \/ CancelStore(i) \/ End(i)
     \/ Close
 DriveSpec == Init /\ [][(Quiet /\ DriverStep) \/ Auto \/ Finished]_vars
 
@@ -321,8 +330,9 @@ NeverStoredTwice == \A a, b \in 1..Len(log) : a # b => log[a] # log[b]
 \* A prompt still preparing when the agent closed is never stored.
 ClosedStopsPreparing == prepAtClose \cap Stored = {}
 
-\* Only a prompt's own signal cancels it.
-CancelledOnlyOwn == \A i \in Prompts : res[i] = "cancelled" => (aborted[i] \/ early[i])
+\* A cancellation after sending needs a cancel naming that prompt.
+CancelledOnlyOwn == \A i \in Prompts :
+    res[i] = "cancelled" => (ph[i] \in {"early", "withdrawn"} \/ cancel[i] = "stored")
 
 \* A prompt that could not be stored never runs.
 NoRunAfterRejected == \A i \in Prompts : ran[i] => acc[i] = "resolved"

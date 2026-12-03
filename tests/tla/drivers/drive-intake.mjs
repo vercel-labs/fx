@@ -343,6 +343,10 @@ async function harness(walk, n) {
       case "Store": return writes.settle(`prompt:p${i}`, true);
       case "StoreFail": return writes.settle(`prompt:p${i}`, false);
       case "Abort": controllers[i].abort(); return;
+      case "CancelById": {
+        void session.cancel({ messageId: `p${i}` }).catch((error) => problems.push(`cancel p${i} failed: ${error.message}`));
+        return;
+      }
       case "CancelStore": return writes.settle(`cancel:p${i}`, true);
       case "Close": {
         closed = true;

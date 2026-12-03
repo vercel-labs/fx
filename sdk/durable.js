@@ -3469,9 +3469,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           await send({ type: "steer", messageId, input: named });
           return { messageId };
         },
-        /** Cancels the running turn; dropping a turn's view does not. */
-        async cancel() {
-          await send({ type: "cancel", messageId: newId("cnl") });
+        /** Cancels the running turn, or a stored prompt named by its id. */
+        async cancel({ messageId } = {}) {
+          if (messageId !== undefined && !validId(messageId)) throw new TypeError(`messageId must be ${idRule}`);
+          await send({ type: "cancel", messageId: newId("cnl"), target: messageId });
         },
         /** The session's state as opaque bytes, read without changing it. */
         async checkpoint() {
