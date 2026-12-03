@@ -4,10 +4,10 @@ const command_specs = @import("../slash_commands/command_specs.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../../libfx/lib.zig").command_admission;
-const agent_runtime = @import("../agent/agent_runtime.zig");
+const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const libfx = @import("../../libfx/lib.zig");
-const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
-const agent_stream_provider = @import("../agent/stream_provider.zig");
+const runtime_user_hooks = @import("../../libfx/lib.zig").user_hooks;
+const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
 const startup_state = @import("../config/startup_state.zig");
 const shared_theme = @import("../shared/theme.zig");
 const ui_render = @import("../../ui/render.zig");
@@ -114,7 +114,7 @@ const web_fetch_runtime = @import("../../libfx/lib.zig").web_fetch_runtime;
 const web_search_runtime = @import("../../libfx/lib.zig").web_search_runtime;
 const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const ask_presentation = @import("../../ui/ask_presentation.zig");
 const url_opener = @import("../hosts/url_opener.zig");
 
@@ -3867,7 +3867,7 @@ fn pushWorkerEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             ctx.final_source.clearRetainingCapacity();
             if (finished.terminal_outcome == .completed) switch (finished.turn) {
                 .assistant => |turn| {
-                    const presentation = @import("../agent/runtime/assistant_stream.zig");
+                    const presentation = @import("../../libfx/lib.zig").assistant_stream;
                     const text = finished.presentation_text orelse turn.assistant;
                     const normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, text);
                     defer ctx.alloc.free(normalized);

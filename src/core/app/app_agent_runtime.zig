@@ -1,9 +1,9 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const profiles = @import("../profiles/profiles.zig");
-const agent_runtime = @import("../agent/agent_runtime.zig");
-const runtime_deps = @import("../agent/runtime/deps.zig");
-const agent_stream_provider = @import("../agent/stream_provider.zig");
+const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
+const runtime_deps = @import("../../libfx/lib.zig").agent_deps;
+const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
 const compaction_activity = @import("../output/compaction_activity.zig");
 const command_admission = @import("../../libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
@@ -14,8 +14,8 @@ const app_callbacks = @import("app_callbacks.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
-const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
-const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
+const runtime_lifecycle = @import("../../libfx/lib.zig").agent_lifecycle;
+const runtime_user_hooks = @import("../../libfx/lib.zig").user_hooks;
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const setting_change = @import("../config/setting_change.zig");
@@ -71,7 +71,7 @@ const skill_invocation = @import("../../libfx/lib.zig").skill_invocation;
 const web_fetch_runtime = @import("../../libfx/lib.zig").web_fetch_runtime;
 const web_search_runtime = @import("../../libfx/lib.zig").web_search_runtime;
 const types = @import("../shared/types.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const workspace_access = @import("../workspace/workspace_access.zig");
 const js_host_workspace = @import("../hosts/js_host_workspace.zig");
 
@@ -1471,7 +1471,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// `agent`'s session's cache warmer, when the profile keeps it on.
         /// Unit tests share the real provider bundles and never ping.
-        fn cacheWarmerFor(app: *App, agent: *AppAgent) ?*@import("../agent/runtime/cache_warmer.zig").Warmer {
+        fn cacheWarmerFor(app: *App, agent: *AppAgent) ?*@import("../../libfx/lib.zig").cache_warmer.Warmer {
             if (comptime @import("builtin").is_test or !@hasField(App, "cache_warming")) return null;
             if (!app.cache_warming) return null;
             return agent.session.cacheWarmer();

@@ -7,11 +7,11 @@
 //! the fx host move onto these names one area at a time.
 
 const std = @import("std");
-const worker_runtime = @import("../core/agent/worker_runtime.zig");
+pub const worker_runtime = @import("../core/agent/worker_runtime.zig");
 const agents = @import("../core/agents/agents.zig");
 const orchestrator = @import("../core/agent/runtime/orchestrator.zig");
 const turn_event = @import("../core/agent/runtime/turn_event.zig");
-const deps = @import("../core/agent/runtime/deps.zig");
+pub const agent_deps = @import("../core/agent/runtime/deps.zig");
 
 /// Runs a session's turns on its own worker thread.
 pub const Engine = worker_runtime.WorkerRuntime;
@@ -29,7 +29,7 @@ pub const Event = turn_event.TurnEvent;
 
 /// What a turn needs from its host: the model link, storage, permission
 /// answers and tool calls.
-pub const Socket = deps.AgentRuntimeDeps;
+pub const Socket = agent_deps.AgentRuntimeDeps;
 
 /// `expectSameSocket`, which tests two sockets alike.
 pub const socket = @import("socket.zig");
@@ -155,6 +155,21 @@ pub const permission_request = @import("../core/permissions/permission_request.z
 pub const permissions = @import("../core/permissions/permissions.zig");
 pub const review_record = @import("../core/permissions/review_record.zig");
 pub const session_permission_state = @import("../core/permissions/session_permission_state.zig");
+pub const agent_execution_memory = @import("../core/agent/runtime/execution_memory.zig");
+pub const agent_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
+pub const agent_tool_admission = @import("../core/agent/runtime/tool_admission.zig");
+pub const agent_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+pub const assistant_stream = @import("../core/agent/runtime/assistant_stream.zig");
+pub const cache_warmer = @import("../core/agent/runtime/cache_warmer.zig");
+pub const effort_anchor = @import("../core/agent/runtime/effort_anchor.zig");
+pub const prompt_context = @import("../core/agent/runtime/prompt_context.zig");
+pub const question_answer = @import("../core/agent/question_answer.zig");
+pub const request_recovery = @import("../core/agent/runtime/request_recovery.zig");
+pub const runtime_context = @import("../core/agent/runtime/runtime_context.zig");
+pub const tool_preparation = @import("../core/agent/tool_preparation.zig");
+pub const user_hooks = @import("../core/agent/runtime/user_hooks.zig");
+/// Test helpers for turns; only test code uses it.
+pub const agent_test_support = @import("../core/agent/runtime/tests/support.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());

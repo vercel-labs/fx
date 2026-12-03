@@ -1,17 +1,17 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
-const agent_runtime = @import("../agent/agent_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
+const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const question_answer = @import("../agent/question_answer.zig");
+const question_answer = @import("../../libfx/lib.zig").question_answer;
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
-const tool_admission = @import("../agent/runtime/tool_admission.zig");
-const tool_presentation = @import("../agent/runtime/tool_presentation.zig");
-const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
+const tool_admission = @import("../../libfx/lib.zig").agent_tool_admission;
+const tool_presentation = @import("../../libfx/lib.zig").agent_tool_presentation;
+const runtime_execution_memory = @import("../../libfx/lib.zig").agent_execution_memory;
 const debug_trace = @import("../shared/debug_trace.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -14065,7 +14065,7 @@ const TitleGenerationFakeApp = struct {
         self.alloc.free(self.workspace_root);
     }
 
-    pub fn agentStreamProvider(self: *TitleGenerationFakeApp) @import("../agent/stream_provider.zig").Provider {
+    pub fn agentStreamProvider(self: *TitleGenerationFakeApp) @import("../../libfx/lib.zig").stream_provider.Provider {
         return .{ .context = self, .stream_fn = titleStream };
     }
 
@@ -14073,7 +14073,7 @@ const TitleGenerationFakeApp = struct {
         return "test/title-model";
     }
 
-    fn titleStream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+    fn titleStream(raw: ?*anyopaque, _: Allocator, request: @import("../../libfx/lib.zig").stream_provider.ModelRequest) anyerror!@import("../../libfx/lib.zig").stream_provider.Result {
         const self: *TitleGenerationFakeApp = @ptrCast(@alignCast(raw.?));
         try std.testing.expectEqualStrings("test/title-model", request.model);
         try std.testing.expectEqual(@as(usize, 1), request.messages.len);

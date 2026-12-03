@@ -8,7 +8,7 @@ const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const terminal_ui_projection = @import("../terminal/ui_projection.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -4564,8 +4564,8 @@ const CoordinatorTestWorker = struct {
     pub fn snapshotSteeringPresentation(
         self: *const @This(),
         alloc: std.mem.Allocator,
-    ) !@import("../agent/worker_runtime.zig").SteeringPresentationSnapshot {
-        var snapshot: @import("../agent/worker_runtime.zig").SteeringPresentationSnapshot = .{};
+    ) !@import("../../libfx/lib.zig").worker_runtime.SteeringPresentationSnapshot {
+        var snapshot: @import("../../libfx/lib.zig").worker_runtime.SteeringPresentationSnapshot = .{};
         errdefer snapshot.deinit(alloc);
         if (self.steering_messages.len == 0) return snapshot;
         snapshot.messages = try alloc.alloc([]u8, self.steering_messages.len);
@@ -4588,7 +4588,7 @@ const CoordinatorTestWorker = struct {
         self: *@This(),
         _: u64,
         response: permission_request.OwnedPermissionResponse,
-    ) @import("../agent/worker_runtime.zig").PermissionSubmissionResult {
+    ) @import("../../libfx/lib.zig").worker_runtime.PermissionSubmissionResult {
         var owned = response;
         defer owned.deinit();
         self.submitted_permission = owned.decision;

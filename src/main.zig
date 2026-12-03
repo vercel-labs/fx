@@ -94,7 +94,7 @@ const provider_set = @import("core/gateway/provider_set.zig");
 const provider_catalog = @import("core/auth/provider_catalog.zig");
 const vercel_model_policy = @import("gateway/vercel_model_policy.zig");
 const model_catalog = @import("core/gateway/model_catalog.zig");
-const agent_stream_provider = @import("core/agent/stream_provider.zig");
+const agent_stream_provider = @import("libfx/lib.zig").stream_provider;
 const builtin_hooks = @import("builtins/hooks.zig");
 const builtin_mcp = @import("builtins/mcp.zig");
 const builtin_modes = @import("builtins/modes.zig");
@@ -134,7 +134,7 @@ const command_runner = @import("core/execution/command_runner.zig");
 const command_admission = @import("libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("core/permissions/auto_classifier.zig");
 const auto_classifier_context = @import("core/permissions/auto_classifier_context.zig");
-const agent_runtime = @import("core/agent/agent_runtime.zig");
+const agent_runtime = @import("libfx/lib.zig").agent_runtime;
 const assistant_presentation = @import("core/agent/assistant_presentation.zig");
 const auto_upgrade = @import("core/upgrade/auto_upgrade.zig");
 const update_target = @import("core/upgrade/update_target.zig");
@@ -163,7 +163,7 @@ const tool_mcp_runtime = @import("libfx/lib.zig").tool_mcp_runtime;
 const tool_runtime = @import("libfx/lib.zig").tool_runtime;
 const web_fetch_runtime = @import("libfx/lib.zig").web_fetch_runtime;
 const web_search_runtime = @import("libfx/lib.zig").web_search_runtime;
-const worker_runtime = @import("core/agent/worker_runtime.zig");
+const worker_runtime = @import("libfx/lib.zig").worker_runtime;
 const continuation = @import("libfx/continuation/continuation.zig");
 const question_prompt = @import("core/agent/question_prompt.zig");
 const wait_card = @import("core/agent/wait_card.zig");
@@ -6036,7 +6036,7 @@ test {
     // Every file with named tests, so a test build filtered by name still
     // compiles them (scripts/unit_test_shards.py).
     _ = @import("unit_test_files.zig");
-    _ = @import("core/agent/runtime/journal.zig");
+    _ = @import("libfx/lib.zig").journal;
     _ = @import("protocol/libfx/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
     _ = @import("hooks/hooks.zig");
@@ -6080,16 +6080,16 @@ test {
     _ = @import("protocol/spec/schemas.zig");
     _ = @import("core/mcp_host/model.zig");
     _ = @import("core/output/activity_status.zig");
-    _ = @import("core/agent/agent_runtime.zig");
-    _ = @import("core/agent/execution_memory.zig");
-    _ = @import("core/agent/runtime/assistant_stream.zig");
-    _ = @import("core/agent/runtime/execution_memory.zig");
-    _ = @import("core/agent/runtime/tool_admission.zig");
-    _ = @import("core/agent/tool_preparation.zig");
-    _ = @import("core/agent/runtime/prompt_context.zig");
-    _ = @import("core/agent/runtime/runtime_context.zig");
-    _ = @import("core/agent/runtime/effort_anchor.zig");
-    _ = @import("core/agent/runtime/user_hooks.zig");
+    _ = @import("libfx/lib.zig").agent_runtime;
+    _ = @import("libfx/lib.zig").execution_memory;
+    _ = @import("libfx/lib.zig").assistant_stream;
+    _ = @import("libfx/lib.zig").agent_execution_memory;
+    _ = @import("libfx/lib.zig").agent_tool_admission;
+    _ = @import("libfx/lib.zig").tool_preparation;
+    _ = @import("libfx/lib.zig").prompt_context;
+    _ = @import("libfx/lib.zig").runtime_context;
+    _ = @import("libfx/lib.zig").effort_anchor;
+    _ = @import("libfx/lib.zig").user_hooks;
     _ = @import("core/app/app_agent_runtime.zig");
     _ = @import("core/app/app_auth_runtime.zig");
     _ = auth_runtime;
@@ -6229,7 +6229,7 @@ test {
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/workspace_capture.zig");
     _ = @import("core/workspace/capture_store.zig");
-    _ = @import("core/agent/runtime/deps.zig");
+    _ = @import("libfx/lib.zig").agent_deps;
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/turn_capture.zig");
     _ = @import("core/shared/repo_path.zig");
@@ -6395,7 +6395,7 @@ test {
     _ = @import("ui/transcript/runtime.zig");
     _ = @import("ui/transcript/runtime_tests.zig");
     _ = @import("ui/transcript/painter.zig");
-    _ = @import("core/agent/worker_runtime.zig");
+    _ = @import("libfx/lib.zig").worker_runtime;
     _ = @import("gateway/client.zig");
     _ = @import("gateway/host_stream_provider.zig");
     _ = @import("core/shared/open_job.zig");
@@ -9678,7 +9678,7 @@ test "the footer indicator names the agent on screen and the key that opens the 
 
 test "an open_agent_list key that opens no list says why in the trace" {
     const alloc = std.testing.allocator;
-    const agent_test_support = @import("core/agent/runtime/tests/support.zig");
+    const agent_test_support = @import("libfx/lib.zig").agent_test_support;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");

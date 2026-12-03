@@ -3,10 +3,10 @@ const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const agent_runtime = @import("../agent/agent_runtime.zig");
+const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const libfx = @import("../../libfx/lib.zig");
 const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
-const agent_stream_provider = @import("../agent/stream_provider.zig");
+const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
 const command_admission = @import("../../libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -33,13 +33,13 @@ const command_output_content = @import("../../libfx/lib.zig").command_output_con
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
-const execution_memory = @import("../agent/execution_memory.zig");
+const execution_memory = @import("../../libfx/lib.zig").execution_memory;
 const io_mod = @import("../shared/io.zig");
 const session_runtime = @import("../session/session.zig");
 const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
 const subagent_model_contract = @import("../../libfx/lib.zig").subagent_model_contract;
 const types = @import("../shared/types.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
@@ -3936,7 +3936,7 @@ const TestChildAuthority = struct {
         _: []const u8,
         _: []const u8,
         _: @import("../../libfx/lib.zig").tool_dispatch.PermissionTargetKind,
-    ) anyerror!@import("../agent/runtime/deps.zig").ResolvedLiveToolAuthority {
+    ) anyerror!@import("../../libfx/lib.zig").agent_deps.ResolvedLiveToolAuthority {
         return error.TestUnexpectedResult;
     }
 };
