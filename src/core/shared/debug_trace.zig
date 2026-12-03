@@ -1045,7 +1045,7 @@ fn rotateIfTooLargeFile(zio: std.Io, file: std.Io.File, max_bytes: u64) void {
     file.setLength(zio, 0) catch {};
 }
 
-pub fn isEnabled() bool {
+fn isEnabled() bool {
     if (comptime !trace_compiled_in) return false;
     return enabled_atomic.load(.acquire);
 }
