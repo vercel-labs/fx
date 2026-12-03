@@ -390,11 +390,11 @@ test "the Gateway stream says which replies bind their reasoning in every form, 
     // `vercel_model_policy` "every Gateway id binds its reasoning exactly when
     // its provider compacts it" keeps the two answers equal for Gateway ids.
     try std.testing.expect(agent_stream_provider.binds_reasoning_fn == &vercel_model_policy.bindsReasoningAnyForm);
-    for ([_][]const u8{ "anthropic/claude-opus-5.1", "openai/gpt-6.1-sol", "google/gemini-3-pro", "anthropic/claude-sonnet-4.5", "xai/grok-4" }) |model| {
+    for ([_][]const u8{ "anthropic/claude-opus-5.5", "openai/gpt-6.1-sol", "google/gemini-3-flash", "anthropic/claude-sonnet-4.5", "xai/grok-4" }) |model| {
         try std.testing.expectEqual(agent_stream_provider.providerCompaction(model) != null, agent_stream_provider.bindsReasoning(model));
     }
-    try std.testing.expect(agent_stream_provider.bindsReasoning("anthropic/claude-opus-5.1"));
-    try std.testing.expect(!agent_stream_provider.bindsReasoning("google/gemini-3-pro"));
+    try std.testing.expect(agent_stream_provider.bindsReasoning("anthropic/claude-opus-5.5"));
+    try std.testing.expect(!agent_stream_provider.bindsReasoning("google/gemini-3-flash"));
     // A reply a custom connection or Codex wrote names its model its own way.
     for ([_][]const u8{ "claude-opus-4-6", "claude-opus-4-6@20260115", "gpt-6.1-sol" }) |model| {
         try std.testing.expect(agent_stream_provider.bindsReasoning(model));
@@ -3622,8 +3622,8 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
         \\  {"id":"anthropic/claude-opus-4.6","type":"language","released":30,"tags":["tool-use"]},
         \\  {"id":"anthropic/claude-opus-4.5","type":"language","released":20,"tags":["tool-use"]},
         \\  {"id":"anthropic/claude-sonnet-4.6","type":"language","released":60,"tags":["tool-use"]},
-        \\  {"id":"alibaba/qwen-3.7-max","type":"language","released":130,"tags":["tool-use"]},
-        \\  {"id":"alibaba/qwen-3.7-plus","type":"language","released":120,"tags":["tool-use"]},
+        \\  {"id":"alibaba/qwen3.7-max","type":"language","released":130,"tags":["tool-use"]},
+        \\  {"id":"alibaba/qwen3.7-plus","type":"language","released":120,"tags":["tool-use"]},
         \\  {"id":"openai/gpt-5.5","type":"language","released":90,"tags":["tool-use"]},
         \\  {"id":"openai/gpt-5.5-pro","type":"language","released":90,"tags":["tool-use"]},
         \\  {"id":"openai/gpt-5.4","type":"language","released":85,"tags":["tool-use"]},
@@ -3634,7 +3634,7 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
         \\  {"id":"openai/o3","type":"language","released":110,"tags":["tool-use"]},
         \\  {"id":"openai/gpt-oss-120b","type":"language","released":100,"tags":["tool-use"]},
         \\  {"id":"xai/grok-build-0.1","type":"language","released":95,"tags":["tool-use"]},
-        \\  {"id":"google/gemini-3.1-pro","type":"language","released":120,"tags":["tool-use"]},
+        \\  {"id":"google/gemini-3.1-pro-preview","type":"language","released":120,"tags":["tool-use"]},
         \\  {"id":"zai/glm-5.2","type":"language","released":100,"tags":["tool-use"]},
         \\  {"id":"zai/glm-5.2-fast","type":"language","released":100,"tags":["tool-use"]},
         \\  {"id":"zai/glm-5.1","type":"language","released":90,"tags":["tool-use"]},
@@ -3661,8 +3661,8 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
     for (expected_featured, 0..) |model, index| {
         try std.testing.expectEqualStrings(model, ids.items[index]);
     }
-    try std.testing.expectEqualStrings("alibaba/qwen-3.7-max", ids.items[expected_featured.len]);
-    try std.testing.expectEqualStrings("alibaba/qwen-3.7-plus", ids.items[expected_featured.len + 1]);
+    try std.testing.expectEqualStrings("alibaba/qwen3.7-max", ids.items[expected_featured.len]);
+    try std.testing.expectEqualStrings("alibaba/qwen3.7-plus", ids.items[expected_featured.len + 1]);
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.7", ids.items[expected_featured.len + 2]);
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", ids.items[expected_featured.len + 3]);
 
@@ -3672,8 +3672,8 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
         "anthropic/claude-opus-4.6",
         "anthropic/claude-opus-4.5",
         "anthropic/claude-sonnet-4.6",
-        "alibaba/qwen-3.7-max",
-        "alibaba/qwen-3.7-plus",
+        "alibaba/qwen3.7-max",
+        "alibaba/qwen3.7-plus",
         "openai/gpt-5.5",
         "openai/gpt-5.5-pro",
         "openai/gpt-5.4",
@@ -3684,7 +3684,7 @@ test "parsePickerModelIds keeps highlights on top and exposes the full catalog" 
         "openai/o3",
         "openai/gpt-oss-120b",
         "xai/grok-build-0.1",
-        "google/gemini-3.1-pro",
+        "google/gemini-3.1-pro-preview",
         "zai/glm-5.2",
         "zai/glm-5.2-fast",
         "zai/glm-5.1",

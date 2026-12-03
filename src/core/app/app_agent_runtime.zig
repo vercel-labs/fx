@@ -3985,7 +3985,7 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     // oldest, so with one turn it finds nothing to compact: only the repair
     // compacts it.
     var job = worker_runtime.ContextCompactionTask{
-        .model = try alloc.dupe(u8, "google/gemini-3-pro"),
+        .model = try alloc.dupe(u8, "google/gemini-3-flash"),
         .api_key = try alloc.dupe(u8, "api-key"),
         .credential_source = .ai_gateway_api_key,
         .history = try alloc.alloc(types.HistoryTurn, 2),
@@ -4088,7 +4088,7 @@ test "a manual compaction that finds nothing to compact settles an earlier pendi
     // One short turn: a compaction keeps the newest turns, so it finds
     // nothing to compact.
     var job = worker_runtime.ContextCompactionTask{
-        .model = try alloc.dupe(u8, "google/gemini-3-pro"),
+        .model = try alloc.dupe(u8, "google/gemini-3-flash"),
         .api_key = try alloc.dupe(u8, "api-key"),
         .credential_source = .ai_gateway_api_key,
         .history = try alloc.alloc(types.HistoryTurn, 1),

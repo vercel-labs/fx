@@ -99,25 +99,25 @@ test "host provider says which replies bind their reasoning and writes no compac
     var context: ProviderContext = undefined;
     const adapter = provider(&context);
     const binds = adapter.binds_reasoning_fn.?;
-    try std.testing.expect(binds("anthropic/claude-opus-5.1"));
+    try std.testing.expect(binds("anthropic/claude-opus-5.5"));
     try std.testing.expect(binds("openai/gpt-6.1-sol"));
-    try std.testing.expect(!binds("google/gemini-3-pro"));
+    try std.testing.expect(!binds("google/gemini-3-flash"));
     try std.testing.expect(!binds("anthropic/claude-sonnet-4.5"));
     // A reply another route wrote names its model its own way.
     try std.testing.expect(binds("claude-opus-4-6"));
     try std.testing.expect(binds("gpt-6.1-sol"));
     try std.testing.expect(!binds("gemini-4-hydrogen"));
     try std.testing.expect(adapter.provider_compaction_fn == null);
-    try std.testing.expect(adapter.providerCompaction("anthropic/claude-opus-5.1") == null);
+    try std.testing.expect(adapter.providerCompaction("anthropic/claude-opus-5.5") == null);
 }
 
 test "host provider takes effort updates for GPT-6 models only" {
     var context: ProviderContext = undefined;
     const adapter = provider(&context);
     try std.testing.expect(adapter.effortUpdates("openai/gpt-6.1-sol"));
-    try std.testing.expect(!adapter.effortUpdates("openai/gpt-5.6"));
-    try std.testing.expect(!adapter.effortUpdates("anthropic/claude-opus-5.1"));
-    try std.testing.expect(!adapter.effortUpdates("google/gemini-3-pro"));
+    try std.testing.expect(!adapter.effortUpdates("openai/gpt-5.6-sol"));
+    try std.testing.expect(!adapter.effortUpdates("anthropic/claude-opus-5.5"));
+    try std.testing.expect(!adapter.effortUpdates("google/gemini-3-flash"));
 }
 
 test "host provider selects replay without changing canonical input" {

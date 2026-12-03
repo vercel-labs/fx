@@ -742,7 +742,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-model-picker-dismissal-"));
       const gateway = startFakeGateway([], {
         models: [{
-          id: "xai/grok-build-1",
+          id: "xai/grok-build-0.1",
           type: "language",
           released: 1,
           tags: ["tool-use"],
@@ -771,27 +771,27 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendLiteral("/model");
         await session.sendKeys("Tab");
-        await session.waitForText("xai/grok-build-1", TIMEOUT);
+        await session.waitForText("xai/grok-build-0.1", TIMEOUT);
 
         await session.sendKeys("Escape");
         await session.waitForPane(
           (pane) =>
             composerContains(pane, "/model") &&
-            !pane.includes("xai/grok-build-1"),
+            !pane.includes("xai/grok-build-0.1"),
           TIMEOUT,
         );
         await session.sendLiteral("x");
         await session.waitForPane(
           (pane) =>
             composerContains(pane, "/model x") &&
-            !pane.includes("xai/grok-build-1"),
+            !pane.includes("xai/grok-build-0.1"),
           TIMEOUT,
         );
 
         await session.sendKeys("C-u");
         await session.sendLiteral("/model");
         await session.sendKeys("Tab");
-        await session.waitForText("xai/grok-build-1", TIMEOUT);
+        await session.waitForText("xai/grok-build-0.1", TIMEOUT);
 
         await session.sendKeys("C-u");
         await session.sendText("/quit");
@@ -1402,7 +1402,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-model-picker-skill-"));
       const gateway = startFakeGateway([], {
         models: [{
-          id: "xai/grok-build-1",
+          id: "xai/grok-build-0.1",
           type: "language",
           released: 1,
           tags: ["tool-use"],
@@ -1433,10 +1433,10 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendLiteral("/model");
         await session.sendKeys("Tab");
-        const pickerPane = await session.waitForText("xai/grok-build-1", TIMEOUT);
-        expect(pickerPane).toContain("xai/grok-build-1");
+        const pickerPane = await session.waitForText("xai/grok-build-0.1", TIMEOUT);
+        expect(pickerPane).toContain("xai/grok-build-0.1");
         await session.sendKeys("Enter");
-        await session.waitForText("* Switched to xai/grok-build-1", TIMEOUT);
+        await session.waitForText("* Switched to xai/grok-build-0.1", TIMEOUT);
         await session.waitForPane(
           (pane) =>
             hasEmptyComposer(pane) &&
@@ -1446,14 +1446,14 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(await session.capturePane()).not.toContain("saved to global settings");
 
         const stored = JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8"));
-        expect(stored.models.gateway).toBe("xai/grok-build-1");
+        expect(stored.models.gateway).toBe("xai/grok-build-0.1");
         expect(stored).not.toHaveProperty("effort");
         expect(stored.fast_mode).toBe(false);
         expect(stored.fast_mode_model_bound).toBe(true);
 
         const scrollback = await session.captureFullScrollbackEscapes();
-        expect(scrollback).toContain("grok-build-1");
-        expect(scrollback).toContain("* Switched to xai/grok-build-1");
+        expect(scrollback).toContain("grok-build-0.1");
+        expect(scrollback).toContain("* Switched to xai/grok-build-0.1");
         expect(gateway.requests).toHaveLength(0);
 
         await session.sendText("/quit");

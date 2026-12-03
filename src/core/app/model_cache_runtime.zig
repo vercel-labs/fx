@@ -2964,7 +2964,7 @@ test "model menu hides catalog display names and searches only ids when shows_di
     var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
     errdefer model_catalog.freeModelCatalog(alloc, &entries);
     try entries.append(alloc, .{
-        .id = try alloc.dupe(u8, "openai/gpt-6"),
+        .id = try alloc.dupe(u8, "openai/gpt-6-astra"),
         .name = try alloc.dupe(u8, "Astra Flagship"),
         .model_type = try alloc.dupe(u8, "language"),
     });
@@ -2975,7 +2975,7 @@ test "model menu hides catalog display names and searches only ids when shows_di
     try runtime.openMenu();
 
     try std.testing.expect(!runtime.menu.shows_display_names);
-    try std.testing.expectEqualStrings("openai/gpt-6", runtime.menu.itemAt(0).?.displayName(false));
+    try std.testing.expectEqualStrings("openai/gpt-6-astra", runtime.menu.itemAt(0).?.displayName(false));
 
     runtime.menu.setQuery("Flagship");
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.filteredItemCount());

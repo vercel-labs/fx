@@ -290,7 +290,7 @@ test "the next request disarms cache warming and saves the usage of its pings" {
 
 test "requests from other models and from subagents are not kept warm" {
     const alloc = std.testing.allocator;
-    inline for (.{ "openai/gpt-6.1", "subagent" }) |case| {
+    inline for (.{ "openai/gpt-6.1-sol", "subagent" }) |case| {
         const completions = [_]FakeCompletion{.{ .content = "ok" }};
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
