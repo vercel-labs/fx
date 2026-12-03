@@ -39,8 +39,8 @@
 # sockets-creds.cfg, sockets-creds-today.cfg and the own-credential configs run
 # the provider part (MCSocketsCreds.tla): the turn's requests, the cache
 # warmer's pings, and a refused credential. sockets-creds-today.cfg is the code
-# today: the cache warmer reads the credential store itself after a refused
-# ping, so HostProviderOnly must fail there.
+# before L17 PR 9 (history): the cache warmer read the credential store itself
+# after a refused ping, so HostProviderOnly must fail there.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal

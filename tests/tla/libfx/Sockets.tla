@@ -91,9 +91,11 @@
 \*     after the provider refuses a turn's credential, the engine asks the
 \*     host for a new one through Socket.refresh_gateway_credential
 \*   src/core/agent/runtime/cache_warmer.zig, adoptStoredCredential
-\*     after the provider refuses a ping's credential, the warmer reads the
-\*     credential store itself (auth_runtime.storedReplacement); that is the
-\*     direct read sockets-creds-today.cfg shows (WarmerReadsStore)
+\*     after the provider refuses a ping's credential, the warmer gets the
+\*     stored login through the host's reader (StoredCredentialReader),
+\*     which the host gives it when it creates the warmer; before that, the
+\*     warmer read the store itself, the direct read that
+\*     sockets-creds-today.cfg keeps as history (WarmerReadsStore)
 \* Modelling choices: the requests that the model part already has stand
 \* for the turn's requests; a ping comes only after one; the provider
 \* refuses one credential at a time. The provider part runs only when
@@ -162,7 +164,7 @@ LeasesOn == FALSE
 LeaseWrites == 0
 \* The provider part runs only when a config overrides CredsOn
 \* (MCSocketsCreds.tla). WarmerReadsStore is the cache warmer's direct read
-\* of the store, as the code does it today (sockets-creds-today.cfg).
+\* of the store, as the code did it before L17 PR 9 (sockets-creds-today.cfg).
 CredsOn == FALSE
 WarmerReadsStore == FALSE
 
