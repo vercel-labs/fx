@@ -174,7 +174,9 @@ pub fn base_command_token(command: []const u8) ?[]const u8 {
 
 /// Returns the command tail after peeling only safe analysis prefixes.
 pub fn analysis_command_tail(command: []const u8) []const u8 {
-    const original = command;
+    // What the tail is when the loop refuses a word: the command as written,
+    // or, past a line whose prefixes the loop peeled, the lines after it.
+    var original = command;
     var cursor = skip_whitespace(command, 0);
     var peeled = false;
 
@@ -182,16 +184,25 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
     // `CI=a;rm -rf /tmp/x`, leaves the cursor on it, so the tail starts
     // there, `;rm -rf /tmp/x`, and the analysis splits it at its operators.
     while (next_token(command, cursor)) |token| {
-        // A newline ends the command, so the words on the next line are no
-        // prefix of it: the tail starts there, and a word there that the
-        // loop would refuse cannot bring back the redirections of this line.
+        // A newline ends the command, so the next line starts a command of
+        // its own: the loop reads its prefixes from the start, and a word
+        // there that it refuses gives that line and the ones after it, not
+        // this line's redirections.
         if (peeled) {
             const at = skipArgumentBlanks(command, cursor);
-            if (at < command.len and command[at] == '\n') return command[at + 1 ..];
+            if (at < command.len and command[at] == '\n') {
+                original = command[at + 1 ..];
+                cursor = at + 1;
+                peeled = false;
+                continue;
+            }
         }
         if (is_env_assignment(token.text)) {
             if (!is_safe_env_assignment(token.text)) return original;
-            cursor = word_end(command, token.start) orelse return original;
+            const end = word_end(command, token.start) orelse return original;
+            // `CI=1<<EOF` opens a here-document, whose body is no command.
+            if (holdsHereDocument(command[token.start..end])) return original;
+            cursor = end;
             peeled = true;
             continue;
         }
@@ -199,7 +210,9 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
         if (is_safe_env_command(token.text)) {
             const env_arg = next_token(command, token.end) orelse return original;
             if (!is_env_assignment(env_arg.text) or !is_safe_env_assignment(env_arg.text)) return original;
-            cursor = word_end(command, env_arg.start) orelse return original;
+            const end = word_end(command, env_arg.start) orelse return original;
+            if (holdsHereDocument(command[env_arg.start..end])) return original;
+            cursor = end;
             peeled = true;
             continue;
         }
@@ -596,10 +609,41 @@ fn holdsHereDocument(word: []const u8) bool {
     return false;
 }
 
-/// Whether `command` opens a here-document outside quotes and
-/// substitutions, read as `holdsHereDocument` reads a word.
+/// Whether `command` opens a here-document outside quotes, substitutions,
+/// and comments. Quotes and substitutions are read as `word_end` reads
+/// them, and a `#` that starts a word starts a comment that runs to its
+/// newline, so `grep foo # <<bar` opens none, and the `'` of `# don't`
+/// hides no `<<` on the next line.
 pub fn opensHereDocument(command: []const u8) bool {
-    return holdsHereDocument(command);
+    var word_start = true;
+    var i: usize = 0;
+    while (i < command.len) {
+        const ch = command[i];
+        if (ch == '\\') {
+            // A line continuation joins the word around it.
+            if (!joinsLines(command, i)) word_start = false;
+            i += 2;
+            continue;
+        }
+        if (ch == '#' and word_start) {
+            i = std.mem.findScalarPos(u8, command, i, '\n') orelse return false;
+            continue;
+        }
+        if (ch == '<') {
+            const second = lex.skipLineContinuations(command, i + 1);
+            if (second < command.len and command[second] == '<') {
+                const third = lex.skipLineContinuations(command, second + 1);
+                if (third >= command.len or command[third] != '<') return true;
+                i = third + 1;
+                word_start = true;
+                continue;
+            }
+        }
+        const end = pieceEnd(command, i, .word, 0) orelse return false;
+        word_start = end == i + 1 and std.mem.findScalar(u8, word_start_delimiters, ch) != null;
+        i = end;
+    }
+    return false;
 }
 
 /// Whether `text`, with its line continuations taken out, is only digits.
@@ -1289,6 +1333,27 @@ test "nice and stdbuf read the arguments they get, and a redirection is none of 
     // A `>` in quotes or after a `\` is an argument, here the value of `-n`.
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n '>' rm -rf /tmp/x"));
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n \\> rm -rf /tmp/x"));
+}
+
+test "the tail reads the prefixes of the next line from its start" {
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=1\nnice rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n > out\nstdbuf -oL rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n > out\nnice -n > out2\nrm -rf /tmp/x"));
+    // A word the tail refuses on the next line keeps that line and the ones
+    // after it, not the redirection of the line before.
+    try std.testing.expectEqualStrings("MY_SECRET=1 rm -rf /tmp/x", analysis_command_tail("CI=1\nMY_SECRET=1 rm -rf /tmp/x"));
+    // An assignment that opens a here-document is not peeled.
+    const heredoc = "CI=1<<EOF\nrm -rf /tmp/x\nEOF";
+    try std.testing.expectEqualStrings(heredoc, analysis_command_tail(heredoc));
+}
+
+test "a here-document opens outside comments, quotes, and substitutions" {
+    try std.testing.expect(opensHereDocument("cat <<EOF\nhi\nEOF"));
+    try std.testing.expect(opensHereDocument("# don't\ncat <<grep\nhello\ngrep"));
+    try std.testing.expect(opensHereDocument("a#b <<EOF\nx\nEOF"));
+    try std.testing.expect(!opensHereDocument("grep foo # <<bar"));
+    try std.testing.expect(!opensHereDocument("echo '<<x' \"<<y\" $(( 1 << 2 ))"));
+    try std.testing.expect(!opensHereDocument("cat <<< word"));
 }
 
 test "the tail starts on the next line when a wrapper's arguments end at a newline" {
