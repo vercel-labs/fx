@@ -1009,9 +1009,207 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await s.capturePane()).not.toContain("not a dark theme");
 
       await s.sendText("/theme nope");
-      await s.waitForText("no theme named nope; choose geist, breadbin, dotmatrix, or beige", 5_000);
+      await s.waitForText("no theme named nope; choose off, fx, light, dark, geist, breadbin, dotmatrix, or beige", 5_000);
+
+      // off redraws everything, earlier text included, in the terminal's own
+      // colors: no 256-color or truecolor escape is left.
+      await s.sendText("/theme OFF");
+      await s.waitForText("theme: off", 5_000);
+      await s.waitForPane((current) => current.includes("theme: off"), 5_000);
+      const offEscapes = await s.capturePaneEscapes();
+      expect(offEscapes).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+      expect(offEscapes).toContain("\x1b[90m");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("off");
+
+      await s.sendText("/theme fx");
+      await s.waitForText("theme: fx", 5_000);
+      // fx's own dark hint color is back.
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;5;255m");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("fx");
 
       expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme lists the person's theme files next to the ones fx ships, finds a file added while fx runs, and says why a broken one can't be used",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-catalog-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const themesDir = join(home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      writeFileSync(join(themesDir, "cursor-dark.json"), JSON.stringify({ type: "dark", colors: { hint: "#E0A040" } }));
+      writeFileSync(join(themesDir, "cursor-light.json"), JSON.stringify({ type: "light", colors: { hint: "#204060" } }));
+      writeFileSync(join(themesDir, "half.json"), '{ "type": "dark", "colors": ');
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-catalog-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 40,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+
+      // Nine themes in a six-row list: five show, and the last row says how
+      // many follow, so the person's files are never hidden without a word.
+      await s.sendLiteralText("/theme ");
+      await s.waitForText("↓ 4 more", 5_000);
+      await clearRenameComposer(s);
+
+      await s.sendLiteralText("/theme cur");
+      let menu = await s.waitForText("your file, light", 5_000);
+      expect(menu).toContain("cursor-dark");
+      expect(menu).toContain("your file, dark");
+      await clearRenameComposer(s);
+      await s.sendLiteralText("/theme ha");
+      menu = await s.waitForText("your file is not valid JSON", 5_000);
+      expect(menu).toContain("half");
+      await clearRenameComposer(s);
+
+      // A file added while fx runs shows the next time /theme is typed.
+      writeFileSync(join(themesDir, "added-later.json"), JSON.stringify({ type: "dark", colors: { hint: "#40E0A0" } }));
+      await s.sendLiteralText("/theme add");
+      await s.waitForText("added-later", 5_000);
+      await clearRenameComposer(s);
+
+      // A broken file says why, and the theme and the setting stay.
+      await s.sendText("/theme half");
+      const flat = (pane: string) => pane.replace(/\s+/g, " ");
+      await s.waitForPane((pane) => flat(pane).includes("~/.fx/themes/half.json is not valid JSON, so fx keeps fx · fix the file, or pick another with /theme"), 5_000);
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBeUndefined();
+
+      await s.sendText("/theme cursor-dark");
+      await s.waitForText("theme: cursor-dark", 5_000);
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;2;224;160;64m");
+      await s.sendLiteralText("/theme cursor-d");
+      await s.waitForText("your file, dark · current", 5_000);
+      await clearRenameComposer(s);
+
+      await s.sendText("/theme");
+      await s.waitForPane((pane) => flat(pane).includes("theme: cursor-dark · choose off, fx, light, dark, geist, breadbin, dotmatrix, beige, added-later, cursor-dark, or cursor-light"), 5_000);
+
+      expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme with 200 theme files echoes typing at once and lists them all once the scan lands",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-many-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const themesDir = join(home, ".fx", "themes");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      // VS Code themes of about 40 KB each, so the scan has real parsing to do.
+      const tokenColors = Array.from({ length: 300 }, (_, i) => ({
+        scope: [`source.example.scope-${i}`, `meta.example.part-${i}`],
+        settings: { foreground: "#A0B0C0", fontStyle: i % 2 ? "bold" : "" },
+      }));
+      for (let i = 0; i < 200; i++) {
+        const name = `theme-${String(i).padStart(3, "0")}`;
+        writeFileSync(join(themesDir, `${name}.json`), JSON.stringify({ name, type: "dark", colors: { "editor.foreground": "#C0C0C0" }, tokenColors }));
+      }
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-many-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+
+      const typed = Date.now();
+      await s.sendLiteralText("/theme theme-199");
+      await s.waitForPane((pane) => composerContains(pane, "/theme theme-199"), 2_000);
+      expect(Date.now() - typed).toBeLessThan(2_000);
+      // The one match is the last file the scan finds.
+      await s.waitForPane((pane) => pane.includes("your file, dark"), 10_000);
+      const scanned = Date.now() - typed;
+      await clearRenameComposer(s);
+      await s.sendLiteralText("/theme theme-000");
+      await s.waitForText("your file, dark", 5_000);
+      console.log(`theme scan of 200 files listed in ${scanned} ms`);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme says NO_COLOR hides every theme's colors, and saves the choice for later",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-no-color-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-no-color-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: "1",
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendText("/theme geist");
+      await s.waitForText("NO_COLOR is set, so fx shows no colors until it is unset", 5_000);
+      expect(await s.capturePaneEscapes()).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("geist");
+      await s.sendText("/theme");
+      await s.waitForPane((pane) => pane.replace(/\s+/g, "").includes("·NO_COLORisset,sofxshowsnocolors"), 5_000);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TEST_TIMEOUT,

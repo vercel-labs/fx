@@ -55,6 +55,7 @@ const resume_projection = @import("../../ui/transcript/resume_projection.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const user_message_card = @import("../../ui/assistant/user_message_card.zig");
 
@@ -527,30 +528,37 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Applies a `theme` setting value now, as `/theme` does: `light` or
-        /// `dark` pins fx's own theme, a name loads that theme for the
-        /// terminal's mode, and null follows the terminal. Returns whether a
-        /// named theme took effect; false for a name means it does not fit the
-        /// terminal's mode, so fx shows its own theme, as it would at startup.
+        /// `dark` pins fx's own theme, `off` pins the terminal's own colors,
+        /// a name loads that theme for the terminal's mode, and `fx` or null
+        /// follows the terminal. Returns whether a named theme took effect;
+        /// false for a name means it does not fit the terminal's mode, so fx
+        /// shows its own theme, as it would at startup.
         pub fn applyThemeSetting(app: *App, value: ?[]const u8) !bool {
             const rgb = ui_render.activeTerminalBackground();
             const was_pinned = shared_theme.variantPinned();
-            const choice = if (value) |text| shared_theme.classifyValue(text) else null;
-            if (choice) |selected| switch (selected) {
-                .pin_light, .pin_dark => {
-                    shared_theme.setSource(null, true);
-                    _ = try redrawInTheme(app, selected == .pin_light, rgb);
+            switch (if (value) |text| themes.parseValue(text) orelse .fx else .fx) {
+                inline .light, .dark => |_, tag| {
+                    shared_theme.setSource(null, if (tag == .light) .light else .dark);
+                    _ = try redrawInTheme(app, tag == .light, rgb);
                     return false;
                 },
-                .custom => |name| {
-                    shared_theme.setSource(name, false);
+                .off => {
+                    shared_theme.setSource(null, .off);
+                    _ = try redrawInTheme(app, terminalLight(), rgb);
+                    return false;
+                },
+                .named => |name| {
+                    shared_theme.setSource(name, .none);
                     if (was_pinned) watchTerminalMode(app);
                     return redrawInTheme(app, terminalLight(), rgb);
                 },
-            };
-            shared_theme.setSource(null, false);
-            if (was_pinned) watchTerminalMode(app);
-            _ = try redrawInTheme(app, terminalLight(), rgb);
-            return false;
+                .fx => {
+                    shared_theme.setSource(null, .none);
+                    if (was_pinned) watchTerminalMode(app);
+                    _ = try redrawInTheme(app, terminalLight(), rgb);
+                    return false;
+                },
+            }
         }
 
         /// The terminal's mode for resolving a theme: the last detected one,
@@ -580,11 +588,10 @@ pub fn Runtime(comptime App: type) type {
             // escapes into the new theme's, custom pairs included.
             const prior_theme = shared_theme.current();
             var resolved_target: ?shared_theme.Theme = null;
-            // A light/dark pin, such as `/theme dark`, shows fx's own theme
+            // The recorded source is the choice: startup records FX_THEME's,
+            // and `/theme` replaces it, so `/theme fx` shows fx's own theme
             // even when FX_THEME names one.
-            const configured = shared_theme.sourceName() orelse
-                if (shared_theme.variantPinned()) null else ui_render.explicitThemeName();
-            if (configured) |name| {
+            if (shared_theme.sourceName()) |name| {
                 // Custom themes re-resolve on live flips: sibling swap or
                 // builtin fallback, same rule as startup, keeping the mod pin
                 // taken at startup so mid-session updates never mix versions.
@@ -597,17 +604,20 @@ pub fn Runtime(comptime App: type) type {
                 const theme_alloc = if (keeps_themes) scratch.allocator() else app.alloc;
                 const options: shared_theme.ParseOptions = .{ .truecolor = ui_render.truecolorIsEnabled() };
                 const resolved = (if (comptime @hasField(App, "theme_source"))
-                    app.theme_source.resolveNamedFor(app.alloc, theme_alloc, name, light, options)
+                    app.theme_source.resolve(app.alloc, theme_alloc, name, light, options)
                 else
-                    shared_theme.resolveNamed(theme_alloc, name, light, options)) catch |err| blk: {
+                    themes.resolveNamed(theme_alloc, name, light, options)) catch |err| blk: {
                     debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
-                if (resolved) |theme| {
+                if (if (resolved) |result| result.loaded() else null) |theme| {
                     resolved_target = if (keeps_themes) try app.applied_themes.keep(app.alloc, theme) else theme;
                 }
             }
-            const target = resolved_target orelse shared_theme.builtin(light);
+            const target = resolved_target orelse if (shared_theme.sourcePin() == .off)
+                shared_theme.off(light)
+            else
+                shared_theme.builtin(light);
             const prior_rgb = ui_render.activeTerminalBackground();
 
             // Sent messages draw from the active styles, so the new theme goes

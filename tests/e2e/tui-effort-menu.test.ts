@@ -1022,6 +1022,31 @@ test.skipIf(!tmuxAvailable())("/settings selects the level the model runs at for
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
 }, TIMEOUT);
 
+test.skipIf(!tmuxAvailable())("a typed /model <id> <effort> saves the typed level even when it is the level the saved effort runs at", async () => {
+  // acme/narrow lists low and high; acme/quick also offers Fast mode.
+  const narrow = { ...catalog[0]!, id: "acme/narrow", released: 150, reasoning_options: [{ type: "effort", values: ["low", "high"] }] };
+  const quick = { ...narrow, id: "acme/quick", released: 140, tags: ["reasoning", "tool-use", "fast"], pricing: { fast: { input: "0.1", output: "0.2" } } };
+  for (const typed of [{ line: "/model acme/narrow high", fast: undefined }, { line: "/model acme/quick high fast", fast: true }]) {
+    const current = await launch({ settings: { effort: "xhigh" }, catalog: [...catalog, narrow, quick] });
+    const { session } = current;
+    await session.waitForPane((pane) => /^auto · thinker · xhigh/m.test(pane), 5_000);
+    await session.sendLiteral(typed.line);
+    await session.waitForText(typed.line, 5_000);
+    await session.sendKeys("Enter");
+    const deadline = Date.now() + 5_000;
+    while (savedEffort(current) === "xhigh" && Date.now() < deadline) await Bun.sleep(25);
+    // The person named high, so high is saved, not the older xhigh.
+    expect(savedEffort(current), typed.line).toBe("high");
+    if (typed.fast) {
+      const stored = JSON.parse(readFileSync(join(current.home, ".fx", "settings.json"), "utf8")) as { fast_mode?: boolean };
+      expect(stored.fast_mode, typed.line).toBe(true);
+    }
+    expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+    await quit(current);
+    shell = null;
+  }
+}, TIMEOUT * 2);
+
 test.skipIf(!tmuxAvailable())("picking a model with /model starts its effort step on the level it runs at, and Enter keeps the saved effort", async () => {
   // acme/narrow lists only low and high, so the saved xhigh runs at high.
   const narrow = { ...catalog[0]!, id: "acme/narrow", released: 150, reasoning_options: [{ type: "effort", values: ["low", "high"] }] };

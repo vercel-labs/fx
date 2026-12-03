@@ -5731,13 +5731,18 @@ const fuzz_preview_pieces = [_][]const u8{
     "\x1b]8;;https://example.test\x1b\\", "\x07",  "\xc2\x9b", "\xff",
 };
 
+/// The document a `fuzzProvisionalPreviews` input names: the number of pieces, then each piece's index.
+fn readPreviewSource(alloc: Allocator, smith: *std.testing.Smith, source: *std.ArrayList(u8)) !void {
+    for (0..smith.valueRangeAtMost(u8, 0, 48)) |_| {
+        try source.appendSlice(alloc, fuzz_preview_pieces[smith.index(fuzz_preview_pieces.len)]);
+    }
+}
+
 fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(alloc);
-    for (0..smith.valueRangeAtMost(u8, 0, 48)) |_| {
-        try source.appendSlice(alloc, fuzz_preview_pieces[smith.index(fuzz_preview_pieces.len)]);
-    }
+    try readPreviewSource(alloc, smith, &source);
     var tally = PreviewTally{};
     var whole = try runPreviewDocument(alloc, source.items, .whole, .none, &tally);
     defer deinitEvents(alloc, &whole);
@@ -5769,15 +5774,75 @@ test "an empty fuzz document previews as nothing and matches its commit" {
     try fuzzProvisionalPreviews({}, &smith);
 }
 
+/// A saved input as `fuzzProvisionalPreviews` reads it, each value as 8 little-endian bytes: the number of
+/// pieces, each piece's index in `fuzz_preview_pieces`, the length of each split (the last one takes the rest),
+/// and the cut. `source` is the document it names.
+const PreviewSeed = struct { source: []const u8, input: []const u8 };
+
+fn previewSeed(comptime pieces: []const []const u8, comptime splits: []const u16, comptime cut: u32) PreviewSeed {
+    return comptime encoded: {
+        @setEvalBranchQuota(10_000);
+        if (pieces.len > 48) @compileError("a fuzz document has at most 48 pieces");
+        var source: []const u8 = "";
+        var values: []const u64 = &.{pieces.len};
+        for (pieces) |piece| {
+            const at = for (fuzz_preview_pieces, 0..) |known, i| {
+                if (std.mem.eql(u8, known, piece)) break i;
+            } else @compileError("not a fuzz preview piece: " ++ piece);
+            values = values ++ [_]u64{at};
+            source = source ++ piece;
+        }
+        var start: usize = 0;
+        for (splits) |len| {
+            if (len == 0 or len > source.len - start) @compileError("a split takes 1 byte up to the rest");
+            values = values ++ [_]u64{len};
+            start += len;
+        }
+        if (start < source.len) values = values ++ [_]u64{source.len - start};
+        if (cut > source.len) @compileError("the cut falls inside the document");
+        values = values ++ [_]u64{cut};
+        var bytes: [values.len * 8]u8 = undefined;
+        for (values, 0..) |value, i| std.mem.writeInt(u64, bytes[i * 8 ..][0..8], value, .little);
+        const input = bytes;
+        const text = source[0..source.len].*;
+        break :encoded .{ .source = &text, .input = &input };
+    };
+}
+
+const preview_seeds = [_]PreviewSeed{
+    // Bold split inside its marks, then a table cut inside its delimiter row.
+    previewSeed(&.{ "**", "word", "**", "\n", "| a |\n", "| --- |\n", "| a |\n" }, &.{ 1, 6, 5, 4 }, 18),
+    // The same, cut where its delimiter row starts, while the header row is held.
+    previewSeed(&.{ "**", "word", "**", "\n", "| a |\n", "| --- |\n", "| a |\n" }, &.{ 1, 6, 5, 4 }, 15),
+    // A code fence split inside its opening marks and cut inside its closing marks.
+    previewSeed(&.{ "```\n", "word", "\n", "```\n" }, &.{ 2, 5 }, 11),
+    // A letter split between its bytes, then a footnote cut inside its mark.
+    previewSeed(&.{ "word", "\u{e9}", " ", "[^a]", "\n", "\n", "[^a]: ", "word" }, &.{5}, 9),
+    // A link escape split inside, bytes that are not text, then a quote; cut inside a C1 control.
+    previewSeed(&.{ "\x1b]8;;https://example.test\x1b\\", "word", "\x07", "\xc2\x9b", "\xff", "\n", "> ", "word" }, &.{3}, 33),
+};
+
+const preview_seed_inputs = inputs: {
+    var out: [preview_seeds.len][]const u8 = undefined;
+    for (preview_seeds, &out) |seed, *input| input.* = seed.input;
+    break :inputs out;
+};
+
 test "provisional previews keep committed output for fuzzed splits" {
     try std.testing.fuzz({}, fuzzProvisionalPreviews, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "**bold\n| a | b |\n",
-            "```sh\nls\n",
-            "Cafe\xcc\x81 [^a]",
-        })),
+        .corpus = &([_][]const u8{""} ++ preview_seed_inputs ++ @import("fuzz_corpus").provisional_previews.*),
     });
+}
+
+test "each provisional_previews seed replays as the document written for it" {
+    const alloc = std.testing.allocator;
+    for (preview_seeds) |seed| {
+        var smith: std.testing.Smith = .{ .in = seed.input };
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(alloc);
+        try readPreviewSource(alloc, &smith, &source);
+        try std.testing.expectEqualStrings(seed.source, source.items);
+    }
 }
 
 const OpenCase = struct {

@@ -32,6 +32,7 @@ const question_ui = @import("question_ui.zig");
 const wait_card_ui = @import("wait_card_ui.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
+const list_window = @import("../../core/shared/list_window.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -907,8 +908,11 @@ pub fn composeFooterFrame(
                     }
                 } else {
                     const selected = input.picker_selection_index % count;
-                    const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, count, selected, input.picker_rows);
-                    const window = picker_presentation.edgeScrollPickerWindowFromStart(count, window_start, input.picker_rows);
+                    // An overflowing list gives its last row to `↓ N more`,
+                    // as navigation counts it (`slashCompletionVisibleRows`).
+                    const item_rows = list_window.visibleRowsWithMore(count, input.picker_rows);
+                    const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, count, selected, item_rows);
+                    const window = picker_presentation.edgeScrollPickerWindowFromStart(count, window_start, item_rows);
                     const command_width = picker_presentation.mixedSlashCompletionCommandColumnWidth(ctx.slash_registry, slash_prefix, ctx.skills_menu.items, window);
                     var row = rows.picker_start;
                     var match_idx = window.start;
@@ -916,6 +920,10 @@ pub fn composeFooterFrame(
                         var slash_row = try picker_presentation.composeMixedSlashCompletionOptionRow(alloc, ctx.slash_registry, slash_prefix, ctx.skills_menu.items, match_idx, match_idx == selected, input.picker_start_col, command_width, shell.layout.cols);
                         try pushFooterBandRow(alloc, &frame, plan, row, &slash_row);
                         row += 1;
+                    }
+                    if (item_rows < input.picker_rows) {
+                        var more_row = try picker_presentation.composeListMoreRow(alloc, input.picker_start_col, count - window.end, shell.layout.cols);
+                        try pushFooterBandRow(alloc, &frame, plan, row, &more_row);
                     }
                 }
             }

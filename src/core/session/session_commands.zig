@@ -1287,6 +1287,9 @@ pub fn Commands(comptime App: type) type {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
+            // Before a hook check can hold the choice: the newer choice wins
+            // even while the check runs.
+            dropHeldModelQueryFor(app, target);
             // Submitting the choice ends the picker: it lets go of its agent
             // and gives back the draft it borrowed the composer for. The pick
             // now owns its target, and a hook check that holds it carries the
@@ -1573,6 +1576,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool) !void {
+            dropHeldModelQueryFor(app, agent);
             try startModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = resolved,
@@ -1664,10 +1668,17 @@ pub fn Commands(comptime App: type) type {
         /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
         /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
         /// now; a change that a hook holds reads them again when it finishes.
+        /// Drops the `/model <name>` still waiting for the catalog when a model
+        /// choice starts for the agent on screen, which typed it: the newer
+        /// choice wins. A choice for another agent, such as a subagent's from
+        /// its wait card, leaves it. A held name being applied is taken first.
+        fn dropHeldModelQueryFor(app: *App, target: *AppAgent) void {
+            if (comptime !@hasDecl(App, "dropHeldModelQuery")) return;
+            if (target != agents.screenAgentOf(app)) return;
+            app.dropHeldModelQuery("model_chosen");
+        }
+
         fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
-            // A `/model <name>` still waiting for the catalog is older than
-            // this choice, which wins. A held name being applied is taken first.
-            if (comptime @hasDecl(App, "dropHeldModelQuery")) app.dropHeldModelQuery("model_chosen");
             if (comptime !@hasField(App, "hook_gate")) return applyModelChange(app, agent, change, picked);
             if (std.mem.eql(u8, change.from, change.to)) return applyModelChange(app, agent, change, picked);
             const lifecycle = app_agent_runtime.Runtime(App).lifecycleContext(app, agent);
@@ -4487,6 +4498,31 @@ test "session_commands startsWithWord matches word boundary" {
     try std.testing.expect(!startsWithWord("ad", "add"));
     try std.testing.expect(startsWithWord("add", "add"));
     try std.testing.expect(startsWithWord("Add bash", "add"));
+}
+
+/// Just what dropping a waiting `/model <name>` reads: the agent on screen.
+const HeldQueryFakeApp = struct {
+    main_agent: agents.Agent = .{},
+    drops: usize = 0,
+
+    pub fn agent(self: *HeldQueryFakeApp) *agents.Agent {
+        return &self.main_agent;
+    }
+
+    pub fn dropHeldModelQuery(self: *HeldQueryFakeApp, reason: []const u8) void {
+        std.debug.assert(std.mem.eql(u8, reason, "model_chosen"));
+        self.drops += 1;
+    }
+};
+
+test "a model choice drops the waiting /model <name> only for the agent on screen" {
+    var app = HeldQueryFakeApp{};
+    var child: agents.Agent = .{};
+    // A subagent's pick from its wait card leaves the screen's waiting name.
+    Commands(HeldQueryFakeApp).dropHeldModelQueryFor(&app, &child);
+    try std.testing.expectEqual(@as(usize, 0), app.drops);
+    Commands(HeldQueryFakeApp).dropHeldModelQueryFor(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.drops);
 }
 
 /// Just what the picker's target needs: the screen's agent and the agent a

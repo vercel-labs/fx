@@ -179,7 +179,7 @@ const OpenRegularError = error{ FileNotFound, NotRegular, Changed, Unreadable };
 /// a file swapped in between is refused, not read. The caller closes the file.
 fn openRegular(file_path: []const u8) OpenRegularError!OpenedRegular {
     const io = io_mod.getIo();
-    const before = std.Io.Dir.cwd().statFile(io, file_path, .{}) catch |err| switch (err) {
+    const before = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return error.FileNotFound,
         else => return error.Unreadable,
     };
@@ -2175,4 +2175,48 @@ test "fx's own agent may not give trust" {
     try std.testing.expect(!refusedForAgent(null));
     try std.testing.expect(!refusedForAgent("codex"));
     try std.testing.expect(!refusedForAgent(""));
+}
+
+test "trust load fails closed when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    // Missing parent -> empty store.
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "hooks-trust.json" });
+    defer alloc.free(missing_path);
+    {
+        var store = try load(alloc, missing_path);
+        defer store.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), store.entries.items.len);
+    }
+
+    // Present regular trust file -> loads saved entry.
+    try tmp.dir.createDirPath(io, "present");
+    const present_path = try std.Io.Dir.path.join(alloc, &.{ root, "present", "hooks-trust.json" });
+    defer alloc.free(present_path);
+    {
+        var saved = Store{};
+        defer saved.deinit(alloc);
+        try saved.add(alloc, @splat(0x77), "saved");
+        try save(alloc, present_path, &saved);
+
+        var loaded = try load(alloc, present_path);
+        defer loaded.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), loaded.entries.items.len);
+    }
+
+    // Regular file in place of parent or higher ancestor -> fail closed.
+    var blocker = try tmp.dir.createFile(io, "blocker", .{});
+    blocker.close(io);
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "hooks-trust.json" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.TrustFileUnreadable, load(alloc, parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "hooks-trust.json" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.TrustFileUnreadable, load(alloc, ancestor_blocked));
 }

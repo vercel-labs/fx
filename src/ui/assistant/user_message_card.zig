@@ -52,6 +52,8 @@ const CardStyles = struct {
     /// Whether the fill sets a text color of its own, as a guessed fill does.
     /// Text that leaves the fill must then take the terminal's color back.
     fill_sets_foreground: bool = false,
+    /// The theme uses only the terminal's own colors, so it draws no fill.
+    palette_only: bool = false,
     /// Changes with every change to these styles, so a cache of drawn
     /// cards can tell that they are stale.
     generation: u32 = 0,
@@ -91,6 +93,7 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?Rgb, truecolor: bool)
     // Only a guessed fill sets a text color; the others leave the text as
     // the terminal draws it.
     styles.fill_sets_foreground = terminal_bg == null;
+    styles.palette_only = theme.palette_only;
     styles_mutex.lockUncancelable(io_mod.getIo());
     defer styles_mutex.unlock(io_mod.getIo());
     const filled = active_styles.filled;
@@ -127,7 +130,7 @@ fn currentStyles() CardStyles {
     styles_mutex.lockUncancelable(io_mod.getIo());
     defer styles_mutex.unlock(io_mod.getIo());
     var styles = active_styles;
-    if (!vt_emulator.colors_enabled) styles.filled = false;
+    if (!vt_emulator.colors_enabled or styles.palette_only) styles.filled = false;
     return styles;
 }
 
