@@ -137,6 +137,7 @@ const Context = struct {
             .session_id = self.turn.child_id,
             .subagent_id = self.subagent_id,
         };
+        result.agent_trace = .{ .kind = .subagent, .parent_session_id = self.admission.parent_id };
         return result;
     }
 };
