@@ -366,7 +366,9 @@ fn resolveFromDir(
     terminal_light: bool,
     options: shared_theme.ParseOptions,
 ) LoadError!Resolved {
-    switch (try readThemeFile(alloc, dir_path, name, options)) {
+    // A mod's file is read only as itself: a link could reach outside the mod.
+    const links: io_mod.FinalSymlinkPolicy = if (mod_name == null) .follow else .no_follow;
+    switch (try readThemeFile(alloc, dir_path, name, options, links)) {
         // Removed since the folder was read.
         .absent => return .missing,
         .broken => |problem| {
@@ -377,7 +379,7 @@ fn resolveFromDir(
     }
     if (siblingName(alloc, name, terminal_light) catch null) |sibling| {
         defer alloc.free(sibling);
-        switch (try readThemeFile(alloc, dir_path, sibling, options)) {
+        switch (try readThemeFile(alloc, dir_path, sibling, options, links)) {
             .absent => {},
             .broken => |problem| {
                 debug_trace.logf("theme", "theme_sibling_load_failed name={s} problem={s}", .{ sibling, @tagName(problem) });
@@ -480,10 +482,11 @@ pub const Inspection = union(enum) {
 };
 
 /// Reads and checks `<name>.json` in `dir_path`, keeping nothing of it.
-pub fn inspectFile(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8) error{OutOfMemory}!Inspection {
+/// `links` is `.no_follow` for a mod's folder, as the loader reads it.
+pub fn inspectFile(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, links: io_mod.FinalSymlinkPolicy) error{OutOfMemory}!Inspection {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
-    const read = readThemeFile(scratch.allocator(), dir_path, name, .{}) catch |err| switch (err) {
+    const read = readThemeFile(scratch.allocator(), dir_path, name, .{}, links) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .broken = .not_a_theme },
     };
@@ -500,16 +503,17 @@ const FileRead = union(enum) {
     broken: Problem,
 };
 
-/// Reads `<name>.json` in `dir_path`, following a link, as a person who
-/// keeps theme files in another folder expects.
-fn readThemeFile(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8, options: shared_theme.ParseOptions) LoadError!FileRead {
+/// Reads `<name>.json` in `dir_path`. With `links` at `.follow`, a link is
+/// read through, as a person who keeps theme files in another folder
+/// expects; a mod's files are read only as themselves.
+fn readThemeFile(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8, options: shared_theme.ParseOptions, links: io_mod.FinalSymlinkPolicy) LoadError!FileRead {
     if (!validThemeName(name)) return .absent;
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch return .absent;
     defer dir.close(io_mod.getIo());
 
     const file_name = try alloc.print("{s}.json", .{name});
     defer alloc.free(file_name);
-    var file = io_mod.openExistingReadOnlyRegularFile(dir, file_name, .follow) catch |err| return switch (err) {
+    var file = io_mod.openExistingReadOnlyRegularFile(dir, file_name, links) catch |err| return switch (err) {
         error.FileNotFound, error.NotDir => if (dir.statFile(io_mod.getIo(), file_name, .{ .follow_symlinks = false })) |_|
             .{ .broken = .dangling_link }
         else |_|
@@ -786,6 +790,27 @@ test "a theme file that does not load says why, and never falls through to a the
     defer src.deinit(arena);
     try std.testing.expect(try src.resolveIn(arena, arena, user_dir, null, "nowhere", false, .{}) == .missing);
     try std.testing.expect(try src.resolveIn(arena, arena, user_dir, null, "../kept", false, .{}) == .missing);
+}
+
+test "a mod's theme file that links elsewhere does not load, while the person's own link does" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.createDirPath(io, "folder");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/real.json", .data = "{\"type\":\"dark\"}" });
+    try tmp.dir.symLink(io, "../outside/real.json", "folder/linked.json", .{});
+    const folder = try io_mod.dirRealpathAlloc(arena, tmp.dir, "folder");
+    try std.testing.expect((try resolveFromDir(arena, folder, "linked", null, false, .{})).loaded() != null);
+    const from_mod = try resolveFromDir(arena, folder, "linked", "linkmod", false, .{});
+    try std.testing.expectEqual(Problem.not_a_file, from_mod.broken.problem);
+    try std.testing.expectEqualStrings("linkmod", from_mod.broken.mod().?);
+    try std.testing.expect((try inspectFile(std.testing.allocator, folder, "linked", .no_follow)) == .broken);
+    try std.testing.expect((try inspectFile(std.testing.allocator, folder, "linked", .follow)) == .light);
 }
 
 test "a broken sibling file is named, so a light terminal says which file to fix" {

@@ -191,7 +191,8 @@ const FolderScanner = struct {
         for (@import("themes.zig").reserved_values) |word| {
             if (std.ascii.eqlIgnoreCase(stem, word)) return .{ .name = name, .kind = kind, .mod = mod, .problem = .reserved_name };
         }
-        const inspection = try self.inspect(dir, dir_path, stem);
+        // A mod's file is read only as itself, as the loader reads it.
+        const inspection = try self.inspect(dir, dir_path, stem, if (mod_name == null) .follow else .no_follow);
         return switch (inspection) {
             .light => |light| .{ .name = name, .kind = kind, .mod = mod, .light = light },
             .broken => |problem| .{ .name = name, .kind = kind, .mod = mod, .problem = problem },
@@ -202,12 +203,12 @@ const FolderScanner = struct {
 
     /// The file's inspection from the previous scan when its stamp still
     /// matches; otherwise reads it.
-    fn inspect(self: *FolderScanner, dir: std.Io.Dir, dir_path: []const u8, stem: []const u8) !source.Inspection {
+    fn inspect(self: *FolderScanner, dir: std.Io.Dir, dir_path: []const u8, stem: []const u8, links: io_mod.FinalSymlinkPolicy) !source.Inspection {
         const io = io_mod.getIo();
         const file_name = try self.arena.print("{s}.json", .{stem});
         const path = try std.Io.Dir.path.join(self.arena, &.{ dir_path, file_name });
         const stat = dir.statFile(io, file_name, .{ .follow_symlinks = true }) catch
-            return source.inspectFile(self.gpa, dir_path, stem);
+            return source.inspectFile(self.gpa, dir_path, stem, links);
         if (self.previous) |previous| {
             for (previous.stamps) |stamp| {
                 if (std.mem.eql(u8, stamp.path, path) and stamp.matches(stat)) {
@@ -216,7 +217,7 @@ const FolderScanner = struct {
                 }
             }
         }
-        const inspection = try source.inspectFile(self.gpa, dir_path, stem);
+        const inspection = try source.inspectFile(self.gpa, dir_path, stem, links);
         try self.stamps.append(self.arena, .{ .path = path, .inode = stat.inode, .size = stat.size, .mtime = stat.mtime.nanoseconds, .ctime = stat.ctime.nanoseconds, .inspection = inspection });
         return inspection;
     }
