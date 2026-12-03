@@ -11345,21 +11345,23 @@ test "app_input_runtime ctrl+t reported as a key or after a bare escape still cy
     try std.testing.expectEqual(@as(usize, 2), app.preference_commit_count);
 }
 
-test "app_input_runtime ctrl+t moves a level the model does not offer to default and toggles an only level" {
+test "app_input_runtime ctrl+t steps on from the level a level the model does not offer runs at, and toggles an only level" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     app.setGatewayControls("test/model", &routing_cycle_efforts, false);
+    // No listed level stands for this name, so the model runs at default and
+    // the next level is the first.
     app.agent().effort = types.ReasoningEffort.literal("saved-for-another-model");
 
     try feedRoutingBytes(&app, "\x14");
-    try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
-    try std.testing.expectEqual(types.ReasoningEffort.auto, app.last_preference_effort.?);
+    try std.testing.expectEqual(routing_cycle_efforts[0], app.agent().effort);
+    try std.testing.expectEqual(routing_cycle_efforts[0], app.last_preference_effort.?);
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
 
     // A model with one level switches between it and `default`.
     app.setGatewayControls("test/model", routing_cycle_efforts[0..1], false);
-    for ([_]types.ReasoningEffort{ routing_cycle_efforts[0], .auto }, 2..) |effort, commits| {
+    for ([_]types.ReasoningEffort{ .auto, routing_cycle_efforts[0] }, 2..) |effort, commits| {
         try feedRoutingBytes(&app, "\x14");
         try std.testing.expectEqual(effort, app.agent().effort);
         try std.testing.expectEqual(commits, app.preference_commit_count);

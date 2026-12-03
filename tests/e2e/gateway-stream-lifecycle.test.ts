@@ -1848,7 +1848,7 @@ describe("gateway stream lifecycle", () => {
     }
   }, 30_000);
 
-  test("ask names an effort the gateway catalog does not list, and sends none", async () => {
+  test("ask runs an effort the gateway catalog does not list at the level it fits to, with no notice", async () => {
     const root = createFixtureRoot("ask-unlisted-effort");
     const tracePath = join(root.root, "trace.log");
     const gateway = startDynamicFakeGateway(
@@ -1886,14 +1886,12 @@ describe("gateway stream lifecycle", () => {
       expect(parseAskJson(result.stdout).output).toContain(
         "UNLISTED_EFFORT_COMPLETE",
       );
-      const notices = result.stderr.trim().split("\n");
-      expect(notices).toHaveLength(1);
-      expect(notices[0]).toBe(
-        `[notice] Effort xhigh is not available for ${MODEL}, so it is not sent.`,
-      );
+      expect(result.stderr).not.toContain("[notice]");
+      expect(result.stderr).not.toContain("is not available for");
       expect(gateway.requests).toHaveLength(1);
+      // The catalog lists low and high, so xhigh runs at high.
       const request = JSON.parse(gateway.requests[0]!.body);
-      expect(request).not.toHaveProperty("reasoning");
+      expect(request.reasoning).toBe("high");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });

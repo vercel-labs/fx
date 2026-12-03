@@ -7007,15 +7007,9 @@ test "processQueuedPrompt traces why stale controls are omitted" {
     try std.testing.expect(std.mem.find(u8, trace, "reasoning=unsupported_or_missing") != null);
     try std.testing.expect(std.mem.find(u8, trace, "fast=unsupported_or_missing") != null);
 
-    // The Gateway drops an effort its catalog does not list, and says so once,
-    // through the same session notice a custom connection uses. Only a custom
-    // connection's settings can add a level, so the Gateway text has no hint.
-    try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
-    try std.testing.expectEqualStrings(
-        "Effort stale-tier is not available for provider/no-live-controls, so it is not sent.",
-        hooks.session_notices.items[0],
-    );
-    try std.testing.expectEqualStrings("effort", hooks.session_notice_topics.items[0]);
+    // An effort the catalog does not list, and that no listed level stands
+    // for, is left out without a notice: no turn prints one.
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
 
     // A reachable catalog that simply lacks fast metadata stays quiet; the
     // notice is reserved for a catalog that failed outright.
@@ -7026,7 +7020,7 @@ test "processQueuedPrompt traces why stale controls are omitted" {
     try std.testing.expectEqual(@as(usize, 0), fast_notice_count);
 }
 
-test "processQueuedPrompt shows control characters in the model name as escapes in the effort notice" {
+test "processQueuedPrompt prints no effort notice for an unlisted effort, whatever the model name" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
     var gateway = FakeGateway.init(alloc, &completions);
@@ -7041,10 +7035,37 @@ test "processQueuedPrompt shows control characters in the model name as escapes 
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
-    try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
-    const notice = hooks.session_notices.items[0];
-    try std.testing.expect(std.mem.find(u8, notice, "provider/\\x1b[31mevil") != null);
-    try std.testing.expect(std.mem.findScalar(u8, notice, 0x1b) == null);
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
+    try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
+}
+
+test "processQueuedPrompt sends the level a saved effort fits to, without a notice" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{ .{ .content = "One" }, .{ .content = "Two" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    const effort = types.ReasoningEffort.literal;
+    // Gemini 4 Neon's levels on AI Gateway: no max.
+    const neon_levels = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high"), effort("xhigh") };
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "google/gemini-4-neon",
+        .capabilities = .{ .context_window = 1_048_576, .catalog_listed = true, .reasoning_efforts = .fromSlice(&neon_levels) },
+    }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = effort("max");
+    var job = fixture.job();
+    job.model = @constCast("google/gemini-4-neon");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"xhigh\"");
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"xhigh\"");
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
 }
 
 test "processQueuedPrompt keeps an effort drop quiet when the Gateway catalog failed" {
@@ -7093,7 +7114,7 @@ test "processQueuedPrompt keeps an effort drop quiet when the Gateway catalog is
     try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
 }
 
-test "processQueuedPrompt names an effort drop when a catalog still loading already lists the model" {
+test "processQueuedPrompt keeps an effort drop quiet when a catalog still loading lists the model with no level" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
     var gateway = FakeGateway.init(alloc, &completions);
@@ -7115,14 +7136,11 @@ test "processQueuedPrompt names an effort drop when a catalog still loading alre
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
-    try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
-    try std.testing.expectEqualStrings(
-        "Effort high is not available for provider/no-live-controls, so it is not sent.",
-        hooks.session_notices.items[0],
-    );
+    try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
 }
 
-test "processQueuedPrompt emits the effort notice for Google and keeps Codex and Grok quiet" {
+test "processQueuedPrompt prints no effort notice on Google, Codex, or Grok" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
     var fixture = PromptFixture{};
@@ -7134,19 +7152,14 @@ test "processQueuedPrompt emits the effort notice for Google and keeps Codex and
         defer hooks.deinit();
         var config = fixture.config();
         config.effort = types.ReasoningEffort.literal("minimal");
-        config.provider_capabilities = .{ .sends_output_limit = false, .declares_effort_levels = true };
+        config.provider_capabilities = .{ .sends_output_limit = false };
         var job = fixture.job();
         job.provider = .google;
         job.model = @constCast("gemini-4-hydrogen");
 
         try runFakePrompt(&gateway, &hooks, config, job);
 
-        try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
-        try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
-        try std.testing.expectEqualStrings(
-            "Effort minimal is not available for gemini-4-hydrogen, so it is not sent.",
-            hooks.session_notices.items[0],
-        );
+        try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
     }
 
     for ([_]model_provider.ProviderId{ .codex, .grok }) |provider| {
