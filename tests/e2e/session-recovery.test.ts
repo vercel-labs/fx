@@ -476,9 +476,11 @@ test("an author item that names the user as a list of bytes leaves the message a
 }, TIMEOUT * 4);
 
 test("a v1 event whose text is a list of bytes damages the session, which stays as v1 saved it", async () => {
-  // The fixture's message as v1 wrote it, then as bytes: "ok" and a
-  // terminal's escape sequence.
-  for (const text of [null, [111, 107], [27, 91, 50, 74]]) {
+  // The fixture as v1 wrote it, then its message as bytes: "ok" and a
+  // terminal's escape sequence. Then its answer as "ANS": an answer has no
+  // parser of its own, so only the frame's own parse reads it.
+  const edits: Array<["user" | "assistant", number[]] | null> = [null, ["user", [111, 107]], ["user", [27, 91, 50, 74]], ["assistant", [65, 78, 83]]];
+  for (const edit of edits) {
     const fixture = createFixture("fx-v1-event-bytes-");
     const gateway = startFakeGateway([fakeGatewayFinalText("RESUMED_ANSWER")]);
     const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT });
@@ -488,24 +490,24 @@ test("a v1 event whose text is a list of bytes damages the session, which stays 
       let edited = 0;
       const lines = readFileSync(events, "utf8").split("\n").filter(Boolean).map((raw) => {
         const frame = JSON.parse(raw);
-        if (text === null || typeof frame.event?.user?.text !== "string") return raw;
+        if (edit === null || typeof frame.event?.[edit[0]]?.text !== "string") return raw;
         edited += 1;
-        frame.event.user.text = text;
+        frame.event[edit[0]].text = edit[1];
         return JSON.stringify(frame);
       });
-      expect(edited).toBe(text === null ? 0 : 1);
+      expect(edited).toBe(edit === null ? 0 : 1);
       writeFileSync(events, lines.join("\n") + "\n");
       const saved = readFileSync(events, "utf8");
       const shown = await run(["session", "--id", id!, "--json"]);
       expect(shown.signal).toBeNull();
       expect(shown.stdout).not.toContain("\\u001b");
-      expect(shown.code).toBe(text === null ? 0 : 1);
+      expect(shown.code).toBe(edit === null ? 0 : 1);
       const resumed = await run(["ask", "--json", "--resume", id!, "again"]);
       expect(resumed.signal).toBeNull();
       expect(resumed.stderr).not.toContain("panic");
-      expect(resumed.code).toBe(text === null ? 0 : 1);
-      expect(gateway.requests).toHaveLength(text === null ? 1 : 0);
-      if (text !== null) expect(readFileSync(events, "utf8")).toBe(saved);
+      expect(resumed.code).toBe(edit === null ? 0 : 1);
+      expect(gateway.requests).toHaveLength(edit === null ? 1 : 0);
+      if (edit !== null) expect(readFileSync(events, "utf8")).toBe(saved);
     } finally {
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });
