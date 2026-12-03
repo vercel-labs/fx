@@ -139,7 +139,11 @@ test("fx ask keeps the derived title when session_titles is off", async () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(titleRequests(gateway).length).toBe(0);
-    expect(sessionTitles(root, endedLogLines)).not.toContain(GENERATED_TITLE);
+    // A torn first line would hide the session from rootSessionIds, so the derived title must be there.
+    const titles = sessionTitles(root, endedLogLines);
+    expect(titles).toHaveLength(1);
+    expect(titles[0]).toContain("refactor the renderer loop");
+    expect(titles).not.toContain(GENERATED_TITLE);
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
