@@ -5536,13 +5536,41 @@ async function waitForSavedText(dir: string, needle: string, timeoutMs = TIMEOUT
   while (Date.now() < deadline) {
     const files = existsSync(dir) ? (readdirSync(dir, { recursive: true }) as string[]) : [];
     for (const name of files) {
-      const path = join(dir, name);
-      if (statSync(path).isFile() && readFileSync(path, "utf8").includes(needle)) return;
+      if (savedFileHas(join(dir, name), needle)) return;
     }
     await Bun.sleep(50);
   }
   throw new Error(`no saved file ever contained ${needle}`);
 }
+
+/// Whether the file at `path` contains `needle`. fx writes a blob under a
+/// temporary name and then renames it, so a file listed a moment ago can be
+/// gone: it has nothing to read, and the next listing has its new name.
+function savedFileHas(path: string, needle: string): boolean {
+  try {
+    return statSync(path).isFile() && readFileSync(path, "utf8").includes(needle);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+test("waiting for saved text skips a file that is gone by the time it is read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-saved-text-gone-"));
+  try {
+    // A link to nothing is listed but cannot be read, as a blob's temporary
+    // file is once fx has renamed it. The text is saved only after the wait
+    // has listed it.
+    mkdirSync(join(dir, "blobs"));
+    symlinkSync(join(dir, "renamed-away"), join(dir, "blobs", ".pending.0000.tmp"));
+    const waited = waitForSavedText(dir, "fx-compactor-v1", 2_000);
+    await Bun.sleep(200);
+    writeFileSync(join(dir, "blobs", "saved"), "fx-compactor-v1");
+    await waited;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!tmuxAvailable())("fx session lists a compacted session's every turn and its summary", async () => {
   // Three turns, `/compact`, one more turn, then `fx session {id}`.
