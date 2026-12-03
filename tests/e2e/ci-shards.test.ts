@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildShardPlan, restrictToFiles, selectShard } from "./ci-shards";
@@ -782,7 +782,7 @@ test("timeout first", async () => {
   appendFileSync(log, "timeout-first\\n");
   if (!existsSync(markerA)) {
     writeFileSync(markerA, "1");
-    await Bun.sleep(150);
+    await new Promise(() => {});
   }
   expect(1).toBe(1);
 }, 30);
@@ -806,6 +806,147 @@ test("expect second", () => {
       expect(runs.filter((r) => r.startsWith("pass-"))).toHaveLength(25);
       expect(runs.filter((r) => r === "timeout-first")).toHaveLength(2);
       expect(runs.filter((r) => r === "expect-second")).toHaveLength(2);
+    });
+  });
+
+  test("falls back to whole-file retry when targeted retry runs fewer tests than failed (no false green)", () => {
+    withFixtureDir((dir) => {
+      const logPath = join(dir, "runs.log");
+      const markerOne = join(dir, "flaky-one");
+      const scriptPath = join(dir, "ci-run-files.sh");
+      const shimDir = join(dir, "bin");
+      const shimPath = join(shimDir, "bun");
+      const realBun = process.execPath;
+
+      mkdirSync(shimDir, { recursive: true });
+      writeFileSync(
+        shimPath,
+        `#!/usr/bin/env bash
+args=()
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-t" ] && [ "$#" -ge 2 ]; then
+    args+=("-t" "^flaky one$")
+    shift 2
+  else
+    args+=("$1")
+    shift
+  fi
+done
+exec ${JSON.stringify(realBun)} "\${args[@]}"
+`,
+      );
+      chmodSync(shimPath, 0o755);
+
+      writeFileSync(
+        join(dir, "partial-fail.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const marker = ${JSON.stringify(markerOne)};
+test("flaky one", () => {
+  appendFileSync(log, "flaky-one\\n");
+  if (!existsSync(marker)) {
+    writeFileSync(marker, "1");
+    expect(1).toBe(2);
+  }
+});
+test("always fails two", () => {
+  appendFileSync(log, "always-fails-two\\n");
+  expect(1).toBe(2);
+});
+`,
+      );
+
+      const res = Bun.spawnSync(["bash", scriptPath, "partial-fail.test.ts"], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          PATH: `${shimDir}:${process.env.PATH ?? ""}`,
+          RUNNER_TEMP: join(dir, "tmp"),
+          FX_SOUND: "0",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).not.toBe(0);
+      expect(out).toContain("falling back to whole-file retry: partial-fail.test.ts");
+      expect(out).not.toContain("::warning title=E2E passed only on retry::");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs.filter((r) => r === "always-fails-two")).toHaveLength(2);
+    });
+  });
+
+  test("falls back to whole-file retry on partial match and warns when the whole file then passes", () => {
+    withFixtureDir((dir) => {
+      const logPath = join(dir, "runs.log");
+      const markerOne = join(dir, "flaky-one");
+      const markerTwo = join(dir, "flaky-two");
+      const scriptPath = join(dir, "ci-run-files.sh");
+      const shimDir = join(dir, "bin");
+      const shimPath = join(shimDir, "bun");
+      const realBun = process.execPath;
+
+      mkdirSync(shimDir, { recursive: true });
+      writeFileSync(
+        shimPath,
+        `#!/usr/bin/env bash
+args=()
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-t" ] && [ "$#" -ge 2 ]; then
+    args+=("-t" "^flaky one$")
+    shift 2
+  else
+    args+=("$1")
+    shift
+  fi
+done
+exec ${JSON.stringify(realBun)} "\${args[@]}"
+`,
+      );
+      chmodSync(shimPath, 0o755);
+
+      writeFileSync(
+        join(dir, "partial-pass.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const markerOne = ${JSON.stringify(markerOne)};
+const markerTwo = ${JSON.stringify(markerTwo)};
+test("flaky one", () => {
+  appendFileSync(log, "flaky-one\\n");
+  if (!existsSync(markerOne)) {
+    writeFileSync(markerOne, "1");
+    expect(1).toBe(2);
+  }
+});
+test("flaky two", () => {
+  appendFileSync(log, "flaky-two\\n");
+  if (!existsSync(markerTwo)) {
+    writeFileSync(markerTwo, "1");
+    expect(1).toBe(2);
+  }
+});
+`,
+      );
+
+      const res = Bun.spawnSync(["bash", scriptPath, "partial-pass.test.ts"], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          PATH: `${shimDir}:${process.env.PATH ?? ""}`,
+          RUNNER_TEMP: join(dir, "tmp"),
+          FX_SOUND: "0",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain("falling back to whole-file retry: partial-pass.test.ts");
+      expect(out).toContain("::warning title=E2E passed only on retry::partial-pass.test.ts");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs.filter((r) => r === "flaky-two")).toHaveLength(2);
     });
   });
 });

@@ -116,9 +116,62 @@ build_retry_filter() {
     const alts = unique.map((name) =>
       name.split(" > ").map(escapeSegment).join("(?: > | )"),
     );
-    process.stdout.write(unique.length + "\n^(?:" + alts.join("|") + ")$\n");
+    process.stdout.write(names.length + "\n^(?:" + alts.join("|") + ")$\n");
 EOF
   bun -e "$parser" "$log_file" "$MAX_TARGETED_RETRIES"
+}
+
+# Confirm a passing targeted retry actually ran and passed every failed test
+# from attempt 1, so a partial regex match can never produce a false green.
+targeted_retry_matched_all() {
+  local retry_log="$1"
+  local expected_count="$2"
+  local checker
+  IFS= read -r -d '' checker <<'EOF' || true
+    const fs = require("node:fs");
+    const expected = Number(process.argv[2]);
+    const text = fs.readFileSync(process.argv[1], "utf8");
+    const ansi = /\x1b\[[0-9;]*[A-Za-z]/g;
+    const passSummaryLine = /^\s*(\d+)\s+pass$/;
+    const failSummaryLine = /^\s*(\d+)\s+fail$/;
+    const errorSummaryLine = /^\s*([1-9]\d*)\s+errors?$/;
+    const ranLine = /^Ran\s+(\d+)\s+tests?\s+across\s+1\s+file\./;
+
+    let passCount = null;
+    let failCount = null;
+    let ranCount = null;
+    let sawErrorSummary = false;
+
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.replace(ansi, "");
+      const pm = line.match(passSummaryLine);
+      if (pm) {
+        passCount = Number(pm[1]);
+        continue;
+      }
+      const fm = line.match(failSummaryLine);
+      if (fm) {
+        failCount = Number(fm[1]);
+        continue;
+      }
+      if (errorSummaryLine.test(line)) {
+        sawErrorSummary = true;
+        continue;
+      }
+      const rm = line.trim().match(ranLine);
+      if (rm) {
+        ranCount = Number(rm[1]);
+      }
+    }
+
+    const ok =
+      !sawErrorSummary &&
+      passCount === expected &&
+      failCount === 0 &&
+      ranCount === expected;
+    process.exit(ok ? 0 : 1);
+EOF
+  bun -e "$checker" "$retry_log" "$expected_count"
 }
 
 tmux_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fx-e2e-tmux"
@@ -128,8 +181,9 @@ index=0
 for test_file in "$@"; do
   tmux_dir="$tmux_root-$index"
   log_file="$tmux_dir/attempt1.log"
+  retry_log="$tmux_dir/retry.log"
   mkdir -p "$tmux_dir"
-  rm -f "$log_file"
+  rm -f "$log_file" "$retry_log"
 
   TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file" 2>&1 | tee "$log_file"
   run_status=$?
@@ -147,8 +201,20 @@ for test_file in "$@"; do
 
     if [ -n "$retry_filter" ] && [ "$retry_filter" != "$retry_spec" ]; then
       printf 'Retrying %s failed E2E test(s) after resetting tmux: %s\n' "$failed_count" "$test_file"
-      if TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 -t "$retry_filter" "./$test_file"; then
-        printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$test_file"
+      TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 -t "$retry_filter" "./$test_file" 2>&1 | tee "$retry_log"
+      retry_status=$?
+      if [ "$retry_status" -eq 0 ]; then
+        if targeted_retry_matched_all "$retry_log" "$failed_count"; then
+          printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$test_file"
+        else
+          printf 'Targeted E2E retry did not run all %s failed test(s); falling back to whole-file retry: %s\n' "$failed_count" "$test_file"
+          TMUX_TMPDIR="$tmux_dir" tmux kill-server 2>/dev/null || true
+          if TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file"; then
+            printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$test_file"
+          else
+            status=1
+          fi
+        fi
       else
         status=1
       fi
@@ -162,7 +228,7 @@ for test_file in "$@"; do
     fi
   fi
 
-  rm -f "$log_file"
+  rm -f "$log_file" "$retry_log"
   TMUX_TMPDIR="$tmux_dir" tmux kill-server 2>/dev/null || true
   index=$((index + 1))
 done
