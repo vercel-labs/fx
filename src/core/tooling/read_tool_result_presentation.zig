@@ -3,6 +3,7 @@ const result_store = @import("../session/result_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const compactor = @import("../compactor/compactor.zig");
 const json_depth = @import("../shared/json_depth.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -261,8 +262,10 @@ fn presentedRequest(args: std.json.ObjectMap, handle_buffer: *[max_escaped_handl
     return .{ .kind = view.kind, .handle = view.handle };
 }
 
-fn parseArguments(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?std.json.Parsed(std.json.Value) {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| return switch (err) {
+/// Parses `arguments_json` in the presentation scratch. Each caller copies out
+/// what it returns, so the parse tree does not stay in the caller's allocator.
+fn parseArguments(arguments_json: []const u8) Allocator.Error!?std.json.Parsed(std.json.Value) {
+    const parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, arguments_json, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
@@ -362,7 +365,7 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
 /// for a history search, a saved record, or arguments `decode` rejects. The
 /// caller owns the returned handle.
 pub fn requestedHandle(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     switch (view.kind) {
@@ -377,7 +380,7 @@ pub fn requestedHandle(alloc: Allocator, arguments_json: []const u8) Allocator.E
 /// the conversation, a saved record, saved images, or arguments `decode`
 /// rejects. The caller owns the returned handle.
 pub fn rangeReadHandle(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .range) return null;
@@ -400,7 +403,7 @@ pub const OutputSearch = struct {
 /// What a search of a saved output looks for. Null for any other request and
 /// for arguments `decode` rejects.
 pub fn outputSearch(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?OutputSearch {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .query) return null;
@@ -413,7 +416,7 @@ pub fn outputSearch(alloc: Allocator, arguments_json: []const u8) Allocator.Erro
 /// page. Null for any other request and for arguments `decode` rejects. The
 /// caller owns `id`.
 pub fn openedRecordId(alloc: Allocator, arguments_json: []const u8) Allocator.Error!?OpenedRecordId {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     if (view.kind != .record) return null;
@@ -429,7 +432,7 @@ pub fn displayTarget(
     arguments_json: []const u8,
     source: ?[]const u8,
 ) Allocator.Error!?[]u8 {
-    var parsed = (try parseArguments(alloc, arguments_json)) orelse return null;
+    var parsed = (try parseArguments(arguments_json)) orelse return null;
     defer parsed.deinit();
     const view = (try requestView(parsed.arena.allocator(), parsed.value.object)) orelse return null;
     switch (view.kind) {
@@ -954,4 +957,13 @@ test "read_tool_result requested handles match what validate opens" {
     try std.testing.expect(try requestedHandle(alloc, "{\"request\":{\"handle\":\"T5\"}}") == null);
     try std.testing.expect(try requestedHandle(alloc, "{\"request\":{\"search\":[\"x\"]}}") == null);
     try std.testing.expect(try requestedHandle(alloc, "[]") == null);
+}
+
+test "read_tool_result requested handle parses its padded arguments in the scratch allocator and leaves only the handle in the turn" {
+    const arguments = "{\"request\":{\"handle\":\"result-shell-abc\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const restored = (try requestedHandle(turn.allocator(), arguments)).?;
+    try std.testing.expectEqualStrings("result-shell-abc.txt", restored);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }

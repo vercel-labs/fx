@@ -453,9 +453,9 @@ const CutReplyCalls = struct {
 };
 
 /// Whether one of `calls` asks the user a question.
-fn callsAskQuestion(arena: Allocator, registry: tool_dispatch.Registry, calls: []const ToolCall) bool {
+fn callsAskQuestion(registry: tool_dispatch.Registry, calls: []const ToolCall) bool {
     for (calls) |call| {
-        if (runtime_tool_presentation.activityKindForCall(arena, registry, call) == .ask) return true;
+        if (runtime_tool_presentation.activityKindForCall(registry, call) == .ask) return true;
     }
     return false;
 }
@@ -12726,7 +12726,7 @@ fn processQueuedPromptLoop(
         var step_has_visible_tool_calls = false;
         var step_asked_question = false;
         for (completion.tool_calls) |call| {
-            if (runtime_tool_presentation.activityKindForCall(arena, deps.tool_registry, call) == .ask) {
+            if (runtime_tool_presentation.activityKindForCall(deps.tool_registry, call) == .ask) {
                 step_asked_question = true;
             } else {
                 step_has_visible_tool_calls = true;
@@ -12752,7 +12752,7 @@ fn processQueuedPromptLoop(
                     .asked_question = if (disposition == .completed)
                         step_asked_question
                     else if (output_limit_action) |action|
-                        action == .run_complete_calls and callsAskQuestion(arena, deps.tool_registry, cut_reply.?.complete)
+                        action == .run_complete_calls and callsAskQuestion(deps.tool_registry, cut_reply.?.complete)
                     else
                         false,
                 },
@@ -15417,7 +15417,7 @@ fn processQueuedPromptLoop(
                 };
             }
             const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = execution_call.id };
-            const execution_is_command = runtime_tool_presentation.activityKindForCall(arena, deps.tool_registry, tool_call) == .command;
+            const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             var execution_error: ?anyerror = null;
             var execution = deps.executeToolCall(.{
                 .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,

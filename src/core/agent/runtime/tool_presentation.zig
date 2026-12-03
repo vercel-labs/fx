@@ -867,11 +867,10 @@ pub fn activityKind(registry: tool_dispatch.Registry, tool_name: []const u8) typ
 /// does what the call fx runs for it does (`toolbox.shownBuiltinRun`), so a
 /// question asked through toolbox is a question, as a direct one is.
 pub fn activityKindForCall(
-    alloc: Allocator,
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) types.ToolActivityKind {
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer scratch_state.deinit();
     const shown = toolbox.shownBuiltinRun(scratch_state.allocator(), registry, call) catch |err| blk: {
         // Out of memory keeps the toolbox call's own kind, as a call whose
@@ -882,18 +881,14 @@ pub fn activityKindForCall(
     return tool_dispatch.toolActivityKindForCall(registry, shown orelse call);
 }
 
-test "a call's kind is read without keeping a parse of its arguments in the turn" {
+test "a call's kind is read from its arguments" {
     var arguments: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer arguments.deinit();
     try arguments.writer.writeAll("{\"path\":\"notes.txt\",\"note\":\"");
     for (0..32 * 1024 / "a line\\n".len) |_| try arguments.writer.writeAll("a line\\n");
     try arguments.writer.writeAll("\"}");
     const read: ToolCall = .{ .id = "r", .name = "read_file", .arguments_json = arguments.written() };
-    var turn: testing_allocator.TurnArena = .init();
-    defer turn.deinit();
-    // The agent loop asks this with its turn's arena several times a call.
-    try std.testing.expectEqual(types.ToolActivityKind.read, activityKindForCall(turn.allocator(), test_builtin_tools.advertisement_set.registry, read));
-    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
+    try std.testing.expectEqual(types.ToolActivityKind.read, activityKindForCall(test_builtin_tools.advertisement_set.registry, read));
 }
 
 test "a toolbox run of a built-in tool does what that tool does" {
@@ -910,10 +905,35 @@ test "a toolbox run of a built-in tool does what that tool does" {
     };
     for (cases) |case| {
         const call: ToolCall = .{ .id = "t", .name = toolbox.tool_name, .arguments_json = case.arguments };
-        try std.testing.expectEqual(case.kind, activityKindForCall(std.testing.allocator, registry, call));
+        try std.testing.expectEqual(case.kind, activityKindForCall(registry, call));
     }
     const carried: ToolCall = .{ .id = "t", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}", .carried_by = toolbox.tool_name };
-    try std.testing.expectEqual(types.ToolActivityKind.ask, activityKindForCall(std.testing.allocator, registry, carried));
+    try std.testing.expectEqual(types.ToolActivityKind.ask, activityKindForCall(registry, carried));
+}
+
+test "a toolbox call's kind is read from its padded arguments, and the turn keeps only the row" {
+    const arguments = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}}";
+    const call: ToolCall = .{ .id = "t", .name = toolbox.tool_name, .arguments_json = arguments };
+    var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try finishExecutedToolStatus(
+        &hooks,
+        turn.allocator(),
+        5,
+        call,
+        true,
+        null,
+        .{ .status = .success, .model_output = "{\"ok\":true}" },
+        "{\"ok\":true}",
+        .{ .output_bytes = 11, .stored_output_bytes = 11 },
+        null,
+        &.{},
+    );
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, capture.events.items[0].terminal.outcome.kind);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 /// How a streaming toolbox call's row reads when it runs a built-in tool.
@@ -1232,7 +1252,7 @@ pub noinline fn startToolVisibleLifecycle(
     display_target: ?[]const u8,
     advertised_dynamic_tool_names: []const []const u8,
 ) !bool {
-    const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
+    const activity_kind = activityKindForCall(hooks.tool_registry, call);
     if (activity_kind == .ask) return false;
     // Masked by its JSON strings, so a host can still read it: masked as
     // text, a cut at the `\` of a `\"` closed the string early.
@@ -1336,7 +1356,7 @@ fn finishDeniedToolStatusInternal(
         label,
         advertised_dynamic_tool_names,
     );
-    const command_artifact_handle = if (activityKindForCall(arena, hooks.tool_registry, call) == .command)
+    const command_artifact_handle = if (activityKindForCall(hooks.tool_registry, call) == .command)
         try commandArtifactHandle(arena, command_result_json)
     else
         null;
@@ -1387,11 +1407,7 @@ pub fn finishCancelledToolStatus(
         label,
         advertised_dynamic_tool_names,
     );
-    const command_activity = activityKindForCall(
-        arena,
-        hooks.tool_registry,
-        call,
-    ) == .command;
+    const command_activity = activityKindForCall(hooks.tool_registry, call) == .command;
     const shell_command = command_activity and std.mem.eql(u8, call.name, "shell");
     const command_artifact_handle = if (command_activity and !shell_command)
         commandArtifactHandle(arena, result.command_result_json) catch |err| blk: {
@@ -1497,7 +1513,7 @@ pub fn finishExecutedToolStatus(
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     if (!status_started) return;
-    const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
+    const activity_kind = activityKindForCall(hooks.tool_registry, call);
     const command_decision = if (activity_kind == .command)
         (try commandOutcomeDecision(arena, result_memory.command_process_presentation)) orelse
             try runningCommandDecision(call, result.model_output)
@@ -1818,9 +1834,19 @@ pub fn runningCommandDecision(
     call: ToolCall,
     output: []const u8,
 ) !?ToolOutcomeDecision {
+    return runningCommandDecisionIn(tool_dispatch.presentation_scratch_allocator, call, output);
+}
+
+/// `runningCommandDecision` with its parse in `scratch_backing`, so the
+/// allocation-failure sweep can inject failures into that parse.
+fn runningCommandDecisionIn(
+    scratch_backing: Allocator,
+    call: ToolCall,
+    output: []const u8,
+) !?ToolOutcomeDecision {
     if (!std.mem.eql(u8, call.name, "shell")) return null;
     if (std.mem.find(u8, output, "\"running\"") == null) return null;
-    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    var scratch_state = std.heap.ArenaAllocator.init(scratch_backing);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
     // Only text that is not JSON gives no decision; running out of memory is
@@ -1902,31 +1928,68 @@ test "publish parses its arguments in the scratch allocator and leaves only the 
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 
-test "isShellWaitCall parses its arguments in the scratch allocator and leaves only the answer in the turn" {
+test "a cancelled shell wait reads Stopped waiting for, from its padded arguments in the turn" {
     const arguments = "{\"action\":\"wait\",\"session_id\":\"shell-1\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
-    var turn: testing_allocator.TurnArena = .init();
-    defer turn.deinit();
     const call: ToolCall = .{ .id = "wait", .name = "shell", .arguments_json = arguments };
-    try std.testing.expect(try isShellWaitCall(call));
+    var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try finishCancelledToolStatus(&hooks, turn.allocator(), 6, call, true, null, .{ .model_output = "" }, &.{});
+    try std.testing.expectEqualStrings("Stopped waiting for shell", capture.events.items[0].terminal.outcome.summary);
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 
-test "runningCommandDecision parses its arguments in the scratch allocator and leaves only the decision in the turn" {
+test "a shell run that returns its command running reads Still running, from its padded arguments in the turn" {
     const arguments = "{\"action\":\"run\",\"command\":\"sleep 30\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    const run: ToolCall = .{ .id = "run", .name = "shell", .arguments_json = arguments };
+    const running = "{\"session_id\":\"shell-1\",\"state\":\"running\"}";
+    var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    const hooks = capture.hooks();
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
-    const run: ToolCall = .{ .id = "run", .name = "shell", .arguments_json = arguments };
-    const decision = (try runningCommandDecision(run, "{\"session_id\":\"shell-1\",\"state\":\"running\"}")).?;
-    try std.testing.expectEqualStrings(still_running_label, decision.label);
+    try finishExecutedToolStatus(
+        &hooks,
+        turn.allocator(),
+        7,
+        run,
+        true,
+        null,
+        .{ .status = .success, .model_output = running },
+        running,
+        .{ .output_bytes = running.len, .stored_output_bytes = running.len },
+        null,
+        &.{},
+    );
+    try std.testing.expectEqualStrings("Still running shell", capture.events.items[0].terminal.outcome.summary);
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 
-test "checkFoundCommandEnded parses its arguments in the scratch allocator and leaves only the answer in the turn" {
+test "a shell check finds its command ended, from its padded arguments in the turn" {
     const arguments = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    const check: ToolCall = .{ .id = "check", .name = "shell", .arguments_json = arguments };
+    const output = "{\"state\":\"completed\",\"exit_code\":0,\"output_delta\":\"done\"}";
+    var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    const hooks = capture.hooks();
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
-    const check: ToolCall = .{ .id = "check", .name = "shell", .arguments_json = arguments };
-    try std.testing.expect(try checkFoundCommandEnded(check, "{\"state\":\"completed\",\"exit_code\":0}"));
+    try finishExecutedToolStatus(
+        &hooks,
+        turn.allocator(),
+        8,
+        check,
+        true,
+        null,
+        .{ .status = .success, .model_output = output },
+        output,
+        .{ .output_bytes = output.len, .stored_output_bytes = output.len },
+        null,
+        &.{},
+    );
+    try std.testing.expect(capture.events.items[0].terminal.check_found_command_ended);
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 
@@ -2005,12 +2068,60 @@ test "a check tells the transcript it found its command ended and keeps its own 
     }
 }
 
+test "a shell call that ended with its fx process reads ended when fx exited, from its padded output in the turn" {
+    const output = "{\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0],\"error\":{\"tool\":\"shell\",\"code\":\"TerminalEnded\"}}";
+    const call: ToolCall = .{ .id = "s", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
+    var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try finishExecutedToolStatus(
+        &hooks,
+        turn.allocator(),
+        9,
+        call,
+        true,
+        null,
+        .{ .status = .failure, .model_output = "{\"error\":{\"code\":\"TerminalEnded\"}}" },
+        output,
+        .{ .output_bytes = output.len, .stored_output_bytes = output.len },
+        null,
+        &.{},
+    );
+    try std.testing.expectEqualStrings("Failed shell · ended when fx exited", capture.events.items[0].terminal.outcome.summary);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "a shell call that sent invalid action fields reads how many, from its padded output in the turn" {
+    const output = "{\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0],\"error\":{\"code\":\"invalid_action_fields\",\"action\":\"run\",\"invalid_fields\":[\"x\"],\"missing_fields\":[],\"allowed_fields\":[],\"conflicts\":[]}}";
+    const call: ToolCall = .{ .id = "s", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"true\"}" };
+    var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try finishExecutedToolStatus(
+        &hooks,
+        turn.allocator(),
+        10,
+        call,
+        true,
+        null,
+        .{ .status = .failure, .model_output = "{\"error\":{\"code\":\"invalid_action_fields\"}}" },
+        output,
+        .{ .output_bytes = output.len, .stored_output_bytes = output.len },
+        null,
+        &.{},
+    );
+    try std.testing.expectEqualStrings("Failed shell · 1 invalid field", capture.events.items[0].terminal.outcome.summary);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 fn checkRunningCommandDecisionAllocationFailures(alloc: Allocator) !void {
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
     const run = ToolCall{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\"}" };
     const running = "{\"session_id\":\"shell-1\",\"state\":\"running\"}";
-    const decision = (try runningCommandDecision(run, running)).?;
+    const decision = (try runningCommandDecisionIn(alloc, run, running)).?;
     try std.testing.expectEqualStrings(still_running_label, decision.label);
 }
 
@@ -2094,9 +2205,14 @@ fn failureStatusDetail(
         return if (encoded.bytes.len == 0) detail else encoded.bytes;
     }
 
-    // An MCP call shows why it failed, made directly or through toolbox.
-    const mcp_call = containsName(advertised_dynamic_tool_names, call.name) or
-        if (try toolbox.carriedCall(arena, call.name, call.arguments_json)) |run| types.isMcpToolName(run.name) else false;
+    // An MCP call shows why it failed, made directly or through toolbox. The
+    // carried call is only read here, so its parse stays out of the turn.
+    const mcp_call = containsName(advertised_dynamic_tool_names, call.name) or carried_mcp: {
+        var carried_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+        defer carried_state.deinit();
+        const carried = (try toolbox.carriedCall(carried_state.allocator(), call.name, call.arguments_json)) orelse break :carried_mcp false;
+        break :carried_mcp types.isMcpToolName(carried.name);
+    };
     if (!mcp_call) return null;
     return mcpFailureCause(arena, safe_result);
 }
@@ -2114,7 +2230,7 @@ pub fn mcpFailureCause(arena: Allocator, safe_result: []const u8) !?[]const u8 {
     // start of a protocol dump; the model still gets the server's own words.
     // The line shows what the server said, and no error's data, which only the model gets.
     const detail = try mcp_tool_result.invalidParamsCause(arena, server_text) orelse
-        try mcp_tool_result.protocolErrorWithoutData(arena, server_text);
+        try mcp_tool_result.protocolErrorWithoutData(server_text);
     const masked_detail = try text_utils.maskSecrets(arena, detail);
     const encoded = try text_utils.encodeTerminalSafeInline(arena, masked_detail, 256);
     return if (encoded.bytes.len == 0) null else encoded.bytes;
@@ -4380,6 +4496,17 @@ test "failure status detail shows an MCP error's message and never its data, for
 
 // Secret-shaped test needles are written as concatenated fragments so
 // interactive tool-result masking never rewrites the literal in flight.
+test "a failed toolbox run of an MCP tool reads its carried call outside the turn" {
+    const arguments = "{\"run\":\"mcp__fixture__echo\",\"arguments\":{\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}}";
+    const call: ToolCall = .{ .id = "call_fail", .name = toolbox.tool_name, .arguments_json = arguments };
+    const result: ToolExecutionResult = .{ .model_output = "", .status = .failure };
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const detail = (try failureStatusDetail(turn.allocator(), call, result, "fixture refused the call", &.{})).?;
+    try std.testing.expect(std.mem.find(u8, detail, "fixture refused the call") != null);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 test "failure status detail masks secret-shaped failure output" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
