@@ -145,6 +145,7 @@
     {"name": "mcp_request_grace", "module": "fx", "test": "a fuzzed run of requests, lines that name no request, replies, progress and timers ends each request once and ends only a silent request that has a grace as malformed", "iterations": 1000000},
     {"name": "mcp_oauth_answers", "module": "fx", "test": "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses", "iterations": 1000000},
     {"name": "mcp_auth_restore", "module": "fx", "test": "a saved credential of any shape is taken whole or not at all", "iterations": 400000},
+    {"name": "mcp_waiting_address", "module": "fx", "test": "a waiting address of any bytes stays in its rows and inside its link", "iterations": 400000},
     {"name": "turn_clock", "module": "fx", "test": "the turn clock keeps its laws on fuzzed event sequences", "iterations": 2000000},
     {"name": "compaction_progress", "module": "fx", "test": "the notes count keeps its laws on fuzzed replies", "iterations": 2000000},
     {"name": "secret_pieces", "module": "fx", "test": "maskSecretPieces masks every piece of a wrapped value and keeps other bytes on fuzzed rows", "iterations": 400000},
