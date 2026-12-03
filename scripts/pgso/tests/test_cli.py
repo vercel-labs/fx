@@ -3,6 +3,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -74,6 +76,26 @@ class PgsoCliTests(unittest.TestCase):
                 parse_args(
                     [*self.required_arguments("unit-tests"), "--target", "aarch64-linux", "--shard", bad]
                 )
+        huge_shard = "1/" + "9" * 5000
+        cli = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.pgso",
+                *self.required_arguments("unit-tests"),
+                "--target",
+                "aarch64-linux",
+                "--shard",
+                huge_shard,
+            ],
+            cwd=pathlib.Path(__file__).resolve().parents[3],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(2, cli.returncode, cli.stdout + cli.stderr)
+        self.assertNotIn("Traceback", cli.stderr)
+        self.assertIn("invalid --shard", cli.stderr)
         for target in (None, "aarch64-macos"):
             with self.subTest(target=target), self.assertRaises(SystemExit):
                 parse_args([*self.required_arguments("unit-tests"), *(("--target", target) if target else ())])

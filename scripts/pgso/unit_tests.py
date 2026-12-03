@@ -311,7 +311,10 @@ def parse_shard(text: str) -> tuple[int, int]:
     parts = text.split("/")
     if len(parts) != 2 or not all(part.isascii() and part.isdigit() for part in parts):
         raise PgsoError(f"invalid --shard {text!r}: expected <index>/<count> such as 1/3")
-    index, count = int(parts[0]), int(parts[1])
+    try:
+        index, count = int(parts[0]), int(parts[1])
+    except ValueError:
+        raise PgsoError("invalid --shard: shard numbers are too large") from None
     if count < 1 or not 1 <= index <= count:
         raise PgsoError(f"invalid --shard {text!r}: index must be from 1 to count")
     return (index, count)
