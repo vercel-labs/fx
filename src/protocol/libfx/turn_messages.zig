@@ -1,0 +1,297 @@
+//! A turn's messages from each of its hook points: the loop's events
+//! (`emit`), a tool call's card (`announceCall`), and a compaction's start
+//! (`beginCompaction`). The other hook points, a call's completion, command
+//! output, MCP and web progress, the turn's end and a subagent's report, are
+//! `TurnUpdates` calls of their own. Every front end that shows a turn as
+//! protocol messages calls these, fx acp for its clients and the TUI for
+//! itself, so both send the same messages in the same order
+//! (`tests/tla/acp/AcpTuiClient.tla` SameMessages). What only the front end
+//! knows comes through `Host`.
+const std = @import("std");
+const debug_trace = @import("../../libfx/lib.zig").debug_trace;
+const types = @import("../../libfx/lib.zig").types;
+const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
+const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const compaction_activity = @import("../../libfx/lib.zig").compaction_activity;
+const execution_memory = @import("../../libfx/lib.zig").execution_memory;
+const acp_types = @import("../acp/types.zig");
+const fx_messages = @import("fx_messages.zig");
+const turn_updates = @import("turn_updates.zig");
+const tool_call_presentation = @import("tool_call_presentation.zig");
+const libfx_steering = @import("libfx_steering.zig");
+
+const Allocator = std.mem.Allocator;
+const ToolCall = types.ToolCall;
+const TurnUpdates = turn_updates.TurnUpdates;
+
+/// What a turn's messages need from the front end that sends them. Each one
+/// is a read or a note to the front end's own state; none writes what the
+/// session saves.
+pub const Host = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+    /// Whether the session is a libfx kernel's, whose provider-executed
+    /// calls end on their terminal lifecycle event.
+    minimal_kernel: bool,
+
+    pub const VTable = struct {
+        /// The step's phase, for a steer that cuts the reply short.
+        note_steering_phase: *const fn (context: *anyopaque, step: u64, phase: libfx_steering.Phase) void,
+        /// A tool call the model announced.
+        note_steering_tools_phase: *const fn (context: *anyopaque) void,
+        /// A tool call that starts or ends.
+        note_steering_tool: *const fn (context: *anyopaque, call_id: []const u8, started: bool) void,
+        /// Whether `text` is shown for the first time in the session, which
+        /// shows a source-limit notice once.
+        claim_context_notice: *const fn (context: *anyopaque, alloc: Allocator, text: []const u8) anyerror!bool,
+        /// The finished turn's times and counts, which the turn's response reports.
+        keep_turn_summary: *const fn (context: *anyopaque, summary: ?types.TurnSummary) void,
+        /// A content filter blocked the request.
+        note_content_filter: *const fn (context: *anyopaque) void,
+        /// A call's card title and metadata, from the front end's tool
+        /// registry and MCP catalog. A read only.
+        describe_call: *const fn (context: *anyopaque, arena: Allocator, shown: ToolCall) Allocator.Error!tool_call_presentation.ToolCallPresentation,
+        /// The number the session's next saved compaction gets.
+        next_compaction_number: *const fn (context: *anyopaque) usize,
+    };
+};
+
+/// The messages for one of the loop's events, each lent for the call.
+/// Every kind has its own arm, with no catch-all, so a new kind doesn't
+/// compile until it is mapped (`tests/tla/acp/AcpTurnEvents.tla`,
+/// `tests/tla/agent_runtime/TurnEvents.tla` InOrder).
+pub fn emit(updates: *TurnUpdates, host: Host, event: agent_runtime.TurnEvent) !void {
+    switch (event) {
+        .worker => |worker| try pushWorkerEvent(updates, host, worker),
+        .text => |emission| try turn_updates.pushText(updates, emission),
+        .reasoning_delta => |delta| try turn_updates.pushReasoningDelta(updates, delta),
+        // fx acp shows no semantic notices, so the client gets the plain
+        // text, and nothing for a notice that has none.
+        .notice => |notice| if (notice.plain) |text| try turn_updates.pushSystemNotice(updates, text),
+        .turn_failure_notice => |notice| if (notice.plain) |text| try turn_updates.pushTurnFailureNotice(updates, text),
+        .hook_notice => |notice| try turn_updates.pushHookNotice(updates, notice.tone, notice.text),
+        .context_notice => |text| try pushContextNotice(updates, host, text),
+        // The same path: once per session, as a notice where the client
+        // shows them. ACP sends a notice as plain text, so the topic is not
+        // shown.
+        .session_notice => |notice| try pushContextNotice(updates, host, notice.text),
+        .http_error => |failure| try turn_updates.pushHttpError(updates, failure.status, failure.detail, failure.credential_source),
+    }
+}
+
+fn pushWorkerEvent(updates: *TurnUpdates, host: Host, event: worker_runtime.WorkerEvent) !void {
+    switch (event) {
+        .tool_lifecycle => |lifecycle| try pushToolLifecycle(updates, host, lifecycle),
+        .diff_block => |payload| try turn_updates.pushDiffBlock(updates, payload),
+        .route_recovery_status => |status| try pushRouteRecoveryStatus(updates, host, status),
+        .command_output_complete => |lifecycle_id| try pushCommandOutputComplete(updates, lifecycle_id),
+        .clear_route_recovery_status => try updates.clearModelRecoveryStatus(),
+        .turn_phase_update => |update| {
+            // A steer cuts the model request short, as in the fx CLI, from
+            // the `thinking` that provider admission sends before the first
+            // byte, but waits once the model streams a tool call's arguments.
+            host.vtable.note_steering_phase(host.context, update.step_id, switch (update.phase) {
+                .thinking, .generating => .reply,
+                .running, .waiting_for_subagent => .tools,
+            });
+            updates.progress.phase = update.phase;
+            try updates.sendTurnProgress();
+        },
+        .turn_token_update => |tokens| {
+            updates.progress.tokens = tokens;
+            try updates.sendTurnProgress();
+        },
+        .provider_resolved => |provider| {
+            const owned = try updates.alloc.dupe(u8, provider);
+            if (updates.progress.provider) |old| updates.alloc.free(old);
+            updates.progress.provider = owned;
+            try updates.sendTurnProgress();
+        },
+        .model_call => |call| try updates.sendModelCall(call),
+        // The response reports the turn's times and the tokens fx counted.
+        .finish_prompt => |finished| host.vtable.keep_turn_summary(host.context, finished.summary),
+        // A permission answer's feedback is the user's own words, which the
+        // model reads next. ACP's permission answers carry none today.
+        .append_user_feedback => |text| {
+            var message_id: acp_types.MessageIdBuffer = undefined;
+            _ = fx_messages.generateMessageId(&message_id);
+            var out: std.Io.Writer.Allocating = .init(updates.alloc);
+            defer out.deinit();
+            try acp_types.writeUserMessageChunk(&out.writer, &message_id, text);
+            try updates.sendUpdate(out.written());
+        },
+        // `propagate_grant` already kept the grant for this session
+        // (`retainAcpGrant`), and the client chose it.
+        .session_grant => {},
+        // fx's terminal opens its model picker after a turn fails on its
+        // model. The turn's error already reached the client, which offers
+        // its own choice of model, and of a Google API key.
+        .open_model_picker, .open_google_api_key_picker => {},
+        // The terminal's worker makes these from its own sinks and its input.
+        // The loop never sends them here; an ACP turn gets their content
+        // through its own sinks.
+        .begin_prompt,
+        .begin_prompt_with_skill_bindings,
+        .begin_presented_prompt,
+        .begin_resumed_prompt,
+        .begin_continued_prompt,
+        .append_agent_message,
+        .assistant_presentation,
+        .notification,
+        .question_requested,
+        .semantic_notice,
+        .api_status_text,
+        .credential_refreshed,
+        .command_output,
+        .context_compaction,
+        .error_text,
+        .restore_failed_prompt,
+        => debug_trace.logf("acp", "dropped worker event kind={s}: the loop never sends it to an ACP turn", .{@tagName(event)}),
+    }
+}
+
+/// A compaction starts: its operation, numbered as the session's next saved
+/// compaction.
+pub fn beginCompaction(updates: *TurnUpdates, host: Host) compaction_activity.OperationId {
+    return updates.beginCompaction(host.vtable.next_compaction_number(host.context));
+}
+
+fn pushRouteRecoveryStatus(updates: *TurnUpdates, host: Host, status: types.RouteRecoveryStatus) !void {
+    if (status.kind == .content_filter) host.vtable.note_content_filter(host.context);
+    try updates.sendModelRecoveryStatus(status);
+}
+
+/// The call a tool lifecycle event announces a card for, or null when it
+/// announces none: a provider search the model announced, or a call that
+/// starts. Its strings are the event's.
+pub fn lifecycleCardCall(event: types.ToolLifecycleEvent) ?ToolCall {
+    return switch (event) {
+        .provisional => |provisional| {
+            const tool_name = provisional.tool_name orelse return null;
+            if (!tool_presentation.isProviderSearchAlias(tool_name)) return null;
+            return .{
+                .id = provisional.id.call_id,
+                .name = tool_name,
+                .arguments_json = "{}",
+                .provenance = .provider_executed,
+            };
+        },
+        .authoritative_started => |started| .{
+            .id = started.id.call_id,
+            .name = started.tool_name,
+            .arguments_json = started.arguments_json orelse "{}",
+            .resolved_display_target = started.resolved_display_target,
+            .command_placement = started.command_placement,
+        },
+        .terminal, .progress, .turn_finished => null,
+    };
+}
+
+/// Announces a tool lifecycle event's card. A card that reached no client, because each one
+/// closed its output, is traced and dropped: the turn goes on, as for every display send.
+fn announceLifecycleCard(updates: *TurnUpdates, host: Host, call: ToolCall) !void {
+    var arena_state = std.heap.ArenaAllocator.init(updates.alloc);
+    defer arena_state.deinit();
+    _ = announceCall(updates, host, arena_state.allocator(), call) catch |err| switch (err) {
+        error.BrokenPipe => {
+            debug_trace.logf("acp", "dropped tool call card for ACP: call_id={s}: {s}", .{ call.id, @errorName(err) });
+            return;
+        },
+        else => return err,
+    };
+}
+
+fn pushToolLifecycle(updates: *TurnUpdates, host: Host, event: types.ToolLifecycleEvent) !void {
+    switch (event) {
+        .provisional => {
+            // A tool call the model announced is no reply a steer cuts short.
+            host.vtable.note_steering_tools_phase(host.context);
+            const call = lifecycleCardCall(event) orelse return;
+            try announceLifecycleCard(updates, host, call);
+        },
+        .authoritative_started => |started| {
+            host.vtable.note_steering_tool(host.context, started.id.call_id, true);
+            try announceLifecycleCard(updates, host, lifecycleCardCall(event).?);
+        },
+        .terminal => |terminal| {
+            host.vtable.note_steering_tool(host.context, terminal.id.call_id, false);
+            try updates.sendProviderTerminal(terminal.id.call_id, terminal.outcome, terminal.result, host.minimal_kernel);
+        },
+        .progress, .turn_finished => {},
+    }
+}
+
+fn pushContextNotice(updates: *TurnUpdates, host: Host, text: []const u8) !void {
+    if (!try host.vtable.claim_context_notice(host.context, updates.alloc, text)) return;
+    const with = updates.noticeParams(.info, text) catch |err| {
+        debug_trace.logf("acp", "dropped a context notice reason={s}", .{@errorName(err)});
+        return;
+    };
+    defer if (with) |params| updates.alloc.free(params);
+    turn_updates.deliverContextNotice(updates, with, text);
+}
+
+fn pushCommandOutputComplete(updates: *TurnUpdates, lifecycle_id: ?types.ToolLifecycleId) !void {
+    const id = lifecycle_id orelse return;
+    try updates.finishCommandOutput(id.call_id);
+}
+
+/// The subagent whose call `call_id` is, for a check the parent answers
+/// (`SubagentApprovalCheck` builds `subagent:<name>:<call>`), or null for
+/// main's own call.
+pub fn subagentCardAgent(call_id: []const u8) ?[]const u8 {
+    const prefix = "subagent:";
+    if (!std.mem.startsWith(u8, call_id, prefix)) return null;
+    const rest = call_id[prefix.len..];
+    const end = std.mem.findScalar(u8, rest, ':') orelse return null;
+    if (end == 0) return null;
+    return rest[0..end];
+}
+
+/// Announces `call`'s card once and returns the id it goes under, or the id
+/// it went under before.
+pub fn announceCall(updates: *TurnUpdates, host: Host, arena: Allocator, call: ToolCall) ![]const u8 {
+    if (try updates.publishedCallId(call.id)) |published| return published;
+    // A toolbox run shows as the tool it runs.
+    const shown = try tool_call_presentation.shownCall(arena, call);
+    const presentation = try host.vtable.describe_call(host.context, arena, shown);
+    const name = tool_call_presentation.acpToolName(shown.name);
+    const kind = tool_call_presentation.mapToolKind(name);
+    const masked_arguments = try execution_memory.redactToolArgumentsJson(
+        arena,
+        shown.name,
+        shown.arguments_json,
+    );
+    defer arena.free(masked_arguments);
+    var parsed_arguments: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
+        std.json.Value,
+        arena,
+        masked_arguments,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    defer if (parsed_arguments) |*parsed| parsed.deinit();
+    const raw_input = if (parsed_arguments) |*parsed| parsed.value else null;
+
+    // A check for another agent's call says whose it is, so main's screen
+    // never shows it as main's own.
+    var titled: std.Io.Writer.Allocating = .init(arena);
+    defer titled.deinit();
+    const title = if (subagentCardAgent(call.id)) |agent| blk: {
+        titled.writer.print("{s}: {s}", .{ agent, presentation.title }) catch return error.OutOfMemory;
+        break :blk titled.writer.buffered();
+    } else presentation.title;
+
+    return updates.announceToolCall(arena, .{
+        .call_id = call.id,
+        .provider_search = tool_presentation.isProviderSearchAlias(call.name),
+        .name = name,
+        .title = title,
+        .kind = kind,
+        .raw_input = raw_input,
+        .meta = presentation.meta,
+    });
+}
