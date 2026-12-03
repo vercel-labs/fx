@@ -5245,7 +5245,12 @@ const decided_cases = [_]DecidedCase{
 };
 
 test "an open line shows only the words whose final form is known" {
-    for (decided_cases) |case| try expectPreviewShows(std.testing.allocator, case);
+    for (decided_cases) |case| {
+        expectPreviewShows(std.testing.allocator, case) catch |err| {
+            std.debug.print("open line {f}\n", .{std.zig.fmtString(case.open)});
+            return err;
+        };
+    }
 }
 
 /// Checks that the tail of `case.open` shows what committing `case.shows` shows.
@@ -5269,10 +5274,7 @@ fn expectPreviewShows(alloc: Allocator, case: DecidedCase) !void {
     try commitCollect(alloc, &reference, null, &expected_events);
     const expected = try displayOf(alloc, expected_events.items);
     defer alloc.free(expected);
-    std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), std.mem.trimEnd(u8, preview.items, "\n")) catch |err| {
-        std.debug.print("open line {f}\n", .{std.zig.fmtString(case.open[case.open.len -| 200..])});
-        return err;
-    };
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), std.mem.trimEnd(u8, preview.items, "\n"));
 }
 
 test "a pipe line that the held table cannot take shows only its decided words" {
