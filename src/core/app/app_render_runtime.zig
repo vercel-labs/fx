@@ -597,13 +597,13 @@ pub fn Runtime(comptime App: type) type {
                 const theme_alloc = if (keeps_themes) scratch.allocator() else app.alloc;
                 const options: shared_theme.ParseOptions = .{ .truecolor = ui_render.truecolorIsEnabled() };
                 const resolved = (if (comptime @hasField(App, "theme_source"))
-                    app.theme_source.resolveNamedFor(app.alloc, theme_alloc, name, light, options)
+                    app.theme_source.resolve(app.alloc, theme_alloc, name, light, options)
                 else
                     themes.resolveNamed(theme_alloc, name, light, options)) catch |err| blk: {
                     debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
-                if (resolved) |theme| {
+                if (if (resolved) |result| result.loaded() else null) |theme| {
                     resolved_target = if (keeps_themes) try app.applied_themes.keep(app.alloc, theme) else theme;
                 }
             }

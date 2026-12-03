@@ -724,6 +724,9 @@ pub fn Runtime(comptime App: type) type {
                     .visibility = if (recording.active.show_inline_notice) .compact_and_full else .full_only,
                 }, true);
             }
+            if (startup.theme_notice) |body| {
+                try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
+            }
             {
                 var detail_writer: std.Io.Writer.Allocating = .init(app.alloc);
                 defer detail_writer.deinit();

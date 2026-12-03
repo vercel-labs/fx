@@ -642,9 +642,9 @@ fn probeTerminal(
             // rule as the interactive shell.
             var theme_source: themes.Source = .{};
             defer theme_source.deinit(std.heap.c_allocator);
-            const custom = theme_source.resolveNamed(std.heap.c_allocator, name, theme.light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch null;
-            if (custom) |resolved| {
-                ui_render.applyTheme(resolved, theme.rgb);
+            const resolved = theme_source.resolve(std.heap.c_allocator, std.heap.c_allocator, name, theme.light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch null;
+            if (if (resolved) |result| result.loaded() else null) |custom| {
+                ui_render.applyTheme(custom, theme.rgb);
             } else {
                 ui_render.initTheme(theme.light, theme.rgb);
             }

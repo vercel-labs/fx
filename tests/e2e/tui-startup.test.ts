@@ -1434,6 +1434,67 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
     TIMEOUT,
   );
 
+  // A theme name this fx cannot show, from a newer build, a removed file, or
+  // a typo, says so once with the name and the fix, and fx keeps its own
+  // colors.
+  async function expectThemeFallbackNotice(
+    root: string,
+    options: { fxTheme?: string; settingsTheme?: string },
+    expected: string,
+  ) {
+    const { escapes, stderrPath } = await startThemedSession(root, {}, { ...options, colorFgBg: "15;0" });
+    await Bun.sleep(500);
+    const pane = (await session!.capturePane()).replace(/\s+/g, " ");
+    expect(pane).toContain(expected);
+    expect(pane.split("so fx uses its own colors").length - 1).toBe(1);
+    // fx's own dark hint color, not the terminal's plain text.
+    expect(escapes).toContain("38;5;255");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }
+
+  for (const scenario of [
+    {
+      name: "a settings.json theme this fx does not have says so once and keeps fx's own colors",
+      options: { settingsTheme: "geist-from-a-newer-build" },
+      expected:
+        "theme: settings.json names geist-from-a-newer-build, which this fx doesn't have, so fx uses its own colors · pick one with /theme, or run fx config set theme fx",
+    },
+    {
+      name: "an FX_THEME this fx does not have says so once and keeps fx's own colors",
+      options: { fxTheme: "typo-theme", settingsTheme: "fx" },
+      expected:
+        "theme: FX_THEME names typo-theme, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
+    },
+    {
+      name: "a settings.json theme whose file is broken names the file and why, and keeps fx's own colors",
+      options: { settingsTheme: "mine" },
+      brokenFile: "mine.json",
+      expected:
+        "theme: settings.json names mine, but ~/.fx/themes/mine.json is not valid JSON, so fx uses its own colors · fix the file, or pick another with /theme",
+    },
+  ]) {
+    test(
+      scenario.name,
+      async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-fallback-")));
+        try {
+          if (scenario.brokenFile) {
+            mkdirSync(join(root, "home", ".fx", "themes"), { recursive: true });
+            writeFileSync(join(root, "home", ".fx", "themes", scenario.brokenFile), '{ "type": "dark", "colors": ');
+          }
+          await expectThemeFallbackNotice(root, scenario.options, scenario.expected);
+        } finally {
+          if (session) {
+            await session.kill();
+            session = null;
+          }
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "settings-pinned variant ignores live terminal mode flips",
     async () => {

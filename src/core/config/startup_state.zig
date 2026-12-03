@@ -114,6 +114,9 @@ pub const StartupState = struct {
     /// `shortcuts` from the profile, read by the same settings load as the rest.
     personal_shortcuts: shortcut_rules.Map = .{},
     theme_source: themes.Source = .{},
+    /// Why fx shows its own colors in place of the configured theme, for the
+    /// first frame's notices. Null when the theme shows.
+    theme_notice: ?[]u8 = null,
 
     pub fn deinit(self: *StartupState, alloc: Allocator) void {
         self.theme_source.deinit(alloc);
@@ -136,6 +139,7 @@ pub const StartupState = struct {
             alloc.free(self.config_diagnostics);
         }
         if (self.theme) |value| alloc.free(value);
+        if (self.theme_notice) |text| alloc.free(text);
         self.* = .{ .agent_step_limit = self.agent_step_limit };
     }
 

@@ -12,6 +12,7 @@ const request_recovery = @import("../agent/runtime/request_recovery.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const types = @import("../shared/types.zig");
 const startup_state = @import("../config/startup_state.zig");
@@ -326,7 +327,11 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     // builtin variant and skip the OSC 11 probe; any other value names a theme
     // file under ~/.fx/themes.
     var configured_theme: ?[]const u8 = state.theme;
-    if (startup_state.themeEnvOverride()) |value| configured_theme = value;
+    var theme_origin: themes.Origin = .settings;
+    if (startup_state.themeEnvOverride()) |value| {
+        configured_theme = value;
+        theme_origin = .env;
+    }
     if (if (configured_theme) |value| shared_theme.classifyValue(value) else null) |choice| {
         switch (choice) {
             .pin_light, .pin_dark => {
@@ -340,15 +345,16 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
                 shared_theme.setSource(name, false);
                 const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
                 ui_render.noteTerminalMode(detected.light);
-                const custom_theme = state.theme_source.resolveNamed(cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
+                const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
                     debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
-                if (custom_theme) |resolved| {
-                    ui_render.applyTheme(resolved, detected.rgb);
+                if (if (resolved) |result| result.loaded() else null) |theme| {
+                    ui_render.applyTheme(theme, detected.rgb);
                 } else {
                     ui_render.initTheme(detected.light, detected.rgb);
                 }
+                if (resolved) |*result| state.theme_notice = try themes.fallbackNotice(cfg.alloc, theme_origin, name, result);
             },
         }
     } else {
