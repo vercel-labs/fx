@@ -530,6 +530,11 @@ pub const Runtime = struct {
     /// flags stay as they are, so the caller's lock still covers the new area.
     fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition) !void {
         const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled);
+        // The terminal keeps the text color the old area gave it, so the new
+        // shadow starts with it and the end of fx ask still gives it back.
+        if (self.shell.shadow_vt) |old| {
+            if (next.shell.shadow_vt) |new| new.default_foreground = old.default_foreground;
+        }
         self.shell.deinit(self.alloc);
         self.shell = next.shell;
         self.metrics = next.metrics;
@@ -831,6 +836,44 @@ test "ask presentation gives the terminal its own text color back after a theme 
             try std.testing.expect(set != null and reset != null and reset.? > set.?);
         }
     }
+}
+
+test "fx ask gives the terminal its own text color back after an outside prompt" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer ui_render.applyTheme(saved, null);
+    var themed = saved;
+    themed.foreground = .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 };
+    ui_render.applyTheme(themed, null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-prompt-foreground.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12, .divider_bottom_row = 12, .hint_row = 12 }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+    try runtime.pushText("answer\n");
+    try runtime.beginOutsidePrompt();
+    try std.testing.expectEqual(@as(?u24, 0xc80df5), runtime.shell.shadow_vt.?.default_foreground);
+    // The prompt's rows stay, and a new live area starts below them. fx ask
+    // can end before it draws there.
+    try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 });
+    runtime.unlock();
+    try runtime.restoreTerminal();
+
+    var bytes: [64 * 1024]u8 = undefined;
+    const written = bytes[0..try output.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+    const set = std.mem.find(u8, written, "\x1b]10;#c80df5\x1b\\").?;
+    const reset = std.mem.findLast(u8, written, ui_terminal.foreground_reset_sequence) orelse return error.TestExpectedEqual;
+    try std.testing.expect(reset > set);
 }
 
 test "ask presentation carries the light theme into semantic code blocks" {
