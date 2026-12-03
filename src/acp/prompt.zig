@@ -7331,7 +7331,7 @@ test "a turn keeps the custom providers it started with while session/set_config
     var state: server.ServerState = undefined;
     try fixture.connect(alloc, &state);
     defer state.deinit();
-    const new_params = try std.fmt.allocPrint(alloc, "{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{fixture.workspace});
+    const new_params = try alloc.print("{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{fixture.workspace});
     defer alloc.free(new_params);
     var new_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/new", .params_raw = new_params };
     try server.dispatch(&state, alloc, &new_msg);
@@ -7346,7 +7346,7 @@ test "a turn keeps the custom providers it started with while session/set_config
     var switches: usize = 0;
     while (switches < 16 and !reader.failed.load(.seq_cst)) : (switches += 1) {
         const to_gateway = switches % 2 == 0;
-        const params = try std.fmt.allocPrint(alloc, "{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"{s}\"}}", .{ session.session_id, if (to_gateway) "gateway" else "local" });
+        const params = try alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"{s}\"}}", .{ session.session_id, if (to_gateway) "gateway" else "local" });
         defer alloc.free(params);
         var msg = jsonrpc.Message{ .id = .{ .integer = 3 }, .method = "session/set_config_option", .params_raw = params };
         try server.dispatch(&state, alloc, &msg);
@@ -7480,7 +7480,7 @@ test "another client's session/new waits for the catalog's first load under the 
     defer first.deinit();
     const session = try fixture.openLocalSession(alloc, &first);
 
-    const new_params = try std.fmt.allocPrint(alloc, "{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{fixture.workspace});
+    const new_params = try alloc.print("{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{fixture.workspace});
     defer alloc.free(new_params);
     var states: [8]server.ServerState = undefined;
     var loop = InitializeLoop{ .fixture = &fixture, .states = &states, .then = "session/new", .then_params = new_params };
