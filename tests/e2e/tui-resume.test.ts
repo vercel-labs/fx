@@ -5589,6 +5589,60 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "after /theme geist, the exit prints the resume command in fx's own dim color",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-exit-theme-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    const marker = "EXIT_AFTER_THEME_SAVED_HISTORY";
+    mkdirSync(home);
+    mkdirSync(workspace);
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([fakeGatewayFinalText(marker)]);
+    let active: TmuxSession | null = null;
+    try {
+      active = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: realpathSync(workspace),
+        env: { ...gatewayEnv(home, gateway), FX_THEME: "dark" },
+        stderrPath,
+        width: 120,
+        height: 32,
+        remainOnExit: true,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("Save this conversation before the theme changes.");
+      await active.waitForText(marker, TIMEOUT);
+      const sessionId = sessionIdFromHome(home);
+      await active.sendText("/theme geist");
+      await active.waitForText("theme: geist", TIMEOUT);
+
+      // The session frees the themes it kept as it exits, and the resume
+      // line prints after that, so it must draw in fx's own static dim
+      // style, never from the freed copy of geist's.
+      await active.sendText("/quit");
+      await waitForCondition(
+        () => active?.paneStatus().dead === true,
+        "the exit pane to stop",
+      );
+      expect(paneExitMatches(active.paneStatus(), 0)).toBe(true);
+      const ansiScrollback = await active.captureFullScrollbackEscapes();
+      const command = `${RESUME_COMMAND} ${sessionId}`;
+      expect(ansiScrollback).toContain(
+        `\x1b[38;5;245m${RESUME_LABEL}\x1b[39m\n\x1b[38;5;245m${command}\x1b[39m`,
+      );
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      if (active) await active.kill();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a narrow terminal keeps the resume command alone on its own line",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-exit-narrow-")));
