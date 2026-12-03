@@ -17,7 +17,7 @@ const session_persistence = @import("../session/session_persistence.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const child_run_mod = @import("child_run.zig");
 const profiles = @import("../profiles/profiles.zig");
-const tool_set = @import("../tooling/tool_set.zig");
+const tool_set = @import("../tooling/tooling.zig").tool_set;
 
 /// How many history turns an agent's session keeps in memory.
 pub const max_history_turns: usize = 8;

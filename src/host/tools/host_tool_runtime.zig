@@ -2,8 +2,8 @@ const std = @import("std");
 const stream_provider = @import("../../core/agent/stream_provider.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
-const tool_set = @import("../../core/tooling/tool_set.zig");
+const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
+const tool_set = @import("../../core/tooling/tooling.zig").tool_set;
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;

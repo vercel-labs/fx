@@ -3,7 +3,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const types = @import("../core/shared/types.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const json_comparison = @import("../core/shared/json_comparison.zig");
-const tool_args = @import("../core/tooling/tool_args.zig");
+const tool_args = @import("../core/tooling/tooling.zig").tool_args;
 const json_depth = @import("../core/shared/json_depth.zig");
 
 const max_id_bytes = 64;

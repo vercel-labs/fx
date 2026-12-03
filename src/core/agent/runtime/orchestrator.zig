@@ -1,6 +1,6 @@
 const std = @import("std");
 const sort_utils = @import("../../shared/sort_utils.zig");
-const toolbox = @import("../../tooling/toolbox.zig");
+const toolbox = @import("../../tooling/tooling.zig").toolbox;
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const skill_runtime = @import("../../../libfx/skills/skills.zig").skill_runtime;
 const skill_contract = @import("../../../libfx/skills/skills.zig").skill_contract;
@@ -38,13 +38,13 @@ const secret = @import("../../auth/secret.zig");
 const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
 const credential_authority = @import("../../auth/credential_authority.zig");
-const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
-const model_tool_schema = @import("../../tooling/model_tool_schema.zig");
-const command_result_mapping = @import("../../tooling/command_result_mapping.zig");
-const tooling_presentation = @import("../../tooling/tool_presentation.zig");
-const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
+const tool_dispatch = @import("../../tooling/tooling.zig").tool_dispatch;
+const model_tool_schema = @import("../../tooling/tooling.zig").model_tool_schema;
+const command_result_mapping = @import("../../tooling/tooling.zig").command_result_mapping;
+const tooling_presentation = @import("../../tooling/tooling.zig").tool_presentation;
+const tool_result_errors = @import("../../tooling/tooling.zig").tool_result_errors;
 const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
-const tool_args = @import("../../tooling/tool_args.zig");
+const tool_args = @import("../../tooling/tooling.zig").tool_args;
 const hooks = @import("../../../libfx/hooks/hooks.zig");
 const command_environment = @import("../../execution/command_environment.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
@@ -92,7 +92,7 @@ const resend_strategy = @import("resend_strategy.zig");
 const output_limit = @import("output_limit.zig");
 const runtime_request_recovery = @import("request_recovery.zig");
 const response_language = @import("response_language.zig");
-const tool_mcp_runtime = @import("../../tooling/tool_mcp_runtime.zig");
+const tool_mcp_runtime = @import("../../tooling/tooling.zig").tool_mcp_runtime;
 
 const Allocator = std.mem.Allocator;
 

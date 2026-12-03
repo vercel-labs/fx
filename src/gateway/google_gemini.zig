@@ -13,7 +13,7 @@ const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const gemini_errors = @import("gemini_errors.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
 const google_gemini_models = @import("google_gemini_models.zig");
-const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
+const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
 const text_utils = @import("../core/shared/text_utils.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 

@@ -3,8 +3,8 @@ const builtin = @import("builtin");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const skill_contract = @import("../../../libfx/skills/skills.zig").skill_contract;
 const types = @import("../../shared/types.zig");
-const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
-const tool_projection = @import("../../tooling/tool_projection.zig");
+const tool_dispatch = @import("../../tooling/tooling.zig").tool_dispatch;
+const tool_projection = @import("../../tooling/tooling.zig").tool_projection;
 const io_mod = @import("../../shared/io.zig");
 
 const runtime_deps = @import("deps.zig");

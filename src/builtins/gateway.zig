@@ -32,8 +32,8 @@ const shared_types = @import("../core/shared/types.zig");
 const web_search_contract = @import("../host/tools/web_search_contract.zig");
 const web_search_policy = @import("../host/tools/web_search_policy.zig");
 const web_search_provider = @import("../host/tools/web_search_provider.zig");
-const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
 const sort_utils = @import("../core/shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
