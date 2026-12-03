@@ -422,6 +422,10 @@ const ShellCommand = struct {
     open: [max_depth]Context = undefined,
     depth: usize = 0,
     word_start: bool = true,
+    /// Set when a line ends in `$` and a line continuation, so the first byte
+    /// of the next line is the one after the `$`, as in `$\<newline>(`. Its
+    /// value says whether `$'` quotes there.
+    pending_dollar: ?bool = null,
 
     /// What one byte does in the innermost open context.
     const Step = union(enum) {
@@ -447,12 +451,21 @@ const ShellCommand = struct {
             if (byte == '\\' and innermost != .single) {
                 // The removed newline joins the next line to this word.
                 if (i + 1 == line.len) return true;
+                // An escaped byte after a `$`, as in `$\<newline>\(`, opens nothing.
+                self.pending_dollar = null;
                 i += 1;
                 self.word_start = false;
                 continue;
             }
             const next: u8 = if (i + 1 < line.len) line[i + 1] else '\n';
-            const step: Step = if (innermost) |context| switch (context) {
+            // The byte after a `$` that ended the line before, past its line continuation.
+            const after_dollar: ?Step = if (self.pending_dollar) |ansi_c| blk: {
+                self.pending_dollar = null;
+                const opened = expansion(byte, ansi_c);
+                break :blk if (opened == .opens) opened else null;
+            } else null;
+            if (byte == '$' and next == '\\' and i + 2 == line.len) self.pending_dollar = dollarQuotes(self, innermost);
+            const step: Step = if (after_dollar) |opened| opened else if (innermost) |context| switch (context) {
                 .single, .ansi_c => if (byte == '\'') .closes else .word,
                 .backquote => if (byte == '`') .closes else .word,
                 .double => switch (byte) {
@@ -512,6 +525,18 @@ const ShellCommand = struct {
             '#' => if (self.word_start) .comment else .word,
             ' ', '\t', ';', '&', '|', '<', '>' => .separator,
             else => .word,
+        };
+    }
+
+    /// Whether a `$` in `innermost` can open anything, and if so whether `$'`
+    /// quotes there, as `expansion` reads it. Null where `$` is plain text.
+    fn dollarQuotes(self: *const ShellCommand, innermost: ?Context) ?bool {
+        const context = innermost orelse return true;
+        return switch (context) {
+            .single, .ansi_c, .backquote => null,
+            .double => false,
+            .parameter => !self.inDoubleQuotes(),
+            .command => true,
         };
     }
 
@@ -1435,6 +1460,22 @@ test "prompted command edges: escaped quotes, joined lines, comments in substitu
             "still quoted\n",
         "echo \"open\nstill quoted\n",
     );
+}
+
+test "a $ before a line continuation opens the substitution on the next line" {
+    // sh, dash, bash, and zsh read `$\<newline>(` as `$(`, so the command goes
+    // on until its `)`, and the line after it is output.
+    const reply = "```bash\n$ echo $\\\n(echo a;\necho b)\na b\n$ echo done\ndone\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("echo $\\\n(echo a;\necho b)\necho done\n", targets[1].text);
+    // An escaped byte after the continuation opens nothing, so the command
+    // ends at its line.
+    const escaped = "```bash\n$ echo $\\\n\\(echo a;\necho b)\n$ echo done\ndone\n```\n";
+    const plain = try collect(std.testing.allocator, &.{escaped});
+    defer free(std.testing.allocator, plain);
+    try std.testing.expectEqualStrings("echo $\\\n\\(echo a;\necho done\n", plain[1].text);
 }
 
 test "a # that starts a line inside $(...) starts a comment" {
