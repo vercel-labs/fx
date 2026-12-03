@@ -550,7 +550,7 @@ const FloodRunner = struct {
     first_failure: std.atomic.Value(bool) = .init(false),
     frames_after_failure: std.atomic.Value(usize) = .init(0),
 
-    fn run(context: ?*anyopaque, reader: transport.Reader, writer: transport.Writer) void {
+    fn run(context: ?*anyopaque, reader: transport.Reader, writer: frame_writer.Writer) void {
         const self: *FloodRunner = @ptrCast(@alignCast(context.?));
         var input = reader;
         var output = writer;
