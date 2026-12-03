@@ -14652,6 +14652,248 @@ test "_sh.fx/journal/snapshot answers each request with the same bytes" {
     try std.testing.expectEqual(@as(usize, 1), fixture.attachments.payloads.items.len);
 }
 
+/// The journal events `events` as the JSON array a host stores, from seq 1.
+fn pinJournalEvents(alloc: Allocator, events: []const journal_events.Event, stored: ?*const session_codec.StoredImages) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var cursor: journal_events.Cursor = .{};
+    try out.writer.writeByte('[');
+    for (events, 0..) |event, index| {
+        if (index > 0) try out.writer.writeByte(',');
+        cursor = if (stored) |names| try cursor.writeNamingImages(&out.writer, event, names) else try cursor.write(&out.writer, event);
+    }
+    try out.writer.writeByte(']');
+    return out.toOwnedSlice();
+}
+
+fn pinOpenTurn() session_codec.RecoveryCheckpoint {
+    return .{
+        .turn_id = 2,
+        .user = .{ .text = @constCast("open prompt") },
+        .assistant_source = @constCast(""),
+        .cause = .network_interrupted,
+        .action = .retrying_request,
+        .authority = .{ .provider = .gateway, .model = @constCast("fake/model") },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 3,
+        .consumed_provider_attempts = 0,
+    };
+}
+
+/// Puts `bytes` in the fixture's store and returns the params that name it as `field`.
+fn pinAttachmentParams(fixture: *JournalPinFixture, session_id: []const u8, field: []const u8, bytes: []const u8, extra: []const u8) ![]u8 {
+    const id = try fixture.attachments.store().put(bytes);
+    return std.testing.allocator.print("{{\"sessionId\":\"{s}\",\"{s}\":{d}{s}}}", .{ session_id, field, id, extra });
+}
+
+fn expectPinOpen(fixture: *JournalPinFixture, session_id: []const u8, events: []const u8, extra: []const u8, expected: []const u8) !void {
+    const params = try pinAttachmentParams(fixture, session_id, "journalAttachment", events, extra);
+    defer std.testing.allocator.free(params);
+    try fixture.expectAnswer(sh_fx.method.journal_open, params, expected);
+}
+
+test "_sh.fx/journal/open answers each request with the same bytes" {
+    const alloc = std.testing.allocator;
+    var fixture: JournalPinFixture = undefined;
+    fixture.init(alloc);
+    defer fixture.deinit();
+    const session = try fixture.open("s-pin");
+    const used = try fixture.open("s-used");
+    used.session_rt.agent.fresh = false;
+    const method = sh_fx.method.journal_open;
+    const invalid_params = "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid journal params\"}}\n";
+    const invalid = "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid journal\"}}\n";
+    const too_large = "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Journal is too large\"}}\n";
+
+    // An open journal writes frames only a client that lists sh.fx/journal reads.
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"The journal needs the sh.fx/journal capability in clientCapabilities._meta\"}}\n");
+    fixture.state.extensions = sh_fx.Set.initMany(&.{.journal});
+    try fixture.expectAnswer(method, null, invalid_params);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"other\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"other\"}}}\n");
+
+    // The attachments.
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"journalAttachment\":\"1\"}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"journalAttachment\":99}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"snapshotAttachment\":0}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"snapshotAttachment\":99}", invalid);
+    fixture.host.cfg.host_attachments = null;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"journalAttachment\":1}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"snapshotAttachment\":1}", invalid);
+    fixture.host.cfg.host_attachments = fixture.attachments.store();
+    const big = try alloc.alloc(u8, @max(libfx_journal.max_load_bytes, journal_events.max_snapshot_bytes) + 1);
+    defer alloc.free(big);
+    @memset(big, ' ');
+    try expectPinOpen(&fixture, "s-pin", big, "", too_large);
+    {
+        const params = try pinAttachmentParams(&fixture, "s-pin", "snapshotAttachment", big, "");
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, too_large);
+    }
+
+    // The flags and the image window.
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"inputsDurable\":\"yes\"}", invalid_params);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"imageStore\":1}", invalid_params);
+    for ([_][]const u8{ "[]", "{\"images\":0}", "{\"bytes\":-1}", "{\"images\":\"4\"}", "{\"frames\":4}" }) |window| {
+        const params = try alloc.print("{{\"sessionId\":\"s-pin\",\"imageWindow\":{s}}}", .{window});
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, invalid_params);
+    }
+
+    // What the events can be.
+    try expectPinOpen(&fixture, "s-pin", "not a journal", "", invalid);
+    const history = [_]types.HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("hello") }, .assistant = @constCast("world") } }};
+    const committed = try pinJournalEvents(alloc, &.{.{ .turn_committed = history[0] }}, null);
+    defer alloc.free(committed);
+    const newer = try std.mem.replaceOwned(u8, alloc, committed, "\"v\":1,", "\"v\":99,");
+    defer alloc.free(newer);
+    try expectPinOpen(&fixture, "s-pin", newer, "", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Journal was written by a newer fx\"}}\n");
+    const out_of_order = try std.mem.replaceOwned(u8, alloc, committed, "\"seq\":1,", "\"seq\":2,");
+    defer alloc.free(out_of_order);
+    try expectPinOpen(&fixture, "s-pin", out_of_order, "", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Journal events are out of order\"}}\n");
+    {
+        var many: [journal_events.max_history_turns + 1]journal_events.Event = undefined;
+        for (&many) |*event| event.* = .{ .turn_committed = history[0] };
+        const events = try pinJournalEvents(alloc, &many, null);
+        defer alloc.free(events);
+        try expectPinOpen(&fixture, "s-pin", events, "", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Journal holds more than 1024 turns\"}}\n");
+    }
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-used\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"A journal opens only on a new session\"}}\n");
+
+    // A journal with a finished turn, a follow-up no turn ran, and an open turn that left a call running.
+    const call = [_]types.ToolCall{.{ .id = "call-1", .name = "shell", .arguments_json = "{\"cmd\":\"ls\"}" }};
+    const open_events = try pinJournalEvents(alloc, &.{
+        .{ .turn_committed = history[0] },
+        .{ .input_accepted = .{ .id = "in-1", .text = "then add tests", .kind = .follow_up } },
+        .{ .turn_progress = .{ .checkpoint = pinOpenTurn(), .model = "fake/model", .turn_id = "t-open" } },
+        .{ .tool_intent = &call },
+    }, null);
+    defer alloc.free(open_events);
+    try expectPinOpen(&fixture, "s-pin", open_events, ",\"inputsDurable\":true,\"imageWindow\":{\"images\":3,\"bytes\":1000}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"turns\":1,\"resumable\":true,\"openTurnId\":\"t-open\",\"runningCalls\":[{\"id\":\"call-1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}],\"followUps\":[{\"id\":\"in-1\",\"text\":\"then add tests\"}]}}\n");
+    try std.testing.expect(session.journal.?.inputs_durable);
+    try std.testing.expectEqual(@as(usize, 3), session.journal.?.image_window.max_images);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Journal is already open\"}}\n");
+
+    // No attachment is an empty journal.
+    _ = try fixture.open("s-empty");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-empty\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"turns\":0,\"resumable\":false,\"followUps\":[]}}\n");
+
+    // A yielded open turn says so.
+    const yielded_events = try pinJournalEvents(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = pinOpenTurn(), .model = "fake/model", .turn_id = "t-yield" } },
+        .turn_yielded,
+    }, null);
+    defer alloc.free(yielded_events);
+    _ = try fixture.open("s-yield");
+    try expectPinOpen(&fixture, "s-yield", yielded_events, "", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"turns\":0,\"resumable\":true,\"yielded\":true,\"openTurnId\":\"t-yield\",\"followUps\":[]}}\n");
+}
+
+test "_sh.fx/journal/stage_images answers each request with the same bytes, and the open that needs them" {
+    const alloc = std.testing.allocator;
+    var fixture: JournalPinFixture = undefined;
+    fixture.init(alloc);
+    defer fixture.deinit();
+    fixture.state.extensions = sh_fx.Set.initMany(&.{.journal});
+    const session = try fixture.open("s-pin");
+    const method = sh_fx.method.journal_stage_images;
+    const invalid = "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid journal images\"}}\n";
+    const too_large = "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Journal images are too large\"}}\n";
+
+    // A journal whose one turn names an image the host stored.
+    const shot = "\x89PNG\r\n\x1a\nstaged shot";
+    var name = session_codec.imageNameOf(shot);
+    var stored: session_codec.StoredImages = .{};
+    defer stored.deinit(alloc);
+    try stored.add(alloc, name);
+    var images = [_]types.ImageAttachment{.{ .id = 1, .path = @constCast("inline://image"), .media_type = @constCast("image/png"), .snapshot_sha256 = &name, .inline_data = @constCast(shot) }};
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("look"), .images = &images }, .assistant = @constCast("ok") } };
+    const events = try pinJournalEvents(alloc, &.{.{ .turn_committed = turn }}, &stored);
+    defer alloc.free(events);
+    const needed = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{{\"imagesNeeded\":[\"{s}\"]}}}}\n", .{&name});
+    defer alloc.free(needed);
+    try expectPinOpen(&fixture, "s-pin", events, ",\"imageStore\":true", needed);
+    try std.testing.expect(session.journal == null);
+
+    try fixture.expectAnswer(method, null, invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"other\",\"images\":[]}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"other\"}}}\n");
+    fixture.host.cfg.host_attachments = null;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[{}]}", invalid);
+    fixture.host.cfg.host_attachments = fixture.attachments.store();
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[]}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":{}}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[1]}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[{\"attachment\":1}]}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[{\"name\":7,\"attachment\":1}]}", invalid);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[{\"name\":\"not-a-name\",\"attachment\":1}]}", invalid);
+    const named = struct {
+        fn params(name_text: []const u8, attachment: []const u8) ![]u8 {
+            return std.testing.allocator.print("{{\"sessionId\":\"s-pin\",\"images\":[{{\"name\":\"{s}\",\"attachment\":{s}}}]}}", .{ name_text, attachment });
+        }
+    }.params;
+    inline for (.{ "\"1\"", "0", "99" }) |attachment| {
+        const params = try named(&name, attachment);
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, invalid);
+    }
+    {
+        const over = try alloc.alloc(u8, image_attachments.max_image_bytes + 1);
+        defer alloc.free(over);
+        @memset(over, 1);
+        const id = try fixture.attachments.store().put(over);
+        const id_text = try alloc.print("{d}", .{id});
+        defer alloc.free(id_text);
+        const params = try named(&name, id_text);
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, too_large);
+    }
+    {
+        const id = try fixture.attachments.store().put("other bytes");
+        const id_text = try alloc.print("{d}", .{id});
+        defer alloc.free(id_text);
+        const params = try named(&name, id_text);
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Image does not match its name\"}}\n");
+    }
+    // Past the staging limits: the image count, then the bytes.
+    {
+        const id = try fixture.attachments.store().put(shot);
+        const id_text = try alloc.print("{d}", .{id});
+        defer alloc.free(id_text);
+        const params = try named(&name, id_text);
+        defer alloc.free(params);
+        var filler: usize = 0;
+        while (session.staged_images.images.count() < max_staged_images) : (filler += 1) {
+            var text: [24]u8 = undefined;
+            const bytes = try alloc.dupe(u8, try std.mem.print(&text, "filler {d}", .{filler}));
+            try session.staged_images.add(alloc, session_codec.imageNameOf(bytes), bytes);
+        }
+        try fixture.expectAnswer(method, params, too_large);
+        session.staged_images.clear(alloc);
+        session.staged_images.bytes = max_staged_image_bytes;
+        const again = try fixture.attachments.store().put(shot);
+        const again_text = try alloc.print("{d}", .{again});
+        defer alloc.free(again_text);
+        const again_params = try named(&name, again_text);
+        defer alloc.free(again_params);
+        try fixture.expectAnswer(method, again_params, too_large);
+        session.staged_images.bytes = 0;
+    }
+    {
+        const id = try fixture.attachments.store().put(shot);
+        const id_text = try alloc.print("{d}", .{id});
+        defer alloc.free(id_text);
+        const params = try named(&name, id_text);
+        defer alloc.free(params);
+        try fixture.expectAnswer(method, params, "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"staged\":1}}\n");
+    }
+
+    // The next open finds the image, and staging after it is refused.
+    try expectPinOpen(&fixture, "s-pin", events, ",\"imageStore\":true", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"turns\":1,\"resumable\":false,\"followUps\":[]}}\n");
+    try std.testing.expectEqual(@as(usize, 0), session.staged_images.images.count());
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"images\":[{}]}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Journal is already open\"}}\n");
+}
+
 test "eb03: ACP steering records input_accepted unless session journal declares inputs_durable" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
