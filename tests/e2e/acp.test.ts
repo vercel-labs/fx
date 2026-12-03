@@ -37,7 +37,7 @@ import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
-import { childLines, childWork, copyV1Fixture, logLines, logLinesWithCopies, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { childLines, childWork, copyV1Fixture, endedLogLines, logLines, logLinesWithCopies, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
 import { processAlive } from "./process-alive";
@@ -17938,6 +17938,10 @@ describe("acp: model-independent", () => {
   const reloadChildOutcomes = (home: string, id: string): string[] =>
     (logLines(home, id) as any[]).filter((line) => line.kind === "child_finished").map((line) => line.outcome);
 
+  /** The same outcomes, read strictly: for a log fx has stopped writing on its own. */
+  const endedReloadChildOutcomes = (home: string, id: string): string[] =>
+    (endedLogLines(home, id) as any[]).filter((line) => line.kind === "child_finished").map((line) => line.outcome);
+
   /** Whether a subagent's approval request is registered and its turn waits for the answer. The hook that
    * says it asks comes earlier, while the request is still being prepared. */
   const approvalWaitRegistered = (tracePath: string): boolean =>
@@ -18514,7 +18518,7 @@ describe("acp: model-independent", () => {
         const code = await client.waitForExit(TIMEOUT);
         // The exit code and stderr together, so a failure shows what the process said.
         expect({ code, stderr: client.stderr }).toEqual({ code: 0, stderr: "" });
-        expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["interrupted"]);
+        expect(endedReloadChildOutcomes(root.home, sessionId)).toEqual(["interrupted"]);
       } finally {
         await client?.close();
         gateway.stop();
@@ -19457,8 +19461,7 @@ describe("acp: model-independent", () => {
         const outcomesIn = (lines: any[]): string[] => lines.filter((line) => line.kind === "child_finished").map((line) => line.outcome);
         // While fx runs, a line it is still writing is left out; once it has exited, its log is read strictly.
         const childOutcomes = (sessionId: string): string[] => outcomesIn(logLines(root.home, sessionId) as any[]);
-        const endedChildOutcomes = (sessionId: string): string[] =>
-          outcomesIn(parseEndedJsonlLines(readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8")));
+        const endedChildOutcomes = (sessionId: string): string[] => outcomesIn(endedLogLines(root.home, sessionId));
         try {
           client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
           const sessionId = await startAutoSession(client);
@@ -19522,7 +19525,7 @@ describe("acp: model-independent", () => {
       });
       // fx has exited when this reads the log, so it reads it strictly.
       const childOutcomes = (sessionId: string): string[] =>
-        parseEndedJsonlLines<any>(readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8"))
+        (endedLogLines(root.home, sessionId) as any[])
           .filter((line) => line.kind === "child_finished")
           .map((line) => line.outcome);
       try {

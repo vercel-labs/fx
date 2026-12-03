@@ -90,6 +90,13 @@ export function logLines(home: string, id: string): LogLine[] {
   return lines;
 }
 
+/// Every line of a session's log that fx has stopped writing on its own. A torn last line or a blank line throws, and no turn is superseded, as in logLines.
+export function endedLogLines(home: string, id: string): LogLine[] {
+  const lines = parseEndedJsonlLines<LogLine>(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"));
+  expect(lines.filter((line) => line.type === "superseded")).toEqual([]);
+  return lines;
+}
+
 const crcTable = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {

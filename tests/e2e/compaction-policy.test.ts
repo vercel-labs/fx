@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { compactionRecordPath, logLines, sessionDir } from "./saved-sessions";
+import { compactionRecordPath, endedLogLines, logLines, sessionDir } from "./saved-sessions";
 import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
@@ -75,7 +75,7 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
     // The turn is only a user message and a final reply, which both stay, so
     // there is nothing for the model to summarize.
     expect(summaryCalls).toBe(0);
-    const checkpoints = logLines(home, seed.session_id).filter((line: any) => line.kind === "compacted");
+    const checkpoints = endedLogLines(home, seed.session_id).filter((line: any) => line.kind === "compacted");
     expect(checkpoints.length).toBe(1);
     const saved: string = (checkpoints[0] as any).data.summary;
     expect(saved.startsWith(checkpointMarker)).toBe(true);
@@ -186,7 +186,9 @@ async function toolboxRun(model: string, label: string, phases: { phase: string;
       const found = request.prompt.find((message: any) => message.role === "system" && typeof message.content === "string" && message.content.startsWith(TOOLBOX_MENU));
       return found?.content ?? null;
     });
-    const result = { home, sessionId, bodies: agentBodies, menus, outputs, errors, compactions: logLines(home, sessionId).filter((line: any) => line.kind === "compacted").length };
+    // Each run's exit code was checked against the one expected, so fx ended on its own.
+    const lines = endedLogLines(home, sessionId);
+    const result = { home, sessionId, bodies: agentBodies, menus, outputs, errors, compactions: lines.filter((line: any) => line.kind === "compacted").length };
     passed = true;
     return result;
   } finally {
@@ -562,7 +564,7 @@ function followUpSession(label: string, reply: (request: any) => Response) {
     } finally { clearTimeout(timer); }
   }
   function latestCheckpoint(id: string) {
-    const saved = logLines(home, id).filter((line: any) => line.kind === "compacted").at(-1) as any;
+    const saved = endedLogLines(home, id).filter((line: any) => line.kind === "compacted").at(-1) as any;
     return JSON.parse(saved.data.summary.slice(checkpointMarker.length));
   }
   function done(passed: boolean) {
