@@ -988,7 +988,9 @@ pub fn Bindings(comptime App: type) type {
 
         fn agentFinalizeTurn(ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            if (messageReads(agent) != null) tui_messages.endTurn(outcome, agent.worker.turn_cancel_requested.load(.seq_cst));
+            if (comptime shows_messages) if (messageReads(agent) != null) {
+                tui_messages.endTurn(outcome, agent.worker.turn_cancel_requested.load(.seq_cst));
+            };
             try agent.worker.pushTurnFinished(std.heap.c_allocator, .{
                 .turn_id = turn_id,
                 .outcome = outcome,
