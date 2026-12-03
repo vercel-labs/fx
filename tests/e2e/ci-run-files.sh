@@ -14,6 +14,16 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
+# Every argument is checked before any file runs, so a malformed plan fails at
+# once. tests/e2e/e2e-part.ts checks that the part is not past the parts.
+split_unit='^[^#]+#[1-9][0-9]*/[1-9][0-9]*$'
+for unit in "$@"; do
+  if [[ "$unit" == *"#"* && ! "$unit" =~ $split_unit ]]; then
+    printf '%s: each argument must be <test-file> or <test-file>#<part>/<parts>, such as 1/2: %s\n' "$0" "$unit" >&2
+    exit 2
+  fi
+done
+
 cd "$(dirname "$0")" || exit 1
 
 tmux_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fx-e2e-tmux"

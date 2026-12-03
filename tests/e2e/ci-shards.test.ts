@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { buildShardPlan, restrictToFiles, selectShard, shardUnits } from "./ci-shards";
+import { parsePart } from "./e2e-part";
+import { wholeEnvTmuxLines } from "./whole-env-scan";
 
 const files = ["a.test.ts", "b.test.ts", "c.test.ts", "d.test.ts"];
 
@@ -122,6 +124,37 @@ describe("CI shard planner", () => {
     expect(assigned).toEqual(files);
     expect(new Set(assigned).size).toBe(files.length);
     expect(selectShard(plan, 0)).toEqual(plan.shards[0]);
+  });
+
+  // A shard count written in a workflow can disagree with its matrix: a count
+  // above the number of shards that run leaves the files of the missing
+  // shards unrun. strategy.job-total is the number of shards that run.
+  test("every workflow gives ci-shards.ts its matrix's shard count, and none sets SHARD_COUNT", () => {
+    type Env = Record<string, unknown> | null | undefined;
+    const setsCount = (env: Env) => env !== undefined && env !== null && Object.hasOwn(env, "SHARD_COUNT");
+    const workflows = join(import.meta.dir, "..", "..", ".github", "workflows");
+    const problems: string[] = [];
+    let planners = 0;
+    for (const file of readdirSync(workflows).filter((name) => /\.ya?ml$/.test(name)).sort()) {
+      const workflow = Bun.YAML.parse(readFileSync(join(workflows, file), "utf8")) as {
+        env?: Env;
+        jobs?: Record<string, { env?: Env; steps?: Array<{ name?: string; env?: Env; run?: string }> }>;
+      };
+      if (setsCount(workflow.env)) problems.push(`${file}: env sets SHARD_COUNT`);
+      for (const [id, job] of Object.entries(workflow.jobs ?? {})) {
+        if (setsCount(job.env)) problems.push(`${file} ${id}: env sets SHARD_COUNT`);
+        for (const step of job.steps ?? []) {
+          if (setsCount(step.env)) problems.push(`${file} ${id} "${step.name}": env sets SHARD_COUNT`);
+          if (!step.run?.includes("ci-shards.ts")) continue;
+          planners += 1;
+          if (!step.run.includes('--shard-count "${{ strategy.job-total }}"')) {
+            problems.push(`${file} ${id} "${step.name}": ci-shards.ts gets no --shard-count "\${{ strategy.job-total }}"`);
+          }
+        }
+      }
+    }
+    expect(planners).toBeGreaterThanOrEqual(2);
+    expect(problems).toEqual([]);
   });
 
   test("an exact relative path does not select a colliding Bun test basename", () => {
@@ -287,9 +320,8 @@ describe("macOS platform E2E list", () => {
     expect(overLimit).toEqual([]);
   });
 
-  // TmuxSession writes every name of fx's environment into a tmux command,
-  // which tmux caps at 16 KiB, and tests build that environment from
-  // process.env. So the part's names must not stay in it.
+  // Tests build fx's environment from process.env, so the part's names must
+  // not stay in it.
   test("e2e-part.ts reads FX_E2E_PART and FX_E2E_PART_LIST, then removes them from the environment", () => {
     const root = mkdtempSync(join(tmpdir(), "fx-e2e-part-env-"));
     try {
@@ -323,12 +355,17 @@ describe("macOS platform E2E list", () => {
   // e2e-part.ts lists the tests of a part instead of running them when
   // FX_E2E_PART_LIST is set. The parts together must list each test name as
   // many times as the whole file does: no test lost, none run twice.
-  test("each file split into parts runs every one of its tests in exactly one part", () => {
-    const weights = JSON.parse(
-      readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
-    ) as Array<{ file: string; parts?: number }>;
-    const split = weights.filter((entry) => entry.parts !== undefined && entry.parts > 1);
-    expect(split.length).toBeGreaterThan(0);
+  test("each file that a weight manifest splits into parts runs every one of its tests in exactly one part", () => {
+    const split = new Map<string, { file: string; parts: number }>();
+    for (const manifest of ["ci-shard-weights.json", "macos-shard-weights.json"]) {
+      const weights = JSON.parse(
+        readFileSync(join(import.meta.dir, manifest), "utf8"),
+      ) as Array<{ file: string; parts?: number }>;
+      for (const { file, parts } of weights) {
+        if (parts !== undefined && parts > 1) split.set(`${file}#${parts}`, { file, parts });
+      }
+    }
+    expect(split.size).toBeGreaterThan(0);
 
     const listTests = (file: string, part: string): string[] => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-part-"));
@@ -349,12 +386,12 @@ describe("macOS platform E2E list", () => {
       }
     };
 
-    for (const entry of split) {
+    for (const entry of split.values()) {
       // A test registered through bun:test itself would run in every part.
       expect(readFileSync(join(import.meta.dir, entry.file), "utf8")).not.toContain('from "bun:test"');
       const all = listTests(entry.file, "");
       expect(all.length).toBeGreaterThan(0);
-      const parts = Array.from({ length: entry.parts! }, (_, index) => listTests(entry.file, `${index + 1}/${entry.parts}`));
+      const parts = Array.from({ length: entry.parts }, (_, index) => listTests(entry.file, `${index + 1}/${entry.parts}`));
       for (const names of parts) expect(names.length).toBeGreaterThan(0);
       expect(parts.flat().sort()).toEqual([...all].sort());
     }
@@ -507,5 +544,189 @@ describe("macOS platform E2E list", () => {
     const valid = runCli(["--shard-count", "8", "--shard-index", "0"]);
     expect(valid.exitCode).toBe(0);
     expect(valid.stdout.toString("utf8").trim().length).toBeGreaterThan(0);
+  });
+});
+
+describe("parts of a split E2E file", () => {
+  test("parsePart reads <part>/<parts> and rejects every other form, also numbers too big to read exactly", () => {
+    expect(parsePart(undefined)).toBeUndefined();
+    expect(parsePart("")).toBeUndefined();
+    expect(parsePart("1/1")).toEqual({ part: 1, parts: 1 });
+    expect(parsePart("2/3")).toEqual({ part: 2, parts: 3 });
+    const max = Number.MAX_SAFE_INTEGER;
+    expect(parsePart(`${max}/${max}`)).toEqual({ part: max, parts: max });
+
+    const malformed = [
+      "0/2", "3/2", "1/0", "1", "2/", "/2", "a/b", "1/2/3", " 1/2", "1/2 ", "1/2\n", "01/2", "1/02",
+      "-1/2", "+1/2", "1.0/2", "1e1/20", "１/２",
+      // 9007199254740993 reads as 9007199254740992, and 310 nines read as Infinity.
+      "9007199254740993/9007199254740993", "1/9007199254740993", `${"9".repeat(310)}/${"9".repeat(310)}`,
+    ];
+    const accepted = malformed.filter((raw) => {
+      try {
+        parsePart(raw);
+        return true;
+      } catch (error) {
+        return !String(error).includes("FX_E2E_PART must be <part>/<parts>");
+      }
+    });
+    expect(accepted).toEqual([]);
+  });
+
+  // Runs a copy of ci-run-files.sh in a new folder, with probe.test.ts beside
+  // it. Each run of the probe records the FX_E2E_PART it got. A run fails when
+  // its FX_E2E_PART is FAIL_ALWAYS, or is FAIL_ONCE on its first run.
+  function runFiles(args: string[], env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string }) {
+    const root = mkdtempSync(join(tmpdir(), "fx-ci-run-files-"));
+    try {
+      const seenPath = join(root, "seen.jsonl");
+      const failedOnce = join(root, "failed-once");
+      copyFileSync(join(import.meta.dir, "ci-run-files.sh"), join(root, "ci-run-files.sh"));
+      writeFileSync(
+        join(root, "probe.test.ts"),
+        [
+          `import { appendFileSync, existsSync, writeFileSync } from "node:fs";`,
+          `import { test } from "bun:test";`,
+          `const part = process.env.FX_E2E_PART ?? null;`,
+          `appendFileSync(${JSON.stringify(seenPath)}, JSON.stringify(part) + "\\n");`,
+          `test("probe", () => {`,
+          `  if (part !== null && part === process.env.FAIL_ALWAYS) throw new Error("fails every run");`,
+          `  if (part !== null && part === process.env.FAIL_ONCE && !existsSync(${JSON.stringify(failedOnce)})) {`,
+          `    writeFileSync(${JSON.stringify(failedOnce)}, "");`,
+          `    throw new Error("fails its first run");`,
+          `  }`,
+          `});`,
+        ].join("\n"),
+      );
+      const childEnv: Record<string, string | undefined> = {
+        ...process.env,
+        PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+        // ci-run-files.sh keeps its tmux servers under RUNNER_TEMP.
+        RUNNER_TEMP: root,
+        FX_E2E_PART: env.FX_E2E_PART,
+        FAIL_ONCE: env.FAIL_ONCE,
+        FAIL_ALWAYS: env.FAIL_ALWAYS,
+      };
+      for (const key of Object.keys(childEnv)) if (childEnv[key] === undefined) delete childEnv[key];
+      const result = Bun.spawnSync({
+        cmd: ["bash", join(root, "ci-run-files.sh"), ...args],
+        cwd: root,
+        env: childEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const seen = existsSync(seenPath)
+        ? readFileSync(seenPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as string | null)
+        : [];
+      return {
+        exitCode: result.exitCode,
+        stdout: result.stdout.toString("utf8"),
+        stderr: result.stderr.toString("utf8"),
+        seen,
+      };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("ci-run-files.sh runs a <file>#<part>/<parts> argument with FX_E2E_PART set, and a whole file without it", () => {
+    const run = runFiles(["probe.test.ts#1/2", "probe.test.ts#2/2", "probe.test.ts"], { FX_E2E_PART: "9/9" });
+    expect(run.exitCode).toBe(0);
+    expect(run.seen).toEqual(["1/2", "2/2", null]);
+  }, 60_000);
+
+  test("ci-run-files.sh retries only the part that failed, and fails when its retry fails too", () => {
+    const flaky = runFiles(["probe.test.ts#1/2", "probe.test.ts#2/2", "probe.test.ts"], { FAIL_ONCE: "1/2" });
+    expect(flaky.exitCode).toBe(0);
+    expect(flaky.seen).toEqual(["1/2", "1/2", "2/2", null]);
+    expect(flaky.stdout).toContain("Retrying failed E2E file after resetting tmux: probe.test.ts#1/2\n");
+    expect(flaky.stdout).toContain("::warning title=E2E passed only on retry::probe.test.ts#1/2 failed and then passed on retry.");
+
+    const broken = runFiles(["probe.test.ts#1/2", "probe.test.ts#2/2", "probe.test.ts"], { FAIL_ALWAYS: "2/2" });
+    expect(broken.exitCode).toBe(1);
+    expect(broken.seen).toEqual(["1/2", "2/2", "2/2", null]);
+  }, 60_000);
+
+  test("ci-run-files.sh refuses a malformed part before it runs any file", () => {
+    for (const unit of ["probe.test.ts#", "probe.test.ts#2", "probe.test.ts#a/b", "probe.test.ts#0/2", "probe.test.ts#1/2/3", "#1/2"]) {
+      const run = runFiles(["probe.test.ts", unit], {});
+      expect({ unit, exitCode: run.exitCode, seen: run.seen }).toEqual({ unit, exitCode: 2, seen: [] });
+      expect(run.stderr).toContain(`<test-file>#<part>/<parts>, such as 1/2: ${unit}`);
+    }
+  }, 60_000);
+});
+
+// TmuxSession removes the names in DEFAULT_UNSET_ENV_KEYS itself, and it
+// writes each variable it is given into the pane's launch script, so a whole
+// environment from fxChildEnv(...) would only copy every variable of the
+// developer's or the runner's shell into that file (tests/AGENTS.md).
+describe("TmuxSession environments", () => {
+  test("the scan finds a whole environment given to TmuxSession in each way the tests build one", () => {
+    const whole = {
+      inline: `await TmuxSession.create({ cmd, env: fxChildEnv({ HOME: home }) });`,
+      variable: `const env = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ cmd, env });`,
+      spread: `const base = fxChildEnv();\nawait TmuxSession.create({ env: { ...base, FX_SOUND: "0" } });`,
+      assign: `const env = {};\nObject.assign(env, fxChildEnv());\nawait TmuxSession.create({ env });`,
+      helper: `const gatewayEnv = (home: string) => fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env: gatewayEnv(home) });`,
+      copiedInFixture: [
+        `function fixture() {`,
+        `  const env: Record<string, string> = {};`,
+        `  for (const [key, value] of Object.entries(fxChildEnv())) if (value !== undefined) env[key] = value;`,
+        `  return { home, env };`,
+        `}`,
+        `const f = fixture();`,
+        `await TmuxSession.create({ env: f.env });`,
+      ].join("\n"),
+    };
+    const own = {
+      literal: `await TmuxSession.create({ env: { HOME: home, PATH: process.env.PATH ?? "" } });`,
+      otherProcess: `const env = fxChildEnv({ HOME: home });\nBun.spawn([bin], { env });\nawait TmuxSession.create({ env: { HOME: home } });`,
+      otherFunction: [
+        `function ask() { const env = fxChildEnv(); return Bun.spawn([bin], { env }); }`,
+        `function tui() { const env = { HOME: home }; return TmuxSession.create({ env }); }`,
+      ].join("\n"),
+      inString: `await TmuxSession.create({ env: { NOTE: "fxChildEnv({}) is text here" } });`,
+      otherMember: [
+        `function fixture() {`,
+        `  const env = fxChildEnv();`,
+        `  return { home: "/tmp/home", env };`,
+        `}`,
+        `const f = fixture();`,
+        `await TmuxSession.create({ env: { HOME: f.home } });`,
+      ].join("\n"),
+    };
+    const scan = (cases: Record<string, string>) =>
+      Object.fromEntries(Object.entries(cases).map(([name, source]) => [name, wholeEnvTmuxLines(source)]));
+    expect(scan(whole)).toEqual({ inline: [1], variable: [2], spread: [2], assign: [3], helper: [2], copiedInFixture: [7] });
+    expect(scan(own)).toEqual({ literal: [], otherProcess: [], otherFunction: [], inString: [], otherMember: [] });
+  });
+
+  test("no TmuxSession under tests/e2e or tests/tla gets the whole environment that fxChildEnv builds", () => {
+    const repo = join(import.meta.dir, "..", "..");
+    // TmuxSession's own tests give it a whole environment on purpose, to check its launch script.
+    const ownTests = new Set(["tests/e2e/tmux-helpers.test.ts"]);
+    const sources: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) walk(path);
+        else if (/\.(ts|mjs)$/.test(entry.name)) sources.push(path);
+      }
+    };
+    walk(join(repo, "tests", "e2e"));
+    walk(join(repo, "tests", "tla"));
+
+    let calls = 0;
+    const found: string[] = [];
+    for (const path of sources) {
+      const file = relative(repo, path);
+      const source = readFileSync(path, "utf8");
+      if (ownTests.has(file) || !source.includes("TmuxSession.create")) continue;
+      calls += source.match(/TmuxSession\.create\s*\(/g)?.length ?? 0;
+      for (const line of wholeEnvTmuxLines(source)) found.push(`${file}:${line}`);
+    }
+    expect(calls).toBeGreaterThan(100);
+    expect(found).toEqual([]);
   });
 });

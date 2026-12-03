@@ -1415,7 +1415,6 @@ jobs:
       VERCEL_OIDC_TOKEN: ""
       FX_REQUIRE_TMUX: "1"
       SHARD_INDEX: ${{ matrix.shard.index }}
-      SHARD_COUNT: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1522,14 +1521,14 @@ jobs:
           selected=()
           selection_file="$RUNNER_TEMP/fx-e2e-shard-${SHARD_INDEX}.txt"
           bun ci-shards.ts \
-            --shard-count "$SHARD_COUNT" \
+            --shard-count "${{ strategy.job-total }}" \
             --shard-index "$SHARD_INDEX" > "$selection_file"
           while IFS= read -r test_file; do
             selected+=("$test_file")
           done < "$selection_file"
 
           test "${#selected[@]}" -gt 0
-          printf 'Running E2E shard %s/%s (%s files):\n' "$((SHARD_INDEX + 1))" "$SHARD_COUNT" "${#selected[@]}"
+          printf 'Running E2E shard %s/%s (%s files):\n' "$((SHARD_INDEX + 1))" "${{ strategy.job-total }}" "${#selected[@]}"
           printf '  %s\n' "${selected[@]}"
           ./ci-run-files.sh "${selected[@]}"
 

@@ -17556,8 +17556,7 @@ function writeGeminiSettings(home: string, workspaceCapture: boolean): void {
 }
 
 // The variables these tests give fx. TmuxSession adds the rest of the
-// environment itself, and it writes each variable it is given into the tmux
-// command, which tmux caps at 16 KiB, so it gets only these.
+// environment itself, so it gets only these.
 function geminiVars(home: string, baseUrl: string): Record<string, string> {
   return {
     HOME: home,
