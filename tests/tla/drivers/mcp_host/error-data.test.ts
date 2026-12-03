@@ -12,6 +12,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runTeardown } from "../../../evals/eval-helpers";
 import { artifacts, binary, shellQuote, targetHelpers, worktree } from "../lib/context";
 import { fixture, fxEnv, save, waitFor, writeProfile } from "./driver";
 import { checkTrace, type TraceRecord, type Verdict } from "./trace";
@@ -119,6 +120,7 @@ async function run(c: Case, index: number): Promise<TraceRecord> {
   const home = realpathSync(mkdtempSync(join("/tmp", "fx-tla-mcp-")));
   let tui: { kill: () => Promise<void>; waitForText: (text: string, ms: number) => Promise<unknown> } | undefined;
   let gateway: { baseUrl: string; chatUrl: string; requests: Array<{ body: string }>; stop: () => void } | undefined;
+  let bodyFailed = false;
   try {
     const f = fixture(artifacts, `error-data-${index}`, { home });
     const wire = join(f.base, "wire.jsonl");
@@ -177,10 +179,18 @@ async function run(c: Case, index: number): Promise<TraceRecord> {
     };
     save(join(f.base, "record.json"), record);
     return record;
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    await tui?.kill();
-    gateway?.stop();
-    rmSync(home, { recursive: true, force: true });
+    await runTeardown(
+      [
+        ["tui.kill", () => tui?.kill()],
+        ["gateway.stop", () => gateway?.stop()],
+        ["rmSync(home)", () => rmSync(home, { recursive: true, force: true })],
+      ],
+      bodyFailed,
+    );
   }
 }
 

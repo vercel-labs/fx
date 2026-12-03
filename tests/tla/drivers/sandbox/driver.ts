@@ -28,7 +28,7 @@ import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 const helpers = await targetHelpers();
 const { fakeGatewayFinalText, fakeGatewayToolCall, fakeShellRun, startFakeGateway, FAKE_GATEWAY_MODEL } = helpers;
 const evals = await import(pathToFileURL(join(worktree, "tests", "evals", "eval-helpers.ts")).href);
-const { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } = evals;
+const { cleanupIsolatedTestHome, createIsolatedTestHome, runFx, runTeardownSync } = evals;
 
 const FIXTURE = join(worktree, "tests", "tla", "drivers", "sandbox", "provider-fixture.sh");
 // The stand-in for a remote sandbox: it runs each command outside fx's process tree.
@@ -238,6 +238,7 @@ async function runScenario(s: Scenario, dir: string): Promise<Run> {
   const stateDir = join(fxHome, "sandbox", "state");
   let daemon: ReturnType<typeof spawn> | undefined;
   let gateway: ReturnType<typeof startFakeGateway> | undefined;
+  let bodyFailed = false;
   try {
     mkdirSync(join(fxHome, "sandbox"), { recursive: true });
     mkdirSync(repo);
@@ -348,21 +349,39 @@ async function runScenario(s: Scenario, dir: string): Promise<Run> {
     };
     writeFileSync(join(dir, "observation.json"), JSON.stringify({ observation, constants, text }, null, 2));
     return { observation, constants, text };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    gateway?.stop();
-    // Stop only the commands this run's provider started: each one leads its own
-    // session, so its process group is the command and its children.
-    for (const pid of commandPids(readEvents(providerHome))) {
-      if (alive(pid)) {
-        try { process.kill(-pid, "SIGKILL"); } catch {}
-        try { process.kill(pid, "SIGKILL"); } catch {}
-      }
-    }
-    // The daemon is the process this run started; stop it by its pid.
-    if (daemon?.pid !== undefined) {
-      try { process.kill(daemon.pid, "SIGKILL"); } catch {}
-    }
-    cleanupIsolatedTestHome(root);
+    runTeardownSync(
+      [
+        ["gateway.stop", () => gateway?.stop()],
+        [
+          "kill provider commands",
+          () => {
+            // Stop only the commands this run's provider started: each one leads its own
+            // session, so its process group is the command and its children.
+            for (const pid of commandPids(readEvents(providerHome))) {
+              if (alive(pid)) {
+                try { process.kill(-pid, "SIGKILL"); } catch {}
+                try { process.kill(pid, "SIGKILL"); } catch {}
+              }
+            }
+          },
+        ],
+        [
+          "kill daemon",
+          () => {
+            // The daemon is the process this run started; stop it by its pid.
+            if (daemon?.pid !== undefined) {
+              try { process.kill(daemon.pid, "SIGKILL"); } catch {}
+            }
+          },
+        ],
+        ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(root)],
+      ],
+      bodyFailed,
+    );
   }
 }
 

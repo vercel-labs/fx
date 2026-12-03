@@ -129,8 +129,13 @@ try {
   console.error(`FAIL ${(error as Error).message}`);
   process.exitCode = 1;
 } finally {
-  await session?.kill();
-  gateway.stop();
-  if (home) evals.cleanupIsolatedTestHome(home);
-  if (workspace) rmSync(workspace, { recursive: true, force: true });
+  await evals.runTeardown(
+    [
+      ["session.kill", () => session?.kill()],
+      ["gateway.stop", () => gateway.stop()],
+      ["cleanupIsolatedTestHome", () => { if (home) evals.cleanupIsolatedTestHome(home); }],
+      ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+    ],
+    process.exitCode === 1,
+  );
 }

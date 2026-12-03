@@ -156,6 +156,49 @@ describe("toolbox A/B helpers", () => {
     const leaked = readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name));
     expect(leaked).toEqual([]);
   });
+
+  test("runTask removes its /tmp root and preserves original error when proxy.stop throws", async () => {
+    const prefix = "fx-toolbox-ab-many-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const manyTask = TASKS.find((t) => t.name === "many")!;
+    const origServe = Bun.serve;
+    let stopCalls = 0;
+    (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
+      const server = origServe(...args);
+      return new Proxy(server, {
+        get(target, prop) {
+          if (prop === "stop") {
+            return (...stopArgs: Parameters<typeof server.stop>) => {
+              stopCalls += 1;
+              target.stop(...stopArgs);
+              throw new Error(`forced-toolbox-proxy-stop-${stopCalls}`);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }) as typeof Bun.serve;
+
+    try {
+      await expect(
+        runTask(manyTask, {
+          binary: "/nonexistent",
+          side: "test",
+          manyUrl: "http://127.0.0.1:1/s/0/mcp",
+          timeoutMs: 1_000,
+          get model(): string {
+            throw new Error("orig-toolbox-err");
+          },
+        }),
+      ).rejects.toThrow("orig-toolbox-err");
+    } finally {
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+    }
+
+    expect(stopCalls).toBe(1);
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
+  });
 });
 
 // Live: FX_TOOLBOX_AB_BASELINE_BIN and FX_TOOLBOX_AB_CANDIDATE_BIN name two fx

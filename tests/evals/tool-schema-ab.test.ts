@@ -360,6 +360,181 @@ describe("tool schema A/B helpers", () => {
     const leaked = readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name));
     expect(leaked).toEqual([]);
   });
+
+  test("runOne calls task.cleanup once, removes /tmp root, and surfaces cleanup error on normal exit", async () => {
+    const prefix = "fx-schema-ab-cleanup-normal-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const trueBin = Bun.which("true") ?? "/bin/true";
+    let cleanupCalls = 0;
+    const task: Task = {
+      id: "cleanup-normal",
+      tool: "read_file",
+      setup() {},
+      prompt: () => "unused",
+      check: () => ({ pass: true, reason: "ok" }),
+      cleanup() {
+        cleanupCalls += 1;
+        throw new Error(`forced-cleanup-normal-${cleanupCalls}`);
+      },
+    };
+
+    await expect(
+      runOne({ name: "a", key: "k", bin: trueBin, variant: {} }, "fake/model", task, 1, "fake-key"),
+    ).rejects.toThrow("forced-cleanup-normal-1");
+    expect(cleanupCalls).toBe(1);
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
+  });
+
+  test("runOne calls task.cleanup once, removes /tmp root, and preserves original error when cleanup throws after prompt throw", async () => {
+    const prefix = "fx-schema-ab-cleanup-after-err-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    let cleanupCalls = 0;
+    const task: Task = {
+      id: "cleanup-after-err",
+      tool: "read_file",
+      setup() {},
+      prompt() {
+        throw new Error("orig-prompt-err");
+      },
+      check: () => ({ pass: false, reason: "unused" }),
+      cleanup() {
+        cleanupCalls += 1;
+        throw new Error("forced-cleanup-after-err");
+      },
+    };
+
+    await expect(
+      runOne({ name: "a", key: "k", bin: "/nonexistent", variant: {} }, "fake/model", task, 1, "fake-key"),
+    ).rejects.toThrow("orig-prompt-err");
+    expect(cleanupCalls).toBe(1);
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
+  });
+
+  test("runOne calls proxy.stop once, runs task.cleanup, and removes /tmp root when proxy.stop throws", async () => {
+    const prefix = "fx-schema-ab-proxy-throw-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const trueBin = Bun.which("true") ?? "/bin/true";
+    const origServe = Bun.serve;
+    let stopCalls = 0;
+    (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
+      const server = origServe(...args);
+      return new Proxy(server, {
+        get(target, prop) {
+          if (prop === "stop") {
+            return (...stopArgs: Parameters<typeof server.stop>) => {
+              stopCalls += 1;
+              target.stop(...stopArgs);
+              throw new Error(`forced-proxy-stop-${stopCalls}`);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }) as typeof Bun.serve;
+
+    try {
+      let normalCleanupCalls = 0;
+      await expect(
+        runOne(
+          { name: "a", key: "k", bin: trueBin, variant: {} },
+          "fake/model",
+          {
+            id: "proxy-throw-normal",
+            tool: "read_file",
+            setup() {},
+            prompt: () => "unused",
+            check: () => ({ pass: true, reason: "ok" }),
+            cleanup() {
+              normalCleanupCalls += 1;
+            },
+          },
+          1,
+          "fake-key",
+        ),
+      ).rejects.toThrow("forced-proxy-stop-1");
+      expect(stopCalls).toBe(1);
+      expect(normalCleanupCalls).toBe(1);
+
+      stopCalls = 0;
+      let errCleanupCalls = 0;
+      await expect(
+        runOne(
+          { name: "a", key: "k", bin: "/nonexistent", variant: {} },
+          "fake/model",
+          {
+            id: "proxy-throw-after-err",
+            tool: "read_file",
+            setup() {},
+            prompt() {
+              throw new Error("orig-prompt-err");
+            },
+            check: () => ({ pass: false, reason: "unused" }),
+            cleanup() {
+              errCleanupCalls += 1;
+            },
+          },
+          1,
+          "fake-key",
+        ),
+      ).rejects.toThrow("orig-prompt-err");
+      expect(stopCalls).toBe(1);
+      expect(errCleanupCalls).toBe(1);
+    } finally {
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+    }
+
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
+  });
+
+  test("runOne stops proxy, runs task.cleanup, and removes /tmp root when spawn fails with ENOENT", async () => {
+    const prefix = "fx-schema-ab-spawn-enoent-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const origServe = Bun.serve;
+    const ports: number[] = [];
+    (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
+      const server = origServe(...args);
+      if (typeof server.port === "number") ports.push(server.port);
+      return server;
+    }) as typeof Bun.serve;
+
+    let cleanupCalls = 0;
+    try {
+      await expect(
+        runOne(
+          { name: "a", key: "k", bin: "/nonexistent/fx-spawn-enoent-bin", variant: {} },
+          "fake/model",
+          {
+            id: "spawn-enoent",
+            tool: "read_file",
+            setup() {},
+            prompt: () => "unused",
+            check: () => ({ pass: false, reason: "unused" }),
+            cleanup() {
+              cleanupCalls += 1;
+            },
+          },
+          1,
+          "fake-key",
+        ),
+      ).rejects.toThrow("ENOENT");
+    } finally {
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+    }
+
+    expect(cleanupCalls).toBe(1);
+    expect(ports.length).toBeGreaterThanOrEqual(1);
+    for (const port of ports) {
+      let open = false;
+      try {
+        const socket = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
+        open = true;
+        socket.end();
+      } catch {}
+      expect(open).toBe(false);
+    }
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
+  });
 });
 
 describe("monitor probes", () => {

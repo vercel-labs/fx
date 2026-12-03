@@ -7,6 +7,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runTeardown } from "../../../evals/eval-helpers";
 import { artifacts, binary, shellQuote, targetHelpers, worktree } from "../lib/context";
 import { fixture, fxEnv, save, waitFor, writeProfile } from "./driver";
 import { checkTrace, type TraceRecord, type Value } from "./trace";
@@ -20,6 +21,7 @@ async function start(name: string, mode: string, url: string) {
   // Keep HOME under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const home = realpathSync(mkdtempSync(join("/tmp", "fx-tla-mcp-")));
   let gateway: { baseUrl: string; chatUrl: string; stop: () => void } | undefined;
+  let tui: { kill: () => Promise<void>; capturePane: () => Promise<string>; waitForText: (text: string, ms: number) => Promise<unknown>; sendKeys: (...keys: string[]) => Promise<void>; waitForSessionEnd: (ms?: number) => Promise<unknown> } | undefined;
   try {
     const f = fixture(artifacts, name, { home });
     const wire = join(f.base, "wire.jsonl");
@@ -57,11 +59,12 @@ async function start(name: string, mode: string, url: string) {
       FX_MODEL: MODEL,
       FX_PERMISSION_MODE: "full-access",
     });
-    const tui = await TmuxSession.create({
+    const activeTui = await TmuxSession.create({
       cmd: `${shellQuote(binary)} ask --no-save ${shellQuote("Call the fixture's echo tool.")}`,
       // No stderrPath: fx ask asks MCP questions only when stdin and stderr are a terminal.
       cwd: f.workspace, env, isolated: true, width: 160, height: 40, remainOnExit: true,
     });
+    tui = activeTui;
     const calls = () => existsSync(wire)
       ? readFileSync(wire, "utf8").split("\n").filter(Boolean)
         .filter((line) => (JSON.parse(line) as { message?: { method?: string } }).message?.method === "tools/call").length
@@ -69,21 +72,26 @@ async function start(name: string, mode: string, url: string) {
     const records: TraceRecord[] = [];
     const push = (event: string, data?: { [k: string]: Value }) => records.push({ event, data, at: Date.now() });
     const panes: { at: number; label: string; pane: string }[] = [];
-    const snap = async (label: string) => { panes.push({ at: Date.now(), label, pane: await tui.capturePane() }); };
+    const snap = async (label: string) => { panes.push({ at: Date.now(), label, pane: await activeTui.capturePane() }); };
     const activeGateway = gateway;
     const stop = async () => {
-      try {
-        save(join(f.base, "panes.json"), panes);
-        await tui.kill();
-      } finally {
-        activeGateway.stop();
-        rmSync(home, { recursive: true, force: true });
-      }
+      await runTeardown([
+        ["save panes", () => save(join(f.base, "panes.json"), panes)],
+        ["tui.kill", () => activeTui.kill()],
+        ["gateway.stop", () => activeGateway.stop()],
+        ["rmSync(home)", () => rmSync(home, { recursive: true, force: true })],
+      ]);
     };
-    return { f, release, tui, calls, records, push, snap, stop };
+    return { f, release, tui: activeTui, calls, records, push, snap, stop };
   } catch (err) {
-    gateway?.stop();
-    rmSync(home, { recursive: true, force: true });
+    await runTeardown(
+      [
+        ["tui.kill", () => tui?.kill()],
+        ["gateway.stop", () => gateway?.stop()],
+        ["rmSync(home)", () => rmSync(home, { recursive: true, force: true })],
+      ],
+      true,
+    );
     throw err;
   }
 }

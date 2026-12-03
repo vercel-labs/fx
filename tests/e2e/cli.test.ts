@@ -27,6 +27,7 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
   runFx,
+  runTeardownSync,
 } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import {
@@ -9179,6 +9180,7 @@ describe("cli: MCP profile", () => {
   test("status and list start no MCP server, and doctor and show connect it", async () => {
     // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
     const root = realpathSync(mkdtempSync(join("/tmp", "fx-cli-mcp-inspect-")));
+    let bodyFailed = false;
     try {
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -9234,8 +9236,11 @@ describe("cli: MCP profile", () => {
       expect(shown.stderr).toBe("");
       expect(shown.stdout).toContain("ready, 1 tool");
       expect(existsSync(pidPath)).toBe(true);
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], bodyFailed);
     }
   }, 30_000);
 
