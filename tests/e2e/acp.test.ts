@@ -22726,6 +22726,239 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  /// Client capabilities that list every sh.fx extension and sh.fx/sessionClients, and, with `keeps`,
+  /// sh.fx/keepTurnOnDisconnect.
+  function keepingCapabilities(keeps: boolean) {
+    return { _meta: { ...listingCapabilities._meta, ...(keeps ? { "sh.fx/keepTurnOnDisconnect": {} } : {}) } };
+  }
+
+  /// An owner and a follower of one session, each with or without sh.fx/keepTurnOnDisconnect. The
+  /// owner's prompt runs with its model reply held, the follower queues a prompt behind it, and the
+  /// owner's turn ends, so the follower's queued prompt becomes the running turn, with the follower
+  /// as its sender. That turn's model reply waits for `heldQueued`. fx traces its acp scope to
+  /// `tracePath`.
+  async function followerQueuedTurn(
+    root: SharedRoot,
+    ownerKeeps: boolean,
+    followerKeeps: boolean,
+    run: { owner?: AcpClient; follower?: LeaderSocketClient; gateway: ReturnType<typeof startFakeGateway>; tracePath: string },
+    heldOwner: ReturnType<typeof deferred<Response>>,
+  ) {
+    run.owner = await AcpClient.create({
+      cwd: root.workspace,
+      env: { ...leaderEnv(root, run.gateway), FX_TRACE_LOG: run.tracePath, FX_TRACE_SCOPES: "acp" },
+    });
+    const sessionId = await startSessionListing(run.owner, keepingCapabilities(ownerKeeps));
+    expect((await runPrompt(run.owner, "TURN_ONE_PROMPT", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+    const { socket } = JSON.parse(sessionLock(root.home, sessionId)) as { socket: string };
+    run.follower = await followSession(socket, sessionId, root, keepingCapabilities(followerKeeps));
+
+    sendPrompt(run.owner, 10, "OWNER_RUNNING_PROMPT");
+    await waitForCondition("the owner's held model reply", () => run.gateway.requests.length === 2, TIMEOUT);
+    run.follower.start("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text: "FOLLOWER_QUEUED_PROMPT" }],
+      _meta: { "sh.fx/delivery": "queue" },
+    });
+    await expectRefusedWhileRunning(run.follower, sessionId);
+    heldOwner.resolve(finalText("OWNER_TURN_END"));
+    await waitForCondition(
+      "the model request of the follower's queued turn",
+      () => run.gateway.requests.length === 3 && run.gateway.requests[2]!.body.includes("FOLLOWER_QUEUED_PROMPT"),
+      TIMEOUT,
+    );
+    return sessionId;
+  }
+
+  test(
+    "a follower's queued turn stops when that follower's input ends last without keep, even though the owner whose turn ran before it kept",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-queued-keep-a-");
+      const heldOwner = deferred<Response>();
+      const heldQueued = deferred<Response>();
+      const run: { owner?: AcpClient; follower?: LeaderSocketClient; gateway: ReturnType<typeof startFakeGateway>; tracePath: string } = {
+        gateway: startFakeGateway([finalText("TURN_ONE"), () => heldOwner.promise, () => heldQueued.promise]),
+        tracePath: join(root.root, "trace.log"),
+      };
+      try {
+        await followerQueuedTurn(root, true, false, run, heldOwner);
+        const owner = run.owner!;
+        const follower = run.follower!;
+
+        // The owner leaves first, while the follower remains, so the follower's queued turn goes on.
+        owner.endStdin();
+        await waitForCondition("the follower alone in the clients list", () => latestClients(follower.received)?.length === 1, TIMEOUT);
+        // The follower's input ends as the last member. It did not keep, and it sent the running
+        // turn, so the turn stops, and fx acp exits with the queued turn's model reply still held.
+        follower.close();
+        expect(await owner.waitForExit(20_000)).toBe(0);
+        expect(owner.stderr).toBe("");
+      } finally {
+        run.follower?.close();
+        await run.owner?.close();
+        heldOwner.resolve(finalText("UNUSED"));
+        heldQueued.resolve(finalText("UNUSED"));
+        run.gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a follower's queued turn that the follower kept finishes when the owner, which did not keep, leaves last",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-queued-keep-b-");
+      const heldOwner = deferred<Response>();
+      const heldQueued = deferred<Response>();
+      const gatewayAfter = startFakeGateway([]);
+      const run: { owner?: AcpClient; follower?: LeaderSocketClient; gateway: ReturnType<typeof startFakeGateway>; tracePath: string } = {
+        gateway: startFakeGateway([finalText("TURN_ONE"), () => heldOwner.promise, () => heldQueued.promise]),
+        tracePath: join(root.root, "trace.log"),
+      };
+      let reloaded: AcpClient | undefined;
+      try {
+        const sessionId = await followerQueuedTurn(root, false, true, run, heldOwner);
+        const owner = run.owner!;
+        const follower = run.follower!;
+
+        // The follower, which sent the running turn and kept it, leaves first, while the owner remains.
+        follower.close();
+        await waitForCondition("the owner alone in the clients list", () => latestClients(parsedLines(owner))?.length === 1, TIMEOUT);
+        // The owner's input ends as the last member. It did not keep, but the turn's sender did, so
+        // the turn finishes. fx traces the last input end after it applies its decision, so the reply
+        // is released only after that line.
+        owner.endStdin();
+        await waitForCondition(
+          "the last input end in the trace",
+          () => existsSync(run.tracePath) && readFileSync(run.tracePath, "utf8").includes("event=last_input_end"),
+          TIMEOUT,
+        );
+        heldQueued.resolve(finalText("QUEUED_KEPT_TURN_END"));
+        expect(await owner.waitForExit(TIMEOUT)).toBe(0);
+        expect(owner.stderr).toBe("");
+
+        reloaded = await AcpClient.create({ cwd: root.workspace, env: leaderEnv(root, gatewayAfter) });
+        await reloaded.request("initialize", { protocolVersion: 1 }, 1);
+        const loaded = (await reloaded.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(loaded.error).toBeUndefined();
+        const replayed = agentMessageText(parsedLines(reloaded));
+        expect(replayed).toContain("QUEUED_KEPT_TURN_END");
+        for (const notice of ["cancelled", "interrupted", "fx stopped before this turn finished"]) {
+          expect(replayed).not.toContain(notice);
+        }
+      } finally {
+        run.follower?.close();
+        await run.owner?.close();
+        await reloaded?.close();
+        heldOwner.resolve(finalText("UNUSED"));
+        heldQueued.resolve(finalText("UNUSED"));
+        run.gateway.stop();
+        gatewayAfter.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  /// An owner that keeps its turns runs a turn whose model reply waits for `heldReply`, in ask mode, and its
+  /// input ends. Returns once fx traced that the last input end kept the turn, so fx acp waits for that turn.
+  async function ownerKeptTurnWait(
+    root: SharedRoot,
+    gateway: ReturnType<typeof startFakeGateway>,
+    tracePath: string,
+  ) {
+    const owner = await AcpClient.create({
+      cwd: root.workspace,
+      env: { ...leaderEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp" },
+    });
+    const sessionId = await startSessionListing(owner, keepingCapabilities(true));
+    const mode = (await owner.request("session/set_mode", { sessionId, modeId: "ask" }, 4)) as any;
+    expect(mode.error).toBeUndefined();
+    expect((await runPrompt(owner, "TURN_ONE_PROMPT", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+    const { socket } = JSON.parse(sessionLock(root.home, sessionId)) as { socket: string };
+    sendPrompt(owner, 10, "KEPT_WAIT_PROMPT");
+    await waitForCondition("the held model request", () => gateway.requests.length === 2, TIMEOUT);
+    owner.endStdin();
+    await waitForCondition(
+      "the kept last input end in the trace",
+      () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=last_input_end") && readFileSync(tracePath, "utf8").includes("keep=true"),
+      TIMEOUT,
+    );
+    return { owner, sessionId, socket };
+  }
+
+  test(
+    "a client that joins while fx acp waits for a kept turn answers its permission question, and the turn goes on",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-kept-wait-ask-");
+      const heldReply = deferred<Response>();
+      const gateway = startFakeGateway([finalText("TURN_ONE"), () => heldReply.promise, finalText("AFTER_PERMISSION")]);
+      let owner: AcpClient | undefined;
+      let joiner: LeaderSocketClient | undefined;
+      try {
+        const started = await ownerKeptTurnWait(root, gateway, join(root.root, "trace.log"));
+        owner = started.owner;
+        joiner = await followSession(started.socket, started.sessionId, root, keepingCapabilities(false));
+        heldReply.resolve(fakeShellRun("kept_wait_shell", "echo KEPT_WAIT_RAN"));
+        await joiner.waitForMessage((message) => message.method === "session/request_permission", "the permission question", TIMEOUT);
+        const asked = joiner.received.find((message) => message.method === "session/request_permission");
+        joiner.respond(asked.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
+        await waitForCondition("the turn's next model request", () => gateway.requests.length === 3, 15_000);
+        expect(gateway.requests[2]!.body).toContain("KEPT_WAIT_RAN");
+        await joiner.waitForMessage(agentChunk("AFTER_PERMISSION"), "the turn's last text", 15_000);
+        joiner.close();
+        expect(await owner.waitForExit(20_000)).toBe(0);
+        expect(owner.stderr).toBe("");
+        // Each input end that finds the running turn is traced once, and keeps it. The owner's always
+        // does. The joiner's does too when the turn has not ended yet as the joiner leaves.
+        const traced = readFileSync(join(root.root, "trace.log"), "utf8").split("\n").filter((line) => line.includes("event=last_input_end"));
+        const connections = traced.map((line) => /connection=(\S+)/.exec(line)?.[1]);
+        expect(traced.length).toBeGreaterThanOrEqual(1);
+        expect(new Set(connections).size).toBe(traced.length);
+        expect(connections).not.toContain(undefined);
+        for (const line of traced) expect(line).toContain("keep=true");
+      } finally {
+        heldReply.resolve(finalText("UNUSED"));
+        joiner?.close();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "a client that joins while fx acp waits for a kept turn and closes the session stops that turn as the last close",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-kept-wait-close-");
+      const heldReply = deferred<Response>();
+      const gateway = startFakeGateway([finalText("TURN_ONE"), () => heldReply.promise]);
+      let owner: AcpClient | undefined;
+      let joiner: LeaderSocketClient | undefined;
+      try {
+        const started = await ownerKeptTurnWait(root, gateway, join(root.root, "trace.log"));
+        owner = started.owner;
+        joiner = await followSession(started.socket, started.sessionId, root, keepingCapabilities(false));
+        // The joiner is the only member, so its close is the last close: it stops the kept turn, and is
+        // answered while the turn's model reply is still held.
+        const closed = await joiner.request("session/close", { sessionId: started.sessionId }, 10_000);
+        expect(closed.answer.error).toBeUndefined();
+        joiner.close();
+        expect(await owner.waitForExit(20_000)).toBe(0);
+        expect(owner.stderr).toBe("");
+      } finally {
+        heldReply.resolve(finalText("UNUSED"));
+        joiner?.close();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
   test(
     "a permission request still open when the opener leaves goes to the follower, which answers it, and the turn goes on",
     async () => {
