@@ -5659,6 +5659,31 @@ function catalogTraceEvents(trace: string): string[] {
 }
 
 describe("cli: models", () => {
+  test("fx models lists Google's lineup first, and reads mini only as a word", async () => {
+    const home = createIsolatedTestHome();
+    const ids = ["google/gemma-4-31b-it", "google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-4-hydrogen", "google/gemini-2.5-pro", "minimax/minimax-m3", "openai/gpt-5.4-mini"];
+    const gateway = startFakeGateway([], {
+      models: () => ids.map((id, index) => ({ id, type: "language", released: 100 + index, tags: ["tool-use"] })),
+    });
+    try {
+      const result = await runFx(["models", "--json"], { env: modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`) });
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout.trim()).ids).toEqual([
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-2.5-pro",
+        "google/gemma-4-31b-it",
+        "minimax/minimax-m3",
+        "openai/gpt-5.4-mini",
+      ]);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  });
+
   for (const scenario of [
     {
       name: "an ordinary public empty catalog",

@@ -24,6 +24,29 @@ pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 /// major number is `min_major` or more, such as `openai/gpt-6.1-sol` for
 /// `gpt-` at 5. A model check written this way keeps matching each new major
 /// release. `family` must not be empty.
+/// Whether `word` is in `text`, any case, with no letter or digit right
+/// before or after it: `pro` in `gpt-5.5-pro`, not in `prover`.
+pub fn hasWordIgnoreCase(text: []const u8, word: []const u8) bool {
+    std.debug.assert(word.len > 0);
+    var start: usize = 0;
+    while (std.ascii.findIgnoreCasePos(text, start, word)) |at| : (start = at + 1) {
+        const end = at + word.len;
+        const starts_word = at == 0 or !std.ascii.isAlphanumeric(text[at - 1]);
+        const ends_word = end == text.len or !std.ascii.isAlphanumeric(text[end]);
+        if (starts_word and ends_word) return true;
+    }
+    return false;
+}
+
+test "hasWordIgnoreCase finds a word anywhere, in any case, and only as a word" {
+    for ([_][]const u8{ "mini", "openai/GPT-5.4-MINI", "acme/minimal-test-mini", "openai/o4-mini" }) |text| {
+        try std.testing.expect(hasWordIgnoreCase(text, "mini"));
+    }
+    for ([_][]const u8{ "", "minimax/minimax-m3", "acme/test-5mini", "google/gemma-4-31b-it" }) |text| {
+        try std.testing.expect(!hasWordIgnoreCase(text, "mini"));
+    }
+}
+
 pub fn hasMajorVersionAtLeast(text: []const u8, family: []const u8, min_major: u32) bool {
     std.debug.assert(family.len > 0);
     var start: usize = 0;
