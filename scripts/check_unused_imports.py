@@ -41,7 +41,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import string_value
+from scripts.zig_imports import display, string_value
 
 ROOT_DIR = "src"
 
@@ -230,7 +230,9 @@ def tracked_zig_files(root: Path) -> list[str]:
         cwd=root,
         check=True,
         capture_output=True,
-    ).stdout.decode("utf-8")
+    ).stdout.decode("utf-8", errors="surrogateescape")
+    # A path that is not UTF-8 keeps its bytes, so the file is still read, and
+    # `display` prints those bytes as \\xNN.
     return sorted(path for path in listed.split("\0") if path)
 
 
@@ -267,11 +269,11 @@ def main(argv: list[str] | None = None) -> int:
     if unreadable:
         print("Files the check cannot read:", file=sys.stderr)
         for item in unreadable:
-            print(f"  {item.path}: {item.reason}", file=sys.stderr)
+            print(f"  {display(item.path)}: {display(item.reason)}", file=sys.stderr)
     if found:
         print("Unused imports; delete each line:", file=sys.stderr)
         for item in found:
-            print(f"  {item.path}:{item.line}: {item.name}", file=sys.stderr)
+            print(f"  {display(item.path)}:{item.line}: {display(item.name)}", file=sys.stderr)
     return 1
 
 

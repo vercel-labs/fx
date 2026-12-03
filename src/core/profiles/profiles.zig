@@ -302,7 +302,7 @@ pub fn allowsTool(profile: *const Profile, tool: []const u8, behind: []const []c
     // toolbox reaches its skills and MCP tools now. One that lists a tool
     // the run keeps behind toolbox reaches it there. What toolbox runs is
     // still decided against the profile, call by call.
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) {
+    if (toolbox.isCall(tool)) {
         // Leaving toolbox out by name leaves it out, whatever else is kept.
         if (listDenies(tools, toolbox.tool_name)) return false;
         for (toolbox.replaced) |name| if (listAllows(tools, name, false)) return true;

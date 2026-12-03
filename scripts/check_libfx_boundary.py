@@ -30,7 +30,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import import_paths
+from scripts.zig_imports import display, import_paths
 
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/")
@@ -120,7 +120,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         found = crossings(args.repo)
     except CheckError as error:
-        print(f"libfx boundary check: {error}", file=sys.stderr)
+        # The reason holds paths and import paths from the repository.
+        print(f"libfx boundary check: {display(str(error))}", file=sys.stderr)
         return 1
     if not found:
         return 0
@@ -129,9 +130,9 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
     for crossing in found:
-        link = f", a link to {crossing.links_to}" if crossing.links_to else ""
-        print(f"  {crossing.source}:{crossing.line} imports {crossing.target}{link}", file=sys.stderr)
-        print(f"    reached by {' -> '.join(crossing.chain)}", file=sys.stderr)
+        link = f", a link to {display(crossing.links_to)}" if crossing.links_to else ""
+        print(f"  {display(crossing.source)}:{crossing.line} imports {display(crossing.target)}{link}", file=sys.stderr)
+        print(f"    reached by {' -> '.join(display(step) for step in crossing.chain)}", file=sys.stderr)
     return 1
 
 

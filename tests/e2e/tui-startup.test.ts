@@ -162,8 +162,10 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
         await session.waitForComposer(10_000);
         await session.sendText("/help");
+        // Typing "/help" opens the command menu, whose one row puts the
+        // description at another column, so wait for the catalog Enter opens.
         const wide = await session.waitForPane(
-          (pane) => pane.includes("/help") && pane.includes("show available slash commands"),
+          (pane) => pane.includes("tab category") && pane.includes("show available slash commands"),
           5_000,
         );
         const wideHelp = wide.split("\n").find(

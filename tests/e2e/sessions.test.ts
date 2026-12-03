@@ -45,7 +45,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -973,6 +973,42 @@ test("fx sessions repairs an entry that a lost index write left behind (D107)", 
     const listedLines = readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length;
     await command(fixture, gateway, ["sessions", "--json"]);
     expect(readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length).toBe(listedLines);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("a listing of v1 sessions writes the rows it verified, and the next listing reuses them (D107)", async () => {
+  const fixture = createFixture("fx-v1-catalog-cache-");
+  const gateway = startFakeGateway([]);
+  try {
+    const ids = copyV1Fixture(fixture.home, "plain", 2);
+    const cachePath = join(fixture.home, ".fx", "sessions", ".resume-catalog");
+    const listing = async () => JSON.parse((await command(fixture, gateway, ["sessions", "--all", "--json"])).stdout);
+
+    const first = await listing();
+    expect(first.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+    expect(existsSync(cachePath)).toBe(true);
+    const written = statSync(cachePath);
+
+    // The rows it wrote are the ones it verified, so the next listing answers
+    // from them and the file stays as it is.
+    const second = await listing();
+    expect(second.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+    expect(statSync(cachePath).mtimeMs).toBe(written.mtimeMs);
+
+    // A folder that changes is read again, and its row follows it.
+    const changed = ids[1]!;
+    const metadataPath = join(fixture.home, ".fx", "sessions", changed, "session.json");
+    const metadata = JSON.parse(readFileSync(metadataPath, "utf8"));
+    writeFileSync(metadataPath, JSON.stringify({ ...metadata, title: "CACHED_ROW_REFUSED" }));
+    const third = await listing();
+    const row = third.sessions.find((session: any) => session.id === changed);
+    expect(row.title).toBe("CACHED_ROW_REFUSED");
+    expect(statSync(cachePath).mtimeMs).not.toBe(written.mtimeMs);
+    // And the untouched session kept answering from its row.
+    expect(third.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -6388,6 +6424,79 @@ test("an older session moves off its side folder on its next open, and the model
   }
 }, TIMEOUT * 3);
 
+
+/// Adds a `set` line to the end of session `id`'s log, sealed as fx seals
+/// its own, for a value another writer saved.
+function appendSet(home: string, id: string, key: string, value: unknown) {
+  const count = logLines(home, id).filter((line: any) => line.kind !== "snapshot").length;
+  let seen = 0;
+  rebuildLog(home, id, (line) => {
+    seen += 1;
+    return seen < count ? line : [line, { v: line.v, seq: 0, ts: line.ts, kind: "set", key, value }];
+  });
+}
+
+test("a map digest saved as a list of bytes is not read as text, so the resume refuses the session", async () => {
+  const fixture = createFixture("fx-v2-map-bytes-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("MAP_MOVED"), fakeGatewayFinalText("MAP_RECORDS"), fakeGatewayFinalText("MAP_UNUSED")]);
+  try {
+    for (const key of ["moved_files", "compaction_records"]) {
+      const created = await ask(fixture, gateway, [`A ${key} question.`]);
+      expect(created.code).toBe(0);
+      const id = JSON.parse(created.stdout).session_id;
+      // A terminal's escape sequence as bytes, which are UTF-8.
+      appendSet(fixture.home, id, key, { map: [27, 91, 50, 74] });
+      const asked = gateway.requests.length;
+      const resumed = await ask(fixture, gateway, ["--resume", id, "Again."]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(1);
+      expect(JSON.parse(resumed.stdout).error).toContain("InvalidSessionFormat");
+      expect(resumed.stderr).not.toContain("panic");
+      expect(gateway.requests).toHaveLength(asked);
+    }
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("fx doctor names a converted subagent's left-out file only when its v1 source saved it as text", async () => {
+  const kept = "fx converted it already, so anything an older fx added since stays only in this folder";
+  for (const [file, reason] of [
+    ["logs/commands/replay.bin", "fx converted it already without logs/commands/replay.bin, so this folder keeps it"],
+    // A terminal's escape sequence as bytes, which are UTF-8.
+    [[27, 91, 50, 74], kept],
+  ] as const) {
+    const fixture = createFixture("fx-v2-v1-source-bytes-");
+    const gateway = startFakeGateway([]);
+    try {
+      // A converted subagent whose v1 folder stays, and its v2 log.
+      const childId = "child-v1-source-0001";
+      const v1 = join(fixture.home, ".fx", "sessions", childId);
+      mkdirSync(v1, { recursive: true, mode: 0o700 });
+      writeFileSync(join(v1, "session.json"), JSON.stringify({ subagent_child: true }), { mode: 0o600 });
+      const v2 = sessionDir(fixture.home, childId);
+      mkdirSync(join(v2, "blobs"), { recursive: true, mode: 0o700 });
+      const ts = Date.now();
+      const lines = [
+        { v: 1, seq: 1, ts, kind: "session_created", id: childId, workspace: fixture.workspace, role: "child", host: "child", parent: "parent-v1-source-0001" },
+        { v: 1, seq: 2, ts: ts + 1, kind: "set", key: "v1_source", value: { fingerprint: "", left_out: [{ file, cause: "too_large", bytes: 999 }], left_out_total: 1 } },
+      ];
+      writeFileSync(join(v2, "log.jsonl"), lines.map((line) => `${JSON.stringify(line)}\n`).join(""), { mode: 0o600 });
+      // Seals each line as fx does.
+      rebuildLog(fixture.home, childId, (line) => line);
+      const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+      expect(doctor.signal).toBeNull();
+      expect(doctor.code).toBe(0);
+      const check = JSON.parse(doctor.stdout).checks.find((entry: any) => typeof entry.detail === "string" && entry.detail.includes(childId));
+      expect(check.detail).toContain(reason);
+      expect(doctor.stdout).not.toContain("\\u001b");
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 2);
 
 test("doctor reports a damaged session and removes only old terminal and side folders with no session", async () => {
   const fixture = createFixture("fx-v2-doctor-");
