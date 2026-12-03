@@ -1152,7 +1152,11 @@ test("a cancel keeps the steer its turn never took, and it runs next", async () 
   gates.delete("lookup");
   assert.equal((await turn.result).stopReason, "cancelled");
   await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "m-after-stop", "the steer's own turn");
+  const carrying = requests.filter((prompt) => userTexts(prompt).some((text) => text.includes("after the stop")));
+  assert.equal(carrying.length, 1, `the steer reached the model in ${carrying.length} requests, not once`);
   assert.ok(userTexts(requests.at(-1)).some((text) => text.includes("after the stop")), "the steer ran as the next turn");
+  const all = await readLines(session.stream(0), 64);
+  assert.equal(all.filter((line) => line.type === "turn_start" && line.messageId === "m-after-stop").length, 1, "the steer ran one turn");
   await agent.close();
 });
 
