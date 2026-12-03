@@ -840,10 +840,12 @@ pub fn preparedSlashMenuLayout(
 }
 
 /// Rows that show slash completions, as the footer draws them: the menu
-/// frame for commands and skills, which gives a row to `↓ N more` when the
-/// list overflows, or the plain list for argument completions.
+/// frame for commands and skills, or the plain list for argument
+/// completions. Each gives a row to `↓ N more` when its list overflows.
 pub fn slashCompletionVisibleRows(prefix: []const u8, result_count: usize, terminal_rows: u16, input_extra: u16, banner_rows: u16) u16 {
-    if (command_specs.argCompletionAnchor(prefix) != 0) return activeListPickerReservedRows(terminal_rows, input_extra, banner_rows);
+    if (command_specs.argCompletionAnchor(prefix) != 0) {
+        return list_window.visibleRowsWithMore(result_count, activeListPickerReservedRows(terminal_rows, input_extra, banner_rows));
+    }
     const layout = slashMenuLayoutForCounts(result_count, result_count, 0, 0, terminal_rows, input_extra, banner_rows) orelse return 0;
     return layout.selectable_rows;
 }
@@ -1498,6 +1500,22 @@ pub fn composeSlashCompletionOptionRow(
     return row;
 }
 
+/// The plain list's last row when items follow the window: how many, in
+/// the column the items start in.
+pub fn composeListMoreRow(alloc: Allocator, start_col: u16, hidden_below: usize, width: u16) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    if (width == 0 or hidden_below == 0) return row;
+    const label_col: u16 = if (start_col > 1) start_col else 3;
+    try row_text.appendAbsoluteColumn(alloc, &row, label_col);
+    var buf: [48]u8 = undefined;
+    const more = std.mem.print(&buf, "↓ {d} more", .{hidden_below}) catch "↓ more";
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendSlice(alloc, more);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
 pub fn composeMixedSlashCompletionOptionRow(
     alloc: Allocator,
     registry: command_specs.SlashRegistry,
@@ -1564,6 +1582,18 @@ const picker_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "configure fx", .presentation_category = .general },
 };
 const picker_test_slash_registry = command_specs.SlashRegistry{ .commands = picker_test_slash_specs[0..] };
+
+test "an argument list that overflows shows one row fewer and says how many follow" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(u16, 5), slashCompletionVisibleRows("/theme ", 11, 40, 0, 0));
+    try std.testing.expectEqual(@as(u16, 4), slashCompletionVisibleRows("/theme ", 4, 40, 0, 0));
+    var row = try composeListMoreRow(alloc, 8, 6, 80);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "↓ 6 more") != null);
+    var none = try composeListMoreRow(alloc, 8, 0, 80);
+    defer none.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), none.items.len);
+}
 
 test "footer composes slash completions as vertical described rows" {
     const alloc = std.testing.allocator;

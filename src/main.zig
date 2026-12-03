@@ -73,6 +73,7 @@ const app_agents_runtime = @import("core/app/app_agents_runtime.zig");
 const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
 const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
+const app_theme_runtime = @import("core/app/app_theme_runtime.zig");
 const app_instances_runtime = @import("core/app/app_instances_runtime.zig");
 const profiles = @import("core/profiles/profiles.zig");
 const app_workspace_runtime = @import("core/app/app_workspace_runtime.zig");
@@ -491,7 +492,7 @@ const App = struct {
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
         var registry = builtin_commands.slash_registry;
-        registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries };
+        registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
     }
 
@@ -738,12 +739,16 @@ const App = struct {
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
-    theme_source: @import("core/shared/theme.zig").PinnedSource = .{},
+    theme_source: @import("core/themes/themes.zig").Source = .{},
     /// Every theme `/theme` and live mode flips applied, kept until exit
     /// (app_render_runtime.zig `redrawInTheme`).
     applied_themes: @import("core/shared/theme.zig").AppliedThemes = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
+    /// The themes `/theme` lists and completes.
+    theme_catalog: @import("core/themes/themes.zig").Live = .{},
+    /// What the live check last saw of the profile's theme.
+    theme_sync: app_theme_runtime.State = .{},
     skills: skill_runtime.Runtime = .{},
     file_index: file_index_mod.FileIndex = .{},
     context_enabled: bool = true,
@@ -1364,6 +1369,7 @@ const App = struct {
         self.applied_themes.deinit();
         shutdown_trace.mark("mcp_deinit");
         self.launch_completion.deinit();
+        self.theme_catalog.deinit(self.alloc);
         self.skills.deinit(std.heap.c_allocator);
         main_agent.context_snapshot.deinit(self.alloc);
         self.main_agent.profile.deinit();
@@ -3683,6 +3689,9 @@ const App = struct {
     fn collectThemeFacts(self: *App) !void {
         const now_ms = io_mod.milliTimestamp();
         InputAppRuntime.pollThemeMonitor(self, now_ms);
+        // A theme another surface chose, or an edit to the active theme's
+        // file, pins included.
+        if (!self.sessionPickerOpenHoldsTheme()) app_theme_runtime.Runtime(App).collect(self, now_ms);
 
         // A configured light|dark pin (FX_THEME or the settings "theme" key)
         // locks the variant; keep owning protocol bytes (monitor started) but
@@ -3801,6 +3810,9 @@ const App = struct {
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
+            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        }
+        if (self.theme_catalog.collect(self.alloc, self.input_runtime.edit_state.input.items, @import("core/themes/themes.zig").activeValue())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         try app_commands.Handlers(App).collectShellSnapshotFacts(self);

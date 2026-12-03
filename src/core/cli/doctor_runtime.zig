@@ -2,7 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
-const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -841,13 +841,20 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
         try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
     }
 
-    const theme_clashes = try shared_theme.findModClashesIn(alloc, user_themes, mods_dir);
-    defer {
-        for (theme_clashes) |*c| c.deinit(alloc);
-        alloc.free(theme_clashes);
-    }
-    for (theme_clashes) |clash| {
+    // The list /theme reads, so doctor names the same broken files.
+    var theme_list = try themes.scanIn(alloc, .{ .user = user_themes, .mods = mods_dir });
+    defer theme_list.deinit();
+    for (theme_list.clashes) |clash| {
         try appendModClashCheck(checks, alloc, "themes", "theme", clash.name, clash.mods, "disable or remove one of those mods, or place the theme in ~/.fx/themes");
+    }
+    for (theme_list.entries) |*entry| {
+        var broken = themes.brokenOf(entry) orelse continue;
+        if (broken.problem == .in_two_mods) continue;
+        var detail: std.Io.Writer.Allocating = .init(alloc);
+        errdefer detail.deinit();
+        try themes.writeBroken(&detail.writer, &broken);
+        try detail.writer.writeAll(", so /theme can't use it");
+        try appendCheckOwnedStaticFix(checks, alloc, "themes", .warn, try detail.toOwnedSlice(), "fix the file, or remove it");
     }
 
     var profile_mcp: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
@@ -875,13 +882,13 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
 }
 
 /// One warning for a name that two or more mods define. `kind` starts its sentence and `fix` is not allocated.
-fn appendModClashCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, comptime kind: []const u8, subject: []const u8, mods: []const []u8, fix: []const u8) !void {
+fn appendModClashCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, comptime kind: []const u8, subject: []const u8, mods: []const []const u8, fix: []const u8) !void {
     const mod_list = try joinNames(alloc, mods);
     defer alloc.free(mod_list);
     try appendCheckOwnedStaticFix(checks, alloc, name, .warn, try alloc.print(kind ++ " '{s}' is defined by multiple mods ({s}), so neither loads", .{ subject, mod_list }), fix);
 }
 
-fn joinNames(alloc: Allocator, items: []const []u8) ![]u8 {
+fn joinNames(alloc: Allocator, items: []const []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     for (items, 0..) |item, idx| {

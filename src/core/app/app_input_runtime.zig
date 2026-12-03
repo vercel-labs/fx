@@ -5227,18 +5227,19 @@ test "app_input_runtime slash completion window moves up before reverse scrollin
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.slash_completion_window_start);
 }
 
-test "app_input_runtime argument completions scroll only past the six rows they draw" {
+test "app_input_runtime argument completions scroll only past the rows they draw above their more row" {
     const alloc = std.testing.allocator;
     var app = FakeApprovalCancelApp{ .alloc = alloc };
     defer app.deinit();
 
-    // Argument completions draw as a plain list with no more row.
+    // Argument completions draw as a plain list of six rows; one that
+    // overflows gives its last row to `↓ N more`, so five show items.
     try app.input_runtime.edit_state.input.appendSlice(alloc, "/allowlist add tool ");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     try std.testing.expect(command_specs.slashCompletionCount(app.slashRegistry(), app.input_runtime.edit_state.input.items) > 6);
 
-    for (0..5) |_| try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
-    try std.testing.expectEqual(@as(usize, 5), app.input_runtime.picker.slash_completion_index);
+    for (0..4) |_| try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
+    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.slash_completion_index);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.slash_completion_window_start);
 
     try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));

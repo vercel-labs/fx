@@ -1,24 +1,17 @@
-//! Built-in color themes plus theme.json loading.
+//! Built-in color themes and theme.json parsing.
 //!
 //! `fx_dark` and `fx_light` retain their historical palette bytes. The ui
 //! keeps diff marker accents off until a theme is explicitly selected. Both
 //! core presentation and ui rendering resolve their themed values from here.
-//! User themes load from `~/.fx/themes/<name>.json` first, then enabled mods'
-//! `themes/<name>.json` in mod name order (selected with FX_THEME=<name>) in
-//! either the native fx slot schema or the VS Code theme schema (`colors` +
-//! `tokenColors`), so editor themes like GitHub Dark apply directly. Hex colors
-//! resolve to truecolor escapes when the terminal supports them, otherwise they
-//! quantize to the xterm-256 palette.
+//! A theme file uses either the native fx slot schema or the VS Code theme
+//! schema (`colors` + `tokenColors`), so editor themes like GitHub Dark apply
+//! directly. Hex colors resolve to truecolor escapes when the terminal
+//! supports them, otherwise they quantize to the xterm-256 palette.
+//! `src/core/themes/` finds themes by name and loads them.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const debug_trace = @import("debug_trace.zig");
-const io_mod = @import("io.zig");
-const profile_paths = @import("profile_paths.zig");
-const sort_utils = @import("sort_utils.zig");
 const text_utils = @import("text_utils.zig");
-const testing_fifo = @import("testing_fifo.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
 pub const Rgb = struct { r: u8, g: u8, b: u8 };
 
@@ -110,6 +103,9 @@ pub const Theme = struct {
     /// text and everything else fx writes without a color. Null leaves the
     /// terminal's own color.
     foreground: ?Rgb = null,
+    /// Only the terminal's own colors: its default text color and its 16
+    /// palette colors, with bold and reverse, and no fills.
+    palette_only: bool = false,
     syntax: SyntaxPalette,
 };
 
@@ -203,6 +199,101 @@ pub const fx_light: Theme = .{
 
 pub fn builtin(light: bool) Theme {
     return if (light) fx_light else fx_dark;
+}
+
+/// The `off` theme: the terminal's own colors, so its color scheme shows
+/// through. `light` records the terminal's mode; the colors are the same.
+pub fn off(light: bool) Theme {
+    var theme = off_palette;
+    theme.light = light;
+    return theme;
+}
+
+/// The SGR parameters each `off` slot draws with: the terminal's default
+/// text color (39), its 16 palette colors, bold (1), and reverse (7).
+fn offParams(comptime slot: []const u8) []const u8 {
+    const table = .{
+        .{ "39", .{ "hint_style", "system_notice_text_style", "user_card_marker_style", "operator_style", "punctuation_style", "variable_style" } },
+        .{ "1;39", .{ "tag_style", "subtitle_style", "system_notice_label_style", "selected_completion_style", "heading_open" } },
+        .{ "90", .{ "divider_style", "statusline_style", "dim_style", "quote_open", "list_marker_open", "rule_open", "tool_stdout_style", "comment_style" } },
+        .{ "33", .{ "warning_style", "number_style", "constant_style", "agent_3_style" } },
+        .{ "32", .{ "green_style", "diff_added_style", "diff_added_marker_truecolor", "diff_added_marker_fallback", "string_style", "task_completed_open", "agent_2_style" } },
+        .{ "31", .{ "red_style", "diff_removed_style", "diff_removed_marker_truecolor", "diff_removed_marker_fallback", "tool_stderr_style", "agent_1_style" } },
+        .{ "1;32", .{"diff_added_word_style"} },
+        .{ "1;31", .{"diff_removed_word_style"} },
+        .{ "36", .{ "permission_auto_style", "accent_style", "user_card_accent_style", "inline_code_open", "type_style", "agent_6_style" } },
+        .{ "34", .{ "link_style", "function_style", "code_function_style", "agent_4_style" } },
+        .{ "35", .{ "keyword_style", "agent_5_style" } },
+        .{ "7", .{"approval_button_inactive_style"} },
+    };
+    inline for (table) |row| {
+        inline for (row[1]) |name| {
+            if (comptime std.mem.eql(u8, name, slot)) return row[0];
+        }
+    }
+    @compileError("no off color for theme slot " ++ slot);
+}
+
+/// Each slot's escape from `offParams`, with leading zeros on its last
+/// parameter for each earlier slot that has the same one. Terminals read
+/// `\x1b[090m` as `\x1b[90m`, and the retint can tell every slot apart.
+const off_palette: Theme = blk: {
+    @setEvalBranchQuota(200_000);
+    var theme: Theme = fx_dark;
+    theme.name = "off";
+    theme.foreground = null;
+    theme.palette_only = true;
+    var seen: [style_slot_count][]const u8 = undefined;
+    var index: usize = 0;
+    const slot_names = offSlotNames();
+    for (slot_names) |slot| {
+        const params = offParams(slot);
+        var repeats: usize = 0;
+        for (seen[0..index]) |earlier| {
+            if (std.mem.eql(u8, earlier, params)) repeats += 1;
+        }
+        seen[index] = params;
+        const last_start = if (std.mem.findScalarLast(u8, params, ';')) |at| at + 1 else 0;
+        const escape = "\x1b[" ++ params[0..last_start] ++ zeroRun(repeats) ++ params[last_start..] ++ "m";
+        setSlotByName(&theme, slot, escape);
+        index += 1;
+    }
+    break :blk theme;
+};
+
+fn zeroRun(comptime count: usize) []const u8 {
+    var text: []const u8 = "";
+    for (0..count) |_| text = text ++ "0";
+    return text;
+}
+
+/// Every escape slot's field name, in `style_slot_count` order.
+fn offSlotNames() [style_slot_count][]const u8 {
+    var names: [style_slot_count][]const u8 = undefined;
+    var index: usize = 0;
+    const theme_info = @typeInfo(Theme).@"struct";
+    for (theme_info.field_names, theme_info.field_types) |field_name, field_type| {
+        if (field_type == []const u8 and !std.mem.eql(u8, field_name, "name")) {
+            names[index] = field_name;
+            index += 1;
+        }
+    }
+    const syntax_info = @typeInfo(SyntaxPalette).@"struct";
+    for (syntax_info.field_names, syntax_info.field_types) |field_name, field_type| {
+        if (field_type == []const u8) {
+            names[index] = field_name;
+            index += 1;
+        }
+    }
+    return names;
+}
+
+fn setSlotByName(theme: *Theme, comptime slot: []const u8, escape: []const u8) void {
+    if (@hasField(Theme, slot)) {
+        @field(theme, slot) = escape;
+    } else {
+        @field(theme.syntax, slot) = escape;
+    }
 }
 
 // --- Escape slots ---
@@ -446,45 +537,35 @@ pub fn activate(theme: Theme) void {
     active_theme = theme;
 }
 
-pub const ThemeChoice = union(enum) {
-    pin_light,
-    pin_dark,
-    custom: []const u8,
-};
-
-/// Classifies a configured theme value (FX_THEME or the settings "theme"
-/// key): light/dark pin the builtin variant, anything else names a theme file
-/// under ~/.fx/themes.
-pub fn classifyValue(value: []const u8) ?ThemeChoice {
-    if (value.len == 0) return null;
-    if (std.ascii.eqlIgnoreCase(value, "light")) return .pin_light;
-    if (std.ascii.eqlIgnoreCase(value, "dark")) return .pin_dark;
-    return .{ .custom = value };
-}
+/// A theme the configuration fixes, which terminal light/dark flips leave
+/// alone: fx's own light or dark colors, or `off`.
+pub const Pin = enum { none, light, dark, off };
 
 /// Where the active theme came from: the configured custom theme file key (so
-/// live terminal flips can re-resolve it), and whether a light/dark variant is
-/// pinned by configuration. Recorded once at startup by the app lifecycle.
+/// live terminal flips can re-resolve it), and the pin the configuration
+/// chose. Recorded once at startup by the app lifecycle, and by `/theme`.
 /// The name is copied into bounded internal storage: callers never donate
-/// memory, and the bound matches loadNamed's validation.
+/// memory, and the bound matches a theme name's (`themes.validThemeName`).
 var source_name_buf: [64]u8 = undefined;
 var source_name_len: usize = 0;
 var source_name_set: bool = false;
-var variant_pinned: bool = false;
+var source_pin: Pin = .none;
 
-pub fn setSource(name: ?[]const u8, pinned: bool) void {
+/// `name` may be `sourceName()` itself, as when a running fx loads the
+/// active theme again, so the copy allows the overlap.
+pub fn setSource(name: ?[]const u8, pin: Pin) void {
     source_name_set = false;
     source_name_len = 0;
     if (name) |value| {
         if (value.len <= source_name_buf.len) {
-            @memcpy(source_name_buf[0..value.len], value);
+            @memmove(source_name_buf[0..value.len], value);
             source_name_len = value.len;
             source_name_set = true;
         } else {
             debug_trace.logf("theme", "theme_source_name_too_long len={d}", .{value.len});
         }
     }
-    variant_pinned = pinned;
+    source_pin = pin;
 }
 
 pub fn sourceName() ?[]const u8 {
@@ -492,8 +573,12 @@ pub fn sourceName() ?[]const u8 {
     return source_name_buf[0..source_name_len];
 }
 
+pub fn sourcePin() Pin {
+    return source_pin;
+}
+
 pub fn variantPinned() bool {
-    return variant_pinned;
+    return source_pin != .none;
 }
 
 // --- Hex colors and terminal capability resolution ---
@@ -1209,357 +1294,6 @@ pub fn namedTheme(name: []const u8) ?NamedTheme {
     return null;
 }
 
-// --- Loading from ~/.fx/themes ---
-
-pub const LoadError = error{ InvalidName, ThemeNotFound, InvalidTheme, OutOfMemory };
-
-/// Returns the sibling variant name for the common `-dark` / `-light`
-/// (or `_dark` / `_light`) file naming convention, so a pinned theme can
-/// follow the terminal's detected mode: github-dark -> github-light.
-/// Returns null when the name carries no recognizable variant suffix.
-pub fn siblingName(alloc: std.mem.Allocator, name: []const u8, want_light: bool) !?[]const u8 {
-    const suffixes = [_][]const u8{ "-dark", "-light", "_dark", "_light" };
-    for (suffixes) |suffix| {
-        if (name.len <= suffix.len) continue;
-        const tail = name[name.len - suffix.len ..];
-        if (!std.ascii.eqlIgnoreCase(tail, suffix)) continue;
-        const is_light_suffix = std.mem.find(u8, suffix, "light") != null;
-        if (is_light_suffix == want_light) return null;
-        const base = name[0 .. name.len - suffix.len];
-        // Preserve the suffix capitalization style: GitHub_Light -> GitHub_Dark.
-        const replacement: []const u8 = if (std.ascii.isUpper(tail[1]))
-            (if (want_light) "Light" else "Dark")
-        else
-            (if (want_light) "light" else "dark");
-        return try alloc.print("{s}{s}{s}", .{ base, suffix[0..1], replacement });
-    }
-    return null;
-}
-
-pub const ModClash = struct {
-    name: []u8,
-    mods: [][]u8,
-
-    pub fn deinit(self: *ModClash, alloc: std.mem.Allocator) void {
-        alloc.free(self.name);
-        for (self.mods) |m| alloc.free(m);
-        alloc.free(self.mods);
-        self.* = .{ .name = &.{}, .mods = &.{} };
-    }
-};
-
-/// Holds the resolved source (and mod pin, when loaded from a mod) of one
-/// custom theme name across a session, so terminal dark/light flips read the
-/// same source and mod version even after an in-place mod update. A
-/// different name, as `/theme` picks, finds its own source again.
-pub const PinnedSource = if (build_options.libfx) struct {
-    pub fn deinit(_: *@This(), _: std.mem.Allocator) void {}
-
-    pub fn resolveNamed(
-        self: *@This(),
-        alloc: std.mem.Allocator,
-        name: []const u8,
-        terminal_light: bool,
-        options: ParseOptions,
-    ) LoadError!?Theme {
-        return self.resolveNamedFor(alloc, alloc, name, terminal_light, options);
-    }
-
-    pub fn resolveNamedFor(
-        _: *@This(),
-        _: std.mem.Allocator,
-        theme_alloc: std.mem.Allocator,
-        name: []const u8,
-        terminal_light: bool,
-        options: ParseOptions,
-    ) LoadError!?Theme {
-        return resolveNamedStateless(theme_alloc, name, terminal_light, options);
-    }
-} else struct {
-    kind: enum { uninitialized, none, user, mod } = .uninitialized,
-    pin: ?mods_mod.Pin = null,
-    themes_dir: ?[]u8 = null,
-    io: std.Io = undefined,
-    /// The name the source was found for; `validThemeName` bounds it.
-    bound_name_buf: [max_theme_name_bytes]u8 = undefined,
-    bound_name_len: usize = 0,
-
-    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-        if (self.pin) |*p| p.release(alloc, self.io);
-        if (self.themes_dir) |dir| alloc.free(dir);
-        self.* = .{};
-    }
-
-    /// `resolveNamedFor` with one allocator for the source and the theme.
-    pub fn resolveNamed(
-        self: *@This(),
-        alloc: std.mem.Allocator,
-        name: []const u8,
-        terminal_light: bool,
-        options: ParseOptions,
-    ) LoadError!?Theme {
-        return self.resolveNamedFor(alloc, alloc, name, terminal_light, options);
-    }
-
-    /// The theme `name` gives a terminal of that mode, or null for fx's own.
-    /// `source_alloc` holds the source the pin keeps, and is the allocator
-    /// `deinit` takes; the returned theme lives in `theme_alloc`.
-    pub fn resolveNamedFor(
-        self: *@This(),
-        source_alloc: std.mem.Allocator,
-        theme_alloc: std.mem.Allocator,
-        name: []const u8,
-        terminal_light: bool,
-        options: ParseOptions,
-    ) LoadError!?Theme {
-        const home = io_mod.homeDir();
-        const user_dir = if (home) |h| try profile_paths.rootPath(theme_alloc, h, &.{"themes"}) else null;
-        defer if (user_dir) |d| theme_alloc.free(d);
-        const mods_dir = if (home) |h| try profile_paths.modsDir(theme_alloc, h) else null;
-        defer if (mods_dir) |d| theme_alloc.free(d);
-        return self.resolveNamedInFor(source_alloc, theme_alloc, user_dir, mods_dir, name, terminal_light, options);
-    }
-
-    pub fn resolveNamedIn(
-        self: *@This(),
-        alloc: std.mem.Allocator,
-        user_themes_dir: ?[]const u8,
-        mods_dir: ?[]const u8,
-        name: []const u8,
-        terminal_light: bool,
-        options: ParseOptions,
-    ) LoadError!?Theme {
-        return self.resolveNamedInFor(alloc, alloc, user_themes_dir, mods_dir, name, terminal_light, options);
-    }
-
-    fn resolveNamedInFor(
-        self: *@This(),
-        source_alloc: std.mem.Allocator,
-        theme_alloc: std.mem.Allocator,
-        user_themes_dir: ?[]const u8,
-        mods_dir: ?[]const u8,
-        name: []const u8,
-        terminal_light: bool,
-        options: ParseOptions,
-    ) LoadError!?Theme {
-        if (!validThemeName(name)) {
-            debug_trace.logf("theme", "custom_theme_load_failed name={s} err=InvalidName", .{name});
-            return null;
-        }
-        if (self.kind != .uninitialized and !std.mem.eql(u8, self.bound_name_buf[0..self.bound_name_len], name)) {
-            // The pin belongs to the name it was found for.
-            self.deinit(source_alloc);
-        }
-        switch (self.kind) {
-            .none => return resolveShipped(theme_alloc, name, terminal_light, options),
-            .user, .mod => {
-                const dir = self.themes_dir orelse return null;
-                return resolveNamedFromDir(theme_alloc, dir, name, terminal_light, options);
-            },
-            .uninitialized => {},
-        }
-        @memcpy(self.bound_name_buf[0..name.len], name);
-        self.bound_name_len = name.len;
-
-        if (user_themes_dir) |dir| {
-            if (try hasThemeFileInDir(theme_alloc, dir, name)) {
-                self.themes_dir = try source_alloc.dupe(u8, dir);
-                self.kind = .user;
-                return resolveNamedFromDir(theme_alloc, dir, name, terminal_light, options);
-            }
-        }
-
-        if (mods_dir) |m_dir| {
-            if (try self.bindModSource(source_alloc, m_dir, name)) {
-                const dir = self.themes_dir orelse return null;
-                return resolveNamedFromDir(theme_alloc, dir, name, terminal_light, options);
-            }
-        }
-
-        self.kind = .none;
-        return resolveShipped(theme_alloc, name, terminal_light, options);
-    }
-
-    fn bindModSource(self: *@This(), alloc: std.mem.Allocator, mods_dir: []const u8, name: []const u8) !bool {
-        const set = mods_mod.loadModPins(alloc, mods_dir) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                debug_trace.logf("theme", "mod_pins_load_failed name={s} err={s}", .{ name, @errorName(err) });
-                return false;
-            },
-        };
-        var transferred_idx: ?usize = null;
-        defer {
-            for (set.pins, 0..) |*p, idx| {
-                if (transferred_idx == idx) {
-                    // Ownership of p moved to `self.pin`.
-                    continue;
-                }
-                p.release(alloc, set.io);
-            }
-            if (set.pins.len > 0) alloc.free(set.pins);
-            for (set.problems) |problem| alloc.free(problem);
-            if (set.problems.len > 0) alloc.free(set.problems);
-            if (set.resolved_root) |r| alloc.free(r);
-        }
-
-        for (set.problems) |problem| {
-            debug_trace.logf("theme", "mod_pin_skipped problem={s}", .{problem});
-        }
-
-        var matches: std.ArrayList(usize) = .empty;
-        defer matches.deinit(alloc);
-        for (set.pins, 0..) |p, idx| {
-            const themes_dir = try std.Io.Dir.path.join(alloc, &.{ p.path, "themes" });
-            defer alloc.free(themes_dir);
-            if (try hasThemeFileInDir(alloc, themes_dir, name)) {
-                try matches.append(alloc, idx);
-            }
-        }
-
-        if (matches.items.len == 0) return false;
-        if (matches.items.len >= 2) {
-            var mod_list: std.ArrayList(u8) = .empty;
-            defer mod_list.deinit(alloc);
-            for (matches.items, 0..) |idx, pos| {
-                if (pos > 0) try mod_list.appendSlice(alloc, ",");
-                try mod_list.appendSlice(alloc, set.pins[idx].name);
-            }
-            debug_trace.logf("theme", "custom_theme_mod_clash name={s} mods={s}", .{ name, mod_list.items });
-            return false;
-        }
-
-        const match_idx = matches.items[0];
-        const chosen_themes_dir = try std.Io.Dir.path.join(alloc, &.{ set.pins[match_idx].path, "themes" });
-        errdefer alloc.free(chosen_themes_dir);
-
-        self.pin = set.pins[match_idx];
-        self.io = set.io;
-        self.themes_dir = chosen_themes_dir;
-        self.kind = .mod;
-        transferred_idx = match_idx;
-        return true;
-    }
-};
-
-fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8) !bool {
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
-        else => return false,
-    };
-    defer dir.close(io_mod.getIo());
-    const file_name = try alloc.print("{s}.json", .{name});
-    defer alloc.free(file_name);
-    // A stat never opens the file, so a FIFO here cannot block fx.
-    _ = dir.statFile(io_mod.getIo(), file_name, .{}) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
-        else => return true,
-    };
-    return true;
-}
-
-test "FXC-2627: a FIFO theme file counts as present without blocking, and a missing one does not" {
-    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "pipe.json" });
-    defer alloc.free(fifo);
-    try testing_fifo.makeFifo(fifo.ptr);
-
-    var guard: testing_fifo.WriterGuard = .{};
-    try guard.start(fifo.ptr);
-    defer guard.finish();
-
-    const found = try hasThemeFileInDir(alloc, root, "pipe");
-    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
-    try std.testing.expect(found);
-    try std.testing.expect(!try hasThemeFileInDir(alloc, root, "missing"));
-}
-
-fn resolveNamedFromDir(
-    alloc: std.mem.Allocator,
-    dir_path: []const u8,
-    name: []const u8,
-    terminal_light: bool,
-    options: ParseOptions,
-) LoadError!?Theme {
-    const theme = loadNamedFromDir(alloc, dir_path, name, options) catch |err| {
-        debug_trace.logf("theme", "custom_theme_load_failed name={s} err={s}", .{ name, @errorName(err) });
-        return null;
-    };
-    if (theme.light == terminal_light) return theme;
-    if (siblingName(alloc, name, terminal_light) catch null) |sibling| {
-        defer alloc.free(sibling);
-        if (loadNamedFromDir(alloc, dir_path, sibling, options)) |swapped| {
-            if (swapped.light == terminal_light) {
-                debug_trace.logf("theme", "theme_variant_swapped from={s} to={s}", .{ name, sibling });
-                return swapped;
-            }
-            // A sibling whose declared variant also mismatches is a user file
-            // error; fall through to the builtin rather than trusting it.
-            debug_trace.logf("theme", "theme_sibling_variant_mismatch name={s}", .{sibling});
-        } else |err| {
-            debug_trace.logf("theme", "theme_sibling_load_failed name={s} err={s}", .{ sibling, @errorName(err) });
-        }
-    }
-    debug_trace.logf("theme", "theme_variant_fallback name={s} terminal_light={s}", .{ name, if (terminal_light) "true" else "false" });
-    return null;
-}
-
-/// Resolves the named theme for the terminal's detected mode: checks
-/// `~/.fx/themes/<name>.json` first, then enabled mods' `themes/<name>.json`
-/// in name order, swaps to a sibling variant file in the same source when the
-/// variant mismatches, and returns null to signal the builtin variant when
-/// neither file fits. Stateless convenience wrapper; long-lived sessions should
-/// keep a `PinnedSource` so live updates stay pinned to startup's mod version.
-pub fn resolveNamed(alloc: std.mem.Allocator, name: []const u8, terminal_light: bool, options: ParseOptions) LoadError!?Theme {
-    var source: PinnedSource = .{};
-    defer source.deinit(alloc);
-    return source.resolveNamed(alloc, name, terminal_light, options);
-}
-
-fn resolveNamedStateless(alloc: std.mem.Allocator, name: []const u8, terminal_light: bool, options: ParseOptions) LoadError!?Theme {
-    if (io_mod.homeDir()) |home| {
-        const dir_path = try profile_paths.rootPath(alloc, home, &.{"themes"});
-        defer alloc.free(dir_path);
-        if (try hasThemeFileInDir(alloc, dir_path, name)) return resolveNamedFromDir(alloc, dir_path, name, terminal_light, options);
-    }
-    return resolveShipped(alloc, name, terminal_light, options);
-}
-
-/// The named theme fx ships, in the variant for the terminal's mode, when no
-/// theme file of that name was found; null when fx ships none by that name.
-fn resolveShipped(alloc: std.mem.Allocator, name: []const u8, terminal_light: bool, options: ParseOptions) LoadError!?Theme {
-    const named = namedTheme(name) orelse {
-        debug_trace.logf("theme", "custom_theme_load_failed name={s} err=ThemeNotFound", .{name});
-        return null;
-    };
-    return try parseNamed(alloc, named.bytes(terminal_light), name, options);
-}
-
-/// Whether a theme called `name` loads from a source fx reads: a file under
-/// ~/.fx/themes, the themes of one enabled mod, or a named theme fx ships.
-/// It looks where startup and live updates look, and either variant counts,
-/// since fx falls back to its own theme for the other mode.
-pub fn themeLoads(alloc: std.mem.Allocator, name: []const u8) bool {
-    if (!validThemeName(name)) return false;
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    var source: PinnedSource = .{};
-    defer source.deinit(arena.allocator());
-    for ([_]bool{ false, true }) |light| {
-        const theme = source.resolveNamed(arena.allocator(), name, light, .{}) catch |err| {
-            debug_trace.logf("theme", "theme_check_failed err={s}", .{@errorName(err)});
-            return false;
-        };
-        if (theme != null) return true;
-    }
-    return false;
-}
-
 /// The themes a session switched to, each kept once until the session ends.
 /// Drawn rows, hidden agents' screens, and paced text can still hold the
 /// escapes of a theme that is no longer active, so none is freed early;
@@ -1639,11 +1373,11 @@ test "applied themes keep one copy of each theme and outlive the memory it came 
     var applied: AppliedThemes = .{};
     defer applied.deinit();
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
-    const first = (try resolveNamed(scratch.allocator(), "geist", false, .{})).?;
+    const first = try parse(scratch.allocator(), namedTheme("geist").?.bytes(false), .{});
     const kept = try applied.keep(std.testing.allocator, first);
     _ = scratch.reset(.free_all);
     for (0..20) |_| {
-        const again = (try resolveNamed(scratch.allocator(), "geist", false, .{})).?;
+        const again = try parse(scratch.allocator(), namedTheme("geist").?.bytes(false), .{});
         try std.testing.expectEqual(kept.dim_style.ptr, (try applied.keep(std.testing.allocator, again)).dim_style.ptr);
         _ = scratch.reset(.free_all);
     }
@@ -1655,172 +1389,31 @@ test "applied themes keep one copy of each theme and outlive the memory it came 
     try std.testing.expectEqual(@as(usize, 2), applied.kept.items.len);
 }
 
-const max_theme_name_bytes = 64;
-
-/// Whether `name` can name a theme file under ~/.fx/themes: 1 to 64 letters,
-/// digits, `-`, `_`, or `.`, and not `.` or `..`.
-pub fn validThemeName(name: []const u8) bool {
-    if (name.len == 0 or name.len > max_theme_name_bytes) return false;
-    for (name) |byte| {
-        const ok = std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.';
-        if (!ok) return false;
-    }
-    return !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
-}
-
-/// Loads `~/.fx/themes/<name>.json`, or the named theme fx ships when no such
-/// file exists, and resolves it for the terminal's color capability. `light`
-/// picks the variant of a named theme fx ships; a theme file declares its
-/// own. The returned Theme is process-lifetime state allocated from `alloc`;
-/// the caller keeps the allocation alive.
-pub fn loadNamed(alloc: std.mem.Allocator, name: []const u8, light: bool, options: ParseOptions) LoadError!Theme {
-    if (!validThemeName(name)) return error.InvalidName;
-    if (io_mod.homeDir()) |home| {
-        const dir_path = try profile_paths.rootPath(alloc, home, &.{"themes"});
-        defer alloc.free(dir_path);
-        if (loadNamedFromDir(alloc, dir_path, name, options)) |theme| return theme else |err| switch (err) {
-            error.ThemeNotFound => {},
-            else => return err,
+test "off draws every slot in the terminal's own colors, each with its own escape" {
+    const theme = off(true);
+    try std.testing.expect(theme.light);
+    try std.testing.expect(!off(false).light);
+    try std.testing.expect(theme.palette_only);
+    try std.testing.expect(theme.foreground == null);
+    try std.testing.expectEqualStrings("off", theme.name);
+    for (0..style_slot_count) |index| {
+        const escape = styleSlot(theme, index);
+        try std.testing.expect(escape.len <= max_restorable_open_bytes);
+        try std.testing.expect(std.mem.startsWith(u8, escape, "\x1b[") and std.mem.endsWith(u8, escape, "m"));
+        var params = std.mem.splitScalar(u8, escape[2 .. escape.len - 1], ';');
+        while (params.next()) |param| {
+            const value = try std.fmt.parseUnsigned(u8, param, 10);
+            const palette = (value >= 30 and value <= 37) or (value >= 90 and value <= 97);
+            try std.testing.expect(palette or value == 39 or value == 1 or value == 7);
+        }
+        for (0..index) |earlier| {
+            try std.testing.expect(!std.mem.eql(u8, escape, styleSlot(theme, earlier)));
         }
     }
-    const named = namedTheme(name) orelse return error.ThemeNotFound;
-    return parseNamed(alloc, named.bytes(light), name, options);
-}
-
-fn loadNamedFromDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8, options: ParseOptions) LoadError!Theme {
-    if (!validThemeName(name)) return error.InvalidName;
-
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch return error.ThemeNotFound;
-    defer dir.close(io_mod.getIo());
-
-    const file_name = try alloc.print("{s}.json", .{name});
-    defer alloc.free(file_name);
-    var file = io_mod.openExistingRegularFile(dir, file_name, .read_only) catch return error.ThemeNotFound;
-    defer file.close(io_mod.getIo());
-    const stat = file.stat(io_mod.getIo()) catch return error.ThemeNotFound;
-    if (stat.size > max_theme_bytes) return error.InvalidTheme;
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_theme_bytes) catch return error.ThemeNotFound;
-    defer alloc.free(bytes);
-
-    return parseNamed(alloc, bytes, name, options);
-}
-
-/// Parses a theme loaded as `name`. A theme without "name", such as a named
-/// theme fx ships, would keep its builtin base's name and pass for that
-/// builtin, so a light/dark flip would not retint its colors.
-fn parseNamed(alloc: std.mem.Allocator, bytes: []const u8, name: []const u8, options: ParseOptions) LoadError!Theme {
-    var theme = try parse(alloc, bytes, options);
-    if (std.mem.eql(u8, theme.name, builtin(theme.light).name)) theme.name = try alloc.dupe(u8, name);
-    return theme;
-}
-
-/// Returns every theme name defined by two or more enabled mods (when not
-/// shadowed by `~/.fx/themes/<name>.json`), for `fx doctor`. Caller frees each
-/// element via `ModClash.deinit` and the outer slice.
-pub fn findModClashes(alloc: std.mem.Allocator, home: ?[]const u8) ![]ModClash {
-    if (comptime build_options.libfx) return &.{};
-    const mods_dir = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};
-    defer alloc.free(mods_dir);
-    const user_dir = if (home) |h| try profile_paths.rootPath(alloc, h, &.{"themes"}) else null;
-    defer if (user_dir) |d| alloc.free(d);
-    return findModClashesIn(alloc, user_dir, mods_dir);
-}
-
-pub fn findModClashesIn(alloc: std.mem.Allocator, user_dir: ?[]const u8, mods_dir: []const u8) ![]ModClash {
-    if (comptime build_options.libfx) return &.{};
-
-    const Ctx = struct {
-        alloc: std.mem.Allocator,
-        user_dir: ?[]const u8,
-    };
-    const Body = struct {
-        fn run(ctx: Ctx, pinned: *const mods_mod.ModPins) anyerror![]ModClash {
-            for (pinned.problems) |problem| {
-                debug_trace.logf("theme", "mod_pin_skipped op=findModClashes problem={s}", .{problem});
-            }
-            var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc);
-            defer scratch_state.deinit();
-            const scratch = scratch_state.allocator();
-
-            var mod_roots = try pinned.roots(scratch, .themes);
-            defer mod_roots.deinit(scratch);
-
-            const Seen = struct {
-                name: []const u8,
-                mods: std.ArrayList([]const u8),
-            };
-            var seen: std.ArrayList(Seen) = .empty;
-            for (mod_roots.items) |mod_root| {
-                var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), mod_root.path, .{ .iterate = true }) catch continue;
-                defer dir.close(io_mod.getIo());
-                var it = dir.iterate();
-                while (it.next(io_mod.getIo()) catch null) |item| {
-                    if (item.kind != .file) continue;
-                    if (!std.mem.endsWith(u8, item.name, ".json")) continue;
-                    const stem = item.name[0 .. item.name.len - ".json".len];
-                    if (!validThemeName(stem)) continue;
-                    if (ctx.user_dir) |u_dir| {
-                        if (try hasThemeFileInDir(scratch, u_dir, stem)) continue;
-                    }
-                    var slot: ?*Seen = null;
-                    for (seen.items) |*s| {
-                        if (std.mem.eql(u8, s.name, stem)) {
-                            slot = s;
-                            break;
-                        }
-                    }
-                    if (slot) |s| {
-                        try s.mods.append(scratch, mod_root.mod_name);
-                    } else {
-                        var list_mods: std.ArrayList([]const u8) = .empty;
-                        try list_mods.append(scratch, mod_root.mod_name);
-                        try seen.append(scratch, .{
-                            .name = try scratch.dupe(u8, stem),
-                            .mods = list_mods,
-                        });
-                    }
-                }
-            }
-
-            var out: std.ArrayList(ModClash) = .empty;
-            errdefer {
-                for (out.items) |*c| c.deinit(ctx.alloc);
-                out.deinit(ctx.alloc);
-            }
-            for (seen.items) |s| {
-                if (s.mods.items.len < 2) continue;
-                const name_copy = try ctx.alloc.dupe(u8, s.name);
-                errdefer ctx.alloc.free(name_copy);
-                const mods_copy = try ctx.alloc.alloc([]u8, s.mods.items.len);
-                var filled: usize = 0;
-                errdefer {
-                    for (mods_copy[0..filled]) |m| ctx.alloc.free(m);
-                    ctx.alloc.free(mods_copy);
-                }
-                for (s.mods.items, mods_copy) |m, *dst| {
-                    dst.* = try ctx.alloc.dupe(u8, m);
-                    filled += 1;
-                }
-                try out.append(ctx.alloc, .{ .name = name_copy, .mods = mods_copy });
-            }
-            sort_utils.sort(ModClash, out.items, {}, struct {
-                fn lessThan(_: void, a: ModClash, b: ModClash) bool {
-                    return std.mem.lessThan(u8, a.name, b.name);
-                }
-            }.lessThan);
-            return try out.toOwnedSlice(ctx.alloc);
-        }
-    };
-    return mods_mod.withPinnedMods(alloc, mods_dir, Ctx{
-        .alloc = alloc,
-        .user_dir = user_dir,
-    }, []ModClash, Body.run) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("theme", "mod_pins_load_failed op=findModClashes err={s}", .{@errorName(err)});
-            return &.{};
-        },
-    };
+    try std.testing.expectEqualStrings("\x1b[90m", theme.divider_style);
+    try std.testing.expectEqualStrings("\x1b[090m", theme.statusline_style);
+    try std.testing.expectEqualStrings("\x1b[1;39m", theme.tag_style);
+    try std.testing.expectEqualStrings("\x1b[39m\x1b[22m", closingFor(theme.tag_style));
 }
 
 test "builtin selects the variant matching the light flag" {
@@ -2109,8 +1702,6 @@ test "every named theme fx ships has a dark and a light variant that parse" {
     defer arena.deinit();
     const alloc = arena.allocator();
     for (named_themes) |named| {
-        try std.testing.expect(validThemeName(named.name));
-        try std.testing.expect(classifyValue(named.name).? == .custom);
         for ([_]bool{ false, true }) |light| {
             const theme = try parse(alloc, named.bytes(light), .{});
             try std.testing.expectEqual(light, theme.light);
@@ -2119,54 +1710,6 @@ test "every named theme fx ships has a dark and a light variant that parse" {
             try std.testing.expect(!std.mem.eql(u8, theme.syntax.keyword_style, builtin(light).syntax.keyword_style));
         }
     }
-}
-
-test "named themes are found by exact name and load without a theme file" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    try std.testing.expectEqualStrings("dotmatrix", namedTheme("dotmatrix").?.name);
-    try std.testing.expect(namedTheme("DOTMATRIX") == null);
-    try std.testing.expect(namedTheme("fx-dark") == null);
-    for ([_]bool{ false, true }) |light| {
-        const theme = try loadNamed(arena.allocator(), "dotmatrix", light, .{});
-        try std.testing.expectEqual(light, theme.light);
-        // Named, so a light/dark flip treats it as a theme of its own, not fx's.
-        try std.testing.expectEqualStrings("dotmatrix", theme.name);
-    }
-}
-
-test "a named theme fx ships follows the terminal's mode" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    for ([_]bool{ false, true }) |light| {
-        const theme = (try resolveNamed(arena.allocator(), "beige", light, .{})).?;
-        try std.testing.expectEqual(light, theme.light);
-    }
-}
-
-test "loadNamed validates the theme name before touching disk" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    try std.testing.expectError(error.InvalidName, loadNamed(alloc, "", false, .{}));
-    try std.testing.expectError(error.InvalidName, loadNamed(alloc, "../escape", false, .{}));
-    try std.testing.expectError(error.InvalidName, loadNamed(alloc, "a/b", false, .{}));
-    try std.testing.expectError(error.InvalidName, loadNamed(alloc, "..", false, .{}));
-    try std.testing.expectError(error.ThemeNotFound, loadNamed(alloc, "fx-theme-that-does-not-exist-9z9z", false, .{}));
-}
-
-test "siblingName maps variant suffixes for terminal-mode swaps" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    try std.testing.expectEqualStrings("cursor-light", (try siblingName(alloc, "cursor-dark", true)).?);
-    try std.testing.expectEqualStrings("cursor-dark", (try siblingName(alloc, "cursor-light", false)).?);
-    try std.testing.expectEqualStrings("GitHub_Dark", (try siblingName(alloc, "GitHub_Light", false)).?);
-    // Already on the wanted variant, or no recognizable suffix.
-    try std.testing.expect((try siblingName(alloc, "cursor-dark", false)) == null);
-    try std.testing.expect((try siblingName(alloc, "monokai", true)) == null);
-    try std.testing.expect((try siblingName(alloc, "-dark", true)) == null);
 }
 
 test "sgrHasParam parses the parameter list exactly" {
@@ -2271,32 +1814,31 @@ test "closingFor resets exactly what the open set" {
     try std.testing.expectEqualStrings("\x1b[39m\x1b[49m", closingFor(fx_dark.approval_button_inactive_style));
 }
 
-test "classifyValue maps configured theme values" {
-    try std.testing.expect(classifyValue("") == null);
-    try std.testing.expect(classifyValue("light").? == .pin_light);
-    try std.testing.expect(classifyValue("Dark").? == .pin_dark);
-    try std.testing.expectEqualStrings("cursor-dark", classifyValue("cursor-dark").?.custom);
-}
-
 test "theme source copies the configured name and pin for live re-resolution" {
-    defer setSource(null, false);
+    defer setSource(null, .none);
     try std.testing.expect(sourceName() == null);
     try std.testing.expect(!variantPinned());
 
     // The donor buffer may be freed right after setSource; the source state
     // must not dangle (startup state is deinited before the event loop).
     const donated = try std.testing.allocator.dupe(u8, "cursor-dark");
-    setSource(donated, false);
+    setSource(donated, .none);
     std.testing.allocator.free(donated);
     try std.testing.expectEqualStrings("cursor-dark", sourceName().?);
     try std.testing.expect(!variantPinned());
 
-    setSource(null, true);
+    setSource(null, .off);
     try std.testing.expect(sourceName() == null);
     try std.testing.expect(variantPinned());
+    try std.testing.expectEqual(Pin.off, sourcePin());
+
+    // The name it already holds, as a reload of the active theme passes.
+    setSource("cursor-dark", .none);
+    setSource(sourceName().?, .none);
+    try std.testing.expectEqualStrings("cursor-dark", sourceName().?);
 
     const too_long = text_utils.repeat("x", 65);
-    setSource(too_long, false);
+    setSource(too_long, .none);
     try std.testing.expect(sourceName() == null);
 }
 
@@ -2475,152 +2017,4 @@ test "VS Code themes follow the same accent, constant, and call rules as native 
     try std.testing.expectEqualStrings(try withoutPadding(alloc, theme.permission_auto_style), try withoutPadding(alloc, theme.accent_style));
     try std.testing.expectEqualStrings(try withoutPadding(alloc, theme.syntax.number_style), try withoutPadding(alloc, theme.syntax.constant_style));
     try std.testing.expectEqualStrings(try withoutPadding(alloc, theme.syntax.function_style), try withoutPadding(alloc, theme.syntax.code_function_style));
-}
-
-test "themes resolve user over mods, drop mod clashes, keep sibling in same source, and hold pin across mod updates" {
-    if (comptime build_options.libfx) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const io = io_mod.getIo();
-    try tmp.dir.createDirPath(io, "user-themes");
-    try tmp.dir.createDirPath(io, "mods");
-
-    const writeDoc = struct {
-        fn run(dir: std.Io.Dir, rel: []const u8, content: []const u8) !void {
-            if (std.Io.Dir.path.dirname(rel)) |parent| try dir.createDirPath(io_mod.getIo(), parent);
-            try dir.writeFile(io_mod.getIo(), .{ .sub_path = rel, .data = content });
-        }
-    }.run;
-
-    // User theme `shared` (dark only) wins over mod alpha's `shared`, and its
-    // light sibling does NOT fall back to mod alpha's `shared-light`.
-    try writeDoc(tmp.dir, "user-themes/shared-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#101010\"}}");
-    try writeDoc(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
-    try writeDoc(tmp.dir, "src-alpha/themes/shared-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#202020\"}}");
-    try writeDoc(tmp.dir, "src-alpha/themes/shared-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#303030\"}}");
-    try writeDoc(tmp.dir, "src-alpha/themes/pair-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#112233\"}}");
-    try writeDoc(tmp.dir, "src-alpha/themes/pair-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#445566\"}}");
-    try writeDoc(tmp.dir, "src-alpha/themes/clash.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#AAAAAA\"}}");
-
-    try writeDoc(tmp.dir, "src-beta/mod.json", "{\"name\":\"beta\",\"version\":\"1.0.0\"}");
-    try writeDoc(tmp.dir, "src-beta/themes/clash.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#BBBBBB\"}}");
-    // Beta has `solo-dark` without `solo-light`, while alpha has `solo-light` — must not mix.
-    try writeDoc(tmp.dir, "src-alpha/themes/solo-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#778899\"}}");
-    try writeDoc(tmp.dir, "src-beta/themes/solo-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#667788\"}}");
-
-    const root_abs = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-    const user_themes_dir = try std.Io.Dir.path.join(arena, &.{ root_abs, "user-themes" });
-    const mods_dir = try std.Io.Dir.path.join(arena, &.{ root_abs, "mods" });
-    try std.testing.expect((try mods_mod.add(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
-    try std.testing.expect((try mods_mod.add(arena, mods_dir, "beta", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-beta"))) == .ok);
-
-    // 1. User theme beats mod, and sibling stays in user source only.
-    {
-        var src: PinnedSource = .{};
-        defer src.deinit(arena);
-        const dark = (try src.resolveNamedIn(arena, user_themes_dir, mods_dir, "shared-dark", false, .{ .truecolor = true })).?;
-        try std.testing.expectEqualStrings("\x1b[38;2;16;16;16m", dark.hint_style);
-        try std.testing.expect((try src.resolveNamedIn(arena, user_themes_dir, mods_dir, "shared-dark", true, .{ .truecolor = true })) == null);
-    }
-
-    // 2. Clash between alpha and beta loads neither and reports in `findModClashesIn`.
-    {
-        var src: PinnedSource = .{};
-        defer src.deinit(alloc);
-        try std.testing.expect((try src.resolveNamedIn(alloc, user_themes_dir, mods_dir, "clash", false, .{ .truecolor = true })) == null);
-        const clashes = try findModClashesIn(alloc, user_themes_dir, mods_dir);
-        defer {
-            for (clashes) |*c| c.deinit(alloc);
-            alloc.free(clashes);
-        }
-        try std.testing.expectEqual(@as(usize, 1), clashes.len);
-        try std.testing.expectEqualStrings("clash", clashes[0].name);
-        try std.testing.expectEqualStrings("alpha", clashes[0].mods[0]);
-        try std.testing.expectEqualStrings("beta", clashes[0].mods[1]);
-    }
-
-    // 3. Sibling from a different mod is never mixed.
-    {
-        var src: PinnedSource = .{};
-        defer src.deinit(arena);
-        try std.testing.expect((try src.resolveNamedIn(arena, user_themes_dir, mods_dir, "solo-dark", true, .{ .truecolor = true })) == null);
-    }
-
-    // 4. Mod theme holds its pin for the whole session across an update, so a
-    // live light/dark flip reads the startup version even after `update`.
-    var old_link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var mods_d = try std.Io.Dir.openDirAbsolute(io, mods_dir, .{});
-    defer mods_d.close(io);
-    const old_rel_len = try mods_d.readLink(io, "alpha", &old_link_buf);
-    const old_rel = try arena.dupe(u8, old_link_buf[0..old_rel_len]);
-
-    var pinned_src: PinnedSource = .{};
-    const v1_dark = (try pinned_src.resolveNamedIn(arena, user_themes_dir, mods_dir, "pair-dark", false, .{ .truecolor = true })).?;
-    try std.testing.expectEqualStrings("\x1b[38;2;17;34;51m", v1_dark.hint_style);
-
-    try writeDoc(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
-    try writeDoc(tmp.dir, "src-alpha/themes/pair-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#AABBCC\"}}");
-    try writeDoc(tmp.dir, "src-alpha/themes/pair-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#DDEEFF\"}}");
-    try std.testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
-
-    // v1's `.store` folder must still exist while `pinned_src` holds the pin.
-    var old_dir = try mods_d.openDir(io, old_rel, .{});
-    old_dir.close(io);
-
-    // Flipping to light still reads v1's pair-light (`#445566`), not v2's (`#DDEEFF`).
-    const v1_light = (try pinned_src.resolveNamedIn(arena, user_themes_dir, mods_dir, "pair-dark", true, .{ .truecolor = true })).?;
-    try std.testing.expectEqualStrings("\x1b[38;2;68;85;102m", v1_light.hint_style);
-
-    // Releasing the pin lets `collect` remove the old v1 store folder.
-    pinned_src.deinit(arena);
-    try std.testing.expect((try mods_mod.collect(mods_dir, "alpha")) == .ok);
-    try std.testing.expectError(error.FileNotFound, mods_d.openDir(io, old_rel, .{}));
-}
-
-test "a pinned source finds each name's own source as /theme switches between them, and themeLoads looks in mods" {
-    if (comptime build_options.libfx) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-    try tmp.dir.createDirPath(io, ".fx/themes");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/userdark.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#101010\"}}" });
-    try tmp.dir.createDirPath(io, "src-ocean/themes");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/mod.json", .data = "{\"name\":\"oceanpack\",\"version\":\"1.0.0\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/themes/modocean.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#202020\"}}" });
-    const mods_dir = try profile_paths.modsDir(arena, home);
-    try std.testing.expect((try mods_mod.add(arena, mods_dir, "oceanpack", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-ocean"))) == .ok);
-
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", home);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-
-    for ([_][]const u8{ "geist", "userdark", "modocean" }) |name| try std.testing.expect(themeLoads(alloc, name));
-    for ([_][]const u8{ "missing", "../userdark", "" }) |name| try std.testing.expect(!themeLoads(alloc, name));
-
-    var source: PinnedSource = .{};
-    defer source.deinit(arena);
-    const geist_hint = (try resolveShipped(arena, "geist", false, .{})).?.hint_style;
-    const steps = [_]struct { name: []const u8, hint: []const u8 }{
-        .{ .name = "geist", .hint = geist_hint },
-        .{ .name = "userdark", .hint = "\x1b[38;2;16;16;16m" },
-        .{ .name = "geist", .hint = geist_hint },
-        .{ .name = "modocean", .hint = "\x1b[38;2;32;32;32m" },
-        .{ .name = "userdark", .hint = "\x1b[38;2;16;16;16m" },
-    };
-    for (steps) |step| {
-        const theme = (try source.resolveNamed(arena, step.name, false, .{})) orelse return error.TestExpectedTheme;
-        try std.testing.expectEqualStrings(step.hint, theme.hint_style);
-    }
 }
