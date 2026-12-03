@@ -476,6 +476,27 @@ fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
 /// so it never says fx restarts.
 const message_dropped_for_restart_notice = "a message from {s} came while fx waits to restart and was not delivered";
 
+const FastModeFakeApp = struct {
+    main_agent: agents.Agent = .{},
+    main_screen: ScreenSlot = .{},
+    fast_mode: bool = false,
+    screen_owner: ?*agents.Agent = null,
+    child_agents: struct { items: []const *ChildAgent = &.{} } = .{},
+    instances: struct { first_open: bool = true } = .{},
+};
+
+test "a closed first instance reads no fast mode from the instance on show" {
+    var shown: agents.Agent = .{};
+    var app: FastModeFakeApp = .{
+        .fast_mode = true,
+        .screen_owner = &shown,
+        .instances = .{ .first_open = false },
+    };
+
+    try std.testing.expect(!Runtime(FastModeFakeApp).fastModeOf(&app, &app.main_agent));
+    try std.testing.expect(Runtime(FastModeFakeApp).fastModeOf(&app, &shown));
+}
+
 test "the notice for a message dropped while fx waits to restart never says fx restarts" {
     const NoticeApp = struct {
         alloc: std.mem.Allocator,
@@ -1719,7 +1740,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {
             if (comptime !@hasField(App, "fast_mode")) return false;
             if (agent == agents.screenAgentOf(app)) return app.fast_mode;
-            const slot = hiddenSlotOf(app, agent) orelse return app.fast_mode;
+            const slot = hiddenSlotOf(app, agent) orelse {
+                // A closed first instance keeps no mode, and the instance on show's mode is not its.
+                if (comptime @hasField(App, "main_screen")) {
+                    if (agent == &app.main_agent) return false;
+                }
+                return app.fast_mode;
+            };
             return slot.fast_mode;
         }
 
