@@ -11,7 +11,7 @@
 \*   - Create: the parent creates a subagent, which captures a view.
 \*   - Reload: a new run with its own usable servers; no list is loaded yet.
 \*   - BridgeCall: a command of the child runs `fx mcp call` for a tool
-\*     (src/core/tooling/tool_runtime.zig authorizeBridgeCall).
+\*     (src/host/tools/tool_runtime.zig authorizeBridgeCall).
 \* A call loads the list first, so a child's call needs the list loaded.
 \*
 \* A child's profile may limit it to some of its parent's servers (its scope),

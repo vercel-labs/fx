@@ -15,7 +15,7 @@
 \* Mode is what libfx does with a call when no policy is set. "ask" is the
 \* design, and since F12 it is libfx's default: it asks the host. "auto" is what
 \* libfx did before F12: the default mode ran a dynamic tool after an automatic
-\* review, with no question to the host (src/core/tooling/tool_admission.zig:1519-1546,
+\* review, with no question to the host (src/host/tools/tool_admission.zig:1519-1546,
 \* see sockets-today.cfg). fx acp keeps auto as its own default, and that mode is
 \* fx's policy.
 \* SdkAnswer is the answer the SDK gives when the app set no policy: "yes"
@@ -40,7 +40,7 @@
 \*   src/core/agent/runtime/user_hooks.zig, preToolUse
 \*     returns at once for a call that is not ready: a call to a name the host
 \*     did not make available, or a provider tool, gets no PreToolUse
-\*   src/core/tooling/tool_admission.zig, permissionRequestVerdictOf
+\*   src/host/tools/tool_admission.zig, permissionRequestVerdictOf
 \*     the PermissionRequest hooks run right before the host would be asked
 \*   src/core/agent/runtime/tool_batch.zig, appendToolResultContent
 \*     PostToolUse (or PostToolUseFailure) runs on the tool's own output as
