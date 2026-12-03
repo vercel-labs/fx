@@ -306,13 +306,13 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
     return {**summary, "retried": True, "first_attempt": first}
 
 
-MAX_SHARD_DIGITS = 4
-MAX_SHARD_ERROR_PREVIEW = 40
+MAX_SHARD_DIGITS = unit_test_shards.MAX_SHARD_DIGITS
+MAX_SHARD_ERROR_PREVIEW = unit_test_shards.MAX_SHARD_ERROR_PREVIEW
 
 
 def parse_shard(text: str) -> tuple[int, int]:
     """Parse a 1-based `<index>/<count>` shard spec, such as `1/3`."""
-    preview = text if len(text) <= MAX_SHARD_ERROR_PREVIEW else f"{text[:MAX_SHARD_ERROR_PREVIEW - 3]}..."
+    preview = unit_test_shards.error_preview(text)
     parts = text.split("/")
     if len(parts) != 2 or not all(part.isascii() and part.isdigit() for part in parts):
         raise PgsoError(f"invalid --shard {preview!r}: expected <index>/<count> such as 1/3")
