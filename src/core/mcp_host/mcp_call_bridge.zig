@@ -1087,7 +1087,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
             if (builtin.is_test) while (test_park_started_calls.load(.acquire)) bridge.changed.waitUncancelable(io, &bridge.mutex);
             // Another task's step started this call, and a later step let it go
             // before this task woke: nothing has run, so nothing is sent.
-            if (mcp_call.stageOf(&bridge.state, work.id) != .calling) {
+            if (mcp_call.stageOf(&bridge_state, work.id) != .calling) {
                 debug_trace.logf("mcp-call", "request={d} call not started: its client, command, follower, or session ended first; nothing ran", .{@backingInt(work.id)});
                 _ = step(.{ .call_finished = .{ .id = work.id, .outcome = .failed } });
                 break;
@@ -2395,7 +2395,7 @@ test "a queued call let go after the core starts it, but before its task runs it
     parkStartedCalls(false);
     try waitForConnections(io, 0);
     try std.testing.expectEqual(@as(u32, mcp_call.default_capacity), tool.calls.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), mcp_call.abstract(&bridge.state).entries().len);
+    try std.testing.expectEqual(@as(usize, 0), mcp_call.abstract(&bridge_state).entries().len);
 }
 
 test "the bridge holds the lock on its live file while it runs, and removes the file when it stops" {
