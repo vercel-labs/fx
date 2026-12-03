@@ -336,7 +336,13 @@ pub const CommandSegmentIterator = struct {
         } else {
             const untrimmed = line[segment.len..];
             const trimmed = display_width.trimBreakWhitespace(untrimmed);
-            self.remaining = self.remaining[segment.len + untrimmed.len - trimmed.len ..];
+            if (trimmed.len == 0) {
+                // Only break spaces were left before the line's end, so it
+                // ends this row too, and no blank row follows.
+                self.consumeHardLine(line_end);
+            } else {
+                self.remaining = self.remaining[segment.len + untrimmed.len - trimmed.len ..];
+            }
         }
         return segment;
     }
@@ -2603,6 +2609,13 @@ test "ordinary command approval leaves the reason row blank" {
     );
 
     try std.testing.expectEqualStrings("", reason);
+}
+
+test "a command's rows leave no blank row when only spaces come between a cut and a line break" {
+    var segments = CommandSegmentIterator.initContentWidth("aaaa bbbb \ncccc", 9);
+    try std.testing.expectEqualStrings("aaaa bbbb", (try segments.next()).?);
+    try std.testing.expectEqualStrings("cccc", (try segments.next()).?);
+    try std.testing.expect((try segments.next()) == null);
 }
 
 test "inline command panel wraps the complete target before its controls" {

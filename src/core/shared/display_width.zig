@@ -451,9 +451,14 @@ pub noinline fn statusPrefixEnd(label: []const u8) usize {
 pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     const prefix = prefixByWidthIgnoringAnsi(text, max_width);
     if (prefix.len == text.len) return prefix;
-    // A cut right before a space or tab keeps the whole word before it. The
-    // prefix takes every escape before the next visible byte, so this byte is visible.
-    if (text[prefix.len] == ' ' or text[prefix.len] == '\t') return prefix;
+    // A cut right before a space keeps the whole word before it, without the
+    // spaces between that word and the cut. The prefix takes every escape and
+    // every tab (a tab has no width) before the next visible byte, so only a
+    // space can come right after it.
+    if (text[prefix.len] == ' ') {
+        const kept = std.mem.trimEnd(u8, prefix, " \t");
+        return if (kept.len > 0) kept else prefix;
+    }
 
     var last_space: ?usize = null;
     var index: usize = 0;
@@ -916,6 +921,11 @@ test "wrapCutIgnoringAnsi keeps the whole word when a space or tab comes right a
     try std.testing.expectEqualStrings("aaaa bbbb", wrapCutIgnoringAnsi("aaaa bbbb\tcccc", 9));
     // One cell short of the space, the cut still goes back to the last space.
     try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa bbbb cccc", 8));
+    // The spaces before the cut stay off the line.
+    try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa  bbbb", 5));
+    try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa \t bbbb", 5));
+    // A line of only spaces keeps them, so it still takes the columns.
+    try std.testing.expectEqualStrings("  ", wrapCutIgnoringAnsi("   abc", 2));
     // An escape right before the space stays on the line.
     try std.testing.expectEqualStrings(
         "\x1b[31maaaa bbbb\x1b[0m",

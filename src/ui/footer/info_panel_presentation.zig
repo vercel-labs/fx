@@ -173,10 +173,9 @@ const Break = struct {
 };
 
 /// Where the first line of `text` ends when it may take `width` columns: at
-/// the last space that fits, or after the last `/`, so a path breaks between
-/// its folders, or else where the columns run out. A line always takes at
-/// least one character. A line broken at a space never fills its columns,
-/// so a full line is always one broken inside a word.
+/// the end of a word that fills them, at the last space that fits, or after
+/// the last `/`, so a path breaks between its folders, or else where the
+/// columns run out. A line always takes at least one character.
 fn nextBreak(text: []const u8, width: usize) Break {
     if (display_width.visibleWidth(text) <= width) return .{ .end = text.len, .next = text.len };
     var col: usize = 0;
@@ -196,7 +195,24 @@ fn nextBreak(text: []const u8, width: usize) Break {
         const len = display_width.decodeNextRune(text, 0).len;
         return .{ .end = len, .next = len };
     }
+    // A word that ends right at the width keeps its line, without the spaces
+    // after it.
+    if (text[index] == ' ') {
+        var end = index;
+        while (end > 0 and text[end - 1] == ' ') end -= 1;
+        var next = index;
+        while (next < text.len and text[next] == ' ') next += 1;
+        if (end > 0) return .{ .end = end, .next = next };
+    }
     if (last_space) |space| if (space > 0) return .{ .end = space, .next = space + 1 };
     if (last_slash) |slash| return .{ .end = slash, .next = slash };
     return .{ .end = index, .next = if (text[index] == ' ') index + 1 else index };
+}
+
+test "nextBreak keeps a word that ends right at the width on its line" {
+    try std.testing.expectEqual(Break{ .end = 9, .next = 10 }, nextBreak("aaaa bbbb cccc", 9));
+    try std.testing.expectEqual(Break{ .end = 4, .next = 5 }, nextBreak("aaaa bbbb cccc", 8));
+    try std.testing.expectEqual(Break{ .end = 4, .next = 6 }, nextBreak("aaaa  bbbb", 5));
+    // A path still breaks after the last folder that fits.
+    try std.testing.expectEqual(Break{ .end = 7, .next = 7 }, nextBreak("/a/bbb/ccccc", 9));
 }

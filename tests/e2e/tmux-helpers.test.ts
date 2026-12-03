@@ -1092,6 +1092,11 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
 function wrapCut(text: string, maxWidth: number): string {
   if (text.length <= maxWidth) return text;
   const prefix = text.slice(0, maxWidth);
+  // A word that ends right at the width keeps its line, without the spaces after it.
+  if (text[maxWidth] === " ") {
+    const kept = prefix.replace(/[ \t]+$/, "");
+    return kept.length > 0 ? kept : prefix;
+  }
   const lastSpace = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\t"));
   if (lastSpace > 0) return text.slice(0, lastSpace);
   return prefix;
