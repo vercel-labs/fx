@@ -209,8 +209,10 @@ pub const Manager = struct {
     }
 
     /// Test and driver builds only: report internal steps to a tracer, and
-    /// optionally plant a known bug the trace check must reject.
-    fn setTracing(
+    /// optionally plant a known bug the trace check must reject. Kept `pub`
+    /// for the standalone trace driver and crash matrix outside this repo
+    /// (`tests/tla/session_manager/trace/README.md`).
+    pub fn setTracing(
         m: *Manager,
         observer: if (storage.hooks) session_mod.Observer else void,
         planted: if (storage.hooks) hooks.trace.Planted else void,
@@ -701,16 +703,18 @@ pub const Session = struct {
 };
 
 /// Test and driver builds only (`-Dhooks=true`): fault injection, the trace
-/// writer and the internals a tracer reads. Empty in the build fx uses.
-const hooks = if (storage.hooks) struct {
-    const Fault = storage.Fault;
-    const flipBit = @import("storage_fault.zig").flipBit;
-    const Dir = storage.Dir;
-    const Recorder = diag.Recorder;
-    const trace = @import("trace.zig");
-    const session = session_mod;
-    const log = log_mod;
-    const schema = @import("schema.zig");
+/// writer and the internals a tracer reads. Empty in the build fx uses. Kept
+/// `pub` for the standalone trace driver and crash matrix outside this repo
+/// (`tests/tla/session_manager/trace/README.md`).
+pub const hooks = if (storage.hooks) struct {
+    pub const Fault = storage.Fault;
+    pub const flipBit = @import("storage_fault.zig").flipBit;
+    pub const Dir = storage.Dir;
+    pub const Recorder = diag.Recorder;
+    pub const trace = @import("trace.zig");
+    pub const session = session_mod;
+    pub const log = log_mod;
+    pub const schema = @import("schema.zig");
 } else struct {};
 
 // ---------------------------------------------------------------------------

@@ -120,12 +120,6 @@ pub const State = struct {
         return copy;
     }
 
-    fn setting(state: *const State, key: schema.SetKey) ?[]const u8 {
-        return switch (key) {
-            inline else => |k| @field(state, @tagName(k)),
-        };
-    }
-
     fn settingPtr(state: *State, key: schema.SetKey) *?[]u8 {
         return switch (key) {
             inline else => |k| &@field(state, @tagName(k)),
