@@ -498,7 +498,7 @@ fn planWithGit(
         return .{ .approval_required = .unsupported_platform };
     }
 
-    const trimmed = std.mem.trim(u8, command, " \t\n");
+    const trimmed = std.mem.trim(u8, command, command_lex.whitespace);
     if (trimmed.len == 0) return .{ .approval_required = .unknown_command };
     if (trimmed.len > max_command_bytes) return .{ .approval_required = .unsupported_argument };
     if (validateShellShape(trimmed)) |reason| {
@@ -2175,7 +2175,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
     const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git);
     if (admission == .direct_read_only) {
         // Splits the way `planWithGit` does: one stage per pipeline segment.
-        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, " \t\n"));
+        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, command_lex.whitespace));
         var stages: std.ArrayList([]const []const u8) = .empty;
         for (segments) |segment| {
             const argv = try command_lex.tokenize_argv(arena, segment.text);
