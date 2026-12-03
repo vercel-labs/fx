@@ -18,6 +18,61 @@ pub fn slices(comptime seeds: anytype) [seeds.len][]const u8 {
     };
 }
 
+/// One read of a fuzz test's `std.testing.Smith`, as a seed holds it.
+pub const Read = union(enum) {
+    /// A `valueRangeAtMost`, `valueRangeLessThan`, `index` or `boolWeighted` read of an unsigned value:
+    /// 8 little-endian bytes. A value outside the read's range replays as the range's least value.
+    /// `value` and `ranged` write the other value reads.
+    int: u64,
+    /// A `slice` or `sliceWeightedBytes` read: a 4-byte little-endian length, then the bytes.
+    bytes: []const u8,
+    /// An `eos` read: one byte, not zero at the end. An input with no bytes left is at its end too.
+    eos: bool,
+};
+
+/// The read of `smith.value(T)` that replays as `v`: a bool as 0 or 1, and an integer as its bits,
+/// two's complement for a signed one.
+pub fn value(comptime T: type, comptime v: T) Read {
+    return .{ .int = switch (@typeInfo(T)) {
+        .bool => @intFromBool(v),
+        .int => |int| if (int.bits > 64)
+            @compileError("a value of more than 64 bits is more than one read")
+        else
+            @as(@Int(.unsigned, int.bits), @bitCast(v)),
+        else => @compileError("not a value read: " ++ @typeName(T)),
+    } };
+}
+
+/// The read of `smith.valueRangeAtMost(T, ...)` or `smith.valueRangeLessThan(T, ...)` that replays as `v`,
+/// which must be in that range. Smith keeps a signed value with `minInt(T)` taken away, so it is not
+/// its two's complement bits.
+pub fn ranged(comptime T: type, comptime v: T) Read {
+    const int = @typeInfo(T).int;
+    return .{ .int = switch (int.signedness) {
+        .unsigned => v,
+        .signed => @as(@Int(.unsigned, int.bits), @bitCast(v -% std.math.minInt(T))),
+    } };
+}
+
+/// Encodes `reads` as the input that makes a fuzz test's reads return them, in this order.
+pub fn encode(comptime reads: []const Read) []const u8 {
+    return comptime encoded: {
+        @setEvalBranchQuota(100_000);
+        var bytes: []const u8 = "";
+        for (reads) |read| switch (read) {
+            .int => |int| {
+                var word: [8]u8 = undefined;
+                std.mem.writeInt(u64, &word, int, .little);
+                bytes = bytes ++ word;
+            },
+            .bytes => |text| bytes = bytes ++ slice(text),
+            .eos => |end| bytes = bytes ++ [_]u8{@intFromBool(end)},
+        };
+        const done = bytes[0..bytes.len].*;
+        break :encoded &done;
+    };
+}
+
 fn slice(comptime bytes: []const u8) []const u8 {
     return comptime encoded: {
         var len: [4]u8 = undefined;
@@ -115,4 +170,38 @@ test "a seed reads back through the fuzz input reader" {
         var buffer: [32]u8 = undefined;
         try std.testing.expectEqualStrings(seed, buffer[0..smith.slice(&buffer)]);
     }
+}
+
+test "a seed of every kind of read reads back through the fuzz input reader, to its last byte" {
+    const seed = encode(&.{
+        .{ .int = 4 },
+        value(bool, true),
+        value(i64, -7),
+        ranged(i64, -3_600_000),
+        ranged(i64, 59_000),
+        ranged(u16, 300),
+        .{ .bytes = "two\xff" },
+        .{ .eos = false },
+        .{ .int = 2 },
+        .{ .eos = true },
+    });
+    var smith: std.testing.Smith = .{ .in = seed };
+    try std.testing.expectEqual(4, smith.valueRangeAtMost(u8, 0, 6));
+    try std.testing.expect(smith.value(bool));
+    try std.testing.expectEqual(-7, smith.value(i64));
+    try std.testing.expectEqual(-3_600_000, smith.valueRangeAtMost(i64, -3_600_000, 59_000));
+    try std.testing.expectEqual(59_000, smith.valueRangeAtMost(i64, -3_600_000, 59_000));
+    try std.testing.expectEqual(300, smith.valueRangeLessThan(u16, 1, 1000));
+    var buffer: [8]u8 = undefined;
+    try expectEqualEscaped("two\xff", buffer[0..smith.slice(&buffer)]);
+    try std.testing.expect(!smith.eos());
+    try std.testing.expectEqual(2, smith.index(3));
+    try std.testing.expect(smith.eos());
+    try std.testing.expectEqual(0, smith.in.?.len);
+}
+
+test "a value read out of its range replays as the range's least value" {
+    var smith: std.testing.Smith = .{ .in = encode(&.{ .{ .int = 9 }, ranged(i64, 5) }) };
+    try std.testing.expectEqual(1, smith.valueRangeAtMost(u8, 1, 6));
+    try std.testing.expectEqual(-2, smith.valueRangeAtMost(i64, -2, 4));
 }
