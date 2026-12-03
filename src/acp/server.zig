@@ -84,7 +84,7 @@ const prompt_line = @import("../protocol/libfx/prompt_line.zig");
 const connection = @import("../protocol/libfx/connection.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
 const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
-const libfx_checkpoint = @import("../protocol/libfx/libfx_checkpoint.zig");
+const libfx_journal_requests = @import("../protocol/libfx/libfx_journal_requests.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const mcp_access_policy = @import("../libfx/mcp/mcp.zig").access_policy;
@@ -117,7 +117,7 @@ const AcpMethod = enum {
     session_prompt,
     session_set_config_option,
     session_set_mode,
-    libfx_checkpoint,
+    libfx_journal_requests,
     libfx_restore,
     libfx_new,
     libfx_steer,
@@ -145,7 +145,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "session/prompt")) return .session_prompt;
         if (std.mem.eql(u8, method, "session/set_config_option")) return .session_set_config_option;
         if (std.mem.eql(u8, method, "session/set_mode")) return .session_set_mode;
-        if (std.mem.eql(u8, method, sh_fx.method.session_checkpoint)) return .libfx_checkpoint;
+        if (std.mem.eql(u8, method, sh_fx.method.session_checkpoint)) return .libfx_journal_requests;
         if (std.mem.eql(u8, method, sh_fx.method.session_restore)) return .libfx_restore;
         if (std.mem.eql(u8, method, sh_fx.method.session_new)) return .libfx_new;
         if (std.mem.eql(u8, method, sh_fx.method.session_steer)) return .libfx_steer;
@@ -186,7 +186,7 @@ const AcpMethod = enum {
             .session_list,
             .session_delete,
             .session_prompt,
-            .libfx_checkpoint,
+            .libfx_journal_requests,
             .libfx_restore,
             .libfx_snapshot,
             .libfx_journal_open,
@@ -199,7 +199,7 @@ const AcpMethod = enum {
 
     fn isLibfx(self: AcpMethod) bool {
         return switch (self) {
-            .libfx_checkpoint, .libfx_restore, .libfx_new, .libfx_steer, .libfx_withdraw, .libfx_handoff, .libfx_yield, .libfx_follow_up, .libfx_snapshot, .libfx_journal_open, .libfx_journal_images => true,
+            .libfx_journal_requests, .libfx_restore, .libfx_new, .libfx_steer, .libfx_withdraw, .libfx_handoff, .libfx_yield, .libfx_follow_up, .libfx_snapshot, .libfx_journal_open, .libfx_journal_images => true,
             else => false,
         };
     }
@@ -4677,7 +4677,7 @@ pub fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !v
             .session_delete => sessions.handleDeleteWasmSession(state, alloc, msg),
             .session_set_config_option => handleSetConfigOption(state, alloc, msg),
             .session_set_mode => handleSetMode(state, alloc, msg),
-            .libfx_checkpoint => handleKernelCheckpoint(state, alloc, msg),
+            .libfx_journal_requests => handleKernelCheckpoint(state, alloc, msg),
             .libfx_restore => handleKernelRestore(state, alloc, msg),
             .libfx_new => sessions.handleNewLibfxSession(state, alloc, msg),
             .libfx_steer => handleKernelSteer(state, alloc, msg),
@@ -4704,7 +4704,7 @@ pub fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !v
         .session_status => sessions.handleSessionStatus(state, alloc, msg),
         .session_set_config_option => handleSetConfigOption(state, alloc, msg),
         .session_set_mode => handleSetMode(state, alloc, msg),
-        .libfx_checkpoint => handleKernelCheckpoint(state, alloc, msg),
+        .libfx_journal_requests => handleKernelCheckpoint(state, alloc, msg),
         .libfx_restore => handleKernelRestore(state, alloc, msg),
         .libfx_new => sessions.handleNewLibfxSession(state, alloc, msg),
         .libfx_steer => handleKernelSteer(state, alloc, msg),
@@ -5437,7 +5437,7 @@ fn steeringPromptText(
     return text.toOwnedSlice(alloc);
 }
 
-/// `_sh.fx/session/checkpoint` (`libfx_checkpoint.checkpoint`).
+/// `_sh.fx/session/checkpoint` (`libfx_journal_requests.checkpoint`).
 fn handleKernelCheckpoint(
     state: *ServerState,
     alloc: Allocator,
@@ -5445,10 +5445,10 @@ fn handleKernelCheckpoint(
 ) !void {
     var found = (try findJournalSession(state, alloc, msg, "Invalid checkpoint params")) orelse return;
     defer found.parsed.deinit();
-    try writeJournalAnswer(state, alloc, msg.id, try libfx_checkpoint.checkpoint(alloc, found.session, found.parsed.value));
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_journal_requests.checkpoint(alloc, found.session, found.parsed.value));
 }
 
-/// `_sh.fx/session/restore` (`libfx_checkpoint.restore`).
+/// `_sh.fx/session/restore` (`libfx_journal_requests.restore`).
 fn handleKernelRestore(
     state: *ServerState,
     alloc: Allocator,
@@ -5456,13 +5456,13 @@ fn handleKernelRestore(
 ) !void {
     var found = (try findJournalSession(state, alloc, msg, "Invalid restore params")) orelse return;
     defer found.parsed.deinit();
-    try writeJournalAnswer(state, alloc, msg.id, try libfx_checkpoint.restore(alloc, found.session, found.parsed.value));
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_journal_requests.restore(alloc, found.session, found.parsed.value));
 }
 
 /// A libfx journal request's params and the view of its session.
 const FoundJournalSession = struct {
     parsed: std.json.Parsed(std.json.Value),
-    session: libfx_checkpoint.JournalSession,
+    session: libfx_journal_requests.JournalSession,
 };
 
 /// Parses a checkpoint, restore, snapshot or journal request and finds its
@@ -5503,7 +5503,7 @@ fn findJournalSession(
 }
 
 /// Writes a journal method's answer and frees it.
-fn writeJournalAnswer(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, answer: libfx_checkpoint.Answer) !void {
+fn writeJournalAnswer(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, answer: libfx_journal_requests.Answer) !void {
     defer answer.deinit(alloc);
     switch (answer) {
         .result => |body| try state.writer.writeResponse(alloc, id, body),
@@ -5511,7 +5511,7 @@ fn writeJournalAnswer(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Reques
     }
 }
 
-/// `_sh.fx/journal/open` (`libfx_checkpoint.openJournal`).
+/// `_sh.fx/journal/open` (`libfx_journal_requests.openJournal`).
 fn handleKernelJournalOpen(
     state: *ServerState,
     alloc: Allocator,
@@ -5525,7 +5525,7 @@ fn handleKernelJournalOpen(
     });
     var found = (try findJournalSession(state, alloc, msg, "Invalid journal params")) orelse return;
     defer found.parsed.deinit();
-    try writeJournalAnswer(state, alloc, msg.id, try libfx_checkpoint.openJournal(alloc, state.alloc, &state.writer, found.session, found.parsed.value));
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_journal_requests.openJournal(alloc, state.alloc, &state.writer, found.session, found.parsed.value));
 }
 
 /// The most images, and image bytes, a host may stage for one open: those of
@@ -5538,9 +5538,9 @@ fn handleKernelJournalOpen(
 const max_staged_images = (session_codec.ImageWindow{}).max_images + image_attachments.max_libfx_prompt_images;
 const max_staged_image_bytes = (session_codec.ImageWindow{}).max_bytes + image_attachments.max_libfx_prompt_images_bytes;
 
-const StagedTotals = libfx_checkpoint.StagedTotals;
+const StagedTotals = libfx_journal_requests.StagedTotals;
 
-/// `_sh.fx/journal/stage_images` (`libfx_checkpoint.stageImages`).
+/// `_sh.fx/journal/stage_images` (`libfx_journal_requests.stageImages`).
 fn handleKernelJournalImages(
     state: *ServerState,
     alloc: Allocator,
@@ -5548,10 +5548,10 @@ fn handleKernelJournalImages(
 ) !void {
     var found = (try findJournalSession(state, alloc, msg, "Invalid journal images")) orelse return;
     defer found.parsed.deinit();
-    try writeJournalAnswer(state, alloc, msg.id, try libfx_checkpoint.stageImages(alloc, state.alloc, found.session, found.parsed.value));
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_journal_requests.stageImages(alloc, state.alloc, found.session, found.parsed.value));
 }
 
-/// `_sh.fx/journal/snapshot` (`libfx_checkpoint.snapshot`).
+/// `_sh.fx/journal/snapshot` (`libfx_journal_requests.snapshot`).
 fn handleKernelSnapshot(
     state: *ServerState,
     alloc: Allocator,
@@ -5559,7 +5559,7 @@ fn handleKernelSnapshot(
 ) !void {
     var found = (try findJournalSession(state, alloc, msg, "Invalid snapshot params")) orelse return;
     defer found.parsed.deinit();
-    try writeJournalAnswer(state, alloc, msg.id, try libfx_checkpoint.snapshot(alloc, found.session, found.parsed.value));
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_journal_requests.snapshot(alloc, found.session, found.parsed.value));
 }
 
 /// Records a follow-up the host queued behind the running turn, so a journal
@@ -9555,7 +9555,7 @@ test "ACP method parser classifies request dispatch methods" {
     try std.testing.expectEqual(AcpMethod.session_prompt, AcpMethod.parse("session/prompt"));
     try std.testing.expectEqual(AcpMethod.session_set_config_option, AcpMethod.parse("session/set_config_option"));
     try std.testing.expectEqual(AcpMethod.session_set_mode, AcpMethod.parse("session/set_mode"));
-    try std.testing.expectEqual(AcpMethod.libfx_checkpoint, AcpMethod.parse("_sh.fx/session/checkpoint"));
+    try std.testing.expectEqual(AcpMethod.libfx_journal_requests, AcpMethod.parse("_sh.fx/session/checkpoint"));
     try std.testing.expectEqual(AcpMethod.libfx_restore, AcpMethod.parse("_sh.fx/session/restore"));
     try std.testing.expectEqual(AcpMethod.libfx_new, AcpMethod.parse("_sh.fx/session/new"));
     try std.testing.expectEqual(AcpMethod.libfx_steer, AcpMethod.parse("_sh.fx/session/steer"));
@@ -9572,7 +9572,7 @@ test "ACP method parser classifies request dispatch methods" {
     try std.testing.expectEqual(AcpMethod.unknown, AcpMethod.parse("libfx/yield"));
     try std.testing.expectEqual(AcpMethod.unknown, AcpMethod.parse("session/remove"));
     try std.testing.expectEqual(AcpMethod.unknown, AcpMethod.parse("workspace/unknown"));
-    try std.testing.expect(AcpMethod.libfx_checkpoint.isLibfx());
+    try std.testing.expect(AcpMethod.libfx_journal_requests.isLibfx());
     try std.testing.expect(AcpMethod.libfx_restore.isLibfx());
     try std.testing.expect(AcpMethod.libfx_new.isLibfx());
     try std.testing.expect(AcpMethod.libfx_steer.isLibfx());
