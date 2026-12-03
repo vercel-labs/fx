@@ -31,7 +31,7 @@
 \*
 \* A server's line that fx cannot read and that names no request (its id comes after the bad part, or the line is too
 \* deep to reach it) is an answer fx could not use as well, but no id says whose it is: the page waits out the grace
-\* (src/mcp/core/request.zig `refused_ms`), and then it is refused (`PageUnreadable`), as a page answered with a malformed
+\* (src/libfx/mcp/core/request.zig `refused_ms`), and then it is refused (`PageUnreadable`), as a page answered with a malformed
 \* result is. It is not a page that ended with no answer. But only when the line can be the page's alone: on its own
 \* stream, or while it is the one request in flight. A line that another request could have written gives the page a
 \* grace too, and when that runs out the page ends with no answer and no reason (`PageSharedGrace`).
@@ -41,7 +41,7 @@
 \* listing counts them over every page (`gatherDrop`), a published list takes the count (`dropped`), and a listing that
 \* ends with no list, or restarts, drops what it counted and leaves the published count alone. `runDrop` and
 \* `listedDrop` are what a reader of the pages would say: the count is right when it matches them. The core's trace
-\* (src/mcp/core/catalog.zig) does not show the count, which `Server` keeps, so CatalogTrace.tla leaves it free;
+\* (src/libfx/mcp/core/catalog.zig) does not show the count, which `Server` keeps, so CatalogTrace.tla leaves it free;
 \* `TrackDrops` turns the choice off, so the stress bounds keep their size.
 \*
 \* A page refused for an HTTP status that says the server can't answer now (429, 503: src/mcp/server.zig

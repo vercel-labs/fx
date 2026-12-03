@@ -323,7 +323,7 @@ class HostThroughLibTests(unittest.TestCase):
             "src/libfx/compactor/compactor.zig": "compactor",
             "src/core/subagent/authority.zig": "subagent",
             "src/libfx/skills/skill_runtime.zig": "skills",
-            "src/core/mcp/mcp_contract.zig": "MCP core",
+            "src/libfx/mcp/mcp_contract.zig": "MCP core",
             "src/core/tooling/tool_runtime.zig": "tool runner",
             "src/core/permissions/permissions.zig": "permissions",
         }

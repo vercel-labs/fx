@@ -27,9 +27,6 @@ src/core/subagent/
 !src/core/subagent/tool_host.zig
 !src/core/subagent/delivery_test_controls.zig
 
-
-# MCP's core and client protocol; src/mcp/io/ and the engine's top files stay with the host.
-
 src/core/tooling/
 # fx's tool pack: its executor, admission, file mutation checks, web tools and the bindings' host tools.
 !src/core/tooling/tool_runtime.zig

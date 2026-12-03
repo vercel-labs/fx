@@ -107,7 +107,7 @@ function zigLibDirectory() {
 // addon's TLS client gets from Zig's standard library.
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const leftOutOfLibfx = [
-  { text: "Mcp-Session-Id", source: resolve(repoRoot, "src/mcp/protocol/http_headers.zig") },
+  { text: "Mcp-Session-Id", source: resolve(repoRoot, "src/libfx/mcp/protocol/http_headers.zig") },
   { text: "c hs traffic", source: join(zigLibDirectory(), "std/crypto/tls/Client.zig") },
 ];
 for (const { text, source } of leftOutOfLibfx) {

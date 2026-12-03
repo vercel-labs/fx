@@ -3,7 +3,7 @@
 \* from the records of one call's chain (its first round's instance, such as
 \* "x3").
 \*
-\* Mapping from the Zig core (src/mcp/core/mrtr.zig):
+\* Mapping from the Zig core (src/libfx/mcp/core/mrtr.zig):
 \*   - Each record is one action, named as in the model in snake_case;
 \*     `ended` is Ended with the record's outcome, and `input_required` is
 \*     InputRequired with the record's requested and supported, and a

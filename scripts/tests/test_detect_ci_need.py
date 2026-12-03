@@ -205,11 +205,20 @@ class DetectCiNeedTests(unittest.TestCase):
 
         self.assert_needs(libfx=False, mcp=False, turns=False)
 
+    def test_the_mcp_core_under_libfx_needs_the_mcp_and_turn_event_checks(self) -> None:
+        # Every file under src/libfx/ is code a turn runs through, and the MCP
+        # core, the engine's core and its client protocol live there.
+        self.commit_each(
+            ("src/libfx/mcp/config.zig", "src/libfx/mcp/core/engine.zig", "src/libfx/mcp/protocol/wire.zig"),
+            libfx=False,
+            mcp=True,
+            turns=True,
+        )
+
     def test_mcp_paths_need_only_the_mcp_check(self) -> None:
         self.commit_each((
             "src/mcp/engine.zig",
             "src/core/mcp_host/host.zig",
-            "src/core/mcp/config.zig",
             "src/core/shared/net_connect.zig",
             "tests/tla/mcp/Engine.tla",
             "tests/tla/mcp_host/Host.tla",
