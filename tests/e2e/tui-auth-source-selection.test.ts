@@ -2079,16 +2079,18 @@ test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or
     { label: "space", path: "/oauth/de vice" },
     { label: "DEL", path: "/oauth/de\x7fvice" },
   ];
-  const outcomes: Array<{ row: string; refused: boolean; requests: number; injectedHeader: boolean }> = [];
+  const outcomes: Array<{ row: string; refused: boolean; requests: number; injectedHeader: boolean; discoveryRequests: number }> = [];
   for (const row of rows) {
     const testHome = mkdtempSync(join(tmpdir(), "fx-vercel-device-endpoint-"));
     const listener = await startRawTcpListener();
+    let discoveryRequests = 0;
     const discovery = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch(request) {
         const url = new URL(request.url);
         if (url.pathname !== "/.well-known/openid-configuration") return new Response("not found", { status: 404 });
+        discoveryRequests += 1;
         return Response.json({
           issuer: url.origin,
           device_authorization_endpoint: `http://127.0.0.1:${listener.port}${row.path}`,
@@ -2098,7 +2100,7 @@ test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or
     });
     try {
       const result = await runFx(["login", "vercel"], {
-        env: fxChildEnv({
+        env: {
           HOME: testHome,
           AI_GATEWAY_API_KEY: undefined,
           VERCEL_OIDC_TOKEN: undefined,
@@ -2107,7 +2109,7 @@ test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or
           FX_NO_OPEN_BROWSER: "1",
           FX_OAUTH_CLIENT_ID: "test-client",
           FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${discovery.port}`,
-        }),
+        },
         timeoutMs: TIMEOUT,
       });
       outcomes.push({
@@ -2115,6 +2117,7 @@ test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or
         refused: result.code !== 0 && !result.timedOut,
         requests: listener.connections(),
         injectedHeader: listener.received().includes("X-Injected"),
+        discoveryRequests,
       });
     } finally {
       discovery.stop(true);
@@ -2122,7 +2125,7 @@ test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or
       rmSync(testHome, { recursive: true, force: true });
     }
   }
-  expect(outcomes).toEqual(rows.map((row) => ({ row: row.label, refused: true, requests: 0, injectedHeader: false })));
+  expect(outcomes).toEqual(rows.map((row) => ({ row: row.label, refused: true, requests: 0, injectedHeader: false, discoveryRequests: 1 })));
 }, TIMEOUT);
 
 test("Vercel CLI reports a post-authorization save failure without claiming authorization was denied", async () => {
