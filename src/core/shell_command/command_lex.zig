@@ -419,6 +419,18 @@ pub const ksh_pattern_operators = "@?*+!";
 /// and redirections.
 pub const word_delimiters = whitespace ++ ";&|()<>";
 
+/// Whether a `(` opens an array's words, as in `files=(a b)` or
+/// `files+=(c)`. The words before the `(` end at `before_end`.
+pub fn opensArrayAt(command: []const u8, before_end: usize) bool {
+    const before = command[0..before_end];
+    if (!std.mem.endsWith(u8, before, "=")) return false;
+    var start = before.len - 1;
+    if (start > 0 and before[start - 1] == '+') start -= 1;
+    const name_end = start;
+    while (start > 0 and (std.ascii.isAlphanumeric(before[start - 1]) or before[start - 1] == '_')) start -= 1;
+    return start < name_end and (start == 0 or std.mem.findScalar(u8, whitespace ++ ";&|(", before[start - 1]) != null);
+}
+
 /// How many bytes the control operator at `start` spans: `||` and `&&` can
 /// have line continuations between their two bytes. Null for other bytes.
 fn control_operator_len(input: []const u8, start: usize) ?usize {

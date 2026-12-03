@@ -4,6 +4,7 @@ const text_util = @import("../agent/presentation/text_util.zig");
 const ansi = @import("../agent/presentation/ansi.zig");
 const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const command_lex = @import("../shell_command/command_lex.zig");
 
 pub const Target = struct {
     name: []const u8,
@@ -416,6 +417,11 @@ const ShellCommand = struct {
         /// A `(` inside a command: a subshell, after whose `)` a new word
         /// starts, so a `#` there starts a comment.
         subshell,
+        /// A ksh pattern or a zsh glob qualifier, as in `@(a|b)` or
+        /// `test(N)`: part of the word before its `(`, so a `#` in it or
+        /// right after its `)` starts no comment, and a newline in it is
+        /// part of the word.
+        pattern,
         /// `${...}`.
         parameter,
     };
@@ -501,12 +507,18 @@ const ShellCommand = struct {
                     else => .word,
                 },
                 .command, .subshell => switch (byte) {
-                    '(' => .{ .opens = if (follows_angle) .command else .subshell },
+                    '(' => .{ .opens = if (follows_angle) .command else if (self.opensPattern(line, i)) .pattern else .subshell },
                     ')' => .closes,
                     else => self.commandStep(byte, next),
                 },
+                .pattern => switch (byte) {
+                    '(' => .{ .opens = if (follows_angle) .command else .pattern },
+                    ')' => .closes,
+                    '#' => .word,
+                    else => self.commandStep(byte, next),
+                },
             } else switch (byte) {
-                '(' => if (follows_angle) .{ .opens = .command } else .separator,
+                '(' => if (follows_angle) .{ .opens = .command } else if (self.opensPattern(line, i)) .{ .opens = .pattern } else .separator,
                 ')' => .separator,
                 else => self.commandStep(byte, next),
             };
@@ -568,8 +580,20 @@ const ShellCommand = struct {
             .single, .ansi_c, .backquote => null,
             .double => false,
             .parameter => !self.inDoubleQuotes(),
-            .command, .subshell => true,
+            .command, .subshell, .pattern => true,
         };
+    }
+
+    /// Whether the `(` at `line[open]` opens a pattern: it follows a word
+    /// with no blank, as in `@(a|b)`, `test(N)`, or zsh's `'a'(N)`, and opens
+    /// no array, as `files=(a b)` does, nor a function's empty `()`, as in
+    /// `f( )`. After a ksh pattern's operator, bash with extglob reads `( )`
+    /// and `()` as a pattern too, as in `@( )`.
+    fn opensPattern(self: *const ShellCommand, line: []const u8, open: usize) bool {
+        if (self.word_start or command_lex.opensArrayAt(line, open)) return false;
+        if (open > 0 and std.mem.findScalar(u8, command_lex.ksh_pattern_operators, line[open - 1]) != null) return true;
+        const after = std.mem.trimStart(u8, line[open + 1 ..], " \t");
+        return after.len == 0 or after[0] != ')';
     }
 
     /// What `$` opens with the byte after it. `$'` quotes only outside
@@ -1668,6 +1692,57 @@ test "an escaped byte, an empty line, or a real newline after a < or > opens no 
     );
 }
 
+test "a # in a pattern or right after its ) starts no comment, and a newline in it goes on" {
+    // bash with extglob and zsh read `@(a|b)#'multi<newline>line'` as one
+    // word, and zsh reads `test(N)` and `'a'(N)` the same way: the `'`
+    // after each `#` opens a quote that the next line closes. A `#` in a
+    // pattern starts no comment, a newline in one is part of the word, a
+    // line continuation may come before the `(`, and in `$(...)` the `)`
+    // after `#2 | wc -c` closes the substitution. bash with extglob reads
+    // `@( )` and `*()` as patterns too. The other lines are output.
+    try expectPromptedCommands(
+        "$ echo @( )#'q\nr'\n@( )#q\nr\n" ++
+            "$ echo *()#'q\nr'\n*()#q\nr\n" ++
+            "$ echo @(a|b)#'multi\nline'\n@(a|b)#multi\nline\n" ++
+            "$ echo test(N)#'multi\nline'\ntest(N)#multi\nline\n" ++
+            "$ echo $(printf %s @(a|b)#2 | wc -c)\n8\n" ++
+            "$ echo @(a|\nb)#2\n@(a|\nb)#2\n" ++
+            "$ echo @(#a|b)#2 'x\ny'\n@(#a|b)#2 x\ny\n" ++
+            "$ echo 'a'(N)#'q\nr'\na(N)#q\nr\n" ++
+            "$ echo @\\\n(a|b)#'q\nr'\n@(a|b)#q\nr\n" ++
+            "$ echo next\nnext\n",
+        "echo @( )#'q\nr'\n" ++
+            "echo *()#'q\nr'\n" ++
+            "echo @(a|b)#'multi\nline'\n" ++
+            "echo test(N)#'multi\nline'\n" ++
+            "echo $(printf %s @(a|b)#2 | wc -c)\n" ++
+            "echo @(a|\nb)#2\n" ++
+            "echo @(#a|b)#2 'x\ny'\n" ++
+            "echo 'a'(N)#'q\nr'\n" ++
+            "echo @\\\n(a|b)#'q\nr'\n" ++
+            "echo next\n",
+    );
+    // An array's `(` and a function's empty `()` open no pattern, so a `#`
+    // after their `)` starts a comment and its `'` opens no quote. bash and
+    // zsh read `a=(1 2) #x 'q` and `f()# don't` so, bash reads `f( )# don't`
+    // so, and zsh reads `a=(1 2)#x 'q` and `a+=(3)#x 'q` as an array and a
+    // comment, as the tool rows do. Each command ends at its line.
+    try expectPromptedCommands(
+        "$ a=(1 2) #x 'q\nout\n" ++
+            "$ a=(1 2)#x 'q\nout\n" ++
+            "$ a+=(3)#x 'q\nout\n" ++
+            "$ f()# don't\nout\n" ++
+            "$ f( )# don't\nout\n" ++
+            "$ echo next\nnext\n",
+        "a=(1 2) #x 'q\n" ++
+            "a=(1 2)#x 'q\n" ++
+            "a+=(3)#x 'q\n" ++
+            "f()# don't\n" ++
+            "f( )# don't\n" ++
+            "echo next\n",
+    );
+}
+
 test "nesting deeper than ShellCommand.max_depth ends the command at its line" {
     const alloc = std.testing.allocator;
     var body: std.ArrayList(u8) = .empty;
@@ -1826,6 +1901,7 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
             "~~~~\n```\nunclosed\r\n",
             "```bash\n\r$ echo \"a # b\n c\" # d \\\nout\n$ x '\\\n' \\\\\n```\n",
             "```sh\n$ echo \"$(printf \"%s\" \"${x:-'y'}\" `a # b` $'c\\'d') # e\" \\\n$((1#2)) (f)\nout\n$ x=$(y # )\nz)\n```\n",
+            "```sh\n$ echo @(a|@(#b|\nc))#'x\ny' $(ls test(#qN)#2 | wc -l) \\\n(d)#e\n$ a=(1 2)#z f( )# don't\nout\n```\n",
             "- [X]   ```python\n  def f():\n      return 1\n  ```\n- [ ]     ~~~\n          x\n  ~~~\n-   ```\n  y\n",
         }) ++ @import("fuzz_corpus").copy_targets.*),
     });
