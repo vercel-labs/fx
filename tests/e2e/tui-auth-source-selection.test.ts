@@ -2104,16 +2104,18 @@ test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or
     { label: "space", path: "/oauth/de vice" },
     { label: "DEL", path: "/oauth/de\x7fvice" },
   ];
-  const outcomes: Array<{ row: string; refused: boolean; requests: number; injectedHeader: boolean }> = [];
+  const outcomes: Array<{ row: string; refused: boolean; requests: number; injectedHeader: boolean; discoveryRequests: number }> = [];
   for (const row of rows) {
     const testHome = mkdtempSync(join(tmpdir(), "fx-vercel-device-endpoint-"));
     const listener = await startRawTcpListener();
+    let discoveryRequests = 0;
     const discovery = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch(request) {
         const url = new URL(request.url);
         if (url.pathname !== "/.well-known/openid-configuration") return new Response("not found", { status: 404 });
+        discoveryRequests += 1;
         return Response.json({
           issuer: url.origin,
           device_authorization_endpoint: `http://127.0.0.1:${listener.port}${row.path}`,
@@ -2123,7 +2125,7 @@ test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or
     });
     try {
       const result = await runFx(["login", "vercel"], {
-        env: fxChildEnv({
+        env: {
           HOME: testHome,
           AI_GATEWAY_API_KEY: undefined,
           VERCEL_OIDC_TOKEN: undefined,
@@ -2132,7 +2134,7 @@ test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or
           FX_NO_OPEN_BROWSER: "1",
           FX_OAUTH_CLIENT_ID: "test-client",
           FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${discovery.port}`,
-        }),
+        },
         timeoutMs: TIMEOUT,
       });
       outcomes.push({
@@ -2140,6 +2142,7 @@ test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or
         refused: result.code !== 0 && !result.timedOut,
         requests: listener.connections(),
         injectedHeader: listener.received().includes("X-Injected"),
+        discoveryRequests,
       });
     } finally {
       discovery.stop(true);
@@ -2147,7 +2150,7 @@ test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or
       rmSync(testHome, { recursive: true, force: true });
     }
   }
-  expect(outcomes).toEqual(rows.map((row) => ({ row: row.label, refused: true, requests: 0, injectedHeader: false })));
+  expect(outcomes).toEqual(rows.map((row) => ({ row: row.label, refused: true, requests: 0, injectedHeader: false, discoveryRequests: 1 })));
 }, TIMEOUT);
 
 test("Vercel CLI reports a post-authorization save failure without claiming authorization was denied", async () => {
@@ -4336,7 +4339,7 @@ for (const [provider, previousProvider] of [
           }
           await session.sendText("/model");
           const catalog = await session.waitForPane(
-            (pane) => pane.includes("Models") && pane.includes(model) && pane.includes(otherModel),
+            (pane) => /^models\s/m.test(pane) && pane.includes(model) && pane.includes(otherModel),
             10_000,
           );
           if (provider !== "gateway") expect(catalog).not.toContain(FAKE_GATEWAY_MODEL);
@@ -4529,7 +4532,7 @@ tmuxTest(
     await session.sendText("/model");
     const codexCatalog = await session.waitForPane(
       (pane) =>
-        pane.includes("Models") &&
+        /^models\s/m.test(pane) &&
         pane.includes("gpt-5.6-sol") &&
         pane.includes("gpt-5.4-mini") &&
         !pane
@@ -4538,7 +4541,7 @@ tmuxTest(
           .some((line) => line.includes("openai/gpt-5.6-sol")),
       TIMEOUT,
     );
-    expect(codexCatalog).toContain("[All]");
+    expect(codexCatalog).toContain("< All >");
     for (const vendor of ["Anthropic", "OpenAI", "xAI", "Z.AI", "Others"]) {
       expect(codexCatalog).not.toContain(vendor);
     }
@@ -4784,7 +4787,7 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     await session.sendKeys("C-p");
-    await session.waitForPane((pane) => !pane.includes("keep my draft") && pane.includes("Models"), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^models\s/m.test(pane), TIMEOUT);
     await session.sendLiteral("gpt");
     await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ gpt"), TIMEOUT);
     releaseRefresh();
@@ -8071,10 +8074,10 @@ tmuxTest(
       await waitForNewScrollbackText(session, "Switched to Grok subscription with grok-4.20.", grokSwitches);
       await session.sendText("/model");
       const grokCatalog = await session.waitForPane(
-        (pane) => pane.includes("Models") && pane.includes("grok-4.20"),
+        (pane) => /^models\s/m.test(pane) && pane.includes("grok-4.20"),
         TIMEOUT,
       );
-      expect(grokCatalog).toContain("[All]");
+      expect(grokCatalog).toContain("< All >");
       for (const vendor of ["Anthropic", "OpenAI", "xAI", "Z.AI", "Others"]) {
         expect(grokCatalog).not.toContain(vendor);
       }
@@ -10803,7 +10806,7 @@ tmuxTest(
 
     await session.sendKeys("Escape");
     await session.waitForPane(
-      (pane) => !pane.includes("Models ") && !pane.includes("esc close"),
+      (pane) => !/^models\s/m.test(pane) && !pane.includes("esc close"),
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
@@ -11127,6 +11130,68 @@ tmuxTest(
 );
 
 tmuxTest(
+  "keys in /login while its team list loads act on no row and fx keeps running",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-provider-team-list-keys-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      teamsDelayMs: 15_000,
+      teams: [{ id: "team_123", slug: "example-internal-team", name: "Example Internal Team" }],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane(
+      (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForPane(
+      (pane) => pane.includes("oauth") && pane.includes("api-key"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForText("loading teams...", TIMEOUT);
+
+    // Back in the provider column while the teams still load, the status line
+    // is not a row: Space and the arrows open nothing, even with its text typed
+    // by hand, and Tab writes nothing. fx reads keys in order, so a marker
+    // typed after them shows only once they were all handled.
+    const crashed = () => readFileSync(stderrPath, "utf8").includes("panic");
+    await session.sendKeys("Left");
+    await session.sendLiteral("loading teams...");
+    await session.waitForText("login loading teams...", TIMEOUT);
+    await session.sendKeys("Space");
+    await session.sendKeys("Down");
+    await session.sendKeys("Up");
+    await session.sendLiteral("Z");
+    await session.waitForPane((pane) => pane.includes("login loading teams... Z") || crashed(), TIMEOUT);
+    expect(readFileSync(stderrPath, "utf8")).not.toContain("panic");
+
+    // Remove the typed text but keep the picker open on the loading teams.
+    for (let i = 0; i < "loading teams... Z".length; i += 1) await session.sendKeys("BSpace");
+    await session.waitForPane(
+      (pane) => !pane.includes("login loading teams") && pane.includes("loading teams..."),
+      TIMEOUT,
+    );
+    await session.sendKeys("Tab");
+    await session.sendLiteral("Z");
+    await session.waitForPane((pane) => /\/login (loading teams\.\.\.)?Z/.test(pane), TIMEOUT);
+    expect(await session.capturePane()).toContain("/login Z");
+
+    await session.sendKeys("Escape");
+    await session.sendKeys("C-u");
+    await session.waitForComposer(TIMEOUT);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "/credits with a login that needs a new sign-in says so",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-credits-renewal-rejected-"));
@@ -11334,10 +11399,10 @@ for (const scenario of [
 
       await session.sendText("/model");
       const pane = await session.waitForPane(
-        (text) => text.includes("No models available.") && text.includes(scenario.status),
+        (text) => text.includes("no models.") && text.includes(scenario.status),
         TIMEOUT,
       );
-      expect(pane).toContain("No models available.");
+      expect(pane).toContain("no models.");
       expect(pane).toContain(scenario.status);
 
       expect(gateway.modelRequests).toHaveLength(scenario.authenticated ? 2 : 1);

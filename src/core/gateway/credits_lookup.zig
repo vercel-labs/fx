@@ -180,7 +180,7 @@ const Task = struct {
         var credential: ?[]const u8 = self.credential;
         var tenant: ?[]const u8 = self.tenant;
         if (self.renewal) |renewal| {
-            var transport: oauth_transport.Cancellable = .{ .inner = renewal.transport, .cancel_flag = &self.cancel };
+            var transport: oauth_transport.Cancellable = .{ .inner = renewal.transport, .cancel_flag = &self.cancel, .cancel_until_sent = true };
             const renewed = auth_runtime.refreshCredentialForAccount(
                 transport.provider(),
                 alloc,
@@ -401,4 +401,68 @@ test "credits lookup ends a cancelled sign-in renewal as a cancel, with no failu
     const trace = try traceText(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "lookup could not renew") == null);
+}
+
+/// Answers the renewal's discovery, then holds the token request before its
+/// send until a cancel reaches its gate. Without a gate it records nothing
+/// and fails at once, so the test fails instead of waiting.
+const StallBeforeRenewalSend = struct {
+    entered: std.atomic.Value(bool) = .init(false),
+    saw_gate: std.atomic.Value(bool) = .init(false),
+
+    const max_polls: usize = 1_000_000;
+
+    fn provider(self: *StallBeforeRenewalSend) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *StallBeforeRenewalSend = @ptrCast(@alignCast(raw.?));
+        if (request.method == .get) return .{
+            .disposition = .accepted,
+            .body = try alloc.dupe(u8, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"https://vercel.com/oauth/device\",\"token_endpoint\":\"https://vercel.com/oauth/token\"}"),
+        };
+        self.entered.store(true, .seq_cst);
+        const gate = request.send_gate orelse return error.TestUnexpectedResult;
+        self.saw_gate.store(true, .seq_cst);
+        var polls: usize = 0;
+        while (polls < max_polls) : (polls += 1) {
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            // A failed yield only skips one pause before the next poll.
+            std.Thread.yield() catch {};
+        }
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "credits lookup deinit ends a renewal that stalls before its send as a cancel" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("expired-access", "team_fixture", 1);
+
+    var fake: HeldCredits = .{};
+    var renewal: StallBeforeRenewalSend = .{};
+    var lookup: Lookup = .{};
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, .{
+        .transport = renewal.provider(),
+        .source = .fx_login,
+        .account_id = null,
+    }, 0));
+    var polls: usize = 0;
+    while (!renewal.entered.load(.seq_cst) and polls < StallBeforeRenewalSend.max_polls) : (polls += 1) {
+        // A failed yield only skips one pause before the next poll.
+        std.Thread.yield() catch {};
+    }
+
+    const started_ms = io_mod.awakeMilliTimestamp();
+    lookup.deinit();
+    const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
+
+    try std.testing.expectEqual(true, renewal.saw_gate.load(.seq_cst));
+    try std.testing.expectEqual(true, waited_ms < 5_000);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.seq_cst));
 }

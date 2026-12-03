@@ -1164,7 +1164,7 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
         if (!pathing.pathInside(root, target)) return error.OutsideRepository;
     }
     // Checked before opening: opening a pipe waits for a writer.
-    const stat = try std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false });
+    const stat = try statProfileFile(target);
     switch (stat.kind) {
         .file => {},
         .directory => return error.IsDir,
@@ -1175,6 +1175,10 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
     // The path may have changed since the check.
     if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
     return io_mod.readFileToEnd(arena, &file, max_bytes);
+}
+
+fn statProfileFile(target: []const u8) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    return io_mod.statFile(std.Io.Dir.cwd(), target, .{ .follow_symlinks = false });
 }
 
 /// Saves `target` at `sub_path` as a link, creating its folders.
@@ -1925,4 +1929,33 @@ test "list handles allocation failures across mod roots without leaks" {
         }
     };
     try testing.checkAllAllocationFailures(testing_allocator.no_resize, Run.run, .{roots});
+}
+
+test "profile statProfileFile returns NotDir when parent or ancestor is a regular file" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/profile.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "profile.json" });
+    defer alloc.free(missing);
+    try testing.expectError(error.FileNotFound, statProfileFile(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "profile.json" });
+    defer alloc.free(present);
+    try testing.expectEqual(std.Io.File.Kind.file, (try statProfileFile(present)).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "profile.json" });
+    defer alloc.free(parent_blocked);
+    try testing.expectError(error.NotDir, statProfileFile(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "profile.json" });
+    defer alloc.free(ancestor_blocked);
+    try testing.expectError(error.NotDir, statProfileFile(ancestor_blocked));
 }

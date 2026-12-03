@@ -686,6 +686,46 @@ describe("cli: version", () => {
   }
 });
 
+describe("cli: startup notes", () => {
+  test("an ignored proxy variable is a warning on fx status, not a note", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-e2e-proxy-status-warning-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    mkdirSync(workspace);
+    const gateway = startFakeGateway([]);
+
+    try {
+      const result = await runFx(["status"], {
+        cwd: realpathSync(workspace),
+        env: {
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "proxy-status-warning-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          HTTPS_PROXY: "socks5://127.0.0.1:1080",
+          https_proxy: undefined,
+          HTTP_PROXY: undefined,
+          http_proxy: undefined,
+          ALL_PROXY: undefined,
+          all_proxy: undefined,
+        },
+      });
+
+      expect(result.stderr.split("\n")).toContain(
+        "fx: warning: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.",
+      );
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
 describe("cli: output errors", () => {
   test(
     "a command that can't write its output says so instead of naming a dropped connection",
@@ -2186,6 +2226,47 @@ describe("cli: status", () => {
           "fx config: preferences apply to every workspace, so set and unset don't take --workspace\nusage: fx config",
         );
         expect(readFileSync(settingsPath, "utf8")).toBe(before);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx config set theme takes off, fx, and the themes /theme lists, and says why it refuses the rest",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-theme-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        const themesDir = join(home, ".fx", "themes");
+        mkdirSync(themesDir, { recursive: true });
+        mkdirSync(cwd);
+        writeFileSync(join(themesDir, "mine.json"), JSON.stringify({ type: "dark", colors: { hint: "#E0A040" } }));
+        writeFileSync(join(themesDir, "half.json"), '{ "type": "dark", "colors": ');
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const savedTheme = () => JSON.parse(readFileSync(settingsPath, "utf8")).theme;
+
+        for (const [value, saved] of [["OFF", "off"], ["fx", "fx"], ["mine", "mine"], ["geist", "geist"]]) {
+          const result = await runFx(["config", "set", "theme", value], { cwd, env });
+          expect([result.code, result.stdout, result.stderr]).toEqual([0, `theme set to ${saved} in ~/.fx/settings.json.\n`, ""]);
+          expect(savedTheme()).toBe(saved);
+        }
+
+        const refusals: [string, string][] = [
+          ["nope", "fx config: invalid value for theme: nope (use off, fx, light, dark, geist, breadbin, dotmatrix, beige, or mine)\n"],
+          ["half", "fx config: invalid value for theme: half (~/.fx/themes/half.json is not valid JSON; fix the file, or use another theme)\n"],
+        ];
+        for (const [value, stderr] of refusals) {
+          const result = await runFx(["config", "set", "theme", value], { cwd, env });
+          expect([result.code, result.stdout, result.stderr]).toEqual([2, "", stderr]);
+          expect(savedTheme()).toBe("geist");
+        }
+
+        const doctor = await runFx(["doctor"], { cwd, env });
+        expect(doctor.stdout).toContain("~/.fx/themes/half.json is not valid JSON, so /theme can't use it");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -5619,6 +5700,36 @@ function catalogTraceEvents(trace: string): string[] {
 }
 
 describe("cli: models", () => {
+  test("fx models lists Google's lineup first, and reads the short tier keywords only as words", async () => {
+    const home = createIsolatedTestHome();
+    // The acme/test-* names hold pro, o3, lite, and beta inside longer words.
+    const ids = ["google/gemma-4-31b-it", "google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-4-hydrogen", "google/gemini-2.5-pro", "minimax/minimax-m3", "openai/gpt-5.4-mini", "acme/test-prover", "acme/test-photo3d", "acme/test-satellite", "acme/test-alphabeta"];
+    const gateway = startFakeGateway([], {
+      models: () => ids.map((id, index) => ({ id, type: "language", released: 100 + index, tags: ["tool-use"] })),
+    });
+    try {
+      const result = await runFx(["models", "--json"], { env: modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`) });
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout.trim()).ids).toEqual([
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-2.5-pro",
+        "google/gemma-4-31b-it",
+        "acme/test-alphabeta",
+        "acme/test-satellite",
+        "acme/test-photo3d",
+        "acme/test-prover",
+        "minimax/minimax-m3",
+        "openai/gpt-5.4-mini",
+      ]);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  });
+
   for (const scenario of [
     {
       name: "an ordinary public empty catalog",
@@ -9068,27 +9179,27 @@ describe("cli: MCP profile", () => {
   test("status and list start no MCP server, and doctor and show connect it", async () => {
     // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
     const root = realpathSync(mkdtempSync(join("/tmp", "fx-cli-mcp-inspect-")));
-    const home = join(root, "home");
-    const workspace = join(root, "workspace");
-    const pidPath = join(root, "mcp.pid");
-    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-    mkdirSync(workspace);
-    writeFileSync(join(home, ".fx", "settings.json"), "{}\n", { mode: 0o600 });
-    writeFileSync(
-      join(home, ".fx", "mcp.json"),
-      JSON.stringify({
-        mcp: {
-          fixture: {
-            type: "local",
-            command: [process.execPath, MODERN_MCP_FIXTURE],
-            environment: { FX_MCP_PID_PATH: pidPath },
-          },
-        },
-      }),
-      { mode: 0o600 },
-    );
-    const env = { HOME: home, ...NO_GATEWAY_AUTH, FX_DISABLE_KEYCHAIN: "1" };
     try {
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const pidPath = join(root, "mcp.pid");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(workspace);
+      writeFileSync(join(home, ".fx", "settings.json"), "{}\n", { mode: 0o600 });
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            fixture: {
+              type: "local",
+              command: [process.execPath, MODERN_MCP_FIXTURE],
+              environment: { FX_MCP_PID_PATH: pidPath },
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const env = { HOME: home, ...NO_GATEWAY_AUTH, FX_DISABLE_KEYCHAIN: "1" };
       const status = await runFx(["status", "--json"], { cwd: workspace, env });
       expect(status.code).toBe(0);
       expect(JSON.parse(status.stdout.trim()).mcp).toMatchObject({

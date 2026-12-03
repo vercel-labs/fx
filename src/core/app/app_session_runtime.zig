@@ -1390,6 +1390,11 @@ pub fn Runtime(comptime App: type) type {
                 try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
                 beginLiveSessionCancellation(app, agent);
             }
+            // The switch goes ahead now: a `/model <name>` still waiting for
+            // the catalog was for the chat that closes, and the facts loop
+            // drops it with a notice. A deferred or cancelled handoff above
+            // keeps the chat, and the name with it.
+            if (comptime @hasDecl(App, "markHeldModelQueryStale")) app.markHeldModelQueryStale();
             carryUnpaintedSaveFailure(agent, unpainted_save_failure);
             errdefer noteSwitchSaveFailure(app, agent);
             retireLiveSessionCompaction(agent);
@@ -2196,11 +2201,13 @@ pub fn Runtime(comptime App: type) type {
             try agent.session_persistence.pending_input_restore.queue(v2.id(), reader);
         }
 
+        /// The resumed flow's first frame has not committed yet, or a frame
+        /// is still being repaired.
         fn resumeHandoffPending(app: *const App) bool {
             if (comptime !@hasField(App, "shell")) return false;
             const Shell = @TypeOf(app.shell);
-            if (comptime @hasDecl(Shell, "pendingResumeFlow")) {
-                if (app.shell.pendingResumeFlow().len > 0) return true;
+            if (comptime @hasField(Shell, "installed_flow_unwritten")) {
+                if (app.shell.installed_flow_unwritten) return true;
             }
             if (comptime @hasDecl(Shell, "transcriptCommitDiagnostic")) {
                 if (app.shell.transcriptCommitDiagnostic().state == .recovering) return true;
@@ -15941,7 +15948,7 @@ test "eb03: restore result is held while recovering and applied on first poll af
     const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
     try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
 
-    // Install a tall resume projection so `pendingResumeFlow()` is active until handoff completes.
+    // Install a resume projection: its flow owes every row until its first frame commits.
     var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &app.shell, 0, 1);
     errdefer projection.deinit();
     _ = try projection.appendRawClassified("resumed line\n", .unknown_raw);
@@ -15951,15 +15958,15 @@ test "eb03: restore result is held while recovering and applied on first poll af
     try app.agent().session_persistence.pending_input_restore.startQueued();
     restore_test_controls.awaitRunning(&app.agent().session_persistence.pending_input_restore);
 
-    // Poll while handoff is still pending: result must be held, composer empty, no restore notice.
+    // Poll before the first frame commits: result must be held, composer empty, no restore notice.
     const notices_before = app.notices.items.len;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
     try std.testing.expect(app.agent().session_persistence.pending_input_restore.isActive());
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before, app.notices.items.len);
 
-    // Clear the pending resume source to simulate handoff completion; next poll applies it at once.
-    _ = app.shell.releaseUnpaintedResumeSource(alloc);
+    // The first frame's commit ends the unwritten state; next poll applies it at once.
+    app.shell.installed_flow_unwritten = false;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
     try std.testing.expect(!app.agent().session_persistence.pending_input_restore.isActive());
     try std.testing.expectEqualStrings("held until handoff", app.input_runtime.edit_state.input.items);

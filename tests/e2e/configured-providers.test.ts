@@ -2839,9 +2839,9 @@ describe("outbound proxy", () => {
       expect(proxy.heads).toEqual([]);
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).toContain("variable=HTTPS_PROXY reason=unsupported_scheme scheme=socks5");
-      // The user sees it once, not only in the trace.
-      const note = "fx ask: note: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly.";
-      expect(result.stderr.split(note).length - 1).toBe(1);
+      // The user sees it once, as a warning, not only in the trace.
+      const warning = "fx ask: warning: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly.";
+      expect(result.stderr.split(warning).length - 1).toBe(1);
       expect(trace.includes(password) || trace.includes(user) || result.stderr.includes(password)).toBe(false);
     } finally { proxy.close(); f.close(); }
   }, 60000);

@@ -55,6 +55,7 @@ const resume_projection = @import("../../ui/transcript/resume_projection.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const user_message_card = @import("../../ui/assistant/user_message_card.zig");
 
@@ -521,25 +522,117 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyThemeUpdate(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !void {
+            ui_render.noteTerminalMode(light);
             if (!ui_render.themeNeedsUpdate(light, rgb)) return;
+            _ = try redrawInTheme(app, light, rgb);
+        }
 
+        /// Applies a `theme` setting value now, as `/theme` does: `light` or
+        /// `dark` pins fx's own theme, `off` pins the terminal's own colors,
+        /// a name loads that theme for the terminal's mode, and `fx` or null
+        /// follows the terminal. Returns whether a named theme took effect;
+        /// false for a name means it does not fit the terminal's mode, so fx
+        /// shows its own theme, as it would at startup.
+        pub fn applyThemeSetting(app: *App, value: ?[]const u8) !bool {
+            const rgb = ui_render.activeTerminalBackground();
+            const was_pinned = shared_theme.variantPinned();
+            switch (if (value) |text| themes.parseValue(text) orelse .fx else .fx) {
+                inline .light, .dark => |_, tag| {
+                    shared_theme.setSource(null, if (tag == .light) .light else .dark);
+                    _ = try redrawInTheme(app, tag == .light, rgb);
+                    return false;
+                },
+                .off => {
+                    shared_theme.setSource(null, .off);
+                    _ = try redrawInTheme(app, terminalLight(), rgb);
+                    return false;
+                },
+                .named => |name| {
+                    shared_theme.setSource(name, .none);
+                    // Picking a theme finds its source again, so a file
+                    // added, fixed, or removed since the last pick applies.
+                    // Light and dark flips keep the source and its mod pin.
+                    if (comptime @hasField(App, "theme_source")) app.theme_source.deinit(app.alloc);
+                    if (was_pinned) watchTerminalMode(app);
+                    return redrawInTheme(app, terminalLight(), rgb);
+                },
+                .fx => {
+                    shared_theme.setSource(null, .none);
+                    if (was_pinned) watchTerminalMode(app);
+                    _ = try redrawInTheme(app, terminalLight(), rgb);
+                    return false;
+                },
+            }
+        }
+
+        /// The terminal's mode for resolving a theme: the last detected one,
+        /// or the applied theme's when fx never detected it (it started
+        /// pinned); `watchTerminalMode` then corrects it from the terminal.
+        fn terminalLight() bool {
+            return ui_render.themeModeLight();
+        }
+
+        /// Leaving a light/dark pin, asks the terminal to report its mode, as
+        /// startup does when the theme is not pinned, so its changes apply.
+        fn watchTerminalMode(app: *App) void {
+            if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return;
+            app.terminal.enableThemeNotifications() catch |err| {
+                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+            };
+            app.terminal.requestThemeColorScheme() catch |err| {
+                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+            };
+        }
+
+        /// Frees the themes the session kept. The theme on screen can point
+        /// into them, a named theme or one a failed switch put back, and the
+        /// resume line printed after shutdown reads its dim style, so fx's
+        /// own theme for the same mode, whose text is static, takes its
+        /// place first.
+        pub fn releaseAppliedThemes(app: *App) void {
+            if (comptime !@hasField(App, "applied_themes")) return;
+            if (app.applied_themes.holds(shared_theme.current())) ui_render.initTheme(ui_render.is_light, ui_render.activeTerminalBackground());
+            app.applied_themes.deinit();
+        }
+
+        /// Resolves the configured theme for a `light` or dark terminal and
+        /// redraws the transcript in it. Returns whether a named theme took
+        /// effect; false means fx's own theme for that mode is showing.
+        pub fn redrawInTheme(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !bool {
             // Resolve the target first so the retint rewrites the old theme's
             // escapes into the new theme's, custom pairs included.
             const prior_theme = shared_theme.current();
             var resolved_target: ?shared_theme.Theme = null;
-            if (shared_theme.sourceName() orelse ui_render.explicitThemeName()) |name| {
+            // The recorded source is the choice: startup records FX_THEME's,
+            // and `/theme` replaces it, so `/theme fx` shows fx's own theme
+            // even when FX_THEME names one.
+            if (shared_theme.sourceName()) |name| {
                 // Custom themes re-resolve on live flips: sibling swap or
                 // builtin fallback, same rule as startup, keeping the mod pin
                 // taken at startup so mid-session updates never mix versions.
-                resolved_target = (if (comptime @hasField(App, "theme_source"))
-                    app.theme_source.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })
+                // The theme resolves into a scratch arena, and the session
+                // keeps one copy of each theme it applies. An app without
+                // that store keeps the theme in its own allocator.
+                const keeps_themes = comptime @hasField(App, "applied_themes");
+                var scratch = std.heap.ArenaAllocator.init(app.alloc);
+                defer scratch.deinit();
+                const theme_alloc = if (keeps_themes) scratch.allocator() else app.alloc;
+                const options: shared_theme.ParseOptions = .{ .truecolor = ui_render.truecolorIsEnabled() };
+                const resolved = (if (comptime @hasField(App, "theme_source"))
+                    app.theme_source.resolve(app.alloc, theme_alloc, name, light, options)
                 else
-                    shared_theme.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })) catch |err| blk: {
+                    themes.resolveNamed(theme_alloc, name, light, options)) catch |err| blk: {
                     debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
+                if (if (resolved) |result| result.loaded() else null) |theme| {
+                    resolved_target = if (keeps_themes) try app.applied_themes.keep(app.alloc, theme) else theme;
+                }
             }
-            const target = resolved_target orelse shared_theme.builtin(light);
+            const target = resolved_target orelse if (shared_theme.sourcePin() == .off)
+                shared_theme.off(light)
+            else
+                shared_theme.builtin(light);
             const prior_rgb = ui_render.activeTerminalBackground();
 
             // Sent messages draw from the active styles, so the new theme goes
@@ -550,8 +643,10 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("theme", "theme_transcript_retint_failed err={s} kept=old_colors", .{@errorName(err)});
                 ui_render.applyTheme(prior_theme, prior_rgb);
                 app.shell.setCommandOutputRenderPolicy(shellStyles());
-                return;
+                return false;
             };
+            // `/theme` marks a named theme current only while it shows.
+            shared_theme.noteSourceShown(resolved_target != null);
             app.pacer.retintForTheme(app.alloc, prior_theme, target) catch |err| {
                 debug_trace.logf("theme", "theme_pending_retint_failed err={s} kept=old_colors", .{@errorName(err)});
             };
@@ -560,6 +655,7 @@ pub fn Runtime(comptime App: type) type {
                 @import("app_agents_runtime.zig").Runtime(App).retintHiddenScreens(app, prior_theme, target);
             }
             try redrawTranscriptsInNewStyles(app, "transcript_redrawn_in_new_theme");
+            return resolved_target != null;
         }
 
         /// Draws every transcript again after a change to how its entries
@@ -1484,12 +1580,7 @@ pub fn Runtime(comptime App: type) type {
                     .none, .turn_thinking => null,
                 } else null;
                 if (!presentation_shell.fullTranscriptActive()) {
-                    if (try presentation_shell.pendingResumeSourceInterruptible(
-                        app.alloc,
-                        checkpoint,
-                    )) |source| {
-                        transcript_source = source;
-                    } else if (omitted_entry_id) |entry_id| {
+                    if (omitted_entry_id) |entry_id| {
                         owned_transcript_source = try presentation_shell.prepareTranscriptSourceForFrameInterruptible(
                             app.alloc,
                             entry_id,
@@ -2443,7 +2534,6 @@ fn FixedPointTranscriptContext(comptime App: type) type {
             const prepared = &self.prepared_transcript.*.?;
             const scroll_facts = try self.presentation_shell.prepareTranscriptScrollFactsForFrame(
                 self.app.alloc,
-                source,
                 prepared,
                 self.footer_reservation_changed,
                 self.replay_displaced_footer_history,
@@ -2850,6 +2940,83 @@ fn solveFixedPointForTest(
         FixedPointTestContext.prepareCandidate,
         FixedPointTestContext.resolveCandidate,
     );
+}
+
+test "freeing the kept themes leaves the theme globals on fx's own static theme" {
+    const alloc = std.testing.allocator;
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        applied_themes: shared_theme.AppliedThemes = .{},
+    };
+    var app: FakeApp = .{ .alloc = alloc };
+    defer app.applied_themes.deinit();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    var theme = shared_theme.builtin(false);
+    theme.dim_style = "\x1b[38;5;66m";
+    const kept = try app.applied_themes.keep(alloc, theme);
+    shared_theme.setSource("geist", .none);
+    ui_render.applyTheme(kept, null);
+    try std.testing.expect(ui_render.dim_style.ptr == kept.dim_style.ptr);
+
+    Runtime(FakeApp).releaseAppliedThemes(&app);
+    // Pointers only: the kept copy is freed, so its bytes are never read.
+    const static = shared_theme.builtin(false);
+    try std.testing.expect(ui_render.dim_style.ptr == static.dim_style.ptr);
+    try std.testing.expect(shared_theme.current().dim_style.ptr == static.dim_style.ptr);
+    try std.testing.expect(shared_theme.current().hint_style.ptr == static.hint_style.ptr);
+}
+
+test "freeing the kept themes after a failed switch put one back leaves fx's own static theme" {
+    const alloc = std.testing.allocator;
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        applied_themes: shared_theme.AppliedThemes = .{},
+    };
+    var app: FakeApp = .{ .alloc = alloc };
+    defer app.applied_themes.deinit();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    var theme = shared_theme.builtin(false);
+    theme.dim_style = "\x1b[38;5;66m";
+    const kept = try app.applied_themes.keep(alloc, theme);
+    // A switch from a named theme to fx's own records no name before it
+    // redraws; when the redraw fails, the kept theme goes back on screen.
+    shared_theme.setSource(null, .none);
+    ui_render.applyTheme(kept, null);
+
+    Runtime(FakeApp).releaseAppliedThemes(&app);
+    // Pointers only: the kept copy is freed, so its bytes are never read.
+    const static = shared_theme.builtin(false);
+    try std.testing.expect(ui_render.dim_style.ptr == static.dim_style.ptr);
+    try std.testing.expect(shared_theme.current().dim_style.ptr == static.dim_style.ptr);
+}
+
+test "freeing the kept themes leaves a static theme on screen as it is" {
+    const alloc = std.testing.allocator;
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        applied_themes: shared_theme.AppliedThemes = .{},
+    };
+    var app: FakeApp = .{ .alloc = alloc };
+    defer app.applied_themes.deinit();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    var theme = shared_theme.builtin(false);
+    theme.dim_style = "\x1b[38;5;66m";
+    _ = try app.applied_themes.keep(alloc, theme);
+    // `/theme off` after a named theme: the kept theme stays in the store,
+    // and the terminal's own colors are on screen.
+    shared_theme.setSource(null, .off);
+    const terminal_colors = shared_theme.off(false);
+    ui_render.applyTheme(terminal_colors, null);
+
+    Runtime(FakeApp).releaseAppliedThemes(&app);
+    try std.testing.expect(ui_render.dim_style.ptr == terminal_colors.dim_style.ptr);
+    try std.testing.expect(shared_theme.current().dim_style.ptr == terminal_colors.dim_style.ptr);
 }
 
 test "pending prompt projection waits for a paintable terminal width" {
@@ -6590,7 +6757,7 @@ test "rewrite publication does not delay explicit clear or resume" {
     try checkRewritePublicationRetry(.removed_conversation, .{ .reset = .session_resume });
 }
 
-test "core.app_render_runtime resume publication preserves the pre-scroll origin through the coordinator" {
+test "core.app_render_runtime a resumed history keeps the rows above fx's start row and writes every owed row through the coordinator" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { origin: u16, rows: u16, post_top: u16 }{
         .{ .origin = 1, .rows = 3, .post_top = 1 },
@@ -6638,7 +6805,7 @@ test "core.app_render_runtime resume publication preserves the pre-scroll origin
         try std.testing.expectEqual(read_offset, try file.length(std.testing.io));
         try std.testing.expectEqual(case.origin, app.shell.owned_top_row);
         try std.testing.expectEqual(.invalid, app.shell.transcriptCommitDiagnostic().state);
-        try std.testing.expect(app.shell.notebook.pending_resume_source != null);
+        try std.testing.expect(app.shell.installed_flow_unwritten);
         try std.testing.expect(app.shell.render_requests.hasPending());
         app.terminal_input_runtime.resetEscapeDecoder();
 
@@ -6647,55 +6814,29 @@ test "core.app_render_runtime resume publication preserves the pre-scroll origin
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const first = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(first);
-        const document_start = std.mem.find(u8, first, "ORIGIN_ROW_000") orelse return error.MissingResumeDocument;
+        const history_rows: u32 = case.rows -| 9;
+        // The first frame shows the live view and writes no history row.
+        if (history_rows > 0) try std.testing.expect(std.mem.find(u8, first, "ORIGIN_ROW_000") == null);
         var physical = try vt_emulator.Grid.init(alloc, 80, 12);
         defer physical.deinit();
-        if (case.rows > 9) {
-            var origin_buf: [32]u8 = undefined;
-            const origin = try std.mem.print(&origin_buf, "\x1b[{d};1H", .{case.origin});
-            try std.testing.expect(std.mem.find(u8, first[0..document_start], origin) != null);
-        }
         var first_stats: vt_emulator.FeedStats = .{};
         try physical.feedWithStats(first, &first_stats);
         var physical_scroll_rows = first_stats.scroll_rows;
         try std.testing.expectEqual(case.post_top, app.shell.owned_top_row);
         try std.testing.expectEqual(case.post_top, app.shell.committed_frame_layout.transcript_area.top);
+        try std.testing.expectEqual(@as(u32, 0), app.shell.transcriptCommitDiagnostic().history_visual_offset);
 
-        const history_rows: u32 = case.rows -| 9;
-        const first_history = @min(history_rows, 64);
-        const diagnostic = app.shell.transcriptCommitDiagnostic();
-        if (history_rows > 64) {
-            try std.testing.expectEqual(first_history, diagnostic.history_visual_offset);
-            try std.testing.expectEqual(history_rows - first_history, diagnostic.remaining_inline_rows);
-        }
-        try std.testing.expectEqual(@as(u16, 0), diagnostic.remaining_unplanned_scroll_rows);
-        var row: std.ArrayList(u8) = .empty;
-        defer row.deinit(alloc);
-        try physical.rowTextTrimmed(case.post_top, &row);
-        var expected_buf: [32]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.mem.print(&expected_buf, "ORIGIN_ROW_{d:0>3}", .{first_history}), row.items);
-
-        if (history_rows > 64) {
-            try std.testing.expectEqual(.recovering, diagnostic.state);
-            const receipt = app.shell.transcript_commit_state.recovering;
-            try std.testing.expect(receipt.materialized_flow_len != null);
+        // Later frames write the owed rows, oldest first, until none is owed.
+        var frames: usize = 0;
+        while (!resumedHistoryWritten(&app)) : (frames += 1) {
+            if (frames == 10) return error.TestResumedHistoryNeverWritten;
             app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
             try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
             const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
             defer alloc.free(next);
-            // Recovery continues the materialized suffix instead of replaying row zero.
-            try std.testing.expect(std.mem.find(u8, next, "ORIGIN_ROW_000") == null);
-            const suffix_start = std.mem.find(u8, next, "ORIGIN_ROW_") orelse return error.MissingResumeSuffix;
-            var receipt_cursor_buf: [32]u8 = undefined;
-            const receipt_cursor = try std.mem.print(&receipt_cursor_buf, "\x1b[{d};{d}H", .{ receipt.cursor_row, receipt.cursor_col });
-            try std.testing.expect(std.mem.find(u8, next[0..suffix_start], receipt_cursor) != null);
             var next_stats: vt_emulator.FeedStats = .{};
             try physical.feedWithStats(next, &next_stats);
             physical_scroll_rows += next_stats.scroll_rows;
-            row.clearRetainingCapacity();
-            try physical.rowTextTrimmed(case.post_top, &row);
-            try std.testing.expectEqualStrings(try std.mem.print(&expected_buf, "ORIGIN_ROW_{d:0>3}", .{history_rows}), row.items);
-            try std.testing.expectEqual(@as(u32, 0), app.shell.transcriptCommitDiagnostic().remaining_inline_rows);
         }
         for (0..3) |_| {
             app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
@@ -6703,8 +6844,14 @@ test "core.app_render_runtime resume publication preserves the pre-scroll origin
         }
         try std.testing.expectEqual(.stable, app.shell.transcriptCommitDiagnostic().state);
         try std.testing.expectEqual(history_rows, app.shell.transcriptCommitDiagnostic().history_visual_offset);
+        // The rows above fx's start row reach scrollback first, then every
+        // history row, and the live view starts right below them.
         try std.testing.expectEqual(history_rows + case.origin - case.post_top, physical_scroll_rows);
-        try std.testing.expect(app.shell.notebook.pending_resume_source == null);
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try physical.rowTextTrimmed(case.post_top, &row);
+        var expected_buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.mem.print(&expected_buf, "ORIGIN_ROW_{d:0>3}", .{history_rows}), row.items);
         try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, try std.mem.print(&expected_buf, "ORIGIN_ROW_{d:0>3}", .{case.rows - 1})));
 
         const anchor = app.shell.transcript_commit_state.stable;
@@ -6725,7 +6872,12 @@ test "core.app_render_runtime resume publication preserves the pre-scroll origin
     }
 }
 
-const resumed_history_rows = 300;
+/// A resumed history's rows: how many, and how many filler bytes follow
+/// each row's number.
+const ResumedHistoryShape = struct {
+    rows: usize = 300,
+    filler: usize = 0,
+};
 const resumed_history_prompt = "SENT_WHILE_PUBLISHING";
 const resumed_history_composer = "COMPOSER_LINE_ONE\nCOMPOSER_LINE_TWO\nCOMPOSER_LINE_THREE";
 const resumed_history_notice: types.SemanticNotice = .{
@@ -6744,20 +6896,29 @@ const ResumeGrowth = enum {
     prompt_card,
     /// A composer of several lines after the first frame, with nothing sent.
     taller_composer,
-    /// A notice in the transcript right after the frame that hands the
-    /// resumed history off, as a restored prompt's notice lands.
+    /// A notice in the transcript right after the last history row is
+    /// written, as a restored prompt's notice lands.
     notice_after_handoff,
 };
 
-/// Resumes `resumed_history_rows` numbered rows into the 12-row coordinator
-/// terminal and paints frames until the resumed flow is released, with
-/// `growth` applied. Appends the history rows each frame wrote into
-/// scrollback to `frame_rows`, and checks that every row reached the
-/// terminal once, in order, above what grew.
+/// The resumed flow's first frame committed and no history row is owed.
+fn resumedHistoryWritten(app: *const CoordinatorTestApp) bool {
+    return !app.shell.installed_flow_unwritten and
+        !app.shell.historyCatchupPending() and
+        app.shell.transcriptCommitDiagnostic().state == .stable;
+}
+
+/// Resumes `shape.rows` numbered rows into the 12-row coordinator terminal
+/// and paints frames until every history row is written, with `growth`
+/// applied. Appends the history rows each frame wrote into scrollback to
+/// `frame_rows` and each frame's bytes to `frame_bytes`, and checks that
+/// every row reached the terminal once, in order, above what grew.
 fn publishResumedHistory(
     alloc: std.mem.Allocator,
     growth: ResumeGrowth,
+    shape: ResumedHistoryShape,
     frame_rows: *std.ArrayList(u32),
+    frame_bytes: *std.ArrayList(usize),
 ) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6772,13 +6933,17 @@ fn publishResumedHistory(
     defer projection.deinit();
     var flow: std.ArrayList(u8) = .empty;
     defer flow.deinit(alloc);
-    for (0..resumed_history_rows) |i| {
+    for (0..shape.rows) |i| {
         var buf: [32]u8 = undefined;
         try flow.appendSlice(alloc, try std.mem.print(
             &buf,
             "{s}HISTORY_ROW_{d:0>3}",
             .{ if (i == 0) "" else "\n", i },
         ));
+        if (shape.filler > 0) {
+            try flow.append(alloc, ' ');
+            try flow.appendNTimes(alloc, 'x', shape.filler - 1);
+        }
     }
     _ = try projection.appendRawClassified(flow.items, .unknown_raw);
     try projection.finalize();
@@ -6796,7 +6961,7 @@ fn publishResumedHistory(
     while (settle_frames < 3) {
         if (frame_rows.items.len == 40) return error.TestResumePublicationNeverFinished;
         if (growth == .notice_after_handoff and !notice_added and
-            frame_rows.items.len > 0 and app.shell.notebook.pending_resume_source == null)
+            frame_rows.items.len > 0 and resumedHistoryWritten(&app))
         {
             _ = try app.shell.appendSemanticNotice(alloc, resumed_history_notice);
             notice_added = true;
@@ -6822,7 +6987,8 @@ fn publishResumedHistory(
         defer alloc.free(bytes);
         try feedRewritePublicationFrame(alloc, &physical, &scrollback, bytes);
         try frame_rows.append(alloc, @intCast(std.mem.count(u8, scrollback.items, "\n") - rows_before));
-        if (app.shell.notebook.pending_resume_source == null) settle_frames += 1;
+        try frame_bytes.append(alloc, bytes.len);
+        if (resumedHistoryWritten(&app)) settle_frames += 1;
     }
     try std.testing.expectEqual(.stable, app.shell.transcriptCommitDiagnostic().state);
 
@@ -6835,11 +7001,13 @@ fn publishResumedHistory(
         const label = "HISTORY_ROW_";
         if (!std.mem.startsWith(u8, line, label)) continue;
         // A gap or a repeat shows as the expected and the found row number.
-        try std.testing.expectEqual(next_row, try std.fmt.parseInt(usize, line[label.len..], 10));
+        const number = line[label.len..];
+        const number_end = std.mem.findScalar(u8, number, ' ') orelse number.len;
+        try std.testing.expectEqual(next_row, try std.fmt.parseInt(usize, number[0..number_end], 10));
         next_row += 1;
         last_row_end = lines.index orelse text.len;
     }
-    try std.testing.expectEqual(@as(usize, resumed_history_rows), next_row);
+    try std.testing.expectEqual(shape.rows, next_row);
     const grown = switch (growth) {
         .none => return,
         .prompt_card => resumed_history_prompt,
@@ -6850,61 +7018,73 @@ fn publishResumedHistory(
     try std.testing.expect(std.mem.find(u8, text, grown).? > last_row_end);
 }
 
-/// The first frame writes one batch, the frame after the footer grew writes
-/// the rest, and later frames write nothing more.
-fn expectRestAfterGrowth(frame_rows: []const u32) !void {
-    try std.testing.expectEqual(@as(u32, 64), frame_rows[0]);
-    try std.testing.expect(frame_rows[1] > 64);
-    for (frame_rows[2..]) |rows| try std.testing.expectEqual(@as(u32, 0), rows);
+/// The first frame shows the live view and writes no history row; the next
+/// frame writes the owed rows, which fit one byte budget, whatever grew.
+fn expectHistoryRightAfterFirstFrame(frame_rows: []const u32) !void {
+    try std.testing.expectEqual(@as(u32, 0), frame_rows[0]);
+    try std.testing.expect(frame_rows[1] > 0);
 }
 
-test "core.app_render_runtime a prompt sent while resumed history publishes writes the rest in its next frame" {
+test "core.app_render_runtime a prompt sent while resumed history is owed gets it written in the next frame" {
     const alloc = std.testing.allocator;
     var frame_rows: std.ArrayList(u32) = .empty;
     defer frame_rows.deinit(alloc);
+    var frame_bytes: std.ArrayList(usize) = .empty;
+    defer frame_bytes.deinit(alloc);
     errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
-    try publishResumedHistory(alloc, .prompt_card, &frame_rows);
+    try publishResumedHistory(alloc, .prompt_card, .{}, &frame_rows, &frame_bytes);
 
-    // Without this, the taller footer leaves the rest of the history waiting
-    // until the turn ends, and the prompt's card waits with it.
-    try expectRestAfterGrowth(frame_rows.items);
+    // Without this, the taller footer leaves the history waiting until the
+    // turn ends, and the prompt's card waits with it.
+    try expectHistoryRightAfterFirstFrame(frame_rows.items);
 }
 
-test "core.app_render_runtime a composer of several lines while resumed history publishes writes the rest in its next frame" {
+test "core.app_render_runtime a composer of several lines while resumed history is owed gets it written in the next frame" {
     const alloc = std.testing.allocator;
     var frame_rows: std.ArrayList(u32) = .empty;
     defer frame_rows.deinit(alloc);
+    var frame_bytes: std.ArrayList(usize) = .empty;
+    defer frame_bytes.deinit(alloc);
     errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
-    try publishResumedHistory(alloc, .taller_composer, &frame_rows);
+    try publishResumedHistory(alloc, .taller_composer, .{}, &frame_rows, &frame_bytes);
 
     // No prompt was sent; the footer grew all the same.
-    try expectRestAfterGrowth(frame_rows.items);
+    try expectHistoryRightAfterFirstFrame(frame_rows.items);
 }
 
-test "core.app_render_runtime a notice right after resumed history is handed off leaves every history row in scrollback" {
+test "core.app_render_runtime a notice right after resumed history is written leaves every history row in scrollback" {
     const alloc = std.testing.allocator;
     var frame_rows: std.ArrayList(u32) = .empty;
     defer frame_rows.deinit(alloc);
+    var frame_bytes: std.ArrayList(usize) = .empty;
+    defer frame_bytes.deinit(alloc);
     errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
-    // Without this, the frame after the handoff moves the screen top down by
-    // the notice's rows without scrolling, and paints over the last history
-    // rows before they reach scrollback.
-    try publishResumedHistory(alloc, .notice_after_handoff, &frame_rows);
+    // Without this, the frame after the last history row moves the screen
+    // top down by the notice's rows without scrolling, and paints over the
+    // last history rows before they reach scrollback.
+    try publishResumedHistory(alloc, .notice_after_handoff, .{}, &frame_rows, &frame_bytes);
 }
 
-test "core.app_render_runtime resumed history with no prompt publishes in paced batches" {
+test "core.app_render_runtime resumed history larger than one byte budget writes one budget a frame" {
     const alloc = std.testing.allocator;
     var frame_rows: std.ArrayList(u32) = .empty;
     defer frame_rows.deinit(alloc);
-    errdefer std.debug.print("rows per frame: {any}\n", .{frame_rows.items});
-    try publishResumedHistory(alloc, .none, &frame_rows);
+    var frame_bytes: std.ArrayList(usize) = .empty;
+    defer frame_bytes.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any} bytes per frame: {any}\n", .{ frame_rows.items, frame_bytes.items });
+    // About 150 KiB of history: more than one budget, so at least two frames.
+    try publishResumedHistory(alloc, .none, .{ .rows = 2000, .filler = 60 }, &frame_rows, &frame_bytes);
 
-    var batches: usize = 0;
+    try std.testing.expectEqual(@as(u32, 0), frame_rows.items[0]);
+    var writing_frames: usize = 0;
     for (frame_rows.items) |rows| {
-        try std.testing.expect(rows <= 64);
-        if (rows > 0) batches += 1;
+        if (rows > 0) writing_frames += 1;
     }
-    try std.testing.expect(batches >= 4);
+    try std.testing.expect(writing_frames >= 2);
+    // A frame holds one budget of history plus at most a 12x80 screen.
+    for (frame_bytes.items) |bytes| {
+        try std.testing.expect(bytes <= transcript_runtime.history_bytes_per_frame + 16 * 1024);
+    }
 }
 
 test "core.app_render_runtime first requested startup frame commits through the ordinary coordinator" {
@@ -7016,7 +7196,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Skills 1"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "skills   < All >"));
 
     const options = [_]types.QuestionOption{
         .{ .label = "Inspect repo state", .description = null },
@@ -7035,7 +7215,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Skills 1"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "skills   < All >"));
 
     try app.shell.writeTranscript(alloc, &app.metrics, "background transcript update\n", true);
     app.shell.render_requests.request(.transcript);
@@ -7515,8 +7695,8 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
 
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Models 0"));
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Loading models"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "models   < All >"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "loading models"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "model catalog transcript stays behind"));
 
     try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{
@@ -7532,7 +7712,7 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Loading models"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "loading models"));
 
     app.model_cache.closeMenu();
     app.shell.render_requests.request(.footer);
@@ -7630,7 +7810,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
     try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.none, app.terminal.alternate_screen_owner);
     try std.testing.expectEqualStrings("$pure", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("pure", app.skills.menu.query());
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Skills 1"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "skills   < All >"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "transcript behind inline skills"));
 
     app.skills.closeMenu();

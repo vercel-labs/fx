@@ -476,6 +476,27 @@ fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
 /// so it never says fx restarts.
 const message_dropped_for_restart_notice = "a message from {s} came while fx waits to restart and was not delivered";
 
+const FastModeFakeApp = struct {
+    main_agent: agents.Agent = .{},
+    main_screen: ScreenSlot = .{},
+    fast_mode: bool = false,
+    screen_owner: ?*agents.Agent = null,
+    child_agents: struct { items: []const *ChildAgent = &.{} } = .{},
+    instances: struct { first_open: bool = true } = .{},
+};
+
+test "a closed first instance reads no fast mode from the instance on show" {
+    var shown: agents.Agent = .{};
+    var app: FastModeFakeApp = .{
+        .fast_mode = true,
+        .screen_owner = &shown,
+        .instances = .{ .first_open = false },
+    };
+
+    try std.testing.expect(!Runtime(FastModeFakeApp).fastModeOf(&app, &app.main_agent));
+    try std.testing.expect(Runtime(FastModeFakeApp).fastModeOf(&app, &shown));
+}
+
 test "the notice for a message dropped while fx waits to restart never says fx restarts" {
     const NoticeApp = struct {
         alloc: std.mem.Allocator,
@@ -1719,7 +1740,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {
             if (comptime !@hasField(App, "fast_mode")) return false;
             if (agent == agents.screenAgentOf(app)) return app.fast_mode;
-            const slot = hiddenSlotOf(app, agent) orelse return app.fast_mode;
+            const slot = hiddenSlotOf(app, agent) orelse {
+                // A closed first instance keeps no mode, and the instance on show's mode is not its.
+                if (comptime @hasField(App, "main_screen")) {
+                    if (agent == &app.main_agent) return false;
+                }
+                return app.fast_mode;
+            };
             return slot.fast_mode;
         }
 
@@ -3365,6 +3392,10 @@ pub fn Runtime(comptime App: type) type {
             // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
             // SwitchAway, OpenFromCard, ThemeNotWedged).
             if (comptime @hasDecl(App, "closeQueryMenus")) app.closeQueryMenus(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
+            // A `/model <name>` waiting for the catalog was for the agent
+            // leaving; its notice goes on that agent's screen, still shown.
+            // Only here: shutdown's own `attach` drops nothing.
+            if (comptime @hasDecl(App, "dropHeldModelQueryForScreenChange")) app.dropHeldModelQueryForScreenChange();
             attach(app, target);
             if (target) |child| {
                 // Attach the child's own saved session before rebuilding its
@@ -3433,8 +3464,6 @@ pub fn Runtime(comptime App: type) type {
             const leaving = screenOf(app, app.agent_on_screen);
             const arriving = screenOf(app, target);
             if (leaving == arriving) return;
-            // A `/model <name>` waiting for the catalog was for the agent leaving.
-            if (comptime @hasDecl(App, "dropHeldModelQueryForScreenChange")) app.dropHeldModelQueryForScreenChange();
             // The open list's search box lends the composer: each agent keeps
             // its own draft, and the arriving one's is set aside in turn. The
             // search typed in the box, with its cursor and selection, goes on
@@ -3445,7 +3474,6 @@ pub fn Runtime(comptime App: type) type {
             if (searching) putDraftBack(app);
             leaving.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
             app.shell.swapSlot(&leaving.transcript);
-            TranscriptRuntime.slotLeftScreen(&leaving.transcript);
             std.mem.swap(AssistantPacer, &app.pacer, &leaving.pacer);
             std.mem.swap(bool, &app.fast_mode, &leaving.fast_mode);
             app.shell.swapSlot(&arriving.transcript);
@@ -4074,17 +4102,6 @@ pub fn Runtime(comptime App: type) type {
             try buildView(app, agent, history);
             child.view_built = true;
             debug_trace.eventf("host", "agent_view_rebuilt", .{}, "agent={s} turns={d}", .{ child.id, history.len });
-            releaseHiddenResumeFlow(app, child, "hidden_first_run");
-        }
-
-        /// Releases a child's frozen resume flow when it is not on screen, so its first
-        /// show paints its entries. Runs inside `visit`, where `app.shell` holds the child's
-        /// slot: a hidden child writes its next turn there, and the frozen flow misses those rows.
-        pub fn releaseHiddenResumeFlow(app: *App, child: *ChildAgent, reason: []const u8) void {
-            if (app.agent_on_screen != child) {
-                const released = app.shell.releaseUnpaintedResumeSource(app.alloc);
-                if (released > 0) debug_trace.logf("host", "resume flow released before first show agent={s} bytes={d} reason={s}", .{ child.id, released, reason });
-            }
         }
 
         fn startInContext(start: Start, app: *App, agent: *agents.Agent) anyerror!void {

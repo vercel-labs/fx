@@ -1,5 +1,6 @@
 const std = @import("std");
 const profile_paths = @import("../shared/profile_paths.zig");
+const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
@@ -21,6 +22,8 @@ const update_target = @import("../upgrade/update_target.zig");
 const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
+const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const copy_targets = @import("copy_targets.zig");
 const picker_state = @import("../input/picker_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -42,6 +45,7 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const skill_commands = @import("../skills/skill_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
 // The on/off helpers the settings menu, the statusline, and the typed commands share
@@ -418,6 +422,7 @@ pub fn Handlers(comptime App: type) type {
                 .handle_statusline = commandHandleStatusline,
                 .rename_session = commandRenameSession,
                 .handle_notifications = commandHandleNotifications,
+                .handle_theme = commandHandleTheme,
                 .handle_workspace = commandHandleWorkspace,
                 .handle_shell = commandHandleShell,
                 .handle_sandbox = commandHandleSandbox,
@@ -707,12 +712,23 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Finishes a typed `/model <name>` that waited for the catalog, once
-        /// no load runs: the list loaded, failed, or could not start.
-        pub fn collectHeldModelQueryFacts(app: *App, agent: *AppAgent) !void {
-            if (!app.model_cache.holdsModelQuery() or app.isModelCacheLoading()) return;
-            const query = app.model_cache.takeHeldModelQuery() orelse return;
+        /// no load runs: the list loaded, failed, or could not start. A name
+        /// whose catalog was reset or replaced, or whose chat closed, is
+        /// dropped with a notice instead. Returns whether it did either, so
+        /// the footer repaints.
+        pub fn collectHeldModelQueryFacts(app: *App, agent: *AppAgent) !bool {
+            if (!app.model_cache.holdsModelQuery()) return false;
+            if (app.model_cache.heldModelQueryIsStale()) {
+                const query = app.model_cache.takeHeldModelQuery() orelse return false;
+                defer app.alloc.free(query);
+                try session_commands.Commands(App).dropStaleHeldModelQuery(app, query);
+                return true;
+            }
+            if (app.isModelCacheLoading()) return false;
+            const query = app.model_cache.takeHeldModelQuery() orelse return false;
             defer app.alloc.free(query);
             try session_commands.Commands(App).applyHeldModelQuery(app, agent, query);
+            return true;
         }
 
         /// Rebuilds the open `/status` or `/permissions` panel when a running
@@ -1143,7 +1159,7 @@ pub fn Handlers(comptime App: type) type {
         /// each stdout line as a neutral notice, each stderr line as a warning. `/hook` alone lists the hooks.
         fn runHookVerbs(app: *App, rest: []const u8) !void {
             const alloc = app.alloc;
-            var argv = command_lex.tokenize_argv(alloc, std.mem.trim(u8, rest, " \t")) catch |err| switch (err) {
+            var argv = command_lex.tokenize_argv(alloc, rest) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     try app.writeDomainNotice(.{
@@ -1207,10 +1223,10 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            const command = std.mem.trim(u8, rest, " \t");
             // `/mcp` alone opens the menu, and `/mcp VERB` runs the verbs
-            // `fx mcp` has.
-            if (command.len > 0) return app.runMcpVerbs(command);
+            // `fx mcp` has. The router trimmed `rest` and kept a blank after
+            // a `\`, which is part of the last word.
+            if (rest.len > 0) return app.runMcpVerbs(rest);
             closeFooterMenus(app);
             app.openMcpHostMenu();
             app.shell.render_requests.request(.footer);
@@ -1241,7 +1257,7 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            return app.runModVerbs(std.mem.trim(u8, rest, " \t"));
+            return app.runModVerbs(rest);
         }
 
         noinline fn commandHandleSkills(ctx: *anyopaque, rest: []const u8) !void {
@@ -1863,6 +1879,11 @@ pub fn Handlers(comptime App: type) type {
             try handleNotificationsCommand(app, rest);
         }
 
+        fn commandHandleTheme(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            try handleThemeCommand(app, rest);
+        }
+
         fn commandHandleShell(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleShellCommand(app, rest);
@@ -2366,6 +2387,103 @@ fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
     }, true);
 }
 
+/// The theme list `/theme` reads: the app's live catalog, or, for an app
+/// without one, the themes that need no file, kept in `held`.
+fn themeCatalog(app: anytype, held: *?themes.Catalog) !*const themes.Catalog {
+    if (comptime @hasField(@TypeOf(app.*), "theme_catalog")) return app.theme_catalog.current(app.alloc);
+    held.* = try themes.builtinCatalog(app.alloc);
+    return &held.*.?;
+}
+
+/// `/theme <name>` applies a theme now and saves it as the `theme` setting,
+/// as `fx config set theme <name>` does. Bare `/theme` names the current
+/// theme and the choices. A theme file that does not load says why, and the
+/// current theme stays.
+fn handleThemeCommand(app: anytype, rest: []const u8) !void {
+    const App = @TypeOf(app.*);
+    const value = std.mem.trim(u8, rest, " \t");
+    const parsed = themes.parseValue(value) orelse {
+        var held: ?themes.Catalog = null;
+        defer if (held) |*list| list.deinit();
+        var body: std.Io.Writer.Allocating = .init(app.alloc);
+        defer body.deinit();
+        const active = themes.activeValue();
+        if (try themes.shownValue(app.alloc, ui_render.themeModeLight()) == null) {
+            try body.writer.print("{f} does not load, so fx uses its own colors · choose ", .{text_utils.terminalSafe(active)});
+        } else {
+            try body.writer.print("{f}{s} · choose ", .{ text_utils.terminalSafe(active), if (std.mem.eql(u8, active, "fx")) " (follows the terminal)" else "" });
+        }
+        try themes.writeChoices(&body.writer, try themeCatalog(app, &held));
+        if (terminal_env.noColor()) try body.writer.writeAll(" · NO_COLOR is set, so fx shows no colors");
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body.written() }, true);
+        return;
+    };
+    if (parsed == .named) {
+        const result = try themes.check(app.alloc, parsed.named, ui_render.themeModeLight());
+        if (result != .loads) {
+            var held: ?themes.Catalog = null;
+            defer if (held) |*list| list.deinit();
+            const list = try themeCatalog(app, &held);
+            // The list also holds files whose name /theme cannot take.
+            const broken: ?themes.Broken = switch (result) {
+                .broken => |found| found,
+                else => if (list.find(parsed.named)) |entry| themes.brokenOf(entry) else null,
+            };
+            var body: std.Io.Writer.Allocating = .init(app.alloc);
+            defer body.deinit();
+            if (broken) |*found| {
+                try themes.writeBroken(&body.writer, found);
+                try body.writer.writeAll(", so ");
+                try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
+                try body.writer.writeAll(" · fix the file, or pick another with /theme");
+            } else {
+                try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(parsed.named)});
+                try themes.writeChoices(&body.writer, list);
+            }
+            try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+            return;
+        }
+    }
+    if (comptime !@hasDecl(App, "applyThemeSetting")) return;
+
+    const named_applied = try app.applyThemeSetting(parsed.text());
+    // A host that owns configuration, such as a browser, has no settings
+    // file, so the theme lasts for this session there.
+    if (comptime !runtime_profile.allows(App, .js_host_config)) {
+        const patch: config_runtime.UserSettingsPatch = .{ .theme = parsed.text() };
+        var attempt = config_runtime.attemptUserPreferences(app.alloc, patch);
+        defer attempt.deinit(app.alloc);
+        switch (attempt) {
+            .failure => |failure| try session_commands.reportUserSettingsFailure(app, "theme", failure.err, failure.cleanup, true),
+            .outcome => |outcome| _ = try session_commands.reportUserSettingsCommit(app, "theme", patch, outcome, null, false),
+        }
+    }
+
+    if (terminal_env.noColor()) {
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = "NO_COLOR is set, so fx shows no colors until it is unset" }, true);
+    }
+
+    // FX_THEME wins over the setting at startup; say so, or the next launch
+    // would contradict what this command just reported.
+    if (io_mod.getenv("FX_THEME")) |env_theme| if (env_theme.len > 0) {
+        const env_body = try app.alloc.print("FX_THEME={f} is set, so fx starts with it instead of this setting", .{text_utils.terminalSafe(env_theme)});
+        defer app.alloc.free(env_body);
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = env_body }, true);
+    };
+
+    if (parsed == .named and !named_applied) {
+        // fx applies a named theme only in a terminal of its own mode.
+        const mode = if (shared_theme.current().light) "light" else "dark";
+        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(value), mode, mode });
+        defer app.alloc.free(body);
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
+        return;
+    }
+    const applied_body = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.text())});
+    defer app.alloc.free(applied_body);
+    try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = applied_body }, true);
+}
+
 pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
     return settingsCatalogSnapshotFrom(app, null);
 }
@@ -2376,7 +2494,6 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     const App = @TypeOf(app.*);
     var snapshot: settings_catalog.Snapshot = .{};
     if (comptime provider_runtime.supported(App)) snapshot.model = provider_runtime.model(app);
-    if (comptime agents.hasAgentField(App, "effort")) snapshot.effort = agents.screenAgentOf(app).effort.displayLabel();
     if (comptime @hasField(App, "fast_mode")) snapshot.fast_mode = session_commands.Commands(App).fastModeOf(app, agents.screenAgentOf(app));
     if (comptime agents.hasAgentField(App, "worker") and
         @hasField(@TypeOf(agents.screenAgentOf(app).worker), "agent_turn_settings"))
@@ -2386,6 +2503,12 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     if (comptime @hasDecl(App, "resolvedModelCapabilities") and provider_runtime.supported(App)) {
         const capabilities = screen_capabilities orelse app.resolvedModelCapabilities(provider_runtime.model(app));
         snapshot.reasoning_efforts = capabilities.reasoning_efforts;
+        // The level the model runs at, as Ctrl+T and the status line show it,
+        // so the row selects it and Right steps on from it.
+        if (comptime agents.hasAgentField(App, "effort")) {
+            const runs_at = model_capabilities.effectiveEffortLabel(capabilities, &agents.screenAgentOf(app).effort);
+            snapshot.effort = if (runs_at.len == 0) "default" else runs_at;
+        }
         snapshot.supports_fast_mode = capabilities.supports_fast_mode;
         snapshot.supports_ultrafast_mode = capabilities.supports_ultrafast_mode;
     }
@@ -3925,4 +4048,126 @@ test "sandbox setup command ignores malformed workspace .fx.json" {
     try handleSandboxCommand(&app, "setup");
     const submitted = app.submitted orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.find(u8, submitted, "sandbox_team: acme") != null);
+}
+
+const ThemeCommandTestApp = struct {
+    pub const host_profile = runtime_profile.wasm;
+
+    alloc: std.mem.Allocator,
+    notices: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *ThemeCommandTestApp) void {
+        self.notices.deinit(self.alloc);
+    }
+
+    pub fn applyThemeSetting(_: *ThemeCommandTestApp, _: ?[]const u8) !bool {
+        return true;
+    }
+
+    fn writeDomainNotice(self: *ThemeCommandTestApp, notice: types.SemanticNotice, _: bool) !void {
+        try self.notices.appendSlice(self.alloc, notice.body);
+        try self.notices.append(self.alloc, '\n');
+    }
+};
+
+test "/theme quotes the typed name, FX_THEME, and the saved theme as text" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("FX_THEME", "\x1b[31mINJECTED_ENV\x1b[0m");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "\x1b[31mtyped\x1b]0;owned\x07");
+    try handleThemeCommand(&app, "geist");
+    shared_theme.setSource("\x1b[2Jsaved", .none);
+    try handleThemeCommand(&app, "");
+
+    try std.testing.expect(text_utils.isTerminalSafeText(app.notices.items));
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named \\x1b[31mtyped") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "FX_THEME=\\x1b[31mINJECTED_ENV") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "\\x1b[2Jsaved does not load, so fx uses its own colors · choose") != null);
+}
+
+test "/theme on a light terminal refuses a dark theme whose light file is broken" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/pair-dark.json", .data = "{\"type\":\"dark\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/pair-light.json", .data = "{\"type\": \"light\", \"colors\": " });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+    ui_render.noteTerminalMode(true);
+    defer ui_render.resetTerminalModeForTest();
+
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "pair-dark");
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "~/.fx/themes/pair-light.json is not valid JSON") != null);
+}
+
+test "/theme says fx shows its own colors while the active name does not load" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/half.json", .data = "{ \"type\": \"dark\", \"colors\": " });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+
+    // As after a startup whose settings name a theme this fx does not have.
+    shared_theme.setSource("nope", .none);
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "half");
+    try handleThemeCommand(&app, "");
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "~/.fx/themes/half.json is not valid JSON, so fx uses its own colors · fix the file") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "nope does not load, so fx uses its own colors · choose") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "fx keeps nope") == null);
+}
+
+test "/theme accepts a theme from an enabled mod" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const mods = @import("../mods/mods.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    try tmp.dir.createDirPath(io, "src-ocean/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/mod.json", .data = "{\"name\":\"oceanpack\",\"version\":\"1.0.0\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/themes/modocean.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#202020\"}}" });
+    const mods_dir = try profile_paths.modsDir(arena, home);
+    try std.testing.expect((try mods.add(arena, mods_dir, "oceanpack", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-ocean"))) == .ok);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "modocean");
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named") == null);
 }

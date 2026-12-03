@@ -1664,8 +1664,10 @@ test "long predefined answer labels wrap into measured continuation rows" {
 
     try std.testing.expect(std.mem.find(u8, text, "  1) Run the complete") != null);
     try std.testing.expect(std.mem.find(u8, text, "❯") == null);
-    try expectVisibleIndentBefore(text, "verification suite", 7);
-    try expectVisibleIndentBefore(text, "before pushing", 7);
+    // The continuation rows are 25 columns, and "verification suite before"
+    // fills one exactly, so its last word stays on that row.
+    try expectVisibleIndentBefore(text, "verification suite before", 7);
+    try expectVisibleIndentBefore(text, "pushing", 7);
     try std.testing.expect(std.mem.find(u8, text, "Run the complete…") == null);
 
     var lines = std.mem.splitScalar(u8, text, '\n');

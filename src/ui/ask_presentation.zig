@@ -6,6 +6,7 @@ const io_mod = @import("../core/shared/io.zig");
 const render_engine = @import("render_engine.zig");
 const render_request = @import("render_request.zig");
 const shared_theme = @import("../core/shared/theme.zig");
+const themes = @import("../core/themes/themes.zig");
 const shell_runtime = @import("shell_runtime.zig");
 const test_pty = @import("../core/shared/test_pty.zig");
 const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
@@ -51,6 +52,9 @@ pub const Runtime = struct {
     /// for calls that started before the prompt have no row here; see `pushToolLifecycle`.
     restarted_below_prompt: bool = false,
     pending_error: ?anyerror = null,
+    /// Why the startup probe showed fx's own colors in place of the
+    /// configured theme, for the caller's first notice.
+    theme_notice: ThemeNotice = .{},
     /// What names a started command's row as the TUI does (R1.4); `fx ask`
     /// sets it once its tools are known. Null leaves core's status line.
     command_rows: ?CommandRows = null,
@@ -67,8 +71,9 @@ pub const Runtime = struct {
         const raw_layout = try ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0);
         const layout = zeroFooterLayout(raw_layout);
         var terminal = shell_runtime.TerminalState{};
-        const cursor = probeTerminal(&terminal, layout, no_color, .startup);
-        return initConfigured(
+        var theme_notice: ThemeNotice = .{};
+        const cursor = probeTerminal(&terminal, layout, no_color, .startup, &theme_notice);
+        var runtime = try initConfigured(
             alloc,
             header,
             no_color,
@@ -77,6 +82,14 @@ pub const Runtime = struct {
             cursor,
             shell_runtime.detectSyncUpdatesEnabled(alloc),
         );
+        runtime.theme_notice = theme_notice;
+        return runtime;
+    }
+
+    /// Why `fx ask` shows fx's own colors in place of the configured theme,
+    /// or null when the theme shows.
+    pub fn themeNotice(self: *const Runtime) ?[]const u8 {
+        return self.theme_notice.text();
     }
 
     /// For tests in other modules: a presentation on `stdout_file` with a fixed layout, with no terminal probe.
@@ -465,6 +478,11 @@ pub const Runtime = struct {
     fn restoreTerminal(self: *Runtime) !void {
         if (!self.terminal_prepared) return;
         self.terminal_prepared = false;
+        // A theme's default text color goes back to the terminal's own; the
+        // shadow records what the frames gave the terminal.
+        if (self.shell.shadow_vt) |shadow| {
+            if (shadow.default_foreground != null) try self.writeTerminalBytes(ui_terminal.foreground_reset_sequence);
+        }
         try self.writeTerminalBytes(restore_terminal_sequence);
     }
 
@@ -501,7 +519,7 @@ pub const Runtime = struct {
         // last drew with: a resize during the prompt is applied at the next draw.
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
-        const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt);
+        const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
         debug_trace.logf("ask", "presentation restarts below an outside prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
         self.restartBelow(layout, cursor) catch |err| self.rememberFailure(err);
     }
@@ -512,6 +530,11 @@ pub const Runtime = struct {
     /// flags stay as they are, so the caller's lock still covers the new area.
     fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition) !void {
         const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled);
+        // The terminal keeps the text color the old area gave it, so the new
+        // shadow starts with it and the end of fx ask still gives it back.
+        if (self.shell.shadow_vt) |old| {
+            if (next.shell.shadow_vt) |new| new.default_foreground = old.default_foreground;
+        }
         self.shell.deinit(self.alloc);
         self.shell = next.shell;
         self.metrics = next.metrics;
@@ -550,7 +573,6 @@ const SolveContext = struct {
         const paint = &self.prepared.*.?;
         const scroll_facts = try self.runtime.shell.prepareTranscriptScrollFactsForFrame(
             self.runtime.alloc,
-            self.source,
             paint,
             false,
             false,
@@ -631,6 +653,7 @@ fn probeTerminal(
     layout: types.Layout,
     no_color: bool,
     probe: TerminalProbe,
+    theme_notice: ?*ThemeNotice,
 ) shell_runtime.CursorPosition {
     const fallback = shell_runtime.CursorPosition{ .row = layout.rows, .col = 1 };
     const sets_theme = probe == .startup;
@@ -650,20 +673,44 @@ fn probeTerminal(
         if (shared_theme.sourceName()) |name| {
             // Custom themes resolve after detection picks the variant, same
             // rule as the interactive shell.
-            var theme_source: shared_theme.PinnedSource = .{};
+            var theme_source: themes.Source = .{};
             defer theme_source.deinit(std.heap.c_allocator);
-            const custom = theme_source.resolveNamed(std.heap.c_allocator, name, theme.light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch null;
-            if (custom) |resolved| {
-                ui_render.applyTheme(resolved, theme.rgb);
+            const resolved = theme_source.resolve(std.heap.c_allocator, std.heap.c_allocator, name, theme.light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch null;
+            if (if (resolved) |result| result.loaded() else null) |custom| {
+                ui_render.applyTheme(custom, theme.rgb);
             } else {
                 ui_render.initTheme(theme.light, theme.rgb);
             }
+            if (resolved) |*result| if (theme_notice) |out| out.write(name, result);
         } else {
             ui_render.initTheme(theme.light, theme.rgb);
         }
     }
     return terminal.queryCursorPosition() catch fallback;
 }
+
+/// The notice that says why `fx ask` shows fx's own colors in place of the
+/// configured theme, held by value so the probe needs no allocator.
+pub const ThemeNotice = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn write(self: *ThemeNotice, name: []const u8, resolved: *const themes.Resolved) void {
+        const env_theme = io_mod.getenv("FX_THEME");
+        const origin: themes.Origin = if (env_theme != null and env_theme.?.len > 0) .env else .settings;
+        var writer: std.Io.Writer = .fixed(&self.buf);
+        const wrote = themes.writeFallbackNotice(&writer, origin, name, resolved, null) catch |err| {
+            // The notice only explains the colors; the reply still prints.
+            debug_trace.logf("theme", "ask_theme_notice_dropped err={s}", .{@errorName(err)});
+            return;
+        };
+        self.len = if (wrote) writer.buffered().len else 0;
+    }
+
+    fn text(self: *const ThemeNotice) ?[]const u8 {
+        return if (self.len == 0) null else self.buf[0..self.len];
+    }
+};
 
 fn zeroFooterLayout(layout: types.Layout) types.Layout {
     return .{
@@ -752,6 +799,82 @@ test "ask presentation paints ask header and assistant into a footerless frame w
     try std.testing.expect(length > restore_terminal_sequence.len);
 }
 
+test "ask presentation gives the terminal its own text color back after a theme set one" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer ui_render.applyTheme(saved, null);
+    for ([_]?shared_theme.Rgb{ null, .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 } }) |foreground| {
+        var themed = saved;
+        themed.foreground = foreground;
+        ui_render.applyTheme(themed, null);
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var output = try tmp.dir.createFile(std.testing.io, "ask-foreground.log", .{ .read = true });
+        defer output.close(io_mod.getIo());
+        var runtime = try Runtime.initConfigured(
+            alloc,
+            .{ .model = "openai/gpt-5" },
+            false,
+            output,
+            zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12, .divider_bottom_row = 12, .hint_row = 12 }),
+            .{ .row = 1, .col = 1 },
+            true,
+        );
+        defer runtime.deinit();
+        try runtime.pushText("answer\n");
+        try runtime.finish();
+
+        var bytes: [64 * 1024]u8 = undefined;
+        const written = bytes[0..try output.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+        const set = std.mem.find(u8, written, "\x1b]10;#c80df5\x1b\\");
+        const reset = std.mem.findLast(u8, written, ui_terminal.foreground_reset_sequence);
+        if (foreground == null) {
+            try std.testing.expect(set == null and reset == null);
+        } else {
+            try std.testing.expect(set != null and reset != null and reset.? > set.?);
+        }
+    }
+}
+
+test "fx ask gives the terminal its own text color back after an outside prompt" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer ui_render.applyTheme(saved, null);
+    var themed = saved;
+    themed.foreground = .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 };
+    ui_render.applyTheme(themed, null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-prompt-foreground.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12, .divider_bottom_row = 12, .hint_row = 12 }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+    try runtime.pushText("answer\n");
+    try runtime.beginOutsidePrompt();
+    try std.testing.expectEqual(@as(?u24, 0xc80df5), runtime.shell.shadow_vt.?.default_foreground);
+    // The prompt's rows stay, and a new live area starts below them. fx ask
+    // can end before it draws there.
+    try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 });
+    runtime.unlock();
+    try runtime.restoreTerminal();
+
+    var bytes: [64 * 1024]u8 = undefined;
+    const written = bytes[0..try output.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+    const set = std.mem.find(u8, written, "\x1b]10;#c80df5\x1b\\").?;
+    const reset = std.mem.findLast(u8, written, ui_terminal.foreground_reset_sequence) orelse return error.TestExpectedEqual;
+    try std.testing.expect(reset > set);
+}
+
 test "ask presentation carries the light theme into semantic code blocks" {
     const alloc = std.testing.allocator;
     ui_render.initTheme(true, null);
@@ -823,13 +946,15 @@ test "ask presentation draws a provisional tail and drops it when committed text
     defer runtime.deinit();
 
     const events = try alloc.alloc(assistant_presentation.Event, 1);
-    events[0] = .{ .text = try alloc.dupe(u8, "Streaming bold") };
+    // The last two words of the open line wait, since a later word could still move them.
+    events[0] = .{ .text = try alloc.dupe(u8, "Streaming bold words here") };
     const sink = runtime.semanticSink();
     try sink.assistant_tail.?(sink.ctx, alloc, events);
     try std.testing.expectEqual(@as(usize, 1), runtime.shell.assistant_tail.items.len);
     try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "Streaming bold"));
+    try std.testing.expectEqual(@as(usize, 0), try askGridRowsContaining(&runtime, "words"));
 
-    try runtime.pushText("Streaming bold\n");
+    try runtime.pushText("Streaming bold words here\n");
     try std.testing.expectEqual(@as(usize, 0), runtime.shell.assistant_tail.items.len);
     try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "Streaming bold"));
     try runtime.finish();

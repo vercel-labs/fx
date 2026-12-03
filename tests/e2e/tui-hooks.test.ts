@@ -186,6 +186,23 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "/hook reads a blank after a backslash as part of the last word, the way the shell does",
+  async () => {
+    const fixture = makeFixture();
+    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    const current = await launch(fixture, []);
+
+    // `guard\ ` is the word `guard `, so /hook looks for that id and finds none.
+    await current.session.pasteText("/hook show guard\\ ");
+    await current.session.sendKeys("Enter");
+    await current.session.waitForText('No hook with id "guard " for this workspace.', TIMEOUT);
+    await current.session.waitForComposer(TIMEOUT);
+    expect(await current.session.captureFullScrollback()).not.toContain("unmatched quote");
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a waiting hook is told once and does not run",
   async () => {
     const fixture = makeFixture();

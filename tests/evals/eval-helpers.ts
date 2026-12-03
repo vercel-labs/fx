@@ -129,32 +129,39 @@ export function cleanupWorkDir(dir: string): void {
 }
 
 export function createIsolatedTestHome(): string {
-  return mkdtempSync(join(tmpdir(), TEST_HOME_PREFIX));
+  // Keep test homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  return mkdtempSync(join("/tmp", TEST_HOME_PREFIX));
 }
 
 export function cleanupIsolatedTestHome(home: string): void {
   rmSync(home, { recursive: true, force: true });
 }
 
-function createEvalHome(): string {
-  const home = mkdtempSync(join(tmpdir(), HOME_PREFIX));
-  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(
-    join(home, ".fx", "settings.json"),
-    JSON.stringify({
-      permission_mode: "auto",
-      permission: {
-        bash: "allow",
-        edit: "allow",
-        read: "allow",
-      },
-    }) + "\n",
-    { mode: 0o600 },
-  );
-  return home;
+export function createEvalHome(): string {
+  // Keep eval homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const home = mkdtempSync(join("/tmp", HOME_PREFIX));
+  try {
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({
+        permission_mode: "auto",
+        permission: {
+          bash: "allow",
+          edit: "allow",
+          read: "allow",
+        },
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    return home;
+  } catch (err) {
+    cleanupEvalHome(home);
+    throw err;
+  }
 }
 
-function cleanupEvalHome(home: string): void {
+export function cleanupEvalHome(home: string): void {
   rmSync(home, { recursive: true, force: true });
 }
 
@@ -195,9 +202,10 @@ export async function runEval(
   const { timeoutSec = 300, model = EVAL_MODEL, setup } = opts;
 
   const workDir = opts.cwd ?? createWorkDir();
-  const home = createEvalHome();
+  let home: string | undefined;
 
   try {
+    home = createEvalHome();
     if (setup) {
       await setup(workDir);
     }
@@ -294,7 +302,7 @@ export async function runEval(
       workDir,
     };
   } finally {
-    cleanupEvalHome(home);
+    if (home) cleanupEvalHome(home);
   }
 }
 

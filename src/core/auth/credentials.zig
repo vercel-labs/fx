@@ -977,8 +977,10 @@ fn refreshFxLoginCredentialLocked(
     const started = io_mod.awakeMilliTimestamp();
     var step: FxLoginRefreshStep = .storage;
     return refreshFxLoginCredentialSteps(alloc, transport, mode, started, &step) catch |err| {
-        sign_in_trace.record(.refresh, true, "mode={t} outcome=failed step={t} err={s} ms={d}", .{
+        const cancelled = err == error.Cancelled;
+        sign_in_trace.record(.refresh, !cancelled, "mode={t} outcome={s} step={t} err={s} ms={d}", .{
             mode,
+            if (cancelled) "cancelled" else "failed",
             step,
             @errorName(err),
             io_mod.awakeMilliTimestamp() - started,
@@ -1052,7 +1054,9 @@ pub fn refreshFxSession(
     const started = io_mod.awakeMilliTimestamp();
     var progress: IssuerProgress = .{};
     refreshFxSessionSteps(alloc, transport, mutation, session, &progress) catch |err| {
-        sign_in_trace.record(.issuer, true, "outcome=failed step={t} err={s} ms={d} login_deleted={}", .{
+        const cancelled = err == error.Cancelled;
+        sign_in_trace.record(.issuer, !cancelled, "outcome={s} step={t} err={s} ms={d} login_deleted={}", .{
+            if (cancelled) "cancelled" else "failed",
             progress.step,
             @errorName(err),
             io_mod.awakeMilliTimestamp() - started,
@@ -2033,6 +2037,68 @@ const FuzzRejectedLogin = struct {
     }
 };
 
+/// The reads of `fuzzLoginToken` that draw `token`, a word of `a` and `b`.
+fn loginTokenSeed(comptime token: []const u8) [1 + token.len]@import("fuzz_seed").Read {
+    const fuzz_seed = @import("fuzz_seed");
+    return comptime reads: {
+        var reads: [1 + token.len]fuzz_seed.Read = undefined;
+        reads[0] = .{ .int = token.len };
+        for (token, reads[1..]) |byte, *read| read.* = fuzz_seed.value(bool, byte == 'a');
+        break :reads reads;
+    };
+}
+
+/// An input that `FuzzRejectedLogin.draw` reads as the saved token `saved`, the rejected token drawn by
+/// `rejected` (its kind, then what that kind reads), and an expiry `offset_ms` from now.
+fn rejectedLoginSeed(comptime saved: []const u8, comptime rejected: []const @import("fuzz_seed").Read, comptime expired: bool, comptime offset_ms: i64) []const @import("fuzz_seed").Read {
+    const fuzz_seed = @import("fuzz_seed");
+    return comptime reads: {
+        const all = loginTokenSeed(saved) ++ rejected[0..rejected.len].* ++ [_]fuzz_seed.Read{ fuzz_seed.value(bool, expired), fuzz_seed.ranged(i64, offset_ms) };
+        break :reads &all;
+    };
+}
+
+/// A saved login and its rejected token in each way `FuzzRejectedLogin.draw` can draw them.
+const rejected_login_seeds = seeds: {
+    const fuzz_seed = @import("fuzz_seed");
+    const half_hour_ms = 30 * 60 * 1000;
+    break :seeds [_][]const fuzz_seed.Read{
+        // The saved token itself, not yet expired: the refresh rotates it.
+        rejectedLoginSeed("abab", &.{.{ .int = 0 }}, false, half_hour_ms),
+        // A prefix of it, and one byte longer: the saved login is someone else's newer one, and stays.
+        rejectedLoginSeed("abab", &.{ .{ .int = 1 }, .{ .int = 2 } }, false, half_hour_ms),
+        rejectedLoginSeed("ab", &.{ .{ .int = 2 }, fuzz_seed.value(bool, true) }, false, 2 * 60 * 1000),
+        // Another token while the saved login has expired: it rotates.
+        rejectedLoginSeed("ab", &([_]fuzz_seed.Read{.{ .int = 3 }} ++ loginTokenSeed("bb")), true, -half_hour_ms),
+        // An equal token drawn on its own, with the expiry 59 s away: a second past the refresh deadline.
+        rejectedLoginSeed("a", &([_]fuzz_seed.Read{.{ .int = 3 }} ++ loginTokenSeed("a")), true, 59 * 1000),
+    };
+};
+
+/// `rejected_login_seeds` as inputs of the fx login target, after the empty input.
+fn fxLoginSeeds() [1 + rejected_login_seeds.len][]const u8 {
+    return comptime seeds: {
+        var out: [1 + rejected_login_seeds.len][]const u8 = undefined;
+        out[0] = "";
+        for (rejected_login_seeds, out[1..]) |reads, *seed| seed.* = @import("fuzz_seed").encode(reads);
+        break :seeds out;
+    };
+}
+
+/// `rejected_login_seeds` as inputs of the subscription target, each for Codex and for Grok, after the empty input.
+fn subscriptionSeeds() [1 + 2 * rejected_login_seeds.len][]const u8 {
+    const fuzz_seed = @import("fuzz_seed");
+    return comptime seeds: {
+        var out: [1 + 2 * rejected_login_seeds.len][]const u8 = undefined;
+        out[0] = "";
+        for (rejected_login_seeds, 0..) |reads, i| {
+            out[1 + 2 * i] = fuzz_seed.encode(&([_]fuzz_seed.Read{fuzz_seed.value(bool, true)} ++ reads[0..reads.len].*));
+            out[2 + 2 * i] = fuzz_seed.encode(&([_]fuzz_seed.Read{fuzz_seed.value(bool, false)} ++ reads[0..reads.len].*));
+        }
+        break :seeds out;
+    };
+}
+
 fn fuzzFxLoginReplaceRejected(_: void, smith: *std.testing.Smith) !void {
     var drawn: FuzzRejectedLogin = .{};
     drawn.draw(smith);
@@ -2043,12 +2109,7 @@ fn fuzzFxLoginReplaceRejected(_: void, smith: *std.testing.Smith) !void {
 
 test "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines" {
     try std.testing.fuzz({}, fuzzFxLoginReplaceRejected, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-            "abababababababababababab",
-        }) ++ @import("fuzz_corpus").fx_login_replace_rejected.*),
+        .corpus = &(fxLoginSeeds() ++ @import("fuzz_corpus").fx_login_replace_rejected.*),
     });
 }
 
@@ -2168,12 +2229,7 @@ fn fuzzSubscriptionReplaceRejected(_: void, smith: *std.testing.Smith) !void {
 
 test "a forced Codex or Grok refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines" {
     try std.testing.fuzz({}, fuzzSubscriptionReplaceRejected, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-            "abababababababababababab",
-        }) ++ @import("fuzz_corpus").subscription_replace_rejected.*),
+        .corpus = &(subscriptionSeeds() ++ @import("fuzz_corpus").subscription_replace_rejected.*),
     });
 }
 
@@ -2409,6 +2465,39 @@ test "a cancel before the fx login refresh sends ends resolution without reading
     const after = try fixture.readSaved();
     defer alloc.free(after);
     try std.testing.expectEqualStrings(before, after);
+}
+
+test "a cancel before the fx login issuer sends records outcome=cancelled at both levels, not a failure" {
+    const alloc = std.testing.allocator;
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    var cancel = std.atomic.Value(bool).init(false);
+    var issuer: CancelBeforeFxLoginSend = .{ .cancel = &cancel };
+    var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
+    try std.testing.expectError(error.Cancelled, refreshFxLoginCredential(alloc, cancellable.provider(), null));
+
+    var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
+    const count = sign_in_trace.snapshot(&events);
+    var issuer_events: usize = 0;
+    var refresh_events: usize = 0;
+    for (events[0..count]) |event| {
+        switch (event.kind) {
+            .issuer => {
+                issuer_events += 1;
+                try std.testing.expectEqual(true, std.mem.startsWith(u8, event.detail(), "outcome=cancelled "));
+            },
+            .refresh => {
+                refresh_events += 1;
+                try std.testing.expectEqual(true, std.mem.find(u8, event.detail(), " outcome=cancelled ") != null);
+            },
+            else => continue,
+        }
+        try std.testing.expectEqual(false, event.failed);
+    }
+    try std.testing.expectEqual(@as(usize, 1), issuer_events);
+    try std.testing.expectEqual(@as(usize, 1), refresh_events);
 }
 
 test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolated from gateway" {
