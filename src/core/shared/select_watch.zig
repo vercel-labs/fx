@@ -186,6 +186,9 @@ test "watch reports cancellation and leaves the operation to finish" {
     var select: std.Io.Select(TestEvent) = .init(io, &buffer);
     try select.concurrent(.watch, TestWatch.run, .{ &watch, io, TestCondition{ .flag = &flag } });
     try select.concurrent(.op, eventOperation, .{ io, &done });
+    // The select owns both tasks, which borrow this stack: a test that fails
+    // before the awaits ends them.
+    errdefer select.cancelDiscard();
 
     try std.testing.expectEqual(Outcome.cancelled, try (try select.await()).watch);
     done.set(io);
@@ -208,6 +211,8 @@ test "stop makes a running watch return stopped" {
     var buffer: [1]TestEvent = undefined;
     var select: std.Io.Select(TestEvent) = .init(io, &buffer);
     try select.concurrent(.watch, TestWatch.run, .{ &watch, io, TestCondition{ .flag = &flag } });
+    // The task borrows this stack: a test that fails before the await ends it.
+    errdefer select.cancelDiscard();
     io.sleep(.fromMilliseconds(12), .awake) catch {};
     watch.stop(io);
     try std.testing.expectEqual(Outcome.stopped, try (try select.await()).watch);

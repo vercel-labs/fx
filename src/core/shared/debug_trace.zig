@@ -1677,6 +1677,8 @@ test "a cancel that arrives while a task writes trace lines reaches the task" {
 
     for (0..cancel_rounds) |_| {
         var task = try io.concurrent(logUntilCanceled, .{io});
+        // A test that fails before the cancel leaves nothing logging.
+        errdefer _ = task.cancel(io) catch {};
         try io.sleep(.fromMilliseconds(cancel_after_ms), .awake);
         try std.testing.expectError(error.Canceled, task.cancel(io));
     }
