@@ -1154,7 +1154,7 @@ pub fn Handlers(comptime App: type) type {
         /// each stdout line as a neutral notice, each stderr line as a warning. `/hook` alone lists the hooks.
         fn runHookVerbs(app: *App, rest: []const u8) !void {
             const alloc = app.alloc;
-            var argv = command_lex.tokenize_argv(alloc, std.mem.trim(u8, rest, " \t")) catch |err| switch (err) {
+            var argv = command_lex.tokenize_argv(alloc, rest) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     try app.writeDomainNotice(.{
@@ -1218,10 +1218,10 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            const command = std.mem.trim(u8, rest, " \t");
             // `/mcp` alone opens the menu, and `/mcp VERB` runs the verbs
-            // `fx mcp` has.
-            if (command.len > 0) return app.runMcpVerbs(command);
+            // `fx mcp` has. The router trimmed `rest` and kept a blank after
+            // a `\`, which is part of the last word.
+            if (rest.len > 0) return app.runMcpVerbs(rest);
             closeFooterMenus(app);
             app.openMcpHostMenu();
             app.shell.render_requests.request(.footer);
@@ -1252,7 +1252,7 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            return app.runModVerbs(std.mem.trim(u8, rest, " \t"));
+            return app.runModVerbs(rest);
         }
 
         noinline fn commandHandleSkills(ctx: *anyopaque, rest: []const u8) !void {
