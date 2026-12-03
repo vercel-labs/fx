@@ -126,15 +126,6 @@ fn teamRefusalText(alloc: std.mem.Allocator, team: login_flow.Team) std.mem.Allo
     };
 }
 
-/// The warning for a team fx switched to while AI Gateway did not answer
-/// for it. The caller owns the returned text.
-fn teamUnansweredText(alloc: std.mem.Allocator, team: login_flow.Team, http_status: u16) std.mem.Allocator.Error![]u8 {
-    if (http_status == 0) {
-        return alloc.print("fx could not reach AI Gateway to check {s}. fx switched to it; check your network connection if your next prompt fails.", .{team.name});
-    }
-    return alloc.print("AI Gateway did not answer for {s} (HTTP {d}). fx switched to it and retries on your next prompt.", .{ team.name, http_status });
-}
-
 /// Why a provider switch stopped at the target's model list, and what to do
 /// next. `post_oauth` says a subscription sign-in just finished. The caller
 /// owns the returned text.
@@ -176,15 +167,6 @@ test "a provider switch that stops at the model list says why, with the HTTP sta
         defer alloc.free(body);
         try std.testing.expectEqualStrings(case.want, body);
     }
-}
-
-/// Why fx kept the team and the provider when a team pick must also switch
-/// to AI Gateway and AI Gateway did not answer. The caller owns the text.
-fn teamUnansweredSwitchText(alloc: std.mem.Allocator, team: login_flow.Team, http_status: u16) std.mem.Allocator.Error![]u8 {
-    if (http_status == 0) {
-        return alloc.print("fx could not reach AI Gateway to check {s}, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.", .{team.name});
-    }
-    return alloc.print("AI Gateway did not answer for {s} (HTTP {d}), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.", .{ team.name, http_status });
 }
 
 /// What the person does while a team sign-in waits for the browser.
@@ -2719,14 +2701,14 @@ pub fn Runtime(comptime App: type) type {
             if (activate_gateway) if (validation.accepted.unanswered_status) |status| {
                 cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "team choice kept reason=provider_switch_unanswered http_status={d}", .{status});
-                const refusal = try teamUnansweredSwitchText(app.alloc, team, status);
+                const refusal = try login_flow.teamUnansweredSwitchText(app.alloc, team.name, status);
                 defer app.alloc.free(refusal);
                 app.auth.closePicker(app.alloc);
                 try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = refusal }, true);
                 return false;
             };
             const unanswered_warning = if (validation.accepted.unanswered_status) |status|
-                try teamUnansweredText(app.alloc, team, status)
+                try login_flow.teamUnansweredText(app.alloc, team.name, status)
             else
                 null;
             defer if (unanswered_warning) |text| app.alloc.free(text);

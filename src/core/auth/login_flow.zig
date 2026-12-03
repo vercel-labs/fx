@@ -318,8 +318,9 @@ fn checkTeamsUntil(
     defer checkable.deinit(alloc);
     for (selection.teams.items, 0..) |team, index| {
         if (team.state != .unchecked) {
-            // The list already says why: a team that needs a sign-in.
-            traceTeamCheck(index, team, 0);
+            // The list already says why a team needs a sign-in. A team that
+            // `checkOneTeam` answered has its own record, with its tries.
+            if (team.state == .needs_team_sign_in) traceTeamCheck(index, team, 0);
             continue;
         }
         if (checkable.items.len == team_readiness.max_checked_teams) continue;
@@ -394,6 +395,42 @@ fn checkTeamBatch(
         const team = &selection.teams.items[team_index];
         team.state = jobs[slot].state;
         traceTeamCheck(team_index, team.*, jobs[slot].tries);
+    }
+}
+
+/// The warning when fx switched to a team that AI Gateway did not answer
+/// for. `http_status` 0 means fx could not reach AI Gateway. The team list
+/// and `fx teams` share it. The caller owns the returned text.
+pub fn teamUnansweredText(alloc: Allocator, team_label: []const u8, http_status: u16) Allocator.Error![]u8 {
+    if (http_status == 0) {
+        return alloc.print("fx could not reach AI Gateway to check {s}. fx switched to it; check your network connection if your next prompt fails.", .{team_label});
+    }
+    return alloc.print("AI Gateway did not answer for {s} (HTTP {d}). fx switched to it and retries on your next prompt.", .{ team_label, http_status });
+}
+
+/// Why fx kept the team and the provider when a team pick must also switch
+/// to AI Gateway and AI Gateway did not answer. `http_status` 0 means fx
+/// could not reach AI Gateway. The team list and `fx teams` share it. The
+/// caller owns the returned text.
+pub fn teamUnansweredSwitchText(alloc: Allocator, team_label: []const u8, http_status: u16) Allocator.Error![]u8 {
+    if (http_status == 0) {
+        return alloc.print("fx could not reach AI Gateway to check {s}, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.", .{team_label});
+    }
+    return alloc.print("AI Gateway did not answer for {s} (HTTP {d}), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.", .{ team_label, http_status });
+}
+
+test "a team AI Gateway did not answer for gets the same words with and without an HTTP status" {
+    const alloc = std.testing.allocator;
+    const Case = struct { switched: bool, status: u16, want: []const u8 };
+    for ([_]Case{
+        .{ .switched = true, .status = 0, .want = "fx could not reach AI Gateway to check Labs. fx switched to it; check your network connection if your next prompt fails." },
+        .{ .switched = true, .status = 503, .want = "AI Gateway did not answer for Labs (HTTP 503). fx switched to it and retries on your next prompt." },
+        .{ .switched = false, .status = 0, .want = "fx could not reach AI Gateway to check Labs, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged." },
+        .{ .switched = false, .status = 429, .want = "AI Gateway did not answer for Labs (HTTP 429), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged." },
+    }) |case| {
+        const text = if (case.switched) try teamUnansweredText(alloc, "Labs", case.status) else try teamUnansweredSwitchText(alloc, "Labs", case.status);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(case.want, text);
     }
 }
 
@@ -1223,7 +1260,12 @@ fn completeTeamSignIn(
         // itself, with every try and no list time limit: a team past the
         // list's checks is never saved unchecked.
         if (target_index) |index| try checkOneTeam(alloc, &selection, index, checker, context.cancel_flag);
-        try checkTeams(alloc, &selection, checker, context.cancel_flag);
+        // A login that cannot use its own team is revoked, so its other
+        // teams need no requests.
+        const target_state: ?team_readiness.State = if (target_index) |index| selection.teams.items[index].state else null;
+        if (team_readiness.savesNewLogin(team_readiness.afterTeamSignIn(target_state))) {
+            try checkTeams(alloc, &selection, checker, context.cancel_flag);
+        }
     }
 
     const plan = team_readiness.afterTeamSignIn(if (target_index) |index| selection.teams.items[index].state else null);
@@ -3326,6 +3368,8 @@ const TeamSignInTransport = struct {
 /// Answers each team's model list request by team id.
 const TeamAnswers = struct {
     answers: []const struct { team_id: []const u8, answer: team_readiness.Answer },
+    /// Counts the model list requests the checks send, when set.
+    calls: ?*std.atomic.Value(usize) = null,
 
     fn checker(self: *const TeamAnswers) TeamChecker {
         return .{ .context = @constCast(self), .check_fn = check };
@@ -3333,6 +3377,7 @@ const TeamAnswers = struct {
 
     fn check(raw: ?*anyopaque, _: Allocator, credential: credentials.Credential, _: *std.atomic.Value(bool)) Allocator.Error!team_readiness.Answer {
         const self: *const TeamAnswers = @ptrCast(@alignCast(raw.?));
+        if (self.calls) |calls| _ = calls.fetchAdd(1, .seq_cst);
         for (self.answers) |entry| {
             if (std.mem.eql(u8, entry.team_id, credential.team_id.?)) return entry.answer;
         }
@@ -3361,9 +3406,12 @@ test "a team sign-in checks its own team first, so a team past the list's checks
     for (0..17) |n| try body.writer.print("{{\"id\":\"team_u{d}\",\"slug\":\"u-{d}\",\"name\":\"U {d}\"}},", .{ n, n, n });
     try body.writer.writeAll("{\"id\":\"team_saml\",\"slug\":\"playground\",\"name\":\"Playground\",\"saml\":{\"enforced\":true}}]}");
     var transport: TeamSignInTransport = .{ .teams_body = body.written() };
-    const answers: TeamAnswers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }} };
+    var calls = std.atomic.Value(usize).init(0);
+    const answers: TeamAnswers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }}, .calls = &calls };
     var cancel_flag = std.atomic.Value(bool).init(false);
     const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
     defer TeamSignInContext.deinit(context, alloc);
     var token = try testTokenSet(alloc);
     defer token.deinit(alloc);
@@ -3378,6 +3426,19 @@ test "a team sign-in checks its own team first, so a team past the list's checks
         team_readiness.State{ .refused = .{ .reason = .no_access, .http_status = 403 } },
         completion.vercel.teams.items[17].state,
     );
+    // The revoked login sends no request for the other teams, and /trace
+    // names the target once, with its real tries.
+    try std.testing.expectEqual(@as(usize, 1), calls.load(.seq_cst));
+    var events: [64]sign_in_trace.Event = undefined;
+    const count = sign_in_trace.snapshot(&events);
+    var target_rows: usize = 0;
+    for (events[0..count]) |*event| {
+        if (event.kind == .team_check and std.mem.startsWith(u8, event.detail(), "team=18 ")) {
+            target_rows += 1;
+            try std.testing.expectEqualStrings("team=18 outcome=refused reason=no_access http_status=403 tries=1", event.detail());
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), target_rows);
 }
 
 test "a team check that fails waits for every other check of its batch before it returns" {
