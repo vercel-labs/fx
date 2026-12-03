@@ -1045,12 +1045,18 @@ fn isSingleHeaderLine(pipe_buf: []const u8) bool {
     return pipe_buf.len > 0 and std.mem.findScalar(u8, pipe_buf, '\n') == pipe_buf.len - 1;
 }
 
-/// True when the open line is a table row, which keeps the table preview: a
-/// row that starts with a pipe, or a pipe line that joins a held pipe block.
-/// Any other line ends the pipe block before it renders, as prose that the
-/// open-line rules decide, even right after a table or a line with a `|`.
+/// True when the open line is a table row, which keeps the table preview. With
+/// no held pipe rows, a row that starts with a pipe may be a header. With held
+/// rows, it joins a table only when they already form one, or when they are one
+/// header row and the open line can still be its delimiter row. Any other line
+/// ends as prose with the held rows, as the commit renders it, so the open-line
+/// rules decide it, even when it holds a `|` (`finalizePipeBlock`).
 fn opensTableRow(p: *const MarkdownProcessor) bool {
-    return startsWithPipe(p.line_buf.items) or (p.in_pipe_block and bp.isPipeLine(p.line_buf.items));
+    const line = p.line_buf.items;
+    if (!p.in_pipe_block) return startsWithPipe(line);
+    if (!bp.isPipeLine(line)) return false;
+    if (bp.isValidTable(p.pipe_buf.items)) return true;
+    return isSingleHeaderLine(p.pipe_buf.items) and hasOnlyDelimiterBytes(line);
 }
 
 /// Only a row that starts with a pipe may be a guessed table header. A list
@@ -5059,6 +5065,7 @@ const open_line_documents = [_]PreviewDoc{
     .{ .name = "headings-quote", .source = "# Title here\n\n## Section two\n\n> quoted **line** with `code`\n" },
     .{ .name = "tasks", .source = "- [ ] open task\n- [x] done task\n" },
     .{ .name = "after-pipe-prose", .source = "Use `a | b` for OR.\nThis is **bold text** here.\n10. Ship it now\n" },
+    .{ .name = "consecutive-pipe-prose", .source = "Use `a | b` for OR.\nUse `c | d` and **bold text** here.\nThen `e | f` with *em* and 10. more\n" },
     .{ .name = "quote-ordered", .source = "> 1. first item here\n> 2. second item\n" },
     .{ .name = "literal-bullet", .source = "• first item here\n• second item\n" },
     .{ .name = "footnote-definition", .source = "A claim[^1] here.\n\n[^1]: the body of the note\n" },
@@ -5199,6 +5206,10 @@ const decided_cases = [_]DecidedCase{
     .{ .open = "日本語です`コー", .shows = "日本語です" },
     .{ .open = "Use `a | b` for OR.\nThis is **bo", .shows = "Use `a | b` for OR.\nThis is" },
     .{ .open = "Use `a | b` for OR.\n1", .shows = "Use `a | b` for OR.\n" },
+    .{ .open = "Use `a | b` for OR.\nUse `c | d` and **bo", .shows = "Use `a | b` for OR.\nUse `c | d` and" },
+    .{ .open = "| A | B |\nUse `c | d` and **bo", .shows = "| A | B |\nUse `c | d` and" },
+    .{ .open = "| A | B |\n| 1 **bo", .shows = "| A | B |\n| 1" },
+    .{ .open = "| A | B |\n| x |\nUse `c | d` and **bo", .shows = "| A | B |\n| x |\nUse `c | d` and" },
     .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is **bo", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is" },
     .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\n1", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\n" },
     .{ .open = "> 1. ", .shows = "" },

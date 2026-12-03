@@ -516,7 +516,7 @@ pub fn joinsPrevious(text: []const u8, index: usize) bool {
     return isRegionalIndicator(previous) and isRegionalIndicator(next);
 }
 
-fn isRegionalIndicator(codepoint: u21) bool {
+pub fn isRegionalIndicator(codepoint: u21) bool {
     return codepoint >= 0x1f1e6 and codepoint <= 0x1f1ff;
 }
 
@@ -635,6 +635,34 @@ pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool
 
     while (i < bytes.len and isWordPieceWhitespace(bytes[i])) : (i += 1) {}
     return i;
+}
+
+test "joinsPrevious joins only a code point that forms one shown character with the one before it" {
+    const Case = struct { text: []const u8, index: usize, joins: bool };
+    const cases = [_]Case{
+        .{ .text = "\u{1F468}\u{200D}", .index = 4, .joins = true }, // ZWJ after an emoji
+        .{ .text = "\u{1F468}\u{200D}\u{1F469}", .index = 7, .joins = true }, // emoji after a ZWJ
+        .{ .text = "\u{1F44D}\u{1F3FD}", .index = 4, .joins = true }, // skin tone
+        .{ .text = "e\u{0301}", .index = 1, .joins = true }, // combining acute
+        .{ .text = "\u{304B}\u{3099}", .index = 3, .joins = true }, // kana voiced mark
+        .{ .text = "\u{304B}\u{309A}", .index = 3, .joins = true }, // kana semi-voiced mark
+        .{ .text = "\u{1100}\u{1161}", .index = 3, .joins = true }, // Hangul vowel jamo
+        .{ .text = "\u{1100}\u{D7B0}", .index = 3, .joins = true }, // Hangul extended-B jamo
+        .{ .text = "\u{1F1FA}\u{1F1F8}", .index = 4, .joins = true }, // second flag half
+        .{ .text = "\u{304B}\u{304D}", .index = 3, .joins = false }, // two kana
+        .{ .text = "\u{1F468}a", .index = 4, .joins = false }, // letter after an emoji
+        .{ .text = "\u{1F1FA}a", .index = 4, .joins = false }, // letter after a flag half
+        .{ .text = "\u{200D}", .index = 0, .joins = false }, // nothing before it
+        .{ .text = "ab", .index = 2, .joins = false }, // past the end
+        .{ .text = "\xff\xfea", .index = 2, .joins = false }, // malformed bytes before it
+        .{ .text = "\xe3\x81\u{3099}", .index = 2, .joins = true }, // cut sequence before a voiced mark
+    };
+    for (cases) |case| {
+        std.testing.expectEqual(case.joins, joinsPrevious(case.text, case.index)) catch |err| {
+            std.debug.print("text {f} index {d}\n", .{ std.zig.fmtString(case.text), case.index });
+            return err;
+        };
+    }
 }
 
 test "RGI runtime lookup data stays within the measured size budget" {
