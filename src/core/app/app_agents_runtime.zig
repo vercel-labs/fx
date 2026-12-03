@@ -489,12 +489,17 @@ test "a closed first instance reads no fast mode from the instance on show" {
     var shown: agents.Agent = .{};
     var app: FastModeFakeApp = .{
         .fast_mode = true,
+        .main_screen = .{ .fast_mode = true },
         .screen_owner = &shown,
         .instances = .{ .first_open = false },
     };
 
+    // The closed slot still holds an old mode, but nothing reads or writes it.
     try std.testing.expect(!Runtime(FastModeFakeApp).fastModeOf(&app, &app.main_agent));
     try std.testing.expect(Runtime(FastModeFakeApp).fastModeOf(&app, &shown));
+    Runtime(FastModeFakeApp).setFastModeFor(&app, &app.main_agent, false);
+    try std.testing.expect(app.main_screen.fast_mode);
+    try std.testing.expect(app.fast_mode);
 }
 
 test "the notice for a message dropped while fx waits to restart never says fx restarts" {
