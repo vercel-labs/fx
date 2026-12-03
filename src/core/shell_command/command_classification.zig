@@ -346,8 +346,11 @@ pub fn next_token(input: []const u8, start: usize) ?Token {
 /// as the shell does, or null when one is never closed or the input ends in
 /// a backslash. The word ends at a blank or at an unquoted control operator
 /// (`control_operators`), but not at the `&` or `|` of a redirection such as
-/// `>&2` or `>|out` (`Redirection`). It is also null when a redirection still
-/// waits for its target at a control operator, as in `>;`, `>&;`, or `<(`.
+/// `>&2` or `>|out` (`Redirection`), and not at the blanks after a
+/// redirection that waits for its target: the target is part of the word, so
+/// the word of `CI=a> out rm` is `CI=a> out`. It is also null when a
+/// redirection still waits for its target at a control operator, a comment,
+/// or the end, as in `>;`, `>&;`, `<(`, `> #`, or `> `.
 /// `next_token` splits only on whitespace, so for `CI='x ls' rm` or
 /// `X=$(date +%s) rm` it would stop inside the value, and for `CI=a;rm` it
 /// would run past the `;`.
@@ -527,29 +530,94 @@ fn nextWord(command: []const u8, start: usize) ?struct { start: usize, end: usiz
     return .{ .start = word_start, .end = word_end(command, word_start) orelse return null };
 }
 
-/// Where `nice`'s own arguments, `-n N` or `-N`, end after `start`. They are
-/// read as shell words, so a quoted space stays in one, and a word ends at a
-/// control operator. Null when a word is never closed.
-fn skip_nice_args(command: []const u8, start: usize) ?usize {
-    const first = nextWord(command, start) orelse return null;
-    const text = command[first.start..first.end];
-    if (std.mem.eql(u8, text, "-n")) {
-        if (skip_whitespace(command, first.end) >= command.len) return start;
-        return (nextWord(command, first.end) orelse return null).end;
-    }
-    if (text.len > 1 and text[0] == '-' and is_ascii_digit(text[1])) return first.end;
-    return start;
-}
-
-/// Where `stdbuf`'s own arguments, the words that start with `-`, end after
-/// `start`. Null when a word is never closed.
-fn skip_stdbuf_args(command: []const u8, start: usize) ?usize {
+/// The next argument a program gets after `start`, past the redirections
+/// before it, and where its word starts and ends. A word such as `-o> out` is the
+/// argument `-o` and a redirection, and `> out` and `2>&1` are only
+/// redirections, so the program never gets them. The text is empty at the end
+/// or at a control operator. Null when a word is never closed.
+fn nextArgument(command: []const u8, start: usize) ?struct { text: []const u8, start: usize, end: usize } {
     var cursor = start;
     while (true) {
         const word = nextWord(command, cursor) orelse return null;
-        if (word.start >= command.len or command[word.start] != '-') return cursor;
+        if (word.end == word.start) return .{ .text = "", .start = word.start, .end = word.end };
+        const text = argumentPart(command[word.start..word.end]);
+        if (text.len > 0) return .{ .text = text, .start = word.start, .end = word.end };
         cursor = word.end;
     }
+}
+
+/// The part of a shell word before its first redirection, which is all the
+/// program gets of it: `-o` of `-o> out`, and nothing of `> out`, `&> out`,
+/// or `2>&1`, whose digits name a file descriptor. A `<` or `>` in quotes or
+/// after a `\` is part of the argument.
+fn argumentPart(word: []const u8) []const u8 {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < word.len) : (i += 1) {
+        const ch = word[i];
+        if (quote != 0) {
+            if (ch == quote) {
+                quote = 0;
+            } else if (quote == '"' and ch == '\\') {
+                i += 1;
+            }
+            continue;
+        }
+        switch (ch) {
+            '\\' => i += 1,
+            '\'', '"' => quote = ch,
+            '<', '>' => return if (is_all_digits(word[0..i])) "" else word[0..i],
+            '&' => if (i + 1 < word.len and word[i + 1] == '>') return word[0..i],
+            else => {},
+        }
+    }
+    return word;
+}
+
+fn is_all_digits(text: []const u8) bool {
+    for (text) |ch| {
+        if (!is_ascii_digit(ch)) return false;
+    }
+    return true;
+}
+
+/// Where `nice`'s own arguments, `-n N` or `-N`, end after `start`. They are
+/// read as the arguments nice gets, so a quoted space stays in one, a word
+/// ends at a control operator, and a redirection is none: in
+/// `nice -n > out rm`, `rm` is the value of `-n`. Null when a word is never
+/// closed.
+fn skip_nice_args(command: []const u8, start: usize) ?usize {
+    const first = nextArgument(command, start) orelse return null;
+    if (std.mem.eql(u8, first.text, "-n")) {
+        const value = nextArgument(command, first.end) orelse return null;
+        return if (value.text.len == 0) start else value.end;
+    }
+    if (first.text.len > 1 and first.text[0] == '-' and is_ascii_digit(first.text[1])) return first.end;
+    return start;
+}
+
+/// Where `stdbuf`'s own arguments, the ones that start with `-`, end after
+/// `start`. `-i`, `-o`, and `-e` without a mode of their own take the next
+/// argument as it, so in `stdbuf -o> out rm`, `rm` is the mode. Null when a
+/// word is never closed.
+fn skip_stdbuf_args(command: []const u8, start: usize) ?usize {
+    var cursor = start;
+    while (true) {
+        const option = nextArgument(command, cursor) orelse return null;
+        if (option.text.len == 0) return cursor;
+        // The program starts here, after any redirections before it.
+        if (option.text[0] != '-') return option.start;
+        cursor = option.end;
+        if (stdbufOptionTakesMode(option.text)) cursor = (nextArgument(command, cursor) orelse return null).end;
+    }
+}
+
+/// Whether a `stdbuf` option names no mode itself, so the next argument is it.
+fn stdbufOptionTakesMode(option: []const u8) bool {
+    for ([_][]const u8{ "-i", "-o", "-e", "--input", "--output", "--error" }) |name| {
+        if (std.mem.eql(u8, option, name)) return true;
+    }
+    return false;
 }
 
 fn is_timeout_duration(token: []const u8) bool {
@@ -1095,6 +1163,47 @@ test "<<- is one redirection operator that waits for its here-document word" {
     }
 }
 
+test "nice and stdbuf read the arguments they get, and a redirection is none of them" {
+    // sh, bash, and zsh pass `rm` as the value of `-n` or as the mode of `-o`,
+    // so nice and stdbuf fail and run nothing.
+    for ([_][2][]const u8{
+        .{ "nice -n > out rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n < /dev/null rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n 2> out rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n 5> out rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n 2>& 1 rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n &> out rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n> out rm -rf /tmp/x", "-rf /tmp/x" },
+        // `-rf` is one more option of stdbuf's.
+        .{ "stdbuf -o> out rm -rf /tmp/x", "/tmp/x" },
+        .{ "stdbuf -o > out rm -rf /tmp/x", "/tmp/x" },
+    }) |case| {
+        std.testing.expectEqualStrings(case[1], analysis_command_tail(case[0])) catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+    // Here the program comes after the wrapper's own arguments, and runs.
+    for ([_][]const u8{
+        "nice -n > out 5 rm -rf /tmp/x",
+        "nice -5> out rm -rf /tmp/x",
+        "nice -n 5 rm -rf /tmp/x",
+        "nice -n '5' rm -rf /tmp/x",
+        "stdbuf -o L rm -rf /tmp/x",
+        "stdbuf -oL > out rm -rf /tmp/x",
+        "stdbuf -o > out L rm -rf /tmp/x",
+        "stdbuf --output=L -e 0 rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail(command)) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // A `>` in quotes or after a `\` is an argument, here the value of `-n`.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n '>' rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n \\> rm -rf /tmp/x"));
+}
+
 test "a redirection still waits for its target after blanks" {
     // sh, bash, and zsh reject each of these and run nothing.
     for ([_][]const u8{
@@ -1170,7 +1279,7 @@ const fuzz_fragments = [_][]const u8{
     "10s",  "sudo", "bash", "nohup", "'",    "\"",     "\\",   "\\ ",
     "|",    "&&",   "&",    ";",     ">",    "=",      "-",    "\u{e9}",
     "$(",   ")",    "${",   "}",     "`",    "$'",     "#",    "\r",
-    "\\\n", ">|",   ">&",
+    "\\\n", ">|",   ">&",   "<",     "<<-",  "&>",     "2>",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
