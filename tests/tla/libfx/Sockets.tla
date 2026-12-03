@@ -52,6 +52,30 @@
 \* After PowerOff the host runs no hooks. tests/tla/hooks/HookTurn.tla holds
 \* the rest of the hooks' rules: PermissionDenied, Stop, their caps, a failed
 \* hook, and cancel.
+\*
+\* The terminals socket (Socket.terminals, which fills
+\* release_agent_terminal_lease) gives back the agent's write lease on a
+\* terminal session when a turn ends. The lease part follows one session and
+\* one turn, as the code runs them today:
+\*   src/tools/shell/shell.zig, the shell tool's write
+\*     a write call acquires the agent's write lease (refused while a person
+\*     holds the session), writes under it, and releases it; when the call
+\*     fails, a deferred release tries once more, and that try can fail too
+\*   src/core/terminal/native_session.zig, writeAction
+\*     once the turn is cancelled, each lease step returns Cancelled, the
+\*     deferred release among them
+\*   src/core/agent/runtime/orchestrator.zig, processQueuedPromptLoop
+\*     the turn tracks the session before the write runs, and stops tracking
+\*     it only when the write succeeded; a second write to the same session
+\*     keeps the one entry (finalization.zig track_agent_terminal_lease)
+\*   src/core/agent/runtime/finalization.zig, finish and leaveOpenForResume
+\*     however the turn ends, cancelled or not, it asks the host to release
+\*     every session it still tracks; a release that meets a person's lease
+\*     or no session counts as done (shell.zig LeaseReleaseRun)
+\* Modelling choices: a host that registers the shell tool fills terminals,
+\* and a busy terminal client takes the release within its retries. The lease
+\* part runs only when LeasesOn is TRUE (MCSocketsLease.tla), so the other
+\* configs keep their size; LeaseWrites bounds the writes of the turn.
 EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
@@ -64,7 +88,8 @@ CONSTANTS
 
 Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "sdk_answers_no", "no_unknown_error", "offer_all", "own_effect",
-         "run_after_off", "unoffered_runs", "answer_reused", "post_tool_early"}
+         "run_after_off", "unoffered_runs", "answer_reused", "post_tool_early",
+         "drop_on_failure"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -91,13 +116,23 @@ VARIABLES
     hooksOn,        \* TRUE when the host filled the hooks socket
     hookLog,        \* history: the hooks and socket steps, in the order they ran
     req,            \* "idle", "open" (a model request is out), or "step" (its calls)
-    stepCalls       \* the calls the current model request returned
+    stepCalls,      \* the calls the current model request returned
+    lease,          \* the session's write lease: "none", "agent", or "human"
+    tracked,        \* the turn tracks the session's lease for its end
+    write,          \* the write call: "idle", "tracked", "held", or "written"
+    writes,         \* write calls the turn has made
+    turn            \* "running", "cancelled", or "ended"
 
 hostVars == <<registry, policy, isSdk, providerOn, turnedOn>>
 modelVars == <<seenProviders, callName, nextId, pending, unknownCall>>
 resultVars == <<asked, everAsked, answer, ran, errored, effects>>
 hookVars == <<hooksOn, hookLog, req, stepCalls>>
-vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars>>
+leaseVars == <<lease, tracked, write, writes, turn>>
+vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars>>
+
+\* The lease part runs only when a config overrides these (MCSocketsLease.tla).
+LeasesOn == FALSE
+LeaseWrites == 0
 
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
@@ -154,6 +189,11 @@ TypeOK ==
     /\ hooksOn \in BOOLEAN
     /\ req \in {"idle", "open", "step"}
     /\ stepCalls \subseteq Ids
+    /\ lease \in {"none", "agent", "human"}
+    /\ tracked \in BOOLEAN
+    /\ write \in {"idle", "tracked", "held", "written"}
+    /\ writes \in 0..LeaseWrites
+    /\ turn \in {"running", "cancelled", "ended"}
 
 Init ==
     /\ registry = InitRegistry
@@ -179,24 +219,29 @@ Init ==
     /\ hookLog = <<>>
     /\ req = "idle"
     /\ stepCalls = {}
+    /\ lease = "none"
+    /\ tracked = FALSE
+    /\ write = "idle"
+    /\ writes = 0
+    /\ turn = "running"
 
 HostRegister(t) ==
     /\ t \in Names
     /\ t \notin registry
     /\ registry' = registry \cup {t}
-    /\ UNCHANGED <<policy, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars>>
+    /\ UNCHANGED <<policy, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars>>
 
 HostSetPolicy ==
     /\ policy = "none"
     /\ policy' = "some"
-    /\ UNCHANGED <<registry, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars>>
+    /\ UNCHANGED <<registry, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars>>
 
 HostEnableProviderTool(p) ==
     /\ p \in Providers
     /\ p \notin providerOn
     /\ providerOn' = providerOn \cup {p}
     /\ turnedOn' = turnedOn \cup {p}
-    /\ UNCHANGED <<registry, policy, isSdk, modelVars, resultVars, power, ranAtOff, startSnap, hookVars>>
+    /\ UNCHANGED <<registry, policy, isSdk, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars>>
 
 \* PreModelRequest runs before a model request goes out. A request ends with at
 \* least one call, so nextId bounds the requests.
@@ -206,7 +251,7 @@ PreModelRequest ==
     /\ nextId < MaxCalls
     /\ req' = "open"
     /\ hookLog' = Log(<<Ev("PreModelRequest", 0)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls, leaseVars>>
 
 \* The model sees every tool that is available, and no other. The planted
 \* defect offer_all also offers every provider tool, on or off. With hooks,
@@ -224,7 +269,7 @@ ModelCalls(name) ==
         /\ seenProviders' = seenProviders \cup (IF Bug = "offer_all" THEN Providers ELSE providerOn)
         /\ stepCalls' = IF HooksRun THEN stepCalls \cup {id} ELSE stepCalls
         /\ hookLog' = Log(<<Ev("Call", id)>>)
-    /\ UNCHANGED <<hostVars, asked, everAsked, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req>>
+    /\ UNCHANGED <<hostVars, asked, everAsked, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, leaseVars>>
 
 \* PostModelRequest runs once the request returned, and the step's calls start.
 PostModelRequest ==
@@ -233,7 +278,7 @@ PostModelRequest ==
     /\ stepCalls # {}
     /\ req' = "step"
     /\ hookLog' = Log(<<Ev("PostModelRequest", 0)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls, leaseVars>>
 
 \* PreToolUse runs once for each ready call of the step.
 PreToolUse(c) ==
@@ -243,7 +288,7 @@ PreToolUse(c) ==
     /\ Ready(c)
     /\ ~Logged("PreToolUse", c)
     /\ hookLog' = Log(<<Ev("PreToolUse", c)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars>>
 
 \* When libfx would ask the host about c (decision 4).
 WouldAsk(c) ==
@@ -264,7 +309,7 @@ PermissionRequest(c) ==
     /\ WouldAsk(c)
     /\ ~Logged("PermissionRequest", c)
     /\ hookLog' = Log(<<Ev("PermissionRequest", c)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars>>
 
 \* Decision 4: with no policy, libfx asks the host on every tool call it runs.
 \* A turned-on provider tool is not libfx's to ask about: it runs at the provider.
@@ -275,7 +320,7 @@ AskHost(c) ==
     /\ asked' = asked \cup {c}
     /\ everAsked' = everAsked \cup {c}
     /\ hookLog' = Log(<<Ev("Ask", c)>>)
-    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, stepCalls>>
+    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars>>
 
 \* Decision 24: with no policy, the SDK answers yes. The planted defect
 \* sdk_answers_no lets it answer no.
@@ -285,7 +330,7 @@ HostAnswers(c, a) ==
     /\ (Bug # "sdk_answers_no") => ((isSdk /\ policy = "none") => (a = SdkAnswer))
     /\ asked' = asked \ {c}
     /\ answer' = [answer EXCEPT ![c] = IF (a = Unoffered) /\ (Bug # "unoffered_runs") THEN "cancelled" ELSE a]
-    /\ UNCHANGED <<hostVars, modelVars, everAsked, ran, errored, effects, power, ranAtOff, startSnap, hookVars>>
+    /\ UNCHANGED <<hostVars, modelVars, everAsked, ran, errored, effects, power, ranAtOff, startSnap, hookVars, leaseVars>>
 
 \* A call runs only when the host answered yes, or a policy decides, or today's
 \* auto mode routes it to review, or it is a provider tool the host turned on
@@ -325,7 +370,7 @@ RunTool(c) ==
     /\ ran' = ran \cup {c}
     /\ effects' = effects \cup {[kind |-> KindOf(callName[c]), by |-> CallBy(callName[c])]}
     /\ hookLog' = Log(RanSteps(c))
-    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, errored, power, ranAtOff, startSnap, hooksOn, req, stepCalls>>
+    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, errored, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars>>
 
 \* A call to a name the host did not make available ends with a tool error.
 \* The planted defect no_unknown_error never gives that error. The planted
@@ -339,7 +384,7 @@ ToolError(c) ==
     /\ errored' = errored \cup {c}
     /\ effects' = effects \cup (IF Bug = "own_effect" THEN {[kind |-> "file", by |-> "libfx"]} ELSE {})
     /\ hookLog' = Log(<<Ev("Error", c)>>)
-    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap, hooksOn, req, stepCalls>>
+    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars>>
 
 \* PostToolBatch runs once every call of the step has its outcome, and the
 \* next model request may start.
@@ -350,14 +395,103 @@ PostToolBatch ==
     /\ req' = "idle"
     /\ stepCalls' = {}
     /\ hookLog' = Log(<<Ev("PostToolBatch", 0)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, leaseVars>>
+
+\* The lease part. NotLease is every variable the lease part leaves alone.
+NotLease == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars>>
+
+\* The turn tracks the session before a write call runs; a second write keeps
+\* the one entry.
+WriteTrack ==
+    /\ LeasesOn
+    /\ turn = "running"
+    /\ write = "idle"
+    /\ writes < LeaseWrites
+    /\ tracked' = TRUE
+    /\ write' = "tracked"
+    /\ writes' = writes + 1
+    /\ UNCHANGED <<NotLease, lease, turn>>
+
+\* The write call takes the agent's lease. It already holds it when an earlier
+\* write left it; a person's lease refuses it (WriteFails).
+WriteAcquire ==
+    /\ LeasesOn
+    /\ turn = "running"
+    /\ write = "tracked"
+    /\ lease # "human"
+    /\ lease' = "agent"
+    /\ write' = "held"
+    /\ UNCHANGED <<NotLease, tracked, writes, turn>>
+
+WriteUse ==
+    /\ LeasesOn
+    /\ turn = "running"
+    /\ write = "held"
+    /\ write' = "written"
+    /\ UNCHANGED <<NotLease, lease, tracked, writes, turn>>
+
+\* The write call releases its lease and succeeds, and the turn stops
+\* tracking the session.
+WriteRelease ==
+    /\ LeasesOn
+    /\ turn = "running"
+    /\ write = "written"
+    /\ lease' = "none"
+    /\ write' = "idle"
+    /\ tracked' = FALSE
+    /\ UNCHANGED <<NotLease, writes, turn>>
+
+\* The write call fails: a person holds the session, a step failed, or the
+\* turn was cancelled and the step returned Cancelled. Its deferred release
+\* gives the lease back only when the call took it and the turn still runs,
+\* and even then it can fail (released = FALSE). The turn keeps tracking the
+\* session. The planted defect drop_on_failure stops tracking it anyway.
+WriteFails(released) ==
+    /\ LeasesOn
+    /\ write # "idle"
+    /\ released => (turn = "running" /\ write \in {"held", "written"})
+    /\ lease' = IF released /\ lease = "agent" THEN "none" ELSE lease
+    /\ write' = "idle"
+    /\ tracked' = IF Bug = "drop_on_failure" THEN FALSE ELSE tracked
+    /\ UNCHANGED <<NotLease, writes, turn>>
+
+\* A person takes the session over, and later gives it back.
+PersonTakes ==
+    /\ LeasesOn
+    /\ lease = "none"
+    /\ lease' = "human"
+    /\ UNCHANGED <<NotLease, tracked, write, writes, turn>>
+
+PersonGivesBack ==
+    /\ LeasesOn
+    /\ lease = "human"
+    /\ lease' = "none"
+    /\ UNCHANGED <<NotLease, tracked, write, writes, turn>>
+
+TurnCancel ==
+    /\ LeasesOn
+    /\ turn = "running"
+    /\ turn' = "cancelled"
+    /\ UNCHANGED <<NotLease, lease, tracked, write, writes>>
+
+\* The turn ends once its write call returned, cancelled or not, and asks
+\* the host to release the session it still tracks. A person's lease, or
+\* none, makes the release a no-op that counts as done.
+TurnEnds ==
+    /\ LeasesOn
+    /\ turn \in {"running", "cancelled"}
+    /\ write = "idle"
+    /\ turn' = "ended"
+    /\ lease' = IF tracked /\ lease = "agent" THEN "none" ELSE lease
+    /\ tracked' = FALSE
+    /\ UNCHANGED <<NotLease, write, writes>>
 
 PowerOff ==
     /\ power = "on"
     /\ power' = "off"
     /\ asked' = {}
     /\ ranAtOff' = ran
-    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, everAsked, startSnap, hookVars>>
+    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, everAsked, startSnap, hookVars, leaseVars>>
 
 Next ==
     \/ \E t \in Names : HostRegister(t)
@@ -374,6 +508,15 @@ Next ==
     \/ \E c \in Ids : ToolError(c)
     \/ PostToolBatch
     \/ PowerOff
+    \/ WriteTrack
+    \/ WriteAcquire
+    \/ WriteUse
+    \/ WriteRelease
+    \/ \E released \in BOOLEAN : WriteFails(released)
+    \/ PersonTakes
+    \/ PersonGivesBack
+    \/ TurnCancel
+    \/ TurnEnds
 
 \* ToolError is weakly fair, so an unknown call is eventually answered. With
 \* hooks, the hooks before a step's calls are weakly fair too, so that call's
@@ -460,5 +603,12 @@ HookOrder ==
         /\ e = "PostToolBatch" =>
                \A d \in StepCallsAt(p) :
                    \E j \in (p + 1)..(k - 1) : hookLog[j] \in {Ev("Run", d), Ev("Error", d)}
+
+\* 10. A turn gives back the agent's write lease on a terminal session when
+\* it ends, cancelled or not: a write call that took the lease and did not
+\* release it, because it failed or the turn was cancelled under it, is still
+\* tracked, and the turn's end releases it through the terminals socket.
+\* The planted defect drop_on_failure breaks it and no other rule.
+LeaseGivenBack == (turn = "ended") => (lease # "agent")
 
 ====

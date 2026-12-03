@@ -78,6 +78,14 @@
       "breaks": "A host tool's PostToolUse hook runs before the tool, so it sees no output.",
       "change": "RanSteps logs <<PostToolUse, Run>> in place of <<Run, PostToolUse>> (only when Bug is post_tool_early)",
       "expect": "HookOrder"
+    },
+    {
+      "id": "drop_on_failure",
+      "config": "sockets-mutation-drop-on-failure.cfg",
+      "others": "sockets-mutation-drop-on-failure-others.cfg",
+      "breaks": "The turn stops tracking a terminal session when its write call fails, so a lease the call took and could not give back, as when the turn was cancelled under it, outlives the turn.",
+      "change": "WriteFails sets tracked to FALSE in place of keeping it (only when Bug is drop_on_failure)",
+      "expect": "LeaseGivenBack"
     }
   ]
 }
