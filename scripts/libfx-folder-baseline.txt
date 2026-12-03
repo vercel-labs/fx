@@ -31,9 +31,9 @@ src/libfx/lib.zig -> src/core/hosts/wasm_panic.zig
 src/libfx/lib.zig -> src/core/output/activity_status.zig
 src/libfx/lib.zig -> src/core/output/compaction_activity.zig
 src/libfx/lib.zig -> src/core/output/output_contracts.zig
-src/libfx/lib.zig -> src/core/subagent/agent_adapter.zig
-src/libfx/lib.zig -> src/core/subagent/delivery_test_controls.zig
-src/libfx/lib.zig -> src/core/subagent/tool_host.zig
+src/libfx/lib.zig -> src/host/subagent/agent_adapter.zig
+src/libfx/lib.zig -> src/host/subagent/delivery_test_controls.zig
+src/libfx/lib.zig -> src/host/subagent/tool_host.zig
 src/libfx/lib.zig -> src/core/workspace/context_contract.zig
 src/libfx/lib.zig -> src/gateway/google_gemini.zig
 src/libfx/lib.zig -> src/gateway/openai_codex.zig

@@ -524,11 +524,11 @@ test {
     _ = @import("core/slack/install.zig");
     _ = @import("core/slash_commands/command_router.zig");
     _ = @import("core/slash_commands/command_specs.zig");
-    _ = @import("core/subagent/agent_adapter.zig");
+    _ = @import("host/subagent/agent_adapter.zig");
     _ = @import("core/subagent/approval_registry.zig");
     _ = @import("core/subagent/authority.zig");
     _ = @import("core/subagent/child_state.zig");
-    _ = @import("core/subagent/delivery_test_controls.zig");
+    _ = @import("host/subagent/delivery_test_controls.zig");
     _ = @import("core/subagent/domain.zig");
     _ = @import("core/subagent/end_test_controls.zig");
     _ = @import("core/subagent/execution.zig");
@@ -539,7 +539,7 @@ test {
     _ = @import("core/subagent/refusal.zig");
     _ = @import("core/subagent/reports.zig");
     _ = @import("core/subagent/start_test_controls.zig");
-    _ = @import("core/subagent/tool_host.zig");
+    _ = @import("host/subagent/tool_host.zig");
     _ = @import("core/subagent/tool_provider.zig");
     _ = @import("core/subagent/usage_ledger.zig");
     _ = @import("core/terminal/action_executor.zig");

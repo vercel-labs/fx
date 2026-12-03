@@ -364,7 +364,7 @@ test "the host, the decoder and the provider name no code outside Refusal unless
     var found: usize = 0;
     var bare: std.ArrayList(u8) = .empty;
     defer bare.deinit(std.testing.allocator);
-    for ([_][]const u8{ @embedFile("tool_host.zig"), @embedFile("../../tools/agent/subagent.zig"), @embedFile("../../host/tools/tool_runtime.zig") }) |source| {
+    for ([_][]const u8{ @embedFile("../../host/subagent/tool_host.zig"), @embedFile("../../tools/agent/subagent.zig"), @embedFile("../../host/tools/tool_runtime.zig") }) |source| {
         var rest: []const u8 = source;
         while (std.mem.find(u8, rest, needle)) |at| {
             const start = at + needle.len;

@@ -40,7 +40,7 @@ const mutants: Mutant[] = [
   },
   {
     name: "adapter-no-relay",
-    file: "src/core/subagent/agent_adapter.zig",
+    file: "src/host/subagent/agent_adapter.zig",
     from: "context.config.host.noteChildQuiet(child_id, context.turn.child_name orelse child_id, crossing);",
     to: "if (false) context.config.host.noteChildQuiet(child_id, context.turn.child_name orelse child_id, crossing);",
   },
@@ -52,13 +52,13 @@ const mutants: Mutant[] = [
   },
   {
     name: "closed-not-checked",
-    file: "src/core/subagent/tool_host.zig",
+    file: "src/host/subagent/tool_host.zig",
     from: "if (!self.childOpen(child_id)) return",
     to: "if (false and !self.childOpen(child_id)) return",
   },
   {
     name: "status-no-call",
-    file: "src/core/subagent/tool_host.zig",
+    file: "src/host/subagent/tool_host.zig",
     from: "if (self.isBusyLocked(child.id)) for (calls) |entry| {",
     to: "if (false) for (calls) |entry| {",
   },

@@ -22,9 +22,6 @@ src/core/session/
 
 src/core/subagent/
 # The child's host: it builds the child's socket with fx's tool runtime.
-!src/core/subagent/agent_adapter.zig
-!src/core/subagent/tool_host.zig
-!src/core/subagent/delivery_test_controls.zig
 
 
 

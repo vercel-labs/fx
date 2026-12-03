@@ -2845,7 +2845,7 @@ fn publishSnapshotMetadata(
 /// A running result carries metadata only when its wait ended past the quiet
 /// limit after seeing the command under it: the command and its quiet time, for
 /// the note fx relays to a subagent's parent (`noteChildQuiet` in
-/// `src/core/subagent/tool_host.zig`).
+/// `src/host/subagent/tool_host.zig`).
 fn publishQuietCrossing(
     ctx: tool_dispatch.DispatchContext,
     snapshot: managed_execution.Snapshot,

@@ -3118,7 +3118,7 @@ fn streamingStatusAgent(phrase: []const u8) ?[]const u8 {
 /// What a message's saved result says when it made its subagent, in a
 /// session saved before its host marked that (D101). The result says it only
 /// when other subagents were idle or the user had closed one of that name
-/// (`writeStarted` in src/core/subagent/tool_host.zig).
+/// (`writeStarted` in src/host/subagent/tool_host.zig).
 const new_subagent_result_marker = "starts with no history";
 
 /// Whether a `subagent` call is a message that makes its subagent. An ended
@@ -5879,14 +5879,14 @@ test "a session's row shortens the command its run sent, not the display folded 
         \\python3 - <<'EOF'
         \\s = open("/tmp/followup-unit.sh").read()
         \\old_wait = '''if mode == "old-wait-text":
-        \\    p = "src/core/subagent/tool_host.zig"
+        \\    p = "src/host/subagent/tool_host.zig"
         \\'''
         \\note = '''it's still running'''
         \\print(old_wait in s, note)
         \\EOF
     ;
     // Core folds each line break and the indent after it into one space.
-    const folded = "python3 - <<'EOF' s = open(\"/tmp/followup-unit.sh\").read() old_wait = '''if mode == \"old-wait-text\": p = \"src/core/subagent/tool_host.zig\" ''' note = '''it's still running''' print(old_wait in s, note) EOF";
+    const folded = "python3 - <<'EOF' s = open(\"/tmp/followup-unit.sh\").read() old_wait = '''if mode == \"old-wait-text\": p = \"src/host/subagent/tool_host.zig\" ''' note = '''it's still running''' print(old_wait in s, note) EOF";
     const run_args = try alloc.print("{{\"action\":\"run\",\"command\":{f}}}", .{std.json.fmt(command, .{})});
     defer alloc.free(run_args);
     var run = storyCommandDetail(1, run_args, 0, null);

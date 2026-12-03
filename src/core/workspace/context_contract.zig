@@ -391,7 +391,7 @@ pub const TransientContextInput = struct {
     permission_mode: types.PermissionMode,
     model: []const u8 = "",
     /// The agent's subagents as one runtime note, written by its subagent
-    /// host (`Runtime.teamNote` in src/core/subagent/tool_host.zig); null
+    /// host (`Runtime.teamNote` in src/host/subagent/tool_host.zig); null
     /// when it has none.
     subagents: ?[]const u8 = null,
 };
