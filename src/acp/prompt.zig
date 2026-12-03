@@ -60,6 +60,7 @@ const file_mutation = @import("../core/tooling/file_mutation.zig");
 const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
 const catalog_state = @import("../core/mcp/catalog_state.zig");
 const mcp_elicitation = @import("../core/mcp/elicitation.zig");
+const request_recovery_rules = @import("../core/recovery/recovery.zig");
 const mrtr = @import("../core/mcp/mrtr.zig");
 const mcp_tools = @import("../core/mcp/features/tools.zig");
 const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
@@ -231,6 +232,21 @@ fn noInterruptedTurn() TerminalOutcome {
     return .{ .rpc_error = .{
         .code = ErrorCode.invalid_params,
         .message = "No interrupted turn to resume",
+    } };
+}
+
+/// A resumed request asks the person `need` before it goes out again, and no
+/// client of the session can answer (`src/protocol/spec/sh-fx.md`,
+/// `sh.fx/continueRecovery`). The turn and its record stay as they are, so a
+/// later continueRecovery from a client that takes questions asks again.
+fn resumeQuestionUnanswered(need: request_recovery_rules.Status.Need) TerminalOutcome {
+    const resume_hint = ". Resume it from a client that takes questions (elicitation.form), or send a new prompt.";
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_params,
+        .message = switch (need) {
+            .stale => comptime request_recovery_rules.resumeQuestionText(.stale).? ++ resume_hint,
+            else => comptime request_recovery_rules.resumeQuestionText(.crash_loop).? ++ resume_hint,
+        },
     } };
 }
 
@@ -1508,6 +1524,11 @@ pub fn handlePromptWithInputId(
         // A native session continues the turn its log left open, as the same turn.
         const v2 = session.v2.?;
         const found = (try v2.interruptedRequest()) orelse return noInterruptedTurn();
+        // A resume that asks first needs a client that can answer; without one,
+        // nothing changes (`answerResumeQuestion` in the agent loop).
+        if (request_recovery_rules.resumeQuestion(.{ .resume_from = found.record })) |need| {
+            if (request_recovery_rules.resumeQuestionText(need) != null and !clientTakesQuestions(host, session)) return resumeQuestionUnanswered(need);
+        }
         if (prompt_input.rerun_call_ids.len > 0) {
             // A native log has no journal to answer a rerun from, so the ids are dropped.
             debug_trace.logf("session", "event=acp_resume_rerun_ignored count={d} reason=native_log_has_no_journal", .{prompt_input.rerun_call_ids.len});
@@ -1718,6 +1739,11 @@ pub fn handlePromptWithInputId(
         }
         if (err == error.NonInteractivePermissionRequired) {
             ctx.applyRefusalStopReason();
+        } else if (err == error.ResumeQuestionUnanswered) {
+            // fx closed the request with its question, and the turn stays open
+            // in the log, so it is not dropped. Closing the session ends it as
+            // closed, and a later continueRecovery asks again.
+            return resumeQuestionUnanswered(.crash_loop);
         } else if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) {
             // A cancel that arrived while a journal barrier was pending ends
             // the turn as interrupted, as a cancel anywhere else does.
@@ -2656,6 +2682,103 @@ fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@im
     return session.session_rt.cacheWarmer();
 }
 
+/// Whether the session's main client takes fx's form questions, which the
+/// runner's copy question and a resumed request's question use
+/// (`AcpElicitationResponderContext.responder`).
+fn clientTakesQuestions(host: *server.Host, session: *server.ActiveSessionState) bool {
+    if (!host.cfg.allowsAcpMcp()) return false;
+    const main_record = server.holdMain(session);
+    defer main_record.drop();
+    return main_record.client_elicitation.supports(.form);
+}
+
+const resume_question_key = "resume";
+const resume_retry_choice = "Retry";
+const resume_cancel_choice = "Cancel";
+
+/// `AgentRuntimeDeps.ask_resume_retry`: asks the client a resumed request's
+/// question as the runner asks its copy question
+/// (`src/core/runner/setup_host.zig` prompt): one choice, Retry or Cancel,
+/// through `elicitation/create`. A `session/cancel` while it waits cancels;
+/// a client that cannot answer, or leaves (even when fx then stops the turn
+/// for the disconnect), leaves it unanswered.
+fn askResumeRetry(raw_ctx: *anyopaque, question: []const u8) !agent_runtime.ResumeRetryChoice {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var responder_context: AcpElicitationResponderContext = .{
+        .acp = ctx,
+        .tool_call_id = "",
+        .operation_cancel_flag = &ctx.session.cancel_flag,
+    };
+    defer responder_context.deinit();
+    const responder = responder_context.responder() orelse return .unanswered;
+    if (!responder.capabilities.form) return .unanswered;
+    const requests = .{ .@"resume" = .{
+        .method = "elicitation/create",
+        .params = .{
+            .message = question,
+            .requestedSchema = .{
+                .type = "object",
+                .required = &[_][]const u8{"choice"},
+                .properties = .{ .choice = .{
+                    .type = "string",
+                    .@"enum" = &[_][]const u8{ resume_retry_choice, resume_cancel_choice },
+                } },
+            },
+        },
+    } };
+    const input = try std.json.Stringify.valueAlloc(arena, requests, .{});
+    const origin: tool_mcp_runtime.InputOrigin = .{
+        .wire = .modern_mcp,
+        .kind = .host,
+        .server_name = "",
+        .operation = .{ .tools_call = "" },
+        .connection_generation = 0,
+        .client_generation = 0,
+        .catalog_generation = 0,
+        .request_generation = 0,
+        .auth_generation = 0,
+        // As the TUI's question, it waits until the person answers or cancels.
+        .deadline_ms = std.math.maxInt(i64),
+        .lifecycle_cancel_flag = &ctx.session.cancel_flag,
+    };
+    const answer = responder.callback(responder.context, arena, origin, .{ .input_requests_json = input }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A stop with a client left is the person's: `session/cancel`. One after the last
+        // client's input ended is fx's own stop on disconnect, and nobody answered.
+        error.Cancelled => return if (server.noClientCanAnswer(ctx.session)) .unanswered else .cancel,
+        else => {
+            debug_trace.logf("recovery", "resume question unanswered err={s}", .{@errorName(err)});
+            return .unanswered;
+        },
+    };
+    const choice = try resumeRetryChoiceOf(arena, answer);
+    // The prompt then ends as a cancel does: `finalizeTurn` leaves a cancelled turn's reason as it is.
+    if (choice == .cancel) ctx.stop_reason = .cancelled;
+    return choice;
+}
+
+/// Retry only for an accepted form whose choice is Retry; any other answer
+/// cancels, as Esc does in the TUI.
+fn resumeRetryChoiceOf(arena: Allocator, answer: []const u8) !agent_runtime.ResumeRetryChoice {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, answer, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .cancel,
+    };
+    if (root != .object) return .cancel;
+    const reply = root.object.get(resume_question_key) orelse return .cancel;
+    if (reply != .object) return .cancel;
+    const action = reply.object.get("action") orelse return .cancel;
+    if (action != .string or !std.mem.eql(u8, action.string, "accept")) return .cancel;
+    const content = reply.object.get("content") orelse return .cancel;
+    if (content != .object) return .cancel;
+    const choice = content.object.get("choice") orelse return .cancel;
+    if (choice != .string or !std.mem.eql(u8, choice.string, resume_retry_choice)) return .cancel;
+    return .retry;
+}
+
 /// The session's permission mode now. `selectSessionMode` writes it under
 /// `subagent_authority_mutex`, so this read takes that lock too and holds nothing else.
 /// `tests/tla/acp/AcpPermissionModes.tla` ActionUsesModeInForce pins the rule.
@@ -2717,7 +2840,7 @@ fn acpSocketConfig(ctx: *AcpContext) libfx.socket.SocketConfig {
 fn acpSocketStore(session: *server.ActiveSessionState) libfx.socket.Store {
     if (session.v2 != null) return .{ .session_log = .{
         .append_turn_piece = appendTurnPiece,
-        .save_recovery_record = null,
+        .save_recovery_record = saveRecoveryRecord,
         .record_usage = recordUsage,
         .save_prompt_images = savePromptImages,
         .host_ends_failed_turns = true,
@@ -2732,6 +2855,7 @@ fn acpSocketOptions(ctx: *AcpContext) libfx.socket.HostOptions {
         .store = acpSocketStore(session),
         .live_root_mode = acpSnapshotRootPermissionMode,
         .catalog_failure = modelCatalogFailure,
+        .person = .{ .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null },
         .route_recovery_status = saveRouteRecoveryStatus,
         .steering = .{
             // The web core's host keeps its steering queue, so the core asks it
@@ -3806,9 +3930,21 @@ fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !v
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     const v2 = session.v2 orelse return;
-    v2.appendProgressWithRecord(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, .keep) catch |err| {
+    v2.appendProgressWithRecord(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, progress.recovery_record) catch |err| {
         debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s} deferred=commit", .{ v2.id(), @errorName(err) });
     };
+}
+
+/// `AgentRuntimeDeps.save_recovery_record` on v2: writes or clears the
+/// recovery module's record on the open turn, so a request that a crash
+/// stopped resumes where it was (`tests/tla/recovery/Resume.tla`).
+fn saveRecoveryRecord(raw_ctx: *anyopaque, record: types.RecoveryRecordWrite) !bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const session = ctx.session;
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    const v2 = session.v2 orelse return false;
+    return v2.saveRecovery(record);
 }
 
 /// `AgentRuntimeDeps.record_usage` on v2: each reply's usage reaches the
@@ -4872,10 +5008,13 @@ fn requestAcpElicitation(
     const params = try mcp_elicitation.projectToAcpCreateParams(
         alloc,
         input_request,
-        .{ .session = .{
-            .session_id = responder.acp.session_id,
-            .tool_call_id = responder.tool_call_id,
-        } },
+        .{
+            .session = .{
+                .session_id = responder.acp.session_id,
+                // A host question fx asks between tool calls belongs to none.
+                .tool_call_id = if (responder.tool_call_id.len == 0) null else responder.tool_call_id,
+            },
+        },
         url_id,
         display_message,
         .{},
@@ -7850,6 +7989,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
+        .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
@@ -7865,6 +8005,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
         // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
         .session_log_turns = false,
+        .save_recovery_record = if (session.v2 != null) saveRecoveryRecord else null,
         .record_usage = if (session.v2 != null) recordUsage else null,
         .cache_warmer = acpCacheWarmer(ctx.host, session),
         .save_prompt_images = if (session.v2 != null) savePromptImages else null,
