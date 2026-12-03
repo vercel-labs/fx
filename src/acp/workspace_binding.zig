@@ -114,9 +114,11 @@ fn requestedCwd(alloc: Allocator, params_raw: ?[]const u8) PrepareError!?[]u8 {
 }
 
 /// The merged settings for the new root: the profile, its entry for the root,
-/// and the root's `.fx.json`.
+/// and the root's `.fx.json`. A profile entry that does not parse fails the
+/// session, as `fx acp`, `fx ask`, and the TUI started in that root fail; a
+/// `.fx.json` that does not parse is left out, as on those surfaces.
 fn loadSettings(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!config_runtime.DetailedSettings {
-    return (if (state.host.cfg.home_override) |home|
+    var detailed = (if (state.host.cfg.home_override) |home|
         config_runtime.loadMergedSettingsDetailedFromHome(alloc, home, root)
     else
         config_runtime.loadMergedSettingsDetailed(alloc, root)) catch |err| switch (err) {
@@ -126,6 +128,12 @@ fn loadSettings(state: *const server.ServerState, alloc: Allocator, root: []cons
             return error.WorkspaceSettingsUnavailable;
         },
     };
+    if (state.host.cfg.auth_mode == .local and startup_state.profileUnreadable(detailed.diagnostics)) {
+        detailed.deinit(alloc);
+        debug_trace.logf("acp", "session workspace settings unavailable: the profile entry for the folder does not parse", .{});
+        return error.WorkspaceSettingsUnavailable;
+    }
+    return detailed;
 }
 
 /// Saved directories come from the profile entry for the new root; command
