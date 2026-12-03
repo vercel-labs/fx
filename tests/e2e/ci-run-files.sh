@@ -28,7 +28,7 @@ build_retry_filter() {
     const maxRetries = Number(process.argv[2]);
     const text = fs.readFileSync(process.argv[1], "utf8");
     const ansi = /\x1b\[[0-9;]*[A-Za-z]/g;
-    const failLine = /^\(fail\)\s+(.+?)\s+\[\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\]$/;
+    const failLine = /^(?:\(fail\)|✗) (.+) \[\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\]$/;
     const ranLine = /^Ran\s+\d+\s+tests?\s+across\s+1\s+file\./;
     const failSummaryLine = /^\s*(\d+)\s+fail$/;
     const errorSummaryLine = /^\s*([1-9]\d*)\s+errors?$/;
@@ -40,12 +40,12 @@ build_retry_filter() {
 
     for (const raw of text.split(/\r?\n/)) {
       const line = raw.replace(ansi, "");
-      const trimmed = line.trim();
-      const fm = trimmed.match(failLine);
+      const fm = line.match(failLine);
       if (fm) {
         names.push(fm[1]);
         continue;
       }
+      const trimmed = line.trim();
       if (ranLine.test(trimmed)) {
         sawRanSummary = true;
         continue;

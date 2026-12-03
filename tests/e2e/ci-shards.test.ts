@@ -634,4 +634,55 @@ for (let i = 1; i <= 21; i += 1) {
       expect(runs).toEqual(["sentinel", "sentinel"]);
     });
   });
+
+  test("preserves leading/trailing whitespace and parses FORCE_COLOR output", () => {
+    withFixtureDir((dir) => {
+      const logPath = join(dir, "runs.log");
+      const markerA = join(dir, "ws-a");
+      const markerB = join(dir, "ws-b");
+      const scriptPath = join(dir, "ci-run-files.sh");
+      writeFileSync(
+        join(dir, "ws.test.ts"),
+        `import { describe, test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const markerA = ${JSON.stringify(markerA)};
+const markerB = ${JSON.stringify(markerB)};
+test("passing sibling", () => {
+  appendFileSync(log, "sibling\\n");
+  expect(1).toBe(1);
+});
+test("  padded name\\t", () => {
+  appendFileSync(log, "padded\\n");
+  if (!existsSync(markerA)) {
+    writeFileSync(markerA, "1");
+    expect(1).toBe(2);
+  }
+});
+describe(" outer ", () => {
+  test("inner ", () => {
+    appendFileSync(log, "nested-ws\\n");
+    if (!existsSync(markerB)) {
+      writeFileSync(markerB, "1");
+      expect(1).toBe(2);
+    }
+  });
+});
+`,
+      );
+
+      const res = Bun.spawnSync(["bash", scriptPath, "ws.test.ts"], {
+        cwd: dir,
+        env: { ...process.env, RUNNER_TEMP: join(dir, "tmp"), FX_SOUND: "0", FORCE_COLOR: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain("Retrying 2 failed E2E test(s) after resetting tmux: ws.test.ts");
+      expect(out).toContain("::warning title=E2E passed only on retry::ws.test.ts");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs).toEqual(["sibling", "padded", "nested-ws", "padded", "nested-ws"]);
+    });
+  });
 });
