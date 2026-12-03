@@ -1125,6 +1125,9 @@ fn endBeforeFirstStep(
             finish_trace.finish("interrupted");
         },
         .crash_loop => {
+            // The notice starts on its own line after the text, as steering
+            // that joins after it does.
+            if (earlier_run.text().len > 0) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
             try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
             try runtime_interruption.persistFailedTurnOnce(
                 deps,

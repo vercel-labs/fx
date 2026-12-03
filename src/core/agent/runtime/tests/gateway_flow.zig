@@ -6038,6 +6038,12 @@ test "a resumed turn at the crash-loop guard takes no step, whatever waits, and 
         try std.testing.expect(hooks.texts_at_steering_take == null);
         try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
         try std.testing.expectEqualStrings(recovery.crash_loop_notice, hooks.system_notices.items[0]);
+        // A client without notices reads the notice as the next text, so the
+        // turn ends the shown text's line first.
+        const texts = hooks.texts.items;
+        try std.testing.expect(texts.len >= 2);
+        try std.testing.expect(std.mem.indexOf(u8, texts[texts.len - 2], "EARLIER_RUN_TEXT") != null);
+        try std.testing.expectEqualStrings("\n", texts[texts.len - 1]);
         const saved = hooks.history_turns.items[hooks.history_turns.items.len - 1];
         try std.testing.expect(saved == .interrupted);
         try std.testing.expectEqualStrings("EARLIER_RUN_TEXT", saved.interrupted.assistant orelse "");
