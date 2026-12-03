@@ -647,13 +647,42 @@ describe("parts of a split E2E file", () => {
     expect(broken.seen).toEqual(["1/2", "2/2", "2/2", null]);
   }, 60_000);
 
-  test("ci-run-files.sh refuses a malformed part before it runs any file", () => {
-    for (const unit of ["probe.test.ts#", "probe.test.ts#2", "probe.test.ts#a/b", "probe.test.ts#0/2", "probe.test.ts#1/2/3", "#1/2"]) {
+  // ci-run-files.sh refuses a part before any file runs exactly when
+  // e2e-part.ts would refuse it, so no file runs ahead of a part that cannot.
+  test("ci-run-files.sh refuses, before it runs any file, each part that parsePart refuses, and runs each part it takes", () => {
+    const max = Number.MAX_SAFE_INTEGER;
+    const parts = [
+      "1/1", "2/2", "1/3", `${max}/${max}`,
+      "", "2", "a/b", "0/2", "1/0", "1/2/3", "01/2", "3/2",
+      // 9007199254740992 is past the largest safe integer, and 20 digits are
+      // past what bash's 64-bit arithmetic holds: it reads
+      // 18446744073709551617, 2^64 + 1, as 1.
+      "9007199254740992/9007199254740992", "1/9007199254740992",
+      "1/99999999999999999999", "99999999999999999999/99999999999999999999", "1/18446744073709551617",
+    ];
+    const takes = (part: string) => {
+      if (part === "") return false;
+      try {
+        parsePart(part);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (const part of parts) {
+      const unit = `probe.test.ts#${part}`;
       const run = runFiles(["probe.test.ts", unit], {});
-      expect({ unit, exitCode: run.exitCode, seen: run.seen }).toEqual({ unit, exitCode: 2, seen: [] });
-      expect(run.stderr).toContain(`<test-file>#<part>/<parts>, such as 1/2: ${unit}`);
+      if (takes(part)) {
+        expect({ unit, exitCode: run.exitCode, seen: run.seen }).toEqual({ unit, exitCode: 0, seen: [null, part] });
+      } else {
+        expect({ unit, exitCode: run.exitCode, seen: run.seen }).toEqual({ unit, exitCode: 2, seen: [] });
+        expect(run.stderr).toContain(`<test-file>#<part>/<parts>, such as 1/2: ${unit}`);
+      }
     }
-  }, 60_000);
+    const noFile = runFiles(["probe.test.ts", "#1/2"], {});
+    expect({ exitCode: noFile.exitCode, seen: noFile.seen }).toEqual({ exitCode: 2, seen: [] });
+    expect(noFile.stderr).toContain("<test-file>#<part>/<parts>, such as 1/2: #1/2");
+  }, 120_000);
 });
 
 // TmuxSession removes the names in DEFAULT_UNSET_ENV_KEYS itself, and it
