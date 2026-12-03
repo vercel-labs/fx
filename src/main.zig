@@ -5312,8 +5312,9 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // stops the hook groups and ends fx by the signal (`tests/tla/recovery/HeadlessClose.tla`).
     var close_signals = closer.installAll(hooks_host.exitBySignal);
     defer close_signals.restore();
-    // A server that ends while fx closes waits for the closer to end fx by its signal.
-    defer closer.holdWhileClosing();
+    // Before the signals go back: a server that ends after fx took a close signal, even before the
+    // save, waits for the closer to end fx by that signal (`closer.claimExit`).
+    defer closer.claimExit();
     return acp_server.run(alloc, cfg);
 }
 

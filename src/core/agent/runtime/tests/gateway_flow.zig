@@ -12632,11 +12632,15 @@ const ClosingPrompt = struct {
     gateway: *FakeGateway,
     hooks: *FakeAgentRuntimeDeps,
     fixture: PromptFixture = .{},
+    /// Signs in with fx login, whose refused token a refresh replaces.
+    fx_login: bool = false,
     done: std.atomic.Value(bool) = .init(false),
     failure: ?anyerror = null,
 
     fn run(self: *ClosingPrompt) void {
-        runFakePrompt(self.gateway, self.hooks, self.fixture.config(), self.fixture.job()) catch |err| {
+        var job = self.fixture.job();
+        if (self.fx_login) job.credential_source = .fx_login;
+        runFakePrompt(self.gateway, self.hooks, self.fixture.config(), job) catch |err| {
             self.failure = err;
         };
         self.done.store(true, .seq_cst);
@@ -12739,6 +12743,46 @@ test "a closed window holds the turn before a tool its reply asks for" {
     // NoStepAfterClose: the reply arrived after the close, and its tool
     // never started.
     try std.testing.expectEqual(@as(usize, 0), started);
+    try std.testing.expectEqual(@as(usize, 1), requests);
+    try std.testing.expectEqual(@as(?anyerror, null), prompt.failure);
+}
+
+test "a closed window holds the request a refreshed sign-in sends again, which never reaches the provider" {
+    defer RequestRecovery.resetClosingForTest();
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"expired\"}}" },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    // The window closes while the first request is on the wire, before the
+    // gateway refuses its login.
+    const CloseOnFirstRequest = struct {
+        var requests: usize = 0;
+        fn observe(_: agent_stream_provider.ModelRequest) !void {
+            requests += 1;
+            if (requests == 1) _ = RequestRecovery.closeActive();
+        }
+    };
+    CloseOnFirstRequest.requests = 0;
+    gateway.observe_request = CloseOnFirstRequest.observe;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_recovery_record = true;
+    // Another fx process stored a new token, so the request is sent again
+    // with it.
+    hooks.credential_refresh_tokens = &.{ "read-before-401", "stored-by-other-fx", "must-not-use" };
+    var prompt = ClosingPrompt{ .gateway = &gateway, .hooks = &hooks, .fx_login = true };
+    const thread = try std.Thread.spawn(.{}, ClosingPrompt.run, .{&prompt});
+    prompt.waitHeldOrDone();
+    const requests = gateway.request_bodies.items.len;
+    RequestRecovery.resetClosingForTest();
+    thread.join();
+
+    // NoStepAfterClose: the refreshed sign-in's second send never reached
+    // the provider.
     try std.testing.expectEqual(@as(usize, 1), requests);
     try std.testing.expectEqual(@as(?anyerror, null), prompt.failure);
 }

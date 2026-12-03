@@ -10,7 +10,9 @@
 //   open with its record marked clean (NoFalseCrash), and a prompt with
 //   `continueRecovery` sends the request again (CloseResumes);
 // - SIGKILL leaves the record of the send on the wire, so the next launch
-//   counts the death (KillCounts).
+//   counts the death (KillCounts);
+// - an end of input while a SIGTERM close still runs waits, and the closer
+//   ends fx by SIGTERM, with one close (OneEnd).
 //
 //   bun test ./tests/tla/drivers/acp_eof/headless_close.test.ts
 //
@@ -190,6 +192,19 @@ async function promptAndEnd(run: Run, how: How) {
   return { end, sessionId, log, stderr: acp.stderr() };
 }
 
+// Resolves once `ready()` is true. The product writes the files this waits
+// for and gives no other sign, so it looks again every 10 ms.
+function waitFor(ready: () => boolean): Promise<void> {
+  return new Promise((resolve) => {
+    const look = () => (ready() ? resolve() : setTimeout(look, 10));
+    look();
+  });
+}
+
+function readText(path: string): string {
+  return existsSync(path) ? readFileSync(path, "utf8") : "";
+}
+
 // The next launch continues the stopped turn, and its request goes out again.
 async function continueSendsAgain(run: Run, sessionId: string) {
   const acp = startAcp(run.workspace, run.env);
@@ -252,3 +267,49 @@ test("a killed fx acp leaves the record of its send, so the next launch counts t
     rmSync(run.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 2);
+
+test("an end of input while a SIGTERM close still runs waits, and fx ends by SIGTERM with one close", async () => {
+  const run = await startRun("term-then-eof");
+  // The closer holds after its save until the release file exists.
+  const held = join(run.root, "closer-held");
+  const release = join(run.root, "closer-release");
+  const trace = join(run.root, "trace.log");
+  run.env.FX_TEST_CLOSER_FINISH_HELD = held;
+  run.env.FX_TEST_CLOSER_FINISH_RELEASE = release;
+  run.env.FX_TRACE_LOG = trace;
+  try {
+    const acp = startAcp(run.workspace, run.env);
+    acp.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+    await within(acp.response(1), "initialize");
+    acp.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: run.workspace, mcpServers: [] } });
+    const created = await within(acp.response(2), "session/new");
+    const sessionId: string = created.result.sessionId;
+    acp.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: run.prompt }] } });
+    await within(run.held, "the prompt's held request");
+    acp.proc.kill("SIGTERM");
+    await within(waitFor(() => existsSync(held)), "the closer to hold after its save");
+    acp.proc.stdin!.end();
+    // The end of input either waits on the closer's claim or ends fx itself.
+    const endedFirst = await within(
+      Promise.race([waitFor(() => readText(trace).includes("event=close_claim_held")).then(() => null), acp.exited]),
+      "the end of input to wait, or fx to end",
+    );
+    expect({ rule: "OneEnd", endedBeforeTheCloser: endedFirst }).toEqual({ rule: "OneEnd", endedBeforeTheCloser: null });
+    writeFileSync(release, "");
+    const end = await within(acp.exited, "fx acp to end once the closer goes on");
+    expect({ rule: "OneEnd", end }).toEqual({ rule: "OneEnd", end: { code: null, signal: "SIGTERM" } });
+    const lines = readText(trace);
+    expect(lines.match(/event=closing signal=/g)?.length ?? 0).toBe(1);
+    expect(lines).not.toContain("cause=end_of_input");
+    expect(acp.stderr()).not.toContain("panic");
+    const log = readFileSync(join((await targetModule("saved-sessions.ts")).sessionDir(run.home, sessionId), "log.jsonl"), "utf8");
+    expect({ rule: "CloseResumes", end: turnEnd(log) }).toEqual({ rule: "CloseResumes", end: null });
+    expect({ rule: "NoFalseCrash", record: newestRecord(log) }).toEqual({
+      rule: "NoFalseCrash",
+      record: { phase: 1, clean: true, deaths: 0 },
+    });
+  } finally {
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
