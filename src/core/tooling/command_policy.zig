@@ -982,6 +982,27 @@ test "command notes skip a command after a redirection that a comment, the end, 
     }
 }
 
+test "command notes read the word after a redirection and its blanks as the target" {
+    // sh, bash, and zsh run no command for these: the redirection has no target,
+    // or, in the last one, `rm` is the target and `-rf` is the program.
+    for ([_][]const u8{
+        "CI=a> #note\nrm -rf /tmp/x",
+        "CI=a>& #note\nrm -rf /tmp/x",
+        "CI=a<<- #note\nrm -rf /tmp/x",
+        "CI=a<<- ; rm -rf /tmp/x",
+        "CI=a<<- \nrm -rf /tmp/x",
+        "CI=a> ; rm -rf /tmp/x",
+        "CI=a> \nrm -rf /tmp/x",
+        "CI=a> rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+    }
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=a> out rm -rf /tmp/x").?);
+    for ([_][]const u8{ "CI=a> #note\ngrep foo", "CI=a> \ngrep foo", "CI=a<<- \ngrep foo", "CI=a> grep foo", "diff a b > ; grep foo", "grep foo > " }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+}
+
 test "command risk note sees a removal after a skipped word with a substitution" {
     for ([_][]const u8{
         "CI=$(echo a); rm -rf /tmp/x",

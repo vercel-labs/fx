@@ -69,6 +69,9 @@ const Redirection = enum {
             // `<<-` strips leading tabs from its here-document, so the `-` is
             // part of the operator and the word after it is the delimiter.
             '-' => if (self == .lt_lt) .operator else .none,
+            // A blank ends the operator, as in `> >out`, which joins nothing,
+            // and the operator still waits for its target word after it.
+            ' ', '\t' => if (self == .none) .none else .operator,
             else => .none,
         };
     }
@@ -391,7 +394,9 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
                 if (ch == '\n') return if (redirection == .none) i else null;
                 // A `#` there starts a comment, as in `>#note`, so the target is missing too.
                 if (ch == '#' and redirection != .none) return null;
-                if (is_whitespace(ch)) return i;
+                // Blanks between a redirection and its target, as in
+                // `CI=a> out rm`, stay in the word, so `rm` is the program.
+                if (is_whitespace(ch) and redirection == .none) return i;
                 if (std.mem.findScalar(u8, control_operators, ch) != null) {
                     joined = redirection.joins(input, i);
                     if (!joined) return if (redirection == .none) i else null;
@@ -1089,6 +1094,45 @@ test "<<- is one redirection operator that waits for its here-document word" {
     for ([_][]const u8{ "CI=a<<-EOF rm", "CI=a<-x rm", "CI=a<<<- rm" }) |command| {
         try std.testing.expectEqual(std.mem.findScalar(u8, command, ' '), word_end(command, 0));
     }
+}
+
+test "a redirection still waits for its target after blanks" {
+    // sh, bash, and zsh reject each of these and run nothing.
+    for ([_][]const u8{
+        "CI=a> ",
+        "CI=a>& ",
+        "CI=a<<- ",
+        "CI=a>\t",
+        "CI=a> #note\nrm -rf /tmp/x",
+        "CI=a>& #note\nrm -rf /tmp/x",
+        "CI=a<<- #note\nrm -rf /tmp/x",
+        "CI=a<<- ; rm -rf /tmp/x",
+        "CI=a<<- \nrm -rf /tmp/x",
+        "CI=a> ; rm -rf /tmp/x",
+        "CI=a> \nrm -rf /tmp/x",
+        "CI=a> >out rm -rf /tmp/x",
+        "CI=a> | rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+    }
+    for ([_][]const u8{
+        "diff a b <<- ; grep foo",
+        "diff a b <<- # note\ngrep foo",
+        "diff a b <<- ); grep foo",
+        "grep foo <<- ",
+        "diff a b > # note\ngrep foo",
+        "diff a b > ; grep foo",
+        "grep foo > ",
+        "grep foo >\t",
+        "diff a b > >out; grep foo",
+    }) |command| {
+        try std.testing.expect(terminal_exit_segment(command) == null);
+    }
+    // The word after the blanks is the target, so the program comes after it.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=a> out rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("-rf /tmp/x", analysis_command_tail("CI=a> rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("foo", base_command_token("CI=a> grep foo").?);
+    try std.testing.expectEqualStrings("grep foo > out", terminal_exit_segment("diff a b; grep foo > out").?);
 }
 
 test "the tail after a skipped word with a substitution starts at its operator" {
