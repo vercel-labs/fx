@@ -28,7 +28,7 @@ import { basename, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
-import { findFooterBlocks } from "./tui-render-assertions";
+import { catalogMenuItemCount, findFooterBlocks } from "./tui-render-assertions";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -11593,7 +11593,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("PICKER_DRAFT");
       await active.waitForPane((pane) => composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
       await active.sendKeys("C-p");
-      await active.waitForPane((pane) => pane.includes("Models") && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
+      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
 
       // Wait until auto-upgrade replaces the installed binary with the release wrapper while the picker stays open.
       await waitForCondition(
@@ -11608,12 +11608,12 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("Models") && !composerContains(scrollback, "PICKER_DRAFT"),
+        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "models") !== null && !composerContains(scrollback, "PICKER_DRAFT"),
         TIMEOUT,
         300,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).toContain("Models");
+      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
 
       // Closing the picker restores the draft to the composer, which keeps holding the restart.
       await active.sendKeys("Escape");
@@ -11693,7 +11693,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendKeys("C-p");
-      await active.waitForPane((pane) => pane.includes("Models"), TIMEOUT);
+      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, TIMEOUT);
 
       // Wait until auto-upgrade replaces the installed binary while the picker stays open.
       await waitForCondition(
@@ -11708,12 +11708,12 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("Models"),
+        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "models") !== null,
         TIMEOUT,
         1_500,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).toContain("Models");
+      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
 
       // Closing the picker leaves an empty idle composer, so auto-restart happens right away.
       const version = (await runFx(["--version"])).stdout.trim();

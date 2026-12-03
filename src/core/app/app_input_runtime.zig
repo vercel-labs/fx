@@ -3632,7 +3632,10 @@ pub fn Runtime(comptime App: type) type {
         fn cycleSkillsMenuSource(app: *App, delta: i32) bool {
             if (comptime !@hasField(App, "skills")) return false;
             if (!app.skills.menuVisible()) return false;
-            return app.skills.moveMenuSourceFilter(delta);
+            // The open menu owns Tab and Shift+Tab even when no other source
+            // has skills to switch to.
+            _ = app.skills.moveMenuSourceFilter(delta);
+            return true;
         }
 
         fn slashMenuVisibleForCue(app: *App, agent: *AppAgent) bool {
@@ -6446,6 +6449,25 @@ test "app_input_runtime Shift+Tab reverses skills source without changing permis
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.permission_mode_sync_count);
 }
 
+test "app_input_runtime an open skills menu with no other source keeps Tab and Shift+Tab" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    // No skills at all: no other source can take the tab.
+    app.skills.openMenu();
+    try app.input_runtime.textReplacementState().replace(alloc, "/sk");
+
+    try feedRoutingBytes(&app, "\x1b[Z");
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.permission_mode_sync_count);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.all, app.skills.menu.source_filter);
+    try std.testing.expectEqualStrings("/sk", app.input_runtime.edit_state.input.items);
+}
+
 test "app_input_runtime routes horizontal arrows to inline settings" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -7002,19 +7024,19 @@ test "app_input_runtime enter on tab-filtered empty dollar menu submits raw" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    const skills = [_]skill_runtime.Skill{.{
-        .name = "managed",
-        .description = "",
-        .path = "/tmp/managed/SKILL.md",
-        .source = .global_codex,
-    }};
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "managed", .description = "", .path = "/tmp/managed/SKILL.md", .source = .global_codex },
+        .{ .name = "zeta", .description = "", .path = "/tmp/zeta/SKILL.md", .source = .global_fx },
+    };
     app.skills.items = @constCast(&skills);
 
     try feedRoutingBytes(&app, "$man");
     try std.testing.expect(app.skills.selectedMenuSkill() != null);
 
-    // .all -> .fx: the codex-sourced skill vanishes, nothing is selectable.
+    // .all -> .fx: fx has a skill, but none matches "man", so the codex-sourced
+    // match vanishes and nothing is selectable.
     try feedRoutingBytes(&app, "\t");
+    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.fx, app.skills.menu.source_filter);
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expect(app.skills.selectedMenuSkill() == null);
 

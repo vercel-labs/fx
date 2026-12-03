@@ -1060,7 +1060,7 @@ describe("mods as skill roots", () => {
       expect(removed.code, removed.stderr).toBe(0);
 
       session = await openSkills();
-      await session.waitForText("Workspace", TIMEOUT_MS);
+      await session.waitForText("no skills.", TIMEOUT_MS);
       expect(await session.capturePane()).not.toContain("alpha-review");
     } finally {
       if (session) await session.kill();

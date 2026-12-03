@@ -21,6 +21,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 
 const TIMEOUT = 60_000;
 const MODEL = "acme/thinker";
@@ -441,13 +442,13 @@ test.skipIf(!tmuxAvailable())("Ctrl+P over the open /effort menu closes it with 
   await session.sendLiteral("h");
   await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
   await session.sendKeys("C-p");
-  await session.waitForPane((pane) => pane.includes("Models 2") && !pane.includes("Effort 2") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 2 && !pane.includes("Effort 2") && /^┃ *$/m.test(pane), 5_000);
   await session.sendLiteral("plain");
-  await session.waitForPane((pane) => pane.includes("Models 1"), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1, 5_000);
   await session.sendKeys("Enter");
   await session.waitForText(`* Switched to ${PLAIN_MODEL}`, 5_000);
   // The effort query is not given back as a draft when the /model menu closes.
-  await session.waitForPane((pane) => /^┃ *$/m.test(pane) && !pane.includes("Models "), 5_000);
+  await session.waitForPane((pane) => /^┃ *$/m.test(pane) && catalogMenuItemCount(pane.split("\n"), "models") === null, 5_000);
   expect(savedEffort(current)).toBeUndefined();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
@@ -1151,7 +1152,7 @@ test.skipIf(!tmuxAvailable())("in the /help menu, a pasted $skill opens no skill
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ \$demo$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   // No skill list waits under the menu to show once it closes.
-  await session.waitForPane((pane) => !pane.includes("Commands ") && !pane.includes("Skills ") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => !pane.includes("Commands ") && catalogMenuItemCount(pane.split("\n"), "skills") === null && /^┃ *$/m.test(pane), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
@@ -1173,11 +1174,11 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("first question");
   await session.waitForText("Thinking", 10_000);
   await session.sendKeys("C-p");
-  await session.waitForText("Models", 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, 5_000);
   await session.sendLiteral("pla");
-  await session.waitForPane((pane) => pane.includes("Models 1") && /^┃ pla$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1 && /^┃ pla$/m.test(pane), 5_000);
   release();
-  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Models "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && catalogMenuItemCount(pane.split("\n"), "models") === null, 20_000);
   expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -1281,7 +1282,7 @@ test.skipIf(!tmuxAvailable())("in the agent list, a typed $skill opens no skill 
   await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
-  expect(await session.capturePane()).not.toContain("Skills ");
+  expect(catalogMenuItemCount((await session.capturePane()).split("\n"), "skills")).toBeNull();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
@@ -1383,8 +1384,8 @@ test.skipIf(!tmuxAvailable())("Enter on a pasted /model <id> <effort> in a card'
 const COMPOSER_MENUS: { menu: string; open: string; shown: (pane: string) => boolean }[] = [
   { menu: "help", open: "/help", shown: (pane) => pane.includes("Commands ") },
   { menu: "settings", open: "/settings", shown: (pane) => pane.includes("←→ change") },
-  { menu: "model", open: "/model", shown: (pane) => pane.includes("Models ") },
-  { menu: "skills", open: "/skills", shown: (pane) => pane.includes("Skills ") },
+  { menu: "model", open: "/model", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null },
+  { menu: "skills", open: "/skills", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "skills") !== null },
   { menu: "sessions", open: "/resume", shown: (pane) => pane.includes("Sessions") },
   { menu: "mcp", open: "/mcp", shown: (pane) => pane.includes("MCP servers") },
 ];
