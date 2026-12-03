@@ -5381,6 +5381,9 @@ pub fn Runtime(comptime App: type) type {
             try projection.finalize();
             var scratch: transcript_runtime.TranscriptRuntime = .{};
             defer scratch.deinit(app.alloc);
+            // The install prepares history for the screen's width, so the
+            // scratch takes the screen's view before anything reads it.
+            scratch.adoptTranscriptView(&app.shell);
             // The scratch transcript runs the agent's window before the
             // replay is installed, as main's resume does.
             try scratch.setTranscriptWindowSaved(app.alloc, agent.session_persistence.v2 != null);
