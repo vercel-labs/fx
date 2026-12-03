@@ -6,7 +6,8 @@
 // reachable from the plain SDK (no yield without a journal, and a steer during
 // a reply is taken), so the core tests cover that case.
 // A journaled session (`journal-cancel-now`) hands the steer back the same way: the journal holds it, and it runs next.
-// Usage: node test-plain-steer-next-turn.mjs [native|wasm] [cancel-now|journal-cancel-now]
+// `cancel-later` cancels 300 ms after the steer, when its request already carries the steer: it must then run once, not twice.
+// Usage: node test-plain-steer-next-turn.mjs [native|wasm] [cancel-now|cancel-later|journal-cancel-now]
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -102,6 +103,7 @@ async function scenario(mode) {
         (error) => ({ outcome: "rejected", message: error.message }),
       );
       if (mode.endsWith("cancel-now")) turn.cancel();
+      else if (mode.endsWith("cancel-later")) setTimeout(() => turn.cancel(), 300);
     }
   }
   const first = await turn.result;
@@ -127,7 +129,10 @@ async function scenario(mode) {
   };
   console.log(JSON.stringify(report));
   assert.equal(steerOutcome.outcome, "resolved", `${mode}: the steer settles as accepted`);
-  assert.ok(steerRequests > 0, `${mode}: no model request carried the steer, so the steer was lost`);
+  // A request carries the whole conversation, so a placed steer stays in the later ones as history: the next
+  // request must hold it once, which is one copy when the steer runs once and none when it was lost.
+  const copies = lastBody.split(STEER).length - 1;
+  assert.equal(copies, 1, `${mode}: the next request carries the steer ${copies} times, not once`);
   assert.ok(report.nextRequestHasSteer, `${mode}: the next turn's request does not carry the steer`);
 
   await agent.close();
