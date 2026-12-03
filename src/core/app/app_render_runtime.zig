@@ -1909,6 +1909,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             else
                 presentation_shell.committedRowProvenance();
+            const frame_diff_trace = debug_trace.isScopeEnabled("frame_diff");
             var counters: render_engine.frame_builder.TraceCounters = .{};
             try build_checkpoint.poll(checkpoint);
             if (footer_frame.paint.reset_terminal) {
@@ -1947,7 +1948,7 @@ pub fn Runtime(comptime App: type) type {
                     } else null,
                     .footer_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintFooter },
                     .activity_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintActivity },
-                    .trace_counters = &counters,
+                    .trace_counters = if (frame_diff_trace) &counters else null,
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
                         .row_provenance = observation_rows,
@@ -1957,23 +1958,25 @@ pub fn Runtime(comptime App: type) type {
                     },
                 },
             );
-            const scroll_commit = result.scrollCommit(scroll_plan);
-            debug_trace.logf(
-                "frame_diff",
-                "attempt_result transcript_body={s} body_paints={d} retained_changed_cells={d} document_append_bytes={d} planned_scroll_rows={d} committed_scroll_rows={d} accepted_scroll_rows={d} unplanned_scroll_rows={d} changed_cells={d} shadow_state={s}",
-                .{
-                    @tagName(transcript_body),
-                    counters.body_paints,
-                    counters.retained_transcript_changed_cells,
-                    document_append.bytes.len,
-                    scroll_commit.planned_terminal_scroll_rows,
-                    scroll_commit.physical_terminal_scroll_rows,
-                    scroll_commit.accepted_terminal_scroll_rows,
-                    scroll_commit.unplanned_terminal_scroll_rows,
-                    result.changed_cells,
-                    @tagName(result.state()),
-                },
-            );
+            if (frame_diff_trace) {
+                const scroll_commit = result.scrollCommit(scroll_plan);
+                debug_trace.logf(
+                    "frame_diff",
+                    "attempt_result transcript_body={s} body_paints={d} retained_changed_cells={d} document_append_bytes={d} planned_scroll_rows={d} committed_scroll_rows={d} accepted_scroll_rows={d} unplanned_scroll_rows={d} changed_cells={d} shadow_state={s}",
+                    .{
+                        @tagName(transcript_body),
+                        counters.body_paints,
+                        counters.retained_transcript_changed_cells,
+                        document_append.bytes.len,
+                        scroll_commit.planned_terminal_scroll_rows,
+                        scroll_commit.physical_terminal_scroll_rows,
+                        scroll_commit.accepted_terminal_scroll_rows,
+                        scroll_commit.unplanned_terminal_scroll_rows,
+                        result.changed_cells,
+                        @tagName(result.state()),
+                    },
+                );
+            }
 
             if (presentation_commits_transcript) {
                 const transition_ptr: ?*transcript_runtime.TranscriptTransition =

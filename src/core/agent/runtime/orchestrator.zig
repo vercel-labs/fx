@@ -8372,17 +8372,23 @@ fn processQueuedPromptInner(
         markCacheBreakpoint(stable_prefix.items[start..]);
     }
     const active_history = job.history;
-    const history_messages_before = stable_prefix.items.len;
-    const interrupted_turns = runtime_interruption.countInterruptedHistory(active_history);
-    const partial_interrupted_closures = runtime_interruption.countPartialTextInterruptedClosures(active_history);
-    const history_turn_kinds = try runtime_telemetry.formatHistoryTurnKinds(arena, active_history);
-    debug_trace.eventf(
-        "history",
-        "projection_start",
-        finish_trace.ctx,
-        "history_turns={d} gateway_messages_before={d} interrupted_turns={d} history_turn_kinds={s}",
-        .{ active_history.len, history_messages_before, interrupted_turns, history_turn_kinds },
-    );
+    const history_trace = debug_trace.isScopeEnabled("history");
+    var interrupted_turns: usize = 0;
+    var partial_interrupted_closures: usize = 0;
+    var history_turn_kinds: []const u8 = "";
+    if (history_trace) {
+        const history_messages_before = stable_prefix.items.len;
+        interrupted_turns = runtime_interruption.countInterruptedHistory(active_history);
+        partial_interrupted_closures = runtime_interruption.countPartialTextInterruptedClosures(active_history);
+        history_turn_kinds = try runtime_telemetry.formatHistoryTurnKinds(arena, active_history);
+        debug_trace.eventf(
+            "history",
+            "projection_start",
+            finish_trace.ctx,
+            "history_turns={d} gateway_messages_before={d} interrupted_turns={d} history_turn_kinds={s}",
+            .{ active_history.len, history_messages_before, interrupted_turns, history_turn_kinds },
+        );
+    }
     // A resumed request continues the turn fx stopped, so the stopped turn is
     // projected without its abort note, as a steering continuation is, and
     // superseded resumes are dropped. A turn that continues a stopped one
@@ -8407,14 +8413,16 @@ fn processQueuedPromptInner(
         );
     }
     try projectEmptyHistoryReplay(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = job.model }, history_messages.items);
-    const projected_roles = try runtime_telemetry.formatMessageRoles(arena, history_messages.items);
-    debug_trace.eventf(
-        "history",
-        "projection_end",
-        finish_trace.ctx,
-        "history_turns={d} gateway_messages={d} added_gateway_messages={d} interrupted_turns={d} history_turn_kinds={s} projected_message_roles={s} partial_interrupted_closures={d}",
-        .{ active_history.len, stable_prefix.items.len + history_messages.items.len, history_messages.items.len, interrupted_turns, history_turn_kinds, projected_roles, partial_interrupted_closures },
-    );
+    if (history_trace) {
+        const projected_roles = try runtime_telemetry.formatMessageRoles(arena, history_messages.items);
+        debug_trace.eventf(
+            "history",
+            "projection_end",
+            finish_trace.ctx,
+            "history_turns={d} gateway_messages={d} added_gateway_messages={d} interrupted_turns={d} history_turn_kinds={s} projected_message_roles={s} partial_interrupted_closures={d}",
+            .{ active_history.len, stable_prefix.items.len + history_messages.items.len, history_messages.items.len, interrupted_turns, history_turn_kinds, projected_roles, partial_interrupted_closures },
+        );
+    }
     for (job.grants) |grant| {
         try local_grants.append(arena, .{ .tool_name = grant.tool_name, .target_path = grant.target_path, .shell_epoch = grant.shell_epoch });
     }
