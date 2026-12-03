@@ -142,6 +142,7 @@ targeted_retry_matched_all() {
     const ranLine = /^Ran\s+(\d+)\s+tests?\s+across\s+1\s+file\./;
 
     const needed = new Map();
+    const attemptPassed = new Map();
     let inRecap = false;
     for (const raw of attemptText.split(/\r?\n/)) {
       const line = raw.replace(ansi, "");
@@ -163,6 +164,11 @@ targeted_retry_matched_all() {
       const fm = line.match(failLine);
       if (fm) {
         needed.set(fm[1], (needed.get(fm[1]) || 0) + 1);
+        continue;
+      }
+      const apm = line.match(passLine);
+      if (apm) {
+        attemptPassed.set(apm[1], (attemptPassed.get(apm[1]) || 0) + 1);
       }
     }
 
@@ -212,7 +218,8 @@ targeted_retry_matched_all() {
 
     if (ok) {
       for (const [name, count] of needed) {
-        if ((passed.get(name) || 0) < count) {
+        const required = count + (attemptPassed.get(name) || 0);
+        if ((passed.get(name) || 0) < required) {
           ok = false;
           break;
         }
