@@ -903,6 +903,53 @@ describe("Google provider (Gemini API key)", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
 
+  test.skipIf(!tmuxAvailable())("TUI a model chosen while a ConfigChange hook checks it drops the older waiting /model <name> at once", async () => {
+    let releaseList!: () => void;
+    const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
+    const f = createGeminiFixture(() => textTurnResponse("UNUSED"), { holdModelList: listHeld });
+    const gate = join(f.workspace, "gate-open");
+    writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    mkdirSync(join(f.workspace, ".fx"), { recursive: true });
+    // The hook waits for the gate file, then refuses the change.
+    writeFileSync(join(f.workspace, ".fx", "hooks.json"), JSON.stringify({
+      hooks: { ConfigChange: [{ hooks: [{ type: "command", id: "hold-change", command: `while [ ! -f '${gate}' ]; do sleep 0.05; done; echo 'change refused' >&2; exit 2`, timeout: 30 }] }] },
+    }));
+    const trusted = await runFx(["hook", "trust", "hold-change"], { cwd: f.workspace, env: { HOME: f.home, FX_HOME: f.fxHome, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+    expect(trusted.code).toBe(0);
+    const stderrPath = join(f.root, "model-query-hook-stderr.log");
+    const tracePath = join(f.root, "model-query-hook-trace.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --fast`,
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "catalog" },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/model carbon");
+      await session.waitForText("Loading the model list to find carbon.", 5_000);
+      await pasteCommand(session, "/model gemini-4-hydrogen default");
+      await session.waitForText("Checking hooks", 5_000);
+      // The list loads while the hook still holds the newer choice.
+      releaseList();
+      await session.waitForPane(() => f.modelListRequests.length > 0, 5_000);
+      await session.waitForPane(() => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("held model query dropped reason=model_chosen"), 5_000);
+      writeFileSync(gate, "");
+      await session.waitForText("change refused", 10_000);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("A hook check is still running");
+      expect(scrollback).not.toContain("Switched to gemini-4-carbon");
+    } finally {
+      releaseList();
+      writeFileSync(gate, "");
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT);
+
   test.skipIf(!tmuxAvailable())("TUI /model <name> still waiting for the list is dropped, with a notice, when /resume opens another chat", async () => {
     const saved = createGeminiFixture(() => textTurnResponse("SAVED_OK"));
     const first = await TmuxSession.create({
@@ -958,7 +1005,7 @@ describe("Google provider (Gemini API key)", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
 
-  test.skipIf(!tmuxAvailable())("TUI /quit with /model <name> still waiting on another instance is no screen switch, so no notice and no screen_changed drop", async () => {
+  test.skipIf(!tmuxAvailable())("TUI /quit with /model <name> still waiting on another instance drops it as a shutdown, not a screen switch", async () => {
     let releaseList!: () => void;
     const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
     const f = createGeminiFixture(() => textTurnResponse("UNUSED"), { holdModelList: listHeld });
@@ -990,7 +1037,7 @@ describe("Google provider (Gemini API key)", () => {
       await session.kill();
     }
     const trace = readFileSync(tracePath, "utf8");
-    expect(trace).toContain("model catalog load begin");
+    expect(trace).toContain("held model query dropped reason=shutdown");
     expect(trace).not.toContain("reason=screen_changed");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
