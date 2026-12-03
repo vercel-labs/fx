@@ -1320,7 +1320,34 @@ pub const AppliedThemes = struct {
         try self.kept.append(alloc, copy);
         return copy;
     }
+
+    /// Whether `theme` draws with the text of a kept copy, as a theme that
+    /// `keep` returned does, so freeing the store would leave it pointing at
+    /// freed memory.
+    pub fn holds(self: *const AppliedThemes, theme: Theme) bool {
+        for (self.kept.items) |kept| {
+            if (sharesText(Theme, kept, theme)) return true;
+        }
+        return false;
+    }
 };
+
+/// Whether any text field of `a` and `b` points at the same bytes.
+fn sharesText(comptime T: type, a: T, b: T) bool {
+    if (T == []const u8) return a.len > 0 and b.len > 0 and a.ptr == b.ptr;
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| {
+            inline for (info.field_names) |name| {
+                if (sharesText(@FieldType(T, name), @field(a, name), @field(b, name))) return true;
+            }
+            return false;
+        },
+        else => {
+            comptime assertPlainData(T);
+            return false;
+        },
+    }
+}
 
 /// A copy of `value` whose text lives in `alloc`. Every field is copied,
 /// so a field added to `Theme` is copied too.
@@ -1367,6 +1394,21 @@ fn assertPlainData(comptime T: type) void {
         .@"struct" => |info| inline for (info.field_names) |name| assertPlainData(@FieldType(T, name)),
         else => @compileError(@typeName(T) ++ " is not plain data"),
     }
+}
+
+test "applied themes know a theme drawn from a kept copy, and not fx's own" {
+    var applied: AppliedThemes = .{};
+    defer applied.deinit();
+    try std.testing.expect(!applied.holds(builtin(false)));
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const parsed = try parse(scratch.allocator(), namedTheme("geist").?.bytes(false), .{});
+    const kept = try applied.keep(std.testing.allocator, parsed);
+    try std.testing.expect(applied.holds(kept));
+    // The theme it was copied from has text of its own.
+    try std.testing.expect(!applied.holds(parsed));
+    try std.testing.expect(!applied.holds(builtin(false)));
+    try std.testing.expect(!applied.holds(off(false)));
 }
 
 test "applied themes keep one copy of each theme and outlive the memory it came from" {
