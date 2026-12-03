@@ -80,6 +80,7 @@ const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
 const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
+const libfx_steer_requests = @import("../protocol/libfx/libfx_steer_requests.zig");
 const prompt_line = @import("../protocol/libfx/prompt_line.zig");
 const connection = @import("../protocol/libfx/connection.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
@@ -4850,35 +4851,16 @@ fn activeLibfxSession(
     return findSession(state, session_id.string);
 }
 
-/// Queues libfx steering. A journaled input is recorded as accepted under
-/// the session write mutex, which every progress that places an input also
-/// takes, so its acceptance always reaches the host first.
-fn queueLibfxSteering(
-    state: *ServerState,
-    alloc: Allocator,
-    active: *ActiveSessionState,
-    text: []const u8,
-    input_id: ?[]const u8,
-) !void {
-    const id = input_id orelse return active.steering.enqueue(state.alloc, text);
-    active.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer active.session_write_mutex.unlock(io_mod.getIo());
-    active.steering.enqueueInput(state.alloc, text, id) catch |err| switch (err) {
-        error.SteeringNotActive => if (keepsLateInputs(active)) try active.steering.holdLateInput(state.alloc, text, id) else return err,
-        else => return err,
+/// The steering state of one libfx session, for the requests in `libfx_steer_requests.zig`.
+fn steeringView(state: *ServerState, active: *ActiveSessionState) libfx_steer_requests.SteeringSession {
+    return .{
+        .alloc = state.alloc,
+        .steering = &active.steering,
+        .journal = if (active.journal) |*journal| journal else null,
+        .write_mutex = &active.session_write_mutex,
+        .cancel_flag = &active.turn.cancel_flag,
+        .session_id = active.session_id,
     };
-    const journal = if (active.journal) |*value| value else return;
-    journal.append(alloc, active.session_id, .{ .input_accepted = .{ .id = id, .text = text } }) catch |err| {
-        _ = active.steering.withdraw(state.alloc, id);
-        return err;
-    };
-}
-
-/// Whether a libfx input that arrives after its turn stopped taking input is kept for the next turn. A host
-/// that runs withdrawn inputs itself (`hostRunsWithdrawnInputs`) takes the refusal instead.
-fn keepsLateInputs(active: *const ActiveSessionState) bool {
-    const journal = active.journal orelse return true;
-    return !journal.host_runs_withdrawn;
 }
 
 /// Takes back a libfx steer the running turn has not handed to the model:
@@ -4904,14 +4886,7 @@ fn handleKernelWithdraw(
         .code = ErrorCode.invalid_params,
         .message = "Invalid input id",
     });
-    const withdrawn = withdrawn: {
-        active.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer active.session_write_mutex.unlock(io_mod.getIo());
-        // The journal records the withdraw before the steer leaves memory, so a failed append keeps it queued.
-        if (!active.steering.hasInput(id.string)) break :withdrawn false;
-        if (active.journal) |*journal| try journal.append(alloc, active.session_id, .{ .input_withdrawn = id.string });
-        break :withdrawn active.steering.withdraw(state.alloc, id.string);
-    };
+    const withdrawn = try libfx_steer_requests.withdraw(steeringView(state, active), alloc, id.string);
     try state.writer.writeResponse(alloc, msg.id, if (withdrawn) "{\"result\":\"withdrawn\"}" else "{\"result\":\"already_placed\"}");
 }
 
@@ -4929,9 +4904,7 @@ fn handleKernelHandoff(
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    if (active.steering.requestHandoff(&active.turn.cancel_flag)) {
-        debug_trace.logf("acp", "libfx handoff interrupts the streaming reply", .{});
-    }
+    libfx_steer_requests.handoff(steeringView(state, active));
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
@@ -5999,7 +5972,7 @@ fn handleKernelSteer(
             .message = "Invalid input id",
         }),
     } else null;
-    queueLibfxSteering(state, alloc, active, text.string, input_id) catch |err| {
+    libfx_steer_requests.steer(steeringView(state, active), alloc, text.string, input_id) catch |err| {
         return state.writer.writeError(alloc, msg.id, .{
             .code = switch (err) {
                 error.SteeringQueueFull, error.SteeringNotActive => ErrorCode.invalid_request,
@@ -6017,11 +5990,6 @@ fn handleKernelSteer(
             },
         });
     };
-    // While the model streams a reply, the steer cuts it short, as in the fx
-    // CLI. The turn shows the steer when a boundary places it.
-    if (active.steering.claimInterrupt(&active.turn.cancel_flag)) {
-        debug_trace.logf("acp", "libfx steer interrupts the streaming reply bytes={d}", .{text.string.len});
-    }
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
