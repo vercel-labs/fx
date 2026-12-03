@@ -17,7 +17,7 @@ const input_completion_runtime = @import("input_completion_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
 
-const submission_state = @import("../session/submission_state.zig");
+const submission_state = @import("../../libfx/lib.zig").submission_state;
 pub const PendingPhase = submission_state.PendingPhase;
 const PendingPhaseError = submission_state.PendingPhaseError;
 pub const PendingPromptDraft = submission_state.PendingPromptDraft;

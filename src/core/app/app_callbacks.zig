@@ -35,7 +35,7 @@ const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const execution_memory = @import("../../libfx/lib.zig").execution_memory;
 const io_mod = @import("../shared/io.zig");
-const session_runtime = @import("../session/session.zig");
+const session_runtime = @import("../../libfx/lib.zig").session;
 const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
 const subagent_model_contract = @import("../../libfx/lib.zig").subagent_model_contract;
 const types = @import("../shared/types.zig");
@@ -3723,8 +3723,8 @@ const CallbackSessionApp = struct {
 
 test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session is active" {
     const alloc = std.testing.allocator;
-    const session_adapter = @import("../session/session_adapter.zig");
-    const session_codec = @import("../session/session_codec.zig");
+    const session_adapter = @import("../../libfx/lib.zig").session_adapter;
+    const session_codec = @import("../../libfx/lib.zig").session_codec;
     const model_provider = @import("../config/model_provider.zig");
 
     var tmp = std.testing.tmpDir(.{});
@@ -3973,7 +3973,7 @@ test "the TUI's socket is the shared builder's, field for field" {
 
 test "the TUI's socket with and without a v2 session is the shared builder's" {
     const alloc = std.testing.allocator;
-    const session_adapter = @import("../session/session_adapter.zig");
+    const session_adapter = @import("../../libfx/lib.zig").session_adapter;
     const model_provider = @import("../config/model_provider.zig");
     const B = Bindings(CallbackSessionApp);
 
@@ -4035,8 +4035,8 @@ test "workerBridgeDrainAssistantText blocks while pacer has pending output" {
 }
 
 const CommitSplitTestApp = struct {
-    const session_adapter = @import("../session/session_adapter.zig");
-    const session_codec = @import("../session/session_codec.zig");
+    const session_adapter = @import("../../libfx/lib.zig").session_adapter;
+    const session_codec = @import("../../libfx/lib.zig").session_codec;
     const model_provider = @import("../config/model_provider.zig");
     const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
     const tool_set_contract = @import("../../libfx/lib.zig").tool_set;

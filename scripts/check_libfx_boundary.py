@@ -71,11 +71,15 @@ ENGINE_AREAS = (
     ("tool runner", ("src/core/tooling/",)),
     ("permissions", ("src/core/permissions/",)),
 )
-# The plan keeps these on the host (docs: tool admission, file mutation checks, the auto reviewer).
+# The plan keeps these on the host (docs: tool admission, file mutation checks, the auto reviewer,
+# and the prompt history's storage and host adapter, decision 52).
 HOST_KEPT = (
     "src/core/tooling/tool_admission.zig",
     "src/core/tooling/file_mutation",
     "src/core/permissions/auto_classifier",
+    "src/core/session/prompt_history_store.zig",
+    "src/core/session/prompt_history_provider.zig",
+    "src/core/session/js_host_prompt_history.zig",
 )
 # Screen code in engine folders; the TUI split moves it, so it gets no lib.zig name.
 TUI_BOUND = (

@@ -146,10 +146,10 @@ const process_provider = @import("core/execution/process_provider.zig");
 const terminal_client_runtime = @import("core/terminal/client.zig");
 const terminal_native_session = @import("core/terminal/native_session.zig");
 const mcp_owner = mcp_host.owner;
-const session_runtime = @import("core/session/session.zig");
-const session_codec = @import("core/session/session_codec.zig");
-const session_child_store = @import("core/session/session_child_store.zig");
-const session_log = @import("core/session/session_log.zig");
+const session_runtime = @import("libfx/lib.zig").session;
+const session_codec = @import("libfx/lib.zig").session_codec;
+const session_child_store = @import("libfx/lib.zig").session_child_store;
+const session_log = @import("libfx/lib.zig").session_log;
 const builtin_tools = @import("builtins/tools.zig");
 const shell_projection = @import("builtins/shell_projection.zig");
 const browser_workspace_tools = @import("builtins/browser_workspace_tools.zig");
@@ -5063,7 +5063,7 @@ test "process io connects through a reachable address while fx tasks hold every 
 }
 
 test "poll timeout is not 1 ms while only a held restore result waits" {
-    const test_session_adapter = @import("core/session/session_adapter.zig");
+    const test_session_adapter = @import("libfx/lib.zig").session_adapter;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
@@ -6137,7 +6137,7 @@ test {
     _ = @import("ui/render_request.zig");
     _ = @import("libfx/lib.zig").skill_loading;
     _ = @import("core/app/app_session_runtime.zig");
-    _ = @import("core/session/session_persistence.zig");
+    _ = @import("libfx/lib.zig").session_persistence;
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("ui/event_loop.zig");
@@ -6171,7 +6171,7 @@ test {
     _ = @import("core/config/settings_store.zig");
     _ = @import("core/config/settings_schema.zig");
     _ = @import("core/cli/cli_config.zig");
-    _ = @import("core/session/session_title_generation.zig");
+    _ = @import("libfx/lib.zig").session_title_generation;
     _ = @import("ui/footer/agents_menu_presentation.zig");
     _ = @import("ui/footer/compact_command_menu_presentation.zig");
     _ = @import("ui/footer/settings_menu_presentation.zig");
@@ -6298,17 +6298,17 @@ test {
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/config/prompt_policy.zig");
     _ = @import("core/workspace/record_tape.zig");
-    _ = @import("core/session/session.zig");
+    _ = @import("libfx/lib.zig").session;
     _ = @import("core/app/session_commands.zig");
-    _ = @import("core/session/session_json.zig");
-    _ = @import("core/session/session_store.zig");
-    _ = @import("core/session/session_adapter.zig");
-    _ = @import("core/session/v1_conversion.zig");
-    _ = @import("core/session/session_catalog_cache.zig");
-    _ = @import("core/session/session_layout.zig");
+    _ = @import("libfx/lib.zig").session_json;
+    _ = @import("libfx/lib.zig").session_store;
+    _ = @import("libfx/lib.zig").session_adapter;
+    _ = @import("libfx/lib.zig").v1_conversion;
+    _ = @import("libfx/lib.zig").session_catalog_cache;
+    _ = @import("libfx/lib.zig").session_layout;
     _ = @import("core/session/prompt_history_store.zig");
     _ = @import("core/app/prompt_history_runtime.zig");
-    _ = @import("core/session/web_fetch_artifacts.zig");
+    _ = @import("libfx/lib.zig").web_fetch_artifacts;
     _ = @import("libfx/lib.zig").skill_runtime;
     _ = @import("libfx/lib.zig").subagent_domain;
     _ = @import("libfx/lib.zig").subagent_child_state;
@@ -10690,7 +10690,7 @@ test "a hidden subagent's question is lent to main's screen and goes back on a s
 test "attaching a subagent's session restores only that agent's conversation" {
     const alloc = std.testing.allocator;
     const child_state = @import("libfx/lib.zig").subagent_child_state;
-    const session_adapter = @import("core/session/session_adapter.zig");
+    const session_adapter = @import("libfx/lib.zig").session_adapter;
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
@@ -10729,7 +10729,7 @@ test "attaching a subagent's session restores only that agent's conversation" {
 test "closing a subagent whose slot thread does not let go closes its session but keeps its agent whole" {
     const alloc = std.testing.allocator;
     const child_state = @import("libfx/lib.zig").subagent_child_state;
-    const session_adapter = @import("core/session/session_adapter.zig");
+    const session_adapter = @import("libfx/lib.zig").session_adapter;
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
@@ -11509,7 +11509,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
     const child_state = @import("libfx/lib.zig").subagent_child_state;
     const authority = @import("libfx/lib.zig").subagent_authority;
     const model_contract = @import("libfx/lib.zig").subagent_model_contract;
-    const session_language = @import("core/session/session.zig").ConversationLanguage;
+    const session_language = @import("libfx/lib.zig").session.ConversationLanguage;
     // A subagent that answers each message at once.
     const Child = struct {
         fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
@@ -11599,7 +11599,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
 const AnsweringReviewer = struct {
     const authority = @import("libfx/lib.zig").subagent_authority;
     const model_contract = @import("libfx/lib.zig").subagent_model_contract;
-    const session_language = @import("core/session/session.zig").ConversationLanguage;
+    const session_language = @import("libfx/lib.zig").session.ConversationLanguage;
 
     fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
         return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
@@ -11878,7 +11878,7 @@ test "a report that missed a finished turn starts no turn until the loop commits
     // A fork before turn N's prompt offers none of the subagents that turn made.
     // A superseded turn N is written again after them, so a fork before the
     // rewritten prompt offers them as if they came first.
-    const session_adapter = @import("core/session/session_adapter.zig");
+    const session_adapter = @import("libfx/lib.zig").session_adapter;
     const points = try tp.parent.forkPoints(alloc);
     defer session_adapter.Session.freeForkPoints(alloc, points);
     var turn_n: ?u64 = null;

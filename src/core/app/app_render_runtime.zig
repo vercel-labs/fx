@@ -43,7 +43,7 @@ const ui_input = @import("../../ui/input/runtime.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const approval_screen = @import("../../ui/approval_screen.zig");
 const full_transcript_screen = @import("../../ui/full_transcript_screen.zig");
-const session_child_store = @import("../session/session_child_store.zig");
+const session_child_store = @import("../../libfx/lib.zig").session_child_store;
 const render_engine = @import("../../ui/render_engine.zig");
 const build_checkpoint = @import("../../ui/render_engine/build_checkpoint.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
@@ -7050,7 +7050,7 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
     var file = try tmp.dir.createFile(std.testing.io, "resume-twenty-inline.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var summaries: [25]@import("../session/session_store.zig").SessionSummary = undefined;
+    var summaries: [25]@import("../../libfx/lib.zig").session_store.SessionSummary = undefined;
     for (&summaries) |*summary| {
         summary.* = .{
             .id = @constCast("session-id"),
@@ -7191,7 +7191,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
         .{ .name = "six", .description = "", .path = "/skills/six/SKILL.md", .source = .global_fx },
         .{ .name = "seven", .description = "", .path = "/skills/seven/SKILL.md", .source = .global_fx },
     };
-    var summaries: [25]@import("../session/session_store.zig").SessionSummary = undefined;
+    var summaries: [25]@import("../../libfx/lib.zig").session_store.SessionSummary = undefined;
     for (&summaries) |*summary| {
         summary.* = .{
             .id = @constCast("session-id"),

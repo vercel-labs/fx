@@ -170,6 +170,23 @@ pub const tool_preparation = @import("../core/agent/tool_preparation.zig");
 pub const user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 /// Test helpers for turns; only test code uses it.
 pub const agent_test_support = @import("../core/agent/runtime/tests/support.zig");
+pub const command_replay_store = @import("../core/session/command_replay_store.zig");
+pub const js_host_session_store = @import("../core/session/js_host_session_store.zig");
+pub const result_store = @import("../core/session/result_store.zig");
+pub const session_catalog = @import("../core/session/session_catalog.zig");
+pub const session_catalog_cache = @import("../core/session/session_catalog_cache.zig");
+pub const session_child_store = @import("../core/session/session_child_store.zig");
+pub const session_display_metadata = @import("../core/session/session_display_metadata.zig");
+pub const session_json = @import("../core/session/session_json.zig");
+pub const session_layout = @import("../core/session/session_layout.zig");
+pub const session_log = @import("../core/session/session_log.zig");
+pub const session_persistence = @import("../core/session/session_persistence.zig");
+pub const session_store = @import("../core/session/session_store.zig");
+pub const session_summary_codec = @import("../core/session/session_summary_codec.zig");
+pub const session_title_generation = @import("../core/session/session_title_generation.zig");
+pub const submission_state = @import("../core/session/submission_state.zig");
+pub const v1_conversion = @import("../core/session/v1_conversion.zig");
+pub const web_fetch_artifacts = @import("../core/session/web_fetch_artifacts.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());

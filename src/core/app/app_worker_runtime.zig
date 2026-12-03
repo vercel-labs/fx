@@ -1,5 +1,5 @@
 const std = @import("std");
-const session_notices = @import("../session/session.zig");
+const session_notices = @import("../../libfx/lib.zig").session;
 const agents = @import("../agents/agents.zig");
 const credentials = @import("../auth/credentials.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -178,8 +178,8 @@ fn writeRouteRecoveryBody(
 }
 
 test "shutdown settles queued finishes once without double-saving a pacer-deferred presentation" {
-    const session_runtime = @import("../session/session.zig");
-    const session_adapter = @import("../session/session_adapter.zig");
+    const session_runtime = @import("../../libfx/lib.zig").session;
+    const session_adapter = @import("../../libfx/lib.zig").session_adapter;
     const ShutdownApp = struct {
         alloc: std.mem.Allocator,
         pacer: assistant_pacer.AssistantPacer = .{},
@@ -6293,7 +6293,7 @@ const GateApp = struct {
     main_agent: struct {
         total_input_tokens: u64 = 0,
         total_output_tokens: u64 = 0,
-        session: @import("../session/session.zig").SessionRuntime = .{ .max_history_turns = 8 },
+        session: @import("../../libfx/lib.zig").session.SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: app_session_runtime.Persistence = .{},
         worker: worker_runtime.WorkerRuntime = .{},
     } = .{},
@@ -6376,7 +6376,7 @@ const FlushApp = struct {
         total_input_tokens: u64 = 0,
         total_output_tokens: u64 = 0,
         total_web_search_requests: u64 = 0,
-        session: @import("../session/session.zig").SessionRuntime = .{ .max_history_turns = 8 },
+        session: @import("../../libfx/lib.zig").session.SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: app_session_runtime.Persistence = .{},
         worker: worker_runtime.WorkerRuntime = .{},
         stream: types.StreamState = .{},
