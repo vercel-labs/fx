@@ -554,6 +554,12 @@ const AcpContext = struct {
         return turn_messages.announceCall(&self.updates, self.messageHost(), arena, call);
     }
 
+    /// Whether `call_id` has no card yet. A card that went out already, or
+    /// whose announcement failed, is not new: its announcement answers again.
+    fn cardIsNew(self: *AcpContext, call_id: []const u8) bool {
+        return if (self.updates.publishedCallId(call_id)) |published| published == null else |_| false;
+    }
+
     /// fx acp keeps an MCP call's identity in the session's record (D46)
     /// as the call's card goes out, before the card's message.
     fn rememberCardIdentity(self: *AcpContext, arena: Allocator, call: ToolCall) !void {
@@ -3259,24 +3265,10 @@ fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentati
         // answer is the last turn's (`tests/tla/acp/AcpStopReasons.tla`).
         ctx.stop_reason = .end_turn;
     }
-    // The core reports no more tool events once a turn finishes, so close
-    // what it left open, as the terminal transcript does at the same point.
-    const cancel_requested = ctx.session.turn.cancel_flag.load(.seq_cst);
-    ctx.updates.finishOpenToolCalls(unfinishedToolCallText(outcome, cancel_requested));
+    turn_messages.endTurn(&ctx.updates, outcome, ctx.session.turn.cancel_flag.load(.seq_cst));
 }
 
-/// The text of the final update for a tool call a finished turn left open.
-/// It matches the terminal transcript's wording for the same outcome. A
-/// requested cancel reads as one even when the turn ends as failed.
-fn unfinishedToolCallText(outcome: types.TurnPresentationOutcome, cancel_requested: bool) []const u8 {
-    if (cancel_requested) return "Cancelled";
-    return switch (outcome) {
-        .completed => "Tool completion was not reported",
-        .interrupted => "Cancelled",
-        .failed => "Tool failed",
-        .paused => "Tool state preserved for recovery",
-    };
-}
+const unfinishedToolCallText = turn_messages.unfinishedToolCallText;
 
 test "a tool call a finished turn left open reads as the turn's outcome" {
     try std.testing.expectEqualStrings("Tool completion was not reported", unfinishedToolCallText(.completed, false));
@@ -3695,16 +3687,11 @@ fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall
     return tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call);
 }
 
-/// The id a client knows the call by. Out of memory reaches the caller. Any
-/// other failure drops the card, so the call's updates go under "call_unknown".
+/// The id a client knows the call by (`turn_messages.announcedCallId`),
+/// after fx acp keeps a new card's MCP identity.
 fn pendingToolCallId(ctx: *AcpContext, arena: Allocator, call: ToolCall) Allocator.Error![]const u8 {
-    return ctx.sendToolCallPending(arena, call) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("acp", "tool call card dropped, updates use call_unknown call={s} err={s}", .{ call.id, @errorName(err) });
-            return "call_unknown";
-        },
-    };
+    if (ctx.cardIsNew(call.id)) try ctx.rememberCardIdentity(arena, call);
+    return turn_messages.announcedCallId(&ctx.updates, ctx.messageHost(), arena, call);
 }
 
 fn executeToolCall(
@@ -3815,18 +3802,7 @@ fn completeToolCallTransport(
     return ctx.updates.completeToolCall(call, acp_id, result);
 }
 
-/// The diff ACP's `diff` content can carry for `path`, or null, with the
-/// reason logged, when a side is too big or isn't UTF-8.
-fn fittingDiff(call_id: []const u8, diff: acp_types.ToolDiff) ?acp_types.ToolDiff {
-    if (acp_types.toolDiffFits(diff)) return diff;
-    debug_trace.logf("acp", "tool call diff left out call_id={s} old_bytes={d} new_bytes={d} limit={d}: a side is too big or not UTF-8", .{
-        call_id,
-        if (diff.old_text) |text| text.len else 0,
-        diff.new_text.len,
-        acp_types.max_tool_diff_side_bytes,
-    });
-    return null;
-}
+const fittingDiff = turn_messages.fittingDiff;
 
 /// Keeps the committed file's diff for the call's completed update, which
 /// fx sends right after (`publishDeferredToolCompletion`). A handoff with no
@@ -3837,15 +3813,11 @@ fn publishCommittedFileHandoff(
 ) agent_runtime.SecondaryPublicationReport {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const view = handoff.full_view orelse return .{ .diff = .skipped, .tracker = .skipped };
-    const diff = fittingDiff(view.lifecycle_id.call_id, .{
+    if (!turn_messages.keepCommittedDiff(&ctx.updates, view.lifecycle_id.call_id, .{
         .path = handoff.tracker.raw_path,
         .old_text = handoff.tracker.previous_content,
         .new_text = view.after_content,
-    }) orelse return .{ .diff = .skipped, .tracker = .skipped };
-    ctx.updates.keepCommittedDiff(view.lifecycle_id.call_id, diff) catch |err| {
-        debug_trace.logf("acp", "tool call diff left out call_id={s} err={s}", .{ view.lifecycle_id.call_id, @errorName(err) });
-        return .{ .diff = .skipped, .tracker = .skipped };
-    };
+    })) return .{ .diff = .skipped, .tracker = .skipped };
     return .{ .diff = .published, .tracker = .skipped };
 }
 
@@ -3854,22 +3826,7 @@ fn publishDeferredToolCompletion(
     completion: agent_runtime.DeferredToolCompletion,
 ) agent_runtime.TransportPublicationOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const diff = ctx.updates.takeCommittedDiff(completion.transport_id);
-    defer if (diff) |value| value.deinit(ctx.alloc);
-    ctx.updates.sendToolCallCompletedWithDiff(
-        completion.transport_id,
-        if (diff) |value| value.view() else null,
-        completion.content_text,
-        completion.command_result_json,
-    ) catch |err| {
-        debug_trace.logf(
-            "acp",
-            "deferred ACP completion publication failed call_id={s} err={s}",
-            .{ completion.transport_id, @errorName(err) },
-        );
-        return .failed;
-    };
-    return .published;
+    return turn_messages.publishDeferredCompletion(&ctx.updates, completion);
 }
 
 const AcpWebSearchProgressContext = struct {
@@ -4680,10 +4637,7 @@ fn retainAcpGrant(raw_ctx: *anyopaque, tool_name: []const u8, target_path: []con
 fn emitEvent(raw_ctx: *anyopaque, event: agent_runtime.TurnEvent) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (lifecycleCardCall(event)) |call| {
-        // A call whose card went out already, or whose announcement failed,
-        // keeps nothing new; its announcement below answers as before.
-        const fresh = if (ctx.updates.publishedCallId(call.id)) |published| published == null else |_| false;
-        if (fresh) {
+        if (ctx.cardIsNew(call.id)) {
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
             defer arena_state.deinit();
             try ctx.rememberCardIdentity(arena_state.allocator(), call);

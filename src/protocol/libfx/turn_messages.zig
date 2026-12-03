@@ -1,8 +1,10 @@
 //! A turn's messages from each of its hook points: the loop's events
-//! (`emit`), a tool call's card (`announceCall`), and a compaction's start
-//! (`beginCompaction`). The other hook points, a call's completion, command
-//! output, MCP and web progress, the turn's end and a subagent's report, are
-//! `TurnUpdates` calls of their own. Every front end that shows a turn as
+//! (`emit`), a tool call's card (`announceCall`) and its start (`startCall`),
+//! a file edit's diff and its deferred completion (`keepCommittedDiff`,
+//! `publishDeferredCompletion`), a compaction's start (`beginCompaction`),
+//! and the turn's end (`endTurn`). The other hook points, a call's failure
+//! and completion, command output, MCP and web progress, and a subagent's
+//! report, are `TurnUpdates` calls of their own. Every front end that shows a turn as
 //! protocol messages calls these, fx acp for its clients and the TUI for
 //! itself, so both send the same messages in the same order
 //! (`tests/tla/acp/AcpTuiClient.tla` SameMessages). What only the front end
@@ -294,4 +296,89 @@ pub fn announceCall(updates: *TurnUpdates, host: Host, arena: Allocator, call: T
         .raw_input = raw_input,
         .meta = presentation.meta,
     });
+}
+
+/// The id a client knows a call by, after its card. Out of memory reaches
+/// the caller. Any other failure drops the card, so the call's updates go
+/// under "call_unknown".
+pub fn announcedCallId(updates: *TurnUpdates, host: Host, arena: Allocator, call: ToolCall) Allocator.Error![]const u8 {
+    return announceCall(updates, host, arena, call) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("acp", "tool call card dropped, updates use call_unknown call={s} err={s}", .{ call.id, @errorName(err) });
+            return "call_unknown";
+        },
+    };
+}
+
+/// The id of a call that starts to run (`announcedCallId`), after an
+/// `in_progress` update.
+pub fn startCall(updates: *TurnUpdates, host: Host, arena: Allocator, call: ToolCall) Allocator.Error![]const u8 {
+    const id = try announcedCallId(updates, host, arena, call);
+    updates.sendToolCallProgressText(id, null) catch {};
+    return id;
+}
+
+/// The turn's end: the core reports no more tool events once a turn
+/// finishes, so close what it left open, as the terminal transcript does at
+/// the same point.
+pub fn endTurn(updates: *TurnUpdates, outcome: types.TurnPresentationOutcome, cancel_requested: bool) void {
+    updates.finishOpenToolCalls(unfinishedToolCallText(outcome, cancel_requested));
+}
+
+/// The text of the final update for a tool call a finished turn left open.
+/// It matches the terminal transcript's wording for the same outcome. A
+/// requested cancel reads as one even when the turn ends as failed.
+pub fn unfinishedToolCallText(outcome: types.TurnPresentationOutcome, cancel_requested: bool) []const u8 {
+    if (cancel_requested) return "Cancelled";
+    return switch (outcome) {
+        .completed => "Tool completion was not reported",
+        .interrupted => "Cancelled",
+        .failed => "Tool failed",
+        .paused => "Tool state preserved for recovery",
+    };
+}
+
+/// The diff ACP's `diff` content can carry for `path`, or null, with the
+/// reason logged, when a side is too big or isn't UTF-8.
+pub fn fittingDiff(call_id: []const u8, diff: acp_types.ToolDiff) ?acp_types.ToolDiff {
+    if (acp_types.toolDiffFits(diff)) return diff;
+    debug_trace.logf("acp", "tool call diff left out call_id={s} old_bytes={d} new_bytes={d} limit={d}: a side is too big or not UTF-8", .{
+        call_id,
+        if (diff.old_text) |text| text.len else 0,
+        diff.new_text.len,
+        acp_types.max_tool_diff_side_bytes,
+    });
+    return null;
+}
+
+/// Keeps a committed file's diff for its call's completed update, which the
+/// turn sends right after (`publishDeferredCompletion`). Whether it kept one.
+pub fn keepCommittedDiff(updates: *TurnUpdates, call_id: []const u8, diff: acp_types.ToolDiff) bool {
+    const fitting = fittingDiff(call_id, diff) orelse return false;
+    updates.keepCommittedDiff(call_id, fitting) catch |err| {
+        debug_trace.logf("acp", "tool call diff left out call_id={s} err={s}", .{ call_id, @errorName(err) });
+        return false;
+    };
+    return true;
+}
+
+/// A file edit's completed update, with the diff `keepCommittedDiff` kept.
+pub fn publishDeferredCompletion(updates: *TurnUpdates, completion: agent_runtime.DeferredToolCompletion) agent_runtime.TransportPublicationOutcome {
+    const diff = updates.takeCommittedDiff(completion.transport_id);
+    defer if (diff) |value| value.deinit(updates.alloc);
+    updates.sendToolCallCompletedWithDiff(
+        completion.transport_id,
+        if (diff) |value| value.view() else null,
+        completion.content_text,
+        completion.command_result_json,
+    ) catch |err| {
+        debug_trace.logf(
+            "acp",
+            "deferred ACP completion publication failed call_id={s} err={s}",
+            .{ completion.transport_id, @errorName(err) },
+        );
+        return .failed;
+    };
+    return .published;
 }
