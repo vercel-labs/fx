@@ -6504,6 +6504,41 @@ test "a streamed word never moves to another row" {
     };
 }
 
+test "an open line shows its whole list or quote marker and the word that starts its row" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "> > alpha beta gamma", "1. [ ] alpha beta gamma", "- [x] alpha beta gamma" }) |source| {
+        var final_text: std.ArrayList(u8) = .empty;
+        defer final_text.deinit(alloc);
+        {
+            var processor = assistant_presentation.MarkdownProcessor{};
+            defer processor.deinit(alloc);
+            try processor.push(alloc, source, &final_text);
+            try processor.push(alloc, "\n", &final_text);
+            try processor.flush(alloc, &final_text);
+        }
+        const final_rows = try streamedRowsForTest(alloc, final_text.items, &.{}, 40);
+        defer alloc.free(final_rows);
+        defer freeRowsForTest(alloc, final_rows);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        try processor.push(alloc, source, &committed);
+        var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+        defer assistant_presentation.deinitEvents(alloc, &tail);
+        _ = try processor.renderProvisional(alloc, &tail);
+        const rows = try streamedRowsForTest(alloc, committed.items, tail.items, 40);
+        defer alloc.free(rows);
+        defer freeRowsForTest(alloc, rows);
+
+        // `alpha` starts its row after the marker, so it shows; `beta` waits.
+        const final_row = final_rows[0];
+        const through_alpha = (std.mem.find(u8, final_row, "alpha") orelse return error.TestMissingWord) + "alpha".len;
+        try std.testing.expectEqualStrings(final_row[0..through_alpha], rows[0]);
+    }
+}
+
 test "a streaming table never changes back to a wider layout" {
     const alloc = std.testing.allocator;
     const sources = [_][]const u8{ risk_table_source, path_column_table_source, decision_table_source, token_breaks_table_source, short_columns_table_source };
