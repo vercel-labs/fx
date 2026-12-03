@@ -2575,6 +2575,18 @@ fn persistUserPreferencesSilently(
     }
 }
 
+/// The notice for a level `model` does not offer. A catalog's model id is
+/// outside text, so its escapes show as text (R4.6). Caller owns the result.
+fn effortUnavailableText(alloc: std.mem.Allocator, effort: types.ReasoningEffort, model: []const u8) ![]u8 {
+    return alloc.print("{s} is not available for {f}", .{ effort.displayLabel(), text_utils.terminalSafe(model) });
+}
+
+test "the /settings effort notice draws escapes in the model id as text" {
+    const text = try effortUnavailableText(std.testing.allocator, types.ReasoningEffort.literal("xhigh"), "acme/\x1b[31mred");
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("xhigh is not available for acme/\\x1b[31mred", text);
+}
+
 pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change) !void {
     switch (change.setting) {
         .model => unreachable,
@@ -2610,10 +2622,7 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
                 return error.InvalidSettingsCatalogValue;
             const capabilities = app.resolvedModelCapabilities(provider_runtime.model(app));
             if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) {
-                const message = try app.alloc.print(
-                    "{s} is not available for {f}",
-                    .{ effort.displayLabel(), text_utils.terminalSafe(provider_runtime.model(app)) },
-                );
+                const message = try effortUnavailableText(app.alloc, effort, provider_runtime.model(app));
                 defer app.alloc.free(message);
                 try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
                 return;
