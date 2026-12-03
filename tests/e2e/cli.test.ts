@@ -686,6 +686,46 @@ describe("cli: version", () => {
   }
 });
 
+describe("cli: startup notes", () => {
+  test("an ignored proxy variable is a warning on fx status, not a note", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-e2e-proxy-status-warning-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    mkdirSync(workspace);
+    const gateway = startFakeGateway([]);
+
+    try {
+      const result = await runFx(["status"], {
+        cwd: realpathSync(workspace),
+        env: {
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "proxy-status-warning-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          HTTPS_PROXY: "socks5://127.0.0.1:1080",
+          https_proxy: undefined,
+          HTTP_PROXY: undefined,
+          http_proxy: undefined,
+          ALL_PROXY: undefined,
+          all_proxy: undefined,
+        },
+      });
+
+      expect(result.stderr.split("\n")).toContain(
+        "fx: warning: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.",
+      );
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
 describe("cli: output errors", () => {
   test(
     "a command that can't write its output says so instead of naming a dropped connection",

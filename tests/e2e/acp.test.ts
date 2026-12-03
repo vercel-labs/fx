@@ -6255,6 +6255,84 @@ describe("acp: model-independent", () => {
     }
   }, 60_000);
 
+  // Startup notes go to the first session only. This starts two sessions and returns each notice with the session it came on.
+  async function acpStartupNotices(
+    root: ReturnType<typeof createIsolatedRoot>,
+    env: Record<string, string | undefined>,
+  ): Promise<{ sessionIds: string[]; notices: { sessionId: string; severity: string; title: string }[] }> {
+    const client = await AcpClient.create({ cwd: root.workspace, env, args: ["acp"] });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+      const sessionIds: string[] = [];
+      for (const id of [2, 3]) {
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, id)) as any;
+        expect(created.error).toBeUndefined();
+        sessionIds.push(created.result.sessionId);
+      }
+      const notices = client.rawLines.flatMap((line) => {
+        const message = JSON.parse(line);
+        const update = message.params?.update;
+        if (update?.sessionUpdate !== "notice") return [];
+        return [{ sessionId: message.params.sessionId, severity: update.severity, title: update.title }];
+      });
+      return { sessionIds, notices };
+    } finally {
+      await client.close();
+    }
+  }
+
+  // The proxy note is the text net_proxy.ignoredProxyNote returns for an HTTPS_PROXY that names a socks5 proxy.
+  const IGNORED_PROXY_NOTE =
+    "HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.";
+  const IGNORED_PROXY_ENV = {
+    HTTPS_PROXY: "socks5://127.0.0.1:1080",
+    https_proxy: undefined,
+    HTTP_PROXY: undefined,
+    http_proxy: undefined,
+    ALL_PROXY: undefined,
+    all_proxy: undefined,
+  };
+  const REFUSED_BASE_URL_NOTE =
+    "FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.";
+
+  test("ACP sends an ignored proxy note once, as a warning notice on the first session", async () => {
+    const root = createIsolatedRoot("fx-acp-proxy-note-");
+    const gateway = startFakeGateway([]);
+    try {
+      const { sessionIds, notices } = await acpStartupNotices(root, {
+        ...fakeGatewayEnv(root, gateway),
+        ...IGNORED_PROXY_ENV,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      });
+      expect(notices).toEqual([{ sessionId: sessionIds[0], severity: "warning", title: IGNORED_PROXY_NOTE }]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("ACP sends the ignored proxy note and the refused FX_GATEWAY_BASE_URL warning in order, once each", async () => {
+    const root = createIsolatedRoot("fx-acp-startup-notes-");
+    const gateway = startFakeGateway([]);
+    try {
+      const { sessionIds, notices } = await acpStartupNotices(root, {
+        ...fakeGatewayEnv(root, gateway),
+        ...IGNORED_PROXY_ENV,
+        FX_GATEWAY_BASE_URL: "https://example.com/v1",
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      });
+      expect(notices).toEqual([
+        { sessionId: sessionIds[0], severity: "warning", title: IGNORED_PROXY_NOTE },
+        { sessionId: sessionIds[0], severity: "warning", title: REFUSED_BASE_URL_NOTE },
+      ]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   // An editor's MCP server is always loaded, so its tools are advertised to the
   // model on every turn, not found through toolbox. Full access ignores a deny
   // rule on one of them, as on every MCP path; ask and auto leave it out.

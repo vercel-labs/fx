@@ -5312,21 +5312,23 @@ pub fn sendSettingsHookNotices(
     }
 }
 
-/// Shows the refused `FX_GATEWAY_BASE_URL` warning once per process, on the first session that starts. A client without
-/// `session.notices` gets nothing: agent text outside a turn would show as a stray message.
-pub fn sendGatewayBaseUrlWarning(state: *server.ServerState, session_id: []const u8) void {
+/// Shows the startup notes once per process, on the first session that starts, each as a warning or an info notice.
+/// A client without `session.notices` gets none: agent text outside a turn would show as a stray message.
+pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void {
     if (comptime host_target.is_wasm) return;
-    const text = state.gateway_base_url_warning orelse return;
-    state.gateway_base_url_warning = null;
-    defer state.alloc.free(text);
+    const notes = state.startup_notes.items;
+    if (notes.len == 0) return;
+    defer state.clearStartupNotes();
     if (!state.client_notices) {
-        debug_trace.logf("acp", "kept gateway warning off ACP: client has no notices: bytes={d}", .{text.len});
+        debug_trace.logf("acp", "kept startup notes off ACP: client has no notices: count={d}", .{notes.len});
         return;
     }
     var ctx: AcpContext = .{ .alloc = state.alloc, .state = state, .session_id = session_id };
-    ctx.sendNotice(.warning, text) catch |err| {
-        debug_trace.logf("acp", "dropped gateway warning for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-    };
+    for (notes) |note| {
+        ctx.sendNotice(if (note.warning) .warning else .info, note.text) catch |err| {
+            debug_trace.logf("acp", "dropped startup note for ACP: bytes={d}: {s}", .{ note.text.len, @errorName(err) });
+        };
+    }
 }
 
 /// ACP sends a notice as plain text, so the topic is not shown.

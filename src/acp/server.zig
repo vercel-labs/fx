@@ -353,14 +353,20 @@ const ActivePrompt = struct {
 
 const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
 
+/// A startup note from config, such as a refused `FX_GATEWAY_BASE_URL`, owned by `ServerState` until a session shows it.
+pub const StartupNote = struct {
+    text: []u8,
+    warning: bool,
+};
+
 pub const ServerState = struct {
     configured_providers: @import("../core/config/configured_provider.zig").Registry = .{},
     alloc: Allocator,
     cfg: Config,
     writer: jsonrpc.Writer,
     initialized: bool = false,
-    /// The refused `FX_GATEWAY_BASE_URL` warning, owned here, until the first session shows it.
-    gateway_base_url_warning: ?[]u8 = null,
+    /// The startup notes, owned here, until the first session shows them.
+    startup_notes: std.ArrayList(StartupNote) = .empty,
     /// Selects fx's terminal or embedded base prompt for this connection.
     terminal_ui: bool = true,
     client_fs_read: bool = false,
@@ -464,10 +470,15 @@ pub const ServerState = struct {
         }
     }
 
+    /// Frees the startup notes that no session has shown yet.
+    pub fn clearStartupNotes(self: *ServerState) void {
+        for (self.startup_notes.items) |note| self.alloc.free(note.text);
+        self.startup_notes.clearAndFree(self.alloc);
+    }
+
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
-        if (self.gateway_base_url_warning) |text| self.alloc.free(text);
-        self.gateway_base_url_warning = null;
+        self.clearStartupNotes();
         // Terminals end with this process. Ending them first also releases
         // an active prompt waiting on one.
         if (self.cfg.allowsNativeTools()) self.terminal_client.closeOwnedTerminals();
@@ -3938,13 +3949,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             state.cfg.saved_directories_suppressed,
         );
     }
+    state.clearStartupNotes();
     for (startup.config_diagnostics) |diagnostic| {
-        if (diagnostic.cause == .refused_gateway_base_url) {
-            if (diagnostic.message) |text| {
-                const copy = try state.alloc.dupe(u8, text);
-                if (state.gateway_base_url_warning) |old| state.alloc.free(old);
-                state.gateway_base_url_warning = copy;
-            }
+        if (diagnostic.note()) |text| {
+            const copy = try state.alloc.dupe(u8, text);
+            errdefer state.alloc.free(copy);
+            try state.startup_notes.append(state.alloc, .{ .text = copy, .warning = diagnostic.isWarning() });
         }
         if (diagnostic.recovery_path != null) {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s} recovery_available=true", .{

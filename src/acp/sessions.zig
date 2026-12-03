@@ -618,7 +618,7 @@ fn writeNewSessionResponse(
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 
     try sendAvailableCommandsForState(state, alloc, session_id);
-    prompt_handler.sendGatewayBaseUrlWarning(state, session_id);
+    prompt_handler.sendStartupNotes(state, session_id);
 }
 
 pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -1284,7 +1284,7 @@ fn writeLoadSessionResponse(
     try out.writer.writeByte('}');
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
-    prompt_handler.sendGatewayBaseUrlWarning(state, state.active_session.?.session_id);
+    prompt_handler.sendStartupNotes(state, state.active_session.?.session_id);
 }
 
 fn freshAcpState(
