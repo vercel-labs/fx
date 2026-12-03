@@ -951,7 +951,7 @@ test("fx sessions repairs an entry that a lost index write left behind (D107)", 
     // The close wrote the log's own stamp, not a zero one, so the first
     // listing has nothing to repair and writes nothing, which is what a
     // read-only profile needs too (D107).
-    const closedEntry = afterFirstTurn.toString().split("\n").filter(Boolean).at(-1)!;
+    const closedEntry = endedJsonlLineTexts(afterFirstTurn.toString()).at(-1)!;
     expect(closedEntry).toContain('"op":"put"');
     expect(closedEntry).not.toContain('"log":0,');
     const firstListing = JSON.parse((await command(fixture, gateway, ["sessions", "--json"])).stdout);
@@ -970,9 +970,9 @@ test("fx sessions repairs an entry that a lost index write left behind (D107)", 
     expect(repairedRow.history_len).toBe(2);
     expect(repairedRow.updated_at_ms).toBeGreaterThan(firstRow.updated_at_ms);
     // And the repair is written, so the next listing need not read the log.
-    const listedLines = readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length;
+    const listedLines = endedJsonlLineTexts(readFileSync(indexPath, "utf8")).length;
     await command(fixture, gateway, ["sessions", "--json"]);
-    expect(readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length).toBe(listedLines);
+    expect(endedJsonlLineTexts(readFileSync(indexPath, "utf8")).length).toBe(listedLines);
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });

@@ -363,8 +363,7 @@ function expectStampsAreMadeTimes(run: Run) {
 /// What a turn's log holds, for comparing two binaries on the same turn.
 function logShape(run: Run) {
   const disk = diskTurn(run.folder, run.killed);
-  const compacted = readFileSync(join(run.folder, "log.jsonl"), "utf8").split("\n").filter((line) => line.includes('"kind":"compacted"')).length;
-  return { superseded: disk.superseded, calls: disk.calls, ended: disk.ended, compacted, summaries: run.summaries, tools: run.result?.tool_calls?.length, final: run.result?.final_output };
+  return { superseded: disk.superseded, calls: disk.calls, ended: disk.ended, compacted: disk.compacted, summaries: run.summaries, tools: run.result?.tool_calls?.length, final: run.result?.final_output };
 }
 
 /// The run's decisions, then the session log fx left. fx sends a request
