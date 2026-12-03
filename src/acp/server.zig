@@ -8828,7 +8828,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 });
             };
             pointWebSearchAtSession(session);
-            break :blk dropUnsupportedSpeeds(state, alloc, msg, session);
+            break :blk if (std.mem.eql(u8, old_model, value)) true else dropSpeedsOnModelChange(state, alloc, msg, session);
         };
         // The write succeeded: the model has changed, so the PostModelSwitch hooks hear of it.
         if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
@@ -9434,6 +9434,26 @@ fn dropUnsupportedSpeeds(
     }
     if (session.fast_mode and !kept.fast) {
         debug_trace.logf("acp", "fast mode turned off: model={s} does not offer it", .{session.model});
+        if (!try storeSessionFast(state, alloc, msg, session, false)) return false;
+    }
+    return true;
+}
+
+/// A real model change turns Fast and Ultrafast off, as the TUI's typed /model does, even when the new model
+/// offers them. The caller skips it when the model is unchanged. The PreModelSwitch check already decided the
+/// change, so it asks no ConfigChange of its own. Returns false after writing the error response.
+fn dropSpeedsOnModelChange(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+) !bool {
+    if (session.ultrafast_mode) {
+        debug_trace.logf("acp", "ultrafast mode turned off: model changed to {s}", .{session.model});
+        if (!try storeSessionUltrafast(state, alloc, msg, session, false)) return false;
+    }
+    if (session.fast_mode) {
+        debug_trace.logf("acp", "fast mode turned off: model changed to {s}", .{session.model});
         if (!try storeSessionFast(state, alloc, msg, session, false)) return false;
     }
     return true;
