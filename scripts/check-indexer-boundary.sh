@@ -27,7 +27,7 @@ while read_import; do
   fi
 done < "$zig_imports_dir/outside"
 if [[ -n "$reaching_in" ]]; then
-  printf 'Only %s/indexer.zig may be imported from outside the indexer:\n%s' "$folder" "$reaching_in" >&2
+  printf 'Only %s/indexer.zig may be imported from outside the indexer:\n%s' "$folder" "$reaching_in" | report
   exit 1
 fi
 
@@ -40,13 +40,13 @@ while read_import; do
   fi
 done < "$zig_imports_dir/inside"
 if [[ -n "$reaching_out" ]]; then
-  printf 'The indexer may import only std, its own files, io.zig and debug_trace.zig:\n%s' "$reaching_out" >&2
+  printf 'The indexer may import only std, its own files, io.zig and debug_trace.zig:\n%s' "$reaching_out" | report
   exit 1
 fi
 
 spawning="$(git grep --untracked -n -E 'std\.process|posix_spawn|execv[pe]*\(|fork\(|popen\(' -- "$folder" || true)"
 if [[ -n "$spawning" ]]; then
-  printf 'The indexer must never start a process:\n%s\n' "$spawning" >&2
+  printf 'The indexer must never start a process:\n%s\n' "$spawning" | report
   exit 1
 fi
 
@@ -65,6 +65,6 @@ for file in "${listing_features[@]}"; do
   fi
 done
 if [[ -n "$feature_spawning" ]]; then
-  printf '@-completion, glob_files and grep_files must list files through the indexer and never start a process:\n%s' "$feature_spawning" >&2
+  printf '@-completion, glob_files and grep_files must list files through the indexer and never start a process:\n%s' "$feature_spawning" | report
   exit 1
 fi

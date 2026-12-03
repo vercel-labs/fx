@@ -28,6 +28,6 @@ while read_import; do
   fi
 done < "$zig_imports_dir/store"
 if [[ -n "$reaching_out" ]]; then
-  printf 'The mod store builds standalone for its TLA+ labs, so store.zig, pins.zig, and manifest.zig may import only std, builtin, and each other:\n%s' "$reaching_out" >&2
+  printf 'The mod store builds standalone for its TLA+ labs, so store.zig, pins.zig, and manifest.zig may import only std, builtin, and each other:\n%s' "$reaching_out" | report
   exit 1
 fi

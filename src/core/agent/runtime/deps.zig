@@ -504,6 +504,12 @@ pub const AgentRuntimeDeps = struct {
         return self.push_system_notice(self.ctx, text);
     }
 
+    /// A plain notice about the context in the transcript where the host shows one, else the plain system notice.
+    pub fn pushContextInformation(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        if (self.push_interactive_notice) |push| return push(self.ctx, .{ .topic = "context", .tone = .neutral, .body = text });
+        return self.push_system_notice(self.ctx, text);
+    }
+
     pub fn pushTurnFailureNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
         if (self.push_turn_failure_notice) |push| return push(self.ctx, text);
         return self.push_system_notice(self.ctx, text);

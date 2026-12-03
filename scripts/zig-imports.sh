@@ -7,8 +7,10 @@
 # print each import as the reader's four fields, each ended by a NUL byte,
 # which a check reads back with read_import, so no check splits text.
 
-# The checks' patterns read a name byte by byte, so a byte that is not UTF-8
-# is a character too and every name can match them.
+# The checks read source, paths and git output as bytes: in a UTF-8 locale,
+# grep and awk skip or stop on a line that is not UTF-8, and bash's patterns
+# match no such byte, so a violation on that line or in that name would pass
+# unseen.
 export LC_ALL=C
 
 # A folder for the lists of imports a check saves, removed when it exits. A
@@ -37,7 +39,7 @@ zig_imports() {
   errors="$(mktemp)"
   git grep -l -z -e '@import' "$@" > "$list" 2> "$errors" || status=$?
   if ((status > 1)) || [[ -s "$errors" ]]; then
-    cat "$errors" >&2
+    report < "$errors"
     rm -f "$list" "$errors"
     echo "zig-imports: git grep failed with status $status" >&2
     return 2
@@ -75,4 +77,17 @@ name = display(sys.argv[2])
 for line in sys.argv[3].split("\n"):
     print(f"{name}:{display(line)}")
 ' "$(dirname "${BASH_SOURCE[0]}")" "$1" "$2"
+}
+
+# report prints its input to stderr with each line's control bytes and the
+# bytes that are not UTF-8 written as \xNN, the rule of display in
+# zig_imports.py, so a file name or a source line cannot drive the terminal.
+report() {
+  python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from zig_imports import display
+text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+sys.stderr.buffer.write("\n".join(display(line) for line in text.split("\n")).encode("utf-8"))
+' "$(dirname "${BASH_SOURCE[0]}")"
 }

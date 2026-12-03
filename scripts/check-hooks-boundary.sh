@@ -75,7 +75,7 @@ while read_import; do
   esac
 done < "$zig_imports_dir/outside"
 if [[ -n "$reaching_in" ]]; then
-  printf 'Only %s/hooks.zig may be imported from outside the hooks engine:\n%s' "$folder" "$reaching_in" >&2
+  printf 'Only %s/hooks.zig may be imported from outside the hooks engine:\n%s' "$folder" "$reaching_in" | report
   exit 1
 fi
 
@@ -88,7 +88,7 @@ while read_import; do
   fi
 done < "$zig_imports_dir/inside"
 if [[ -n "$reaching_out" ]]; then
-  printf 'The hooks engine may import only std and its own files:\n%s' "$reaching_out" >&2
+  printf 'The hooks engine may import only std and its own files:\n%s' "$reaching_out" | report
   exit 1
 fi
 
@@ -116,6 +116,6 @@ while IFS= read -r -d '' file; do
   fi
 done < <(git ls-files -z --cached --others --exclude-standard -- "$folder/*.zig")
 if [[ -n "$acting" ]]; then
-  printf 'The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:\n%s' "$acting" >&2
+  printf 'The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:\n%s' "$acting" | report
   exit 1
 fi

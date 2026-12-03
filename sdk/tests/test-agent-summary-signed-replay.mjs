@@ -20,7 +20,7 @@ if (backend === "wasm" && !supportsJspi()) {
 // that holds Claude's signed reasoning may stay after it unchanged.
 // Claude 4.6 and later binds its reasoning. fx gives this one a context window
 // of 200,000 tokens, so a few large replies fill it.
-const model = "anthropic/claude-opus-5.1";
+const model = "anthropic/claude-opus-5.5";
 const catalog = { object: "list", data: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 200_000, max_tokens: 8192 }] };
 const encoded = new TextEncoder();
 const signature = /SIG_[A-Za-z0-9_]+/g;

@@ -25,7 +25,7 @@ while read_import; do
   fi
 done < "$zig_imports_dir/outside"
 if [[ -n "$reaching_in" ]]; then
-  printf 'Only %s/agents.zig may be imported from outside the agents folder:\n%s' "$folder" "$reaching_in" >&2
+  printf 'Only %s/agents.zig may be imported from outside the agents folder:\n%s' "$folder" "$reaching_in" | report
   exit 1
 fi
 
@@ -37,7 +37,7 @@ while read_import; do
   fi
 done < "$zig_imports_dir/inside"
 if [[ -n "$screen_imports" ]]; then
-  printf 'An agent holds no screen or terminal state, so %s may not import src/ui, the terminal runtime, or main.zig:\n%s' "$folder" "$screen_imports" >&2
+  printf 'An agent holds no screen or terminal state, so %s may not import src/ui, the terminal runtime, or main.zig:\n%s' "$folder" "$screen_imports" | report
   exit 1
 fi
 
@@ -88,6 +88,6 @@ if ((${#targets[@]} > 0)); then
   fi
 fi
 if [[ -n "$one_step" ]]; then
-  printf 'An agent reaches no screen through the files it imports:\n%s' "$one_step" >&2
+  printf 'An agent reaches no screen through the files it imports:\n%s' "$one_step" | report
   exit 1
 fi

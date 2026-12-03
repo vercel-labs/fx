@@ -23,7 +23,7 @@ while read_import; do
   fi
 done < "$zig_imports_dir/outside"
 if [[ -n "$reaching_in" ]]; then
-  printf 'Only %s/compactor.zig may be imported from outside the compactor:\n%s' "$folder" "$reaching_in" >&2
+  printf 'Only %s/compactor.zig may be imported from outside the compactor:\n%s' "$folder" "$reaching_in" | report
   exit 1
 fi
 
@@ -36,6 +36,6 @@ while read_import; do
   fi
 done < "$zig_imports_dir/inside"
 if [[ -n "$reaching_out" ]]; then
-  printf 'The compactor may import only shared basics; hand anything else in through its API:\n%s' "$reaching_out" >&2
+  printf 'The compactor may import only shared basics; hand anything else in through its API:\n%s' "$reaching_out" | report
   exit 1
 fi

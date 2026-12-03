@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,6 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 HELPER = ROOT / "scripts" / "zig-imports.sh"
 READER = ROOT / "scripts" / "zig_imports.py"
 COMPACTOR_CHECK = ROOT / "scripts" / "check-compactor-boundary.sh"
+RECOVERY_CHECK = ROOT / "scripts" / "check-recovery-boundary.sh"
+RAW_CONTROL = (b"\x1b", b"\x07", b"\x9b", b"\xff")
 HOSTILE = "src/;touch pwned_marker|"
 
 
@@ -206,6 +209,95 @@ class ZigImportsTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn('src/app.zig:1:@import("core/compactor/checkpoint.zig")', result.stderr)
 
+
+    def run_bytes(self, *argv: str, stdin: bytes = b"") -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(list(argv), cwd=self.repo, input=stdin, capture_output=True)
+
+    def assert_no_raw_control(self, stderr: bytes) -> None:
+        for raw in RAW_CONTROL:
+            self.assertNotIn(raw, stderr)
+
+    def test_report_writes_control_and_undecoded_bytes_as_escapes(self) -> None:
+        script = "set -euo pipefail; source scripts/zig-imports.sh; report"
+        result = self.run_bytes("bash", "-c", script, stdin=b"a\x1b]52;c;aGk=\x07\nb\xc2\x9b\xff\x7f\nplain\n")
+        self.assertEqual(0, result.returncode)
+        self.assertEqual(b"", result.stdout)
+        self.assertEqual(b"a\\x1b]52;c;aGk=\\x07\nb\\x9b\\xff\\x7f\nplain\n", result.stderr)
+
+    def test_a_boundary_check_reports_paths_and_imports_safely(self) -> None:
+        shutil.copy(COMPACTOR_CHECK, self.repo / "scripts" / "check-compactor-boundary.sh")
+        self.write("src/core/compactor/compactor.zig", "pub fn run() void {}\n")
+        self.write("src/core/compactor/checkpoint.zig", "pub fn save() void {}\n")
+        (self.repo / "src" / "app\x1b]0;x\x07.zig").write_bytes(b'const inner = @import("core/compactor/checkpoint.zig");\n')
+        self.write("src/core/compactor/reach.zig", 'const x = @import("../\\x9b\\xff.zig");\n')
+        git(self.repo, "add", "-A")
+        result = self.run_bytes("bash", "scripts/check-compactor-boundary.sh")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assert_no_raw_control(result.stderr)
+        self.assertIn(b'src/app\\x1b]0;x\\x07.zig:1:@import("core/compactor/checkpoint.zig")', result.stderr)
+
+    def test_a_boundary_check_reports_source_lines_safely(self) -> None:
+        shutil.copy(RECOVERY_CHECK, self.repo / "scripts" / "check-recovery-boundary.sh")
+        self.write("src/core/recovery/recovery.zig", "pub fn step() void {}\n")
+        (self.repo / "src" / "core" / "recovery" / "plan.zig").write_bytes(
+            b"const t = std.time.timestamp(); // \x1b]0;x\x07 \x9b\xff\n"
+        )
+        git(self.repo, "add", "-A")
+        result = self.run_bytes("bash", "scripts/check-recovery-boundary.sh")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assert_no_raw_control(result.stderr)
+        self.assertIn(b"std.time.timestamp(); // \\x1b]0;x\\x07 \\x9b\\xff", result.stderr)
+
+    def test_a_violation_with_bytes_that_are_not_utf8_is_found(self) -> None:
+        # The checks read their input as bytes, so grep matches such a line.
+        shutil.copy(COMPACTOR_CHECK, self.repo / "scripts" / "check-compactor-boundary.sh")
+        self.write("src/core/compactor/compactor.zig", "pub fn run() void {}\n")
+        self.write("src/core/compactor/reach.zig", 'const x = @import("../\\x9b\\xff.zig");\n')
+        git(self.repo, "add", "-A")
+        result = self.run_bytes("bash", "scripts/check-compactor-boundary.sh")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assert_no_raw_control(result.stderr)
+        self.assertIn(b'src/core/compactor/reach.zig:1:@import("../\\x9b\\xff.zig")', result.stderr)
+
+    def test_a_source_path_that_is_not_utf8_is_found(self) -> None:
+        shutil.copy(COMPACTOR_CHECK, self.repo / "scripts" / "check-compactor-boundary.sh")
+        self.write("src/core/compactor/compactor.zig", "pub fn run() void {}\n")
+        self.write("src/core/compactor/checkpoint.zig", "pub fn save() void {}\n")
+        try:
+            (self.repo / "src" / "app\udc9b\udcff.zig").write_bytes(b'const c = @import("core/compactor/checkpoint.zig");\n')
+        except (OSError, UnicodeEncodeError):
+            self.skipTest("this file system refuses file names that are not UTF-8")
+        git(self.repo, "add", "-A")
+        result = self.run_bytes("bash", "scripts/check-compactor-boundary.sh")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assert_no_raw_control(result.stderr)
+        self.assertIn(b'src/app\\x9b\\xff.zig:1:@import("core/compactor/checkpoint.zig")', result.stderr)
+
+    def test_git_grep_errors_are_reported_safely(self) -> None:
+        script = 'set -euo pipefail; source scripts/zig-imports.sh; zig_imports -- "$1"'
+        result = self.run_bytes("bash", "-c", script, "bash", ":(\x07\x1b[2J)src")
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assert_no_raw_control(result.stderr)
+        self.assertIn(b"zig-imports: git grep failed", result.stderr)
+
+    def test_every_boundary_check_reads_bytes_from_the_start(self) -> None:
+        helper = HELPER.read_text(encoding="utf-8")
+        self.assertRegex(helper, r"(?m)^export LC_ALL=C$")
+        for check in sorted((ROOT / "scripts").glob("check-*-boundary.sh")):
+            with self.subTest(check=check.name):
+                code = [line for line in check.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
+                reads = [n for n, line in enumerate(code) if re.search(r"\b(grep|awk|sed|sort)\b", line)]
+                if not reads:
+                    continue  # such as check-libfx-boundary.sh, which only runs its Python check
+                sourced = next((n for n, line in enumerate(code) if line.startswith("source scripts/zig-imports.sh")), None)
+                self.assertIsNotNone(sourced)
+                self.assertTrue(all(n > sourced for n in reads), check.name)
+
+    def test_every_boundary_check_reports_through_report(self) -> None:
+        for check in sorted((ROOT / "scripts").glob("check-*-boundary.sh")):
+            for number, line in enumerate(check.read_text(encoding="utf-8").splitlines(), 1):
+                with self.subTest(check=check.name, line=number):
+                    self.assertNotIn(">&2", line.split("#", 1)[0])
 
     def add_compactor_check(self) -> None:
         shutil.copy(COMPACTOR_CHECK, self.repo / "scripts" / "check-compactor-boundary.sh")
