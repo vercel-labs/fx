@@ -124,12 +124,17 @@ type GatewayFixture = ReturnType<typeof startDynamicFakeGateway>;
 function createFixtureRoot(label: string): FixtureRoot {
   // Keep the root under /tmp with a short prefix so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", `fx-gw-${label}-`)));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), "{}");
-  return { root, home, workspace: realpathSync(workspace) };
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    return { root, home, workspace: realpathSync(workspace) };
+  } catch (err) {
+    rmSync(root, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 // Main compacts its turn while a subagent finishes. Both write main's

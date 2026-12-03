@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,6 +15,7 @@ import {
   rescoreResults,
   reusableRun,
   rootRequest,
+  runOne,
   startProxy,
   summarize,
   transformStream,
@@ -322,6 +323,42 @@ describe("tool schema A/B helpers", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("runOne removes its /tmp root, stops its proxy, and runs cleanup when setup or prompt throws", async () => {
+    const prefix = "fx-schema-ab-setup-throw-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const arm = { name: "a", key: "k", bin: "/nonexistent", variant: {} };
+
+    const failingSetup: Task = {
+      id: "setup-throw-1",
+      tool: "read_file",
+      setup() {
+        throw new Error("forced-schema-setup-throw");
+      },
+      prompt: () => "unused",
+      check: () => ({ pass: false, reason: "unused" }),
+    };
+    await expect(runOne(arm, "fake/model", failingSetup, 1, "fake-key")).rejects.toThrow("forced-schema-setup-throw");
+
+    let cleanedPorts: number[] = [];
+    const failingPrompt: Task = {
+      id: "setup-throw-2",
+      tool: "read_file",
+      setup() {},
+      prompt() {
+        throw new Error("forced-schema-prompt-throw");
+      },
+      check: () => ({ pass: false, reason: "unused" }),
+      cleanup({ port }) {
+        cleanedPorts.push(port);
+      },
+    };
+    await expect(runOne(arm, "fake/model", failingPrompt, 1, "fake-key")).rejects.toThrow("forced-schema-prompt-throw");
+    expect(cleanedPorts).toHaveLength(1);
+
+    const leaked = readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name));
+    expect(leaked).toEqual([]);
   });
 });
 

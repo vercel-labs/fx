@@ -732,11 +732,12 @@ async function schemaBlocker(): Promise<string | null> {
   const evalHelpers = await import(pathToFileURL(join(worktree, "tests", "evals", "eval-helpers.ts")).href);
   const home: string = evalHelpers.createIsolatedTestHome();
   const bodies: string[] = [];
-  const gateway = startDynamicFakeGateway((body: string) => {
-    bodies.push(body);
-    return fakeGatewayFinalText("schema probe done");
-  }, { models: [{ id: NEXT_MODEL, type: "language", tags: ["tool-use"] }] });
+  let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
   try {
+    gateway = startDynamicFakeGateway((body: string) => {
+      bodies.push(body);
+      return fakeGatewayFinalText("schema probe done");
+    }, { models: [{ id: NEXT_MODEL, type: "language", tags: ["tool-use"] }] });
     mkdirSync(join(home, ".fx"), { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { sandbox_execution: true } }));
     const proc = Bun.spawn([binary, "ask", "--json", "--no-save", "Probe the shell schema."], {
@@ -761,7 +762,7 @@ async function schemaBlocker(): Promise<string | null> {
     }
     return null;
   } finally {
-    gateway.stop();
+    gateway?.stop();
     evalHelpers.cleanupIsolatedTestHome(home);
   }
 }
@@ -909,6 +910,8 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
   const remoteSetup = await import(pathToFileURL(join(worktree, "tests", "e2e", "remote-setup-fixture.ts")).href);
   // The real path, so the pwd a local run prints matches it.
   const home: string = realpathSync(evalHelpers.createIsolatedTestHome());
+  let api: ReturnType<typeof startFakeVercelApi> | undefined;
+  try {
   const repos = [...new Set(Object.values(world.calls).map((c) => c.repo))].sort() as Repo[];
   // No folder name is a prefix of another: the fake API rewrites Mac paths with a plain string replace.
   const paths = Object.fromEntries(REPOS.map((repo) => [repo, join(home, "work", repo === "A" ? "repo" : "second-repo")])) as Record<Repo, string>;
@@ -939,7 +942,7 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
 
   let loginChanged = false;
   const defaultTeamId = f.drive.defaultTeam === false ? null : TEAM_ONE.id;
-  const api = startFakeVercelApi({
+  const fakeApi = startFakeVercelApi({
     users: {
       [VALID_TOKEN]: { ...USER, defaultTeamId },
       [OTHER_TOKEN]: { ...OTHER_USER, defaultTeamId },
@@ -957,12 +960,13 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
     afterRequest: (entry: { route: string }) => {
       if (world.loginChange && !loginChanged && entry.route === "user") {
         loginChanged = true;
-        api.signInAs(TEST_TOKEN, OTHER_USER);
+        fakeApi.signInAs(TEST_TOKEN, OTHER_USER);
         writeLogin(home, world.loginChange.to, f.drive.cliTeam ?? null);
       }
     },
   });
-  Object.assign(api.faults, f.drive.faults ?? {});
+  api = fakeApi;
+  Object.assign(fakeApi.faults, f.drive.faults ?? {});
 
   // Where each call is in the script, by turn.
   let turn = 1;
@@ -1255,9 +1259,11 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
   if (f.run) {
     run = { events: remoteRunEvents(f, api, commands, [...results.values()], { stopAt, cmdEditAt, macEditAt, file, remoteFile: file ? api.remotePath(file) : null, pushed }) };
   }
-  api.stop();
-  evalHelpers.cleanupIsolatedTestHome(home);
   return { setup, run, problems };
+  } finally {
+    api?.stop();
+    evalHelpers.cleanupIsolatedTestHome(home);
+  }
 }
 
 /// The remote run's events from the fake API's log, its commands, the

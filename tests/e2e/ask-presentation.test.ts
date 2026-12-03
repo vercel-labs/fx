@@ -89,21 +89,21 @@ afterEach(async () => {
 function createRoot() {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", "fx-e2e-ask-presentation-")));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  roots.push(root);
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
 function createShortRoot() {
   const root = realpathSync(mkdtempSync("/tmp/fx-ask-terminal-"));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
   mkdirSync(workspace);
-  roots.push(root);
   return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
 }
 
