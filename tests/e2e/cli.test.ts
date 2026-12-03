@@ -5177,9 +5177,9 @@ describe("cli: sessions", () => {
         expect(failure.error).toContain("AccessDenied");
         expect(failure.error).toContain("run `fx doctor`");
         expect(snapshotSessionData(join(home, ".fx"))).toEqual(before);
-        // The rows the listing read are kept, so the next one need not read
-        // these sessions again; no session file changed.
-        expect(existsSync(join(home, ".fx", "sessions", ".resume-catalog"))).toBe(true);
+        // Their event logs cannot be read, so whether each is a child's
+        // cannot be told: they are listed, and nothing is written back.
+        expect(existsSync(join(home, ".fx", "sessions", ".resume-catalog"))).toBe(false);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
