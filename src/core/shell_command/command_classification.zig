@@ -182,6 +182,13 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
     // `CI=a;rm -rf /tmp/x`, leaves the cursor on it, so the tail starts
     // there, `;rm -rf /tmp/x`, and the analysis splits it at its operators.
     while (next_token(command, cursor)) |token| {
+        // A newline ends the command, so the words on the next line are no
+        // prefix of it: the tail starts there, and a word there that the
+        // loop would refuse cannot bring back the redirections of this line.
+        if (peeled) {
+            const at = skipArgumentBlanks(command, cursor);
+            if (at < command.len and command[at] == '\n') return command[at + 1 ..];
+        }
         if (is_env_assignment(token.text)) {
             if (!is_safe_env_assignment(token.text)) return original;
             cursor = word_end(command, token.start) orelse return original;
@@ -540,62 +547,59 @@ fn skipArgumentBlanks(command: []const u8, start: usize) usize {
 
 /// The part of a shell word before its first redirection, which is all the
 /// program gets of it: `-o` of `-o> out`, and nothing of `> out`, `&> out`,
-/// or `2>&1`, whose digits name a file descriptor. A `<` or `>` in quotes or
-/// after a `\` is part of the argument, and a line continuation is no byte of
-/// it, as in `2\<newline>> out`.
+/// or `2>&1`, whose digits name a file descriptor. A `<` or `>` after a `\`
+/// or in a quote or substitution, read as `word_end` reads them, is part of
+/// the argument, and a line continuation is no byte of it, as in
+/// `2\<newline>> out`.
 fn argumentPart(word: []const u8) []const u8 {
-    var quote: u8 = 0;
     var i: usize = 0;
-    while (i < word.len) : (i += 1) {
-        const ch = word[i];
-        if (quote != 0) {
-            if (ch == quote) {
-                quote = 0;
-            } else if (quote == '"' and ch == '\\') {
-                i += 1;
-            }
-            continue;
-        }
-        switch (ch) {
-            '\\' => i += 1,
-            '\'', '"' => quote = ch,
+    while (i < word.len) {
+        switch (word[i]) {
+            '\\' => {
+                i += 2;
+                continue;
+            },
             '<', '>' => return if (isJoinedDigits(word[0..i])) "" else word[0..i],
             '&' => if (lex.byteAfterContinuations(word, i + 1) == '>') return word[0..i],
             else => {},
         }
+        i = pieceEnd(word, i, .word, 0) orelse return word;
     }
     return word;
 }
 
 /// Whether an unquoted `<<` or `<<-` in `word` opens a here-document. A
-/// here-string, `<<<`, opens none.
+/// here-string, `<<<`, opens none. Quotes, `$'...'`, and substitutions are
+/// read as `word_end` reads them, so a `<<` after a quote that one holds, as
+/// in `"$(echo '"')"<<EOF`, is found where it is.
 fn holdsHereDocument(word: []const u8) bool {
-    var quote: u8 = 0;
     var i: usize = 0;
-    while (i < word.len) : (i += 1) {
-        const ch = word[i];
-        if (quote != 0) {
-            if (ch == quote) {
-                quote = 0;
-            } else if (quote == '"' and ch == '\\') {
-                i += 1;
-            }
-            continue;
-        }
-        switch (ch) {
-            '\\' => i += 1,
-            '\'', '"' => quote = ch,
+    while (i < word.len) {
+        switch (word[i]) {
+            '\\' => {
+                i += 2;
+                continue;
+            },
             '<' => {
                 const second = lex.skipLineContinuations(word, i + 1);
-                if (second >= word.len or word[second] != '<') continue;
-                const third = lex.skipLineContinuations(word, second + 1);
-                if (third >= word.len or word[third] != '<') return true;
-                i = third;
+                if (second < word.len and word[second] == '<') {
+                    const third = lex.skipLineContinuations(word, second + 1);
+                    if (third >= word.len or word[third] != '<') return true;
+                    i = third + 1;
+                    continue;
+                }
             },
             else => {},
         }
+        i = pieceEnd(word, i, .word, 0) orelse return false;
     }
     return false;
+}
+
+/// Whether `command` opens a here-document outside quotes and
+/// substitutions, read as `holdsHereDocument` reads a word.
+pub fn opensHereDocument(command: []const u8) bool {
+    return holdsHereDocument(command);
 }
 
 /// Whether `text`, with its line continuations taken out, is only digits.
@@ -635,19 +639,29 @@ fn joinedEql(text: []const u8, want: []const u8) bool {
 /// ends at a control operator or a newline, and a redirection is none: in
 /// `nice -n > out rm`, `rm` is the value of `-n`. When `-n` has no value
 /// before an operator, a newline, or a comment, nice fails there and the
-/// command after it runs, so the arguments end there. Null when a word is
-/// never closed or holds a here-document.
+/// command after it runs, so the arguments end there. The redirections after
+/// the arguments go with them, as in `nice -n 5 > out; rm`, up to the
+/// program or to what ends the command. Null when a word is never closed or
+/// holds a here-document.
 fn skip_nice_args(command: []const u8, start: usize) ?usize {
+    var cursor = start;
     const first = nextArgument(command, start) orelse return null;
     if (joinedEql(first.text, "-n")) {
         const value = nextArgument(command, first.end) orelse return null;
-        return if (value.text.len == 0 and value.end >= command.len) start else value.end;
+        if (value.text.len == 0) return if (value.end >= command.len) start else value.end;
+        cursor = value.end;
+    } else {
+        var bytes: JoinedBytes = .{ .text = first.text };
+        if (bytes.next() == '-') {
+            if (bytes.next()) |second| {
+                if (is_ascii_digit(second)) cursor = first.end;
+            }
+        }
     }
-    var bytes: JoinedBytes = .{ .text = first.text };
-    if (bytes.next() == '-') {
-        if (bytes.next()) |second| if (is_ascii_digit(second)) return first.end;
-    }
-    return start;
+    // The program starts after the redirections that follow nice's own
+    // arguments, or the command ends at an operator, a newline, or a comment.
+    const program = nextArgument(command, cursor) orelse return null;
+    return if (program.text.len == 0 and program.start >= command.len) cursor else program.start;
 }
 
 /// Where `stdbuf`'s own arguments, the ones that start with `-`, end after
@@ -1275,6 +1289,18 @@ test "nice and stdbuf read the arguments they get, and a redirection is none of 
     // A `>` in quotes or after a `\` is an argument, here the value of `-n`.
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n '>' rm -rf /tmp/x"));
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n \\> rm -rf /tmp/x"));
+}
+
+test "the tail starts on the next line when a wrapper's arguments end at a newline" {
+    // The next line's words are no prefix of the line before, so a word there
+    // that the tail would refuse, as `MY_SECRET=1`, leaves the redirection of
+    // the line before out of the tail.
+    try std.testing.expectEqualStrings("MY_SECRET=1 rm -rf /tmp/x", analysis_command_tail("nice -n > out\nMY_SECRET=1 rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("env -u FOO; rm -rf /tmp/x", analysis_command_tail("stdbuf -o > out\nenv -u FOO; rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n 5 > out\nrm -rf /tmp/x"));
+    // The redirections after nice's own arguments are no part of the tail.
+    try std.testing.expectEqualStrings("; rm -rf /tmp/x", analysis_command_tail("nice -n 5 > out; rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice > out rm -rf /tmp/x"));
 }
 
 test "nice's and stdbuf's arguments end where the command does" {
