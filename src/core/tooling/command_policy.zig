@@ -11,8 +11,19 @@ pub const DestructiveEffect = enum {
 /// position. Unknown wrappers and quoted or argument text remain unresolved.
 pub fn destructive_effect_for(command: []const u8) ?DestructiveEffect {
     var buffer: [max_joined_command_bytes]u8 = undefined;
-    const analysis = command_classification.analysis_command_tail(joinLineContinuations(command, &buffer));
-    return destructive_effect_in_analysis(analysis);
+    for (analysisTails(joinLineContinuations(command, &buffer))) |analysis| {
+        if (destructive_effect_in_analysis(analysis)) |effect| return effect;
+    }
+    return null;
+}
+
+/// The command's tail past its safe prefixes as each shell reads two or more
+/// digits right before `<` or `>`: dash and zsh read a word, so
+/// `nice -n 10>/dev/null rm` runs `rm`, and bash reads a file descriptor, so
+/// `nice -n 5 10>/dev/null rm` runs `rm`. A command gets a note when either
+/// shell runs what the note is about.
+fn analysisTails(command: []const u8) [2][]const u8 {
+    return .{ command_classification.analysis_command_tail(command), command_classification.bashAnalysisCommandTail(command) };
 }
 
 /// Returns a short policy note for command text with a high-risk shape.
@@ -25,12 +36,13 @@ pub fn command_risk_note_for(command: []const u8) ?[]const u8 {
 pub fn command_safer_alternative_for(written: []const u8) ?[]const u8 {
     var buffer: [max_joined_command_bytes]u8 = undefined;
     const command = joinLineContinuations(written, &buffer);
-    const analysis = command_classification.analysis_command_tail(command);
-    if (destructive_effect_in_analysis(analysis)) |risk| {
-        return safer_alternative_for_risk(risk);
+    const tails = analysisTails(command);
+    for (tails) |tail| {
+        if (destructive_effect_in_analysis(tail)) |risk| return safer_alternative_for_risk(risk);
     }
 
     if (has_shell_boundary(command)) return null;
+    const analysis = tails[0];
     const base = command_classification.base_command_token(analysis) orelse return null;
     if (std.mem.eql(u8, base, "cat") or std.mem.eql(u8, base, "less") or std.mem.eql(u8, base, "more")) {
         return "safer: use read_file for file inspection";
@@ -66,7 +78,13 @@ pub fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr
     if (exit_code == 0) return null;
 
     var buffer: [max_joined_command_bytes]u8 = undefined;
-    const analysis = command_classification.analysis_command_tail(joinLineContinuations(command_text, &buffer));
+    for (analysisTails(joinLineContinuations(command_text, &buffer))) |analysis| {
+        if (exitAnnotationFor(analysis, exit_code, stderr_text)) |note| return note;
+    }
+    return null;
+}
+
+fn exitAnnotationFor(analysis: []const u8, exit_code: i64, stderr_text: []const u8) ?[]const u8 {
     // A command that opens a here-document has no terminal segment, as its
     // body is no command, so it gets no note.
     const terminal = command_classification.terminal_exit_segment(analysis) orelse return null;
@@ -1199,8 +1217,8 @@ test "command notes read nice's and stdbuf's arguments past their redirections" 
 }
 
 test "command notes read two or more digits before a redirection as an argument, as dash does" {
-    // dash, /bin/sh on Linux, passes `10` to nice, stdbuf, or timeout and
-    // runs the program after it. bash and zsh read a file descriptor and fail.
+    // dash, /bin/sh on Linux, and zsh pass `10` to nice, stdbuf, or timeout
+    // and run the program after it. bash reads a file descriptor and fails.
     for ([_][]const u8{
         "nice -n 10>/dev/null rm -rf /tmp/x",
         "stdbuf -o 10>/dev/null rm -rf /tmp/x",
@@ -1213,6 +1231,41 @@ test "command notes read two or more digits before a redirection as an argument,
         try std.testing.expectEqualStrings("note: command may remove files forcefully", note);
     }
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice -n 10>/dev/null grep foo", 1, "").?);
+}
+
+test "command notes read two or more digits before a redirection as bash does too" {
+    // bash reads `10>/dev/null` as a redirection only, so each of these runs
+    // the program after nice's, stdbuf's, timeout's, or env's own words.
+    const commands = [_][]const u8{
+        "nice -n 5 10>/dev/null ",
+        "nice 10>/dev/null ",
+        "nice 10>/dev/null -n 5 ",
+        "nice -n 10>/dev/null 5 ",
+        "stdbuf -oL 10>/dev/null ",
+        "stdbuf -o 10>/dev/null L ",
+        "timeout 10>/dev/null 5 ",
+        "env 10>/dev/null CI=1 ",
+    };
+    inline for (commands) |prefix| {
+        const removal = prefix ++ "rm -rf /tmp/x";
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(removal) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{removal});
+            return err;
+        };
+        try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(removal).?);
+        const grep = prefix ++ "grep foo";
+        std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation(grep, 1, "") orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{grep});
+            return err;
+        };
+    }
+    // dash reads `1\<newline>0` as `10` and passes it to timeout, also where a
+    // `$` keeps the policy from joining the line continuation first.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$(echo 1) timeout 1\\\n0>/dev/null rm -rf /tmp/x").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("timeout 1\\\n0>/dev/null grep $HOME", 1, "").?);
+    // One digit is a file descriptor in every shell, so `rm` is the value of
+    // `-n`, and nothing is removed.
+    try std.testing.expect(command_risk_note_for("nice -n 2>/dev/null rm -rf /tmp/x") == null);
 }
 
 test "nice's and stdbuf's arguments end at a newline, a comment, or an operator, so the next command is read" {
