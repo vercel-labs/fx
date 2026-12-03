@@ -8048,10 +8048,10 @@ test "app_input_runtime bare model Tab opens on current scrolled selection befor
 
     try std.testing.expectEqual(ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
     try std.testing.expectEqualStrings(current_model, app.input_runtime.picker.model_picker_pending_model.items);
-    // The effort stage lands on the product default rather
-    // than the session's current effort.
+    // The effort stage lands on the level the model runs at for the
+    // session's effort, so Enter keeps it.
     try std.testing.expectEqual(
-        0,
+        1,
         app.input_runtime.picker.model_picker_effort_index,
     );
     try std.testing.expect(app.input_runtime.picker.selectedModelPickerFast());

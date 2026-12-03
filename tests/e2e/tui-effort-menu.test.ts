@@ -1003,6 +1003,48 @@ test.skipIf(!tmuxAvailable())("on a custom connection, /effort lists the levels 
   }
 }, TIMEOUT);
 
+test.skipIf(!tmuxAvailable())("/settings selects the level the model runs at for a saved effort it does not list, and Right steps on from it", async () => {
+  const current = await launch({ settings: { effort: "max" } });
+  const { session } = current;
+  await session.waitForPane((pane) => /^auto · thinker · xhigh *$/m.test(pane), 5_000);
+  await session.sendText("/settings");
+  await session.waitForText("←→ change", 5_000);
+  await session.sendLiteral("reason");
+  await session.waitForText("Reasoning effort", 5_000);
+  // xhigh is the last level, so Right wraps to default.
+  await session.sendKeys("Right");
+  const deadline = Date.now() + 5_000;
+  while (savedEffort(current) === "max" && Date.now() < deadline) await Bun.sleep(25);
+  expect(savedEffort(current)).toBe("auto");
+  await session.sendKeys("Escape");
+  await session.waitForComposer(5_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("picking a model with /model starts its effort step on the level it runs at, and Enter keeps the saved effort", async () => {
+  // acme/narrow lists only low and high, so the saved xhigh runs at high.
+  const narrow = { ...catalog[0]!, id: "acme/narrow", released: 150, reasoning_options: [{ type: "effort", values: ["low", "high"] }] };
+  const current = await launch({ settings: { effort: "xhigh" }, catalog: [...catalog, narrow] });
+  const { session, gateway } = current;
+  await session.waitForPane((pane) => /^auto · thinker · xhigh *$/m.test(pane), 5_000);
+  await session.sendLiteral("/model acme/narrow");
+  await session.waitForText("acme/narrow", 5_000);
+  await session.sendKeys("Enter");
+  // The effort step shows the levels and starts on high, not default.
+  await session.waitForPane((pane) => pane.includes("default") && pane.includes("low") && pane.includes("high"), 5_000);
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => /^auto · narrow · high *$/m.test(pane), 5_000);
+  await session.waitForComposer(5_000);
+  // The saved wish stays xhigh, for the models that offer it.
+  expect(savedEffort(current)).toBe("xhigh");
+  await session.sendText("question on narrow");
+  await session.waitForPane(() => gateway.requests.some((request) => request.body.includes("question on narrow")), 10_000);
+  await session.waitForComposer(10_000);
+  const sent = gateway.requests.find((request) => request.body.includes("question on narrow"))!;
+  expect(JSON.parse(sent.body).reasoning).toBe("high");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
 test.skipIf(!tmuxAvailable())("a saved effort the model does not list shows the level the model runs at, goes out with every message, and prints no notice", async () => {
   // The catalog lists low to xhigh for the model, like Gemini 4 Neon, and the
   // saved effort is max, as for a model that offers it.
@@ -1017,6 +1059,11 @@ test.skipIf(!tmuxAvailable())("a saved effort the model does not list shows the 
   const chat = gateway.requests.filter((request) => request.body.includes("question"));
   expect(chat).toHaveLength(2);
   expect(chat.map((request) => JSON.parse(request.body).reasoning)).toEqual(["xhigh", "xhigh"]);
+  // The turn context names the level the requests use, not the saved one.
+  for (const request of chat) {
+    expect(request.body).toContain("effort: xhigh");
+    expect(request.body).not.toContain("effort: max");
+  }
   const scrollback = await session.captureFullScrollback();
   expect(scrollback).not.toContain("is not available for");
   // The saved wish stays max, for the models that offer it.

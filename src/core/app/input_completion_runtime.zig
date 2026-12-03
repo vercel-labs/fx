@@ -1420,7 +1420,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                         try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, model_capabilities.reasoningEffortIndex(capabilities, effort), true, false, .fast);
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, effort, pickerFastMode(app, agent, model), false);
+                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, pickedEffort(app, agent, raw, effort), pickerFastMode(app, agent, model), false);
                     }
                     app.shell.render_requests.request(.footer);
                     return true;
@@ -1436,7 +1436,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     };
                     const effort = model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index);
                     app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                    try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, capabilities, effort, speed.fast_mode, speed.ultrafast_mode);
+                    try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, capabilities, pickedEffort(app, agent, capabilities, effort), speed.fast_mode, speed.ultrafast_mode);
                     app.shell.render_requests.request(.footer);
                     return true;
                 },
@@ -1593,11 +1593,13 @@ pub fn CompletionRuntime(comptime App: type) type {
             } else {
                 try setModelComposerText(app, "/model {s} auto ", .{model});
             }
-            // Preselect the product effort default, and Fast mode when supported.
+            // Preselect the level the model runs at for the saved effort
+            // (`model_capabilities.reasoningEffortIndex`), so Enter keeps it,
+            // and Fast mode when supported.
             try app.input_runtime.picker.beginModelPickerFlow(
                 app.alloc,
                 model,
-                model_capabilities.reasoningEffortIndex(capabilities, .auto),
+                model_capabilities.reasoningEffortIndex(capabilities, pickerTarget(app, agent).effort),
                 supports_fast,
                 false,
                 stage,
@@ -1613,6 +1615,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             var offered = capabilities;
             offered.supports_fast_mode = token_pass.offersFastMode(token_pass_team.paysFor(model), capabilities.supports_fast_mode);
             return offered;
+        }
+
+        /// The effort a pick saves: the saved effort itself when `picked` is the
+        /// level the model runs at for it, as the picker preselects it, so Enter
+        /// keeps the wish for the models that offer it; else `picked`.
+        fn pickedEffort(app: *App, agent: *AppAgent, capabilities: model_capabilities.Capabilities, picked: types.ReasoningEffort) types.ReasoningEffort {
+            const wish = pickerTarget(app, agent).effort;
+            return if (model_capabilities.effectiveEffort(capabilities, wish).eql(picked)) wish else picked;
         }
 
         /// The agent a picker pick applies to: the one a wait card or worker
