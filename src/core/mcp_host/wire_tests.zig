@@ -1165,10 +1165,14 @@ test "every saved input of the mcp_auth_restore fuzz target starts with the leng
 /// The statuses `fuzzOauthAnswers` gives a token endpoint's answer, by the index it reads.
 const oauth_answer_statuses = [_]u16{ 200, 302, 400, 401, 429, 500, 503 };
 
+/// The longest body `fuzzOauthAnswers` reads. A saved body longer than this reads as empty.
+const oauth_answer_body_cap = 1024;
+
 /// An input as `fuzzOauthAnswers` reads it: the body as a slice (`fuzz_seed.slices`), then the index of its status
 /// in `oauth_answer_statuses` as 8 little-endian bytes.
 fn oauthAnswerSeed(comptime body: []const u8, comptime status: u16) []const u8 {
     return comptime encoded: {
+        if (body.len > oauth_answer_body_cap) @compileError("a seed body is longer than oauth_answer_body_cap");
         const at = for (oauth_answer_statuses, 0..) |known, i| {
             if (known == status) break i;
         } else @compileError("not a fuzzed status");
@@ -1197,11 +1201,11 @@ test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes a
     });
 }
 
-test "every saved input of the OAuth answers target holds the length of the body it names, and the status that follows" {
+test "every saved input of the OAuth answers target holds the length of a body that fits its buffer, and the status that follows" {
     // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), and its
     // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
     for (oauth_answer_seeds ++ @import("fuzz_corpus").mcp_oauth_answers.*) |input| {
-        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < oauth_answer_statuses.len) catch |err| {
+        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and input.len - 12 <= oauth_answer_body_cap and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < oauth_answer_statuses.len) catch |err| {
             std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
             return err;
         };
@@ -1216,7 +1220,7 @@ test "every saved input of the OAuth answers target holds the length of the body
 /// server sent it, because every surface that shows it escapes it.
 fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     const oauth = mcp.auth.oauth;
-    var buffer: [1024]u8 = undefined;
+    var buffer: [oauth_answer_body_cap]u8 = undefined;
     const body = buffer[0..smith.slice(&buffer)];
     const status = oauth_answer_statuses[smith.valueRangeLessThan(u8, 0, oauth_answer_statuses.len)];
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
