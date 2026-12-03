@@ -16922,6 +16922,7 @@ const DRAIN_TYPED = "typed while the history lands";
 /// `src/ui/transcript/runtime.zig`), and one history row's bytes: two
 /// indent spaces, `history line 00001 alpha beta gamma`, and a newline.
 const DRAIN_FRAME_BYTES = 128 * 1024;
+const DRAIN_MID_SLICE_BYTES = 8 * 1024;
 const DRAIN_ROW_BYTES = 38;
 
 type DrainCase = {
@@ -16938,6 +16939,9 @@ type DrainCase = {
   /// `duringDrain` writes the rest of the history itself, so a typed
   /// prompt finds it written.
   drainEndsBeforeSend?: boolean;
+  /// Lowers the per-frame history budget via `FX_TEST_HISTORY_SLICE_BYTES`
+  /// for tests that assert mid-drain state instead of racing a few frames.
+  sliceBytes?: number;
 };
 
 /// `text` as one bracketed paste, in the hex form `sendHexBytes` takes.
@@ -16997,10 +17001,10 @@ function drainFrames(trace: string) {
 
 /// The fill is paced: at least one frame for each byte budget of history,
 /// and no frame writes more rows than one budget holds.
-function expectPacedFill(frames: ReturnType<typeof drainFrames>, lines: number) {
+function expectPacedFill(frames: ReturnType<typeof drainFrames>, lines: number, frameBytes = DRAIN_FRAME_BYTES) {
   expect(frames.written).toBe(true);
-  expect(frames.history_frames).toBeGreaterThanOrEqual(Math.ceil((lines * DRAIN_ROW_BYTES) / DRAIN_FRAME_BYTES));
-  expect(frames.most_rows_in_one_frame).toBeLessThanOrEqual(Math.ceil(DRAIN_FRAME_BYTES / DRAIN_ROW_BYTES));
+  expect(frames.history_frames).toBeGreaterThanOrEqual(Math.ceil((lines * DRAIN_ROW_BYTES) / frameBytes));
+  expect(frames.most_rows_in_one_frame).toBeLessThanOrEqual(Math.ceil(frameBytes / DRAIN_ROW_BYTES));
 }
 
 /// Saves a session whose answer is `lines` numbered lines, resumes it, and
@@ -17056,7 +17060,12 @@ async function resumeLongHistory(options: DrainCase) {
     expect(code).toBe(0);
     seeding = false;
     const sessionId = JSON.parse(out).session_id;
-    const terminalEnv = { ...env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "scroll,input,session" };
+    const terminalEnv = {
+      ...env,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "scroll,input,session",
+      ...(options.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(options.sliceBytes) } : {}),
+    };
     const prompt = options.send === "launch" ? ` ${shellQuote(DRAIN_PROMPT)}` : "";
     const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}${prompt}`;
     terminal = await TmuxSession.create({
@@ -17073,9 +17082,7 @@ async function resumeLongHistory(options: DrainCase) {
     }
     if (options.send !== "launch") await terminal.waitForComposer(TIMEOUT);
     await options.duringDrain?.(terminal, committed);
-    if (options.send === "none") {
-      await waitForCondition(committed, "the resumed history in scrollback", 90_000);
-    } else {
+    if (options.send !== "none") {
       if (options.send === "typed") {
         // Unless `duringDrain` wrote it, the history is still being written,
         // so the prompt lands in the middle of it.
@@ -17101,6 +17108,7 @@ async function resumeLongHistory(options: DrainCase) {
       hold.release(DRAIN_DONE);
       await terminal.waitForReplyAndTurnEnd(DRAIN_DONE, TIMEOUT);
     }
+    await waitForCondition(committed, "the resumed history in scrollback", 90_000);
     const scrollback = await terminal.captureFullScrollback();
     const frames = drainFrames(trace());
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -17117,31 +17125,33 @@ async function resumeLongHistory(options: DrainCase) {
 
 /// What every prompt case must show: the whole history once and in order
 /// above the prompt, written one byte budget a frame.
-function expectFinishedDrain(result: Awaited<ReturnType<typeof resumeLongHistory>>, lines: number) {
+function expectFinishedDrain(result: Awaited<ReturnType<typeof resumeLongHistory>>, lines: number, frameBytes = DRAIN_FRAME_BYTES) {
   expect(result.scrollback).toEqual({
     history_rows: lines, repeats: 0, out_of_order: 0, first_missing: [], prompt_rows: 1, prompt_below_history: true,
   });
-  expectPacedFill(result.frames, lines);
+  expectPacedFill(result.frames, lines, frameBytes);
 }
 
 describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is written into scrollback", () => {
-  // Each case's history needs several frames, so a prompt typed when the
-  // composer shows lands while rows are still owed.
+  // Launch cases keep the default 128 KiB budget to check real pacing; cases
+  // that assert mid-drain state (`committed() === false`) lower the per-frame
+  // slice so a fast build cannot finish in a handful of frames before tmux
+  // delivers the keystrokes.
   for (const lines of [6000, 18_000]) {
     test(`fx --resume with a prompt, ${lines} lines: the turn shows while it runs, and the history lands once, in order`, async () => {
       expectFinishedDrain(await resumeLongHistory({ lines, send: "launch" }), lines);
     }, TIMEOUT * 4);
 
     test(`a prompt typed before the history is written, ${lines} lines: the turn shows while it runs, and the history lands once, in order`, async () => {
-      expectFinishedDrain(await resumeLongHistory({ lines, send: "typed" }), lines);
+      expectFinishedDrain(await resumeLongHistory({ lines, send: "typed", sliceBytes: DRAIN_MID_SLICE_BYTES }), lines, DRAIN_MID_SLICE_BYTES);
     }, TIMEOUT * 4);
   }
 
   test("a prompt pasted on two lines before the history is written: the history still lands, once, in order", async () => {
-    const result = await resumeLongHistory({ lines: 6000, send: "pasted" });
+    const result = await resumeLongHistory({ lines: 6000, send: "pasted", sliceBytes: DRAIN_MID_SLICE_BYTES });
     // Before the prompt is sent, the whole history is there.
     expect(result.pastedScrollback).toMatchObject({ history_rows: 6000, repeats: 0, out_of_order: 0, first_missing: [] });
-    expectPacedFill(result.frames, 6000);
+    expectPacedFill(result.frames, 6000, DRAIN_MID_SLICE_BYTES);
     expect(result.scrollback).toEqual({
       history_rows: 6000, repeats: 0, out_of_order: 0, first_missing: [], prompt_rows: 1, prompt_below_history: true,
     });
@@ -17158,6 +17168,7 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       lines: 18_000,
       send: "typed",
       drainEndsBeforeSend: true,
+      sliceBytes: DRAIN_MID_SLICE_BYTES,
       duringDrain: async (terminal, committed) => {
         expect(committed()).toBe(false);
         await terminal.resizeWindow(100, 30);
@@ -17176,6 +17187,7 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
     const result = await resumeLongHistory({
       lines: 18_000,
       send: "typed",
+      sliceBytes: DRAIN_MID_SLICE_BYTES,
       duringDrain: async (terminal, committed) => {
         await terminal.sendKeys("C-o");
         await terminal.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
@@ -17184,7 +17196,7 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
         expect(committed()).toBe(false);
       },
     });
-    expectFinishedDrain(result, 18_000);
+    expectFinishedDrain(result, 18_000, DRAIN_MID_SLICE_BYTES);
   }, TIMEOUT * 4);
 
   for (const lines of [40, 6000]) test(`a request sent again at resume still gets the history written, and a restored prompt comes back once, ${lines} lines`, async () => {
