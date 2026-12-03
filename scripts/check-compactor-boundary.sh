@@ -18,7 +18,7 @@ folder="src/core/compactor"
 zig_imports -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" > "$zig_imports_dir/outside"
 reaching_in=""
 while read_import; do
-  if [[ "$import_target" =~ compactor/[a-z_]+\.zig$ && ! "$import_target" =~ compactor/compactor\.zig$ ]]; then
+  if [[ "$import_target" =~ compactor/[^/]+\.zig$ && ! "$import_target" =~ compactor/compactor\.zig$ ]]; then
     reaching_in+="$import_shown"$'\n'
   fi
 done < "$zig_imports_dir/outside"

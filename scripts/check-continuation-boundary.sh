@@ -20,7 +20,7 @@ folder="src/core/continuation"
 zig_imports --untracked -- src ":(exclude)$folder" > "$zig_imports_dir/outside"
 reaching_in=""
 while read_import; do
-  if [[ "$import_target" =~ continuation/[a-z_]+\.zig$ && ! "$import_target" =~ continuation/continuation\.zig$ ]]; then
+  if [[ "$import_target" =~ continuation/[^/]+\.zig$ && ! "$import_target" =~ continuation/continuation\.zig$ ]]; then
     reaching_in+="$import_shown"$'\n'
   fi
 done < "$zig_imports_dir/outside"
@@ -29,7 +29,7 @@ if [[ -n "$reaching_in" ]]; then
   exit 1
 fi
 
-allowed='^(std|[a-z_]+\.zig)$'
+allowed='^(std|[^/]+\.zig)$'
 reaching_out=""
 zig_imports --untracked -- "$folder" > "$zig_imports_dir/inside"
 while read_import; do
@@ -48,11 +48,11 @@ while IFS= read -r -d '' file; do
     /^test "/ { exit }
     /^[[:space:]]*\/\// { next }
     /std\.(Io|fs|posix|os|process|Thread|time|heap|crypto\.random)([^A-Za-z_]|$)|std\.debug\.print|Allocator|^(pub )?var / {
-      print FILENAME ":" FNR ": " $0
+      print FNR ": " $0
     }
   ' "$file")"
   if [[ -n "$found" ]]; then
-    acting+="$found"$'\n'
+    acting+="$(show_found "$file" "$found")"$'\n'
   fi
 done < <(git ls-files -z --cached --others --exclude-standard -- "$folder/*.zig")
 if [[ -n "$acting" ]]; then

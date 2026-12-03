@@ -389,6 +389,52 @@ class EveryBoundaryCheckReadsFieldsTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode, result.stderr)
                 self.assertIn(f'leads to {target}:1:@import("ui/screen.zig")', result.stderr)
 
+    def test_an_acting_line_prints_its_file_name_safely_on_one_line(self) -> None:
+        # The acting checks printed the name as git listed it, so an escape
+        # drove the terminal and a line break split the finding in two.
+        acting = 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n'
+        for name in ("continuation", "hooks", "recovery"):
+            folder, _ = BOUNDARY_CHECKS[name]
+            for odd, shown in (("ctl\x1b[2J.zig", "ctl\\x1b[2J.zig"), ("line\nbreak.zig", "line\\x0abreak.zig"), ("c1\u0085.zig", "c1\\x85.zig")):
+                with self.subTest(name, file=odd):
+                    result = self.run_check(name, {f"{folder}/{odd}": acting})
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f'\n{folder}/{shown}:3:     std.debug.print("x", .{{}});\n', result.stderr)
+                    self.assertFalse(any(ord(ch) < 0x20 and ch != "\n" or 0x7F <= ord(ch) < 0xA0 for ch in result.stderr))
+
+    # Names an inner file may have that the checks' patterns once left out:
+    # a digit, other punctuation, and a byte that is not UTF-8, as the
+    # literal writes it, the name of the file, and the name shown.
+    ODD_NAMES = (
+        ("state2.zig", "state2.zig", "state2.zig"),
+        ("odd-name.zig", "odd-name.zig", "odd-name.zig"),
+        ("x:y.zig", "x:y.zig", "x:y.zig"),
+        ("state\\xff.zig", "state\udcff.zig", "state\\xff.zig"),
+    )
+
+    def test_a_crossing_into_an_inner_file_with_any_name_is_found(self) -> None:
+        for name, (folder, _) in BOUNDARY_CHECKS.items():
+            for literal, file, shown in self.ODD_NAMES:
+                with self.subTest(name, file=shown):
+                    target = f"../{folder.removeprefix('src/')}/{literal}"
+                    try:
+                        result = self.run_check(name, {f"{folder}/{file}": "", "src/tools/bad.zig": f'const odd = @import("{target}");\n'})
+                    except OSError:
+                        self.skipTest("the file system takes no name that is not UTF-8")
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f'src/tools/bad.zig:1:@import("../{folder.removeprefix("src/")}/{shown}")', result.stderr)
+
+    def test_a_file_inside_may_import_a_sibling_with_any_name(self) -> None:
+        for name in ("continuation", "hooks", "indexer", "recovery"):
+            folder, _ = BOUNDARY_CHECKS[name]
+            for literal, file, shown in self.ODD_NAMES:
+                with self.subTest(name, file=shown):
+                    try:
+                        result = self.run_check(name, {f"{folder}/{file}": "", f"{folder}/a.zig": f'const odd = @import("{literal}");\n'})
+                    except OSError:
+                        self.skipTest("the file system takes no name that is not UTF-8")
+                    self.assertEqual(0, result.returncode, result.stderr)
+
 
 class ReaderTests(unittest.TestCase):
     """The reader itself, on Zig source text."""

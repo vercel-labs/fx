@@ -20,7 +20,7 @@ folder="src/core/agents"
 zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" > "$zig_imports_dir/outside"
 reaching_in=""
 while read_import; do
-  if [[ "$import_target" =~ (^|/)agents/[a-z_]+\.zig$ && ! "$import_target" =~ (^|/)agents/agents\.zig$ ]]; then
+  if [[ "$import_target" =~ (^|/)agents/[^/]+\.zig$ && ! "$import_target" =~ (^|/)agents/agents\.zig$ ]]; then
     reaching_in+="$import_shown"$'\n'
   fi
 done < "$zig_imports_dir/outside"

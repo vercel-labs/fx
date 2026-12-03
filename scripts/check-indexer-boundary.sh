@@ -22,7 +22,7 @@ folder="src/core/indexer"
 zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" > "$zig_imports_dir/outside"
 reaching_in=""
 while read_import; do
-  if [[ "$import_target" =~ indexer/[a-z_]+\.zig$ && ! "$import_target" =~ indexer/indexer\.zig$ ]]; then
+  if [[ "$import_target" =~ indexer/[^/]+\.zig$ && ! "$import_target" =~ indexer/indexer\.zig$ ]]; then
     reaching_in+="$import_shown"$'\n'
   fi
 done < "$zig_imports_dir/outside"
@@ -31,7 +31,7 @@ if [[ -n "$reaching_in" ]]; then
   exit 1
 fi
 
-allowed='^(std|builtin|[a-z_]+\.zig|\.\./shared/(io|debug_trace)\.zig)$'
+allowed='^(std|builtin|[^/]+\.zig|\.\./shared/(io|debug_trace)\.zig)$'
 reaching_out=""
 zig_imports --untracked -- "$folder" > "$zig_imports_dir/inside"
 while read_import; do

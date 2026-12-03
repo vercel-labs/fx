@@ -7,6 +7,10 @@
 # print each import as the reader's four fields, each ended by a NUL byte,
 # which a check reads back with read_import, so no check splits text.
 
+# The checks' patterns read a name byte by byte, so a byte that is not UTF-8
+# is a character too and every name can match them.
+export LC_ALL=C
+
 # A folder for the lists of imports a check saves, removed when it exits. A
 # list holds NUL bytes, which a shell variable cannot.
 zig_imports_dir="$(mktemp -d)"
@@ -57,4 +61,18 @@ read_import() {
     IFS= read -r -d '' import_line &&
     IFS= read -r -d '' import_target &&
     IFS= read -r -d '' import_shown
+}
+
+# Prints each line of $2, which a scan of the file $1 found, after the name of
+# that file, as lines safe to print: the reader's display rule writes their
+# control bytes and the bytes that are not UTF-8 as \xNN.
+show_found() {
+  python3 -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from zig_imports import display
+name = display(sys.argv[2])
+for line in sys.argv[3].split("\n"):
+    print(f"{name}:{display(line)}")
+' "$(dirname "${BASH_SOURCE[0]}")" "$1" "$2"
 }

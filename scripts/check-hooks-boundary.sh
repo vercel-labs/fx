@@ -79,7 +79,7 @@ if [[ -n "$reaching_in" ]]; then
   exit 1
 fi
 
-allowed='^(std|[a-z_]+\.zig)$'
+allowed='^(std|[^/]+\.zig)$'
 reaching_out=""
 zig_imports --untracked -- "$folder" > "$zig_imports_dir/inside"
 while read_import; do
@@ -108,11 +108,11 @@ while IFS= read -r -d '' file; do
       if (!bad && $0 ~ /std\.crypto\.random([^A-Za-z0-9_]|$)/) bad = 1
       if (!bad && $0 ~ /std\.debug\.print/) bad = 1
       if (!bad && $0 ~ /std\.heap\.(page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)([^A-Za-z0-9_]|$)/) bad = 1
-      if (bad) print FILENAME ":" FNR ": " $0
+      if (bad) print FNR ": " $0
     }
   ' "$file")"
   if [[ -n "$found" ]]; then
-    acting+="$found"$'\n'
+    acting+="$(show_found "$file" "$found")"$'\n'
   fi
 done < <(git ls-files -z --cached --others --exclude-standard -- "$folder/*.zig")
 if [[ -n "$acting" ]]; then
