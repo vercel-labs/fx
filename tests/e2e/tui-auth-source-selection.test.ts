@@ -1093,9 +1093,10 @@ function extractDisplayedSubscriptionLoginUrl(
       linkStart >= 0 &&
       urlEnd > urlStart &&
       escapes.indexOf("\x1b\\", linkStart) === urlEnd &&
-      !escapes.slice(linkStart, urlStart).includes("\x07")
+      !/[\x00-\x1f\x7f]/.test(escapes.slice(linkStart + 4, urlStart))
     ) {
-      return escapes.slice(urlStart, urlEnd);
+      const candidate = escapes.slice(urlStart, urlEnd);
+      if (!/[\x00-\x20\x7f]/.test(candidate)) return candidate;
     }
     searchFrom = urlStart + authorizationUrlPrefix.length;
   }
@@ -12859,6 +12860,11 @@ test("waitForDisplayedSubscriptionLoginUrl waits past a mid-repaint snapshot unt
     "Sign in with Codex",
     `  \x1b]8;;https://other.example\x1b\\other\x1b]8;;\x1b\\ ${fullUrl} Authorize with Codex`,
   ].join("\n");
+  const truncatedBeforeLaterLink = [
+    "Sign in with Codex",
+    `  Open   \x1b]8;id=fx-codex-auth;${prefix}response_type=co`,
+    `  \x1b]8;;https://other.example\x1b\\other\x1b]8;;\x1b\\ Authorize with Codex`,
+  ].join("\n");
   const fullFrame3 = [
     "● refuser was cancelled",
     "• Generating (0s) (↑93 ↓5)",
@@ -12868,7 +12874,14 @@ test("waitForDisplayedSubscriptionLoginUrl waits past a mid-repaint snapshot unt
 
   expect(extractDisplayedSubscriptionLoginUrl(frame2, "Authorize with Codex", prefix)).toBe(fullUrl);
 
-  const snapshots = [midFrame3, labelWithoutLink, linkWithoutLabel, plainUrlAfterOtherLink, fullFrame3];
+  const snapshots = [
+    midFrame3,
+    labelWithoutLink,
+    linkWithoutLabel,
+    plainUrlAfterOtherLink,
+    truncatedBeforeLaterLink,
+    fullFrame3,
+  ];
   let escapeCalls = 0;
   const scripted = {
     async capturePaneEscapes() {
