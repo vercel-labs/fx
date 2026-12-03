@@ -197,6 +197,25 @@ test('status reports missing installation without contacting Slack', async () =>
   expect(f.calls).toHaveLength(0);
 });
 
+test('a saved installation whose text is a list of bytes is refused, and Slack is not contacted', async () => {
+  const f = fixture(); await f.install();
+  const saved = JSON.parse(readFileSync(f.file, 'utf8'));
+  // Each as an array of its bytes, which fx never writes.
+  for (const key of ['team_id', 'bot_user_id', 'access_token', 'refresh_token']) {
+    writeFileSync(f.file, JSON.stringify({ ...saved, [key]: [...Buffer.from(saved[key])] }));
+    const status = await f.spawn('status').result();
+    expect(status.code).not.toBe(0);
+    expect(status.stdout + status.stderr).not.toContain(access);
+    expect((await f.spawn('refresh').result()).code).not.toBe(0);
+  }
+  expect(f.calls).toHaveLength(2);
+  // The file as fx wrote it still reads.
+  writeFileSync(f.file, JSON.stringify(saved));
+  const status = await f.spawn('status').result();
+  expect(status.code).toBe(0);
+  expect(JSON.parse(status.stdout)).toMatchObject({ installed: true, team_id: 'TVERCEL', bot_user_id: 'WBOT' });
+}, 20000);
+
 // Only the config endpoint answers: install reads it before it waits for the browser.
 function slackConfigOrigin(): string {
   const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {

@@ -1166,6 +1166,27 @@ describe("MCP login", () => {
     expect(await statusOf(root)).toBe("not_started");
   }, 60_000);
 
+  test("a saved login whose server name, address or credential is a list of bytes is never read, and the store stays", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const path = seedV2Credential(root, auth);
+    expect(await statusOf(root)).toBe("saved_login");
+    const saved = readFileSync(path, "utf8");
+    const store = JSON.parse(saved);
+    // Each as an array of its bytes, which fx never writes.
+    for (const key of ["name", "url", "credential"]) {
+      const server = store.servers[0];
+      const damaged = JSON.stringify({ ...store, servers: [{ ...server, [key]: [...Buffer.from(server[key])] }] });
+      writeFileSync(path, damaged, { mode: 0o600 });
+      // fx reads no login there, and never writes over a store it can't read.
+      expect(await statusOf(root)).toBe("not_started");
+      expect(readFileSync(path, "utf8")).toBe(damaged);
+    }
+    writeFileSync(path, saved, { mode: 0o600 });
+    expect(await statusOf(root)).toBe("saved_login");
+  }, 60_000);
+
   // A revocation the server refused, or didn't answer before fx stopped
   // waiting, may have left the tokens working there. Before, fx forgot them
   // and never tried again; now it keeps them to revoke later.
