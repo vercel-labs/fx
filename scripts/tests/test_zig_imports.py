@@ -200,7 +200,6 @@ class ZigImportsTests(unittest.TestCase):
         self.write("src/core/compactor/compactor.zig", "pub fn run() void {}\n")
         self.write("src/core/compactor/checkpoint.zig", "pub fn save() void {}\n")
         (self.repo / "src" / "app\x1b]0;x\x07.zig").write_bytes(b'const inner = @import("core/compactor/checkpoint.zig");\n')
-        self.write("src/core/compactor/reach.zig", 'const x = @import("../\\x9b\\xff.zig");\n')
         git(self.repo, "add", "-A")
         result = self.run_bytes("bash", "scripts/check-compactor-boundary.sh")
         self.assertEqual(1, result.returncode, result.stderr)

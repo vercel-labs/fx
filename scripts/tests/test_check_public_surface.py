@@ -140,6 +140,57 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertEqual(1, code, output)
         self.assertIn("corpus/input:1:/Users/al", output)
 
+    def check_bytes(self) -> tuple[int, bytes]:
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(["bash", str(SCRIPT_PATH)], cwd=self.root, env=self.env, capture_output=True)
+        return result.returncode, result.stdout + result.stderr
+
+    def assert_reported_safely(self, output: bytes, shown: bytes) -> None:
+        # A finding prints text from the repository, so its control bytes are
+        # written as \xNN and cannot drive the terminal.
+        for raw in (b"\x1b", b"\x07", b"\x9b"):
+            self.assertNotIn(raw, output)
+        self.assertIn(shown, output)
+
+    def test_a_personal_path_with_control_bytes_is_reported_safely(self) -> None:
+        self.write("src/leak.txt", b"/Users/" + b"alice\x1b]52;c;aGk=\x07/file\n")
+        code, output = self.check_bytes()
+        self.assertEqual(1, code, output)
+        self.assert_reported_safely(output, b"src/leak.txt:1:/Users/" + b"alice\\x1b]52;c;aGk=\\x07/")
+
+    def test_an_internal_slug_line_with_control_bytes_is_reported_safely(self) -> None:
+        self.write("notes.md", b"vercel-internal-" + b"team \x1b[2J\x07\n")
+        code, output = self.check_bytes()
+        self.assertEqual(1, code, output)
+        self.assert_reported_safely(output, b"notes.md:1:vercel-internal-" + b"team \\x1b[2J\\x07")
+
+    def test_an_archive_match_with_control_bytes_is_reported_safely(self) -> None:
+        self.archive({"final-grid.txt": b"sanitized-v1\n", "bug.fxtape": b"\x00/Users/" + b"ali\x1b]0;x\x07ce/\x00\n"})
+        code, output = self.check_bytes()
+        self.assertEqual(1, code, output)
+        self.assert_reported_safely(output, b"/Users/" + b"ali\\x1b]0;x\\x07ce/")
+
+    def test_an_archive_owner_with_control_bytes_is_reported_safely(self) -> None:
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            info = tarfile.TarInfo("fx-render-bug-20260510-075848/final-grid.txt")
+            content = b"sanitized-v1\n"
+            info.size = len(content)
+            info.uid = info.gid = 501
+            info.uname = "al\x1b]0;x\x07ice"
+            info.gname = "staff"
+            tar.addfile(info, io.BytesIO(content))
+        self.write(CAPTURE, buffer.getvalue())
+        code, output = self.check_bytes()
+        self.assertEqual(1, code, output)
+        self.assert_reported_safely(output, b"non-root owner")
+
+    def test_every_finding_with_outside_text_goes_through_report(self) -> None:
+        for number, line in enumerate(SCRIPT_PATH.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith("printf") and "%s" in line:
+                with self.subTest(line=number):
+                    self.assertTrue(line.rstrip().endswith("| report"), line)
+
     def test_a_match_in_the_archive_is_named_by_its_path_inside_the_archive(self) -> None:
         self.archive({"final-grid.txt": b"sanitized-v1\n", "frames/one.txt": ("a " + PERSONAL_PATH + "\n").encode()})
         code, output = self.check()
