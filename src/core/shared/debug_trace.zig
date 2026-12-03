@@ -877,7 +877,7 @@ fn skipTerminalEscape(text: []const u8, start: usize) usize {
     return if (introducer < 0x80) start + 2 else start + 1;
 }
 
-pub fn redactedJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
+fn redactedJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
     if (text.len == 0) return alloc.dupe(u8, "<empty>");
 
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, text, .{}) catch {

@@ -7758,6 +7758,122 @@ test "request capabilities resolve before capacity planning and Vision routing" 
     ));
 }
 
+const HistoryProjectionTrace = struct {
+    enabled: bool = false,
+    interrupted_turns: usize = 0,
+    partial_interrupted_closures: usize = 0,
+    history_turn_kinds: []const u8 = "",
+
+    fn begin(
+        arena: Allocator,
+        ctx: TraceContext,
+        active_history: []const types.HistoryTurn,
+        gateway_messages_before: usize,
+    ) Allocator.Error!HistoryProjectionTrace {
+        if (!debug_trace.isScopeEnabled("history")) return .{};
+        const trace: HistoryProjectionTrace = .{
+            .enabled = true,
+            .interrupted_turns = runtime_interruption.countInterruptedHistory(active_history),
+            .partial_interrupted_closures = runtime_interruption.countPartialTextInterruptedClosures(active_history),
+            .history_turn_kinds = try runtime_telemetry.formatHistoryTurnKinds(arena, active_history),
+        };
+        debug_trace.eventf(
+            "history",
+            "projection_start",
+            ctx,
+            "history_turns={d} gateway_messages_before={d} interrupted_turns={d} history_turn_kinds={s}",
+            .{ active_history.len, gateway_messages_before, trace.interrupted_turns, trace.history_turn_kinds },
+        );
+        return trace;
+    }
+
+    fn end(
+        self: HistoryProjectionTrace,
+        arena: Allocator,
+        ctx: TraceContext,
+        active_history_len: usize,
+        stable_prefix_len: usize,
+        history_messages: []const ChatMessage,
+    ) Allocator.Error!void {
+        if (!self.enabled) return;
+        const projected_roles = try runtime_telemetry.formatMessageRoles(arena, history_messages);
+        debug_trace.eventf(
+            "history",
+            "projection_end",
+            ctx,
+            "history_turns={d} gateway_messages={d} added_gateway_messages={d} interrupted_turns={d} history_turn_kinds={s} projected_message_roles={s} partial_interrupted_closures={d}",
+            .{
+                active_history_len,
+                stable_prefix_len + history_messages.len,
+                history_messages.len,
+                self.interrupted_turns,
+                self.history_turn_kinds,
+                projected_roles,
+                self.partial_interrupted_closures,
+            },
+        );
+    }
+};
+
+test "HistoryProjectionTrace skips formatting allocation when history scope is off or filtered" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const filtered_path = try std.Io.Dir.path.join(alloc, &.{ root, "filtered.log" });
+    defer alloc.free(filtered_path);
+    const enabled_path = try std.Io.Dir.path.join(alloc, &.{ root, "history.log" });
+    defer alloc.free(enabled_path);
+
+    const history = [_]types.HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("turn one") },
+            .assistant = @constCast("reply one"),
+        } },
+        .{ .interrupted = .{
+            .user = .{ .text = @constCast("turn two") },
+            .assistant = @constCast("partial"),
+        } },
+    };
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "turn one" },
+        .{ .role = .assistant, .content = "reply one" },
+        .{ .role = .user, .content = "turn two" },
+    };
+    const ctx: TraceContext = .{ .turn_id = 2 };
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    // Off: both begin and end skip allocation.
+    const off_trace = try HistoryProjectionTrace.begin(std.testing.failing_allocator, ctx, &history, 4);
+    try off_trace.end(std.testing.failing_allocator, ctx, history.len, 4, &messages);
+
+    // Filtered out (mcp): both begin and end skip allocation and write nothing.
+    try debug_trace.configureForTestWithScopes(alloc, filtered_path, "mcp");
+    const filtered_trace = try HistoryProjectionTrace.begin(std.testing.failing_allocator, ctx, &history, 4);
+    try filtered_trace.end(std.testing.failing_allocator, ctx, history.len, 4, &messages);
+    debug_trace.shutdown();
+    const filtered_bytes = try tmp.dir.readFileAlloc(std.testing.io, "filtered.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_bytes);
+    try std.testing.expectEqualStrings("", filtered_bytes);
+
+    // Enabled (history): emits both projection_start and projection_end lines.
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, enabled_path, "history");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const on_trace = try HistoryProjectionTrace.begin(arena, ctx, &history, 4);
+    try on_trace.end(arena, ctx, history.len, 4, &messages);
+    debug_trace.shutdown();
+    const enabled_bytes = try tmp.dir.readFileAlloc(std.testing.io, "history.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_bytes);
+    try std.testing.expect(std.mem.find(u8, enabled_bytes, "[history] event=projection_start turn_id=2 history_turns=2 gateway_messages_before=4 interrupted_turns=1 history_turn_kinds=assistant,interrupted") != null);
+    try std.testing.expect(std.mem.find(u8, enabled_bytes, "[history] event=projection_end turn_id=2 history_turns=2 gateway_messages=7 added_gateway_messages=3 interrupted_turns=1 history_turn_kinds=assistant,interrupted projected_message_roles=user,assistant,user partial_interrupted_closures=1") != null);
+}
+
 /// A model that takes effort updates but still lists no efforts after the
 /// lookup, because the catalog failed or does not list it, gets no anchor and
 /// no update, so its requests leave out what the session saved (R3.8).
@@ -8365,23 +8481,7 @@ fn processQueuedPromptInner(
         markCacheBreakpoint(stable_prefix.items[start..]);
     }
     const active_history = job.history;
-    const history_trace = debug_trace.isScopeEnabled("history");
-    var interrupted_turns: usize = 0;
-    var partial_interrupted_closures: usize = 0;
-    var history_turn_kinds: []const u8 = "";
-    if (history_trace) {
-        const history_messages_before = stable_prefix.items.len;
-        interrupted_turns = runtime_interruption.countInterruptedHistory(active_history);
-        partial_interrupted_closures = runtime_interruption.countPartialTextInterruptedClosures(active_history);
-        history_turn_kinds = try runtime_telemetry.formatHistoryTurnKinds(arena, active_history);
-        debug_trace.eventf(
-            "history",
-            "projection_start",
-            finish_trace.ctx,
-            "history_turns={d} gateway_messages_before={d} interrupted_turns={d} history_turn_kinds={s}",
-            .{ active_history.len, history_messages_before, interrupted_turns, history_turn_kinds },
-        );
-    }
+    const history_trace = try HistoryProjectionTrace.begin(arena, finish_trace.ctx, active_history, stable_prefix.items.len);
     // A resumed request continues the turn fx stopped, so the stopped turn is
     // projected without its abort note, as a steering continuation is, and
     // superseded resumes are dropped. A turn that continues a stopped one
@@ -8406,16 +8506,7 @@ fn processQueuedPromptInner(
         );
     }
     try projectEmptyHistoryReplay(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = job.model }, history_messages.items);
-    if (history_trace) {
-        const projected_roles = try runtime_telemetry.formatMessageRoles(arena, history_messages.items);
-        debug_trace.eventf(
-            "history",
-            "projection_end",
-            finish_trace.ctx,
-            "history_turns={d} gateway_messages={d} added_gateway_messages={d} interrupted_turns={d} history_turn_kinds={s} projected_message_roles={s} partial_interrupted_closures={d}",
-            .{ active_history.len, stable_prefix.items.len + history_messages.items.len, history_messages.items.len, interrupted_turns, history_turn_kinds, projected_roles, partial_interrupted_closures },
-        );
-    }
+    try history_trace.end(arena, finish_trace.ctx, active_history.len, stable_prefix.items.len, history_messages.items);
     for (job.grants) |grant| {
         try local_grants.append(arena, .{ .tool_name = grant.tool_name, .target_path = grant.target_path, .shell_epoch = grant.shell_epoch });
     }
