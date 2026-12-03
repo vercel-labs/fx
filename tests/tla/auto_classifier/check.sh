@@ -1,6 +1,6 @@
 #!/bin/sh
 # Model-check what an automatic permission review sends to its provider
-# (src/core/permissions/auto_classifier.zig Reviewer.review and the reviewer
+# (src/host/permissions/auto_classifier.zig Reviewer.review and the reviewer
 # edges in src/gateway/chat_completions.zig, responses_permission_reviewer.zig,
 # and src/builtins/gateway/permission_reviewer.zig) with TLC, and require each
 # config's expected verdict.

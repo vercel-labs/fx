@@ -1,5 +1,5 @@
 const std = @import("std");
-const content_contract = @import("../../core/tooling/web_fetch_content_contract.zig");
+const content_contract = @import("../../host/tools/web_fetch_content_contract.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;

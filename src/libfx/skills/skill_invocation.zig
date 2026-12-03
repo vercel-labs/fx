@@ -6,7 +6,7 @@ const skill_contract = @import("skill_contract.zig");
 const skill_runtime = @import("skill_runtime.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
-const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
+const tool_result_limits = @import("../../core/tooling/tooling.zig").tool_result_limits;
 const context_limits = @import("../../core/config/context_limits.zig");
 const test_debug_trace = if (@import("builtin").is_test)
     @import("../../core/shared/debug_trace.zig")

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Model-check what an automatic command review tells the reviewer about the
-# shell that will run the command (src/core/tooling/tool_admission.zig
-# reviewRequestForCall and src/core/permissions/auto_classifier.zig
+# shell that will run the command (src/host/tools/tool_admission.zig
+# reviewRequestForCall and src/host/permissions/auto_classifier.zig
 # serializeEvidence) with TLC, and require each config's expected verdict.
 #
 # command-environment.cfg is the design and must pass: a reviewed command

@@ -1,7 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
-const command_admission = @import("../../permissions/command_admission.zig");
-const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
+const command_admission = @import("../../../libfx/permissions/permissions.zig").command_admission;
+const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
 const types = @import("../../shared/types.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -9,8 +9,8 @@ const display_width = @import("../../shared/display_width.zig");
 const token_estimate = @import("../../shared/token_estimate.zig");
 const assistant_presentation = @import("../assistant_presentation.zig");
 const io_mod = @import("../../shared/io.zig");
-const file_mutation = @import("../../tooling/file_mutation.zig");
-const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const file_mutation = @import("../../../host/tools/file_mutation.zig");
+const tool_dispatch = @import("../../tooling/tooling.zig").tool_dispatch;
 const worker_runtime = @import("../worker_runtime.zig");
 const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../../builtins/tools.zig")

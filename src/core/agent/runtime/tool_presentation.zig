@@ -1,27 +1,27 @@
 const std = @import("std");
-const toolbox = @import("../../tooling/toolbox.zig");
+const toolbox = @import("../../tooling/tooling.zig").toolbox;
 const testing_allocator = @import("../../shared/testing_allocator.zig");
-const command_admission = @import("../../permissions/command_admission.zig");
+const command_admission = @import("../../../libfx/permissions/permissions.zig").command_admission;
 const managed_execution = @import("../../execution/managed_execution.zig");
-const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
+const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
 const types = @import("../../shared/types.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const text_utils = @import("../../shared/text_utils.zig");
-const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
-const tool_args = @import("../../tooling/tool_args.zig");
-const tool_specs = @import("../../tooling/tool_specs.zig");
-const tooling_presentation = @import("../../tooling/tool_presentation.zig");
+const tool_dispatch = @import("../../tooling/tooling.zig").tool_dispatch;
+const tool_args = @import("../../tooling/tooling.zig").tool_args;
+const tool_specs = @import("../../tooling/tooling.zig").tool_specs;
+const tooling_presentation = @import("../../tooling/tooling.zig").tool_presentation;
 const debug_trace = @import("../../shared/debug_trace.zig");
 const mcp_tool_result = @import("../../../libfx/mcp/mcp.zig").tool_result;
 const result_store = @import("../../session/result_store.zig");
 const diff = @import("../../output/diff.zig");
-const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
-const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
-const tool_result_notice = @import("../../tooling/shell_result_notice.zig");
-const tool_result_display = @import("../../tooling/tool_result_display.zig");
-const read_result_presentation = @import("../../tooling/read_tool_result_presentation.zig");
+const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
+const tool_result_errors = @import("../../tooling/tooling.zig").tool_result_errors;
+const tool_result_notice = @import("../../tooling/tooling.zig").shell_result_notice;
+const tool_result_display = @import("../../tooling/tooling.zig").tool_result_display;
+const read_result_presentation = @import("../../tooling/tooling.zig").read_tool_result_presentation;
 const command_result_mapping = if (@import("builtin").is_test)
-    @import("../../tooling/command_result_mapping.zig")
+    @import("../../tooling/tooling.zig").command_result_mapping
 else
     struct {};
 const test_builtin_tools = if (@import("builtin").is_test)
@@ -2287,7 +2287,7 @@ const ProvisionalStatusTestCapture = struct {
     fn noopExecuteToolCall(_: *anyopaque, _: runtime_tool_contracts.ToolExecutionRequest) !ToolExecutionResult {
         return .{ .model_output = "" };
     }
-    fn noopPublishCommittedFileHandoff(_: *anyopaque, _: @import("../../tooling/file_mutation.zig").CommittedFileHandoff) runtime_tool_contracts.SecondaryPublicationReport {
+    fn noopPublishCommittedFileHandoff(_: *anyopaque, _: @import("../../../host/tools/file_mutation.zig").CommittedFileHandoff) runtime_tool_contracts.SecondaryPublicationReport {
         return .{ .diff = .skipped, .tracker = .skipped };
     }
     fn noopPropagateHistoryTurn(_: *anyopaque, _: types.HistoryTurn) !void {}

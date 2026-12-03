@@ -1,12 +1,12 @@
 pub const TranscriptRuntime = @import("ui/transcript/runtime.zig").TranscriptRuntime;
 pub const TranscriptPreparationSource = @import("ui/transcript/runtime.zig").TranscriptPreparationSource;
-pub const approval_prompt = @import("core/permissions/approval_prompt.zig");
+pub const approval_prompt = @import("host/permissions/approval_prompt.zig");
 pub const approval_screen = @import("ui/approval_screen.zig");
 pub const diff = @import("core/output/diff.zig");
 pub const grep_search = @import("core/workspace/grep_search.zig");
 pub const tool_files = @import("core/workspace/tool_files.zig");
 pub const interaction_state = @import("ui/footer/interaction_state.zig");
-pub const permission_request = @import("core/permissions/permission_request.zig");
+pub const permission_request = @import("libfx/permissions/permissions.zig").permission_request;
 pub const transcript_blocks = @import("ui/render_engine/transcript_blocks.zig");
 pub const transcript_store = @import("ui/transcript/store.zig");
 pub const types = @import("core/shared/types.zig");
