@@ -73,8 +73,9 @@ pub const PromptOps = struct {
     confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8) anyerror!bool = defaultConfirm,
 };
 
-/// Asks whether the stream that `Context.err` writes to hung up. Only the CLI
-/// sets it, so a `--yes` run ends before it installs or updates.
+/// Asks whether the terminal that `Context.err` writes to hung up, on stderr or on
+/// the stream stderr goes quiet after. Only the CLI sets it, so a `--yes` run ends
+/// before it installs or updates.
 pub const HangUpProbe = struct {
     ctx: *const anyopaque,
     check: *const fn (*const anyopaque) bool,

@@ -361,6 +361,27 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       f.close();
     }
   }, 60_000);
+
+  test("a batch fx mod update --yes with stdout and stderr on one hung-up terminal stops before the next mod's change", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const base = "http://127.0.0.1:1/v1";
+      // alpha changes only its version, so its result is a plain line. beta changes its sign-in command, so it prints a preview first.
+      const alpha = makeModFolder(f, "alpha", { name: "alpha", version: "1.0.0", description: "Alpha" });
+      const beta = makeModFolder(f, "beta", { ...glmManifest(base, ["bin/auth-v1"], "1.0.0"), name: "beta" }, { "bin/auth-v1": "#!/bin/sh\necho tok-1\n", "bin/auth-v2": "#!/bin/sh\necho tok-2\n" }, ["bin/auth-v1", "bin/auth-v2"]);
+      expect((await fxMod(f, ["add", "--yes", alpha])).code).toBe(0);
+      expect((await fxMod(f, ["add", "--yes", beta])).code).toBe(0);
+      writeFile(alpha, "mod.json", JSON.stringify({ name: "alpha", version: "1.1.0", description: "Alpha" }));
+      writeFile(beta, "mod.json", JSON.stringify({ ...glmManifest(base, ["bin/auth-v2"], "2.0.0"), name: "beta" }));
+
+      const result = await runFxAfterHangUp(f, "batch-update-yes", ["mod", "update", "--yes"], null, true);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect((await listJson(f)).mods.find((m) => m.name === "beta")).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
 });
 
 // `/dev/full` is a stderr that fails with no space left, which is not a hang-up. Its `--yes` install still runs and reports itself.
