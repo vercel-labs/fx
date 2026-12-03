@@ -262,7 +262,7 @@ The `TLA+ transcript window model` job takes about 4 minutes and runs its checks
 
 The `TLA+ subagent and session-write models` job takes a few minutes and runs its checks when the change touches:
 
-- `src/libfx/subagent/`, `src/core/session/`, `src/libfx/agent/worker_runtime.zig`, or `src/libfx/agent/runtime/parallel_execution.zig`
+- `src/libfx/subagent/`, `src/libfx/session/`, `src/libfx/agent/worker_runtime.zig`, or `src/libfx/agent/runtime/parallel_execution.zig`
 - The models in `tests/tla/subagent/`, the session-write and live sessions models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/session/write.test.ts`, and `tests/tla/drivers/session/live.test.ts`
 - The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts`, `tests/e2e/saved-sessions.ts`, `tests/evals/eval-helpers.ts`, and `tests/e2e/fixtures/mcp-modern-http.ts`
 

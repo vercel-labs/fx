@@ -12,7 +12,7 @@
 (* fx side: the step loop in src/libfx/agent/runtime/orchestrator.zig       *)
 (* appends to the turn's messages, `within_turn_suffix`;                   *)
 (* src/libfx/agent/runtime/execution_memory.zig `buildExecutionMemory`      *)
-(* saves them (Save below); src/core/session/session.zig                   *)
+(* saves them (Save below); src/libfx/session/session.zig                   *)
 (* `appendExecutionMemoryChatMessages` restores them (Restore below).      *)
 (*                                                                         *)
 (* A message is one atom:                                                  *)

@@ -137,7 +137,7 @@ function createFixtureRoot(label: string): FixtureRoot {
 // Main's turn grows with large reasoning until fx compacts it mid-turn, and
 // its first step messages subagent `racer`, whose turn the gateway holds
 // until the test lets it finish. The session's write control
-// (src/core/session/write_test_controls.zig) holds every write that took due
+// (src/libfx/session/write_test_controls.zig) holds every write that took due
 // compactor records, writing `<heldMarker>.<n>`, until `release` exists. On
 // old builds a second write took the same records during that hold, and its
 // clear of them panicked.

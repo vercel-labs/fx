@@ -297,17 +297,17 @@ class HostThroughLibTests(unittest.TestCase):
 
     def test_a_direct_import_in_the_baseline_passes(self) -> None:
         found = self.report(
-            {"src/core/cli/b.zig": 'const s = @import("../session/session.zig");\n', "src/core/session/session.zig": ""},
-            baseline="src/core/cli/b.zig -> src/core/session/session.zig\n",
+            {"src/core/cli/b.zig": 'const s = @import("../../libfx/session/session.zig");\n', "src/libfx/session/session.zig": ""},
+            baseline="src/core/cli/b.zig -> src/libfx/session/session.zig\n",
         )
         self.assertEqual(([], [], []), (found.new, found.stale, found.closed))
 
     def test_a_stale_baseline_line_fails(self) -> None:
         found = self.report(
             {"src/core/cli/b.zig": 'const std = @import("std");\n'},
-            baseline="# The host's direct engine imports.\nsrc/core/cli/b.zig -> src/core/session/session.zig\n",
+            baseline="# The host's direct engine imports.\nsrc/core/cli/b.zig -> src/libfx/session/session.zig\n",
         )
-        self.assertEqual([("src/core/cli/b.zig", "src/core/session/session.zig")], found.stale)
+        self.assertEqual([("src/core/cli/b.zig", "src/libfx/session/session.zig")], found.stale)
         self.assertEqual([], found.new)
 
     def test_a_second_import_of_a_baselined_pair_fails(self) -> None:
@@ -332,7 +332,7 @@ class HostThroughLibTests(unittest.TestCase):
     def test_each_area_the_plan_sends_to_libfx_counts(self) -> None:
         targets = {
             "src/libfx/agent/worker_runtime.zig": "agent and worker",
-            "src/core/session/session.zig": "session",
+            "src/libfx/session/session.zig": "session",
             "src/libfx/compactor/compactor.zig": "compactor",
             "src/libfx/subagent/authority.zig": "subagent",
             "src/libfx/skills/skill_runtime.zig": "skills",
@@ -381,7 +381,7 @@ class HostThroughLibTests(unittest.TestCase):
                     "src/core/app/a.zig": 'const w = @import("../../libfx/agent/worker_runtime.zig");\nconst c = @import("../../libfx/compactor/compactor.zig");\n',
                     "src/libfx/agent/worker_runtime.zig": "",
                     "src/libfx/compactor/compactor.zig": "",
-                    check_libfx_boundary.HOST_BASELINE: "src/core/app/a.zig -> src/libfx/compactor/compactor.zig\nsrc/main.zig -> src/core/session/session.zig\n",
+                    check_libfx_boundary.HOST_BASELINE: "src/core/app/a.zig -> src/libfx/compactor/compactor.zig\nsrc/main.zig -> src/libfx/session/session.zig\n",
                 },
             )
             stderr = io.StringIO()
@@ -390,7 +390,7 @@ class HostThroughLibTests(unittest.TestCase):
         self.assertEqual(1, status)
         text = stderr.getvalue()
         self.assertIn("src/core/app/a.zig:1 imports src/libfx/agent/worker_runtime.zig directly (agent and worker); reach it through src/libfx/lib.zig", text)
-        self.assertIn("src/main.zig -> src/core/session/session.zig is in the baseline but no longer imported; remove the line", text)
+        self.assertIn("src/main.zig -> src/libfx/session/session.zig is in the baseline but no longer imported; remove the line", text)
         self.assertIn("src/core/app/a.zig:2 imports src/libfx/compactor/compactor.zig, in a closed area (compactor)", text)
 
     def test_write_baseline_lists_each_open_direct_import_once(self) -> None:

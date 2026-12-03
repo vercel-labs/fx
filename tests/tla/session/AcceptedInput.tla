@@ -6,7 +6,7 @@
 (*   - "a2" (landed): `input_accepted` and `input_withdrawn` records in    *)
 (*     the session log plus atomic batch delivery of the normal `item`     *)
 (*     (`user` or `steering`) and `input_delivered` carrying the prompt id *)
-(*     (`src/core/session/session_adapter.zig` `recordInputAccepted`,      *)
+(*     (`src/libfx/session/session_adapter.zig` `recordInputAccepted`,      *)
 (*     `writePieces` with `input_delivered`, `recordInputsWithdrawn`;      *)
 (*     `src/libfx/agent/worker_runtime.zig` `accepted_input_hooks`;         *)
 (*     `src/core/app/app_session_runtime.zig`                              *)

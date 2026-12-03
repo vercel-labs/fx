@@ -46,7 +46,7 @@ class CheckSessionFormatTests(unittest.TestCase):
                 "src/libfx/session_manager/log.zig": 'const storage = @import("storage_socket.zig");\n',
                 "src/libfx/session_manager/storage_socket.zig": 'const std = @import("std");\n',
                 "src/core/session_storage/storage.zig": 'const sm = @import("session_manager");\n',
-                "src/core/session/session_adapter.zig": 'const host = @import("../session_storage/storage.zig");\n',
+                "src/libfx/session/session_adapter.zig": 'const host = @import("../../core/session_storage/storage.zig");\n',
             },
         )
         code, out, err = run_check(self.root)

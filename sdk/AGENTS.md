@@ -33,7 +33,7 @@ The SDK has two WebAssembly surfaces and one shared JavaScript host layer:
 | A durability over a World the app supplies; `local()` and `vercel()` are built on it | `sdk/durable/world.mjs` |
 | TypeScript declarations for every entry point | `sdk/types/`, checked by `sdk/tests/test-types.mjs` |
 | Checkpoint format, including the libfx version, tool set, and model each checkpoint records | `src/libfx/agent/runtime/checkpoint.zig` |
-| Images a session saves once, by name: naming in journal events and checkpoints, and the two-phase open | `src/core/session/session_codec.zig`, `src/protocol/libfx/libfx_journal.zig`, and `src/acp/server.zig` |
+| Images a session saves once, by name: naming in journal events and checkpoints, and the two-phase open | `src/libfx/session/session_codec.zig`, `src/protocol/libfx/libfx_journal.zig`, and `src/acp/server.zig` |
 | A session's image store (the internal `persistenceImages` key) and storing before sending | `sdk/engine.js`; a durable session's images are World streams in `sdk/durable.js` |
 | Commands required by CI | `.github/workflows/ci.yml` |
 

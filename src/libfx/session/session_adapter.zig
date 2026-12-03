@@ -18583,7 +18583,7 @@ test "only the adapter imports the session manager and its storage" {
         if (std.mem.startsWith(u8, entry.path, "libfx/session_manager/")) continue;
         // The storage socket's host imports the session manager for the socket's types.
         if (std.mem.startsWith(u8, entry.path, "core/session_storage/")) continue;
-        if (std.mem.eql(u8, entry.path, "core/session/session_adapter.zig")) continue;
+        if (std.mem.eql(u8, entry.path, "libfx/session/session_adapter.zig")) continue;
         const source = try dir.readFileAlloc(io, entry.path, testing.allocator, .limited(16 << 20));
         defer testing.allocator.free(source);
         inline for (.{ "session_manager", "session_storage" }) |module| {

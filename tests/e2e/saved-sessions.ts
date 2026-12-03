@@ -341,7 +341,7 @@ export function copyV1Fixture(home: string, kind: string, count = 1, workspace?:
 
 /// What `fx ask` writes first when converting a session an older fx saved
 /// takes over 150 ms (`slow_conversion_text` in
-/// `src/core/session/session_adapter.zig`). A busy runner can make any
+/// `src/libfx/session/session_adapter.zig`). A busy runner can make any
 /// conversion that slow.
 const SLOW_CONVERSION_NOTICE = "fx ask: Converting this session from the previous session format…\n";
 

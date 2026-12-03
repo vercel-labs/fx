@@ -27,7 +27,7 @@
 (* src/libfx/session_manager/session.zig (repair, D1), the continuation in *)
 (* src/host/subagent/tool_host.zig (continueYieldedWorks and               *)
 (* yieldedContinuationCandidate), its child-turn question in               *)
-(* src/core/session/session_adapter.zig (Store.childTurnYielded), and      *)
+(* src/libfx/session/session_adapter.zig (Store.childTurnYielded), and      *)
 (* src/libfx/subagent/reports.zig (pendingReports, the fold), the host     *)
 (* in src/core/app/app_session_runtime.zig (enableSubagentHostV2), the     *)
 (* held start in src/host/subagent/tool_host.zig (startHeldContinues) and  *)
