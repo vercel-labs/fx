@@ -16,7 +16,7 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
 } from "../evals/eval-helpers";
-import { readTrace } from "./tui-render-assertions";
+import { catalogMenuItemCount, readTrace } from "./tui-render-assertions";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -363,6 +363,69 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         await session.sendLiteral("/copy code_extinctzzzz");
         await session.waitForText("no matching copy targets", 5_000);
         await session.sendKeys("Escape");
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/copy ends a command whose $ a line continuation carries onto an empty line at its closing quote",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      // sh, dash, bash, and zsh read `$\<newline><newline>(` as a plain `$`
+      // and a newline, so each command ends at its closing quote, and the
+      // `$` and `(hello` lines after it are its output.
+      const reply =
+        "Two commands\n" +
+        "```bash\n$ echo \"$\\\n\n(hello\"\n$\n(hello\n$ echo done\ndone\n```\n" +
+        "```bash\n$ printf \"${x:-$\\\n\n(hello}\"\n$\n(hello\n$ echo done\ndone\n```\n";
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("show the commands");
+        await session.waitForReplyAndTurnEnd("Two commands", 10_000);
+        for (const [target, text] of [
+          ["cmd_echo", "echo \"$\\\n\n(hello\"\necho done\n"],
+          ["cmd_printf_x", "printf \"${x:-$\\\n\n(hello}\"\necho done\n"],
+        ]) {
+          if (existsSync(capturePath)) rmSync(capturePath);
+          await session.sendText(`/copy ${target}`);
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000).catch(() => {});
+          expect({ target, copied: existsSync(capturePath) ? readFileSync(capturePath, "utf8") : null }).toEqual({ target, copied: text });
+        }
         expect(session.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
@@ -1275,11 +1338,11 @@ describe.skipIf(!tmuxAvailable())("tui: MCP commands", () => {
         const before = await session.captureFullScrollback();
 
         await session.sendText("/mcp");
-        await session.waitForText("MCP servers  1", 5_000);
+        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
         await session.sendKeys("Enter");
         await session.waitForText("esc back", 5_000);
         await session.sendKeys("Escape");
-        await session.waitForText("MCP servers  1", 5_000);
+        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
         await session.sendKeys("Escape");
         const closed = await session.waitForPane(
           (pane) => !pane.includes("MCP servers"),
@@ -1307,7 +1370,7 @@ describe.skipIf(SKIP)("tui: extra slash commands", () => {
     async () => {
       session = await launchAndWait();
       await session.sendText("/skills");
-      const pane = await session.waitForText(/Skills [0-9]+|No skills available|All [0-9]+/i, 5_000);
+      const pane = await session.waitForText(/^skills   < All >/m, 5_000);
       expect(pane).not.toContain("Visible skills (");
     },
     TIMEOUT,

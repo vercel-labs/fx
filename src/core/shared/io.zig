@@ -326,6 +326,117 @@ test "openDirAbsoluteNoFollow rejects unsafe path components" {
     try std.testing.expectError(error.NotDir, openDirAbsoluteNoFollow(wrong_kind, .{}));
 }
 
+/// Stats `path` relative to `base`, returning `error.NotDir` on macOS and
+/// other POSIX targets when a parent or ancestor is not a directory. Zig
+/// 0.17's Linux `statFile` (`statx`) already returns `error.NotDir`, whereas
+/// its POSIX `fstatat` path maps `ENOTDIR` to `error.FileNotFound`.
+pub fn statFile(
+    base: std.Io.Dir,
+    path: []const u8,
+    options: std.Io.Dir.StatFileOptions,
+) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    const io = getIo();
+    return base.statFile(io, path, options) catch |err| {
+        if (comptime builtin.target.os.tag != .linux and
+            builtin.target.os.tag != .windows and
+            builtin.target.os.tag != .wasi and
+            builtin.target.os.tag != .freestanding and
+            builtin.link_libc)
+        {
+            if (err == error.FileNotFound and isNotDirViaFstatat(base.handle, path, options.follow_symlinks)) {
+                return error.NotDir;
+            }
+        }
+        return err;
+    };
+}
+
+fn isNotDirViaFstatat(dir_fd: std.posix.fd_t, path: []const u8, follow_symlinks: bool) bool {
+    if (path.len == 0 or path.len >= std.posix.PATH_MAX) return false;
+    if (std.mem.findScalar(u8, path, 0) != null) return false;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const flags: u32 = if (!follow_symlinks) std.posix.AT.SYMLINK_NOFOLLOW else 0;
+    var st: std.c.Stat = std.mem.zeroes(std.c.Stat);
+    while (true) {
+        switch (std.posix.errno(std.c.fstatat(dir_fd, buf[0..path.len :0], &st, flags))) {
+            .INTR => continue,
+            .NOTDIR => return true,
+            else => return false,
+        }
+    }
+}
+
+test "statFile returns NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(io, "dir");
+    var plain = try tmp.dir.createFile(io, "dir/plain", .{});
+    plain.close(io);
+    var blocker = try tmp.dir.createFile(io, "blocker", .{});
+    blocker.close(io);
+    try tmp.dir.symLink(io, "no-such-target", "dir/dangling", .{});
+
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "child" });
+    defer alloc.free(missing_path);
+    try std.testing.expectError(error.FileNotFound, statFile(std.Io.Dir.cwd(), missing_path, .{}));
+
+    const present_path = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "plain" });
+    defer alloc.free(present_path);
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try statFile(std.Io.Dir.cwd(), present_path, .{})).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "child" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDir, statFile(std.Io.Dir.cwd(), parent_blocked, .{}));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "child" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDir, statFile(std.Io.Dir.cwd(), ancestor_blocked, .{}));
+
+    const trailing_file = try alloc.print("{s}/", .{present_path});
+    defer alloc.free(trailing_file);
+    try std.testing.expectError(error.NotDir, statFile(std.Io.Dir.cwd(), trailing_file, .{ .follow_symlinks = false }));
+
+    const trailing_dir = try alloc.print("{s}/dir/", .{root});
+    defer alloc.free(trailing_dir);
+    try std.testing.expectEqual(std.Io.File.Kind.directory, (try statFile(std.Io.Dir.cwd(), trailing_dir, .{ .follow_symlinks = false })).kind);
+
+    const dangling_path = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "dangling" });
+    defer alloc.free(dangling_path);
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try statFile(std.Io.Dir.cwd(), dangling_path, .{ .follow_symlinks = false })).kind);
+    try std.testing.expectError(error.FileNotFound, statFile(std.Io.Dir.cwd(), dangling_path, .{ .follow_symlinks = true }));
+
+    // Execute-only (0111) parent directory still allows statFile without +r.
+    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        try tmp.dir.createDirPath(io, "exec_only");
+        var secret = try tmp.dir.createFile(io, "exec_only/secret", .{});
+        secret.close(io);
+        const exec_dir = try std.Io.Dir.path.join(alloc, &.{ root, "exec_only" });
+        defer alloc.free(exec_dir);
+        try std.Io.Dir.cwd().setFilePermissions(io, exec_dir, std.Io.File.Permissions.fromMode(0o111), .{});
+        // Restore write/read permissions for tmpDir cleanup; ignore if already gone.
+        defer std.Io.Dir.cwd().setFilePermissions(io, exec_dir, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+
+        const exec_file = try std.Io.Dir.path.join(alloc, &.{ exec_dir, "secret" });
+        defer alloc.free(exec_file);
+        try std.testing.expectEqual(std.Io.File.Kind.file, (try statFile(std.Io.Dir.cwd(), exec_file, .{})).kind);
+
+        const exec_missing = try std.Io.Dir.path.join(alloc, &.{ exec_dir, "missing" });
+        defer alloc.free(exec_missing);
+        try std.testing.expectError(error.FileNotFound, statFile(std.Io.Dir.cwd(), exec_missing, .{}));
+
+        const exec_trailing = try alloc.print("{s}/", .{exec_dir});
+        defer alloc.free(exec_trailing);
+        try std.testing.expectEqual(std.Io.File.Kind.directory, (try statFile(std.Io.Dir.cwd(), exec_trailing, .{ .follow_symlinks = false })).kind);
+    }
+}
+
 /// Opens an existing regular file without following the final symlink and
 /// without waiting on a special file that races the initial metadata check.
 /// The caller owns the returned file.

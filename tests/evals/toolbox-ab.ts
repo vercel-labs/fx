@@ -24,7 +24,7 @@
  * between runs. It makes billed calls and is not a pull request check.
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { startManyMcpHttpServers } from "../e2e/fixtures/mcp-many";
@@ -241,7 +241,8 @@ export async function runTask(
   task: Task,
   opts: { binary: string; side: string; model: string; timeoutMs: number; manyUrl: string; upstream?: string },
 ): Promise<{ summary: ConversationSummary; requests: RecordedRequest[]; answer: string }> {
-  const root = mkdtempSync(join(tmpdir(), `fx-toolbox-ab-${task.name}-`));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-toolbox-ab-${task.name}-`)));
   const { home, workspace } = writeTaskFixture(root, { mcp: task.name !== "added", manyUrl: task.name === "many" ? opts.manyUrl : undefined });
   const proxy = startRecordingProxy(opts.upstream ?? DEFAULT_UPSTREAM);
   const env: Record<string, string | undefined> = fxChildEnv({

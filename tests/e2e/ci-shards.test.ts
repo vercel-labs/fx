@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildShardPlan, restrictToFiles, selectShard } from "./ci-shards";
+import { buildShardPlan, restrictToFiles, selectShard, shardUnits } from "./ci-shards";
 
 const files = ["a.test.ts", "b.test.ts", "c.test.ts", "d.test.ts"];
 
@@ -67,6 +67,32 @@ describe("CI shard planner", () => {
         file,
         weight: file === "a.test.ts" ? weight : 1,
       })), 2)).toThrow("weight must be a positive integer: a.test.ts");
+    }
+  });
+
+  test("plans an entry with parts as one unit per part, each with an equal share of the weight", () => {
+    expect(buildShardPlan(files, [
+      { file: "a.test.ts", weight: 9, parts: 2 },
+      { file: "b.test.ts", weight: 4 },
+      { file: "c.test.ts", weight: 3 },
+      { file: "d.test.ts", weight: 2 },
+    ], 2)).toEqual({
+      shards: [
+        ["a.test.ts#1/2", "b.test.ts"],
+        ["a.test.ts#2/2", "c.test.ts", "d.test.ts"],
+      ],
+      totals: [9, 10],
+    });
+    expect(shardUnits({ file: "a.test.ts", weight: 9, parts: 1 })).toEqual([{ unit: "a.test.ts", weight: 9 }]);
+  });
+
+  test("rejects parts that are not a positive integer", () => {
+    for (const parts of [0, -1, 1.5, Number.NaN, "2"]) {
+      expect(() => buildShardPlan(files, files.map((file) => ({
+        file,
+        weight: 1,
+        ...(file === "a.test.ts" ? { parts } : {}),
+      })), 2)).toThrow("parts must be a positive integer: a.test.ts");
     }
   });
 
@@ -194,23 +220,49 @@ describe("macOS platform E2E list", () => {
     }
   });
 
-  test("sharding macOS platform tests with --weights macos-shard-weights.json balances both shards within 55%", () => {
+  // ci-run-files.sh runs a failed file or part a second time, so each macOS
+  // shard must fit its job's time limit with one more run of its biggest one.
+  // On macOS CI the steps before the tests took 51 to 105 s and the native SDK
+  // addon step 232 to 303 s.
+  test("every macOS shard fits its time limit with one retry of its biggest file", () => {
+    const setupSeconds = 150;
+    const nativeSdkSeconds = 360;
+    const spareSeconds = 600;
+    const workflow = Bun.YAML.parse(
+      readFileSync(join(import.meta.dir, "..", "..", ".github", "workflows", "macos.yml"), "utf8"),
+    ) as {
+      jobs: {
+        e2e: {
+          "timeout-minutes": number;
+          steps: Array<{ name?: string; run?: string }>;
+          strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
+        };
+      };
+    };
+    const job = workflow.jobs.e2e;
+    const shards = job.strategy.matrix.shard;
+    expect(shards.map((shard) => shard.index)).toEqual(shards.map((_, index) => index));
+    const runStep = job.steps.find((step) => step.run?.includes("bun ci-shards.ts"));
+    expect(runStep?.run).toContain('--shard-count "${{ strategy.job-total }}"');
+    const limitSeconds = job["timeout-minutes"] * 60;
+
     const weights = JSON.parse(
       readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
-    ) as Array<{ file: string; weight: number }>;
-    const weightByFile = new Map(weights.map((entry) => [entry.file, entry.weight]));
-    const totalWeight = weights.reduce((sum, entry) => sum + entry.weight, 0);
+    ) as Array<{ file: string; weight: number; parts?: number }>;
+    const weightByUnit = new Map(
+      weights.flatMap((entry) => shardUnits({ parts: 1, ...entry })).map((unit) => [unit.unit, unit.weight]),
+    );
 
-    const shardTotals: number[] = [];
-    for (const shardIndex of ["0", "1"]) {
+    const overLimit: Array<{ shard: string; neededSeconds: number; limitSeconds: number }> = [];
+    for (const shard of shards) {
       const result = Bun.spawnSync({
         cmd: [
           process.execPath,
           "ci-shards.ts",
           "--shard-count",
-          "2",
+          String(shards.length),
           "--shard-index",
-          shardIndex,
+          String(shard.index),
           "--only",
           "macos-platform-tests.json",
           "--weights",
@@ -221,12 +273,92 @@ describe("macOS platform E2E list", () => {
         stderr: "pipe",
       });
       expect(result.exitCode).toBe(0);
-      const selected = result.stdout.toString("utf8").trim().split("\n").filter(Boolean);
-      shardTotals.push(selected.reduce((sum, file) => sum + (weightByFile.get(file) ?? 0), 0));
+      const units = result.stdout.toString("utf8").trim().split("\n").filter(Boolean);
+      expect(units.filter((unit) => !weightByUnit.has(unit))).toEqual([]);
+      const fileWeights = units.map((unit) => weightByUnit.get(unit)!);
+      const neededSeconds = setupSeconds +
+        fileWeights.reduce((sum, weight) => sum + weight, 0) +
+        Math.max(...fileWeights) +
+        (shard.native_sdk ? nativeSdkSeconds : 0) +
+        spareSeconds;
+      if (neededSeconds > limitSeconds) overLimit.push({ shard: shard.label, neededSeconds, limitSeconds });
     }
 
-    expect(Math.max(...shardTotals)).toBeLessThanOrEqual(totalWeight * 0.55);
+    expect(overLimit).toEqual([]);
   });
+
+  // TmuxSession writes every name of fx's environment into a tmux command,
+  // which tmux caps at 16 KiB, and tests build that environment from
+  // process.env. So the part's names must not stay in it.
+  test("e2e-part.ts reads FX_E2E_PART and FX_E2E_PART_LIST, then removes them from the environment", () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-e2e-part-env-"));
+    try {
+      const listPath = join(root, "tests.jsonl");
+      const seenPath = join(root, "seen.json");
+      writeFileSync(listPath, "");
+      writeFileSync(
+        join(root, "probe.test.ts"),
+        [
+          `import { writeFileSync } from "node:fs";`,
+          `import { test } from ${JSON.stringify(join(import.meta.dir, "e2e-part.ts"))};`,
+          `writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify([process.env.FX_E2E_PART ?? null, process.env.FX_E2E_PART_LIST ?? null]));`,
+          `test("probe", () => {});`,
+        ].join("\n"),
+      );
+      const result = Bun.spawnSync({
+        cmd: [process.execPath, "test", join(root, "probe.test.ts")],
+        cwd: root,
+        env: { ...process.env, FX_E2E_PART: "1/1", FX_E2E_PART_LIST: listPath },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(result.exitCode).toBe(0);
+      expect(readFileSync(listPath, "utf8")).toBe(`${JSON.stringify("probe")}\n`);
+      expect(JSON.parse(readFileSync(seenPath, "utf8"))).toEqual([null, null]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // e2e-part.ts lists the tests of a part instead of running them when
+  // FX_E2E_PART_LIST is set. The parts together must list each test name as
+  // many times as the whole file does: no test lost, none run twice.
+  test("each file split into parts runs every one of its tests in exactly one part", () => {
+    const weights = JSON.parse(
+      readFileSync(join(import.meta.dir, "macos-shard-weights.json"), "utf8"),
+    ) as Array<{ file: string; parts?: number }>;
+    const split = weights.filter((entry) => entry.parts !== undefined && entry.parts > 1);
+    expect(split.length).toBeGreaterThan(0);
+
+    const listTests = (file: string, part: string): string[] => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-part-"));
+      try {
+        const listPath = join(root, "tests.jsonl");
+        writeFileSync(listPath, "");
+        const result = Bun.spawnSync({
+          cmd: [process.execPath, "test", `./${file}`],
+          cwd: import.meta.dir,
+          env: { ...process.env, FX_E2E_PART: part, FX_E2E_PART_LIST: listPath },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(result.exitCode).toBe(0);
+        return readFileSync(listPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as string);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    };
+
+    for (const entry of split) {
+      // A test registered through bun:test itself would run in every part.
+      expect(readFileSync(join(import.meta.dir, entry.file), "utf8")).not.toContain('from "bun:test"');
+      const all = listTests(entry.file, "");
+      expect(all.length).toBeGreaterThan(0);
+      const parts = Array.from({ length: entry.parts! }, (_, index) => listTests(entry.file, `${index + 1}/${entry.parts}`));
+      for (const names of parts) expect(names.length).toBeGreaterThan(0);
+      expect(parts.flat().sort()).toEqual([...all].sort());
+    }
+  }, 60_000);
 
   test("--weights rejects a custom manifest with an extra or missing entry", () => {
     const baseWeights = JSON.parse(
@@ -1020,6 +1152,41 @@ describe("", () => {
       expect(out).not.toContain("::warning title=E2E passed only on retry::");
       const runs = readFileSync(logPath, "utf8").trim().split("\n");
       expect(runs.filter((r) => r === "empty-desc-inner-fail")).toHaveLength(2);
+    });
+  });
+
+  test("preserves FX_E2E_PART during targeted retry for file#part/parts units", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      const markerPath = join(dir, "part-flaky");
+      writeFileSync(
+        join(dir, "parted.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const marker = ${JSON.stringify(markerPath)};
+test("part sibling", () => {
+  appendFileSync(log, \`sibling:\${process.env.FX_E2E_PART ?? ""}\\n\`);
+  expect(process.env.FX_E2E_PART).toBe("1/2");
+});
+test("part flaky", () => {
+  appendFileSync(log, \`flaky:\${process.env.FX_E2E_PART ?? ""}\\n\`);
+  expect(process.env.FX_E2E_PART).toBe("1/2");
+  if (!existsSync(marker)) {
+    writeFileSync(marker, "1");
+    expect(1).toBe(2);
+  }
+});
+`,
+      );
+
+      const res = runScript(["parted.test.ts#1/2"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain("Retrying 1 failed E2E test(s) after resetting tmux: parted.test.ts#1/2");
+      expect(out).toContain("::warning title=E2E passed only on retry::parted.test.ts#1/2");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs).toEqual(["sibling:1/2", "flaky:1/2", "flaky:1/2"]);
     });
   });
 });

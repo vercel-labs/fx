@@ -67,6 +67,9 @@ pub fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr
 
     var buffer: [max_joined_command_bytes]u8 = undefined;
     const analysis = command_classification.analysis_command_tail(joinLineContinuations(command_text, &buffer));
+    // The terminal segment is read line by line, but a here-document's body
+    // is no command, so a command that opens one gets no note.
+    if (command_classification.opensHereDocument(analysis)) return null;
     const terminal = command_classification.terminal_exit_segment(analysis) orelse return null;
     const base = command_classification.base_command_token(terminal) orelse return null;
 
@@ -230,25 +233,40 @@ fn destructive_effect_in_analysis(command: []const u8) ?DestructiveEffect {
 }
 
 fn warning_at_command_position(command: []const u8) ?DestructiveEffect {
-    var cursor = skipBlanks(command, 0);
-    while (command_classification.next_token(command, cursor)) |token| {
-        if (!command_classification.is_env_assignment(token.text)) break;
-        cursor = skipBlanks(command, command_classification.word_end(command, token.start) orelse return null);
-    }
-    const first = command_classification.next_token(command, cursor) orelse return null;
+    return switch (readCommandPosition(command)) {
+        .effect => |effect| effect,
+        .su_script => |script| warning_in_su_script(script),
+    };
+}
 
-    if (std.mem.eql(u8, first.text, "su")) {
-        if (su_command_tail(command, first.end)) |script| {
-            if (warning_in_su_script(script)) |risk| return risk;
+/// What decides the effect of the command at a command position: the
+/// effect itself, or the script of an `su -c`, whose own command does.
+const CommandPosition = union(enum) { effect: ?DestructiveEffect, su_script: SuScript };
+
+/// Reads the command at a command position. `sudo` and `doas` run the
+/// command after their options, so the loop reads that one next, and a long
+/// run of them needs no deeper stack.
+fn readCommandPosition(command: []const u8) CommandPosition {
+    var current = command;
+    while (true) {
+        var cursor = skipBlanks(current, 0);
+        while (command_classification.next_token(current, cursor)) |token| {
+            if (!command_classification.is_env_assignment(token.text)) break;
+            cursor = skipBlanks(current, command_classification.word_end(current, token.start) orelse return .{ .effect = null });
         }
-    } else if (privileged_command_tail(command, first)) |tail| {
-        if (warning_at_command_position(tail)) |risk| return risk;
-    }
+        const first = command_classification.next_token(current, cursor) orelse return .{ .effect = null };
 
-    const rest = command[first.end..];
-    if (git_destructive_effect(first.text, rest)) |risk| return risk;
-    if (file_removal_effect(first.text, rest)) |risk| return risk;
-    return null;
+        if (std.mem.eql(u8, first.text, "su")) {
+            return if (su_command_tail(current, first.end)) |script| .{ .su_script = script } else .{ .effect = null };
+        }
+        if (privileged_command_tail(current, first)) |tail| {
+            current = tail;
+            continue;
+        }
+
+        const rest = current[first.end..];
+        return .{ .effect = git_destructive_effect(first.text, rest) orelse file_removal_effect(first.text, rest) };
+    }
 }
 
 /// Where the next word starts after `cursor`: past the blanks and the line
@@ -272,22 +290,41 @@ fn privileged_command_tail(command: []const u8, first: command_classification.To
 /// `su -c` hands its script to another shell, which removes the line
 /// continuations that the quotes kept, as `su -c 'r\<newline>m -rf x'` runs
 /// `rm`. In double quotes the outer shell first takes out its own escapes, so
-/// `su -c "r\\<newline>m -rf x"` hands su `r\<newline>m -rf x`. Never
-/// inlined, so the buffers stay out of the frames of
-/// `warning_at_command_position`, which calls itself once for each `sudo`.
-noinline fn warning_in_su_script(script: SuScript) ?DestructiveEffect {
-    var unquoted: [max_joined_command_bytes]u8 = undefined;
-    var joined: [max_joined_command_bytes]u8 = undefined;
-    const text = if (script.double_quoted) doubleQuotedText(script.text, &unquoted) else script.text;
-    return warning_at_command_position(joinLineContinuations(text, &joined));
+/// `su -c "r\\<newline>m -rf x"` hands su `r\<newline>m -rf x`. A script
+/// that runs `su -c` again is read in the same loop, so each nested script
+/// takes no more stack: it goes to the buffer that does not hold the text it
+/// came from, and its joined text to the other one. Never inlined, so the
+/// buffers stay out of the frames of the callers when there is no `su -c`.
+noinline fn warning_in_su_script(outer: SuScript) ?DestructiveEffect {
+    var buffers: [2][max_joined_command_bytes]u8 = undefined;
+    var script = outer;
+    // The buffer that does not hold the script's text, so the script can go there.
+    var free: usize = 0;
+    while (true) {
+        const text = if (suScriptText(script, &buffers[free])) |copy| blk: {
+            const joined = joinLineContinuations(copy, &buffers[1 - free]);
+            if (joined.ptr == copy.ptr) free = 1 - free;
+            break :blk joined;
+        } else script.text;
+        switch (readCommandPosition(text)) {
+            .effect => |effect| return effect,
+            .su_script => |next| script = next,
+        }
+    }
 }
 
-/// The words of a double-quoted argument as the shell passes them on: a
-/// `\` before `$`, a backquote, `"`, or `\` quotes that byte and goes, a
-/// `\` before a newline joins the lines and goes with the newline, and any
-/// other `\` stays. The argument as written when it does not fit `buffer`.
-fn doubleQuotedText(text: []const u8, buffer: []u8) []const u8 {
-    if (std.mem.findScalar(u8, text, '\\') == null or text.len > buffer.len) return text;
+/// The script as su gets it, copied to `buffer`. In double quotes the outer
+/// shell first takes out its own escapes: a `\` before `$`, a backquote,
+/// `"`, or `\` quotes that byte and goes, a `\` before a newline joins the
+/// lines and goes with the newline, and any other `\` stays. Null when the
+/// script does not fit `buffer`, so it is read as written.
+fn suScriptText(script: SuScript, buffer: []u8) ?[]const u8 {
+    const text = script.text;
+    if (text.len > buffer.len) return null;
+    if (!script.double_quoted) {
+        @memcpy(buffer[0..text.len], text);
+        return buffer[0..text.len];
+    }
     var len: usize = 0;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -1126,6 +1163,118 @@ test "command notes read nice's and stdbuf's arguments past line continuations t
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$(echo 1) nice -n\\\n > out 5 rm -rf /tmp/x").?);
 }
 
+test "command notes read the next line after nice or stdbuf fails at a newline" {
+    // nice or stdbuf has no value at the newline and fails, and sh, bash, and
+    // zsh then run the next line, whose own prefix is the analysis's to read.
+    for ([_][]const u8{
+        "nice -n > out\nMY_SECRET=1 rm -rf /tmp/x",
+        "stdbuf -o > out\nMY_SECRET=1 rm -rf /tmp/x",
+        "nice -n > out\nenv -u FOO; rm -rf /tmp/x",
+        "stdbuf -o > out\ntimeout bad; rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "command notes find a here-document after a quote that a substitution or $'...' holds" {
+    // sh, bash, and zsh read each `<<EOF` as a here-document, so the body never
+    // runs: the `"` in `$(echo '"')`, the `\'` in `$'\''`, and the `'` in
+    // `${X:-"'"}` end no quotes.
+    for ([_][]const u8{
+        "stdbuf -o \"$(echo '\"')\"<<EOF\nrm -rf /tmp/x\nEOF",
+        "nice -n \"$(echo '\"')\"<<EOF\nrm -rf /tmp/x\nEOF",
+        "stdbuf -o $'\\''<<EOF\nrm -rf /tmp/x\nEOF",
+        "nice -n $'\\''<<EOF\nrm -rf /tmp/x\nEOF",
+        "stdbuf -o \"${X:-\"'\"}\"<<EOF\nrm -rf /tmp/x\nEOF",
+    }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The body's last line is the delimiter, not a grep that ran.
+    try std.testing.expect(semantic_exit_annotation("stdbuf -o \"$(echo '\"')\"<<grep\nhello\ngrep", 1, "") == null);
+    try std.testing.expect(semantic_exit_annotation("cat <<grep\nhello\ngrep", 1, "") == null);
+}
+
+test "command notes read past the redirections after nice's own arguments" {
+    // sh, bash, and zsh run `rm` in each: the redirection goes with nice.
+    for ([_][]const u8{
+        "nice > out; rm -rf /tmp/x",
+        "nice > out\nrm -rf /tmp/x",
+        "nice > out rm -rf /tmp/x",
+        "nice -5 > out; rm -rf /tmp/x",
+        "nice -n 5 > out; rm -rf /tmp/x",
+        "nice -n 5 > out rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice -n 5 > out grep foo", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice > out grep foo", 1, "").?);
+}
+
+test "the exit note skips a here-document's body but reads past a comment" {
+    // A `<<` in a comment opens nothing, so the grep's exit note stays.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo # <<bar", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("# <<bar\ngrep foo", 1, "").?);
+    // A quote in a comment hides no here-document after it, so the
+    // delimiter line `grep` gets no note, and neither does an
+    // assignment's here-document.
+    for ([_][]const u8{
+        "# don't\ncat <<grep\nhello\ngrep",
+        "echo ok # it's fine\ncat <<grep\nhello\ngrep",
+        "# \"\ncat <<grep\nhello\ngrep",
+        "# $(\ncat <<grep\nhello\ngrep",
+        "# don't\ncat <<grep\nhello\ngrep\n# won't",
+        "CI=1<<grep\nhello\ngrep",
+        "env CI=1<<grep\nhello\ngrep",
+    }) |command| {
+        std.testing.expect(semantic_exit_annotation(command, 1, "") == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "command notes read no command in the here-document of an assignment" {
+    // sh, bash, and zsh read the body as data and run no `rm`.
+    for ([_][]const u8{ "CI=1<<EOF\nrm -rf /tmp/x\nEOF", "env CI=1<<EOF\nrm -rf /tmp/x\nEOF" }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "command notes read the prefixes of each line" {
+    // sh, bash, and zsh run `rm` in each: the next line is a command of its
+    // own, and its prefixes are read from its start.
+    for ([_][]const u8{
+        "nice -n > out\nnice -n > out2\nrm -rf /tmp/x",
+        "nice -n > out\nnice rm -rf /tmp/x",
+        "stdbuf -o > out\nstdbuf -oL rm -rf /tmp/x",
+        "CI=1\nnice rm -rf /tmp/x",
+        "CI=1\nstdbuf -oL rm -rf /tmp/x",
+        "CI=1\ntimeout 5 rm -rf /tmp/x",
+        "CI=1\nnohup rm -rf /tmp/x",
+        "CI=1\nenv NODE_ENV=prod rm -rf /tmp/x",
+        "CI=1\nnice -n > out\nrm -rf /tmp/x",
+        "nice\nstdbuf -oL rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("CI=1\nnice grep foo", 1, "").?);
+}
+
 test "command notes read the word after a redirection and its blanks as the target" {
     // sh, bash, and zsh run no command for these: the redirection has no target,
     // or, in the last one, `rm` is the target and `-rf` is the program.
@@ -1440,6 +1589,98 @@ test "command risk note reads a double-quoted su -c script as the outer shell pa
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c \"r\\\nm -rf /tmp/x\"").?);
     // In single quotes the script goes on as written.
     try std.testing.expect(command_risk_note_for("su -c 'r\\\\\nm -rf /tmp/x'") == null);
+}
+
+test "a double-quoted su -c script gets the notes of its single-quoted twin" {
+    // The outer shell takes the `\` out of `\"`, `\$`, and a backquote, and
+    // keeps it before any other byte, so su's shell gets the same script.
+    for ([_][2][]const u8{
+        .{ "su -c \"rm -rf \\\"/tmp/x\\\"\"", "su -c 'rm -rf \"/tmp/x\"'" },
+        .{ "su -c \"rm -rf /tmp/\\$x\"", "su -c 'rm -rf /tmp/$x'" },
+        .{ "su -c \"rm -rf /tmp/\\`echo x\\`\"", "su -c 'rm -rf /tmp/`echo x`'" },
+        .{ "su -c \"rm -rf /tmp/\\a\"", "su -c 'rm -rf /tmp/\\a'" },
+    }) |pair| {
+        try expectSameNote(command_risk_note_for(pair[1]), command_risk_note_for(pair[0]));
+    }
+    // sh, bash, and zsh run `rm` for each.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c \"rm -rf \\\"/tmp/x\\\"\"").?);
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c \"rm -rf /tmp/\\a\"").?);
+
+    // A script longer than the buffers is read as written.
+    const gpa = std.testing.allocator;
+    const blanks = try gpa.alloc(u8, max_joined_command_bytes);
+    defer gpa.free(blanks);
+    @memset(blanks, ' ');
+    const long = try std.mem.concat(gpa, u8, &.{ "su -c \"rm -rf /tmp/x", blanks, "\"" });
+    defer gpa.free(long);
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(long).?);
+}
+
+/// `innermost` in `depth` scripts of `su -c` in double quotes, each one
+/// opened by `opening`, with a `\` before each byte that the outer shell
+/// reads itself. The caller owns the result.
+fn nestInSuScripts(gpa: std.mem.Allocator, depth: usize, opening: []const u8, innermost: []const u8) ![]u8 {
+    var text = try gpa.dupe(u8, innermost);
+    errdefer gpa.free(text);
+    for (0..depth) |_| {
+        var outer: std.ArrayList(u8) = .empty;
+        errdefer outer.deinit(gpa);
+        try outer.appendSlice(gpa, opening);
+        for (text) |ch| {
+            if (std.mem.findScalar(u8, "\"\\$`", ch) != null) try outer.append(gpa, '\\');
+            try outer.append(gpa, ch);
+        }
+        try outer.append(gpa, '"');
+        gpa.free(text);
+        text = try outer.toOwnedSlice(gpa);
+    }
+    return text;
+}
+
+/// The notes of each command, read on a thread with the 1 MiB stack of
+/// fx-core.wasm (`build.zig`).
+const SmallStackNotes = struct {
+    commands: []const []const u8,
+    notes: [8]?[]const u8 = @splat(null),
+    safer: [8]?[]const u8 = @splat(null),
+
+    fn run(self: *SmallStackNotes) void {
+        for (self.commands, 0..) |command, i| {
+            self.notes[i] = command_risk_note_for(command);
+            self.safer[i] = command_safer_alternative_for(command);
+        }
+    }
+};
+
+test "command notes read a deep nest of su -c, sudo, and doas on a 1 MiB stack" {
+    const gpa = std.testing.allocator;
+    var commands: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (commands.items) |command| gpa.free(command);
+        commands.deinit(gpa);
+    }
+    try commands.ensureUnusedCapacity(gpa, 7);
+    // sh, bash, and zsh run `rm` for each.
+    commands.appendAssumeCapacity(try nestInSuScripts(gpa, 8, "su -c \"", "rm -rf /tmp/x"));
+    commands.appendAssumeCapacity(try nestInSuScripts(gpa, 14, "su -c \"", "rm -rf /tmp/x"));
+    commands.appendAssumeCapacity(try nestInSuScripts(gpa, 8, "su -c \"", "r\\\nm -rf /tmp/x"));
+    commands.appendAssumeCapacity(try nestInSuScripts(gpa, 2, "su -c \"", "su -c 'r\\\nm -rf /tmp/x'"));
+    commands.appendAssumeCapacity(try nestInSuScripts(gpa, 6, "su \\\n-c \"", "rm -rf /tmp/x"));
+    commands.appendAssumeCapacity(try nestInSuScripts(gpa, 3, "su -c \"", "sudo doas sudo doas sudo doas rm -rf /tmp/x"));
+    var wrappers: std.ArrayList(u8) = .empty;
+    defer wrappers.deinit(gpa);
+    for (0..10_000) |_| try wrappers.appendSlice(gpa, "sudo doas ");
+    try wrappers.appendSlice(gpa, "rm -rf /tmp/x");
+    commands.appendAssumeCapacity(try wrappers.toOwnedSlice(gpa));
+
+    var notes: SmallStackNotes = .{ .commands = commands.items };
+    const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, SmallStackNotes.run, .{&notes});
+    thread.join();
+    for (commands.items, 0..) |command, i| {
+        errdefer std.debug.print("command {d}, {d} bytes\n", .{ i, command.len });
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", notes.notes[i] orelse "none");
+        try std.testing.expectEqualStrings("safer: inspect targets first", notes.safer[i] orelse "none");
+    }
 }
 
 test "command risk note sees a removal after a line continuation at the start of a command" {

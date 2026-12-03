@@ -141,6 +141,23 @@ const JOINED_LINES: StoryStep[] = [
   { at: 2, text: "The notes are saved." },
 ];
 
+// Arithmetic whose `$( )` holds a comment with an apostrophe, and arithmetic
+// in double quotes whose inner `$( )` opens quotes of its own.
+const ARITHMETIC_SCRIPTS: StoryStep[] = [
+  { at: 0, calls: [sh("echo $(( 1 + $(echo 2 # don't\n) ))\nls -la")] },
+  { at: 1, text: "Next I count the bytes.", calls: [sh('echo "$(( $(echo "$(printf ")))" | wc -c)") ))"\nls -la')] },
+  { at: 2, text: "Both sums are done." },
+];
+
+// Arithmetic whose `$( )` has a `#` inside a word, right after a `$( )`,
+// quotes, or arithmetic that closes there.
+const ARITHMETIC_WORDS: StoryStep[] = [
+  { at: 0, calls: [sh("echo $(( 1 + $(printf %s $(echo 1)#2 | wc -c) ))\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh('echo $(( 1 + $(printf %s "$(echo 1)"#2 | wc -c) ))\nls -la')] },
+  { at: 2, text: "Case 3 next.", calls: [sh("echo $(( 1 + $(printf %s $(( 1 + $(echo 2) ))#2 | wc -c) ))\nls -la")] },
+  { at: 3, text: "All three sums are done." },
+];
+
 // A command with a space after it, as a real session's model sent it: first
 // long enough that its run returns while it still runs, then quick. It
 // searches the test's own saved sessions.
@@ -1124,6 +1141,67 @@ test.skipIf(!tmuxAvailable())(
     });
     sessions.push(resumed);
     await resumed.waitForText("The notes are saved.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "arithmetic with a comment or nested quotes in its $( ) shows its steps, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(ARITHMETIC_SCRIPTS, {
+      prompt: "add the numbers",
+      finalText: "Both sums are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // The comment's apostrophe and the inner quotes open nothing outside
+      // their own part, so each row names echo and ls, and no script shows.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(2);
+      expect(lines.some((line) => line.includes("don't") || line.includes("printf") || line.includes("))"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("Both sums are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "arithmetic with a # inside a word of its $( ) shows its steps, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(ARITHMETIC_WORDS, {
+      prompt: "add the numbers",
+      finalText: "All three sums are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // The `#` is part of a word, so it hides no `ls`, and no script shows.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(3);
+      expect(lines.some((line) => line.includes("printf") || line.includes("))"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("All three sums are done.", TIMEOUT);
     expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
   },
   TIMEOUT * 3,

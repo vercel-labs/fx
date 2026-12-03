@@ -104,10 +104,31 @@ pub const Prepared = struct {
 };
 
 pub fn prepare(spec: Spec, width: u16, row_count: u16) Prepared {
+    return prepareMeasured(spec, measureColumns(spec), width, row_count);
+}
+
+/// The widest drawn cell of each column over every item. Measuring reads
+/// every cell, so a caller that draws at several widths measures once.
+pub const ColumnWidths = [max_columns]usize;
+
+pub fn measureColumns(spec: Spec) ColumnWidths {
+    var widths: ColumnWidths = @splat(0);
+    var buf: [cell_buffer_len]u8 = undefined;
+    for (0..spec.item_count) |item| {
+        for (0..@min(spec.column_count, max_columns)) |column| {
+            const cell = spec.cell(spec.ctx, item, column, &buf);
+            widths[column] = @max(widths[column], row_text.terminalSafeSingleLineWidth(cell));
+        }
+    }
+    return widths;
+}
+
+/// `prepare` from columns `measureColumns` measured for the same items.
+pub fn prepareMeasured(spec: Spec, widths: ColumnWidths, width: u16, row_count: u16) Prepared {
     const budget = contentWidth(width);
     return .{
         .layout = layout(spec, row_count),
-        .fit = fitColumns(spec, budget -| rowIndent(budget)),
+        .fit = fitColumns(spec, widths, budget -| rowIndent(budget)),
         .width = width,
     };
 }
@@ -168,12 +189,34 @@ fn rowIndent(budget: usize) usize {
 }
 
 fn appendTitle(alloc: Allocator, row: *std.ArrayList(u8), spec: Spec, width: u16) !void {
+    try appendTitleText(alloc, row, spec.title, spec.active_tab, width);
+}
+
+/// A menu title row on its own, for menus that lay out their list
+/// themselves. The caller owns the returned list.
+pub fn composeTitleRow(alloc: Allocator, title: []const u8, active_tab: ?[]const u8, width: u16) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    if (width > 0) try appendTitleText(alloc, &row, title, active_tab, width);
+    return row;
+}
+
+/// A gray, indented message row, the frame's empty-state style, for menus
+/// that lay out their list themselves. The caller owns the returned list.
+pub fn composeMessageRow(alloc: Allocator, text: []const u8, width: u16) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    if (width > 0) try appendDimLine(alloc, &row, text, width);
+    return row;
+}
+
+fn appendTitleText(alloc: Allocator, row: *std.ArrayList(u8), title: []const u8, active_tab: ?[]const u8, width: u16) !void {
     const budget = contentWidth(width);
     try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendTerminalSafeSingleLine(alloc, row, spec.title, budget);
+    try row_text.appendTerminalSafeSingleLine(alloc, row, title, budget);
     try row.appendSlice(alloc, ui_render.reset_style);
 
-    const tab = spec.active_tab orelse return;
+    const tab = active_tab orelse return;
     const used = display_width.visibleWidthIgnoringAnsi(row.items);
     // `< ` and ` >` around the tab name.
     const decoration = tab_gap.len + 4;
@@ -207,16 +250,9 @@ const ColumnFit = struct {
 /// the selection scrolls. When a row does not fit, the gaps shrink first,
 /// then the last column drops if the flex column would fall below
 /// `min_flex_width`, and then the flex column clips.
-fn fitColumns(spec: Spec, available: usize) ColumnFit {
+fn fitColumns(spec: Spec, widths: ColumnWidths, available: usize) ColumnFit {
     const columns = @min(spec.column_count, max_columns);
-    var fit: ColumnFit = .{ .columns = columns };
-    var buf: [cell_buffer_len]u8 = undefined;
-    for (0..spec.item_count) |item| {
-        for (0..columns) |column| {
-            const cell = spec.cell(spec.ctx, item, column, &buf);
-            fit.widths[column] = @max(fit.widths[column], row_text.terminalSafeSingleLineWidth(cell));
-        }
-    }
+    var fit: ColumnFit = .{ .columns = columns, .widths = widths };
     if (columns <= 1) {
         fit.widths[0] = @min(fit.widths[0], available);
         return fit;

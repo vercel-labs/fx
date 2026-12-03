@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../../core/shared/io.zig");
+const themes = @import("../../core/themes/themes.zig");
 const shell_runtime = @import("../shell_runtime.zig");
 const terminal_sequences = @import("terminal.zig");
 const theme_protocol = @import("theme_protocol.zig");
@@ -13,19 +14,12 @@ pub const Detection = struct {
 pub const TerminalBackground = theme_protocol.Background;
 
 pub fn explicitThemeOverride() ?bool {
-    const override = io_mod.getenv("FX_THEME") orelse return null;
-    if (std.ascii.eqlIgnoreCase(override, "light")) return true;
-    if (std.ascii.eqlIgnoreCase(override, "dark")) return false;
-    return null;
-}
-
-/// FX_THEME values other than light/dark name a user theme under
-/// `~/.fx/themes/<name>.json`.
-pub fn explicitThemeName() ?[]const u8 {
-    const override = io_mod.getenv("FX_THEME") orelse return null;
-    if (override.len == 0) return null;
-    if (explicitThemeOverride() != null) return null;
-    return override;
+    const value = themes.parseValue(io_mod.getenv("FX_THEME") orelse return null) orelse return null;
+    return switch (value) {
+        .light => true,
+        .dark => false,
+        else => null,
+    };
 }
 
 pub fn detectTheme(_: std.mem.Allocator, terminal_state: *const shell_runtime.TerminalState) Detection {

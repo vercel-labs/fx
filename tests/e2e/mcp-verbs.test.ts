@@ -7,6 +7,7 @@ import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { logLines, onlySessionId } from "./saved-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 
 // `fx mcp`. Sign-in is covered in mcp-auth.test.ts.
 
@@ -637,11 +638,11 @@ describe("fx mcp", () => {
         });
         await tui.waitForComposer(15_000);
         await tui.sendText("/mcp");
-        await tui.waitForText("MCP servers  1", 10_000);
+        await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
         await tui.sendKeys("Enter");
-        const pane = await tui.waitForText(`Its tools couldn't load: ${one.words}`, 20_000);
+        const pane = await tui.waitForText(`its tools couldn't load: ${one.words}`, 20_000);
         expect(pane).toContain(`ready, ${one.state}`);
-        expect(pane).not.toContain("Its tools couldn't load: the server is unavailable");
+        expect(pane).not.toContain("its tools couldn't load: the server is unavailable");
       } finally {
         upstream.stop();
       }
@@ -1014,6 +1015,25 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Enter");
     await tui.waitForText("Added probe to ~/.fx/mcp.json.", 10_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.probe).toEqual({ command: "/bin/echo", args: ["ab"] });
+  }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp add keeps a blank after a backslash at the end of its arguments the way the shell does", async () => {
+    // Every shell reads `a\ ` as the word `a `, so that is the argument the
+    // saved server gets.
+    const root = createRoot();
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 120,
+      height: 40,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.pasteText("/mcp add probe -- /bin/echo a\\ ");
+    await tui.sendKeys("Enter");
+    await tui.waitForText("Added probe to ~/.fx/mcp.json.", 10_000);
+    expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.probe).toEqual({ command: "/bin/echo", args: ["a "] });
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("a config change restarts only the server it changed, never freezes the shell, and a server runs one copy at a time", async () => {
@@ -1423,35 +1443,35 @@ describe("/mcp in the shell", () => {
     await tui.waitForComposer(15_000);
 
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  3", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
     await tui.waitForText(/proj +waiting for approval +project/, 5_000);
     await tui.waitForText("↑↓ navigate     enter open     esc close", 5_000);
 
     // Typing filters; Enter connects the server and lists its tools.
     await tui.sendLiteral("fix");
-    await tui.waitForText("MCP servers  1 of 3", 5_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Echo text through the modern MCP fixture", 15_000);
-    await tui.waitForText("› Remove        /mcp remove fixture", 5_000);
+    await tui.waitForText("  Remove        /mcp remove fixture", 5_000);
     // Typing filters its tools, by name or description; the list's filter waits.
     await tui.sendLiteral("zz");
-    await tui.waitForText("No tools match.", 5_000);
+    await tui.waitForText("no matching tools.", 5_000);
     await tui.sendKeys("BSpace BSpace");
     await tui.sendLiteral("THROUGH");
-    await tui.waitForText("Tools 1 of 1", 5_000);
+    await tui.waitForText(/^ {2}Tools\s*$/m, 5_000);
     await tui.waitForText("Echo text through the modern MCP fixture", 5_000);
     // ↓ goes on into the tools, where Enter has nothing to run.
     await tui.sendKeys("Down");
     await tui.waitForText("↑↓ navigate     esc back", 5_000);
     // Esc goes back, then closes and clears the filter.
     await tui.sendKeys("Escape");
-    await tui.waitForText("MCP servers  1 of 3", 5_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
     await tui.sendKeys("Escape");
     await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("fix"), 5_000);
 
     // Ctrl+C closes the menu from a server's screen, without arming the exit.
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  3", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
     // ← goes back to the list like Esc, and → opens the server like Enter.
@@ -1465,10 +1485,10 @@ describe("/mcp in the shell", () => {
 
     // A choice that changes something asks first; anything but Enter is no.
     await tui.sendText("/mcp");
-    await tui.waitForText("MCP servers  3", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
     await tui.sendKeys("Down Down Enter");
-    await tui.waitForText("› Approve       /mcp approve proj", 5_000);
-    await tui.waitForText("Its tools show here once you approve it.", 5_000);
+    await tui.waitForText("  Approve       /mcp approve proj", 5_000);
+    await tui.waitForText("its tools show here once you approve it.", 5_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Approve proj for this project? It runs:", 5_000);
     await tui.waitForText("node proj.js --port 4100", 5_000);
@@ -1483,29 +1503,33 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("enter confirm     esc cancel", 5_000);
     await tui.sendKeys("Enter");
     // The reload follows, and the screen with it.
-    await tui.waitForText("› Reject        /mcp reject proj", 10_000);
+    // Approve leaves the choices once the reload lands; Reject stays.
+    await tui.waitForPane(
+      (pane) => pane.includes("  Reject        /mcp reject proj") && !pane.includes("/mcp approve proj"),
+      10_000,
+    );
     expect(await tui.captureFullScrollback()).not.toContain("Approved proj");
 
     // Remove asks which file it edits; Esc keeps the server, Enter removes it.
     await tui.sendKeys("Escape");
-    await tui.waitForText("MCP servers  3", 5_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 5_000);
     // Approved, proj works and sorts between fixture and web.
     await tui.sendKeys("Down Enter");
-    await tui.waitForText("› Remove        /mcp remove web", 5_000);
+    await tui.waitForText("  Remove        /mcp remove web", 5_000);
     await tui.sendKeys("Enter");
     // It asks on Remove's own row, with its answers; the hint line stays.
-    await tui.waitForText("› Remove web from ~/.fx/mcp.json?   yes  no", 5_000);
+    await tui.waitForText("  Remove web from ~/.fx/mcp.json?   yes  no", 5_000);
     expect(await tui.capturePane()).toContain("↑↓ navigate     enter run     esc back");
     // → chooses no, and Enter on no keeps the server.
     await tui.sendKeys("Right Enter");
-    await tui.waitForText("› Remove        /mcp remove web", 5_000);
+    await tui.waitForText("  Remove        /mcp remove web", 5_000);
     await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeDefined();
     await tui.sendKeys("Enter");
     await tui.waitForText("Remove web from ~/.fx/mcp.json?", 5_000);
     await tui.sendKeys("Enter");
     // Its screen goes with it, back to the list, which no longer shows it.
-    await tui.waitForText("MCP servers  2", 10_000);
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 2, 10_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeUndefined();
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
@@ -1549,28 +1573,28 @@ describe("/mcp in the shell", () => {
       const blinks = (text: string) => markerBlinks(tui!, text);
 
       await tui.sendText("/mcp");
-      await tui.waitForText("MCP servers  1", 10_000);
-      await tui.waitForText(/› slow +• connecting/, 10_000);
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+      await tui.waitForText(/^ {2}slow +• connecting/m, 10_000);
       await blinks("connecting");
 
       // Connected, it still waits for its first tools, and says so on its row.
       answerInitialize();
-      await tui.waitForText(/› slow +• ready, 0 tools/, 10_000);
+      await tui.waitForText(/^ {2}slow +• ready, 0 tools/m, 10_000);
       await blinks("ready, 0 tools");
 
       // Its screen blinks it on the status and on the tools it waits for.
       await tui.sendKeys("Enter");
-      await tui.waitForText("Loading tools…", 10_000);
-      await blinks("Loading tools…");
+      await tui.waitForText("loading tools…", 10_000);
+      await blinks("loading tools…");
       await tui.waitForText(/status +• ready/, 5_000);
 
       answerToolsList();
-      await tui.waitForText("Tools 1", 15_000);
+      await tui.waitForText(/^ {2}Tools\s*$/m, 15_000);
       await tui.waitForText(/status +ready/, 5_000);
-      const menuLines = (pane: string) => pane.split("\n").filter((line) => /slow|status|Tools|Loading/.test(line));
+      const menuLines = (pane: string) => pane.split("\n").filter((line) => /slow|status|Tools|loading/.test(line));
       expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
       await tui.sendKeys("Escape");
-      await tui.waitForText(/› slow +ready, 1 tool/, 5_000);
+      await tui.waitForText(/^ {2}slow +ready, 1 tool/m, 5_000);
       expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
     } finally {
       answerInitialize();
@@ -1620,17 +1644,17 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       await tui.waitForComposer(15_000);
       await tui.sendText("/mcp");
-      await tui.waitForText("MCP servers  1", 10_000);
-      await tui.waitForText(/› gated +• connecting/, 10_000);
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+      await tui.waitForText(/^ {2}gated +• connecting/m, 10_000);
       await markerBlinks(tui, "connecting");
 
       // Started, it still waits for its first tools, and says so on its row.
       writeFileSync(initializeGate, "go");
-      await tui.waitForText(/› gated +• ready, 0 tools/, 10_000);
+      await tui.waitForText(/^ {2}gated +• ready, 0 tools/m, 10_000);
       await markerBlinks(tui, "ready, 0 tools");
 
       writeFileSync(toolsListGate, "go");
-      await tui.waitForText(/› gated +ready, 1 tool/, 15_000);
+      await tui.waitForText(/^ {2}gated +ready, 1 tool/m, 15_000);
       expect(lineWith(await tui.capturePane(), "gated")).not.toContain("•");
     } finally {
       // The server waits on its gates; open them so it can end with fx.
@@ -1686,24 +1710,24 @@ for await (const line of createInterface({ input: process.stdin })) {
       });
       await tui.waitForComposer(15_000);
       await tui.sendText("/mcp");
-      await tui.waitForText("MCP servers  1", 10_000);
-      await tui.waitForText(/› refuser +ready, tool list refused/, 15_000);
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+      await tui.waitForText(/^ {2}refuser +ready, tool list refused/m, 15_000);
 
       // Its screen asks for the list again; the server holds the answer.
       await tui.sendKeys("Enter");
       const startedBy = Date.now() + 10_000;
       while (!existsSync(retryStarted) && Date.now() < startedBy) await Bun.sleep(20);
       expect(existsSync(retryStarted)).toBe(true);
-      await tui.waitForText("Loading tools…", 10_000);
+      await tui.waitForText("loading tools…", 10_000);
       await markerBlinks(tui, "ready, tool list refused");
 
       // Back on the list, the row blinks too while the list is out.
       await tui.sendKeys("Escape");
-      await tui.waitForText(/› refuser +. ready, tool list refused/, 5_000);
+      await tui.waitForText(/^ {2}refuser +. ready, tool list refused/m, 5_000);
       await markerBlinks(tui, "ready, tool list refused");
 
       writeFileSync(retryGate, "go");
-      await tui.waitForText(/› refuser +ready, 1 tool/, 15_000);
+      await tui.waitForText(/^ {2}refuser +ready, 1 tool/m, 15_000);
       expect(lineWith(await tui.capturePane(), "refuser")).not.toContain("•");
     } finally {
       // The server waits on its gate; open it so it can end with fx.

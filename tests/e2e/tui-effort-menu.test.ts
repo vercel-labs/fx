@@ -21,6 +21,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 
 const TIMEOUT = 60_000;
 const MODEL = "acme/thinker";
@@ -441,13 +442,13 @@ test.skipIf(!tmuxAvailable())("Ctrl+P over the open /effort menu closes it with 
   await session.sendLiteral("h");
   await session.waitForPane((pane) => pane.includes("Effort 2") && /^┃ h$/m.test(pane), 5_000);
   await session.sendKeys("C-p");
-  await session.waitForPane((pane) => pane.includes("Models 2") && !pane.includes("Effort 2") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 2 && !pane.includes("Effort 2") && /^┃ *$/m.test(pane), 5_000);
   await session.sendLiteral("plain");
-  await session.waitForPane((pane) => pane.includes("Models 1"), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1, 5_000);
   await session.sendKeys("Enter");
   await session.waitForText(`* Switched to ${PLAIN_MODEL}`, 5_000);
   // The effort query is not given back as a draft when the /model menu closes.
-  await session.waitForPane((pane) => /^┃ *$/m.test(pane) && !pane.includes("Models "), 5_000);
+  await session.waitForPane((pane) => /^┃ *$/m.test(pane) && catalogMenuItemCount(pane.split("\n"), "models") === null, 5_000);
   expect(savedEffort(current)).toBeUndefined();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
@@ -1003,6 +1004,73 @@ test.skipIf(!tmuxAvailable())("on a custom connection, /effort lists the levels 
   }
 }, TIMEOUT);
 
+test.skipIf(!tmuxAvailable())("/settings selects the level the model runs at for a saved effort it does not list, and Right steps on from it", async () => {
+  const current = await launch({ settings: { effort: "max" } });
+  const { session } = current;
+  await session.waitForPane((pane) => /^auto · thinker · xhigh *$/m.test(pane), 5_000);
+  await session.sendText("/settings");
+  await session.waitForText("←→ change", 5_000);
+  await session.sendLiteral("reason");
+  await session.waitForText("Reasoning effort", 5_000);
+  // xhigh is the last level, so Right wraps to default.
+  await session.sendKeys("Right");
+  const deadline = Date.now() + 5_000;
+  while (savedEffort(current) === "max" && Date.now() < deadline) await Bun.sleep(25);
+  expect(savedEffort(current)).toBe("auto");
+  await session.sendKeys("Escape");
+  await session.waitForComposer(5_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("a typed /model <id> <effort> saves the typed level even when it is the level the saved effort runs at", async () => {
+  // acme/narrow lists low and high; acme/quick also offers Fast mode.
+  const narrow = { ...catalog[0]!, id: "acme/narrow", released: 150, reasoning_options: [{ type: "effort", values: ["low", "high"] }] };
+  const quick = { ...narrow, id: "acme/quick", released: 140, tags: ["reasoning", "tool-use", "fast"], pricing: { fast: { input: "0.1", output: "0.2" } } };
+  for (const typed of [{ line: "/model acme/narrow high", fast: undefined }, { line: "/model acme/quick high fast", fast: true }]) {
+    const current = await launch({ settings: { effort: "xhigh" }, catalog: [...catalog, narrow, quick] });
+    const { session } = current;
+    await session.waitForPane((pane) => /^auto · thinker · xhigh/m.test(pane), 5_000);
+    await session.sendLiteral(typed.line);
+    await session.waitForText(typed.line, 5_000);
+    await session.sendKeys("Enter");
+    const deadline = Date.now() + 5_000;
+    while (savedEffort(current) === "xhigh" && Date.now() < deadline) await Bun.sleep(25);
+    // The person named high, so high is saved, not the older xhigh.
+    expect(savedEffort(current), typed.line).toBe("high");
+    if (typed.fast) {
+      const stored = JSON.parse(readFileSync(join(current.home, ".fx", "settings.json"), "utf8")) as { fast_mode?: boolean };
+      expect(stored.fast_mode, typed.line).toBe(true);
+    }
+    expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+    await quit(current);
+    shell = null;
+  }
+}, TIMEOUT * 2);
+
+test.skipIf(!tmuxAvailable())("picking a model with /model starts its effort step on the level it runs at, and Enter keeps the saved effort", async () => {
+  // acme/narrow lists only low and high, so the saved xhigh runs at high.
+  const narrow = { ...catalog[0]!, id: "acme/narrow", released: 150, reasoning_options: [{ type: "effort", values: ["low", "high"] }] };
+  const current = await launch({ settings: { effort: "xhigh" }, catalog: [...catalog, narrow] });
+  const { session, gateway } = current;
+  await session.waitForPane((pane) => /^auto · thinker · xhigh *$/m.test(pane), 5_000);
+  await session.sendLiteral("/model acme/narrow");
+  await session.waitForText("acme/narrow", 5_000);
+  await session.sendKeys("Enter");
+  // The effort step shows the levels and starts on high, not default.
+  await session.waitForPane((pane) => pane.includes("default") && pane.includes("low") && pane.includes("high"), 5_000);
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => /^auto · narrow · high *$/m.test(pane), 5_000);
+  await session.waitForComposer(5_000);
+  // The saved wish stays xhigh, for the models that offer it.
+  expect(savedEffort(current)).toBe("xhigh");
+  await session.sendText("question on narrow");
+  await session.waitForPane(() => gateway.requests.some((request) => request.body.includes("question on narrow")), 10_000);
+  await session.waitForComposer(10_000);
+  const sent = gateway.requests.find((request) => request.body.includes("question on narrow"))!;
+  expect(JSON.parse(sent.body).reasoning).toBe("high");
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
 test.skipIf(!tmuxAvailable())("a saved effort the model does not list shows the level the model runs at, goes out with every message, and prints no notice", async () => {
   // The catalog lists low to xhigh for the model, like Gemini 4 Neon, and the
   // saved effort is max, as for a model that offers it.
@@ -1017,6 +1085,11 @@ test.skipIf(!tmuxAvailable())("a saved effort the model does not list shows the 
   const chat = gateway.requests.filter((request) => request.body.includes("question"));
   expect(chat).toHaveLength(2);
   expect(chat.map((request) => JSON.parse(request.body).reasoning)).toEqual(["xhigh", "xhigh"]);
+  // The turn context names the level the requests use, not the saved one.
+  for (const request of chat) {
+    expect(request.body).toContain("effort: xhigh");
+    expect(request.body).not.toContain("effort: max");
+  }
   const scrollback = await session.captureFullScrollback();
   expect(scrollback).not.toContain("is not available for");
   // The saved wish stays max, for the models that offer it.
@@ -1104,7 +1177,7 @@ test.skipIf(!tmuxAvailable())("in the /help menu, a pasted $skill opens no skill
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ \$demo$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   // No skill list waits under the menu to show once it closes.
-  await session.waitForPane((pane) => !pane.includes("Commands ") && !pane.includes("Skills ") && /^┃ *$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => !pane.includes("Commands ") && catalogMenuItemCount(pane.split("\n"), "skills") === null && /^┃ *$/m.test(pane), 5_000);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
@@ -1126,11 +1199,11 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   await session.sendText("first question");
   await session.waitForText("Thinking", 10_000);
   await session.sendKeys("C-p");
-  await session.waitForText("Models", 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, 5_000);
   await session.sendLiteral("pla");
-  await session.waitForPane((pane) => pane.includes("Models 1") && /^┃ pla$/m.test(pane), 5_000);
+  await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 1 && /^┃ pla$/m.test(pane), 5_000);
   release();
-  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && !pane.includes("Models "), 20_000);
+  const restored = await session.waitForPane((pane) => lastComposerLine(pane) === "┃ first question" && catalogMenuItemCount(pane.split("\n"), "models") === null, 20_000);
   expect(lastComposerLine(restored)).toBe("┃ first question");
   expect(attempts).toBe(2);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
@@ -1234,7 +1307,7 @@ test.skipIf(!tmuxAvailable())("in the agent list, a typed $skill opens no skill 
   await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
   await session.sendKeys("Escape");
   await session.waitForPane((pane) => !pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
-  expect(await session.capturePane()).not.toContain("Skills ");
+  expect(catalogMenuItemCount((await session.capturePane()).split("\n"), "skills")).toBeNull();
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
 }, TIMEOUT);
@@ -1336,8 +1409,8 @@ test.skipIf(!tmuxAvailable())("Enter on a pasted /model <id> <effort> in a card'
 const COMPOSER_MENUS: { menu: string; open: string; shown: (pane: string) => boolean }[] = [
   { menu: "help", open: "/help", shown: (pane) => pane.includes("Commands ") },
   { menu: "settings", open: "/settings", shown: (pane) => pane.includes("←→ change") },
-  { menu: "model", open: "/model", shown: (pane) => pane.includes("Models ") },
-  { menu: "skills", open: "/skills", shown: (pane) => pane.includes("Skills ") },
+  { menu: "model", open: "/model", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null },
+  { menu: "skills", open: "/skills", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "skills") !== null },
   { menu: "sessions", open: "/resume", shown: (pane) => pane.includes("Sessions") },
   { menu: "mcp", open: "/mcp", shown: (pane) => pane.includes("MCP servers") },
 ];

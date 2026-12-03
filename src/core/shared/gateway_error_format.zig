@@ -738,6 +738,8 @@ fn providerFromGatewayMessage(message: ?[]const u8) ?[]const u8 {
 fn wrapCut(text: []const u8, max_width: usize) []const u8 {
     const prefix = display_width.prefixByWidth(text, max_width);
     if (prefix.len == text.len) return prefix;
+    // A cut right before a space or tab keeps the whole word before it.
+    if (text[prefix.len] == ' ' or text[prefix.len] == '\t') return prefix;
 
     var last_space: ?usize = null;
     var index: usize = 0;
@@ -995,6 +997,19 @@ test "formatSchemaDiagnostic ignores restricted provider body without schema pat
     ;
     const diagnostic = try formatSchemaDiagnostic(std.testing.allocator, detail);
     try std.testing.expect(diagnostic == null);
+}
+
+test "wrapCut keeps the whole word when a space or tab comes right after the width" {
+    try std.testing.expectEqualStrings("aaaa bbbb", wrapCut("aaaa bbbb cccc", 9));
+    try std.testing.expectEqualStrings("aaaa bbbb", wrapCut("aaaa bbbb\tcccc", 9));
+    try std.testing.expectEqualStrings("aaaa", wrapCut("aaaa bbbb cccc", 8));
+    try std.testing.expectEqualStrings("aaaa bbbb cccc", wrapCut("aaaa bbbb cccc", 14));
+}
+
+test "formatMarkedLine keeps the whole word when its line ends right before a space" {
+    const line = try formatMarkedLine(std.testing.allocator, "\u{25b2} ", "aaaa bbbb cccc", 11);
+    defer std.testing.allocator.free(line);
+    try std.testing.expectEqualStrings("\u{25b2} aaaa bbbb\n  cccc", line);
 }
 
 test "formatMarkedLine indents wrapped continuation under message text" {

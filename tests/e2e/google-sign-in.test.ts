@@ -21,7 +21,7 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import { startFakeGateway, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
-import { parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines } from "./saved-sessions";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -1066,7 +1066,7 @@ function rootSessionLogs(home: string): LogEntry[][] {
   for (const name of readdirSync(store)) {
     const path = join(store, name, "log.jsonl");
     if (!existsSync(path)) continue;
-    const lines = parseEndedJsonlLines<LogEntry & { role?: string }>(readFileSync(path, "utf8"));
+    const lines = endedLogLines(home, name) as (LogEntry & { role?: string })[];
     if (lines[0] && (lines[0] as { role?: string }).role === "child") continue;
     logs.push(lines);
   }

@@ -77,6 +77,7 @@ pub const SlashKind = enum {
     ultrafast,
     statusline,
     notifications,
+    theme,
     workspace,
     shell,
     sandbox,
@@ -712,6 +713,7 @@ pub fn argCompletionAnchor(prefix: []const u8) usize {
     if (argCompletionPrefix(prefix, "/launch") != null) return "/launch ".len;
     if (statuslineArgCompletionPrefix(prefix) != null) return "/statusline ".len;
     if (notificationsArgCompletionPrefix(prefix) != null) return "/sound ".len;
+    if (themeArgCompletionPrefix(prefix) != null) return "/theme ".len;
     if (permissionsArgCompletionPrefix(prefix) != null) return "/permissions ".len;
     if (workspaceArgCompletionPrefix(prefix) != null) return "/workspace ".len;
     if (allowlistArgCompletionAnchor(prefix)) |anchor| return anchor;
@@ -1032,6 +1034,10 @@ pub fn statuslineArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
 
 pub fn notificationsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/sound");
+}
+
+pub fn themeArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
+    return argCompletionPrefix(prefix, "/theme");
 }
 
 pub fn permissionsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
@@ -1955,13 +1961,31 @@ test "slash completion categories follow canonical entries" {
     try std.testing.expect(nthSlashCompletionCategory(registry, "/permissions ", 0) == null);
 }
 
+test "/theme completes the app's theme list with its descriptions" {
+    const themes = [_]mod_registry.ArgumentCompletion{
+        .{ .full = "/theme off", .description = "the terminal's own colors" },
+        .{ .full = "/theme geist", .description = "grays and teal" },
+        .{ .full = "/theme dotmatrix", .description = "olive greens" },
+    };
+    var registry = testSlashRegistry();
+    registry.argument_groups = .{ &.{}, &.{}, &themes };
+    try std.testing.expectEqual(@as(usize, 3), slashCompletionCount(registry, "/theme "));
+    try std.testing.expectEqualStrings("/theme off", nthSlashCompletion(registry, "/theme ", 0).?);
+    try std.testing.expectEqualStrings("off", nthSlashCompletionLabel(registry, "/theme ", 0).?);
+    try std.testing.expectEqualStrings("grays and teal", nthSlashCompletionDescription(registry, "/theme ", 1).?);
+    try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(registry, "/theme do"));
+    try std.testing.expectEqualStrings("dotmatrix", nthSlashCompletionLabel(registry, "/theme do", 0).?);
+    try std.testing.expectEqual("/theme ".len, argCompletionAnchor("/theme be"));
+    try std.testing.expect(nthSlashCompletionCategory(registry, "/theme ", 0) == null);
+}
+
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    try std.testing.expectEqual(@as(usize, 44), helpCatalogCount(registry, ""));
+    try std.testing.expectEqual(@as(usize, 45), helpCatalogCount(registry, ""));
     try std.testing.expectEqualStrings("/help", helpCatalogSpecAt(registry, "", 0).?.command);
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
-    try std.testing.expectEqual(@as(usize, 3), helpCatalogCount(registry, "appearance"));
+    try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
     try std.testing.expectEqualStrings("/paste", helpCatalogSpecAt(registry, "clipboard", 0).?.command);
 }
 
@@ -2357,7 +2381,7 @@ test "app argument completions route each command to its own group" {
         .{ .full = "/launch scout", .description = "haiku 4-5", .select_description = true },
     };
     var registry: SlashRegistry = .{};
-    registry.argument_groups = .{ &mcp, &launch };
+    registry.argument_groups = .{ &mcp, &launch, &.{} };
 
     try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(registry, "/launch "));
     try std.testing.expectEqualStrings("main", nthSlashCompletionLabel(registry, "/launch ", 0).?);

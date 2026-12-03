@@ -652,6 +652,7 @@ test("fx ask does not send the title again when the gateway refuses it with 403"
     return forbidden();
   }, forbidden]);
   expect(run.tokens).toEqual(["launch-token"]);
+  expect(run.title).toContain("refactor the renderer loop");
 }, 45_000);
 
 test("fx ask sends a static key's rejected title once", async () => {

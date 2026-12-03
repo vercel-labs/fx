@@ -486,6 +486,11 @@ fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(record.updated_ms, again.updated_ms);
     try std.testing.expectEqual(record.sessions.len, again.sessions.len);
     for (record.sessions, again.sessions) |a, b| try std.testing.expectEqualStrings(a, b);
+    try std.testing.expectEqual(record.profiles.len, again.profiles.len);
+    for (record.profiles, again.profiles) |a, b| {
+        try std.testing.expectEqual(a == null, b == null);
+        try std.testing.expectEqualStrings(a orelse "", b orelse "");
+    }
 }
 
 fn fuzzRestore(_: void, smith: *std.testing.Smith) !void {

@@ -688,7 +688,7 @@ async function compactedRuleAfterAnswers(answers: string, quoted: string): Promi
       });
     }
     // A reply large enough that the resume compacts the turn.
-    return finalTextWithoutUsage(Array.from({ length: 14_000 }, (_, n) => `Reference line ${n}: earlier detail kept only by the summary.\n`).join(""));
+    return finalTextWithoutUsage(BIG_REPLY);
   }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
   const env = {
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
@@ -728,7 +728,7 @@ async function compactedRuleAfterAnswers(answers: string, quoted: string): Promi
     phase = "continue";
     expect((await ask(["--resume", id, "Continue after the saved question."], "continue")).output).toBe("RESUMED_OK");
     expect(summaryCalls).toBeGreaterThan(0);
-    const checkpoints = logLines(home, id).filter((line: any) => line.kind === "compacted");
+    const checkpoints = endedLogLines(home, id).filter((line: any) => line.kind === "compacted");
     expect(checkpoints.length).toBe(1);
     const saved: string = (checkpoints[0] as any).data.summary;
     expect(saved.startsWith(checkpointMarker)).toBe(true);
