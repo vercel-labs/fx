@@ -479,7 +479,8 @@ pub const max_named_files = 64;
 /// `>&`, such as the `1` of `2>&1`, names no file. A path the command writes is left out everywhere in that command, even where it also appears as a
 /// plain word, such as the `[ -s state ]` of a hook that counts its runs, unless the command runs it: it is the
 /// program of a simple command, or the first operand of sh, bash, zsh, dash, ksh, source, or `.`, as bash or dash
-/// reads them, so `sh 12>&1 ./a.sh` and `12>&1 ./a.sh` run both `12` and `./a.sh`. A word with no `/` is named
+/// reads them, so `sh 12>&1 ./a.sh` and `12>&1 ./a.sh` run both `12` and `./a.sh`, or the input of such a runner,
+/// as in `<./a.sh sh`, `sh -s x <./a.sh`, or `{ sh; } <./a.sh`. A word with no `/` is named
 /// when the hook's working directory, the workspace root, holds it as a regular file, so `sh check.sh` names
 /// `check.sh`.
 pub fn namedFiles(
@@ -520,11 +521,10 @@ pub fn namedFiles(
         switch (role) {
             .output_target => try addResolved(alloc, &written, raw, workspace_root, home),
             .descriptor => {},
-            // `sh < script.sh` runs its input, and `sh < in.txt ./a.sh` runs `./a.sh`, so the input of a runner is
-            // run, and the word after it is still the runner's operand.
-            .input_target => {
-                if (runner_operand) try addResolved(alloc, &run, raw, workspace_root, home);
-            },
+            // `sh < script.sh`, `<script.sh sh`, and `{ sh; } <script.sh` run their input, so a shell's input is
+            // run. The word after it is still the runner's operand, as `sh < in.txt ./a.sh` runs `./a.sh`.
+            .input_target => {},
+            .runner_input => try addResolved(alloc, &run, raw, workspace_root, home),
             // dash reads the digits as a word: the program here, and a runner's first operand after one. bash
             // reads a file descriptor, so the word after them is still the program or the operand.
             .digits_before_redirect_at_start => try addResolved(alloc, &run, raw, workspace_root, home),
@@ -611,10 +611,15 @@ const WordRole = enum {
     argument,
     /// The target of an output redirect: the command writes it.
     output_target,
-    /// The target of an input redirect, `<` or `<>`: the command reads it. It takes no program's place, so the
-    /// `./a.sh` of `<./in.txt ./a.sh` is the program, and no runner's operand, so `sh <./in.txt ./a.sh` runs
-    /// `./a.sh`.
+    /// The target of an input redirect, `<` or `<>`, of a command that runs no shell: the command reads it. It
+    /// takes no program's place, so the `./a.sh` of `<./in.txt ./a.sh` is the program, and no runner's operand,
+    /// so `sh <./in.txt ./a.sh` runs `./a.sh`.
     input_target,
+    /// The target of an input redirect that a shell may read as its script, so the command runs it: in a simple
+    /// command whose program is a runner, before or after the program, as in `<./a.sh sh` or `sh -s x <./a.sh`,
+    /// and in a command with no program after a runner has run, as the redirect of `{ sh; } <./a.sh` or
+    /// `if x; then sh; fi <./a.sh`, which feeds the compound command around that runner.
+    runner_input,
     /// The first word of a simple command: the program it runs.
     program,
     /// The file descriptor after `<&` or `>&`, such as `0`, `1`, or `-`, or the one digit right before `<` or `>`,
@@ -664,6 +669,13 @@ const SplitState = struct {
     quoted: bool = false,
     /// True until a program is read: the next word that is not a keyword or an assignment is one.
     command_start: bool = true,
+    /// Where the roles of the current simple command start.
+    command_first: usize = 0,
+    /// True once the current simple command's program is a runner, so its input redirects feed a shell.
+    runs_shell: bool = false,
+    /// True once any simple command so far runs a shell. fx does not read where a compound command ends, so a
+    /// later command with no program, such as the `}` and redirect of `{ sh; } <./a.sh`, may feed that shell.
+    ran_shell: bool = false,
 };
 
 fn splitShellWords(
@@ -725,8 +737,7 @@ fn splitShellWords(
             ' ', '\t' => try finishShellWord(alloc, words, roles, owned, &current, &state),
             '\n', ';', '(', ')', '`' => {
                 try finishShellWord(alloc, words, roles, owned, &current, &state);
-                state.next = .any;
-                state.command_start = true;
+                endSimpleCommand(roles.items, &state);
             },
             '>' => {
                 try finishWordBeforeRedirect(alloc, words, roles, owned, &current, &state);
@@ -748,8 +759,7 @@ fn splitShellWords(
                     state.next = .output_or_descriptor;
                 } else if (previous != '>') {
                     try finishShellWord(alloc, words, roles, owned, &current, &state);
-                    state.next = .any;
-                    state.command_start = true;
+                    endSimpleCommand(roles.items, &state);
                 }
             },
             else => try current.append(alloc, c),
@@ -757,6 +767,25 @@ fn splitShellWords(
         previous = c;
     }
     try finishShellWord(alloc, words, roles, owned, &current, &state);
+    endSimpleCommand(roles.items, &state);
+}
+
+/// Ends a simple command at a separator or at the end of the text. A command with no program after a runner has
+/// run, such as the `}` and redirect after `{ sh; }`, redirects the compound command around that runner, so its
+/// input redirects feed a shell.
+fn endSimpleCommand(roles: []WordRole, state: *SplitState) void {
+    if (state.command_start and state.ran_shell) feedShell(roles[state.command_first..]);
+    state.command_first = roles.len;
+    state.runs_shell = false;
+    state.command_start = true;
+    state.next = .any;
+}
+
+/// Gives each input redirect's target in `roles` the role of a shell's input.
+fn feedShell(roles: []WordRole) void {
+    for (roles) |*role| {
+        if (role.* == .input_target) role.* = .runner_input;
+    }
 }
 
 /// Ends the word being read, if there is one, and records its role.
@@ -777,12 +806,20 @@ fn finishShellWord(
     }
     const role: WordRole = switch (state.next) {
         .output_target => .output_target,
-        .input_target => .input_target,
+        .input_target => if (state.runs_shell) .runner_input else .input_target,
         .descriptor => .descriptor,
         .output_or_descriptor => if (isDescriptorWord(current.items)) .descriptor else .output_target,
         .any => if (state.command_start and !isKeywordOrAssignment(current.items)) .program else .argument,
     };
-    if (role == .program) state.command_start = false;
+    if (role == .program) {
+        state.command_start = false;
+        if (isRunner(current.items)) {
+            // The input redirects before the runner, as in `<./a.sh sh`, feed it too.
+            state.runs_shell = true;
+            state.ran_shell = true;
+            feedShell(roles.items[state.command_first..]);
+        }
+    }
     try keepWord(alloc, words, owned, current.items);
     try roles.append(alloc, role);
     state.next = .any;
@@ -1544,8 +1581,8 @@ test "the word after <> is read, and a file descriptor after >& names no file" {
     const Case = struct { text: []const u8, roles: []const WordRole };
     for ([_]Case{
         // sh, dash, bash, and zsh open `./a.sh` to read and write, and `sh` runs it.
-        .{ .text = "sh <> ./a.sh", .roles = &.{ .program, .input_target } },
-        .{ .text = "sh <>./a.sh", .roles = &.{ .program, .input_target } },
+        .{ .text = "sh <> ./a.sh", .roles = &.{ .program, .runner_input } },
+        .{ .text = "sh <>./a.sh", .roles = &.{ .program, .runner_input } },
         // `2>&1` copies a file descriptor, and `>&-` closes one: neither writes a file.
         .{ .text = "python3 ./1 2>&1", .roles = &.{ .program, .argument, .descriptor, .descriptor } },
         .{ .text = "cmd >&- ./x", .roles = &.{ .program, .descriptor, .argument } },
@@ -1579,10 +1616,10 @@ test "digits right before a redirect name a file descriptor, and a line continua
     const Case = struct { text: []const u8, roles: []const WordRole, words: ?[]const []const u8 = null };
     for ([_]Case{
         // sh, dash, bash, and zsh run `./a.sh` in each: the digit is the descriptor the redirect opens.
-        .{ .text = "sh 0<>./a.sh", .roles = &.{ .program, .descriptor, .input_target } },
+        .{ .text = "sh 0<>./a.sh", .roles = &.{ .program, .descriptor, .runner_input } },
         .{ .text = "sh 2>&1 ./a.sh", .roles = &.{ .program, .descriptor, .descriptor, .argument } },
         .{ .text = "2>&1 ./a.sh", .roles = &.{ .descriptor, .descriptor, .program } },
-        .{ .text = "sh 0<./a.sh", .roles = &.{ .program, .descriptor, .input_target } },
+        .{ .text = "sh 0<./a.sh", .roles = &.{ .program, .descriptor, .runner_input } },
         // bash runs `./a.sh`, and dash runs `./12`, so `12` is named but takes no runner's operand.
         .{ .text = "sh 12>&1 ./a.sh", .roles = &.{ .program, .digits_before_redirect, .descriptor, .argument } },
         // bash runs `./a.sh`, and dash runs the program `12`, so `12` is named but takes no program's place.
@@ -1594,7 +1631,7 @@ test "digits right before a redirect name a file descriptor, and a line continua
         .{ .text = "echo a2>out", .roles = &.{ .program, .argument, .output_target } },
         // The shell removes a line continuation first: `2\<newline>>out` is `2>out`, and `<\<newline>>` is `<>`.
         .{ .text = "echo hi 2\\\n>out", .roles = &.{ .program, .argument, .descriptor, .output_target } },
-        .{ .text = "sh <\\\n> ./a.sh", .roles = &.{ .program, .input_target } },
+        .{ .text = "sh <\\\n> ./a.sh", .roles = &.{ .program, .runner_input } },
         .{ .text = "sh >\\\n&2 ./a.sh", .roles = &.{ .program, .descriptor, .argument } },
         .{ .text = "sh \"./a\\\n.sh\"", .roles = &.{ .program, .argument }, .words = &.{ "sh", "./a.sh" } },
         .{ .text = "s\\\nh ./a.sh", .roles = &.{ .program, .argument }, .words = &.{ "sh", "./a.sh" } },
@@ -1679,10 +1716,10 @@ test "an input redirect's target takes no program's place and no runner's operan
     for ([_]Case{
         // sh, dash, bash, and zsh run `./a.sh` with its input from `./in.txt`.
         .{ .text = "<./in.txt ./a.sh", .roles = &.{ .input_target, .program } },
-        .{ .text = "sh <./in.txt ./a.sh", .roles = &.{ .program, .input_target, .argument } },
+        .{ .text = "sh <./in.txt ./a.sh", .roles = &.{ .program, .runner_input, .argument } },
         // bash runs `./a.sh`, and dash runs `./12` (the program, or sh's script).
         .{ .text = "<./in.txt 12>&1 ./a.sh", .roles = &.{ .input_target, .digits_before_redirect_at_start, .descriptor, .program } },
-        .{ .text = "sh 12<./in.txt ./a.sh", .roles = &.{ .program, .digits_before_redirect, .input_target, .argument } },
+        .{ .text = "sh 12<./in.txt ./a.sh", .roles = &.{ .program, .digits_before_redirect, .runner_input, .argument } },
     }) |case| {
         var owned: std.ArrayList([]u8) = .empty;
         defer {
@@ -1724,6 +1761,75 @@ test "a script that runs after an input redirect stays named though the command 
         .{ .text = "false && echo x > ./a.sh; sh < ./a.sh", .named = &.{"a.sh"} },
         // A program that is no runner only reads its input, so a written `./in.txt` is state.
         .{ .text = "false && echo x > ./in.txt; cat <./in.txt", .named = &.{} },
+    }) |case| {
+        var named = try namedFiles(alloc, shellCommand(case.text), workspace, null);
+        defer named.deinit(alloc);
+        errdefer std.debug.print("command: {s}\n", .{case.text});
+        try expectNamed(alloc, named, workspace, case.named, 0);
+    }
+}
+
+test "a shell's input redirect feeds it before or after its program, and after the compound command around it" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, roles: []const WordRole };
+    for ([_]Case{
+        // sh, dash, and bash read `./a.sh` as the script in each of these.
+        .{ .text = "<./a.sh sh", .roles = &.{ .runner_input, .program } },
+        .{ .text = "0<./a.sh sh", .roles = &.{ .descriptor, .runner_input, .program } },
+        .{ .text = "<>./a.sh sh", .roles = &.{ .runner_input, .program } },
+        .{ .text = "CI=1 <./a.sh sh", .roles = &.{ .argument, .runner_input, .program } },
+        .{ .text = "(<./a.sh sh)", .roles = &.{ .runner_input, .program } },
+        .{ .text = "sh -s foo <./a.sh", .roles = &.{ .program, .argument, .argument, .runner_input } },
+        .{ .text = "{ sh; } <./a.sh", .roles = &.{ .argument, .program, .argument, .runner_input } },
+        .{ .text = "if true; then sh; fi <./a.sh", .roles = &.{ .argument, .program, .argument, .program, .argument, .runner_input } },
+        // A command that runs no shell only reads its input, also after a command that does.
+        .{ .text = "<./in.txt cat", .roles = &.{ .input_target, .program } },
+        .{ .text = "sh; <./in.txt cat", .roles = &.{ .program, .input_target, .program } },
+        .{ .text = "{ cat; } <./in.txt", .roles = &.{ .argument, .program, .argument, .input_target } },
+    }) |case| {
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |text| alloc.free(text);
+            owned.deinit(alloc);
+        }
+        var words: std.ArrayList([]const u8) = .empty;
+        defer words.deinit(alloc);
+        var roles: std.ArrayList(WordRole) = .empty;
+        defer roles.deinit(alloc);
+        try splitShellWords(alloc, &words, &roles, &owned, case.text);
+        errdefer std.debug.print("command: {s}\n", .{case.text});
+        try std.testing.expectEqualSlices(WordRole, case.roles, roles.items);
+    }
+}
+
+test "a script that a shell reads from its input stays named though the command also writes it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    for ([_][]const u8{ "a.sh", "in.txt" }) |name| {
+        const file_path = try std.Io.Dir.path.join(alloc, &.{ workspace, name });
+        defer alloc.free(file_path);
+        try writeFixture(alloc, file_path, "exit 0\n");
+    }
+
+    // sh, dash, and bash run `./a.sh` in each of these, so a hook that also writes it must not hide it.
+    const Case = struct { text: []const u8, named: []const []const u8 };
+    for ([_]Case{
+        .{ .text = "false && echo x > ./a.sh; <./a.sh sh", .named = &.{"a.sh"} },
+        .{ .text = "false && echo x > ./a.sh; 0<./a.sh sh", .named = &.{"a.sh"} },
+        .{ .text = "false && echo x > ./a.sh; <>./a.sh sh", .named = &.{"a.sh"} },
+        .{ .text = "false && echo x > ./a.sh; CI=1 <./a.sh sh", .named = &.{"a.sh"} },
+        .{ .text = "false && echo x > ./a.sh; (<./a.sh sh)", .named = &.{"a.sh"} },
+        .{ .text = "false && echo x > ./a.sh; { sh; } <./a.sh", .named = &.{"a.sh"} },
+        .{ .text = "false && echo x > ./a.sh; if true; then sh; fi <./a.sh", .named = &.{"a.sh"} },
+        .{ .text = "false && echo x > ./a.sh; sh -s foo <./a.sh", .named = &.{"a.sh"} },
+        .{ .text = "false && echo x > ./a.sh; sh -o errexit <./a.sh", .named = &.{"a.sh"} },
+        // `;` ends `sh`, so `cat` only reads `./in.txt`, and a written `./in.txt` is state, as in `{ cat; }`.
+        .{ .text = "false && echo x > ./in.txt; sh; <./in.txt cat", .named = &.{} },
+        .{ .text = "false && echo x > ./in.txt; { cat; } <./in.txt", .named = &.{} },
     }) |case| {
         var named = try namedFiles(alloc, shellCommand(case.text), workspace, null);
         defer named.deinit(alloc);
