@@ -17129,6 +17129,43 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an su -c script's note reads its first command past blank lines, and stops at a comment, an operator, or an unclosed word",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-first-command-note-");
+      // The shell skips the newline before `rm`, so the first script runs it. The `#` starts a comment, so sudo
+      // gets only `-u`; the `;` ends `rm -rf` with no target; and `>` before a newline is a syntax error.
+      const commands = [
+        "su -c '\nrm -rf /tmp/x'",
+        "su -c 'sudo -u # rm -rf /tmp/x'",
+        "su -c 'rm -rf; foo'",
+        "su -c 'git reset >\n--hard'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`su_first_command_${index}`, command)),
+        finalText("all four commands refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the four commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) => String(message.params.toolCall.title).includes("(risk: "));
+        expect(notes).toEqual([true, false, false, false]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "an su -c script's removal note reads the line continuation after a process substitution's word",
     async () => {
       const root = createIsolatedRoot("fx-acp-procsub-risk-note-");

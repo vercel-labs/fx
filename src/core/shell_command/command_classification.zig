@@ -453,6 +453,14 @@ fn processSubstitutionOpen(input: []const u8, i: usize) ?usize {
     return if (open < input.len and input[open] == '(') open else null;
 }
 
+/// Where the process substitution that starts at `i`, `<( )` or `>( )`,
+/// ends, past its `)`, read as a `$( )` is. Null when none starts at `i` or
+/// it never closes.
+pub fn processSubstitutionEnd(input: []const u8, i: usize) ?usize {
+    const open = processSubstitutionOpen(input, i) orelse return null;
+    return shellTextEnd(input, open + 1, .command, 0);
+}
+
 /// Where the piece of shell text at `i` ends: a quote or a substitution
 /// that starts there, read past its close, or else the one byte at `i`.
 /// Returns null when the piece is never closed.

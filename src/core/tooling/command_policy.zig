@@ -338,24 +338,32 @@ noinline fn warning_in_su_script(outer: SuScript) ?DestructiveEffect {
             if (joined.ptr == copy.ptr) free = 1 - free;
             break :blk joined;
         } else script.text;
-        // The script's first command ends with its first line, as
+        // Only the script's first command is read, as
         // `su -c 'sudo -u<newline>root rm -rf x'` runs `sudo -u` and then
         // `root`, and a here-document's body on the lines after it is no
-        // command, so a first line that opens one gets no note.
-        const first_line = text[0..firstLineEnd(text)];
-        if (command_classification.opensHereDocument(first_line)) return null;
-        switch (readCommandPosition(first_line)) {
+        // command, so a first command that opens one gets no note. A word
+        // that never closes is a syntax error, and the shell runs nothing.
+        const first = firstCommand(text) orelse return null;
+        if (command_classification.opensHereDocument(first)) return null;
+        switch (readCommandPosition(first)) {
             .effect => |effect| return effect,
             .su_script => |next| script = next,
         }
     }
 }
 
-/// Where the first line of `script` ends: at its first newline outside
-/// quotes, substitutions, and line continuations, or at the newline that
-/// ends a comment. A word that never closes takes the rest of the script.
-fn firstLineEnd(script: []const u8) usize {
-    var at: usize = 0;
+/// The first command of `script`: past the blanks, newlines, line
+/// continuations, and comments before it, as the shell skips them, up to the
+/// newline, comment, or control operator that ends it outside quotes,
+/// substitutions, and line continuations. A `<( )` or `>( )` is part of its
+/// word, so the `#` of `<(pwd)#2` starts no comment. Null when a word never
+/// closes, as an unclosed quote or a `>` before a newline does.
+fn firstCommand(script: []const u8) ?[]const u8 {
+    const start = firstCommandStart(script);
+    var at = start;
+    // Whether the byte at `at` goes on the word before it, as after the `)`
+    // of a process substitution, so a `#` there starts no comment.
+    var in_word = false;
     while (at < script.len) {
         const joined = command_lex.skipLineContinuations(script, at);
         if (joined != at) {
@@ -365,17 +373,44 @@ fn firstLineEnd(script: []const u8) usize {
         switch (script[at]) {
             ' ', '\t' => {
                 at += 1;
+                in_word = false;
                 continue;
             },
-            '\n' => return at,
-            '#' => return std.mem.findScalarPos(u8, script, at, '\n') orelse script.len,
+            '\n', ';', '&', '|', '(', ')' => return script[start..at],
+            '#' => if (!in_word) return script[start..at],
             else => {},
         }
-        const end = command_classification.word_end(script, at) orelse return script.len;
-        // An operator, such as the `;` of `a; b`, is a word of no bytes.
-        at = if (end == at) at + 1 else end;
+        if (command_classification.processSubstitutionEnd(script, at)) |end| {
+            at = end;
+            in_word = true;
+            continue;
+        }
+        const end = command_classification.word_end(script, at) orelse return null;
+        // Another control operator, such as a `{`, is a word of no bytes.
+        if (end == at) return script[start..at];
+        at = end;
+        in_word = false;
     }
-    return script.len;
+    return script[start..];
+}
+
+/// Where the first command of `script` starts, past the blanks, newlines,
+/// line continuations, and comments before it.
+fn firstCommandStart(script: []const u8) usize {
+    var at: usize = 0;
+    while (at < script.len) {
+        const joined = command_lex.skipLineContinuations(script, at);
+        if (joined != at) {
+            at = joined;
+            continue;
+        }
+        switch (script[at]) {
+            ' ', '\t', '\n' => at += 1,
+            '#' => at = std.mem.findScalarPos(u8, script, at, '\n') orelse script.len,
+            else => return at,
+        }
+    }
+    return at;
 }
 
 /// The script as su gets it, copied to `buffer`. In double quotes the outer
@@ -1400,6 +1435,67 @@ test "an su -c script's first command ends with its first line, and a here-docum
         };
     }
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c 'git reset --hard\necho done'").?);
+}
+
+test "an su -c script's first command starts past blank lines and comments, and ends at a comment, an operator, or a word that never closes" {
+    const removal = "note: command may remove files forcefully";
+    const discard = "note: command may discard version-control state";
+    // sh, dash, bash, and zsh skip the blank lines, blanks, and comments
+    // before the first command, so each of these runs `rm` or `git reset --hard`.
+    for ([_][2][]const u8{
+        .{ "su -c '\nrm -rf /tmp/x'", removal },
+        .{ "su -c '   \nrm -rf /tmp/x'", removal },
+        .{ "su -c '# note\nrm -rf /tmp/x'", removal },
+        .{ "su -c '\n\ngit reset --hard'", discard },
+    }) |case| {
+        std.testing.expectEqualStrings(case[1], command_risk_note_for(case[0]) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+    // A comment, an operator, or a newline ends the first command, and a
+    // word that never closes, as an unclosed quote or a `>` with no target
+    // before a newline, is a syntax error, so none of these runs `rm` or
+    // `git reset --hard`: sudo, doas, su, git, or rm gets no more words.
+    for ([_][]const u8{
+        "su -c 'sudo -u # rm -rf /tmp/x'",
+        "su -c 'sudo -u # rm -rf /tmp/x\necho ok'",
+        "su -c 'doas -u # rm -rf /tmp/x'",
+        "su -c \"su # -c 'rm -rf /tmp/x'\"",
+        "su -c 'rm -rf; foo'",
+        "su -c 'rm -rf | cat'",
+        "su -c \"su -x; -c 'rm -rf /tmp/x'\"",
+        "su -c 'git reset <(echo 1)\n--hard'",
+        "su -c 'su -x <(echo 1)\n-c \"rm -rf /tmp/x\"'",
+        "su -c 'git reset >\n--hard'",
+        "su -c 'git reset >#note\n--hard'",
+        "su -c 'sudo -u >\nrm -rf /tmp/x'",
+        "su -c 'sudo -u >;\nrm -rf /tmp/x'",
+        "su -c \"git reset '\n--hard\"",
+        "su -c \"sudo -u '\nrm -rf /tmp/x\"",
+    }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // Deeper substitutions than the reader follows never close for it either.
+    var deep: [192]u8 = undefined;
+    var len: usize = 0;
+    for ("su -c 'git reset ") |byte| {
+        deep[len] = byte;
+        len += 1;
+    }
+    for (0..35) |_| {
+        deep[len] = '$';
+        deep[len + 1] = '(';
+        len += 2;
+    }
+    for ("\n--hard'") |byte| {
+        deep[len] = byte;
+        len += 1;
+    }
+    try std.testing.expect(command_risk_note_for(deep[0..len]) == null);
 }
 
 test "timeout's and env's arguments end at a newline" {
