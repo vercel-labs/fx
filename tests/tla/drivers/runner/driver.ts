@@ -34,6 +34,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { runTeardownSync } from "../../../evals/eval-helpers";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
@@ -733,6 +734,7 @@ async function schemaBlocker(): Promise<string | null> {
   const home: string = evalHelpers.createIsolatedTestHome();
   const bodies: string[] = [];
   let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+  let bodyFailed = false;
   try {
     gateway = startDynamicFakeGateway((body: string) => {
       bodies.push(body);
@@ -761,9 +763,17 @@ async function schemaBlocker(): Promise<string | null> {
       return "the built fx's shell tool has no runner field with experimental.sandbox_execution on";
     }
     return null;
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    gateway?.stop();
-    evalHelpers.cleanupIsolatedTestHome(home);
+    runTeardownSync(
+      [
+        ["gateway.stop", () => gateway?.stop()],
+        ["cleanupIsolatedTestHome", () => evalHelpers.cleanupIsolatedTestHome(home)],
+      ],
+      bodyFailed,
+    );
   }
 }
 
@@ -911,6 +921,7 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
   // The real path, so the pwd a local run prints matches it.
   const home: string = realpathSync(evalHelpers.createIsolatedTestHome());
   let api: ReturnType<typeof startFakeVercelApi> | undefined;
+  let bodyFailed = false;
   try {
     const repos = [...new Set(Object.values(world.calls).map((c) => c.repo))].sort() as Repo[];
     // No folder name is a prefix of another: the fake API rewrites Mac paths with a plain string replace.
@@ -1260,9 +1271,17 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
       run = { events: remoteRunEvents(f, api, commands, [...results.values()], { stopAt, cmdEditAt, macEditAt, file, remoteFile: file ? api.remotePath(file) : null, pushed }) };
     }
     return { setup, run, problems };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    api?.stop();
-    evalHelpers.cleanupIsolatedTestHome(home);
+    runTeardownSync(
+      [
+        ["api.stop", () => api?.stop()],
+        ["cleanupIsolatedTestHome", () => evalHelpers.cleanupIsolatedTestHome(home)],
+      ],
+      bodyFailed,
+    );
   }
 }
 

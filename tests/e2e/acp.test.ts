@@ -24,7 +24,7 @@ import {
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
   AUTO_EXA_SERIALIZED_TOOL_NAMES,
   customProviderGuidanceState,
@@ -1648,7 +1648,7 @@ function createIsolatedRoot(prefix: string) {
       external: realpathSync(external),
     };
   } catch (err) {
-    rmSync(root, { recursive: true, force: true });
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], true);
     throw err;
   }
 }
@@ -1719,7 +1719,7 @@ function createShortIsolatedRoot(prefix: string) {
       external: realpathSync(external),
     };
   } catch (err) {
-    rmSync(root, { recursive: true, force: true });
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], true);
     throw err;
   }
 }

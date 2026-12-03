@@ -137,6 +137,56 @@ export function cleanupIsolatedTestHome(home: string): void {
   rmSync(home, { recursive: true, force: true });
 }
 
+/**
+ * Runs cleanup steps in order, isolating each step so an earlier throw never
+ * skips later steps (such as removing a temp root or killing a child). When
+ * `bodyFailed` is true, teardown errors are logged and never replace the
+ * original error; otherwise the first teardown error is rethrown after all
+ * remaining steps finish.
+ */
+export async function runTeardown(
+  steps: ReadonlyArray<readonly [label: string, fn: () => void | Promise<void>]>,
+  bodyFailed = false,
+): Promise<void> {
+  let firstError: unknown;
+  let hasError = false;
+  for (const [label, fn] of steps) {
+    try {
+      await fn();
+    } catch (err) {
+      if (bodyFailed || hasError) {
+        console.error(`teardown(${label}) failed:`, err);
+      } else {
+        firstError = err;
+        hasError = true;
+      }
+    }
+  }
+  if (hasError) throw firstError;
+}
+
+/** Synchronous twin of `runTeardown` for sync helpers and `catch` blocks. */
+export function runTeardownSync(
+  steps: ReadonlyArray<readonly [label: string, fn: () => void]>,
+  bodyFailed = false,
+): void {
+  let firstError: unknown;
+  let hasError = false;
+  for (const [label, fn] of steps) {
+    try {
+      fn();
+    } catch (err) {
+      if (bodyFailed || hasError) {
+        console.error(`teardown(${label}) failed:`, err);
+      } else {
+        firstError = err;
+        hasError = true;
+      }
+    }
+  }
+  if (hasError) throw firstError;
+}
+
 export function createEvalHome(): string {
   // Keep eval homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const home = mkdtempSync(join("/tmp", HOME_PREFIX));
@@ -156,7 +206,7 @@ export function createEvalHome(): string {
     );
     return home;
   } catch (err) {
-    cleanupEvalHome(home);
+    runTeardownSync([["cleanupEvalHome", () => cleanupEvalHome(home)]], true);
     throw err;
   }
 }
@@ -203,6 +253,7 @@ export async function runEval(
 
   const workDir = opts.cwd ?? createWorkDir();
   let home: string | undefined;
+  let bodyFailed = false;
 
   try {
     home = createEvalHome();
@@ -301,8 +352,14 @@ export async function runEval(
       code: result.code,
       workDir,
     };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    if (home) cleanupEvalHome(home);
+    runTeardownSync(
+      [["cleanupEvalHome", () => { if (home) cleanupEvalHome(home); }]],
+      bodyFailed,
+    );
   }
 }
 

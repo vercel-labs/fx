@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, tapTextStream } from "./eval-helpers";
+import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, runTeardown, tapTextStream } from "./eval-helpers";
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
 
@@ -1303,6 +1303,17 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
   let proxyStopped = false;
   let child: ReturnType<typeof spawn> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let bodyFailed = false;
+  const stopProxyOnce = async () => {
+    if (!proxy || proxyStopped) return;
+    proxyStopped = true;
+    await proxy.stop();
+  };
+  const runTaskCleanupOnce = () => {
+    if (!setupRan || cleanedUp) return;
+    cleanedUp = true;
+    task.cleanup?.({ port });
+  };
   try {
     const { repo, home, trackerLog } = writeFixture(root);
     task.setup?.(repo);
@@ -1345,8 +1356,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     });
     clearTimeout(timer);
     timer = undefined;
-    await proxy.stop();
-    proxyStopped = true;
+    await stopProxyOnce();
 
     let output = "";
     let fxToolCalls: Array<{ name: string; status: string }> = [];
@@ -1365,8 +1375,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
       check = { pass: false, reason: `oracle threw: ${error}` };
     }
     if (proxy.transformErrors.length) check = { pass: false, reason: `transform failed: ${proxy.transformErrors[0]}` };
-    task.cleanup?.({ port });
-    cleanedUp = true;
+    runTaskCleanupOnce();
     const agent = proxy.requests.filter((r) => r.agent);
     const props = root_request?.toolProps ?? agent[0]?.toolProps ?? {};
     const offSchema = new Set<string>();
@@ -1416,12 +1425,20 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
       transformErrors: proxy.transformErrors,
       armKey: arm.key,
     };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    if (timer) clearTimeout(timer);
-    if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    if (proxy && !proxyStopped) await proxy.stop();
-    if (setupRan && !cleanedUp) task.cleanup?.({ port });
-    rmSync(root, { recursive: true, force: true });
+    await runTeardown(
+      [
+        ["clearTimeout", () => { if (timer) clearTimeout(timer); }],
+        ["kill child", () => { if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }],
+        ["proxy.stop", stopProxyOnce],
+        ["task.cleanup", runTaskCleanupOnce],
+        ["rmSync(root)", () => rmSync(root, { recursive: true, force: true })],
+      ],
+      bodyFailed,
+    );
   }
 }
 
