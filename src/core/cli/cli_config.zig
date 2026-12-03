@@ -18,6 +18,7 @@ const settings_store = @import("../config/settings_store.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const compactor = @import("../compactor/compactor.zig");
@@ -218,7 +219,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
             const saved: []const u8 = switch (theme.classifyValue(raw) orelse return invalid(problem, profile_paths.displayText(theme_values))) {
                 .pin_light => "light",
                 .pin_dark => "dark",
-                .custom => |name| if (theme.validThemeName(name)) name else return invalid(problem, profile_paths.displayText(theme_values)),
+                .custom => |name| if (themes.validThemeName(name)) name else return invalid(problem, profile_paths.displayText(theme_values)),
             };
             patch.theme = saved;
             return .{ .patch = patch, .value = .{ .string = saved } };

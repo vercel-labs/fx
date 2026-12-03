@@ -6,6 +6,7 @@ const io_mod = @import("../core/shared/io.zig");
 const render_engine = @import("render_engine.zig");
 const render_request = @import("render_request.zig");
 const shared_theme = @import("../core/shared/theme.zig");
+const themes = @import("../core/themes/themes.zig");
 const shell_runtime = @import("shell_runtime.zig");
 const test_pty = @import("../core/shared/test_pty.zig");
 const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
@@ -639,7 +640,7 @@ fn probeTerminal(
         if (shared_theme.sourceName()) |name| {
             // Custom themes resolve after detection picks the variant, same
             // rule as the interactive shell.
-            var theme_source: shared_theme.PinnedSource = .{};
+            var theme_source: themes.Source = .{};
             defer theme_source.deinit(std.heap.c_allocator);
             const custom = theme_source.resolveNamed(std.heap.c_allocator, name, theme.light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch null;
             if (custom) |resolved| {

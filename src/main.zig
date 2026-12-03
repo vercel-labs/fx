@@ -733,7 +733,7 @@ const App = struct {
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
-    theme_source: @import("core/shared/theme.zig").PinnedSource = .{},
+    theme_source: @import("core/themes/themes.zig").Source = .{},
     /// Every theme `/theme` and live mode flips applied, kept until exit
     /// (app_render_runtime.zig `redrawInTheme`).
     applied_themes: @import("core/shared/theme.zig").AppliedThemes = .{},

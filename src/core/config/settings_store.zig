@@ -18,6 +18,7 @@ const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const durable_model = @import("../shared/durable_model.zig");
 const settings_keys = @import("settings_keys.zig");
 const theme_mod = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 
 const Allocator = std.mem.Allocator;
 const max_settings_bytes: usize = 64 * 1024;
@@ -1029,7 +1030,7 @@ fn validateUserPatch(patch: UserSettingsPatch) !void {
     if (patch.theme) |theme| {
         if (theme_mod.classifyValue(theme)) |choice| switch (choice) {
             .pin_light, .pin_dark => {},
-            .custom => |name| if (!theme_mod.validThemeName(name)) return error.InvalidSettingsFormat,
+            .custom => |name| if (!themes.validThemeName(name)) return error.InvalidSettingsFormat,
         } else return error.InvalidSettingsFormat;
     }
     if (patch.sandbox_team) |team| {

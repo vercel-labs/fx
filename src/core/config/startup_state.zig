@@ -17,7 +17,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
-const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const notification_sound = @import("../notifications/sound.zig");
@@ -113,7 +113,7 @@ pub const StartupState = struct {
     theme: ?[]const u8 = null,
     /// `shortcuts` from the profile, read by the same settings load as the rest.
     personal_shortcuts: shortcut_rules.Map = .{},
-    theme_source: shared_theme.PinnedSource = .{},
+    theme_source: themes.Source = .{},
 
     pub fn deinit(self: *StartupState, alloc: Allocator) void {
         self.theme_source.deinit(alloc);
@@ -253,7 +253,7 @@ pub const StartupState = struct {
     }
 
     /// Moves the held custom-theme source (and any mod pin) out.
-    pub fn takeThemeSource(self: *StartupState) shared_theme.PinnedSource {
+    pub fn takeThemeSource(self: *StartupState) themes.Source {
         const value = self.theme_source;
         self.theme_source = .{};
         return value;

@@ -23,6 +23,7 @@ const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const runner = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
@@ -2348,7 +2349,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     }
     const known = switch (shared_theme.classifyValue(value).?) {
         .pin_light, .pin_dark => true,
-        .custom => |name| shared_theme.themeLoads(app.alloc, name),
+        .custom => |name| themes.themeLoads(app.alloc, name),
     };
     if (!known) {
         const body = try app.alloc.print("no theme named {f}; choose {s}", .{ text_utils.terminalSafe(value), named_theme_choices });

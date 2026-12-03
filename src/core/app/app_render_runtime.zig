@@ -54,6 +54,7 @@ const resume_projection = @import("../../ui/transcript/resume_projection.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const user_message_card = @import("../../ui/assistant/user_message_card.zig");
 
@@ -598,7 +599,7 @@ pub fn Runtime(comptime App: type) type {
                 const resolved = (if (comptime @hasField(App, "theme_source"))
                     app.theme_source.resolveNamedFor(app.alloc, theme_alloc, name, light, options)
                 else
-                    shared_theme.resolveNamed(theme_alloc, name, light, options)) catch |err| blk: {
+                    themes.resolveNamed(theme_alloc, name, light, options)) catch |err| blk: {
                     debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
