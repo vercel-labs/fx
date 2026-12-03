@@ -26,7 +26,7 @@ import {
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
-import { firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
@@ -1341,7 +1341,18 @@ test("parseEndedJsonlLines throws on a blank line inside the log", () => {
   expect(() => parseEndedJsonlLines('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
   expect(() => parseEndedJsonlLines('{"seq":1}\n\r\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
   expect(() => parseEndedJsonlLines('{"seq":1}\n   \n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  // The first and the last line before the final newline are checked too.
+  expect(() => parseEndedJsonlLines('\n{"seq":1}\n')).toThrow(/^blank line in a log fx ended: line 1$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines("\n")).toThrow(/^blank line in a log fx ended: line 1$/);
   expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
+});
+
+test("endedJsonlLineTexts gives each line of an ended log as text without its newline, and throws as parseEndedJsonlLines does", () => {
+  expect(endedJsonlLineTexts('{"seq":1}\n{"seq":2}\n')).toEqual(['{"seq":1}', '{"seq":2}']);
+  expect(endedJsonlLineTexts("")).toEqual([]);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n{"se')).toThrow(/^torn last line in a log fx ended: /);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
 });
 
 test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {
