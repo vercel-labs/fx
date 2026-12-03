@@ -1009,6 +1009,10 @@ test "a # right after a process substitution in a $( ) is part of the word" {
         "echo $(cat <(echo 'a)')#2)\nls -la",
         "echo $(cat <(echo $(echo 1)#2)#3)\nls -la",
         "echo $(printf %s <(echo 1)\\\n#2 | wc -c)\nls -la",
+        // A line continuation between the `<` or `>` and the `(` joins them,
+        // as bash reads `<\<newline>(`.
+        "echo $(printf %s <\\\n(echo 1)#2 | wc -c)\nls -la",
+        "echo $(printf %s >\\\n(cat >/dev/null)#2 | wc -c)\nls -la",
     }) |command| {
         std.testing.expectEqualStrings("ls -la", terminal_exit_segment(command) orelse "null") catch |err| {
             std.debug.print("command: {s}\n", .{command});
@@ -1021,6 +1025,9 @@ test "a # right after a process substitution in a $( ) is part of the word" {
     // which hides the `)` of the `$( )`.
     try std.testing.expect(terminal_exit_segment("echo $(cat <(echo 1) #2)\nls -la") == null);
     try std.testing.expect(terminal_exit_segment("echo $( (echo 1)#2)\nls -la") == null);
+    // One that never closes names no segment.
+    try std.testing.expect(terminal_exit_segment("cat <(echo 1\nls -la") == null);
+    try std.testing.expect(terminal_exit_segment("echo $(cat >(cat\nls -la)") == null);
 }
 
 test "a here-document after a process substitution opens, and a # right after one starts no comment" {
@@ -1031,6 +1038,13 @@ test "a here-document after a process substitution opens, and a # right after on
     try std.testing.expect(!opensHereDocument("cat <(echo 1) #2 <<EOF"));
     // A quote inside one is its own, so it hides no `<<` after it.
     try std.testing.expect(opensHereDocument("cat <(echo \"'\")#2 <<EOF\nx\nEOF"));
+    // A line continuation between the `<` or `>` and the `(` joins them.
+    try std.testing.expect(opensHereDocument("cat <\\\n(echo 1)#2 <<EOF\nx\nEOF"));
+    try std.testing.expect(opensHereDocument("cat >\\\n(cat)#2 <<EOF\nx\nEOF"));
+    // One that never closes holds the rest of the command, so no `<<` after
+    // its `(` opens a here-document of the command.
+    try std.testing.expect(!opensHereDocument("cat <(echo 1 <<EOF\nx\nEOF"));
+    try std.testing.expect(!opensHereDocument("cat >(cat <<EOF\nx\nEOF"));
 }
 
 test "a backslash before a newline joins the start of a substitution" {
@@ -1532,7 +1546,7 @@ const fuzz_fragments = [_][]const u8{
     "|",    "&&",   "&",    ";",     ">",    "=",      "-",    "\u{e9}",
     "$(",   ")",    "${",   "}",     "`",    "$'",     "#",    "\r",
     "\\\n", ">|",   ">&",   "<",     "<<-",  "&>",     "2>",   "<<",
-    "<<<",
+    "<<<",  "<(",   ">(",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1559,6 +1573,10 @@ fn fuzzClassification(_: void, smith: *std.testing.Smith) !void {
         error.WriteFailed => {},
     };
     const command = writer.buffered();
+
+    // A here-document opens at an unquoted `<<`, so a command without two
+    // `<` bytes opens none.
+    if (opensHereDocument(command)) try std.testing.expect(std.mem.count(u8, command, "<") >= 2);
 
     const tail = analysis_command_tail(command);
     try std.testing.expect(isWithin(command, tail));

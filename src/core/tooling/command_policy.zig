@@ -1854,6 +1854,51 @@ test "the join reads a # right after a process substitution's ) as part of the w
     try std.testing.expect(command_risk_note_for("su -c 'sudo -p <(pwd) #2 r\\\nm -rf /tmp/x'") == null);
 }
 
+test "the join holds a nest of 64 parentheses, and a ) that closes nothing or hides in quotes keeps it in step" {
+    var buffer: [512]u8 = undefined;
+    // bash reads 64 process substitutions, one inside the next, and removes
+    // the pair after the last `)#2`. The join keeps one bit for each, so a
+    // 65th leaves the command as written.
+    var command_buffer: [512]u8 = undefined;
+    var expected_buffer: [512]u8 = undefined;
+    for ([_]usize{ 64, 65 }) |depth| {
+        var command: std.Io.Writer = .fixed(&command_buffer);
+        try command.writeAll("cat ");
+        for (0..depth) |_| try command.writeAll("<(");
+        try command.writeAll("echo 1");
+        for (0..depth) |_| try command.writeAll(")");
+        try command.writeAll("#2 r\\\nm");
+        const written = command.buffered();
+        var expected: std.Io.Writer = .fixed(&expected_buffer);
+        if (depth == 64) {
+            try expected.print("{s}rm", .{written[0 .. written.len - "r\\\nm".len]});
+        } else {
+            try expected.writeAll(written);
+        }
+        std.testing.expectEqualStrings(expected.buffered(), joinLineContinuations(written, &buffer)) catch |err| {
+            std.debug.print("depth: {d}\n", .{depth});
+            return err;
+        };
+    }
+    // bash removes each pair after the `#2`.
+    for ([_][2][]const u8{
+        // A `)` that closes nothing, as a case pattern's, leaves the nest as it was.
+        .{ "case x in x) cat <(echo 1)#2 r\\\nm;; esac", "case x in x) cat <(echo 1)#2 rm;; esac" },
+        // A line continuation, or two, between the `>` or `<` and its `(` keeps it.
+        .{ "cat >\\\n(cat)#2 r\\\nm", "cat >(cat)#2 rm" },
+        .{ "cat <\\\n\\\n(echo 1)#2 r\\\nm", "cat <(echo 1)#2 rm" },
+        // A `)` in quotes or in a comment inside one closes nothing.
+        .{ "cat <(echo ')')#2 r\\\nm", "cat <(echo ')')#2 rm" },
+        .{ "cat <(echo \")\")#2 r\\\nm", "cat <(echo \")\")#2 rm" },
+        .{ "cat <(echo 1 # )\n)#2 r\\\nm", "cat <(echo 1 # )\n)#2 rm" },
+    }) |case| {
+        std.testing.expectEqualStrings(case[1], joinLineContinuations(case[0], &buffer)) catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
 test "semantic annotation ignores unknown base command" {
     try std.testing.expect(semantic_exit_annotation("python3 myscript.py", 1, "") == null);
 }
@@ -1878,7 +1923,8 @@ const fuzz_fragments = [_][]const u8{
     "--hard", "clean", "-fd",    "checkout", ".",    "-C",     "sudo",    "doas",
     "su",     "-c",    "-u",     "root",     "env",  "nice",   "timeout", "5",
     "CI=1",   "FOO=",  "--help", "grep",     "find", "diff",   "test",    "[",
-    "cat",    "ls",    "stdbuf", "<<",       "<<-",  "<<<",    "$'",
+    "cat",    "ls",    "stdbuf", "<<",       "<<-",  "<<<",    "$'",      "(",
+    "<(",     ">(",
 };
 
 const fuzz_exit_codes = [_]i64{ 0, 1, 2, 127, -1 };
