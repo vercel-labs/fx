@@ -46,6 +46,12 @@ const scripts = [
   "test-agent-reserved-tool-names.mjs",
   "test-agent-provider-tools.mjs",
   "test-agent-steering.mjs",
+  "test-agent-text-rules.mjs",
+  "test-cancelled-prompt-answer.mjs",
+  "test-steer-limits.mjs",
+  "test-durable-fold-differential.mjs",
+  "test-durable-close-held.mjs",
+  "test-plain-steer-next-turn.mjs",
   "test-instruction-limits.mjs",
 ];
 for (const script of scripts) {

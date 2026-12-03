@@ -37,6 +37,14 @@
 # start still takes the lock and empties the record a dead holder left. Its
 # Today config shows fx acp before the record.
 #
+# AcpTuiLeader: the TUI as a session leader (S14a). Each holder is a TUI or fx acp,
+# and both write a record and a folder. A crash leaves them for the next holder to
+# take over, a TUI listens before it locks and clears its record on a normal exit,
+# and a connection that joins a TUI-led session gets AcpJoin's rules. Its Today config
+# shows a TUI that writes no record. Each planted bug has a config that must violate
+# the rule it names, and an -others config where every other rule holds. The witness
+# configs must be violated, so the model reaches the states it describes.
+#
 # AcpCompactionAudience: who hears a compaction in a shared session, as
 # MCAcpCompactionAudience. Design a delivers the end and the done line in one
 # audience step; design b sends the done line in a second step, which a joiner
@@ -50,6 +58,12 @@
 # when the copy dropped part of the turn, and the answer; a resume gives the
 # answer and the updates after it; a follower changes nothing. Its Today config
 # shows fx before the join, where a second connection's load is refused.
+# A join is two steps under the audience lock (LoadList and AnswerLoad, ResumeList and
+# AnswerResume), and no update reaches a joiner before its answer (AnswerFirst). The
+# AcpJoin-early-answer rows plant a live update before the answer: early-resume breaks
+# AnswerFirst alone (its -others config holds), early-answer also breaks LoadSeesAll,
+# since a load's notice must be followed by its answer. AcpJoin-witness-listed shows
+# that the window is reached.
 # AcpSessionReaders: the two readers of one session, the owner's and a follower's:
 # a start claims the prompt slot and waits while a taken turn is joined, a reap
 # takes a finished turn out and joins it, and a close refuses new starts, unregisters,
@@ -162,12 +176,13 @@
 #   bun ../drivers/acp/disconnect/driver.ts   # a client that disconnects
 #   bun ../drivers/acp/leader/check-spec.ts
 #   bun ../drivers/acp/leader/driver.ts   # the real fx acp against AcpLeader
+#   bun ../drivers/acp/tui_leader/check-spec.ts   # AcpTuiLeader: the design, today, planted bugs, witnesses
 #   bun ../drivers/acp/takeover/check-spec.ts   # AcpTakeover: the design, today, planted bugs, witnesses
 #   bun ../drivers/acp/takeover/driver.ts   # the real fx acp through the takeover plans, against AcpTakeoverTrace
 #   bun ../drivers/acp/join/check-spec.ts
 #   bun ../drivers/acp/join/driver.ts   # the real fx acp with followers, against AcpJoinTrace
 #   bun ../drivers/acp/session_state/check-spec.ts
-#   bun ../drivers/acp/session_state/driver.ts   # today's fx acp; --model rules fails until the rules land
+#   bun ../drivers/acp/session_state/driver.ts   # the rules; --model state leaves out the list hints
 #   bun ../drivers/acp/shared_session/check-spec.ts
 #   bun ../drivers/acp/subagents/check-spec.ts
 #   bun ../drivers/acp/fork_rewind/check-spec.ts
@@ -306,6 +321,23 @@ MCAcpDisconnect AcpDisconnectToday-keep KeptTurnsComplete
 MCAcpDisconnect AcpDisconnectToday-wait NeverWaitsForGoneClient
 MCAcpLeader MCAcpLeader -
 MCAcpLeader AcpLeaderToday temporal
+MCAcpTuiLeader MCAcpTuiLeader -
+MCAcpTuiLeader AcpTuiLeaderToday temporal
+MCAcpTuiLeader AcpTuiLeader-mixed -
+MCAcpTuiLeader AcpTuiLeader-acp-only -
+MCAcpTuiLeader AcpTuiLeader-tui-lock-before-listen ListenFirst
+MCAcpTuiLeader AcpTuiLeader-tui-lock-before-listen-others -
+MCAcpTuiLeader AcpTuiLeader-tui-exit-holding NormalExitClears
+MCAcpTuiLeader AcpTuiLeader-tui-exit-holding-others -
+MCAcpTuiLeader AcpTuiLeader-takeover-skipped temporal
+MCAcpTuiLeader AcpTuiLeader-takeover-skipped-others -
+MCAcpTuiLeader AcpTuiLeader-takeover-own-folder LiveFolderKept
+MCAcpTuiLeader AcpTuiLeader-takeover-own-folder-others -
+MCAcpTuiLeader AcpTuiLeader-joiner-dup LoadSeesAll
+MCAcpTuiLeader AcpTuiLeader-joiner-dup-others -
+MCAcpTuiLeader AcpTuiLeader-witness-joined WitnessJoined
+MCAcpTuiLeader AcpTuiLeader-witness-crashed-folder WitnessCrashedFolderTaken
+MCAcpTuiLeader AcpTuiLeader-witness-load-after-drop WitnessLoadAfterDrop
 AcpTakeover AcpTakeover -
 AcpTakeover AcpTakeover-today temporal
 AcpTakeover AcpTakeover-today-rest -
@@ -333,6 +365,11 @@ MCAcpCompactionAudience AcpCompactionAudience-simulate-ideal simulate -simulate 
 MCAcpCompactionAudience AcpCompactionAudience-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 MCAcpJoin MCAcpJoin -
 MCAcpJoin AcpJoinToday temporal
+MCAcpJoin AcpJoin-early-answer AnswerFirst
+MCAcpJoin AcpJoin-early-answer-resume AnswerFirst
+MCAcpJoin AcpJoin-early-answer-resume-others -
+MCAcpJoin AcpJoin-early-answer-notice LoadSeesAll
+MCAcpJoin AcpJoin-witness-listed WitnessListed
 MCAcpSessionReaders MCAcpSessionReaders -
 MCAcpSessionReaders AcpSessionReadersToday AtMostOneWorker
 MCAcpSessionReaders AcpSessionReaders-mutant-free-at-conn-end NoProviderListReadAfterFree

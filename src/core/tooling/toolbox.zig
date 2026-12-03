@@ -13,7 +13,7 @@ const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp_call_capability = @import("mcp_call_capability.zig");
 const core_types = @import("../shared/types.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
+const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_args = @import("tool_args.zig");
 

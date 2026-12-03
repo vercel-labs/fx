@@ -3,12 +3,12 @@
 // whether each run is a behavior of tests/tla/acp/AcpSessionState.tla.
 //
 //   bun tests/tla/drivers/acp/session_state/driver.ts                 # after zig build
-//   bun tests/tla/drivers/acp/session_state/driver.ts --model rules   # the baseline
+//   bun tests/tla/drivers/acp/session_state/driver.ts --model today   # fx before the rules
 //
-// The sh.fx rules have not landed in src/acp/ yet. --model today (the
-// default) checks fx's ACP path now, and every plan must match it.
-// --model rules checks the sh.fx rules against the same build, and each plan
-// must fail it. The change that lands the rules makes rules the default.
+// --model rules (the default) checks the sh.fx state, status and list hint
+// rules, which fx acp follows, and every plan must match it. --model state
+// leaves out the hints (Hints FALSE), as fx was before they landed, and
+// --model today is fx before the rules.
 //
 // A peer step runs session/list in a second fx acp on the same home, which
 // reads the session index the first process writes.
@@ -71,7 +71,9 @@ function statusOf(response: any): StatusAnswer {
 
 // ------------------------------------------------------------------ runs --
 
-async function runPlan(plan: Plan, dir: string) {
+/// `states`: the model under check sends state updates, so a new session's idle, which fx
+/// sends after the session/new answer, is awaited before the sync that counts it.
+async function runPlan(plan: Plan, dir: string, states: boolean) {
   mkdirSync(dir, { recursive: true });
   const fixture = new Fixture(binary);
   const observations: Observation[] = [];
@@ -118,6 +120,10 @@ async function runPlan(plan: Plan, dir: string) {
         if (typeof sessionId !== "string") throw new Error(`session/new failed: ${JSON.stringify(created.error)}`);
         ids.set(step.s, sessionId);
         observations.push(base("open", { s: step.s }));
+        if (states) {
+          await waitFor("the new session's state", () =>
+            fixture.acp!.notifications.some((n) => n.method === STATE_METHOD && n.params?.sessionId === sessionId));
+        }
         sync();
       } else if (step.op === "prompt") {
         const requests = fixture.holds.length;
@@ -201,9 +207,10 @@ function git(...args: string[]): string {
 
 async function main() {
   if (!existsSync(binary)) throw new Error(`missing ${binary}; run zig build first or set FX_BIN`);
-  const model = argValue("--model") ?? "today";
-  if (model !== "today" && model !== "rules") throw new Error(`--model must be today or rules, not ${model}`);
-  const rules = model === "rules";
+  const model = argValue("--model") ?? "rules";
+  if (model !== "today" && model !== "state" && model !== "rules") throw new Error(`--model must be today, state or rules, not ${model}`);
+  const rules = model !== "today";
+  const hints = model === "rules";
   const only = argValue("--only");
 
   const reportDir = outDir(`acp-session-state-${model}`);
@@ -218,8 +225,8 @@ async function main() {
   const results = [];
   for (const plan of plans) {
     const dir = join(reportDir, "traces", plan.name);
-    const run = await runPlan(plan, dir);
-    const bounds: Bounds = { rules, sessions: run.sessions, maxTurns: plan.steps.filter((step) => step.op === "prompt").length };
+    const run = await runPlan(plan, dir, rules);
+    const bounds: Bounds = { rules, hints, sessions: run.sessions, maxTurns: plan.steps.filter((step) => step.op === "prompt").length };
     const processFailed = run.processes.some((proc) => proc.exit !== 0);
     const checked = run.error ? null : await validate(run.observations, dir, bounds);
     const verdict = run.error ? "RUN_ERROR" : processFailed ? "PROCESS_ERROR" : checked!.verdict;
@@ -231,7 +238,7 @@ async function main() {
 
   // Controls show the checker separates runs the model allows from runs it doesn't.
   const controls = [];
-  controls.push({ name: "empty-trace", expect: "TOOL_ERROR", got: (await validate([], join(reportDir, "controls", "empty-trace"), { rules, sessions: ["s1"], maxTurns: 0 })).verdict });
+  controls.push({ name: "empty-trace", expect: "TOOL_ERROR", got: (await validate([], join(reportDir, "controls", "empty-trace"), { rules, hints, sessions: ["s1"], maxTurns: 0 })).verdict });
   const firstAccepted = results.find((result) => result.verdict === "ACCEPTED");
   if (firstAccepted) {
     const observed = (await Bun.file(join(reportDir, "traces", firstAccepted.name, "observations.json")).json()) as Observation[];

@@ -1,6 +1,6 @@
 ---- MODULE McpRules ----
 \* Which MCP tools each path shows or admits, by permission mode
-\* (src/core/tooling/tool_runtime.zig: typedDispatchContext, lookupBridge,
+\* (src/host/tools/tool_runtime.zig: typedDispatchContext, lookupBridge,
 \* authorizeBridgeCall, resolveUnselectedMcpTool, lookupToolboxMcpTool,
 \* refreshChangedMcpTool; src/tools/capabilities/toolbox.zig and
 \* capability_search.zig; and the integrations list of a subagent, built by

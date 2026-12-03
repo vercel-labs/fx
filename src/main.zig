@@ -94,7 +94,7 @@ const provider_set = @import("core/gateway/provider_set.zig");
 const provider_catalog = @import("core/auth/provider_catalog.zig");
 const vercel_model_policy = @import("gateway/vercel_model_policy.zig");
 const model_catalog = @import("core/gateway/model_catalog.zig");
-const agent_stream_provider = @import("core/agent/stream_provider.zig");
+const agent_stream_provider = @import("libfx/lib.zig").stream_provider;
 const builtin_hooks = @import("builtins/hooks.zig");
 const builtin_mcp = @import("builtins/mcp.zig");
 const builtin_modes = @import("builtins/modes.zig");
@@ -117,7 +117,7 @@ const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/a
 const skill_commands = @import("libfx/lib.zig").skill_commands;
 const skill_runtime = @import("libfx/lib.zig").skill_runtime;
 const cli_surface = @import("core/cli/cli_surface.zig");
-const hooks = @import("core/hooks/hooks.zig");
+const hooks = @import("libfx/hooks/hooks.zig");
 const github_publish = @import("core/github/github_publish.zig");
 const subagent_domain = @import("libfx/lib.zig").subagent_domain;
 const subagent_execution = @import("libfx/lib.zig").subagent_execution;
@@ -132,9 +132,9 @@ const permissions = @import("libfx/lib.zig").permissions;
 const shell_snapshot = @import("core/terminal/shell_snapshot.zig");
 const command_runner = @import("core/execution/command_runner.zig");
 const command_admission = @import("libfx/lib.zig").command_admission;
-const permission_auto_classifier = @import("core/permissions/auto_classifier.zig");
-const auto_classifier_context = @import("core/permissions/auto_classifier_context.zig");
-const agent_runtime = @import("core/agent/agent_runtime.zig");
+const permission_auto_classifier = @import("host/permissions/auto_classifier.zig");
+const auto_classifier_context = @import("host/permissions/auto_classifier_context.zig");
+const agent_runtime = @import("libfx/lib.zig").agent_runtime;
 const assistant_presentation = @import("core/agent/assistant_presentation.zig");
 const auto_upgrade = @import("core/upgrade/auto_upgrade.zig");
 const update_target = @import("core/upgrade/update_target.zig");
@@ -146,15 +146,15 @@ const process_provider = @import("core/execution/process_provider.zig");
 const terminal_client_runtime = @import("core/terminal/client.zig");
 const terminal_native_session = @import("core/terminal/native_session.zig");
 const mcp_owner = mcp_host.owner;
-const session_runtime = @import("core/session/session.zig");
-const session_codec = @import("core/session/session_codec.zig");
-const session_child_store = @import("core/session/session_child_store.zig");
-const session_log = @import("core/session/session_log.zig");
+const session_runtime = @import("libfx/lib.zig").session;
+const session_codec = @import("libfx/lib.zig").session_codec;
+const session_child_store = @import("libfx/lib.zig").session_child_store;
+const session_log = @import("libfx/lib.zig").session_log;
 const builtin_tools = @import("builtins/tools.zig");
 const shell_projection = @import("builtins/shell_projection.zig");
 const browser_workspace_tools = @import("builtins/browser_workspace_tools.zig");
 const browser_capabilities = @import("core/hosts/browser_capabilities.zig");
-const tool_admission = @import("core/tooling/tool_admission.zig");
+const tool_admission = @import("host/tools/tool_admission.zig");
 const tool_projection = @import("libfx/lib.zig").tool_projection;
 const command_output_content = @import("libfx/lib.zig").command_output_content;
 const tool_dispatch = @import("libfx/lib.zig").tool_dispatch;
@@ -163,8 +163,8 @@ const tool_mcp_runtime = @import("libfx/lib.zig").tool_mcp_runtime;
 const tool_runtime = @import("libfx/lib.zig").tool_runtime;
 const web_fetch_runtime = @import("libfx/lib.zig").web_fetch_runtime;
 const web_search_runtime = @import("libfx/lib.zig").web_search_runtime;
-const worker_runtime = @import("core/agent/worker_runtime.zig");
-const continuation = @import("core/continuation/continuation.zig");
+const worker_runtime = @import("libfx/lib.zig").worker_runtime;
+const continuation = @import("libfx/continuation/continuation.zig");
 const question_prompt = @import("core/agent/question_prompt.zig");
 const wait_card = @import("core/agent/wait_card.zig");
 const input_completion_runtime = @import("core/app/input_completion_runtime.zig");
@@ -190,7 +190,7 @@ const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
 const resume_projection = @import("ui/transcript/resume_projection.zig");
 const assistant_pacer = @import("ui/assistant/pacer.zig");
-const approval_prompt = @import("core/permissions/approval_prompt.zig");
+const approval_prompt = @import("host/permissions/approval_prompt.zig");
 const permission_request = @import("libfx/lib.zig").permission_request;
 
 const Allocator = std.mem.Allocator;
@@ -5063,7 +5063,7 @@ test "process io connects through a reachable address while fx tasks hold every 
 }
 
 test "poll timeout is not 1 ms while only a held restore result waits" {
-    const test_session_adapter = @import("core/session/session_adapter.zig");
+    const test_session_adapter = @import("libfx/lib.zig").session_adapter;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
@@ -6036,7 +6036,7 @@ test {
     // Every file with named tests, so a test build filtered by name still
     // compiles them (scripts/unit_test_shards.py).
     _ = @import("unit_test_files.zig");
-    _ = @import("core/agent/runtime/journal.zig");
+    _ = @import("libfx/lib.zig").journal;
     _ = @import("protocol/libfx/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
     _ = @import("hooks/hooks.zig");
@@ -6054,12 +6054,12 @@ test {
     _ = @import("core/mcp_host/verbs.zig");
     _ = @import("core/mcp_host/login_words.zig");
     _ = @import("libfx/lib.zig").mcp_tool_lookup;
-    _ = @import("core/recovery/recovery.zig");
+    _ = @import("libfx/recovery/recovery.zig");
     _ = @import("core/flight_recorder/flight_recorder.zig");
     _ = @import("core/rex_rename/rex_rename.zig");
     _ = @import("core/app/personal_shortcut_runtime.zig");
-    _ = @import("core/quiesce/quiesce.zig");
-    _ = @import("core/continuation/continuation.zig");
+    _ = @import("libfx/quiesce/quiesce.zig");
+    _ = @import("libfx/continuation/continuation.zig");
     _ = @import("napi_fetch_state.zig");
     _ = @import("core/config/model_provider.zig");
     _ = @import("core/config/configured_provider.zig");
@@ -6080,16 +6080,16 @@ test {
     _ = @import("protocol/spec/schemas.zig");
     _ = @import("core/mcp_host/model.zig");
     _ = @import("core/output/activity_status.zig");
-    _ = @import("core/agent/agent_runtime.zig");
-    _ = @import("core/agent/execution_memory.zig");
-    _ = @import("core/agent/runtime/assistant_stream.zig");
-    _ = @import("core/agent/runtime/execution_memory.zig");
-    _ = @import("core/agent/runtime/tool_admission.zig");
-    _ = @import("core/agent/tool_preparation.zig");
-    _ = @import("core/agent/runtime/prompt_context.zig");
-    _ = @import("core/agent/runtime/runtime_context.zig");
-    _ = @import("core/agent/runtime/effort_anchor.zig");
-    _ = @import("core/agent/runtime/user_hooks.zig");
+    _ = @import("libfx/lib.zig").agent_runtime;
+    _ = @import("libfx/lib.zig").execution_memory;
+    _ = @import("libfx/lib.zig").assistant_stream;
+    _ = @import("libfx/lib.zig").agent_execution_memory;
+    _ = @import("libfx/lib.zig").agent_tool_admission;
+    _ = @import("libfx/lib.zig").tool_preparation;
+    _ = @import("libfx/lib.zig").prompt_context;
+    _ = @import("libfx/lib.zig").runtime_context;
+    _ = @import("libfx/lib.zig").effort_anchor;
+    _ = @import("libfx/lib.zig").user_hooks;
     _ = @import("core/app/app_agent_runtime.zig");
     _ = @import("core/app/app_auth_runtime.zig");
     _ = auth_runtime;
@@ -6137,7 +6137,7 @@ test {
     _ = @import("ui/render_request.zig");
     _ = @import("libfx/lib.zig").skill_loading;
     _ = @import("core/app/app_session_runtime.zig");
-    _ = @import("core/session/session_persistence.zig");
+    _ = @import("libfx/lib.zig").session_persistence;
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("ui/event_loop.zig");
@@ -6171,7 +6171,7 @@ test {
     _ = @import("core/config/settings_store.zig");
     _ = @import("core/config/settings_schema.zig");
     _ = @import("core/cli/cli_config.zig");
-    _ = @import("core/session/session_title_generation.zig");
+    _ = @import("libfx/lib.zig").session_title_generation;
     _ = @import("ui/footer/agents_menu_presentation.zig");
     _ = @import("ui/footer/compact_command_menu_presentation.zig");
     _ = @import("ui/footer/settings_menu_presentation.zig");
@@ -6229,7 +6229,7 @@ test {
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/workspace_capture.zig");
     _ = @import("core/workspace/capture_store.zig");
-    _ = @import("core/agent/runtime/deps.zig");
+    _ = @import("libfx/lib.zig").agent_deps;
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/turn_capture.zig");
     _ = @import("core/shared/repo_path.zig");
@@ -6255,10 +6255,10 @@ test {
     _ = @import("core/hosts/host.zig");
     _ = @import("core/hosts/native_keychain_reply_tests.zig");
     _ = @import("core/hosts/native.zig");
-    _ = @import("core/hooks/common.zig");
-    _ = @import("core/hooks/definitions.zig");
-    _ = @import("core/hooks/prompt.zig");
-    _ = @import("core/hooks/runtime.zig");
+    _ = @import("libfx/hooks/hooks.zig").common;
+    _ = @import("libfx/hooks/hooks.zig").definitions;
+    _ = @import("libfx/hooks/hooks.zig").prompt;
+    _ = @import("libfx/hooks/hooks.zig").runtime;
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
@@ -6273,7 +6273,7 @@ test {
     _ = @import("core/runner/runner.zig");
     _ = @import("core/execution/command_runner.zig");
     _ = @import("libfx/lib.zig").direct_command;
-    _ = @import("core/permissions/auto_classifier.zig");
+    _ = @import("host/permissions/auto_classifier.zig");
     _ = @import("libfx/lib.zig").review_record;
     _ = @import("libfx/lib.zig").command_admission;
     _ = @import("libfx/lib.zig").mcp_tool_result;
@@ -6298,17 +6298,17 @@ test {
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/config/prompt_policy.zig");
     _ = @import("core/workspace/record_tape.zig");
-    _ = @import("core/session/session.zig");
-    _ = @import("core/session/session_commands.zig");
-    _ = @import("core/session/session_json.zig");
-    _ = @import("core/session/session_store.zig");
-    _ = @import("core/session/session_adapter.zig");
-    _ = @import("core/session/v1_conversion.zig");
-    _ = @import("core/session/session_catalog_cache.zig");
-    _ = @import("core/session/session_layout.zig");
+    _ = @import("libfx/lib.zig").session;
+    _ = @import("core/app/session_commands.zig");
+    _ = @import("libfx/lib.zig").session_json;
+    _ = @import("libfx/lib.zig").session_store;
+    _ = @import("libfx/lib.zig").session_adapter;
+    _ = @import("libfx/lib.zig").v1_conversion;
+    _ = @import("libfx/lib.zig").session_catalog_cache;
+    _ = @import("libfx/lib.zig").session_layout;
     _ = @import("core/session/prompt_history_store.zig");
     _ = @import("core/app/prompt_history_runtime.zig");
-    _ = @import("core/session/web_fetch_artifacts.zig");
+    _ = @import("libfx/lib.zig").web_fetch_artifacts;
     _ = @import("libfx/lib.zig").skill_runtime;
     _ = @import("libfx/lib.zig").subagent_domain;
     _ = @import("libfx/lib.zig").subagent_child_state;
@@ -6395,7 +6395,7 @@ test {
     _ = @import("ui/transcript/runtime.zig");
     _ = @import("ui/transcript/runtime_tests.zig");
     _ = @import("ui/transcript/painter.zig");
-    _ = @import("core/agent/worker_runtime.zig");
+    _ = @import("libfx/lib.zig").worker_runtime;
     _ = @import("gateway/client.zig");
     _ = @import("gateway/host_stream_provider.zig");
     _ = @import("core/shared/open_job.zig");
@@ -9678,7 +9678,7 @@ test "the footer indicator names the agent on screen and the key that opens the 
 
 test "an open_agent_list key that opens no list says why in the trace" {
     const alloc = std.testing.allocator;
-    const agent_test_support = @import("core/agent/runtime/tests/support.zig");
+    const agent_test_support = @import("libfx/lib.zig").agent_test_support;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -10690,7 +10690,7 @@ test "a hidden subagent's question is lent to main's screen and goes back on a s
 test "attaching a subagent's session restores only that agent's conversation" {
     const alloc = std.testing.allocator;
     const child_state = @import("libfx/lib.zig").subagent_child_state;
-    const session_adapter = @import("core/session/session_adapter.zig");
+    const session_adapter = @import("libfx/lib.zig").session_adapter;
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
@@ -10729,7 +10729,7 @@ test "attaching a subagent's session restores only that agent's conversation" {
 test "closing a subagent whose slot thread does not let go closes its session but keeps its agent whole" {
     const alloc = std.testing.allocator;
     const child_state = @import("libfx/lib.zig").subagent_child_state;
-    const session_adapter = @import("core/session/session_adapter.zig");
+    const session_adapter = @import("libfx/lib.zig").session_adapter;
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
@@ -11509,7 +11509,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
     const child_state = @import("libfx/lib.zig").subagent_child_state;
     const authority = @import("libfx/lib.zig").subagent_authority;
     const model_contract = @import("libfx/lib.zig").subagent_model_contract;
-    const session_language = @import("core/session/session.zig").ConversationLanguage;
+    const session_language = @import("libfx/lib.zig").session.ConversationLanguage;
     // A subagent that answers each message at once.
     const Child = struct {
         fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
@@ -11599,7 +11599,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
 const AnsweringReviewer = struct {
     const authority = @import("libfx/lib.zig").subagent_authority;
     const model_contract = @import("libfx/lib.zig").subagent_model_contract;
-    const session_language = @import("core/session/session.zig").ConversationLanguage;
+    const session_language = @import("libfx/lib.zig").session.ConversationLanguage;
 
     fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
         return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
@@ -11878,7 +11878,7 @@ test "a report that missed a finished turn starts no turn until the loop commits
     // A fork before turn N's prompt offers none of the subagents that turn made.
     // A superseded turn N is written again after them, so a fork before the
     // rewritten prompt offers them as if they came first.
-    const session_adapter = @import("core/session/session_adapter.zig");
+    const session_adapter = @import("libfx/lib.zig").session_adapter;
     const points = try tp.parent.forkPoints(alloc);
     defer session_adapter.Session.freeForkPoints(alloc, points);
     var turn_n: ?u64 = null;
@@ -13707,7 +13707,7 @@ test "wait card: a draft survives the Change model picker, through the pick and 
     try app.openModelPickerFor(&refuser.agent);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     app.input_runtime.inputResetState().clearCurrent(app.alloc);
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+    try @import("core/app/session_commands.zig").Commands(App).selectModelFromPicker(
         &app,
         &app.main_agent,
         "openai/gpt-5-mini",
@@ -14038,7 +14038,7 @@ test "wait card: a model chosen for a subagent in the view is kept in its sessio
 
     // The view picked this model for the subagent that waits.
     app.model_choice_target = &payer.agent;
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+    try @import("core/app/session_commands.zig").Commands(App).selectModelFromPicker(
         &app,
         &app.main_agent,
         "openai/gpt-5-mini",
@@ -14147,7 +14147,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
 
     app.model_choice_target = &payer.agent;
     const picked_effort = types.ReasoningEffort.literal("high");
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+    try @import("core/app/session_commands.zig").Commands(App).selectModelFromPicker(
         &app,
         &app.main_agent,
         "openai/gpt-5-mini",
@@ -14204,7 +14204,7 @@ test "wait card: a subagent's own model choice on its screen is kept in its sess
     // after `/model` there: the same commit (`handleModel` reaches
     // `setResolvedModel`, then `persistPreferenceTargets` for that agent).
     try std.testing.expect(app.model_choice_target == null);
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+    try @import("core/app/session_commands.zig").Commands(App).selectModelFromPicker(
         &app,
         &payer.agent,
         "openai/gpt-5-mini",
@@ -14242,7 +14242,7 @@ test "wait card: the screen's own model choice still writes the user settings" {
     };
 
     // Main's own choice, with no subagent involved.
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+    try @import("core/app/session_commands.zig").Commands(App).selectModelFromPicker(
         &app,
         &app.main_agent,
         "openai/gpt-5-mini",

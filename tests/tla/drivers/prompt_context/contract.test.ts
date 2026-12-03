@@ -177,7 +177,7 @@ test("bridge names the toolbox menu, a warning line before it included, and reje
   };
 
   // The line that tells the model skill discovery skipped something leads the
-  // menu (src/core/skills/skill_runtime.zig discoveryWarningMarker).
+  // menu (src/libfx/skills/skill_runtime.zig discoveryWarningMarker).
   const warning = '<skill_discovery_warning skipped_candidate_count="1" incomplete_root_count="0" missing_from_incomplete_roots="0" />\n';
   const led = abstractWith(warning + menu);
   log("control", { control: "menu_with_warning", errors: led.errors });

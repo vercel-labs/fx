@@ -257,7 +257,7 @@ async function runTurn(scenario: Scenario, bin: string, traced: boolean): Promis
       const inputTokens = Math.ceil(text.length / 4);
       // A compaction asks for a summary with no tools, or with the turn's
       // tools kept for the cache and fx's note that the request is its own
-      // (`from_fx` in `src/core/compactor/ledger.zig`); it is not a step, and
+      // (`from_fx` in `src/libfx/compactor/ledger.zig`); it is not a step, and
       // fx runs no call from its reply.
       const summaryAsked = text.includes("This request comes from fx, not from the user");
       if ((sent.tools?.length === 0 && sent.toolChoice?.type === "none") || summaryAsked) {

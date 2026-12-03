@@ -18,7 +18,7 @@ EXTENDS AcpSessionState, AcpSessionStateObs, Sequences
 
 VARIABLES i, sr, hr
 
-RowState(s) == IF Rules /\ Held(s) THEN st[s] ELSE "none"
+RowState(s) == IF Rules /\ Held(s) THEN rep[s] ELSE "none"
 Listed(o, s) == o.f = All \/ FolderOf[s] = o.f
 Pending == \E k \in 1..Len(chan["c1"]) : chan["c1"][k].kind \in {"state", "hint"}
 

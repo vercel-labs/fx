@@ -6,7 +6,7 @@ const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const agent_frame = @import("../core/shared/agent_frame.zig");
 const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
-const turn_continuation = @import("../core/continuation/continuation.zig");
+const turn_continuation = @import("../libfx/continuation/continuation.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
@@ -37,7 +37,7 @@ const sendAgentHistoryChunk = history_replay.sendAgentHistoryChunk;
 const sendAgentHistoryChunkChecked = history_replay.sendAgentHistoryChunkChecked;
 const mcp_servers = @import("mcp_servers.zig");
 const client_instructions = @import("client_instructions.zig");
-const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
+const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
 const session_codec = @import("../core/session/session_codec.zig");
@@ -49,17 +49,17 @@ const session_child_store = @import("../core/session/session_child_store.zig");
 const js_host_session_store = @import("../core/session/js_host_session_store.zig");
 const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
 const member_tools = @import("member_tools.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
-const mcp_contract = @import("../core/mcp/mcp_contract.zig");
-const project_config = @import("../core/mcp/project_config.zig");
+const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
+const project_config = @import("../libfx/mcp/mcp.zig").project_config;
 const builtin_mcp = @import("../builtins/mcp.zig");
-const workspace_config = @import("../core/mcp/workspace_config.zig");
+const workspace_config = @import("../libfx/mcp/mcp.zig").workspace_config;
 const config_runtime = @import("../core/config/config_runtime.zig");
-const permissions = @import("../core/permissions/permissions.zig");
+const permissions = @import("../libfx/permissions/permissions.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
@@ -660,6 +660,12 @@ fn writeNewSessionResponse(
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
     // The opener's list of clients follows its answer.
     server.releaseOpenerListHold(state, session);
+    {
+        // A new session is idle, and its state follows the answer that gives the client its id.
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        try server.writeStateToOpenerLocked(session, &state.writer, state.extensions, alloc);
+    }
 
     try sendAvailableCommands(state, alloc, session_id, "[]");
 }
@@ -915,6 +921,8 @@ fn joinSession(
         try sendSessionInfoUpdate(joiner, session, alloc, false);
         try server.replayRunningCopy(joiner, alloc, session);
     }
+    // The current state, after the replay and before an open permission request and the answer.
+    try server.writeStateToOpenerLocked(session, joiner.writer, joiner.extensions, alloc);
     try server.offerOpenPermissionQuestion(session, joiner, alloc);
     errdefer server.dropOpenPermissionCopies(session, joiner.connection_id);
     if (!server.listMemberLocked(session, joiner)) {
@@ -1508,6 +1516,12 @@ fn writeLoadSessionResponse(
     defer alloc.free(answer);
     // A session this request opens lists its opener before the answer.
     server.releaseOpenerListHold(state, session);
+    {
+        // The current state comes after the replay and before the answer, so the client never holds an old one.
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        try server.writeStateToOpenerLocked(session, &state.writer, state.extensions, alloc);
+    }
     try state.writer.writeResponse(alloc, msg.id, answer);
 }
 
@@ -1815,7 +1829,40 @@ pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *js
         });
     // No store lists as no sessions.
     const v2_store = server.sessionsStore(state.host) orelse return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
+    // Watched before the read, so a change saved after the read is hinted.
+    if (state.extensions.contains(.list_changes)) {
+        const folder = if (params.cwd) |cwd| session_store_paths.normalizeWorkspaceRoot(cwd) else null;
+        try state.host.list_watchers.watch(state.host.alloc, state.connection_id, &state.writer, folder);
+    }
     return listV2Sessions(state, alloc, msg, v2_store, params);
+}
+
+/// `session/status`, in ACP's unstable schema: `open` when this process holds the session in memory,
+/// for any connection, and `saved` when only the store holds it, with the state for a client that
+/// lists `sh.fx/sessionState`. It changes nothing and doesn't attach this connection to the session.
+/// A session fx doesn't know gets `-32002` with its id (`tests/tla/acp/AcpSessionState.tla` StatusTruthful).
+pub fn handleSessionStatus(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, msg.params_raw orelse "null", .{}) catch
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    defer parsed.deinit();
+    const session_id = sessionId: {
+        if (parsed.value != .object) break :sessionId null;
+        const value = parsed.value.object.get("sessionId") orelse break :sessionId null;
+        break :sessionId if (value == .string) value.string else null;
+    } orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
+    if (server.openSessionState(state, session_id)) |session_state| {
+        if (!state.extensions.contains(.session_state)) return state.writer.writeResponse(alloc, msg.id, "{\"status\":\"open\"}");
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"status\":\"open\",\"_meta\":{\"sh.fx/state\":");
+        try writeJsonStr(session_state.jsonString(), &out.writer);
+        try out.writer.writeAll("}}");
+        return state.writer.writeResponse(alloc, msg.id, out.written());
+    }
+    if (server.sessionsStore(state.host)) |store| {
+        if (store.holds(alloc, session_id)) return state.writer.writeResponse(alloc, msg.id, "{\"status\":\"saved\"}");
+    }
+    return state.writer.writeError(alloc, msg.id, jsonrpc.sessionNotFound("Session not found", session_id));
 }
 
 /// Every v1 root of one listing, read once for all its pages. A connection keeps at most one.
@@ -1951,6 +1998,12 @@ fn writeSessionPage(
             try out.writer.writeAll(",\"updatedAt\":");
             try writeJsonStr(iso, &out.writer);
         }
+        // A session this process holds gives its state; one that is only saved gives none.
+        if (state.extensions.contains(.session_state)) if (server.openSessionState(state, summary.id)) |session_state| {
+            try out.writer.writeAll(",\"_meta\":{\"sh.fx/state\":");
+            try writeJsonStr(session_state.jsonString(), &out.writer);
+            try out.writer.writeAll("}");
+        };
         try out.writer.writeAll("}");
     }
     try out.writer.writeAll("]");

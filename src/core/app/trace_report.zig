@@ -1536,7 +1536,7 @@ fn writeCompactionEventFields(r: *Records, event: *const diagnostics.CompactionE
     try r.boolean("failed", event.failed);
     // A detail holds internal counters and names, and for a failed
     // summary request the provider's error text, which was masked when
-    // it was recorded (src/core/compactor/trace.zig).
+    // it was recorded (src/libfx/compactor/trace.zig).
     if (event.detail_len > 0) try r.text("detail", try neutralized(r.arena, event.detail()));
     try r.boolean("truncated", event.truncated);
 }
@@ -4563,7 +4563,7 @@ test "trace renderer events report what the full ring dropped" {
 }
 
 const TestTranscriptEntry = @import("../../ui/transcript/runtime.zig").TranscriptEntry;
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 
 test "trace transcript keeps semantic table, code block, and thematic rule contents" {
     const alloc = std.testing.allocator;

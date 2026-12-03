@@ -337,6 +337,14 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_INPUT_RESTORE_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_INPUT_RESTORE_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SHELL_YIELD_RELEASE": {
       "job": "test",
       "stability": "internal"

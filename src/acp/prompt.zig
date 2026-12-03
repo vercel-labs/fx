@@ -3,10 +3,10 @@ const observation = @import("../core/agent/runtime/observation.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
-const skill_contract = @import("../core/skills/skill_contract.zig");
+const skill_contract = @import("../libfx/skills/skills.zig").skill_contract;
 const std_builtin = @import("builtin");
-const continuation = @import("../core/continuation/continuation.zig");
-const command_admission = @import("../core/permissions/command_admission.zig");
+const continuation = @import("../libfx/continuation/continuation.zig");
+const command_admission = @import("../libfx/permissions/permissions.zig").command_admission;
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
@@ -48,27 +48,27 @@ const server = @import("server.zig");
 const configured_providers = @import("configured_providers.zig");
 const secret_test = @import("../core/auth/secret.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
-const mcp_contract = @import("../core/mcp/mcp_contract.zig");
+const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
 const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
-const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
+const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
 const libfx = @import("../libfx/lib.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const diff_mod = @import("../core/output/diff.zig");
-const file_mutation = @import("../core/tooling/file_mutation.zig");
-const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
-const catalog_state = @import("../core/mcp/catalog_state.zig");
-const mcp_elicitation = @import("../core/mcp/elicitation.zig");
-const request_recovery_rules = @import("../core/recovery/recovery.zig");
-const mrtr = @import("../core/mcp/mrtr.zig");
-const mcp_tools = @import("../core/mcp/features/tools.zig");
-const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
-const auto_classifier_context = @import("../core/permissions/auto_classifier_context.zig");
-const permission_gate = @import("../core/permissions/permission_gate.zig");
-const permissions = @import("../core/permissions/permissions.zig");
-const permission_request = @import("../core/permissions/permission_request.zig");
+const file_mutation = @import("../host/tools/file_mutation.zig");
+const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
+const catalog_state = @import("../libfx/mcp/mcp.zig").catalog_state;
+const mcp_elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
+const request_recovery_rules = @import("../libfx/recovery/recovery.zig");
+const mrtr = @import("../libfx/mcp/mcp.zig").mrtr;
+const mcp_tools = @import("../libfx/mcp/mcp.zig").features_tools;
+const permission_auto_classifier = @import("../host/permissions/auto_classifier.zig");
+const auto_classifier_context = @import("../host/permissions/auto_classifier_context.zig");
+const permission_gate = @import("../libfx/permissions/permissions.zig").permission_gate;
+const permissions = @import("../libfx/permissions/permissions.zig");
+const permission_request = @import("../libfx/permissions/permissions.zig").permission_request;
 const session_codec = @import("../core/session/session_codec.zig");
 const session_log = @import("../core/session/session_log.zig");
 const session_store = @import("../core/session/session_store.zig");
@@ -85,8 +85,8 @@ const subagent_execution = @import("../core/subagent/execution.zig");
 const subagent_model_contract = @import("../core/subagent/model_contract.zig");
 const gateway_model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
-const skill_runtime = @import("../core/skills/skill_runtime.zig");
-const skill_invocation = @import("../core/skills/skill_invocation.zig");
+const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
+const skill_invocation = @import("../libfx/skills/skills.zig").skill_invocation;
 const context_contract = @import("../core/workspace/context_contract.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
@@ -95,19 +95,19 @@ const mode_registry = @import("../core/modes/mode_registry.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const tool_projection_mod = @import("../core/tooling/tool_projection.zig");
-const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
-const tool_admission = @import("../core/tooling/tool_admission.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
-const tool_specs = @import("../core/tooling/tool_specs.zig");
-const tool_set_contract = @import("../core/tooling/tool_set.zig");
-const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
-const tool_presentation = @import("../core/tooling/tool_presentation.zig");
+const tool_projection_mod = @import("../core/tooling/tooling.zig").tool_projection;
+const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const tool_admission = @import("../host/tools/tool_admission.zig");
+const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
+const tool_specs = @import("../core/tooling/tooling.zig").tool_specs;
+const tool_set_contract = @import("../core/tooling/tooling.zig").tool_set;
+const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
+const tool_presentation = @import("../core/tooling/tooling.zig").tool_presentation;
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
 const member_tools = @import("member_tools.zig");
-const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
-const tool_runtime = @import("../core/tooling/tool_runtime.zig");
-const command_output_content = @import("../core/tooling/command_output_content.zig");
+const tool_result_errors = @import("../core/tooling/tooling.zig").tool_result_errors;
+const tool_runtime = @import("../host/tools/tool_runtime.zig");
+const command_output_content = @import("../core/tooling/tooling.zig").command_output_content;
 const builtin_tools = @import("../builtins/tools.zig");
 const shell_projection = @import("../builtins/shell_projection.zig");
 const test_builtin_gateway = if (std_builtin.is_test)
@@ -602,7 +602,7 @@ const AcpContext = struct {
         const provider_capabilities = self.turn.providerSet(self.host).select(self.turn.provider).capabilities;
         // A subagent's turn leaves the session's runtime alone. The runtime
         // copies what it is configured with, so this turn's copy can be freed
-        // afterwards (`src/core/tooling/web_search_runtime.zig` "web search
+        // afterwards (`src/host/tools/web_search_runtime.zig` "web search
         // keeps its own copy of what it is configured with").
         if (provider_capabilities.fx_search and !self.isSubagentTurn()) {
             session.web_search_runtime.configure(.{
@@ -1142,7 +1142,7 @@ fn callHostTool(
         if (parsed.value.object.get("contentType")) |kind| {
             if (kind == .string and std.mem.eql(u8, kind.string, "rich")) {
                 const failed = if (parsed.value.object.get("isError")) |value| value == .bool and value.bool else false;
-                return @import("../core/tooling/tool_content.zig").parseRichResult(alloc, content.string, @min(session.max_tool_result_bytes, max_result_bytes), failed);
+                return @import("../core/tooling/tooling.zig").tool_content.parseRichResult(alloc, content.string, @min(session.max_tool_result_bytes, max_result_bytes), failed);
             }
         }
     }
@@ -1599,11 +1599,17 @@ pub fn handlePromptWithInputId(
 
     // A v2 prompt opens its turn on disk before the model is asked, so a full
     // or read-only disk fails the prompt without a model call.
+    var first_save = false;
     if (session.v2) |v2| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
+        first_save = !v2.saved();
         try v2.beginTurn();
     }
+    // The turn has started: its state comes before its first update, the prompt the other clients get.
+    server.reportState(session, .running);
+    // A session's first prompt saves it, which adds it to its folder's list.
+    if (first_save) server.hintListChanged(session);
     // The other clients learn of the prompt as the turn starts. A steer group passes
     // no sender: its steers are shown as they join the turn.
     if (comptime server.follow_supported) {
@@ -4843,7 +4849,7 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
         return;
     };
     defer if (with) |params| ctx.alloc.free(params);
-    deliverNotice(&ctx.updates, with, text, .shared, "context notice");
+    turn_updates.deliverContextNotice(&ctx.updates, with, text);
 }
 
 fn pushCommandOutputComplete(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) !void {
@@ -6616,6 +6622,43 @@ test "a hook notice is an ACP notice when the client set notices, and agent text
     try turn_updates.pushHookNotice(&ctx.updates, .warning, text);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_message_chunk\"") != null);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\"") == null);
+}
+
+test "a context notice is marked for a client that lists sh.fx/contextNotice, and plain for one that does not" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
+    defer turn_settings.deinit(alloc);
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = frame_writer.Writer.initCallback(&capture, HookNoticeCapture.write);
+    const session = server.firstSession(&state).?;
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = state.host,
+        .session = session,
+        .turn = &turn_settings,
+        .session_id = "session_1",
+        .updates = turnUpdates(alloc, session, "session_1"),
+    };
+
+    setTestClientNotices(session, false);
+    state.extensions = sh_fx.Set.initMany(&.{.context_notice});
+    session.members.items[0].extensions = state.extensions;
+    try pushContextNotice(@ptrCast(&ctx), "[context] skill descriptions shortened: 2");
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"_meta\":{\"sh.fx/contextNotice\":{}}") != null);
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\"") == null);
+
+    capture.bytes.clearRetainingCapacity();
+    state.extensions = .empty;
+    session.members.items[0].extensions = state.extensions;
+    try pushContextNotice(@ptrCast(&ctx), "[context] skill descriptions shortened: 3");
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "sh.fx/contextNotice") == null);
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_message_chunk\"") != null);
 }
 
 /// Marks the session's main client initialized, as its `initialize` would have.
@@ -8651,7 +8694,7 @@ test "ACP deps reject malformed native web_search calls" {
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", result.failure);
 }
 
-const web_search_runtime_mod = @import("../core/tooling/web_search_runtime.zig");
+const web_search_runtime_mod = @import("../host/tools/web_search_runtime.zig");
 
 /// What the runtime holds now, read the way a request reads it: one owned
 /// snapshot taken under the config lock.
@@ -8673,8 +8716,8 @@ test "ACP prompt projection configures web search then blocks native execution" 
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
     defer test_host.deinit();
-    const web_search_contract = @import("../core/tooling/web_search_contract.zig");
-    const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
+    const web_search_contract = @import("../host/tools/web_search_contract.zig");
+    const web_search_runtime = @import("../host/tools/web_search_runtime.zig");
     const ProviderState = struct {
         calls: usize = 0,
     };
@@ -10194,7 +10237,7 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                 server.firstSession(&state).?.permission_rules = .{};
             };
             if (case.use_mcp_tool) {
-                const configs = [_]@import("../core/mcp/mcp_contract.zig").McpServerConfig{.{
+                const configs = [_]@import("../libfx/mcp/mcp.zig").mcp_contract.McpServerConfig{.{
                     .name = "fake",
                     .command = fixture.server,
                     .always_loaded = true,

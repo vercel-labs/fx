@@ -7,10 +7,10 @@ const build_options = @import("build_options");
 const builtin_tools = @import("tools.zig");
 const modes = @import("modes.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
-const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
-const tool_projection = @import("../core/tooling/tool_projection.zig");
-const tool_set_contract = @import("../core/tooling/tool_set.zig");
+const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
+const tool_projection = @import("../core/tooling/tooling.zig").tool_projection;
+const tool_set_contract = @import("../core/tooling/tooling.zig").tool_set;
 
 pub const ShellVariant = builtin_tools.ShellVariant;
 

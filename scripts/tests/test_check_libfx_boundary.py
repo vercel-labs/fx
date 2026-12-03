@@ -300,17 +300,17 @@ class HostThroughLibTests(unittest.TestCase):
     def test_a_second_import_of_a_baselined_pair_fails(self) -> None:
         found = self.report(
             {
-                "src/main.zig": 'const a = @import("core/skills/skill_runtime.zig");\ntest "x" {\n    _ = @import("core/skills/skill_runtime.zig");\n}\n',
-                "src/core/skills/skill_runtime.zig": "",
+                "src/main.zig": 'const a = @import("libfx/skills/skill_runtime.zig");\ntest "x" {\n    _ = @import("libfx/skills/skill_runtime.zig");\n}\n',
+                "src/libfx/skills/skill_runtime.zig": "",
             },
-            baseline="src/main.zig -> src/core/skills/skill_runtime.zig\n",
+            baseline="src/main.zig -> src/libfx/skills/skill_runtime.zig\n",
         )
         self.assertEqual([("src/main.zig", 3)], [(e.source, e.line) for e in found.new])
 
     def test_an_import_into_a_closed_area_fails_even_in_the_baseline(self) -> None:
         found = self.report(
-            {"src/core/app/c.zig": 'const compactor = @import("../compactor/compactor.zig");\n', "src/core/compactor/compactor.zig": ""},
-            baseline="src/core/app/c.zig -> src/core/compactor/compactor.zig\n",
+            {"src/core/app/c.zig": 'const compactor = @import("../../libfx/compactor/compactor.zig");\n', "src/libfx/compactor/compactor.zig": ""},
+            baseline="src/core/app/c.zig -> src/libfx/compactor/compactor.zig\n",
             closed=("compactor",),
         )
         self.assertEqual([("src/core/app/c.zig", "compactor")], [(e.source, e.area) for e in found.closed])
@@ -320,12 +320,12 @@ class HostThroughLibTests(unittest.TestCase):
         targets = {
             "src/core/agent/worker_runtime.zig": "agent and worker",
             "src/core/session/session.zig": "session",
-            "src/core/compactor/compactor.zig": "compactor",
+            "src/libfx/compactor/compactor.zig": "compactor",
             "src/core/subagent/authority.zig": "subagent",
-            "src/core/skills/skill_runtime.zig": "skills",
-            "src/core/mcp/mcp_contract.zig": "MCP core",
-            "src/core/tooling/tool_runtime.zig": "tool runner",
-            "src/core/permissions/permissions.zig": "permissions",
+            "src/libfx/skills/skill_runtime.zig": "skills",
+            "src/libfx/mcp/mcp_contract.zig": "MCP core",
+            "src/core/tooling/tool_dispatch.zig": "tool runner",
+            "src/libfx/permissions/permissions.zig": "permissions",
         }
         files = {path: "" for path in targets}
         files["src/main.zig"] = "".join(f'const x{i} = @import("{path[4:]}");\n' for i, path in enumerate(targets))
@@ -338,18 +338,18 @@ class HostThroughLibTests(unittest.TestCase):
                 "src/core/app/d.zig": (
                     'const a = @import("../agent/assistant_presentation.zig");\n'
                     'const b = @import("../agent/presentation/code_highlight.zig");\n'
-                    'const c = @import("../permissions/approval_prompt.zig");\n'
-                    'const d = @import("../tooling/tool_admission.zig");\n'
-                    'const e = @import("../tooling/file_mutation_contract.zig");\n'
-                    'const f = @import("../permissions/auto_classifier.zig");\n'
+                    'const c = @import("../../host/permissions/approval_prompt.zig");\n'
+                    'const d = @import("../../host/tools/tool_admission.zig");\n'
+                    'const e = @import("../../host/tools/file_mutation_contract.zig");\n'
+                    'const f = @import("../../host/permissions/auto_classifier.zig");\n'
                     'const g = @import("../config/config.zig");\n'
                 ),
                 "src/core/agent/assistant_presentation.zig": "",
                 "src/core/agent/presentation/code_highlight.zig": "",
-                "src/core/permissions/approval_prompt.zig": "",
-                "src/core/tooling/tool_admission.zig": "",
-                "src/core/tooling/file_mutation_contract.zig": "",
-                "src/core/permissions/auto_classifier.zig": "",
+                "src/host/permissions/approval_prompt.zig": "",
+                "src/host/tools/tool_admission.zig": "",
+                "src/host/tools/file_mutation_contract.zig": "",
+                "src/host/permissions/auto_classifier.zig": "",
                 "src/core/config/config.zig": "",
                 "src/ui/render.zig": 'const w = @import("../core/agent/worker_runtime.zig");\n',
                 "src/core/agent/worker_runtime.zig": "",
@@ -365,10 +365,10 @@ class HostThroughLibTests(unittest.TestCase):
                 {
                     **ROOTS,
                     "src/acp/server.zig": "",
-                    "src/core/app/a.zig": 'const w = @import("../agent/worker_runtime.zig");\nconst c = @import("../compactor/compactor.zig");\n',
+                    "src/core/app/a.zig": 'const w = @import("../agent/worker_runtime.zig");\nconst c = @import("../../libfx/compactor/compactor.zig");\n',
                     "src/core/agent/worker_runtime.zig": "",
-                    "src/core/compactor/compactor.zig": "",
-                    check_libfx_boundary.HOST_BASELINE: "src/core/app/a.zig -> src/core/compactor/compactor.zig\nsrc/main.zig -> src/core/session/session.zig\n",
+                    "src/libfx/compactor/compactor.zig": "",
+                    check_libfx_boundary.HOST_BASELINE: "src/core/app/a.zig -> src/libfx/compactor/compactor.zig\nsrc/main.zig -> src/core/session/session.zig\n",
                 },
             )
             stderr = io.StringIO()
@@ -378,7 +378,7 @@ class HostThroughLibTests(unittest.TestCase):
         text = stderr.getvalue()
         self.assertIn("src/core/app/a.zig:1 imports src/core/agent/worker_runtime.zig directly (agent and worker); reach it through src/libfx/lib.zig", text)
         self.assertIn("src/main.zig -> src/core/session/session.zig is in the baseline but no longer imported; remove the line", text)
-        self.assertIn("src/core/app/a.zig:2 imports src/core/compactor/compactor.zig, in a closed area (compactor)", text)
+        self.assertIn("src/core/app/a.zig:2 imports src/libfx/compactor/compactor.zig, in a closed area (compactor)", text)
 
     def test_write_baseline_lists_each_open_direct_import_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -386,14 +386,14 @@ class HostThroughLibTests(unittest.TestCase):
             write_tree(
                 root,
                 {
-                    "src/main.zig": 'const a = @import("core/skills/skill_runtime.zig");\nconst b = @import("core/compactor/compactor.zig");\n',
-                    "src/core/skills/skill_runtime.zig": "",
-                    "src/core/compactor/compactor.zig": "",
+                    "src/main.zig": 'const a = @import("libfx/skills/skill_runtime.zig");\nconst b = @import("libfx/compactor/compactor.zig");\n',
+                    "src/libfx/skills/skill_runtime.zig": "",
+                    "src/libfx/compactor/compactor.zig": "",
                 },
             )
             check_libfx_boundary.write_host_baseline(root, ("compactor",))
             text = (root / check_libfx_boundary.HOST_BASELINE).read_text(encoding="utf-8")
-        self.assertEqual(["src/main.zig -> src/core/skills/skill_runtime.zig"], [line for line in text.splitlines() if line and not line.startswith("#")])
+        self.assertEqual(["src/main.zig -> src/libfx/skills/skill_runtime.zig"], [line for line in text.splitlines() if line and not line.startswith("#")])
 
     def test_this_repository_matches_its_host_baseline(self) -> None:
         found = check_libfx_boundary.host_report(REPO_ROOT)

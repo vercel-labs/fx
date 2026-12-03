@@ -4,8 +4,8 @@ const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const diff_mod = @import("../../core/output/diff.zig");
 const io_mod = @import("../../core/shared/io.zig");
-const permission_request = @import("../../core/permissions/permission_request.zig");
-const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
+const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
+const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
 const types = @import("../../core/shared/types.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
@@ -1845,7 +1845,7 @@ test "surface footer measurement reserves rows for vertical slash completions" {
 
 test "surface footer measurement reserves six inline skill choices" {
     const alloc = std.testing.allocator;
-    const skills = [_]@import("../../core/skills/skill_runtime.zig").Skill{
+    const skills = [_]@import("../../libfx/skills/skills.zig").skill_runtime.Skill{
         .{ .name = "one", .description = "", .path = "/tmp/one", .source = .global_fx },
         .{ .name = "two", .description = "", .path = "/tmp/two", .source = .global_fx },
         .{ .name = "three", .description = "", .path = "/tmp/three", .source = .global_fx },
