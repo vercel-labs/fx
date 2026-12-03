@@ -26,6 +26,7 @@ FRONT_DOORS = {
     "src/libfx/compactor": "compactor.zig",
     "src/libfx/continuation": "continuation.zig",
     "src/core/indexer": "indexer.zig",
+    "src/core/subagent": "subagent.zig",
     "src/libfx/modes": "modes.zig",
     "src/libfx/tools": "tools.zig",
     "src/libfx/mcp": "mcp.zig",
