@@ -1,9 +1,9 @@
 const std = @import("std");
 const approval_amendment = @import("approval_amendment.zig");
-const edit_contract = @import("../input/editor_state.zig");
+const edit_contract = @import("../../core/input/editor_state.zig");
 const permission_request = @import("permission_request.zig");
 const permissions = @import("permissions.zig");
-const types = @import("../shared/types.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolPermissionDecision = types.ToolPermissionDecision;

@@ -147,14 +147,14 @@ pub const web_fetch_runtime = @import("../core/tooling/web_fetch_runtime.zig");
 pub const web_search_contract = @import("../core/tooling/web_search_contract.zig");
 pub const web_search_policy = @import("../core/tooling/web_search_policy.zig");
 pub const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
-pub const approval_decision = @import("../core/permissions/permissions.zig").approval_decision;
-pub const command_admission = @import("../core/permissions/permissions.zig").command_admission;
-pub const direct_command = @import("../core/permissions/permissions.zig").direct_command;
-pub const permission_gate = @import("../core/permissions/permissions.zig").permission_gate;
-pub const permission_request = @import("../core/permissions/permissions.zig").permission_request;
-pub const permissions = @import("../core/permissions/permissions.zig");
-pub const review_record = @import("../core/permissions/permissions.zig").review_record;
-pub const session_permission_state = @import("../core/permissions/permissions.zig").session_permission_state;
+pub const approval_decision = @import("permissions/permissions.zig").approval_decision;
+pub const command_admission = @import("permissions/permissions.zig").command_admission;
+pub const direct_command = @import("permissions/permissions.zig").direct_command;
+pub const permission_gate = @import("permissions/permissions.zig").permission_gate;
+pub const permission_request = @import("permissions/permissions.zig").permission_request;
+pub const permissions = @import("permissions/permissions.zig");
+pub const review_record = @import("permissions/permissions.zig").review_record;
+pub const session_permission_state = @import("permissions/permissions.zig").session_permission_state;
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());

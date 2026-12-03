@@ -10,7 +10,7 @@ const deps_mod = @import("deps.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const host_target = @import("../../hosts/target.zig");
-const old_hooks = @import("../../hooks/hooks.zig");
+const old_hooks = @import("../../../libfx/hooks/hooks.zig");
 const io_mod = @import("../../shared/io.zig");
 const testing_listener = @import("../../shared/testing_listener.zig");
 const profile_paths = @import("../../shared/profile_paths.zig");
@@ -1607,9 +1607,9 @@ fn agentTrustText(arena: std.mem.Allocator, id: []const u8, review: []const u8) 
     return arena.print("Hook {f} was trusted by fx's agent. Run {s} to review it.", .{ text_utils.terminalSafe(id), review });
 }
 
-fn testLifecycle(kind: @import("../../hooks/hooks.zig").definitions.ScopeKind) runtime_lifecycle.LifecycleContext {
+fn testLifecycle(kind: @import("../../../libfx/hooks/hooks.zig").definitions.ScopeKind) runtime_lifecycle.LifecycleContext {
     return .{
-        .view = @import("../../hooks/hooks.zig").RuntimeView.empty(),
+        .view = @import("../../../libfx/hooks/hooks.zig").RuntimeView.empty(),
         .scope = .{ .kind = kind, .workspace_root = "/fixture" },
         .outcome_allocator = std.testing.allocator,
     };
@@ -1739,7 +1739,7 @@ fn sessionStartsWithHooks(
     capture: *NoticeCapture,
     hooks_text: []const u8,
     trust_required: bool,
-    kind: @import("../../hooks/hooks.zig").definitions.ScopeKind,
+    kind: @import("../../../libfx/hooks/hooks.zig").definitions.ScopeKind,
     turns: usize,
 ) !void {
     var tmp = std.testing.tmpDir(.{});

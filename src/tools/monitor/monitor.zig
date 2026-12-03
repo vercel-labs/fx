@@ -455,7 +455,7 @@ test "the session id comes from a running shell result" {
 test "a quiet stop releases its own hold and leaves the caller's sink empty" {
     if (comptime @import("builtin").target.os.tag == .wasi) return;
     const managed_execution = @import("../../core/execution/managed_execution.zig");
-    const command_admission = @import("../../core/permissions/permissions.zig").command_admission;
+    const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
     const alloc = std.testing.allocator;
     var runtime = managed_execution.Runtime.init(alloc);
     defer runtime.deinit();

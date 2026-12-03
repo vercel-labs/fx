@@ -1,15 +1,15 @@
 const std = @import("std");
-const display_width = @import("../shared/display_width.zig");
+const display_width = @import("../../core/shared/display_width.zig");
 const builtin = @import("builtin");
-const child_wait = @import("../shared/child_wait.zig");
-const command_effect = @import("../shell_command/command_effect.zig");
-const safe_git = @import("../shell_command/safe_git.zig");
-const command_contract = @import("../execution/command_contract.zig");
-const command_runner = @import("../execution/command_runner.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const mem_utils = @import("../shared/mem_utils.zig");
-const types = @import("../shared/types.zig");
+const child_wait = @import("../../core/shared/child_wait.zig");
+const command_effect = @import("../../core/shell_command/command_effect.zig");
+const safe_git = @import("../../core/shell_command/safe_git.zig");
+const command_contract = @import("../../core/execution/command_contract.zig");
+const command_runner = @import("../../core/execution/command_runner.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
+const types = @import("../../core/shared/types.zig");
 
 pub const direct_output_limit_bytes: usize = 65_536;
 const direct_output_read_chunk_bytes: usize = 4096;

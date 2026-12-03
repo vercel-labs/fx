@@ -1,6 +1,6 @@
 const std = @import("std");
 const command_admission = @import("command_admission.zig");
-const core_types = @import("../shared/types.zig");
+const core_types = @import("../../core/shared/types.zig");
 
 /// Permission mode threaded through core tool dispatch.
 pub const PermissionMode = core_types.PermissionMode;

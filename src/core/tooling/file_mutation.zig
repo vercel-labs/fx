@@ -11,7 +11,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
 const testing_permissions = if (builtin.is_test)
-    @import("../permissions/permissions.zig")
+    @import("../../libfx/permissions/permissions.zig")
 else
     struct {};
 const testing_builtin_tools = if (builtin.is_test)

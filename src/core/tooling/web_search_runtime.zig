@@ -811,12 +811,12 @@ test "runtime reports bounded backend timeout" {
 
 var permission_decider_calls: usize = 0;
 
-fn denyPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../permissions/permissions.zig").permission_gate.Decision {
+fn denyPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../../libfx/permissions/permissions.zig").permission_gate.Decision {
     permission_decider_calls += 1;
     return .{ .action = .deny, .reason = "test deny" };
 }
 
-fn allowPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../permissions/permissions.zig").permission_gate.Decision {
+fn allowPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../../libfx/permissions/permissions.zig").permission_gate.Decision {
     permission_decider_calls += 1;
     return .{ .action = .allow, .reason = "test allow" };
 }

@@ -36,9 +36,7 @@ src/core/tooling/
 !src/core/tooling/web_search_
 !src/core/tooling/host_tool_runtime.zig
 
-src/core/permissions/
 
-src/core/hooks/
 src/core/modes/
 
 # Becomes a named module that libfx and the host both import, once its host imports are cut.

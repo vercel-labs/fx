@@ -15,9 +15,9 @@
 //! sends.
 
 const std = @import("std");
-const recovery = @import("../../libfx/recovery/recovery.zig");
-const stream_provider = @import("../agent/stream_provider.zig");
-const types = @import("../shared/types.zig");
+const recovery = @import("../recovery/recovery.zig");
+const stream_provider = @import("../../core/agent/stream_provider.zig");
+const types = @import("../../core/shared/types.zig");
 
 /// How long one review tries again after its first failure.
 pub const default_budget_ms: u64 = 2 * 60 * 1_000;

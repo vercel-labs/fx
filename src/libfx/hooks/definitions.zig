@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("../shared/types.zig");
+const types = @import("../../core/shared/types.zig");
 
 pub const HookKind = enum {
     pre_tool_use,

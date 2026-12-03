@@ -2507,7 +2507,7 @@ const FakeApp = struct {
     last_class: transcript_runtime.RawEntryClass = .unknown_raw,
     attention_count: usize = 0,
     last_attention_turn_id: u64 = 0,
-    last_attention_kind: ?@import("../hooks/hooks.zig").AttentionKind = null,
+    last_attention_kind: ?@import("../../libfx/hooks/hooks.zig").AttentionKind = null,
     persisted_finishes: std.ArrayList(types.FinishedPrompt) = .empty,
     finish_persistence_error: ?anyerror = null,
     program_status: program_status.Reporter = .{},
@@ -2598,7 +2598,7 @@ const FakeApp = struct {
         self: *FakeApp,
         _: anytype,
         turn_id: u64,
-        kind: @import("../hooks/hooks.zig").AttentionKind,
+        kind: @import("../../libfx/hooks/hooks.zig").AttentionKind,
     ) void {
         self.attention_count += 1;
         self.last_attention_turn_id = turn_id;
@@ -4224,7 +4224,7 @@ test "core.app_worker_runtime emits permission attention once when approval open
     try std.testing.expectEqual(@as(usize, 1), app.attention_count);
     try std.testing.expectEqual(@as(u64, 73), app.last_attention_turn_id);
     try std.testing.expectEqual(
-        @as(?@import("../hooks/hooks.zig").AttentionKind, .permission),
+        @as(?@import("../../libfx/hooks/hooks.zig").AttentionKind, .permission),
         app.last_attention_kind,
     );
 
@@ -4240,7 +4240,7 @@ test "core.app_worker_runtime emits permission attention once when approval open
 test "core.app_worker_runtime emits question and route recovery attention only for active prompts" {
     const cases = [_]struct {
         source: worker_runtime.QuestionPromptSource,
-        expected: @import("../hooks/hooks.zig").AttentionKind,
+        expected: @import("../../libfx/hooks/hooks.zig").AttentionKind,
     }{
         .{ .source = .agent_question, .expected = .question },
         .{ .source = .mcp_elicitation, .expected = .question },
@@ -4261,7 +4261,7 @@ test "core.app_worker_runtime emits question and route recovery attention only f
 
         try std.testing.expectEqual(@as(usize, 1), app.attention_count);
         try std.testing.expectEqual(@as(u64, 81), app.last_attention_turn_id);
-        try std.testing.expectEqual(@as(?@import("../hooks/hooks.zig").AttentionKind, case.expected), app.last_attention_kind);
+        try std.testing.expectEqual(@as(?@import("../../libfx/hooks/hooks.zig").AttentionKind, case.expected), app.last_attention_kind);
     }
 
     var invalid = FakeApp.init(std.testing.allocator);

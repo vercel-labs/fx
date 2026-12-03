@@ -1,8 +1,8 @@
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const edit_contract = @import("../input/editor_state.zig");
-const text_boundaries = @import("../input/text_boundaries.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const edit_contract = @import("../../core/input/editor_state.zig");
+const text_boundaries = @import("../../core/input/text_boundaries.zig");
 
 const Allocator = std.mem.Allocator;
 

@@ -614,7 +614,7 @@ fn callUrlWithRuntimeArtifacts(
     }, stackInput(&input), runtime, transport.transport());
 }
 
-fn denyWebFetchPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../../core/permissions/permissions.zig").permission_gate.Decision {
+fn denyWebFetchPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../../libfx/permissions/permissions.zig").permission_gate.Decision {
     return .{ .action = .deny, .reason = "test deny" };
 }
 

@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
-const command_admission = @import("../../permissions/permissions.zig").command_admission;
+const command_admission = @import("../../../libfx/permissions/permissions.zig").command_admission;
 const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
 const types = @import("../../shared/types.zig");
 const text_utils = @import("../../shared/text_utils.zig");

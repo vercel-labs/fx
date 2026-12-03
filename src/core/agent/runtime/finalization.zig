@@ -1,5 +1,5 @@
 const std = @import("std");
-const hooks = @import("../../hooks/hooks.zig");
+const hooks = @import("../../../libfx/hooks/hooks.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const deps_mod = @import("deps.zig");

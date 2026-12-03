@@ -349,7 +349,7 @@ fn fileMutationRejectionResult(
 
 test "canonical file executor rejects aliased call and result owners before mutation" {
     const io_mod = @import("../shared/io.zig");
-    const permissions = @import("../permissions/permissions.zig");
+    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -411,7 +411,7 @@ test "canonical file executor rejects aliased call and result owners before muta
 
 test "file executor retains full review input after committing an interactive write" {
     const io_mod = @import("../shared/io.zig");
-    const permissions = @import("../permissions/permissions.zig");
+    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -479,7 +479,7 @@ test "file executor retains full review input after committing an interactive wr
 
 test "post-commit full view capture failure preserves the committed file" {
     const io_mod = @import("../shared/io.zig");
-    const permissions = @import("../permissions/permissions.zig");
+    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = testing_allocator.no_resize;
     var tmp = std.testing.tmpDir(.{});
@@ -565,7 +565,7 @@ test "post-commit full view capture failure preserves the committed file" {
 
 test "file executor kinds semantic failures preflight and missing authority denied" {
     const io_mod = @import("../shared/io.zig");
-    const permissions = @import("../permissions/permissions.zig");
+    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -648,7 +648,7 @@ test "file executor kinds semantic failures preflight and missing authority deni
 
 test "1998_U3: prepared no-op rejects stale file bytes changed on disk after preview" {
     const io_mod = @import("../shared/io.zig");
-    const permissions = @import("../permissions/permissions.zig");
+    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -747,7 +747,7 @@ fn prepareNoopFixture(
     call: ToolCall,
     path: []const u8,
 ) !NoopFixture {
-    const permissions = @import("../permissions/permissions.zig");
+    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
         .path = try call_alloc.dupe(u8, path),

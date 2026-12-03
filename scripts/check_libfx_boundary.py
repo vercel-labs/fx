@@ -69,7 +69,7 @@ ENGINE_AREAS = (
     ("skills", ("src/libfx/skills/",)),
     ("MCP core", ("src/libfx/mcp/",)),
     ("tool runner", ("src/core/tooling/",)),
-    ("permissions", ("src/core/permissions/",)),
+    ("permissions", ("src/libfx/permissions/",)),
 )
 # The plan keeps these on the host (docs: tool admission and file mutation checks).
 HOST_KEPT = (

@@ -1,5 +1,5 @@
 const std = @import("std");
-const permission_gate = @import("../../core/permissions/permissions.zig").permission_gate;
+const permission_gate = @import("../../libfx/permissions/permissions.zig").permission_gate;
 const search_args = @import("search_args.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");

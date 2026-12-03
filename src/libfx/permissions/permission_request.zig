@@ -1,8 +1,8 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const diff_mod = @import("../output/diff.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
-const types = @import("../shared/types.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const diff_mod = @import("../../core/output/diff.zig");
+const file_mutation_contract = @import("../../core/tooling/file_mutation_contract.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 

@@ -1,10 +1,10 @@
 const std = @import("std");
 const auto_classifier = @import("../../host/permissions/auto_classifier.zig");
-const command_effect = @import("../shell_command/command_effect.zig");
-const command_environment = @import("../execution/command_environment.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
-const launch = @import("../runner/runner.zig");
-const types = @import("../shared/types.zig");
+const command_effect = @import("../../core/shell_command/command_effect.zig");
+const command_environment = @import("../../core/execution/command_environment.zig");
+const file_mutation_contract = @import("../../core/tooling/file_mutation_contract.zig");
+const launch = @import("../../core/runner/runner.zig");
+const types = @import("../../core/shared/types.zig");
 
 pub const CommandExecutionMode = enum {
     captured,
