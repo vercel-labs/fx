@@ -14,6 +14,16 @@ const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const types = @import("../shared/types.zig");
+pub const approval_amendment = @import("approval_amendment.zig");
+pub const approval_decision = @import("approval_decision.zig");
+pub const command_admission = @import("command_admission.zig");
+pub const direct_command = @import("direct_command.zig");
+pub const permission_gate = @import("permission_gate.zig");
+pub const permission_prompter = @import("permission_prompter.zig");
+pub const permission_request = @import("permission_request.zig");
+pub const review_record = @import("review_record.zig");
+pub const review_retry = @import("review_retry.zig");
+pub const session_permission_state = @import("session_permission_state.zig");
 
 pub const PermissionMode = types.PermissionMode;
 pub const ToolPermissionDecision = types.ToolPermissionDecision;

@@ -2,9 +2,9 @@
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const diff_mod = @import("../../core/output/diff.zig");
-const approval_decision = @import("../../core/permissions/approval_decision.zig");
-const permission_request = @import("../../core/permissions/permission_request.zig");
-const session_permission_state = @import("../../core/permissions/session_permission_state.zig");
+const approval_decision = @import("../../core/permissions/permissions.zig").approval_decision;
+const permission_request = @import("../../core/permissions/permissions.zig").permission_request;
+const session_permission_state = @import("../../core/permissions/permissions.zig").session_permission_state;
 
 const Allocator = std.mem.Allocator;
 

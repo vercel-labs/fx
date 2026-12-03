@@ -1,7 +1,7 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
-const permission_request = @import("../permissions/permission_request.zig");
+const permission_request = @import("../permissions/permissions.zig").permission_request;
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 

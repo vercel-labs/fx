@@ -2015,7 +2015,7 @@ test "captured display target uses retained command without consuming output" {
     var executions = managed_execution.Runtime.init(alloc);
     defer executions.deinit();
     const command = "printf LABEL";
-    const admission = @import("../permissions/command_admission.zig");
+    const admission = @import("../permissions/permissions.zig").command_admission;
     var started = try executions.startCaptured(alloc, .{
         .execution_id = "shell-label",
         .command = command,

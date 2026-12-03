@@ -1,8 +1,8 @@
 const std = @import("std");
 const self_exe = @import("../shared/self_exe.zig");
 
-const command_admission = @import("../permissions/command_admission.zig");
-const direct_command = @import("../permissions/direct_command.zig");
+const command_admission = @import("../permissions/permissions.zig").command_admission;
+const direct_command = @import("../permissions/permissions.zig").direct_command;
 const command_runner = @import("../execution/command_runner.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const launch = @import("../runner/runner.zig");

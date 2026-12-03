@@ -1607,7 +1607,7 @@ fn agentTrustText(arena: std.mem.Allocator, id: []const u8, review: []const u8) 
     return arena.print("Hook {f} was trusted by fx's agent. Run {s} to review it.", .{ text_utils.terminalSafe(id), review });
 }
 
-fn testLifecycle(kind: @import("../../hooks/definitions.zig").ScopeKind) runtime_lifecycle.LifecycleContext {
+fn testLifecycle(kind: @import("../../hooks/hooks.zig").definitions.ScopeKind) runtime_lifecycle.LifecycleContext {
     return .{
         .view = @import("../../hooks/hooks.zig").RuntimeView.empty(),
         .scope = .{ .kind = kind, .workspace_root = "/fixture" },
@@ -1739,7 +1739,7 @@ fn sessionStartsWithHooks(
     capture: *NoticeCapture,
     hooks_text: []const u8,
     trust_required: bool,
-    kind: @import("../../hooks/definitions.zig").ScopeKind,
+    kind: @import("../../hooks/hooks.zig").definitions.ScopeKind,
     turns: usize,
 ) !void {
     var tmp = std.testing.tmpDir(.{});
