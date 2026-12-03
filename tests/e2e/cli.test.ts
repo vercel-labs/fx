@@ -5659,9 +5659,10 @@ function catalogTraceEvents(trace: string): string[] {
 }
 
 describe("cli: models", () => {
-  test("fx models lists Google's lineup first, and reads mini only as a word", async () => {
+  test("fx models lists Google's lineup first, and reads the short tier keywords only as words", async () => {
     const home = createIsolatedTestHome();
-    const ids = ["google/gemma-4-31b-it", "google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-4-hydrogen", "google/gemini-2.5-pro", "minimax/minimax-m3", "openai/gpt-5.4-mini"];
+    // The acme/test-* names hold pro, o3, lite, and beta inside longer words.
+    const ids = ["google/gemma-4-31b-it", "google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-4-hydrogen", "google/gemini-2.5-pro", "minimax/minimax-m3", "openai/gpt-5.4-mini", "acme/test-prover", "acme/test-photo3d", "acme/test-satellite", "acme/test-alphabeta"];
     const gateway = startFakeGateway([], {
       models: () => ids.map((id, index) => ({ id, type: "language", released: 100 + index, tags: ["tool-use"] })),
     });
@@ -5675,6 +5676,10 @@ describe("cli: models", () => {
         "google/gemini-4-hydrogen",
         "google/gemini-2.5-pro",
         "google/gemma-4-31b-it",
+        "acme/test-alphabeta",
+        "acme/test-satellite",
+        "acme/test-photo3d",
+        "acme/test-prover",
         "minimax/minimax-m3",
         "openai/gpt-5.4-mini",
       ]);
