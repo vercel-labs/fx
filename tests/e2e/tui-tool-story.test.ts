@@ -180,6 +180,16 @@ const PATTERN_WORDS: StoryStep[] = [
   { at: 2, text: "Both patterns are done." },
 ];
 
+// Commands whose `(` opens an array's words or a function's empty `( )` in
+// arithmetic's `$( )`, where a `#` that starts a word starts a comment, and an
+// extglob pattern with a `#` in it, which starts none. bash runs echo, then ls.
+const ARRAY_AND_PATTERN_WORDS: StoryStep[] = [
+  { at: 0, calls: [sh("echo $(( $(a=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("echo $(( $(f( )# don't\n{ echo 2; }; f) ))\nls -la")] },
+  { at: 2, text: "Case 3 next.", calls: [sh("shopt -s extglob\necho @(#a|b)#2; ls -la")] },
+  { at: 3, text: "All three are done." },
+];
+
 // A command with a space after it, as a real session's model sent it: first
 // long enough that its run returns while it still runs, then quick. It
 // searches the test's own saved sessions.
@@ -1284,6 +1294,37 @@ test.skipIf(!tmuxAvailable())(
     });
     sessions.push(resumed);
     await resumed.waitForText("Both patterns are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an array's or a function's ( keeps its comment, and a # in a pattern hides no step, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(ARRAY_AND_PATTERN_WORDS, {
+      prompt: "print the words",
+      finalText: "All three are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each comment ends at its line, and the pattern's `#` starts none, so
+      // every row names echo, then ls.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(3);
+      expect(lines.some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("All three are done.", TIMEOUT);
     expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
   },
   TIMEOUT * 3,
