@@ -11,6 +11,7 @@
 //! provider switching, OAuth, API key entry, and team selection.
 
 const std = @import("std");
+const team_readiness = @import("../team_readiness/team_readiness.zig");
 const agents = @import("../agents/agents.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -176,7 +177,10 @@ pub fn Runtime(comptime App: type) type {
                             std.mem.eql(u8, slug, team.slug) or std.mem.eql(u8, slug, team.id)
                         else
                             false;
-                        column.annotations[count] = if (is_current) "current" else "";
+                        // A team fx cannot use as it is shows why; that
+                        // mark wins over `current`.
+                        const mark = team_readiness.rowMark(team.state);
+                        column.annotations[count] = if (mark.len > 0) mark else if (is_current) "current" else "";
                         count += 1;
                     }
                 },
@@ -733,10 +737,14 @@ pub fn Runtime(comptime App: type) type {
         /// The team is the last column, so this is where the whole path
         /// (provider, method, team) finally takes effect.
         fn commitTeam(app: *App, agent: *AppAgent, index: usize, provider: model_provider.ProviderId) !void {
-            app.input_runtime.picker.clearProviderPickerFlow();
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
             const auth_rt = app_auth_runtime.Runtime(App);
-            if (try auth_rt.applyTeamChoice(app, agent, index)) {
+            // A refusal keeps the list open, so the person can pick another
+            // team; every other pick leaves the list.
+            if (auth_rt.teamPickPlan(app, index) != .show_refusal) {
+                app.input_runtime.picker.clearProviderPickerFlow();
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            }
+            if (try auth_rt.chooseTeam(app, agent, index) == .switched) {
                 if (!provider_runtime.providerOf(app, agent).eql(provider)) {
                     try auth_rt.applyPickerChoice(app, agent, .{ .provider = provider });
                 }
@@ -780,18 +788,25 @@ pub fn Runtime(comptime App: type) type {
             picker.team_column_window_start = 0;
 
             const selection = app.auth.loadedTeamSelection() orelse return;
-            const current = selection.currentTeam() orelse return;
+            // The saved team when fx can use it, else the first team it can
+            // use (`tests/tla/team_readiness/TeamPick.tla` NeverDefaultKnownRefused).
+            const index = team_readiness.defaultIndex(selection.teams.items, savedTeamIndex(selection));
+            if (index >= selection.teams.items.len) return;
+            picker.team_column_index = index;
+            picker.team_column_window_start = list_window.updateEdgeStart(
+                0,
+                selection.teams.items.len,
+                index,
+                list_window.default_max_picker_rows,
+            );
+        }
+
+        fn savedTeamIndex(selection: anytype) ?usize {
+            const current = selection.currentTeam() orelse return null;
             for (selection.teams.items, 0..) |team, index| {
-                if (!std.mem.eql(u8, current, team.slug) and !std.mem.eql(u8, current, team.id)) continue;
-                picker.team_column_index = index;
-                picker.team_column_window_start = list_window.updateEdgeStart(
-                    0,
-                    selection.teams.items.len,
-                    index,
-                    list_window.default_max_picker_rows,
-                );
-                return;
+                if (std.mem.eql(u8, current, team.slug) or std.mem.eql(u8, current, team.id)) return index;
             }
+            return null;
         }
 
         fn syncMethodSelection(app: *App, provider_slug: []const u8, method_slug: []const u8) void {

@@ -2177,6 +2177,10 @@ fn runNonInteractiveWithDeps(
             }
             configureCommandTrace(alloc);
             var validation_context = CliTeamValidationContext{ .alloc = alloc, .cfg = &cfg };
+            const team_check: ?auth_runtime.GatewayTeamCheck = if (cfg.provider_set.gateway.model_catalog) |provider|
+                .{ .catalog_provider = provider, .models_path = cfg.models_path }
+            else
+                null;
             login_flow.runTeams(
                 alloc,
                 cfg.gateway_provider.oauth_transport,
@@ -2184,10 +2188,12 @@ fn runNonInteractiveWithDeps(
                     .context = &validation_context,
                     .validate_fn = validateCliTeamCredential,
                 },
+                if (team_check) |*check| check.checker() else null,
             ) catch |err| {
                 if (isTerminalOrOutputGone(err)) return err;
                 const message = switch (err) {
                     error.NoSession => "fx teams: run fx login first\n",
+                    error.TeamNeedsSignIn => "fx teams: the selected team needs its own sign-in, such as SAML single sign-on; choose it with /login in fx\n",
                     error.SessionChanged => "fx teams: authentication changed; try again\n",
                     error.TeamRequestFailed => "fx teams: failed to list Vercel teams\n",
                     error.InvalidTeamSelection => "fx teams: no team selected\n",

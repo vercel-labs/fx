@@ -1,0 +1,17 @@
+%% TeamPick.tla, Design = "pick_gate" (design B). Broken rule:
+%% KnowableDefaultNotRefused (design-b-knowable): the first Enter on a saved
+%% team AI Gateway refuses is always refused, even when fx had time to check it.
+stateDiagram-v2
+  [*] --> ListOpen: you run /login, vercel, oauth
+  ListOpen: Team list open; limited teams marked; default skips teams already refused
+  ListOpen --> Checking: you press Enter
+  Checking: Checking the team you picked, 429 and 5xx retried within a cap
+  Checking --> Switched: AI Gateway lists models
+  Checking --> SwitchedWarned: still busy at the cap
+  Checking --> ListOpen: 403 or no models (reason shown, recorded, default moves)
+  ListOpen --> Closed: you press Esc
+  Switched --> [*]
+  SwitchedWarned --> [*]
+  note right of Checking
+    BREAKS KnowableDefaultNotRefused: open, wait, Enter on the saved team, 403.
+  end note

@@ -162,6 +162,9 @@ jobs:
       - name: Check continuation boundary
         run: ./scripts/check-continuation-boundary.sh
 
+      - name: Check team readiness boundary
+        run: ./scripts/check-team-readiness-boundary.sh
+
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
 
@@ -1646,6 +1649,7 @@ jobs:
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/check-team-readiness-boundary.sh
             scripts/check-unused-imports.sh
             scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh
@@ -1674,6 +1678,7 @@ jobs:
             tests/tla/session/check.sh
             tests/tla/session_title/check.sh
             tests/tla/subagent/check.sh
+            tests/tla/team_readiness/check.sh
             tests/tla/terminal/check.sh
             tests/tla/terminal_hangup/check.sh
             tests/tla/transcript_window/check.sh
