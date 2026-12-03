@@ -4859,6 +4859,7 @@ fn steeringView(state: *ServerState, active: *ActiveSessionState) libfx_steer_re
         .journal = if (active.journal) |*journal| journal else null,
         .write_mutex = &active.session_write_mutex,
         .cancel_flag = &active.turn.cancel_flag,
+        .yield_requested = &active.turn.yield_requested,
         .session_id = active.session_id,
     };
 }
@@ -4924,17 +4925,10 @@ fn handleKernelYield(
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const journaled = journaled: {
-        active.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer active.session_write_mutex.unlock(io_mod.getIo());
-        break :journaled active.journal != null;
-    };
-    if (!journaled) return state.writer.writeError(alloc, msg.id, .{
+    libfx_steer_requests.yield(steeringView(state, active)) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = sh_fx.method.session_yield ++ " needs a journal to keep the turn in",
     });
-    active.turn.yield_requested.store(true, .seq_cst);
-    debug_trace.logf("acp", "libfx yield requested", .{});
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 

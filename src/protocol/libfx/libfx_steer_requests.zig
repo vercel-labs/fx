@@ -1,6 +1,6 @@
 //! The steering requests a libfx host sends for a running session: a steer,
-//! its withdrawal, and a hand-off. server.zig parses each request and writes
-//! its answer. This file decides what the request does to the session's
+//! its withdrawal, a hand-off, and a yield. server.zig parses each request and
+//! writes its answer. This file decides what the request does to the session's
 //! steering queue, its journal, and the running turn. TLA+ model:
 //! `tests/tla/sdk/DurableSteer.tla`.
 
@@ -22,6 +22,7 @@ pub const SteeringSession = struct {
     journal: ?*libfx_journal.Journal,
     write_mutex: *std.Io.Mutex,
     cancel_flag: *std.atomic.Value(bool),
+    yield_requested: *std.atomic.Value(bool),
     session_id: []const u8,
 };
 
@@ -52,6 +53,19 @@ pub fn handoff(session: SteeringSession) void {
     if (session.steering.requestHandoff(session.cancel_flag)) {
         debug_trace.logf("acp", "libfx handoff interrupts the streaming reply", .{});
     }
+}
+
+/// Asks the running turn to stop at its next safe point. Only a journal can keep
+/// the turn, so a session without one refuses.
+pub fn yield(session: SteeringSession) error{NoJournal}!void {
+    const journaled = journaled: {
+        session.write_mutex.lockUncancelable(io_mod.getIo());
+        defer session.write_mutex.unlock(io_mod.getIo());
+        break :journaled session.journal != null;
+    };
+    if (!journaled) return error.NoJournal;
+    session.yield_requested.store(true, .seq_cst);
+    debug_trace.logf("acp", "libfx yield requested", .{});
 }
 
 /// Queues libfx steering. A journaled input is recorded as accepted under
