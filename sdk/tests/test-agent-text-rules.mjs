@@ -20,7 +20,7 @@ const sdkUnfinishedText = /const unfinishedToolOutput = "([^"]*)";/.exec(
   await readFile(resolve(scriptDir, "../engine.js"), "utf8"),
 )?.[1];
 const coreUnfinishedText = /pub const unfinished_call_output = "([^"]*)";/.exec(
-  await readFile(resolve(scriptDir, "../../src/core/continuation/continuation.zig"), "utf8"),
+  await readFile(resolve(scriptDir, "../../src/libfx/continuation/continuation.zig"), "utf8"),
 )?.[1];
 assert.ok(sdkUnfinishedText && coreUnfinishedText, "both unfinished-tool texts are found");
 assert.equal(sdkUnfinishedText, coreUnfinishedText, "the SDK's unfinished-tool text drifted from the core's");

@@ -784,9 +784,6 @@ pub const FakeAgentRuntimeDeps = struct {
     /// `recovery_record_writes` when the turn held, so a test can see the
     /// writes after it.
     recovery_record_writes_at_hold: usize = 0,
-    /// Returned by every session writer check; null confirms the writer.
-    session_writer_error: ?anyerror = null,
-    session_writer_checks: usize = 0,
     recovery_checkpoints: std.ArrayList(session_codec.RecoveryCheckpoint) = .empty,
     recovery_checkpoint_error: ?anyerror = null,
     recovery_checkpoint_error_at: ?usize = null,
@@ -945,7 +942,6 @@ pub const FakeAgentRuntimeDeps = struct {
                 .clear = clearRecoveryCheckpoint,
             } else null,
             .restore_failed_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreFailedPrompt else null,
-            .confirm_session_writer = confirmSessionWriter,
             .propagate_grant = @This().propagateGrant,
             .emit_event = emitEvent,
             .save_route_recovery_status = savedRouteRecoveryStatus,
@@ -992,12 +988,6 @@ pub const FakeAgentRuntimeDeps = struct {
             self.handoff_wait.?.mail = null;
         }
         return wait.answer;
-    }
-
-    fn confirmSessionWriter(raw: *anyopaque) anyerror!void {
-        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        self.session_writer_checks += 1;
-        if (self.session_writer_error) |err| return err;
     }
 
     fn clearRecoveryCheckpoint(raw: *anyopaque) !void {

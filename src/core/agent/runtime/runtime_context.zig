@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const types = @import("../../shared/types.zig");
-const compactor = @import("../../compactor/compactor.zig");
+const compactor = @import("../../../libfx/compactor/compactor.zig");
 const model_context_encoding = @import("../../shared/model_context_encoding.zig");
 
 const Allocator = std.mem.Allocator;
