@@ -2431,6 +2431,63 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "the /settings Model row draws escape bytes in the model id as text",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-settings-model-safe-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      // A catalog id with a color and a window title in it, newest, so it is
+      // the first choice.
+      let catalogServed = 0;
+      gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("UNUSED"), {
+        models: () => {
+          catalogServed += 1;
+          return [
+            { id: "acme/\x1b[31mred\x1b]0;owned\x07", type: "language", released: 300, tags: ["tool-use"], context_window: 128_000 },
+            { id: "openai/gpt-safe", type: "language", released: 100, tags: ["tool-use"], context_window: 128_000 },
+          ];
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-settings-model-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_MODEL: "openai/gpt-safe",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 110,
+        height: 40,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.waitForPane(() => catalogServed > 0, 10_000);
+      await s.sendText("/settings");
+      await waitForSettingsMenu(s);
+      await s.sendLiteralText("model");
+      await s.waitForPane((pane) => /^\s*Model\s+openai\/gpt-safe/m.test(pane), 5_000);
+      await s.sendKeys("Enter");
+      await s.waitForText("acme/\\x1b[31mred", 5_000);
+      // Choosing it makes it the active model, which the Model row then
+      // draws. The escapes show as text; drawn raw, the terminal would color
+      // the row's "red" and read "acme/red".
+      await s.sendKeys("Enter");
+      const pane = await s.waitForPane((current) => /^\s*Model\s+acme\//m.test(current), 5_000);
+      const modelRow = pane.split("\n").find((line) => /^\s*Model\s+acme\//.test(line)) ?? "";
+      expect(modelRow).toContain("acme/\\x1b[31mred");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "settings can hide slash menu metadata and persist the choice",
     async () => {
       const { home, workspace } = createSkillsMenuFixture();
