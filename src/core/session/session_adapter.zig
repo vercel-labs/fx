@@ -2524,8 +2524,11 @@ pub const Session = struct {
             defer self.mutex.unlock(io_mod.getIo());
             self.supersedeOpenTurn("failed_turn") catch |err| debug_trace.logf("session", "event=sessions_v2_stale_turn_kept session={s} err={s}", .{ self.id(), @errorName(err) });
         }
-        // The closer marks the turns of registered sessions through their
-        // handles, so this one leaves the registry before its handle closes.
+        // fx closes a turn still open here, so the next launch must not count
+        // it as a crash. The closer marks the turns of registered sessions
+        // through their handles, so this one marks its own turn and leaves
+        // the registry before its handle closes.
+        if (self.turn_open and self.markClosing()) debug_trace.logf("session", "event=sessions_v2_turn_closing_marked session={s} by=close", .{self.id()});
         unregisterOpenTurn(self);
         if (builtin.is_test) if (test_handle_closing) |hook| hook();
         self.host.detach();
@@ -10532,7 +10535,8 @@ test "a session leaves the closer's registry before its handle closes" {
     defer testing.allocator.free(id);
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
     // The closer runs as the handle starts to close, as on SIGTERM, and finds
-    // no turn of this session to mark.
+    // no turn of this session to mark. The close marked it already, so the
+    // next launch does not count the turn as a crash.
     const Closer = struct {
         var marked: ?usize = null;
 
@@ -10545,7 +10549,7 @@ test "a session leaves the closer's registry before its handle closes" {
     defer test_handle_closing = null;
     s.close();
     try testing.expectEqual(@as(?usize, 0), Closer.marked);
-    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, closing_type));
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, closing_type));
 }
 
 test "closing skips a session whose write lock is held, within the close bound" {
