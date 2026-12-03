@@ -11128,28 +11128,29 @@ tmuxTest(
 
     // Back in the provider column while the teams still load, the status line
     // is not a row: Space and the arrows open nothing, even with its text typed
-    // by hand, and Tab writes nothing. The pauses only pace the keys; the
-    // checks after them read the result.
+    // by hand, and Tab writes nothing. fx reads keys in order, so a marker
+    // typed after them shows only once they were all handled.
+    const crashed = () => readFileSync(stderrPath, "utf8").includes("panic");
     await session.sendKeys("Left");
-    await Bun.sleep(150);
     await session.sendLiteral("loading teams...");
     await session.waitForText("login loading teams...", TIMEOUT);
     await session.sendKeys("Space");
-    await Bun.sleep(150);
     await session.sendKeys("Down");
     await session.sendKeys("Up");
-    await Bun.sleep(150);
+    await session.sendLiteral("Z");
+    await session.waitForPane((pane) => pane.includes("login loading teams... Z") || crashed(), TIMEOUT);
     expect(readFileSync(stderrPath, "utf8")).not.toContain("panic");
 
     // Remove the typed text but keep the picker open on the loading teams.
-    for (let i = 0; i < "loading teams... ".length; i += 1) await session.sendKeys("BSpace");
+    for (let i = 0; i < "loading teams... Z".length; i += 1) await session.sendKeys("BSpace");
     await session.waitForPane(
       (pane) => !pane.includes("login loading teams") && pane.includes("loading teams..."),
       TIMEOUT,
     );
     await session.sendKeys("Tab");
-    await Bun.sleep(150);
-    expect(await session.capturePane()).not.toContain("login loading teams");
+    await session.sendLiteral("Z");
+    await session.waitForPane((pane) => /\/login (loading teams\.\.\.)?Z/.test(pane), TIMEOUT);
+    expect(await session.capturePane()).toContain("/login Z");
 
     await session.sendKeys("Escape");
     await session.sendKeys("C-u");
