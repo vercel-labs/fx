@@ -98,7 +98,7 @@ Key rules:
 
 * `src/libfx/session_manager/` is the session store's format: it reads and writes session logs, the index and blobs, and reaches storage only through its storage socket, `storage_socket.zig`, which the host fills. `src/core/session_storage/`, the named module `session_storage`, fills it with the file system for fx, the Node addon and fx-core.wasm; the session manager imports it only in its own test builds. `tests/tla/session_manager/StorageSocket.tla` states the socket's rules, and `scripts/check-session-format-boundary.sh` enforces the boundary in CI.
 
-* `src/tools/` owns built-in tool implementations. Generic tool contracts and dispatch live in `src/core/tooling/`, and fx's tool pack, its executor, admission, file mutation checks, web tools and the bindings' host tools, lives in `src/host/tools/`. Default tool specs are centralized in `src/core/tooling/tool_specs.zig` or `src/builtins/tools.zig`, not in individual tool files.
+* `src/tools/` owns built-in tool implementations. Generic tool contracts and dispatch live in `src/core/tooling/`, whose front door is `tooling.zig`, and the modes in `src/core/modes/`, whose front door is `modes.zig`: outside code imports only those doors, and the import rules driver rejects an import past them (`FrontDoorOnly`). fx's tool pack, its executor, admission, file mutation checks, web tools and the bindings' host tools, lives in `src/host/tools/`. Default tool specs are centralized in `src/core/tooling/tool_specs.zig` or `src/builtins/tools.zig`, not in individual tool files.
 
 * `src/ui/` owns terminal rendering, event loop, input, transcript. It must not own product state.
 
