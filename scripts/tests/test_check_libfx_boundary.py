@@ -325,7 +325,7 @@ class HostThroughLibTests(unittest.TestCase):
             "src/libfx/skills/skill_runtime.zig": "skills",
             "src/libfx/mcp/mcp_contract.zig": "MCP core",
             "src/core/tooling/tool_runtime.zig": "tool runner",
-            "src/core/permissions/permissions.zig": "permissions",
+            "src/libfx/permissions/permissions.zig": "permissions",
         }
         files = {path: "" for path in targets}
         files["src/main.zig"] = "".join(f'const x{i} = @import("{path[4:]}");\n' for i, path in enumerate(targets))

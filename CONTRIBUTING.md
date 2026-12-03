@@ -48,7 +48,7 @@ Before you build a feature, answer the questions in the [Adding a Feature](AGENT
 These rules apply to every change:
 
 - `src/main.zig` only wires runtimes together. Feature logic and state belong to the module that owns them.
-- Sensitive tool behavior goes through the permission system in `src/core/permissions/permissions.zig`. Don't add a path around it.
+- Sensitive tool behavior goes through the permission system in `src/libfx/permissions/permissions.zig`. Don't add a path around it.
 - fx has no dependencies outside the Zig standard library. Talk to the maintainers before you add one.
 - Don't commit generated state from `.fx/`, `.zig-cache/`, or `zig-out/`.
 - Don't commit home-directory paths, real team IDs, or personal project slugs. `scripts/check-public-surface.sh` rejects them in CI, so use `/Users/example/` in fixtures.

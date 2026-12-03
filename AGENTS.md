@@ -72,7 +72,7 @@ Key rules:
 
 * `src/main.zig` is the composition root. Do not add leaf feature logic here.
 
-* `src/core/` owns contracts, runtimes, config, sessions, and permissions. The MCP core and skills live under `src/libfx/`, as the rules below say.
+* `src/core/` owns contracts, runtimes, config, and sessions. The MCP core, skills, permissions, and fx's own hook kinds live under `src/libfx/`, as the rules below say.
 
 * `src/libfx/compactor/` owns context compaction. Outside code imports only its front door, `compactor.zig`, and the compactor imports only shared basics and model configuration; its caller hands in the model caller, the record store, and the session's projection of saved turns into chat messages. `scripts/check-compactor-boundary.sh` enforces this in CI.
 

@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* What fx does with one auto-mode action when its safety review cannot   *)
 (* reach the reviewer (src/host/permissions/auto_classifier.zig            *)
-(* Reviewer.decide, src/core/permissions/review_retry.zig, and             *)
+(* Reviewer.decide, src/libfx/permissions/review_retry.zig, and            *)
 (* src/core/tooling/tool_admission.zig promptUnavailableReview).           *)
 (*                                                                         *)
 (* A send that fails for a temporary reason (no network, a lost            *)
