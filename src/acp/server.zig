@@ -523,8 +523,8 @@ pub const ActiveSessionState = struct {
     /// fields, `fast_mode`, `ultrafast_mode` and `effort`. The request thread
     /// holds it while `session/set_config_option` changes them; a turn holds it
     /// while it picks its credential and copies them, and while it publishes a
-    /// renewed credential. Lock order: `settings_mutex`, then `catalog_mutex`,
-    /// then `session_write_mutex`.
+    /// renewed credential. It is the first lock of the session's order (see
+    /// `session_write_mutex`), and the host's `catalog_mutex` is below all of them.
     settings_mutex: std.Io.Mutex = .init,
     /// Input plus output tokens of the latest main-model completion, the
     /// context `usage_update` reports; 0 until a completion reports both.
