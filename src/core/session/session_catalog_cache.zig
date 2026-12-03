@@ -735,7 +735,10 @@ pub fn listActionableCatalog(
 ) !ActionableSessionCatalog {
     // A worker that fails stops the others.
     var stop = std.atomic.Value(bool).init(false);
-    if (external_cancel) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
+    if (external_cancel) |cancel| if (cancel.load(.acquire)) {
+        debug_trace.logf("core", "session catalog cache cancelled read=0", .{});
+        return error.Cancelled;
+    };
     const stop_requested = &stop;
     var cached = try Loaded.load(std.heap.c_allocator, store.canonical_root.sessions);
     defer cached.deinit(std.heap.c_allocator);
@@ -1189,4 +1192,42 @@ test "the caller's stop reaches the reads this pass makes" {
     try std.testing.expect(read.syncCancel());
     try std.testing.expect(internal.load(.acquire));
     _ = alloc;
+}
+
+test "the caller's stop ends a listing that is already reading a large session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/big");
+    {
+        // A large but valid legacy session.json: reading and parsing it all is
+        // what takes the time, so a stop can land while it runs.
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(alloc);
+        try doc.appendSlice(alloc, "{\"schema_version\":2,\"id\":\"big\",\"created_at_ms\":1,\"updated_at_ms\":2,\"workspace_root\":null,\"conversation_language\":\"en\",\"history\":[");
+        const entry = "{\"user\":\"u\",\"assistant\":\"a\"},";
+        while (doc.items.len < 32 * 1024 * 1024) try doc.appendSlice(alloc, entry);
+        try doc.appendSlice(alloc, "{\"user\":\"u\",\"assistant\":\"a\"}]}");
+        var file = try tmp.dir.createFile(std.testing.io, ".fx/sessions/big/session.json", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, doc.items);
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const Flip = struct {
+        fn run(flag: *std.atomic.Value(bool)) void {
+            io_mod.sleep(10 * std.time.ns_per_ms);
+            flag.store(true, .release);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Flip.run, .{&cancel});
+    defer thread.join();
+
+    // The flag is the caller's, and it is set while the read is running: the
+    // listing must end as cancelled rather than finish the file.
+    try std.testing.expectError(error.Cancelled, listActionableCatalog(store, alloc, null, &cancel));
 }
