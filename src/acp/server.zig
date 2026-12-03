@@ -89,6 +89,7 @@ const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identitie
 const mcp_access_policy = @import("../libfx/mcp/mcp.zig").access_policy;
 const workspace_binding = @import("workspace_binding.zig");
 const process_host = @import("process_host/process_host.zig");
+const session_store_paths = @import("../core/session/session_store_paths.zig");
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -794,6 +795,8 @@ pub const ServerState = struct {
 
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
+        // No hint reaches this connection's writer after this.
+        self.host.list_watchers.forget(self.host.alloc, self.connection_id);
         if (self.pending_member) |member| {
             markMemberGone(member);
             member.drop();
@@ -1505,15 +1508,26 @@ pub fn reportState(session: *ActiveSessionState, state: sh_fx.SessionState) void
 /// Reports the end of `session`'s turn as idle with the turn's stop: its stop reason, by the name
 /// `protocol` gives it, or the error that answers its prompt. A turn that never reported running,
 /// such as one whose prompt was refused before it started, reports nothing.
-fn reportTurnEnd(session: *ActiveSessionState, outcome: prompt_handler.TerminalOutcome, protocol: acp_types.PromptProtocol) void {
+/// Returns whether it reported, so the caller knows the turn ran.
+fn reportTurnEnd(session: *ActiveSessionState, outcome: prompt_handler.TerminalOutcome, protocol: acp_types.PromptProtocol) bool {
     var audience = lockAudience(session);
     defer audience.unlock();
-    if (session.reported_state == .idle) return;
+    if (session.reported_state == .idle) return false;
     const stop: sh_fx.StopInfo = switch (outcome) {
         .stop_reason => |reason| .{ .reason = protocol.stopReasonString(reason) },
         .rpc_error => |rpc_error| .{ .failure = .{ .code = rpc_error.code, .message = rpc_error.message } },
     };
     reportStateLocked(&audience, .idle, stop);
+    return true;
+}
+
+/// Tells the connections that listed `session`'s folder that its list changed. The caller has
+/// saved the change, and holds none of the session's locks (`ListWatchers.hint` writes to other
+/// connections). A session the store doesn't keep is in no list.
+pub fn hintListChanged(session: *ActiveSessionState) void {
+    if (session.v2 == null) return;
+    const host = session.host orelse return;
+    host.list_watchers.hint(host.alloc, session_store_paths.normalizeWorkspaceRoot(session.workspace_root));
 }
 
 /// Writes `session`'s reported state to a client that opens it, through `writer`, when its
@@ -6289,8 +6303,9 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             break :next null;
         };
 
-        // The turn's last update went out; its idle comes before its answer.
-        reportTurnEnd(session, outcome, .of(host.cfg.minimalKernel()));
+        // The turn's last update went out; its idle comes before its answer. Its save, and a title
+        // the turn installed, changed the session's list: the hint follows, before the answer.
+        if (reportTurnEnd(session, outcome, .of(host.cfg.minimalKernel()))) hintListChanged(session);
         publishTurnOutcome(active, ended_from, ended_msg.id, ended_group, outcome, finished);
         withdrawLeavingInputs(session, cancelled_steers, &.{});
         for (cancelled_steers) |steer| answerCancelled(host, session, steer.from, steer.request_id);
@@ -7849,7 +7864,7 @@ fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
     } else if (!host_target.is_wasm) {
         set.insert(.prompt_delivery);
     }
-    if (!host_target.is_wasm) set.insert(.session_state);
+    if (!host_target.is_wasm) set.setUnion(.initMany(&.{ .session_state, .list_changes }));
     return set;
 }
 

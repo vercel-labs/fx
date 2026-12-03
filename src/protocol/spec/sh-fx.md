@@ -356,7 +356,7 @@ These rules apply on each connection that has the session open:
 - A turn whose `session/prompt` is answered with an error ends `idle` with `stopReason` `"error"` and the JSON-RPC error as `error`, as ACP's unstable schema says. An `idle` that no turn ended, such as after `session/new` or a load, has no `stopReason`, which ACP reads as not reported.
 - When the client opens the session with `session/load` or `session/resume`, fx sends the current state after any replay and before its response, as ACP v2's resume does, so the client never holds an old one. The client doesn't reset the state when the response arrives. After `session/new`, fx sends `idle` after its response, which gives the client the session's id.
 
-A client that receives a state it doesn't know shows the session as busy until a known state arrives, as ACP v2 says.
+A client that receives a state it doesn't know shows the session as busy until a known state arrives, as ACP v2 says. libfx's WebAssembly core doesn't list `sh.fx/sessionState` and sends no state.
 
 When a turn ends, fx sends:
 
@@ -400,6 +400,8 @@ A client that lists `sh.fx/listChanges` receives `_sh.fx/session/list_changed`, 
 - A list changes when a session in the folder is saved for the first time, saves a turn, gets a new title, or is deleted. fx saves a session for the first time when its first prompt starts, as fx does today. A change of state isn't a list change, because the state notification reports it.
 - fx sends the hint after it saves the change, so a `session/list` that the client sends after the hint returns the change.
 - One hint can stand for several changes. The client reads the first page again and drops the pages after it, as the draft says.
+- A hint reports the changes this fx process saves, for its own connections. A change that another fx process saves, such as a turn in the terminal, sends no hint here.
+- libfx's WebAssembly core doesn't list `sh.fx/listChanges` and sends no hint.
 
 ```json
 {

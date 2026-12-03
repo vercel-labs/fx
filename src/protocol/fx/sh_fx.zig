@@ -50,6 +50,9 @@ pub const Extension = enum {
     /// `_sh.fx/session/state_update`, and gives the state in `session/status`
     /// and in the rows of `session/list`.
     session_state,
+    /// `sh.fx/listChanges`: after a change to the list of a folder's sessions is saved, fx
+    /// sends `_sh.fx/session/list_changed` to a client that listed that folder or every folder.
+    list_changes,
 
     pub fn capabilityName(self: Extension) []const u8 {
         return switch (self) {
@@ -68,6 +71,7 @@ pub const Extension = enum {
             .keep_turn_on_disconnect => "sh.fx/keepTurnOnDisconnect",
             .session_clients => "sh.fx/sessionClients",
             .session_state => "sh.fx/sessionState",
+            .list_changes => "sh.fx/listChanges",
         };
     }
 };
@@ -118,6 +122,7 @@ pub const method = struct {
     pub const tools_call = "_sh.fx/tools/call";
     pub const session_clients_update = "_sh.fx/session/clients_update";
     pub const session_state_update = "_sh.fx/session/state_update";
+    pub const session_list_changed = "_sh.fx/session/list_changed";
 };
 
 /// What a session is doing, as ACP v2's `StateUpdate` names it (`sh.fx/state`).
@@ -160,6 +165,14 @@ pub fn writeStateUpdateParams(w: *std.Io.Writer, session_id: []const u8, state: 
         },
     };
     try w.writeAll("}}");
+}
+
+/// Writes the params of `_sh.fx/session/list_changed`: the folder whose list changed, as
+/// `cwd`, and no rows.
+pub fn writeListChangedParams(w: *std.Io.Writer, cwd: []const u8) !void {
+    try w.writeAll("{\"cwd\":");
+    try writeJsonStr(cwd, w);
+    try w.writeByte('}');
 }
 
 test "a state update carries the turn's stop only when the turn's end makes it idle" {

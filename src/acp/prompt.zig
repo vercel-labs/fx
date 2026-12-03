@@ -1589,13 +1589,17 @@ pub fn handlePromptWithInputId(
 
     // A v2 prompt opens its turn on disk before the model is asked, so a full
     // or read-only disk fails the prompt without a model call.
+    var first_save = false;
     if (session.v2) |v2| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
+        first_save = !v2.saved();
         try v2.beginTurn();
     }
     // The turn has started: its state comes before its first update, the prompt the other clients get.
     server.reportState(session, .running);
+    // A session's first prompt saves it, which adds it to its folder's list.
+    if (first_save) server.hintListChanged(session);
     // The other clients learn of the prompt as the turn starts. A steer group passes
     // no sender: its steers are shown as they join the turn.
     if (comptime server.follow_supported) {

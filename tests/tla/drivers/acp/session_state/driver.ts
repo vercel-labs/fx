@@ -5,11 +5,10 @@
 //   bun tests/tla/drivers/acp/session_state/driver.ts                 # after zig build
 //   bun tests/tla/drivers/acp/session_state/driver.ts --model today   # fx before the rules
 //
-// --model state (the default) checks the sh.fx state and status rules, which
-// fx acp follows, without list hints, which haven't landed yet (Hints FALSE),
-// and every plan must match it. --model rules adds the hints, and --model
-// today is fx before the rules. The change that lands the hints makes rules
-// the default.
+// --model rules (the default) checks the sh.fx state, status and list hint
+// rules, which fx acp follows, and every plan must match it. --model state
+// leaves out the hints (Hints FALSE), as fx was before they landed, and
+// --model today is fx before the rules.
 //
 // A peer step runs session/list in a second fx acp on the same home, which
 // reads the session index the first process writes.
@@ -202,7 +201,7 @@ function git(...args: string[]): string {
 
 async function main() {
   if (!existsSync(binary)) throw new Error(`missing ${binary}; run zig build first or set FX_BIN`);
-  const model = argValue("--model") ?? "state";
+  const model = argValue("--model") ?? "rules";
   if (model !== "today" && model !== "state" && model !== "rules") throw new Error(`--model must be today, state or rules, not ${model}`);
   const rules = model !== "today";
   const hints = model === "rules";

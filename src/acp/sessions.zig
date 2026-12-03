@@ -1832,6 +1832,11 @@ pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *js
         });
     // No store lists as no sessions.
     const v2_store = server.sessionsStore(state.host) orelse return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
+    // Watched before the read, so a change saved after the read is hinted.
+    if (state.extensions.contains(.list_changes)) {
+        const folder = if (params.cwd) |cwd| session_store_paths.normalizeWorkspaceRoot(cwd) else null;
+        try state.host.list_watchers.watch(state.host.alloc, state.connection_id, &state.writer, folder);
+    }
     return listV2Sessions(state, alloc, msg, v2_store, params);
 }
 
