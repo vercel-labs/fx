@@ -35,7 +35,9 @@ pub const Read = union(enum) {
 pub fn value(comptime T: type, comptime v: T) Read {
     return .{ .int = switch (@typeInfo(T)) {
         .bool => @intFromBool(v),
-        .int => |int| if (int.bits > 64)
+        .int => |int| if (int.bits == 0)
+            @compileError("a value of no bits is not a read")
+        else if (int.bits > 64)
             @compileError("a value of more than 64 bits is more than one read")
         else
             @as(@Int(.unsigned, int.bits), @bitCast(v)),
@@ -71,6 +73,22 @@ pub fn encode(comptime reads: []const Read) []const u8 {
         const done = bytes[0..bytes.len].*;
         break :encoded &done;
     };
+}
+
+/// Runs `fuzz_fn` on each of `seeds` and fails when a seed has bytes left after
+/// the run. A seed written read by read (`encode`) then has more reads than
+/// the test makes, such as after a read was dropped or a seed got one too
+/// many. A test that makes more reads than a seed holds reads past its end as
+/// the least values, which no check can see from outside.
+pub fn expectSeedsReadWhole(context: anytype, comptime fuzz_fn: anytype, seeds: []const []const u8) !void {
+    for (seeds) |seed| {
+        var smith: std.testing.Smith = .{ .in = seed };
+        try fuzz_fn(context, &smith);
+        const left = smith.in.?.len;
+        if (left == 0) continue;
+        std.debug.print("a seed has {d} bytes its fuzz test never reads: \"{f}\"\n", .{ left, preview(seed) });
+        return error.TestUnexpectedResult;
+    }
 }
 
 fn slice(comptime bytes: []const u8) []const u8 {
@@ -221,4 +239,14 @@ test "a value read out of its range replays as the range's least value" {
     var smith: std.testing.Smith = .{ .in = encode(&.{ .{ .int = 9 }, ranged(i64, 5) }) };
     try std.testing.expectEqual(1, smith.valueRangeAtMost(u8, 1, 6));
     try std.testing.expectEqual(-2, smith.valueRangeAtMost(i64, -2, 4));
+}
+
+fn readsTwoValues(_: void, smith: *std.testing.Smith) !void {
+    _ = smith.valueRangeAtMost(u8, 0, 9);
+    _ = smith.value(bool);
+}
+
+test "a seed is read whole only when its fuzz test reads every byte of it" {
+    try expectSeedsReadWhole({}, readsTwoValues, &.{ "", encode(&.{ .{ .int = 3 }, value(bool, true) }) });
+    try std.testing.expectError(error.TestUnexpectedResult, expectSeedsReadWhole({}, readsTwoValues, &.{encode(&.{ .{ .int = 3 }, value(bool, true), .{ .int = 1 } })}));
 }
