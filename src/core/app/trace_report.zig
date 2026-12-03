@@ -84,11 +84,12 @@
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
 //!   report that `writeCrashReport` saved. A missing file is `none`, and a file
-//!   that cannot be read is `unreadable`. When `recorded`: `error` and `message` (from the
-//!   `fatal_error` record), `at` and `at_ms`, `fx_version` and `git_commit`
-//!   (from the header), `records` (the lines embedded), and `skipped` (the
-//!   lines that are not JSON objects). Then a `last_crash_record` per embedded
-//!   line, with the line's object as `record`.
+//!   that cannot be read is `unreadable`. When `recorded`: `error`, `message`,
+//!   and `pc_offset` when present (from the `fatal_error` record), `at` and
+//!   `at_ms`, `fx_version` and `git_commit` (from the header), `records` (the
+//!   lines embedded), and `skipped` (the lines that are not JSON objects). Then
+//!   a `last_crash_record` per embedded line, with the line's object as
+//!   `record`.
 //! - `compaction`: `retained`, `failed`, `overwritten_before`, the events the
 //!   bounded ring dropped; then a `compaction_event` per retained event:
 //!   `at`, `sequence`, `event`, `turn_id`, `step_id`, `subagent_id`, `failed`,
@@ -157,7 +158,7 @@
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
 //!   `kind` (`gateway` for every model call, whatever its provider, or
 //!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
-//!   provider the call went to, `gateway`, `codex`, `grok`, `google`, or a
+//!   provider the call went to, `gateway`, `google`, `codex`, `grok`, or a
 //!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
 //!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
 //!   (web search calls
@@ -1391,6 +1392,7 @@ fn writeLastCrash(r: *Records, contents: ?[]const u8, now_ms: i64) !void {
     try r.text("status", "recorded");
     try textField(r, "error", crash, "error");
     try maskedTextField(r, "message", crash, "message");
+    try textField(r, "pc_offset", crash, "pc_offset");
     if (known_at_ms) |ms| try r.time("at", ms);
     try textField(r, "fx_version", head, "fx_version");
     try textField(r, "git_commit", head, "git_commit");
@@ -3977,7 +3979,25 @@ test "trace last crash record reads a signal record as recorded" {
     try std.testing.expectEqualStrings("recorded", try testString(crash, "status"));
     try std.testing.expectEqualStrings("signal", try testString(crash, "error"));
     try std.testing.expectEqualStrings("Segmentation fault at address 0x1234", try testString(crash, "message"));
+    try std.testing.expect(crash.get("pc_offset") == null);
     try std.testing.expectEqual(@as(usize, 2), trace.count("last_crash_record"));
+}
+
+test "trace last crash record includes pc_offset on last_crash and last_crash_record when present" {
+    var buf: [8192]u8 = undefined;
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "index out of bounds", 0x2f4a8);
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeLastCrash(&w.records, record, crash_test_now_ms);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const crash = try trace.one("last_crash");
+    try std.testing.expectEqualStrings("recorded", try testString(crash, "status"));
+    try std.testing.expectEqualStrings("panic", try testString(crash, "error"));
+    try std.testing.expectEqualStrings("index out of bounds", try testString(crash, "message"));
+    try std.testing.expectEqualStrings("0x2f4a8", try testString(crash, "pc_offset"));
+    const shown = try testObject(try trace.nth("last_crash_record", 1), "record");
+    try std.testing.expectEqualStrings("0x2f4a8", try testString(shown, "pc_offset"));
 }
 
 test "trace last crash record masks a secret in the panic message in both places" {
@@ -5018,6 +5038,50 @@ test "trace cell piece length reaches the narrowest table column" {
     try std.testing.expect(text_utils.min_secret_cell_piece_bytes <= transcript_blocks.table_min_column_width);
 }
 
+// A table's layout (boxed grid, borderless grid, or cards) depends on the
+// screen width, so the rows are checked at every width up to 120 columns.
+test "trace masks every piece of a secret that a table wraps, in every layout and width" {
+    const alloc = std.testing.allocator;
+    const random = "K3M8Q2W7Z5V1R6T4Y9U0P8L3J5H2G7F4D1S6";
+    const token = "ghp_" ++ random;
+    const sources = [_][]const u8{
+        "| Service | Token | Region |\n|---|---|---|\n| staging-api-v1-alpha-beta | " ++ token ++ " | us-east-1-prod-az1-blue |\n",
+        "| Token | Region |\n|---|---|\n| " ++ token ++ " | us-east-1-prod-alpha-beta |\n",
+        "| Region | Token |\n|---|---|\n| us-east-1-prod-alpha-beta | " ++ token ++ " |\n",
+        "| Token |\n|---|\n| " ++ token ++ " |\n",
+        "| Rank | Sev | Service | Token | Notes |\n|---|---|---|---|---|\n| 1 | P0 | staging-api | " ++ token ++ " | rotate after the incident review |\n",
+    };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each masked row that still shows four bytes of the token, with its width.
+    var shown: std.ArrayList(u8) = .empty;
+    for (sources) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        var secrets: text_utils.SecretValues = .{};
+        try secrets.collect(arena, source);
+        try std.testing.expectEqual(@as(usize, 1), secrets.values.items.len);
+        for (3..121) |width| {
+            const out = try transcript_blocks.renderTableForTranscript(alloc, table, @intCast(width));
+            defer alloc.free(out);
+            var rows = std.mem.splitScalar(u8, try stripAnsiEscapes(arena, out), '\n');
+            while (rows.next()) |row| {
+                const trimmed = std.mem.trimEnd(u8, row, " \t\r");
+                var budget: usize = text_utils.max_piece_compare_bytes;
+                const pieces = try text_utils.maskSecretPieces(arena, trimmed, secrets.values.items, &budget);
+                const masked = try text_utils.maskSecretsCutShort(arena, pieces);
+                for (0..random.len - 3) |at| {
+                    if (std.mem.find(u8, masked, random[at..][0..4]) == null) continue;
+                    try shown.print(arena, "{d}: {s}\n", .{ width, masked });
+                    break;
+                }
+            }
+        }
+    }
+    try std.testing.expectEqualStrings("", shown.items);
+}
+
 test "trace compaction records events without file tracing" {
     const compactor = @import("../compactor/compactor.zig");
     diagnostics.resetForTest();
@@ -5978,6 +6042,10 @@ test "trace subagent records stay valid JSON lines and never show part of a plan
             "token=\"open quote and spaces " ++ text_utils.repeat("\xc3\xa9", 210),
         }) ++ @import("fuzz_corpus").subagent_task_line.*),
     });
+}
+
+test "every saved input of the subagent_task_line fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_task_line);
 }
 
 test "trace tool calls name why an MCP server refused the parameters" {
@@ -7912,6 +7980,10 @@ test "trace review and setup records stay valid JSON lines for fuzzed text" {
     });
 }
 
+test "every saved input of the trace_review_records fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_review_records);
+}
+
 test "trace log tail leaves out a line its read starts inside" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -8092,6 +8164,10 @@ test "trace records stay one valid JSON line for fuzzed text" {
             "AI_GATEWAY_API_KEY=abcdefghijklmnop exa_search \u{2028}",
         }) ++ @import("fuzz_corpus").trace_record_text.*),
     });
+}
+
+test "every saved input of the trace_record_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_record_text);
 }
 
 test "trace stays well formed with every ring full and a long transcript" {

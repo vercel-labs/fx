@@ -5,6 +5,7 @@
 //! and the request for the server's model list. Each protocol's adapter
 //! builds the body and reads the reply.
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const build_options = @import("build_options");
 const client_mod = @import("client.zig");
 const chat_codec = @import("chat_completions_protocol.zig");
@@ -234,7 +235,7 @@ fn post(
 ) !streams.Result {
     const url = try definition.request_url(alloc);
     defer alloc.free(url);
-    const authorization = if (token) |value| try alloc.print("Bearer {s}", .{value}) else null;
+    const authorization = if (token) |value| try secret.allocPrint(alloc, "Bearer {s}", .{value}) else null;
     defer if (authorization) |value| secret.zeroAndFree(alloc, value);
     var uri = try std.Uri.parse(url);
     uri.scheme = if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) "https" else if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) "http" else return error.UnsupportedUriScheme;
@@ -498,7 +499,7 @@ pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsR
     };
     var ids: std.ArrayList([]u8) = .empty;
     errdefer freeIds(alloc, &ids);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: collections.StringArrayMap(void) = .empty;
     defer seen.deinit(alloc);
     for (list.items) |entry| {
         if (entry != .object) continue;

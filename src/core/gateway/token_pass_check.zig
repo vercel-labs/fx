@@ -391,7 +391,7 @@ test "token pass check: a credential is named without its secret, and saved only
 
 fn testOidcToken(buf: []u8, claims: []const u8) []const u8 {
     const header = "eyJhbGciOiJSUzI1NiJ9";
-    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const encoder = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null);
     const payload_len = encoder.calcSize(claims.len);
     @memcpy(buf[0..header.len], header);
     buf[header.len] = '.';

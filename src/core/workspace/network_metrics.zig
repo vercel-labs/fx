@@ -546,6 +546,10 @@ test "fuzzed gateway error messages stay one bounded line of UTF-8" {
     });
 }
 
+test "every saved input of the network_error_message fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").network_error_message);
+}
+
 const TextField = struct {
     set: *const fn (*NetworkCall, []const u8) void,
     get: *const fn (*const NetworkCall) []const u8,
@@ -629,6 +633,10 @@ test "fuzzed network call text stays a bounded prefix that keeps UTF-8 whole" {
             "\x80\x80\xff\xc3",
         }) ++ @import("fuzz_corpus").network_call_text.*),
     });
+}
+
+test "every saved input of the network_call_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").network_call_text);
 }
 
 /// Records one call whose `subagent_id` and `step_id` name it in tests.

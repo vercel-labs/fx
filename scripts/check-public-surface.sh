@@ -2,18 +2,31 @@
 
 set -euo pipefail
 
+# Bytes, not characters: in a UTF-8 locale the greps skip or split a line
+# with a byte that is not valid UTF-8, so a binary file could hide a match.
+export LC_ALL=C
+
+# report prints a finding with its control bytes and the bytes that are not
+# UTF-8 written as \xNN, so a path or a line from the repository cannot drive
+# the terminal. It is sourced by this script's own folder, which the tests run
+# from outside of.
+# shellcheck source=scripts/zig-imports.sh
+source "$(dirname "${BASH_SOURCE[0]}")/zig-imports.sh"
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
 # -a reads binary files, such as saved fuzz inputs, as text, so the
 # allowed paths in them are filtered like any other line. -o prints each
 # match on a line of its own, after its file and line number, so an allowed
-# path cannot hide a personal one on the same line.
+# path cannot hide a personal one on the same line. The leading / is
+# optional because the match before takes it: in /Users/example/Users/alice/
+# the second path is matched as Users/alice/, which no allowed path is.
 personal_paths="$({
-  git grep -a -n -o -E '/Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
+  git grep -a -n -o -E '/?Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
 } | grep -a -Ev ':/Users/(example|tester|private|me|<you>)/$' || true)"
 if [[ -n "$personal_paths" ]]; then
-  printf 'Tracked personal paths found:\n%s\n' "$personal_paths" >&2
+  printf 'Tracked personal paths found:\n%s\n' "$personal_paths" | report
   exit 1
 fi
 
@@ -21,19 +34,19 @@ real_team_ids="$({
   git grep -a -n -o -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
 } | grep -a -Ev ':team_0{24}$' || true)"
 if [[ -n "$real_team_ids" ]]; then
-  printf 'Tracked real-looking team identifiers found:\n%s\n' "$real_team_ids" >&2
+  printf 'Tracked real-looking team identifiers found:\n%s\n' "$real_team_ids" | report
   exit 1
 fi
 
 internal_slugs="$(git grep -n -E 'vercel-internal-[a-z0-9-]+' -- . ':(exclude)scripts/check-public-surface.sh' || true)"
 if [[ -n "$internal_slugs" ]]; then
-  printf 'Tracked internal team slugs found:\n%s\n' "$internal_slugs" >&2
+  printf 'Tracked internal team slugs found:\n%s\n' "$internal_slugs" | report
   exit 1
 fi
 
 personal_project_slugs="$(git grep -n -E '[a-z]+-[0-9]+s-projects' -- . ':(exclude)scripts/check-public-surface.sh' || true)"
 if [[ -n "$personal_project_slugs" ]]; then
-  printf 'Tracked personal project slugs found:\n%s\n' "$personal_project_slugs" >&2
+  printf 'Tracked personal project slugs found:\n%s\n' "$personal_project_slugs" | report
   exit 1
 fi
 
@@ -41,7 +54,7 @@ capture='tests/e2e/fixtures/fx-render-bug-20260510-075848.tar.gz'
 archive_listing="$(tar -tzvf "$capture")"
 unexpected_owners="$(grep -Ev '[[:space:]]root([/]|[[:space:]]+)root[[:space:]]' <<<"$archive_listing" || true)"
 if [[ -n "$unexpected_owners" ]]; then
-  printf 'Render fixture archive metadata contains a non-root owner:\n%s\n' "$unexpected_owners" >&2
+  printf 'Render fixture archive metadata contains a non-root owner:\n%s\n' "$unexpected_owners" | report
   exit 1
 fi
 if grep -Eq '/\._' <<<"$archive_listing"; then
@@ -50,17 +63,23 @@ if grep -Eq '/\._' <<<"$archive_listing"; then
 fi
 
 extract_dir="$(mktemp -d)"
-trap 'rm -rf "$extract_dir"' EXIT
+# This trap replaces the one zig-imports.sh set, so it removes that folder too.
+trap 'rm -rf "$extract_dir" "$zig_imports_dir"' EXIT
 tar -xzf "$capture" -C "$extract_dir"
 
 # As above, one match per line. The filter needs -a too: without it, GNU grep
 # drops a line it reads as binary and only warns about it on stderr, so a
-# match from a binary file in the archive would pass.
+# match from a binary file in the archive would pass. Each match is named by
+# its path inside the archive.
 archive_matches="$({
-  grep -R -a -n -o -E '/Users/[^/[:space:]]+/|team_[A-Za-z0-9]{24}' "$extract_dir" || true
+  grep -R -a -n -o -E '/?Users/[^/[:space:]]+/|team_[A-Za-z0-9]{24}' "$extract_dir" || true
 } | grep -a -Ev ':(/Users/(guest|example|tester|private|me)/|team_0{24})$' || true)"
+# The prefix has its own variable: Bash 3.2, which macOS ships as /bin/bash,
+# ends the pattern at a "/" even inside quotes in ${var//"$dir/"/}.
+extract_prefix="$extract_dir/"
+archive_matches="${archive_matches//"$extract_prefix"/}"
 if [[ -n "$archive_matches" ]]; then
-  printf 'Render fixture contains personal or internal data:\n%s\n' "$archive_matches" >&2
+  printf 'Render fixture contains personal or internal data:\n%s\n' "$archive_matches" | report
   exit 1
 fi
 

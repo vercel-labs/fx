@@ -28,11 +28,6 @@ const Bell = @import("bell.zig").Bell;
 
 /// Every `Process` between `init` and `deinit`, and whether the program
 /// is exiting.
-/// The longest a test waits for the fake helper to say something.
-const test_wait_ms = 5_000;
-/// The longest a test waits where the helper has a deadline of its own.
-const long_wait_ms = 10_000;
-
 const everyone = struct {
     var mutex: std.Io.Mutex = .init;
     var list: std.DoublyLinkedList = .{};
@@ -238,6 +233,9 @@ const tail_lines = 3;
 /// reader to reach the end of the pipe. A child that keeps the pipe open
 /// delays the exit by this much and no more.
 const stderr_drain_ms = 250;
+
+/// How long one drain poll of a helper's stderr waits.
+const stderr_poll_ms = 1;
 
 fn exitOf(status: u32) ?Exit {
     if (std.c.W.IFEXITED(status)) return .{ .code = std.c.W.EXITSTATUS(status) };
@@ -780,7 +778,7 @@ pub const Process = struct {
         while (p.stderr_done.load(.acquire) < generation and
             std.Io.Clock.awake.now(p.io).toMilliseconds() < deadline)
         {
-            try p.io.sleep(.fromMilliseconds(1), .awake);
+            try p.io.sleep(.fromMilliseconds(stderr_poll_ms), .awake);
         }
     }
 
@@ -788,7 +786,7 @@ pub const Process = struct {
         p.tail_lock.lockUncancelable(p.io);
         defer p.tail_lock.unlock(p.io);
         const slot = p.tail_next;
-        p.tail_len[slot] = @intCast(maskedPrefix(&p.tail[slot], std.mem.trimEnd(u8, line, " \t\r")).len);
+        p.tail_len[slot] = @intCast(maskedPrefix(&p.tail[slot], std.mem.trimEnd(u8, line, &std.ascii.whitespace)).len);
         p.tail_next = (slot + 1) % tail_lines;
         p.tail_count = @min(p.tail_count + 1, tail_lines);
     }
@@ -836,6 +834,16 @@ pub const Process = struct {
 
 const testing = std.testing;
 
+/// The longest a test waits for the fake helper to say something.
+const test_wait_ms = 5_000;
+/// The longest a test waits where the helper has a deadline of its own.
+const long_wait_ms = 10_000;
+/// The wait where the test expects a timeout, or polls for a state it expects
+/// at once, so a failure shows up quickly.
+const short_wait_ms = 20;
+/// The wait that gives the helper time to reach its next state.
+const reached_wait_ms = 50;
+
 const test_config: core.Config = .{ .max_attempts = 2, .grace_ms = 100, .term_ms = 100, .backoff_ms = 20, .backoff_cap_ms = 40 };
 
 fn shell(script: []const u8) [3][]const u8 {
@@ -863,6 +871,25 @@ fn expectStderr(p: *Process, line: []const u8) !void {
         else => {},
     };
     return error.TestUnexpectedResult;
+}
+
+/// The pid a test's child reported on stderr, when it names one process. Zero and negative numbers name groups, and 1 is
+/// the system's first process, so the test refuses them before it signals anything. `testing_pid.check`, in
+/// `src/core/shared/`, holds the same rule for the core tests; this folder imports only `std` and its own files.
+fn reportedChildPid(text: []const u8) !std.posix.pid_t {
+    const pid = try std.fmt.parseInt(std.posix.pid_t, text, 10);
+    if (pid <= 1) return error.TestUnexpectedResult;
+    return pid;
+}
+
+test "a reported child pid counts only above 1" {
+    try testing.expectEqual(@as(std.posix.pid_t, 2), try reportedChildPid("2"));
+    const max: std.posix.pid_t = std.math.maxInt(std.posix.pid_t);
+    try testing.expectEqual(max, try reportedChildPid(std.fmt.comptimePrint("{d}", .{max})));
+    const min = std.fmt.comptimePrint("{d}", .{std.math.minInt(std.posix.pid_t)});
+    for ([_][]const u8{ "1", "0", "-1", min }) |text| {
+        try testing.expectError(error.TestUnexpectedResult, reportedChildPid(text));
+    }
 }
 
 test "messages arrive, and a stop that closes stdin ends the server" {
@@ -1070,7 +1097,7 @@ test "a server that closes its stdin is a broken connection once a write fails" 
     // Writes before the shell closes stdin still land in the pipe.
     for (0..250) |_| {
         try p.send(.notification, "{}");
-        switch (try p.next(20)) {
+        switch (try p.next(short_wait_ms)) {
             .changed => |c| if (c.state == .killing) return,
             else => {},
         }
@@ -1085,7 +1112,7 @@ test "a write failure from an earlier process is ignored" {
     defer p.deinit();
     try p.start();
     try p.post(.{ .write_failed = p.conn.generation -% 1 });
-    try testing.expect(try p.next(50) == .timeout);
+    try testing.expect(try p.next(reached_wait_ms) == .timeout);
     try testing.expectEqual(core.State.running, p.conn.state);
     try p.post(.{ .write_failed = p.conn.generation });
     try expectState(&p, .killing);
@@ -1148,7 +1175,7 @@ const SlowSink = struct {
 
     fn line(context: *anyopaque, bytes: []const u8) void {
         const s: *SlowSink = @ptrCast(@alignCast(context));
-        testing.io.sleep(.fromMilliseconds(40), .awake) catch {};
+        testing.io.sleep(.fromMilliseconds(settle_ms), .awake) catch {};
         s.mutex.lockUncancelable(testing.io);
         defer s.mutex.unlock(testing.io);
         s.len = @min(bytes.len, s.seen.len);
@@ -1181,6 +1208,19 @@ test "a server's last stderr lines reach the sink and the tail before its exit d
     try testing.expectEqualStrings("trace-me", p.stderrTail(&tail));
 }
 
+test "a server's stderr tail drops the whitespace at each line's end, VT and FF too" {
+    // Each kept line goes through `maskedPrefix`, which shows a control byte as '?', so an untrimmed VT or FF showed as
+    // "vt?" before the joiner.
+    const argv = shell("printf 'vt\\013\\nff\\014\\ntab \\t\\r\\n' >&2; exit 3");
+    var p: Process = undefined;
+    p.init(testing.io, testing.allocator, .{ .argv = &argv, .config = test_config, .poll_ms = 5, .max_line = 64 });
+    defer p.deinit();
+    try p.start();
+    try expectState(&p, .backoff);
+    var tail: [tail_max]u8 = undefined;
+    try testing.expectEqualStrings("vt / ff / tab", p.stderrTail(&tail));
+}
+
 test "a child that keeps stderr open delays a server's exit by at most stderr_drain_ms" {
     // The background sleep inherits stderr, so the pipe outlives the server.
     const argv = shell("sleep 30 & echo $! >&2; exit 3");
@@ -1188,8 +1228,7 @@ test "a child that keeps stderr open delays a server's exit by at most stderr_dr
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
-    if (child <= 0) return error.TestUnexpectedResult;
+    const child = try reportedChildPid((try p.next(test_wait_ms)).stderr);
     defer std.posix.kill(child, .KILL) catch {};
     const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     try expectState(&p, .backoff);
@@ -1204,8 +1243,7 @@ test "a stop signals the server's whole process group, so its children stop too"
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
-    if (child <= 0) return error.TestUnexpectedResult;
+    const child = try reportedChildPid((try p.next(test_wait_ms)).stderr);
     var child_alive = true;
     defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     try p.stop();
@@ -1219,7 +1257,7 @@ test "a stop signals the server's whole process group, so its children stop too"
             },
             else => return err,
         };
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
+        try testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake);
     }
     return error.ChildStillRunning;
 }
@@ -1290,10 +1328,9 @@ test "deinit kills the server's whole process group, so its children stop too" {
     var deinited = false;
     defer if (!deinited) p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
+    const child = try reportedChildPid((try p.next(test_wait_ms)).stderr);
     p.deinit();
     deinited = true;
-    if (child <= 0) return error.TestUnexpectedResult;
     var child_alive = true;
     defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     for (0..100) |_| {
@@ -1304,7 +1341,7 @@ test "deinit kills the server's whole process group, so its children stop too" {
             },
             else => return err,
         };
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
+        try testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake);
     }
     return error.ChildStillRunning;
 }
@@ -1324,11 +1361,22 @@ fn stubbornGroup() !std.process.Child {
     return child;
 }
 
+/// The cap on a wait for a process group that the helper kills.
+const gone_wait_ms = 1_000;
+/// The cap on a wait for a helper that the test starts a round of kills for.
+const reap_wait_ms = 6_000;
+/// The wait for a helper that a test already saw disappear.
+const confirmed_gone_wait_ms = 100;
+/// The wait between polls of a helper's state.
+const poll_step_ms = 10;
+/// The pause that lets a helper reach the state a test just asked for.
+const settle_ms = 40;
+
 /// Whether child `pid` has ended within `ms`, reaping it if so.
 fn endsWithin(pid: std.posix.pid_t, ms: u32) bool {
-    for (0..ms / 10) |_| {
+    for (0..ms / poll_step_ms) |_| {
         if (std.c.waitpid(pid, null, std.c.W.NOHANG) == pid) return true;
-        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+        testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake) catch {};
     }
     return false;
 }
@@ -1341,12 +1389,12 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     // A group the test already reaped is not signalled again: its id may be reused.
     var listed_reaped = false;
     var gone_reaped = false;
-    defer if (!gone_reaped and !endsWithin(gone.id.?, 10)) {
+    defer if (!gone_reaped and !endsWithin(gone.id.?, poll_step_ms)) {
         std.posix.kill(-gone.id.?, .KILL) catch {};
         var system: SystemWaiter = .{};
         reapKilled(gone.id.?, &system);
     };
-    defer if (!listed_reaped and !endsWithin(listed.id.?, 10)) {
+    defer if (!listed_reaped and !endsWithin(listed.id.?, poll_step_ms)) {
         std.posix.kill(-listed.id.?, .KILL) catch {};
         var system: SystemWaiter = .{};
         reapKilled(listed.id.?, &system);
@@ -1357,12 +1405,12 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     try testing.expectEqual(@as(isize, @intCast(told.len)), std.c.write(reaper.stdin.?.handle, told.ptr, told.len));
     reaper.stdin.?.close(testing.io);
     const closed = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    try testing.expect(endsWithin(reaper.id.?, 6_000));
+    try testing.expect(endsWithin(reaper.id.?, reap_wait_ms));
     const waited = std.Io.Clock.awake.now(testing.io).toMilliseconds() - closed;
     try testing.expect(waited >= 1_900);
-    listed_reaped = endsWithin(listed.id.?, 1_000);
+    listed_reaped = endsWithin(listed.id.?, gone_wait_ms);
     try testing.expect(listed_reaped);
-    gone_reaped = endsWithin(gone.id.?, 100);
+    gone_reaped = endsWithin(gone.id.?, confirmed_gone_wait_ms);
     try testing.expect(!gone_reaped);
 }
 
@@ -1437,7 +1485,7 @@ test "a timed wait starts no task, so it works where none can run" {
     var p: Process = undefined;
     p.init(threaded.io(), testing.allocator, .{ .argv = &.{"/bin/true"}, .config = test_config });
     defer p.deinit();
-    try testing.expect((try p.next(20)) == .timeout);
+    try testing.expect((try p.next(short_wait_ms)) == .timeout);
 }
 
 test "a server wait that a signal interrupted asks again" {

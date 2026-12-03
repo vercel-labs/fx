@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const builtin = @import("builtin");
@@ -25,7 +26,8 @@ const json_depth = @import("../core/shared/json_depth.zig");
 const host_stream_provider = @import("host_stream_provider.zig");
 const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const url_authority = @import("../core/shared/url_authority.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
+const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 const host_transport_testing = @import("host_transport_testing.zig");
 
@@ -384,7 +386,7 @@ pub fn fetchUsageGetThroughHost(
     cancel_flag: *std.atomic.Value(bool),
     cooperative_pulse: ?agent_stream_provider.CooperativePulse,
 ) !GetResult {
-    const authorization = try alloc.print("Bearer {s}", .{bearer});
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{bearer});
     defer secret.zeroAndFree(alloc, authorization);
     var headers_buf: [5]std.http.Header = undefined;
     headers_buf[0] = .{ .name = "authorization", .value = authorization };
@@ -464,7 +466,7 @@ const UsageGetOperation = struct {
 
     fn run(self: *@This()) !GetResult {
         const uri = try std.Uri.parse(self.url);
-        const auth_header = try self.alloc.print("Bearer {s}", .{self.bearer});
+        const auth_header = try secret.allocPrint(self.alloc, "Bearer {s}", .{self.bearer});
         defer secret.zeroAndFree(self.alloc, auth_header);
         var extra_headers_buf: [4]std.http.Header = undefined;
         var opened = try openRequestOnJob(.GET, uri, .{
@@ -501,7 +503,9 @@ const UsageGetOperation = struct {
 };
 
 pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
-    var client = net_proxy.newClient(alloc);
+    // The client's connection holds the Authorization head, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var client = net_proxy.newClient(wiping.allocator());
     defer client.deinit();
     return fetchGatewayGet(alloc, api_key, path, &client);
 }
@@ -519,7 +523,7 @@ fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const
     var headers: std.http.Client.Request.Headers = .{};
     headers.user_agent = .{ .override = user_agent };
     if (api_key) |key| {
-        auth_header = try alloc.print("Bearer {s}", .{key});
+        auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{key});
         headers.authorization = .{ .override = auth_header.? };
     }
 
@@ -653,7 +657,7 @@ fn fetchGatewayJsonAtUrlCore(
     var headers: std.http.Client.Request.Headers = .{};
     headers.user_agent = .{ .override = user_agent };
     if (api_key) |key| {
-        auth_header = try alloc.print("Bearer {s}", .{key});
+        auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{key});
         headers.authorization = .{ .override = auth_header.? };
     }
     var extra_headers_buf: [1]std.http.Header = undefined;
@@ -896,6 +900,10 @@ test "gateway JSON body decode stays bounded and round-trips gzip on fuzzed byte
     });
 }
 
+test "every saved input of the gateway_json_decode fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_json_decode);
+}
+
 fn failedGatewayJsonStatus(status: std.http.Status) ?std.http.Status {
     return if (status == .ok) null else status;
 }
@@ -908,14 +916,15 @@ test "gateway JSON transport preserves non-success HTTP status" {
 }
 
 pub fn gatewayBaseUrl() []const u8 {
-    const override = io_mod.getenv("FX_GATEWAY_BASE_URL") orelse return default_gateway_base_url;
-    // The base URL carries the bearer token; only a loopback HTTP override is
-    // trusted for local testing.
-    if (!isLoopbackHttpUrl(override)) {
-        debug_trace.logf("stream", "ignoring FX_GATEWAY_BASE_URL: not loopback http", .{});
-        return default_gateway_base_url;
-    }
-    return override;
+    // A refused value falls back to the default gateway; startup names it.
+    return switch (gateway_base_url.decide(io_mod.getenv(gateway_base_url.env_name))) {
+        .accepted => |url| url,
+        .unset => default_gateway_base_url,
+        .refused => |refusal| {
+            debug_trace.logf("stream", "ignoring FX_GATEWAY_BASE_URL: {s}", .{@tagName(refusal)});
+            return default_gateway_base_url;
+        },
+    };
 }
 
 pub fn generationBaseUrl() []const u8 {
@@ -939,10 +948,12 @@ pub fn postGatewayCompletion(
     var attempt: usize = 0;
     while (attempt < retry_count) : (attempt += 1) {
         debug_trace.logf("stream", "open attempt={d}/{d} url={s} payload_bytes={d}", .{ attempt + 1, retry_count, request_url, payload.len });
-        var client = net_proxy.newClient(alloc);
+        // The client's connection holds the Authorization head, so its blocks go back wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        var client = net_proxy.newClient(wiping.allocator());
         defer client.deinit();
 
-        const auth_header = try alloc.print("Bearer {s}", .{api_key});
+        const auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{api_key});
         defer secret.zeroAndFree(alloc, auth_header);
 
         const extra_headers = [_]std.http.Header{
@@ -1089,13 +1100,13 @@ fn traceReusedConnectionFailure(
 ) void {
     const socket_err = if (evidence.socket_error) |cause| @errorName(cause) else "none";
     switch (evidence.stage) {
-        .send => debug_trace.eventf("gateway", event, trace_ctx, "attempt={d} stage=send err={s} socket_err={s} idle_closed={d}", .{
+        .send => debug_trace.eventfDynamic("gateway", event, trace_ctx, "attempt={d} stage=send err={s} socket_err={s} idle_closed={d}", .{
             attempt + 1,
             @errorName(evidence.transport_error),
             socket_err,
             idle_closed,
         }),
-        .head => debug_trace.eventf("gateway", event, trace_ctx, "attempt={d} stage=head err={s} socket_err={s} received_bytes={d} elapsed_ms={d} idle_closed={d}", .{
+        .head => debug_trace.eventfDynamic("gateway", event, trace_ctx, "attempt={d} stage=head err={s} socket_err={s} received_bytes={d} elapsed_ms={d} idle_closed={d}", .{
             attempt + 1,
             @errorName(evidence.transport_error),
             socket_err,
@@ -1731,7 +1742,18 @@ const RequestGoneWatch = select_watch.Watch(RequestGone);
 /// (`gateway_step.zig`), freed when the attempt returns, which can come
 /// while the job still waits for a lookup. Tests use the testing allocator,
 /// so its leak check covers every job.
-const own_client_gpa = if (builtin.is_test) std.testing.allocator else std.heap.c_allocator;
+/// Every block of an own client, and of the job that opens it, is wiped before
+/// it goes back to the child, because a request head holds its secrets.
+var own_client_wiping: secret.Wiping = .init(if (builtin.is_test) std.testing.allocator else std.heap.c_allocator);
+const own_client_gpa = own_client_wiping.allocator();
+
+/// Tests only: swaps the child that own clients free through, and returns the
+/// one it had, so a test restores it with `defer`.
+fn swapOwnClientChildForTest(child: std.mem.Allocator) std.mem.Allocator {
+    const previous = own_client_wiping.child;
+    own_client_wiping.child = child;
+    return previous;
+}
 
 /// Open jobs on clients of their own that are still running. A request may
 /// have walked away from one that waits for a lookup.
@@ -2221,7 +2243,7 @@ fn streamGatewayCompletionCoreWithOptions(
         .user_agent = .{ .override = user_agent },
     };
     if (request.api_key) |api_key| {
-        auth_header = try alloc.print("Bearer {s}", .{api_key});
+        auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{api_key});
         request_headers.authorization = .{ .override = auth_header.? };
     }
 
@@ -2756,13 +2778,28 @@ const BoundedCancel = union(enum) {
     }
 };
 
-fn runBoundedCancelable(
-    comptime Result: type,
+const ErasedBoundedEvent = union(enum) {
+    request: anyerror!void,
+    watch: anyerror!select_watch.Outcome,
+};
+
+const ErasedBoundedRunner = struct {
+    ctx: *anyopaque,
+    run_fn: *const fn (*anyopaque) anyerror!void,
+
+    fn run(self: ErasedBoundedRunner) anyerror!void {
+        return self.run_fn(self.ctx);
+    }
+};
+
+noinline fn runBoundedCancelableErased(
     alloc: std.mem.Allocator,
     cancel: BoundedCancel,
     deadline: std.Io.Clock.Timestamp,
-    operation: anytype,
-) !Result {
+    ctx: *anyopaque,
+    run_fn: *const fn (*anyopaque) anyerror!void,
+    deinit_fn: *const fn (*anyopaque, std.mem.Allocator) void,
+) !void {
     input_loop_guard.noteNetworkRequest("bounded_http");
     if (cancel.ends()) {
         debug_trace.logf("stream", "bounded termination cause=cancellation phase=admission", .{});
@@ -2777,23 +2814,19 @@ fn runBoundedCancelable(
         return error.Timeout;
     }
 
-    const Event = union(enum) {
-        request: anyerror!Result,
-        watch: anyerror!select_watch.Outcome,
-    };
-    const Operation = @TypeOf(operation);
-    const Runner = struct {
-        fn run(value: Operation) anyerror!Result {
-            return value.run();
-        }
-    };
     const Cleanup = struct {
-        fn drain(result_alloc: std.mem.Allocator, select: *std.Io.Select(Event), watch: *BoundedRequestWatch) void {
+        fn drain(
+            result_alloc: std.mem.Allocator,
+            select: *std.Io.Select(ErasedBoundedEvent),
+            watch: *BoundedRequestWatch,
+            state_ctx: *anyopaque,
+            state_deinit: *const fn (*anyopaque, std.mem.Allocator) void,
+        ) void {
             watch.stop(select.io);
             while (select.cancel()) |item| switch (item) {
                 .request => |request_result| {
-                    var late_result = request_result catch continue;
-                    late_result.deinit(result_alloc);
+                    request_result catch continue;
+                    state_deinit(state_ctx, result_alloc);
                 },
                 .watch => {},
             };
@@ -2801,18 +2834,18 @@ fn runBoundedCancelable(
     };
 
     var watch: BoundedRequestWatch = .{};
-    var select_buffer: [2]Event = undefined;
-    var select: std.Io.Select(Event) = .init(zio, &select_buffer);
+    var select_buffer: [2]ErasedBoundedEvent = undefined;
+    var select: std.Io.Select(ErasedBoundedEvent) = .init(zio, &select_buffer);
     select.concurrent(.watch, BoundedRequestWatch.run, .{ &watch, select.io, RequestCondition{ .cancel = cancel, .deadline = deadline } }) catch |err| {
         return err;
     };
-    select.concurrent(.request, Runner.run, .{operation}) catch |err| {
+    select.concurrent(.request, ErasedBoundedRunner.run, .{ErasedBoundedRunner{ .ctx = ctx, .run_fn = run_fn }}) catch |err| {
         watch.finish(&select);
         return err;
     };
 
     const event = select.await() catch |err| {
-        Cleanup.drain(alloc, &select, &watch);
+        Cleanup.drain(alloc, &select, &watch, ctx, deinit_fn);
         return err;
     };
     switch (event) {
@@ -2820,14 +2853,14 @@ fn runBoundedCancelable(
             watch.finish(&select);
             if (cancel.ended()) {
                 debug_trace.logf("stream", "bounded termination cause=cancellation phase=request_result", .{});
-                var owned_result = request_result catch return error.Cancelled;
-                owned_result.deinit(alloc);
+                request_result catch return error.Cancelled;
+                deinit_fn(ctx, alloc);
                 return error.Cancelled;
             }
             return request_result;
         },
         .watch => |watch_result| {
-            Cleanup.drain(alloc, &select, &watch);
+            Cleanup.drain(alloc, &select, &watch, ctx, deinit_fn);
             const outcome = try watch_result;
             if (outcome == .cancelled) {
                 debug_trace.logf("stream", "bounded termination cause=cancellation phase=control", .{});
@@ -2841,6 +2874,33 @@ fn runBoundedCancelable(
             return error.Timeout;
         },
     }
+}
+
+fn runBoundedCancelable(
+    comptime Result: type,
+    alloc: std.mem.Allocator,
+    cancel: BoundedCancel,
+    deadline: std.Io.Clock.Timestamp,
+    operation: anytype,
+) !Result {
+    const Operation = @TypeOf(operation);
+    const State = struct {
+        op: Operation,
+        result: Result = undefined,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = try self.op.run();
+        }
+
+        fn deinitResult(raw: *anyopaque, result_alloc: std.mem.Allocator) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result.deinit(result_alloc);
+        }
+    };
+    var state: State = .{ .op = operation };
+    try runBoundedCancelableErased(alloc, cancel, deadline, @ptrCast(&state), State.run, State.deinitResult);
+    return state.result;
 }
 
 /// Ends a bounded request's watch when its cancel flag is set or its deadline
@@ -3738,22 +3798,10 @@ fn selectE2eGatewayUrl(override_url: ?[]const u8, default_url: []const u8) ![]co
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
-    if (url_authority.bracketedAuthorityIsBad(url)) return false;
-    const uri = std.Uri.parse(url) catch return false;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
-        uri.user != null or
-        uri.password != null or
-        uri.port == null)
-    {
-        return false;
-    }
-
-    const host_component = uri.host orelse return false;
-    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = host_component.toRaw(&host_buf) catch return false;
-    return std.mem.eql(u8, host, "127.0.0.1") or
-        std.ascii.eqlIgnoreCase(host, "localhost") or
-        std.mem.eql(u8, host, "[::1]");
+    return switch (gateway_base_url.decide(url)) {
+        .accepted => true,
+        .unset, .refused => false,
+    };
 }
 
 const HeaderMatch = struct {
@@ -4055,7 +4103,7 @@ const GatewayReplayBuilder = struct {
                 .reasoning => {
                     if (!part.ended and part.metadata != null) return error.InvalidProviderState;
                     try out.writer.writeAll("{\"type\":\"reasoning\",\"text\":");
-                    try std.json.Stringify.value(part.text.items, .{}, &out.writer);
+                    try text_utils.writeJsonCompact(part.text.items, &out.writer);
                 },
                 .text => {
                     if (part.offset > content.len or part.length > content.len - part.offset) return error.InvalidProviderState;
@@ -4063,11 +4111,11 @@ const GatewayReplayBuilder = struct {
                 },
                 .tool_call => {
                     try out.writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":");
-                    try std.json.Stringify.value(canonical_call.?.id, .{}, &out.writer);
+                    try text_utils.writeJsonCompact(canonical_call.?.id, &out.writer);
                 },
                 .custom => {
                     try out.writer.writeAll("{\"type\":\"custom\",\"kind\":");
-                    try std.json.Stringify.value(part.id, .{}, &out.writer);
+                    try text_utils.writeJsonCompact(part.id, &out.writer);
                 },
             }
             if (metadata) |value| {
@@ -4206,7 +4254,7 @@ const SseCallIds = struct {
     streams: std.ArrayList(Stream) = .empty,
     /// The id each call's events named, by the other id fx gave the call.
     /// Keys are owned by `reply` or by a stream's source; values are owned.
-    renamed: std.StringHashMapUnmanaged([]u8) = .empty,
+    renamed: collections.StringArrayMap([]u8) = .empty,
 
     fn init(alloc: std.mem.Allocator, conversation: tool_call_ids.Conversation) !SseCallIds {
         return .{ .reply = try tool_call_ids.ReplyIds.init(alloc, conversation) };
@@ -4242,7 +4290,7 @@ const SseCallIds = struct {
         const entry = try self.renamed.getOrPut(alloc, id);
         if (entry.found_existing) return;
         entry.value_ptr.* = alloc.dupe(u8, source) catch |err| {
-            self.renamed.removeByPtr(entry.key_ptr);
+            self.renamed.swapRemoveAt(entry.index);
             return err;
         };
     }
@@ -4573,7 +4621,7 @@ fn appendSupportedFinalInput(
         .object, .array => {
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
-            std.json.Stringify.value(input, .{}, &out.writer) catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(input, &out.writer) catch return error.OutOfMemory;
             try destination.appendSlice(alloc, out.written());
             return .{ .integrity = .valid };
         },
@@ -4592,7 +4640,7 @@ fn appendSupportedFinalInput(
 fn stringifyJsonValueOwned(alloc: std.mem.Allocator, value: std.json.Value) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
@@ -5609,7 +5657,7 @@ fn consumeSseStreamTraced(
 
         if (std.mem.eql(u8, event_type, "response-metadata")) {
             if (root.object.get("modelId")) |model_val| {
-                if (model_val == .string and model_val.string.len > 0 and model_val.string.len <= 128) {
+                if (model_val == .string and model_val.string.len > 0 and model_val.string.len <= durable_model.max_bytes) {
                     if (resolved_model) |existing| {
                         if (!std.mem.eql(u8, existing, model_val.string)) {
                             generation_metadata_invalid = true;
@@ -6183,6 +6231,30 @@ test "consumeSseStream captures generation identity metadata" {
         completion.generation_id.?,
     );
     try std.testing.expect(!completion.generation_metadata_invalid);
+}
+
+test "consumeSseStream accepts response-metadata model IDs up to durable_model.max_bytes" {
+    const alloc = std.testing.allocator;
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const lengths = [_]usize{ 300, durable_model.max_bytes, durable_model.max_bytes + 1 };
+    for (lengths) |model_len| {
+        const model_id = try alloc.alloc(u8, model_len);
+        defer alloc.free(model_id);
+        @memset(model_id, 'm');
+        const payload = try alloc.print(
+            "data: {{\"type\":\"response-metadata\",\"modelId\":\"{s}\"}}\n\n" ++
+                "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}}}}\n\n",
+            .{model_id},
+        );
+        defer alloc.free(payload);
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqual(model_len > durable_model.max_bytes, completion.generation_metadata_invalid);
+    }
 }
 
 test "consumeSseStream captures the resolved routing provider" {
@@ -7377,7 +7449,7 @@ test "Gateway replay preserves restarted reasoning and text segments" {
     const Fixture = struct {
         fn event(writer: *std.Io.Writer, value: anytype) !void {
             try writer.writeAll("data: ");
-            try std.json.Stringify.value(value, .{}, writer);
+            try text_utils.writeJsonCompact(value, writer);
             try writer.writeAll("\n\n");
         }
 
@@ -8061,7 +8133,7 @@ test "consumeSseStream preserves valid serialized scalar roots" {
         var event: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer event.deinit();
         try event.writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"dynamic_tool\",\"input\":");
-        try std.json.Stringify.value(input, .{}, &event.writer);
+        try text_utils.writeJsonCompact(input, &event.writer);
         try event.writer.writeAll("}");
         const payload = try std.testing.allocator.print(
             "data: {s}\n\ndata: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"tool-calls\"}}}}\n\n",
@@ -8098,7 +8170,7 @@ test "consumeSseStream replaces malformed trailing or duplicate-key serialized f
         var event: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer event.deinit();
         try event.writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"ask_user_question\",\"input\":");
-        try std.json.Stringify.value(case.input, .{}, &event.writer);
+        try text_utils.writeJsonCompact(case.input, &event.writer);
         try event.writer.writeAll("}");
 
         const payload = try std.testing.allocator.print(
@@ -8344,7 +8416,7 @@ test "consumeSseStream traces malformed argument metadata without source bytes" 
     var event: std.Io.Writer.Allocating = .init(alloc);
     defer event.deinit();
     try event.writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"ask_user_question\",\"input\":");
-    try std.json.Stringify.value(sentinel, .{}, &event.writer);
+    try text_utils.writeJsonCompact(sentinel, &event.writer);
     try event.writer.writeAll("}");
     const payload = try alloc.print(
         "data: {s}\n\ndata: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"tool-calls\"}}}}\n\n",
@@ -11951,6 +12023,20 @@ test "API key validator GET keeps status 200 for a 200 body cut inside its Conte
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
 }
 
+test "API key validator GET wipes its client's blocks, the Authorization head included" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var server = try raw_answer_testing.AnswerServer.start(std.testing.allocator, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}");
+    const url = try server.url(std.testing.allocator, "/v1/models");
+    defer std.testing.allocator.free(url);
+    const env = try raw_answer_testing.Env.install(std.testing.allocator, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
+    defer env.deinit();
+    const fetched = fetchGatewayGetResult(scan.allocator(), "SECRET_MARK", "/v1/models");
+    try server.finish();
+    var result = try fetched;
+    result.deinit(scan.allocator());
+    try scan.expectWiped();
+}
+
 fn readLoopbackGatewayRequest(zio: std.Io, stream: std.Io.net.Stream, fixture: *LoopbackGatewayFixture) !void {
     var socket_buffer: [4096]u8 = undefined;
     var reader = stream.reader(zio, &socket_buffer);
@@ -12840,6 +12926,18 @@ test "non-streaming gateway request sends extended time header" {
         vercel_gateway_extended_time_value,
         fixture.capturedHeaderValue(vercel_gateway_extended_time_header).?,
     );
+}
+
+test "gateway completion POST wipes its client's blocks, the Authorization head included" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var server = try raw_answer_testing.AnswerServer.start(std.testing.allocator, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    const url = try server.url(std.testing.allocator, "/chat");
+    defer std.testing.allocator.free(url);
+    const posted = postGatewayCompletion(scan.allocator(), "SECRET_MARK", "test/model", 1, url, "");
+    try server.finish();
+    var result = try posted;
+    result.deinit(scan.allocator());
+    try scan.expectWiped();
 }
 
 test "gateway chat request sends extended time and attribution headers" {
@@ -13736,6 +13834,25 @@ test "a provider POST hands over its request with the provider's headers on its 
     opened.deinit();
     try waitForOwnClientOpenJobs();
     try std.testing.expectEqual(UnpooledOpenFixture.Late.closed, try fixture.lateConnection(2_000));
+}
+
+test "own client wipes every block it gives back, plain or grown" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const previous_child = swapOwnClientChildForTest(scan.allocator());
+    defer _ = swapOwnClientChildForTest(previous_child);
+
+    const plain = try own_client_gpa.alloc(u8, 32);
+    @memcpy(plain[0..11], "SECRET_MARK");
+    own_client_gpa.rawFree(plain, .of(u8), @returnAddress());
+
+    var grown: std.Io.Writer.Allocating = .init(own_client_gpa);
+    try grown.writer.writeAll("SECRET_MARK");
+    const filler: [4096]u8 = @splat('x');
+    try grown.writer.writeAll(&filler);
+    const text = try grown.toOwnedSlice();
+    own_client_gpa.rawFree(text, .of(u8), @returnAddress());
+
+    try scan.expectWiped();
 }
 
 /// Opens through `pool`, or on a job's own client when it is null, against a

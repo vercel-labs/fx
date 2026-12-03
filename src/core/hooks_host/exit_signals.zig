@@ -11,10 +11,6 @@ const process_group = @import("../shared/process_group.zig");
 /// pass a subset of this list to `installExitSignals` and `restoreExitSignals`, so the list is defined once.
 pub const surface_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
 
-/// The one signal `fx ask` adds to its own interrupt handler, which covers INT and TERM and cancels the turn.
-/// A hang-up must end the process at once, so it gets this handler instead.
-pub const hangup_signals = [_]std.posix.SIG{.HUP};
-
 /// What each signal in `surface_signals` had before `installExitSignals` replaced it. `null` means the
 /// install left the signal alone, so the restore leaves it alone too.
 var previous: [surface_signals.len]?std.posix.Sigaction = @splat(null);
@@ -28,8 +24,8 @@ fn slotOf(sig: std.posix.SIG) usize {
 /// Stops the groups of fx's runs in flight and the hook groups, then re-raises the signal with its default
 /// action, so the process ends by that signal, as it would without this handler. A run passes a signal at
 /// its default on to its group itself, but this handler replaces the default, so it stops those groups too,
-/// as the TUI's abnormal-exit handler does.
-fn handle(sig: std.posix.SIG) callconv(.c) void {
+/// as the TUI's abnormal-exit handler does. `fx ask`'s closer ends with it after its save (`closer.zig`).
+pub fn exitBySignal(sig: std.posix.SIG) callconv(.c) void {
     process_group.killLive();
     live_groups.killAll();
     const default_action: std.posix.Sigaction = .{
@@ -41,14 +37,14 @@ fn handle(sig: std.posix.SIG) callconv(.c) void {
     _ = std.c.raise(sig);
 }
 
-/// Installs `handle` for each signal in `signals`, and keeps the previous dispositions. A signal that starts
+/// Installs `exitBySignal` for each signal in `signals`, and keeps the previous dispositions. A signal that starts
 /// ignored stays ignored: a parent can start fx with a signal ignored (`nohup` ignores SIGHUP, and a shell's
 /// background job ignores SIGINT), and that parent expects fx not to take it, so the install leaves it alone.
 /// Call it once, on the main thread, before the surface starts a hook. Pair it with `restoreExitSignals` on
 /// the same list.
 pub fn installExitSignals(signals: []const std.posix.SIG) void {
     const action: std.posix.Sigaction = .{
-        .handler = .{ .handler = handle },
+        .handler = .{ .handler = exitBySignal },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };

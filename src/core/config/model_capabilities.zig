@@ -241,12 +241,13 @@ test "a cut reply raises only a limit fx chose itself" {
 /// The effort for the one resend of a reply that spent its whole output limit
 /// with nothing usable: `low` when the model offers it below the effort the
 /// request used, so the resend reasons less; null resends at the same effort.
-/// An effort the model does not list was never sent, so that request used the
-/// model's default.
+/// An effort the model does not list ran at its fitted level
+/// (`effectiveEffort`), or at the model's default when nothing fits.
 pub fn lengthResendEffort(capabilities: Capabilities, current: types.ReasoningEffort) ?types.ReasoningEffort {
     const low = types.ReasoningEffort.literal("low");
+    // Only a model that lists `low` itself resends at it.
+    if (!listsEffort(capabilities.reasoning_efforts.slice(), low)) return null;
     const low_index = reasoningEffortIndex(capabilities, low);
-    if (low_index == 0) return null;
     const current_index = reasoningEffortIndex(capabilities, current);
     return if (current_index == 0 or low_index < current_index) low else null;
 }
@@ -319,10 +320,68 @@ pub fn reasoningEffortSupported(capabilities: Capabilities, effort: types.Reason
     return false;
 }
 
+/// Effort names from least to most reasoning. They place a level a model
+/// does not list next to the ones it does; they are never sent on their own.
+const effort_ladder = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+
+fn ladderRank(effort: types.ReasoningEffort) ?usize {
+    for (effort_ladder, 0..) |name, rank| {
+        if (std.mem.eql(u8, name, effort.label())) return rank;
+    }
+    return null;
+}
+
+/// The effort a model with the levels `listed` runs at when the person asked
+/// for `wish`: the wish itself when the model lists it; otherwise the highest
+/// listed level at or below it on `effort_ladder`, or the lowest listed level
+/// when none is below. `auto`, a model that lists no level, and a name off the
+/// ladder give `auto`, so the request names no effort and the provider uses
+/// its own default. The levels come only from the provider's data for the
+/// model; fx keeps no default level of its own. The wish itself stays saved,
+/// so a model that lists it runs at it again.
+pub fn effectiveEffortIn(listed: []const types.ReasoningEffort, wish: types.ReasoningEffort) types.ReasoningEffort {
+    if (wish.isDefault() or listsEffort(listed, wish)) return wish;
+    const wish_rank = ladderRank(wish) orelse return .auto;
+    var below: ?types.ReasoningEffort = null;
+    var below_rank: usize = 0;
+    var lowest: ?types.ReasoningEffort = null;
+    var lowest_rank: usize = 0;
+    for (listed) |option| {
+        const rank = ladderRank(option) orelse continue;
+        if (rank <= wish_rank and (below == null or rank > below_rank)) {
+            below = option;
+            below_rank = rank;
+        }
+        if (lowest == null or rank < lowest_rank) {
+            lowest = option;
+            lowest_rank = rank;
+        }
+    }
+    return below orelse lowest orelse .auto;
+}
+
+pub fn effectiveEffort(capabilities: Capabilities, wish: types.ReasoningEffort) types.ReasoningEffort {
+    return effectiveEffortIn(capabilities.reasoning_efforts.slice(), wish);
+}
+
+/// The name of the effort the model runs at for `wish`, as `effectiveEffort`
+/// picks it, or "" for the provider's default. Borrows `wish` when the model
+/// lists it; a level fitted in its place is a static ladder name.
+pub fn effectiveEffortLabel(capabilities: Capabilities, wish: *const types.ReasoningEffort) []const u8 {
+    const runs_at = effectiveEffort(capabilities, wish.*);
+    if (runs_at.isDefault()) return "";
+    if (runs_at.eql(wish.*)) return wish.displayLabel();
+    const rank = ladderRank(runs_at) orelse return "";
+    return effort_ladder[rank];
+}
+
+/// The menu position of the effort the model runs at for `effort`
+/// (`effectiveEffort`): 0 for `default`, then each listed level.
 pub fn reasoningEffortIndex(capabilities: Capabilities, effort: types.ReasoningEffort) usize {
-    if (effort.isDefault()) return 0;
+    const runs_at = effectiveEffort(capabilities, effort);
+    if (runs_at.isDefault()) return 0;
     for (capabilities.reasoning_efforts.slice(), 0..) |option, i| {
-        if (option.eql(effort)) return i + 1;
+        if (option.eql(runs_at)) return i + 1;
     }
     return 0;
 }
@@ -347,12 +406,10 @@ pub fn reasoningEffortOptionCount(capabilities: Capabilities) usize {
 /// settings. Null when the model declares no levels.
 ///
 /// A level the model does not declare, such as one saved for another model,
-/// goes back to `default`. The `/settings` cycle reads such a level as
-/// `default` and steps to the first level instead.
+/// steps on from the level the model runs at for it (`effectiveEffort`).
 pub fn nextReasoningEffort(capabilities: Capabilities, current: types.ReasoningEffort) ?types.ReasoningEffort {
     const count = reasoningEffortOptionCount(capabilities);
     if (count == 0) return null;
-    if (!reasoningEffortSupported(capabilities, current)) return .auto;
     return reasoningEffortAtIndex(capabilities, (reasoningEffortIndex(capabilities, current) + 1) % count);
 }
 
@@ -364,11 +421,50 @@ pub fn resolveProviderOptionsForCapabilities(
     var resolved: ResolvedProviderOptions = .{
         .parallel_tool_calls = capabilities.parallel_tool_calls,
     };
-    if (!effort.isDefault() and reasoningEffortSupported(capabilities, effort)) {
-        resolved.reasoning = effort;
-    }
+    const runs_at = effectiveEffort(capabilities, effort);
+    if (!runs_at.isDefault()) resolved.reasoning = runs_at;
     resolved.fast = fast_mode and capabilities.supports_fast_mode;
     return resolved;
+}
+
+test "a saved effort the model does not list runs at the highest listed level at or below it, else the lowest" {
+    const effort = types.ReasoningEffort.literal;
+    const neon = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high"), effort("xhigh") };
+    const carbon = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high") };
+    const gap = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const custom = [_]types.ReasoningEffort{ effort("fast"), effort("deep") };
+    const Case = struct { listed: []const types.ReasoningEffort, wish: types.ReasoningEffort, sent: ?types.ReasoningEffort };
+    const cases = [_]Case{
+        .{ .listed = &neon, .wish = effort("max"), .sent = effort("xhigh") },
+        .{ .listed = &neon, .wish = effort("high"), .sent = effort("high") },
+        .{ .listed = &carbon, .wish = effort("xhigh"), .sent = effort("high") },
+        .{ .listed = &carbon, .wish = effort("minimal"), .sent = effort("low") },
+        .{ .listed = &carbon, .wish = effort("none"), .sent = effort("low") },
+        .{ .listed = &gap, .wish = effort("medium"), .sent = effort("low") },
+        // A name off the ladder cannot be placed, so nothing is sent and the
+        // provider uses its own default.
+        .{ .listed = &gap, .wish = effort("think-hard"), .sent = null },
+        .{ .listed = &custom, .wish = effort("high"), .sent = null },
+        .{ .listed = &custom, .wish = effort("deep"), .sent = effort("deep") },
+        .{ .listed = &.{}, .wish = effort("high"), .sent = null },
+        .{ .listed = &neon, .wish = .auto, .sent = null },
+    };
+    for (cases) |case| {
+        const caps = Capabilities{ .reasoning_efforts = .fromSlice(case.listed) };
+        const sent = resolveProviderOptionsForCapabilities(caps, case.wish, false).reasoning;
+        if (case.sent) |want| {
+            try std.testing.expect(sent != null and sent.?.eql(want));
+        } else {
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, null), sent);
+        }
+    }
+
+    // Menus and Ctrl+T stand on the level the model runs at, not on default.
+    const neon_caps = Capabilities{ .reasoning_efforts = .fromSlice(&neon) };
+    try std.testing.expectEqual(@as(usize, 4), reasoningEffortIndex(neon_caps, effort("max")));
+    try std.testing.expect(nextReasoningEffort(neon_caps, effort("max")).?.eql(.auto));
+    const carbon_caps = Capabilities{ .reasoning_efforts = .fromSlice(&carbon) };
+    try std.testing.expect(nextReasoningEffort(carbon_caps, effort("minimal")).?.eql(effort("medium")));
 }
 
 test "effort updates send the session's first effort through the same check as the current one" {
@@ -381,9 +477,10 @@ test "effort updates send the session's first effort through the same check as t
     const anchored = withEffortUpdates(caps, current, effort("high"));
     try std.testing.expect(anchored.reasoning.?.eql(effort("high")));
     try std.testing.expectEqual(@as(usize, 2), anchored.effort_updates.?.listed.len);
-    // Auto, or a value the model does not list, sends no request effort.
+    // Auto sends no request effort, and a value the model does not list sends
+    // the level it fits to.
     try std.testing.expect(withEffortUpdates(caps, current, .auto).reasoning == null);
-    try std.testing.expect(withEffortUpdates(caps, current, effort("max")).reasoning == null);
+    try std.testing.expect(withEffortUpdates(caps, current, effort("max")).reasoning.?.eql(effort("high")));
 }
 
 /// The effort an update names for a turn on `auto`, and the one the model
@@ -458,19 +555,21 @@ test "a request counts the effort updates its writer prints, and names them" {
 }
 
 /// The effort the model runs at for a request whose own effort is `named`:
-/// the provider's default when it is `auto` or one the model does not list,
-/// which the request leaves out.
+/// the level it fits to (`effectiveEffortIn`), or the provider's default when
+/// it is `auto` or nothing fits, which the request leaves out.
 pub fn requestEffort(listed: []const types.ReasoningEffort, named: types.ReasoningEffort) types.ReasoningEffort {
-    if (!named.isDefault() and listsEffort(listed, named)) return named;
+    const runs_at = effectiveEffortIn(listed, named);
+    if (!runs_at.isDefault()) return runs_at;
     return default_update_effort;
 }
 
 /// The update a turn that asks for `asked` sends when the model runs at
-/// `runs_at`: none when it already runs there, or when the model does not
-/// list the effort, since the provider rejects that.
+/// `runs_at`: the level `asked` fits to (`effectiveEffortIn`), and none when
+/// the model already runs there or nothing fits, since the provider rejects
+/// a level it does not list.
 pub fn effortUpdate(listed: []const types.ReasoningEffort, runs_at: types.ReasoningEffort, asked: types.ReasoningEffort) ?types.ReasoningEffort {
-    const sent = if (asked.isDefault()) default_update_effort else asked;
-    if (sent.eql(runs_at) or !listsEffort(listed, sent)) return null;
+    const sent = if (asked.isDefault()) default_update_effort else effectiveEffortIn(listed, asked);
+    if (sent.isDefault() or sent.eql(runs_at) or !listsEffort(listed, sent)) return null;
     return sent;
 }
 
@@ -481,10 +580,15 @@ test "a turn's update is the effort it asks for, unless the model runs there or 
     try std.testing.expect(effortUpdate(&listed, effort("low"), effort("low")) == null);
     try std.testing.expect(effortUpdate(&listed, effort("high"), .auto).?.eql(effort("medium")));
     try std.testing.expect(effortUpdate(&listed, effort("medium"), .auto) == null);
+    // An effort the model does not list asks for the level it fits to.
     try std.testing.expect(effortUpdate(&listed, effort("high"), effort("max")) == null);
-    // A request that names auto, or an effort the model does not list, runs at the default.
+    try std.testing.expect(effortUpdate(&listed, effort("low"), effort("max")).?.eql(effort("high")));
+    try std.testing.expect(effortUpdate(&listed, effort("low"), effort("think-hard")) == null);
+    // A request that names auto runs at the default, and one that names an
+    // effort the model does not list runs at the level it fits to.
     try std.testing.expect(requestEffort(&listed, .auto).eql(effort("medium")));
-    try std.testing.expect(requestEffort(&listed, effort("max")).eql(effort("medium")));
+    try std.testing.expect(requestEffort(&listed, effort("max")).eql(effort("high")));
+    try std.testing.expect(requestEffort(&listed, effort("think-hard")).eql(effort("medium")));
     try std.testing.expect(requestEffort(&listed, effort("high")).eql(effort("high")));
 }
 
@@ -496,6 +600,12 @@ pub fn withEffortUpdates(capabilities: Capabilities, options: ResolvedProviderOp
     anchored.reasoning = resolveProviderOptionsForCapabilities(capabilities, anchor, false).reasoning;
     anchored.effort_updates = .{ .listed = capabilities.reasoning_efforts };
     return anchored;
+}
+
+/// Whether a turn's requests ask for Fast. Ultrafast replaces Fast while it is on, and the
+/// setting keeps Fast so that it comes back when Ultrafast turns off.
+pub fn requestsFastMode(fast_mode: bool, ultrafast_mode: bool) bool {
+    return fast_mode and !ultrafast_mode;
 }
 
 /// Ultrafast is an explicit, catalog-verified OpenAI Gateway opt-in. Unlike Fast,
@@ -750,8 +860,10 @@ test "next reasoning effort steps from default through the declared levels and b
     try std.testing.expect(nextReasoningEffort(capabilities, low).?.eql(medium));
     try std.testing.expect(nextReasoningEffort(capabilities, medium).?.eql(high));
     try std.testing.expect(nextReasoningEffort(capabilities, high).?.isDefault());
-    // A level saved for another model is not in the list.
-    try std.testing.expect(nextReasoningEffort(capabilities, types.ReasoningEffort.literal("stale")).?.isDefault());
+    // A level saved for another model steps on from the level it fits to; one
+    // no listed level stands for runs at default, so the next is the first.
+    try std.testing.expect(nextReasoningEffort(capabilities, types.ReasoningEffort.literal("max")).?.isDefault());
+    try std.testing.expect(nextReasoningEffort(capabilities, types.ReasoningEffort.literal("stale")).?.eql(low));
 
     // One level toggles with `default`.
     const single = Capabilities{ .reasoning_efforts = .fromSlice(&.{high}) };

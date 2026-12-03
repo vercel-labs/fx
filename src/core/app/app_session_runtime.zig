@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -570,28 +571,6 @@ pub const PreferenceCommitResult = struct {
         self.* = undefined;
     }
 };
-
-/// A request saved this long ago, or dated this far in the future, asks
-/// before it is sent again (`tests/tla/recovery/Resume.tla` OldAsks).
-const resume_max_age_ms: i64 = 24 * std.time.ms_per_hour;
-const resume_clock_slack_ms: i64 = 5 * std.time.ms_per_min;
-
-fn resumeIsStale(now_ms: i64, saved_ms: u64) bool {
-    const saved = std.math.cast(i64, saved_ms) orelse return true;
-    return now_ms -| saved > resume_max_age_ms or saved -| now_ms > resume_clock_slack_ms;
-}
-
-test "a resumed request older than a day, or dated ahead, asks first" {
-    const now: i64 = 10 * std.time.ms_per_day;
-    const now_u: u64 = @intCast(now);
-    try std.testing.expect(!resumeIsStale(now, now_u));
-    try std.testing.expect(!resumeIsStale(now, now_u - 23 * std.time.ms_per_hour));
-    try std.testing.expect(resumeIsStale(now, now_u - 25 * std.time.ms_per_hour));
-    // A clock a little ahead is noise; a record from the future is not.
-    try std.testing.expect(!resumeIsStale(now, now_u + std.time.ms_per_min));
-    try std.testing.expect(resumeIsStale(now, now_u + 10 * std.time.ms_per_min));
-    try std.testing.expect(resumeIsStale(now, std.math.maxInt(u64)));
-}
 
 /// Whether a saved result's file change shows after a resume as it did live,
 /// with its counts and its diff: a change that `call`, the call fx ran, made
@@ -1411,6 +1390,11 @@ pub fn Runtime(comptime App: type) type {
                 try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
                 beginLiveSessionCancellation(app, agent);
             }
+            // The switch goes ahead now: a `/model <name>` still waiting for
+            // the catalog was for the chat that closes, and the facts loop
+            // drops it with a notice. A deferred or cancelled handoff above
+            // keeps the chat, and the name with it.
+            if (comptime @hasDecl(App, "markHeldModelQueryStale")) app.markHeldModelQueryStale();
             carryUnpaintedSaveFailure(agent, unpainted_save_failure);
             errdefer noteSwitchSaveFailure(app, agent);
             retireLiveSessionCompaction(agent);
@@ -1666,7 +1650,6 @@ pub fn Runtime(comptime App: type) type {
 
             // A checkpoint is a turn the page reloaded during: it stopped, and
             // the resume sends its request again once the session is up.
-            const resend_saved_ms: u64 = std.math.cast(u64, loaded.state.updated_at_ms) orelse 0;
             const resend = loaded.state.recovery_checkpoint != null;
             if (resend) {
                 appendCheckpointInterruptedTurn(app, &loaded.state) catch |err| {
@@ -1700,9 +1683,9 @@ pub fn Runtime(comptime App: type) type {
             loaded = undefined;
             try app.commitStartupResumeReplayAnchor();
             if (resend) {
+                // A reload here reads as a close: this host keeps no session log to count crashes in.
                 agent.session_persistence.pending_request_resume = .{
                     .record = null,
-                    .stale = resumeIsStale(io_mod.milliTimestamp(), resend_saved_ms),
                     .continues = false,
                 };
             }
@@ -2589,10 +2572,9 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }) orelse return;
             const now_ms = io_mod.milliTimestamp();
-            const stale = resumeIsStale(now_ms, found.saved_ms);
-            agent.session_persistence.pending_request_resume = .{ .record = found.record, .stale = stale };
+            agent.session_persistence.pending_request_resume = .{ .record = found.record, .crashes = found.crashes };
             agent.session_persistence.pending_resume_yielded = found.yielded;
-            debug_trace.logf("recovery", "event=resume_pending record={} stale={} yielded={} saved_ms={d} now_ms={d}", .{ found.record != null, stale, found.yielded, found.saved_ms, now_ms });
+            debug_trace.logf("recovery", "event=resume_pending record={} yielded={} saved_ms={d} now_ms={d}", .{ found.record != null, found.yielded, found.saved_ms, now_ms });
         }
 
         /// Sends the noted request again: the turn a previous process stopped
@@ -2659,9 +2641,9 @@ pub fn Runtime(comptime App: type) type {
             );
             defer checkpoint.deinit(app.alloc);
             const v2 = agent.session_persistence.v2;
-            if (v2) |v2_session| v2_session.setContinuesYielded(&entry.execution);
+            if (v2) |v2_session| v2_session.setContinuesYielded(&entry.execution, resumed.crashes);
             app.queueContinuedTurn(agent, &checkpoint, resumed, stop) catch |err| {
-                if (v2) |v2_session| v2_session.setContinuesYielded(null);
+                if (v2) |v2_session| v2_session.setContinuesYielded(null, 0);
                 return err;
             };
             taken_owned_elsewhere = true;
@@ -3885,9 +3867,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn reportProgramResume(app: *App) void {
             if (comptime (!@hasField(App, "program_resume") or !@hasDecl(App, "programResumeToken"))) return;
             const token = App.programResumeToken() orelse return;
-            const session_id = savedSessionId(&app.main_agent) orelse return;
+            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("program_resume", "report dropped reason=no_open_instance", .{});
+                return;
+            };
+            const session_id = savedSessionId(agent) orelse return;
             if (!app.program_resume.changed(session_id)) return;
-            const folder = sessionFolderRealPath(app.alloc, &app.main_agent) catch |err| blk: {
+            const folder = sessionFolderRealPath(app.alloc, agent) catch |err| blk: {
                 debug_trace.logf("program_resume", "reason=folder_unavailable err={s}", .{@errorName(err)});
                 break :blk null;
             };
@@ -3911,7 +3897,11 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("rex_rule", "outcome={s}", .{@tagName(outcome)});
                 return;
             }
-            app_worker_runtime.Runtime(App).pushSemanticNotice(app, &app.main_agent, .{
+            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("rex_rule", "notice dropped reason=no_open_instance", .{});
+                return;
+            };
+            app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "rex",
                 .tone = .information,
                 .body = "fx added its Rex resume rule",
@@ -3955,11 +3945,15 @@ pub fn Runtime(comptime App: type) type {
         /// and it copies what it keeps, so the arguments live in a scratch arena.
         fn startRexRule(app: *App, session_folder: []const u8) void {
             if (comptime !@hasField(App, "rex_rule")) return;
+            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("rex_rule", "start dropped reason=no_open_instance", .{});
+                return;
+            };
             const sessions_dir = std.Io.Dir.path.dirname(session_folder) orelse return;
             var scratch = std.heap.ArenaAllocator.init(app.alloc);
             defer scratch.deinit();
             const alloc = scratch.allocator();
-            const state_dir = rexStateDir(alloc, &app.main_agent) catch |err| {
+            const state_dir = rexStateDir(alloc, agent) catch |err| {
                 debug_trace.logf("rex_rule", "state dir unavailable err={s}", .{@errorName(err)});
                 return;
             };
@@ -4035,7 +4029,11 @@ pub fn Runtime(comptime App: type) type {
         /// background and decides there whether Rex lets agents rename.
         fn renameRexSession(app: *App, agent: *AppAgent) void {
             if (comptime !@hasField(App, "rex_rename") or !@hasField(App, "main_agent")) return;
-            if (agent != &app.main_agent) return;
+            const first = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("rex_rename", "rename dropped reason=no_open_instance", .{});
+                return;
+            };
+            if (agent != first) return;
             if (firstFramePending(app)) return app.rex_rename.deferUntilFirstFrame();
             requestRexRename(app, agent);
         }
@@ -4046,7 +4044,11 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "rex_rename") or !@hasField(App, "main_agent")) return;
             if (firstFramePending(app)) return;
             if (!app.rex_rename.takeDeferred()) return;
-            requestRexRename(app, &app.main_agent);
+            const first = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("rex_rename", "rename dropped reason=no_open_instance", .{});
+                return;
+            };
+            requestRexRename(app, first);
         }
 
         fn firstFramePending(app: *App) bool {
@@ -4731,25 +4733,16 @@ pub fn Runtime(comptime App: type) type {
                     return self.app.historicalToolActivityKind(agents.screenAgentOf(self.app), call);
                 }
 
-                /// Terminal-session actions (interact, stop) carry no command
-                /// argument; restore their full launch command from the recorded
-                /// session label so resumed rows reclip to the live width.
-                fn attachSessionCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall) !void {
+                /// Names the row of a saved call that acts on a terminal
+                /// session, such as an interact or a stop, by the session's
+                /// full launch command from its recorded label, so resumed
+                /// rows reclip to the live width; `label` is the verb the
+                /// finished row puts first.
+                fn attachSessionCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall, label: []const u8) void {
                     var scratch_state = std.heap.ArenaAllocator.init(self.projection.alloc);
                     defer mem_utils.deinit_arena(scratch_state);
                     const scratch = scratch_state.allocator();
-                    const label = tooling_presentation.terminalSessionCompletedActionLabel(
-                        self.app.toolRegistry(agents.screenAgentOf(self.app)),
-                        call,
-                    ) catch |err| {
-                        debug_trace.logf(
-                            "session",
-                            "historical session action label unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        return;
-                    } orelse return;
-                    const reflow = historicalSessionReflow(scratch, self.labels, call) orelse {
+                    const reflow = historicalSessionReflow(scratch, self.app.toolRegistry(agents.screenAgentOf(self.app)), self.labels, call) orelse {
                         debug_trace.logf(
                             "session",
                             "historical session command unknown entry_id={d}",
@@ -4769,74 +4762,33 @@ pub fn Runtime(comptime App: type) type {
                 }
 
                 fn attachCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall) !void {
-                    var parsed = std.json.parseFromSlice(std.json.Value, self.projection.alloc, call.arguments_json, .{}) catch |err| {
-                        debug_trace.logf(
-                            "session",
-                            "historical command metadata parse failed entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        return;
-                    };
-                    defer parsed.deinit();
-                    if (parsed.value != .object) return;
-                    const command_value = parsed.value.object.get("command") orelse {
-                        try self.attachSessionCommandDisplay(entry_id, call);
-                        return;
-                    };
-                    if (command_value != .string) {
-                        try self.attachSessionCommandDisplay(entry_id, call);
-                        return;
-                    }
                     // Use the app's live workspace root: the replayed status
                     // phrases are generated with that same root, so this keeps
-                    // both halves of the row consistent.
-                    const display = (tooling_presentation.formatRunCommandDetailBounded(
-                        self.projection.alloc,
-                        command_value.string,
-                        self.app.workspace_root,
-                        tooling_presentation.max_run_command_reflow_bytes,
-                    ) catch |err| blk: {
-                        debug_trace.logf(
-                            "session",
-                            "historical command display unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        break :blk null;
-                    }) orelse {
-                        debug_trace.logf(
-                            "session",
-                            "historical command display withheld entry_id={d}",
-                            .{entry_id},
-                        );
-                        return;
-                    };
-                    defer self.projection.alloc.free(display);
-                    const label = tooling_presentation.runCommandCompletedActionLabel(
+                    // both halves of the row consistent. No live session runs
+                    // a saved call's command, so a session action's row reads
+                    // the session's recorded label.
+                    switch (tooling_presentation.startedCommandRow(
                         self.projection.alloc,
                         self.app.toolRegistry(agents.screenAgentOf(self.app)),
+                        self.app.workspace_root,
+                        null,
                         call,
-                    ) catch |err| blk: {
-                        debug_trace.logf(
-                            "session",
-                            "historical command action label unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        break :blk null;
-                    };
-                    if (label == null) debug_trace.logf(
-                        "session",
-                        "historical command action label withheld entry_id={d}",
-                        .{entry_id},
-                    );
-                    if (label) |value| self.projection.setHistoricalToolCommandMetadata(
-                        entry_id,
-                        display,
-                        value,
-                    ) catch |err| debug_trace.logf(
-                        "session",
-                        "historical command metadata unavailable entry_id={d} err={s}",
-                        .{ entry_id, @errorName(err) },
-                    );
+                    )) {
+                        .named => |row| {
+                            defer self.projection.alloc.free(row.display);
+                            self.projection.setHistoricalToolCommandMetadata(
+                                entry_id,
+                                row.display,
+                                row.action_label,
+                            ) catch |err| debug_trace.logf(
+                                "session",
+                                "historical command metadata unavailable entry_id={d} err={s}",
+                                .{ entry_id, @errorName(err) },
+                            );
+                        },
+                        .session => |label| self.attachSessionCommandDisplay(entry_id, call, label),
+                        .none, .unnamed => {},
+                    }
                 }
 
                 fn appendNotice(self: *Self, notice: types.SemanticNotice) !void {
@@ -5051,7 +5003,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             workspace_root: []const u8,
-            map: std.StringHashMapUnmanaged(Label) = .empty,
+            map: collections.StringArrayMap(Label) = .empty,
             /// Calls whose saved output later `read_tool_result` rows read, so
             /// those rows name them as the live session did.
             saved_output_sources: tool_presentation.ReplayedSavedOutputSources = .{},
@@ -5072,10 +5024,11 @@ pub fn Runtime(comptime App: type) type {
         /// (borrowed from `labels`), or null when the session is unknown.
         fn historicalSessionTarget(
             arena: Allocator,
+            registry: tool_dispatch.Registry,
             labels: *const HistoricalSessionLabels,
             call: types.ToolCall,
         ) ?[]const u8 {
-            const entry = historicalSessionLabelEntry(arena, labels, call) orelse return null;
+            const entry = historicalSessionLabelEntry(arena, registry, labels, call) orelse return null;
             return entry.label;
         }
 
@@ -5084,20 +5037,26 @@ pub fn Runtime(comptime App: type) type {
         /// session is unknown or no full display was recorded.
         fn historicalSessionReflow(
             arena: Allocator,
+            registry: tool_dispatch.Registry,
             labels: *const HistoricalSessionLabels,
             call: types.ToolCall,
         ) ?[]const u8 {
-            const entry = historicalSessionLabelEntry(arena, labels, call) orelse return null;
+            const entry = historicalSessionLabelEntry(arena, registry, labels, call) orelse return null;
             return entry.reflow;
         }
 
+        /// The recorded label of the session `call` acts on. Only a call
+        /// whose presentation names a session target acts on one, as its
+        /// live status line reads it (`tooling_presentation.sessionTargetId`):
+        /// a `session_id` that any other call carries, such as a
+        /// strict-schema run's "null", never names its row.
         fn historicalSessionLabelEntry(
             arena: Allocator,
+            registry: tool_dispatch.Registry,
             labels: *const HistoricalSessionLabels,
             call: types.ToolCall,
         ) ?HistoricalSessionLabels.Label {
-            const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch return null;
-            const session_id = tool_args.optionalStringArg(args, "session_id") orelse return null;
+            const session_id = tooling_presentation.sessionTargetId(arena, registry, call) orelse return null;
             return labels.map.get(session_id);
         }
 
@@ -5148,8 +5107,10 @@ pub fn Runtime(comptime App: type) type {
         /// Records the launch command of a completed `run` call whose result
         /// still owns a live session, so later interact/stop calls naming that
         /// session render the command instead of the raw session id. Calls
-        /// without a command argument, or whose result names no session,
-        /// return without recording.
+        /// that run no command, or whose result names no session, return
+        /// without recording: an interact or a stop can carry a `command` the
+        /// tool drops, such as a strict-schema model's "null", and that must
+        /// not rename the session.
         fn recordHistoricalSessionLabel(
             app: *App,
             labels: *HistoricalSessionLabels,
@@ -5160,6 +5121,7 @@ pub fn Runtime(comptime App: type) type {
             defer mem_utils.deinit_arena(scratch_state);
             const scratch = scratch_state.allocator();
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return;
+            if (!tooling_presentation.isCapturedCommandCall(app.toolRegistry(agents.screenAgentOf(app)), call, args)) return;
             const command = tool_args.optionalStringArg(args, "command") orelse return;
             const output = if (result.output.len > 0)
                 result.output
@@ -5749,7 +5711,7 @@ pub fn Runtime(comptime App: type) type {
                 agent,
                 action_arena.allocator(),
                 call,
-                historicalSessionTarget(action_arena.allocator(), labels, call),
+                historicalSessionTarget(action_arena.allocator(), app.toolAdvertisementSet(agent).registry, labels, call),
                 "Cancelled",
                 &.{},
             );
@@ -5808,7 +5770,7 @@ pub fn Runtime(comptime App: type) type {
             const target = if (cancelled_wait) |wait|
                 wait.waited_for
             else
-                historicalSessionTarget(arena, labels, call) orelse
+                historicalSessionTarget(arena, app.toolAdvertisementSet(agent).registry, labels, call) orelse
                     try tool_presentation.readToolResultDisplayTarget(
                         arena,
                         app.toolAdvertisementSet(agent).registry,
@@ -6033,7 +5995,7 @@ pub fn Runtime(comptime App: type) type {
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);
-            const action_target = historicalSessionTarget(action_arena.allocator(), labels, call) orelse
+            const action_target = historicalSessionTarget(action_arena.allocator(), app.toolAdvertisementSet(agent).registry, labels, call) orelse
                 try tool_presentation.readToolResultDisplayTarget(
                     action_arena.allocator(),
                     app.toolAdvertisementSet(agent).registry,
@@ -6057,7 +6019,7 @@ pub fn Runtime(comptime App: type) type {
             // A shell run that returned its command running, captured or tty,
             // has no exit status and reads "Still running", as it did live.
             const outcome_decision = command_decision orelse terminal_action_decision orelse
-                try tool_presentation.runningCommandDecision(action_arena.allocator(), call, result.output);
+                try tool_presentation.runningCommandDecision(call, result.output);
             const formatted_action_base = if (deferred)
                 try app.describeToolActionDeniedWithAdvertised(
                     agent,
@@ -6985,10 +6947,7 @@ pub fn Runtime(comptime App: type) type {
                     next.history = history;
                     next.context_history_start = 0;
                     const revision = try agent.session_persistence.js_host_store.commit(app.alloc, next, owner.revision);
-                    if (owner.revision) |old| app.alloc.free(old);
-                    owner.state.deinit(app.alloc);
-                    owner.state = next;
-                    owner.revision = revision;
+                    owner.replaceCommitted(app.alloc, next, revision);
                     next_owned = false;
                 }
             }
@@ -7089,10 +7048,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
 
-            if (owner.revision) |old_revision| app.alloc.free(old_revision);
-            owner.state.deinit(app.alloc);
-            owner.state = next;
-            owner.revision = revision;
+            owner.replaceCommitted(app.alloc, next, revision);
             switch (checkpoint) {
                 .keep, .clear => {},
                 .set => |value| owner.saved_turn = value.turn,
@@ -8582,6 +8538,53 @@ test "js-host /new starts with what the closing session saved, not the workspace
     try std.testing.expectEqualStrings("resumed/model", fresh.preferences.model);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), fresh.preferences.effort);
     try std.testing.expectEqualStrings("resumed/model", app.agent().session_persistence.session_preferences.?.model);
+}
+
+test "js-host snapshot commits keep activeSessionId memory stable across a turn" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{};
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        (&app).agent(),
+        .gateway,
+        "test/model",
+        .user_global,
+        "test/model",
+        .auto,
+        false,
+        true,
+        false,
+        null,
+        null,
+        null,
+        null,
+    );
+    app.agent().session_persistence.js_host_store = fake.store();
+    try Runtime(TestApp).beginFreshJsHostSession(&app, (&app).agent(), null);
+
+    // Borrowed at turn start by `lifecycleContext` and held across mid-turn commits.
+    const borrowed = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    const expected = try alloc.dupe(u8, borrowed);
+    defer alloc.free(expected);
+
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, (&app).agent(), "turn_piece", .keep);
+    const after_snapshot = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    try std.testing.expectEqual(borrowed.ptr, after_snapshot.ptr);
+    try std.testing.expectEqualStrings(expected, borrowed);
+
+    try Runtime(TestApp).commitContextCompaction(
+        &app,
+        (&app).agent(),
+        .{ .summary = @constCast("summary"), .removed_turn_count = 0, .compaction_count = 1 },
+        null,
+        null,
+    );
+    const after_compaction = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    try std.testing.expectEqual(borrowed.ptr, after_compaction.ptr);
+    try std.testing.expectEqualStrings(expected, borrowed);
 }
 
 test "js-host preference changes snapshot the updated session preferences" {
@@ -13016,6 +13019,7 @@ test "an app agent's captures stop for its cancel, not for a steer that interrup
     // A follow-up typed during the start capture interrupts the model, but
     // the capture keeps running.
     try worker.admitInteractivePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "follow-up"),
         .images = &.{},
         .model = try alloc.dupe(u8, "model"),
@@ -13933,6 +13937,10 @@ test "session titles keep their rules on fuzzed input" {
     });
 }
 
+test "every saved input of the session_title fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_title);
+}
+
 fn fuzzSessionTitle(_: void, smith: *std.testing.Smith) !void {
     var bytes: [512]u8 = undefined;
     const raw = bytes[0..@intCast(smith.slice(&bytes))];
@@ -14545,6 +14553,7 @@ test "a live session switch drops the finishes it holds, so a later report is no
     worker.direct_steering_closed = true;
     try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
     try worker.postMail(alloc, .{
+        .author = .child,
         .prompt = try alloc.dupe(u8, "a report"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -14695,6 +14704,7 @@ fn eb03DrainPendingInputRestore(app: anytype, agent: anytype) !void {
 
 fn eb03MakeQueuedPrompt(alloc: Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -16003,6 +16013,389 @@ test "eb03: failed restore notice still withdraws accepted inputs" {
     var remaining = try app.agent().session_persistence.v2.?.pendingAcceptedInputs(alloc);
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+}
+
+test "a resume report names the first open instance's session once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    const ui_program_resume = @import("../../ui/terminal/program_resume.zig");
+    const Session = struct {
+        id_text: []const u8,
+
+        pub fn saved(_: *const @This()) bool {
+            return true;
+        }
+
+        pub fn id(self: *const @This()) []const u8 {
+            return self.id_text;
+        }
+
+        pub fn folderPath(_: *const @This(), _: std.mem.Allocator) ![]u8 {
+            return error.FolderUnavailable;
+        }
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        session_persistence: struct { v2: ?Session = null } = .{},
+    };
+    const Child = struct { agent: Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/Users/example/project",
+        main_agent: Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        program_resume: ui_program_resume.Reporter = .{},
+        written: std.ArrayList(u8) = .empty,
+
+        pub fn programResumeToken() ?[]const u8 {
+            return "fx-test-resume-token-0123456789";
+        }
+
+        pub fn programResumeExecutable(_: anytype) ?[]const u8 {
+            return "/Users/example/bin/fx";
+        }
+
+        pub fn writeProgramResume(self: *@This(), bytes: []const u8) void {
+            self.written.appendSlice(self.alloc, bytes) catch unreachable;
+        }
+    };
+    var second: Child = .{ .agent = .{ .session_persistence = .{ .v2 = .{ .id_text = "second-session" } } } };
+    var app: FakeApp = .{
+        .main_agent = .{ .session_persistence = .{ .v2 = .{ .id_text = "first-session" } } },
+        .instances = .{ .first_open = false },
+    };
+    defer app.child_agents.deinit(alloc);
+    defer app.written.deinit(alloc);
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(FakeApp).reportProgramResume(&app);
+
+    // The report carries its resume argument in base64, so the test looks for each ID's base64.
+    const base64 = std.base64.standard.Encoder;
+    var second_b64: [base64.calcSize("second-session".len)]u8 = undefined;
+    var first_b64: [base64.calcSize("first-session".len)]u8 = undefined;
+    _ = base64.encode(&second_b64, "second-session");
+    _ = base64.encode(&first_b64, "first-session");
+    try std.testing.expect(std.mem.find(u8, app.written.items, &second_b64) != null);
+    try std.testing.expect(std.mem.find(u8, app.written.items, &first_b64) == null);
+}
+
+test "the Rex resume rule notice reaches the open instance once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    const Outcome = enum { added, unchanged };
+    const RexRule = struct {
+        outcome: ?Outcome = null,
+
+        pub fn takeOutcome(self: *@This()) ?Outcome {
+            const outcome = self.outcome;
+            self.outcome = null;
+            return outcome;
+        }
+    };
+    const Child = struct { agent: agents.Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_rule: RexRule = .{},
+    };
+    var second: Child = .{ .agent = .{} };
+    var app: FakeApp = .{ .instances = .{ .first_open = false }, .rex_rule = .{ .outcome = .added } };
+    defer app.child_agents.deinit(alloc);
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(FakeApp).noticeRexRule(&app);
+
+    try std.testing.expect(!app.main_agent.worker.hasPendingEvents());
+    var events = second.agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 1), events.items.len);
+    try std.testing.expectEqualStrings("fx added its Rex resume rule", events.items[0].semantic_notice.body);
+}
+
+test "the Rex resume rule notice is dropped, and main takes none, when no instance is open" {
+    const alloc = std.testing.allocator;
+    const Outcome = enum { added, unchanged };
+    const RexRule = struct {
+        outcome: ?Outcome = null,
+
+        pub fn takeOutcome(self: *@This()) ?Outcome {
+            const outcome = self.outcome;
+            self.outcome = null;
+            return outcome;
+        }
+    };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*struct { agent: agents.Agent }) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_rule: RexRule = .{},
+    };
+    var app: FakeApp = .{ .instances = .{ .first_open = false }, .rex_rule = .{ .outcome = .added } };
+    defer app.child_agents.deinit(alloc);
+
+    Runtime(FakeApp).noticeRexRule(&app);
+
+    try std.testing.expect(!app.main_agent.worker.hasPendingEvents());
+}
+
+test "the Rex rule takes its state folder from the first open instance once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    const Session = struct {
+        store: struct { home: []const u8 },
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        session_persistence: struct { v2: ?Session = null } = .{},
+    };
+    const Child = struct { agent: Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/Users/example/project",
+        main_agent: Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_resume_rule_enabled: bool = false,
+        rex_rule: struct {
+            state_dir: ?[]u8 = null,
+
+            pub fn start(self: *@This(), start_alloc: std.mem.Allocator, args: @import("../rex_rule/installer.zig").StartArgs) void {
+                self.state_dir = start_alloc.dupe(u8, args.state_dir) catch unreachable;
+            }
+        } = .{},
+    };
+    var second: Child = .{ .agent = .{ .session_persistence = .{ .v2 = .{ .store = .{ .home = "/Users/example/.fx" } } } } };
+    var app: FakeApp = .{ .instances = .{ .first_open = false } };
+    defer app.child_agents.deinit(alloc);
+    defer if (app.rex_rule.state_dir) |dir| alloc.free(dir);
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(FakeApp).startRexRule(&app, "/Users/example/.fx/sessions/second-session");
+
+    const expected = try profile_paths.rootPath(alloc, "/Users/example/.fx", &.{Runtime(FakeApp).rex_state_dir_name});
+    defer alloc.free(expected);
+    try std.testing.expect(app.rex_rule.state_dir != null);
+    try std.testing.expectEqualStrings(expected, app.rex_rule.state_dir.?);
+}
+
+/// Traces one scope into a temporary file while a test runs, and reads back what it wrote.
+const TraceCapture = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    fn start(alloc: std.mem.Allocator, scope: []const u8) !TraceCapture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(dir_path);
+        const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, "trace.log" });
+        errdefer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, path, scope);
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    /// Stops the trace and returns what it wrote. The caller frees it.
+    fn finish(self: *const TraceCapture, alloc: std.mem.Allocator) ![]u8 {
+        debug_trace.shutdown();
+        var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{});
+        defer file.close(io_mod.getIo());
+        return io_mod.readFileToEnd(alloc, &file, 4096);
+    }
+
+    fn deinit(self: *TraceCapture, alloc: std.mem.Allocator) void {
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
+const RexRenameChild = struct { agent: agents.Agent };
+
+const RexRenameFake = struct {
+    deferred: bool = true,
+    requests: usize = 0,
+    title: []const u8 = "",
+
+    pub fn deferUntilFirstFrame(self: *@This()) void {
+        self.deferred = true;
+    }
+
+    pub fn takeDeferred(self: *@This()) bool {
+        const deferred = self.deferred;
+        self.deferred = false;
+        return deferred;
+    }
+
+    pub fn request(self: *@This(), _: std.mem.Allocator, args: anytype) void {
+        self.requests += 1;
+        self.title = args.title;
+    }
+};
+
+const RexRenameApp = struct {
+    alloc: std.mem.Allocator = std.testing.allocator,
+    workspace_root: []const u8 = "/Users/example/project",
+    rex_session_rename_enabled: bool = true,
+    main_agent: agents.Agent = .{},
+    child_agents: std.ArrayList(*RexRenameChild) = .empty,
+    instances: struct { first_open: bool = true } = .{},
+    rex_rename: RexRenameFake = .{},
+};
+
+test "a resume report with no open instance writes nothing and traces the drop" {
+    const alloc = std.testing.allocator;
+    const ui_program_resume = @import("../../ui/terminal/program_resume.zig");
+    const Session = struct {
+        id_text: []const u8,
+
+        pub fn saved(_: *const @This()) bool {
+            return true;
+        }
+
+        pub fn id(self: *const @This()) []const u8 {
+            return self.id_text;
+        }
+
+        pub fn folderPath(_: *const @This(), _: std.mem.Allocator) ![]u8 {
+            return error.FolderUnavailable;
+        }
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        session_persistence: struct { v2: ?Session = null } = .{},
+    };
+    const Child = struct { agent: Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/Users/example/project",
+        main_agent: Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        program_resume: ui_program_resume.Reporter = .{},
+        writes: usize = 0,
+
+        pub fn programResumeToken() ?[]const u8 {
+            return "fx-test-resume-token-0123456789";
+        }
+
+        pub fn programResumeExecutable(_: anytype) ?[]const u8 {
+            return "/Users/example/bin/fx";
+        }
+
+        pub fn writeProgramResume(self: *@This(), _: []const u8) void {
+            self.writes += 1;
+        }
+    };
+    var app: FakeApp = .{ .main_agent = .{ .session_persistence = .{ .v2 = .{ .id_text = "first-session" } } }, .instances = .{ .first_open = false } };
+    defer app.child_agents.deinit(alloc);
+
+    var capture = try TraceCapture.start(alloc, "program_resume");
+    defer capture.deinit(alloc);
+    defer debug_trace.resetForTest();
+    Runtime(FakeApp).reportProgramResume(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqual(@as(usize, 0), app.writes);
+    try std.testing.expect(std.mem.find(u8, trace, "report dropped reason=no_open_instance") != null);
+}
+
+test "the Rex rule start is traced and starts nothing when no instance is open" {
+    const alloc = std.testing.allocator;
+    const Session = struct {
+        store: struct { home: []const u8 },
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        session_persistence: struct { v2: ?Session = null } = .{},
+    };
+    const Child = struct { agent: Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/Users/example/project",
+        main_agent: Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_resume_rule_enabled: bool = false,
+        rex_rule: struct {
+            state_dir: ?[]u8 = null,
+
+            pub fn start(self: *@This(), start_alloc: std.mem.Allocator, args: @import("../rex_rule/installer.zig").StartArgs) void {
+                self.state_dir = start_alloc.dupe(u8, args.state_dir) catch unreachable;
+            }
+        } = .{},
+    };
+    var app: FakeApp = .{
+        .main_agent = .{ .session_persistence = .{ .v2 = .{ .store = .{ .home = "/Users/example/.fx" } } } },
+        .instances = .{ .first_open = false },
+    };
+    defer app.child_agents.deinit(alloc);
+    defer if (app.rex_rule.state_dir) |dir| alloc.free(dir);
+
+    var capture = try TraceCapture.start(alloc, "rex_rule");
+    defer capture.deinit(alloc);
+    defer debug_trace.resetForTest();
+    Runtime(FakeApp).startRexRule(&app, "/Users/example/.fx/sessions/second-session");
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expect(app.rex_rule.state_dir == null);
+    try std.testing.expect(std.mem.find(u8, trace, "start dropped reason=no_open_instance") != null);
+}
+
+test "the Rex session rename follows the first open instance once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    var second: RexRenameChild = .{ .agent = .{} };
+    defer second.agent.session_title.deinit(alloc);
+    try second.agent.session_title.appendSlice(alloc, "second title");
+    var app: RexRenameApp = .{ .instances = .{ .first_open = false }, .rex_rename = .{ .deferred = false } };
+    defer app.main_agent.session_title.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+    try app.main_agent.session_title.appendSlice(alloc, "first title");
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(RexRenameApp).renameRexSession(&app, &second.agent);
+
+    try std.testing.expectEqual(@as(usize, 1), app.rex_rename.requests);
+    try std.testing.expectEqualStrings("second title", app.rex_rename.title);
+}
+
+test "the deferred Rex session rename after the first frame follows the first open instance once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    var second: RexRenameChild = .{ .agent = .{} };
+    defer second.agent.session_title.deinit(alloc);
+    try second.agent.session_title.appendSlice(alloc, "second title");
+    var app: RexRenameApp = .{ .instances = .{ .first_open = false } };
+    defer app.main_agent.session_title.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+    try app.main_agent.session_title.appendSlice(alloc, "first title");
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(RexRenameApp).renameRexSessionAfterFirstFrame(&app);
+
+    try std.testing.expectEqual(@as(usize, 1), app.rex_rename.requests);
+    try std.testing.expectEqualStrings("second title", app.rex_rename.title);
+}
+
+test "a deferred Rex session rename with no open instance is traced and sent nowhere" {
+    const alloc = std.testing.allocator;
+    var app: RexRenameApp = .{ .instances = .{ .first_open = false } };
+    defer app.main_agent.session_title.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+    try app.main_agent.session_title.appendSlice(alloc, "first title");
+
+    var capture = try TraceCapture.start(alloc, "rex_rename");
+    defer capture.deinit(alloc);
+    defer debug_trace.resetForTest();
+    Runtime(RexRenameApp).renameRexSessionAfterFirstFrame(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqual(@as(usize, 0), app.rex_rename.requests);
+    try std.testing.expect(std.mem.find(u8, trace, "rename dropped reason=no_open_instance") != null);
 }
 
 test "app_session_runtime says again that persistence is degraded when the warning could not be written" {

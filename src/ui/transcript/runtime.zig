@@ -5,6 +5,8 @@ const transcript_window_shell = @import("transcript_window_shell.zig");
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const agent_tool_presentation = @import("../../core/agent/runtime/tool_presentation.zig");
+const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
+const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const file_mutation_execution = @import("../../core/tooling/file_mutation_execution.zig");
 const tool_result_display = @import("../../core/tooling/tool_result_display.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -22,7 +24,6 @@ const footer_viewport_runtime = @import("../footer/viewport.zig");
 const render_request = @import("../render_request.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
-const user_message_card = @import("../assistant/user_message_card.zig");
 const render_engine = @import("../render_engine.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_io = @import("io.zig");
@@ -3133,7 +3134,7 @@ test "a provisional row keeps its call's arguments once they are whole, while th
     try std.testing.expectEqual(@as(usize, 1), runtime.notebook.tool_details.items.len);
 }
 
-test "a provider's search that streamed in and completed no longer streams, and one cancelled while it streamed still does" {
+test "a provider's search that streamed in and ran no longer streams, whether it completed or failed, and one cancelled while it streamed still does" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{};
     defer runtime.deinit(alloc);
@@ -3144,6 +3145,13 @@ test "a provider's search that streamed in and completed no longer streams, and 
     _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = done, .tool_name = "exa_search", .activity_kind = .read, .arguments_json = arguments_json } });
     _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = done, .outcome = .{ .kind = .completed, .summary = "Searched zig 0.17" }, .result = "{\"results\":[]}" } });
     try std.testing.expect(!runtime.toolDetailForEntry(runtime.toolActivityRecord(done).?.entry_id).?.streaming);
+
+    // A search the provider ran and that failed had its whole arguments too,
+    // so Ctrl+O shows them live, as after a resume.
+    const failed = types.ToolLifecycleId{ .turn_id = 7, .call_id = "provider-search-failed" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = failed, .tool_name = "exa_search", .activity_kind = .read, .arguments_json = arguments_json } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = failed, .outcome = .{ .kind = .failed, .summary = "Failed zig 0.17" }, .result = "{\"error\":{\"type\":\"tool_execution_failed\",\"message\":\"rate limit\"}}" } });
+    try std.testing.expect(!runtime.toolDetailForEntry(runtime.toolActivityRecord(failed).?.entry_id).?.streaming);
 
     const cancelled = types.ToolLifecycleId{ .turn_id = 7, .call_id = "streaming-read" };
     _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = cancelled, .tool_name = "read_tool_result", .activity_kind = .read, .arguments_json = "{\"handle\":\"result-1111.txt\"}" } });
@@ -5894,15 +5902,17 @@ pub const TranscriptRuntime = struct {
         self.dropResetKeptFlow(alloc);
         self.footer_viewport.deinit(alloc);
         self.ui_observer.deinit(alloc);
-        const shown_entries = self.assistant_tail.items.len;
-        var staged_events: usize = 0;
-        for (self.staged_assistant_tails.items) |staged| staged_events += staged.events.len;
-        if (shown_entries > 0 or staged_events > 0) {
-            debug_trace.logf(
-                "transcript",
-                "assistant tail dropped kind=assistant_tail size={d} staged_events={d} reason=deinit",
-                .{ shown_entries, staged_events },
-            );
+        if (debug_trace.isScopeEnabled("transcript")) {
+            const shown_entries = self.assistant_tail.items.len;
+            var staged_events: usize = 0;
+            for (self.staged_assistant_tails.items) |staged| staged_events += staged.events.len;
+            if (shown_entries > 0 or staged_events > 0) {
+                debug_trace.logf(
+                    "transcript",
+                    "assistant tail dropped kind=assistant_tail size={d} staged_events={d} reason=deinit",
+                    .{ shown_entries, staged_events },
+                );
+            }
         }
         self.discardStagedAssistantTail();
         if (self.staged_assistant_tails_alloc) |list_alloc| {
@@ -6270,7 +6280,10 @@ pub const TranscriptRuntime = struct {
                 started.reconciles_provisional_call_id,
                 started.tool_name,
                 started.activity_kind,
-                started.arguments_json,
+                // The call's own arguments, as its provisional row and a
+                // resumed session keep them, so the row reads the command
+                // that core's status line names.
+                started.own_arguments_json orelse started.arguments_json,
                 started.place_after_current_transcript,
                 started.command_placement,
             ),
@@ -7292,6 +7305,33 @@ pub const TranscriptRuntime = struct {
         return &self.notebook.tool_details.items[search.index];
     }
 
+    /// Names a started command call's row from the call's own arguments,
+    /// or a call that acts on a terminal session from the command the
+    /// session runs (`tooling_presentation.startedCommandRow`), as the TUI
+    /// and `fx ask` both do.
+    pub fn nameStartedCommand(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        registry: tool_dispatch.Registry,
+        workspace_root: []const u8,
+        sessions: ?tooling_presentation.LiveSessions,
+        started: @FieldType(types.ToolLifecycleEvent, "authoritative_started"),
+    ) void {
+        const arguments_json = started.own_arguments_json orelse started.arguments_json orelse return;
+        const call: types.ToolCall = .{ .id = started.id.call_id, .name = started.tool_name, .arguments_json = arguments_json };
+        switch (tooling_presentation.startedCommandRow(alloc, registry, workspace_root, sessions, call)) {
+            .none, .session, .unnamed => {},
+            .named => |row| {
+                defer alloc.free(row.display);
+                self.setToolCommandMetadata(alloc, started.id, row.display, row.action_label) catch |err| debug_trace.logf(
+                    "ui_activity",
+                    "command metadata unavailable turn_id={d} err={s}",
+                    .{ started.id.turn_id, @errorName(err) },
+                );
+            },
+        }
+    }
+
     pub fn setToolCommandMetadata(
         self: *TranscriptRuntime,
         alloc: Allocator,
@@ -7456,10 +7496,8 @@ pub const TranscriptRuntime = struct {
             null;
         defer if (projected_shell_result) |value| alloc.free(value);
         const presentation_result = projected_shell_result orelse (result.display_output orelse result.output);
-        var check_arena = std.heap.ArenaAllocator.init(alloc);
-        defer check_arena.deinit();
         const check_found_command_ended = shell_command and
-            try agent_tool_presentation.checkFoundCommandEnded(check_arena.allocator(), call, result.output);
+            try agent_tool_presentation.checkFoundCommandEnded(call, result.output);
         const command_artifact_handle = if (!deferred and
             !permission_denied and
             activity_kind == .command and
@@ -7878,10 +7916,12 @@ pub const TranscriptRuntime = struct {
         const detail = self.toolDetailPtr(entry_id).?;
         detail.activity_kind = activity_kind;
         detail.outcome = outcome;
-        // A call that completed had its whole arguments, even a provider's
-        // own search, which ends with no start of fx's own to say so. One
-        // cancelled while they streamed in keeps what came.
-        if (outcome == .completed) detail.streaming = false;
+        // A call that ran had its whole arguments: one that completed, or
+        // one with a result, as a provider's own search that failed has. A
+        // provider's search ends with no start of fx's own to say so. One
+        // cancelled or refused while its arguments streamed in has no result
+        // and keeps what came.
+        if (outcome == .completed or pending.result != null or pending.result_handle != null) detail.streaming = false;
         detail.fallback_disposition = null;
         if (pending.result) |owned| {
             if (detail.result) |old| alloc.free(old);

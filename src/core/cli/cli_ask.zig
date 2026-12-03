@@ -1,6 +1,5 @@
 const std = @import("std");
 const toolbox = @import("../tooling/toolbox.zig");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -26,7 +25,6 @@ const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
-const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -39,6 +37,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const closer = @import("../agent/runtime/closer.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const session_title_generation = @import("../session/session_title_generation.zig");
@@ -58,15 +57,11 @@ const cli_flags = @import("cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 const mcp_elicitation = @import("../mcp/elicitation.zig");
-const mcp_access_policy = @import("../mcp/access_policy.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
-const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
-const permission_gate = @import("../permissions/permission_gate.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permissions = @import("../permissions/permissions.zig");
 const recovery_policy = @import("../recovery/recovery.zig");
@@ -95,7 +90,6 @@ else
     struct {};
 const builtin_tools = @import("../../builtins/tools.zig");
 const shell_projection = @import("../../builtins/shell_projection.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_args = @import("../tooling/tool_args.zig");
@@ -108,7 +102,6 @@ const tool_runtime = @import("../tooling/tool_runtime.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
-const tool_specs = @import("../tooling/tool_specs.zig");
 const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("../tooling/web_search_runtime.zig");
 const types = @import("../shared/types.zig");
@@ -144,40 +137,32 @@ const supports_headless_interrupt = switch (std_builtin.target.os.tag) {
 
 const HeadlessInterruptInstallError = error{HeadlessInterruptBusy};
 const headless_interrupt_exit_code: u8 = 130;
-const headless_termination_exit_code: u8 = 143;
 
+/// SIGINT is the user's Ctrl+C, which cancels the turn as Esc does. SIGTERM
+/// and SIGHUP close fx instead: the closer saves every request in flight
+/// marked clean and leaves the turn open for the next launch, then stops the
+/// hook groups and ends fx by the signal (`closer.zig`,
+/// `tests/tla/recovery/HeadlessClose.tla` CloseResumes, InterruptCancels).
 const headless_interrupt = if (supports_headless_interrupt) struct {
     var coordinator_mutex: std.Io.Mutex = .init;
     var coordinator_active = false;
     var cancel_requested = std.atomic.Value(bool).init(false);
-    var requested_signal = std.atomic.Value(u8).init(0);
     var test_after_reset_before_install: if (std_builtin.is_test) ?*const fn () void else void =
         if (std_builtin.is_test) null else {};
     var test_after_restore: if (std_builtin.is_test) ?*const fn () void else void =
         if (std_builtin.is_test) null else {};
 
-    fn handle(signal: std.posix.SIG) callconv(.c) void {
+    fn handle(_: std.posix.SIG) callconv(.c) void {
         // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
         hooks_host.killLiveGroups();
-        _ = requested_signal.cmpxchgStrong(
-            0,
-            @intCast(@backingInt(signal)),
-            .seq_cst,
-            .seq_cst,
-        );
         cancel_requested.store(true, .seq_cst);
-    }
-
-    fn exitCode() u8 {
-        return switch (@as(std.posix.SIG, @fromBackingInt(@intCast(requested_signal.load(.seq_cst))))) {
-            std.posix.SIG.TERM => headless_termination_exit_code,
-            else => headless_interrupt_exit_code,
-        };
     }
 
     const Scope = struct {
         old_sigint_action: std.posix.Sigaction = undefined,
         old_sigterm_action: std.posix.Sigaction = undefined,
+        /// Null when SIGHUP started ignored and the install left it so.
+        old_sighup_action: ?std.posix.Sigaction = null,
         installed: bool = false,
 
         fn install(enabled: bool) HeadlessInterruptInstallError!Scope {
@@ -186,21 +171,35 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             defer coordinator_mutex.unlock(io_mod.getIo());
             if (coordinator_active) return error.HeadlessInterruptBusy;
 
-            const action: std.posix.Sigaction = .{
+            const cancel_action: std.posix.Sigaction = .{
                 .handler = .{ .handler = handle },
                 .mask = std.posix.sigemptyset(),
                 .flags = 0,
             };
+            // Without the closer thread, fx still stops the hook groups and
+            // ends by the signal, but saves nothing marked clean.
+            const finish: closer.Finish = hooks_host.exitBySignal;
+            const close_action: std.posix.Sigaction = .{
+                .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
             var scope = Scope{};
-            requested_signal.store(0, .seq_cst);
             cancel_requested.store(false, .seq_cst);
             if (std_builtin.is_test) {
                 if (test_after_reset_before_install) |hook| hook();
             }
-            std.posix.sigaction(std.posix.SIG.INT, &action, &scope.old_sigint_action);
-            std.posix.sigaction(std.posix.SIG.TERM, &action, &scope.old_sigterm_action);
-            // A hang-up has no turn to cancel: it stops the hook groups and ends the process (R3.9).
-            hooks_host.installExitSignals(&hooks_host.hangup_exit_signals);
+            std.posix.sigaction(std.posix.SIG.INT, &cancel_action, &scope.old_sigint_action);
+            std.posix.sigaction(std.posix.SIG.TERM, &close_action, &scope.old_sigterm_action);
+            // A parent that starts fx with SIGHUP ignored, as `nohup` does,
+            // expects fx not to take it.
+            var hup: std.posix.Sigaction = undefined;
+            std.posix.sigaction(std.posix.SIG.HUP, null, &hup);
+            if (hup.handler.handler != std.posix.SIG.IGN) {
+                var old_hup: std.posix.Sigaction = undefined;
+                std.posix.sigaction(std.posix.SIG.HUP, &close_action, &old_hup);
+                scope.old_sighup_action = old_hup;
+            }
             coordinator_active = true;
             scope.installed = true;
             return scope;
@@ -208,22 +207,27 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
 
         fn restore(self: *Scope, redeliver: bool) void {
             if (!self.installed) return;
+            // Before the signals go back, so no close signal lands between.
+            // A run that ends after fx took a close signal, such as one whose
+            // sign-in helper the closer stopped, waits here for the closer to
+            // end fx by the signal (`tests/tla/recovery/HeadlessClose.tla`
+            // OneEnd).
+            closer.claimExit();
             coordinator_mutex.lockUncancelable(io_mod.getIo());
             defer coordinator_mutex.unlock(io_mod.getIo());
             std.debug.assert(coordinator_active);
             std.posix.sigaction(std.posix.SIG.INT, &self.old_sigint_action, null);
             std.posix.sigaction(std.posix.SIG.TERM, &self.old_sigterm_action, null);
-            hooks_host.restoreExitSignals(&hooks_host.hangup_exit_signals);
+            if (self.old_sighup_action) |old| std.posix.sigaction(std.posix.SIG.HUP, &old, null);
             if (std_builtin.is_test) {
                 if (test_after_restore) |hook| hook();
             }
             if (redeliver and cancel_requested.load(.seq_cst)) {
-                const signal: std.posix.SIG = @fromBackingInt(@intCast(requested_signal.load(.seq_cst)));
                 // A cancelled sign-in helper may still be stopping in its own
                 // process group (`tests/tla/process_group/ProcessGroup.tla`
                 // `OwnerStop`).
                 process_group.stopAll();
-                _ = std.c.raise(signal);
+                _ = std.c.raise(std.posix.SIG.INT);
                 // A test's restored handler returns and the test binary goes
                 // on, so later tests must be able to start runs again.
                 if (std_builtin.is_test) process_group.resetStopForTest();
@@ -245,10 +249,6 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         }
     };
 } else struct {
-    fn exitCode() u8 {
-        return headless_interrupt_exit_code;
-    }
-
     const Scope = struct {
         fn install(_: bool) HeadlessInterruptInstallError!Scope {
             return .{};
@@ -1434,7 +1434,7 @@ fn selectAskOutputMode(opts: OutputModeOptions) OutputMode {
 }
 
 fn interruptStreamResultExitCode(stream_events: bool) u8 {
-    const code = headless_interrupt.exitCode();
+    const code = headless_interrupt_exit_code;
     if (stream_events) {
         debug_trace.logf("cli_ask", "stream result dropped reason=interrupted exit={d}", .{code});
     }
@@ -1765,7 +1765,7 @@ fn runWithParsedOptions(
     }
 
     return if (interrupt_scope.requested())
-        headless_interrupt.exitCode()
+        headless_interrupt_exit_code
     else
         result.exit_code;
 }
@@ -1872,10 +1872,63 @@ fn missingCredentialResult(
     };
 }
 
+const AskExitScope = struct {
+    alloc: Allocator,
+    owned_prompt: ?[]u8 = null,
+    startup: ?*startup_state.StartupState = null,
+    shutdown_command_auth: bool = false,
+    gateway_pool: ?*http_pool.HttpPool = null,
+    owned_resumed_model: ?[]u8 = null,
+    presenter: ?*?ask_presentation.Runtime = null,
+    ctx: ?*AskContext = null,
+    routed_credential: ?*?credentials.Credential = null,
+    token_pass_run: ?*?token_pass_check.Check = null,
+    restored_image_catalog: ?[]types.ImageAttachment = null,
+    current_images: ?[]types.ImageAttachment = null,
+    delete_unreferenced_images: bool = false,
+    authorized_image_catalog: ?[]types.ImageAttachment = null,
+    tool_projection: ?*tool_projection_mod.EffectiveToolProjection = null,
+    context_history: ?[]types.HistoryTurn = null,
+    title_task: ?*session_title_generation.Task = null,
+    toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
+
+    noinline fn release(self: *const AskExitScope) void {
+        if (self.toolbox_arena_state) |arena| arena.deinit();
+        if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
+        if (self.context_history) |h| types.freeHistoryTurnSlice(self.alloc, h);
+        if (self.tool_projection) |proj| proj.deinit(self.alloc);
+        if (self.authorized_image_catalog) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
+        if (self.delete_unreferenced_images and !self.ctx.?.prompt_snapshot_committed) {
+            image_attachments.deleteUnreferencedImageSnapshots(self.current_images.?, self.restored_image_catalog.?);
+        }
+        if (self.current_images) |imgs| types.freeImageAttachmentSlice(self.alloc, imgs);
+        if (self.restored_image_catalog) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
+        if (self.token_pass_run) |tp_ptr| {
+            if (tp_ptr.*) |*check| check.finish(self.alloc, "ask_finished");
+        }
+        if (self.routed_credential) |cred_ptr| {
+            if (cred_ptr.*) |*cred| cred.deinit(self.alloc);
+        }
+        if (self.ctx) |c| c.deinit();
+        if (self.presenter) |p_ptr| {
+            if (p_ptr.*) |*value| value.deinit();
+        }
+        if (self.owned_resumed_model) |m| self.alloc.free(m);
+        if (self.gateway_pool) |pool| {
+            if (pool.deinit() == .destroyed) self.alloc.destroy(pool);
+        }
+        if (self.shutdown_command_auth) command_auth.shutdown();
+        if (self.startup) |s| s.deinit(self.alloc);
+        if (self.owned_prompt) |p| self.alloc.free(p);
+    }
+};
+
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
     var cfg = initial_cfg;
+    var scope: AskExitScope = .{ .alloc = alloc };
+    defer scope.release();
     const owned_prompt = try alloc.dupe(u8, prompt);
-    defer alloc.free(owned_prompt);
+    scope.owned_prompt = owned_prompt;
 
     try checkHeadlessCancellation(options.deps);
     // A Ctrl-C ends a startup login refresh that has not sent yet. Once the
@@ -1910,21 +1963,17 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             options.model_override,
             options.settings_overrides,
         );
-    defer startup.deinit(alloc);
-    defer command_auth.shutdown();
+    scope.startup = &startup;
+    scope.shutdown_command_auth = true;
     try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
     // Bind gateway chat traffic to a per-process connection pool and warm one
     // connection in the background while the rest of startup continues.
-    var gateway_pool: ?*http_pool.HttpPool = null;
-    defer if (gateway_pool) |pool| {
-        if (pool.deinit() == .destroyed) alloc.destroy(pool);
-    };
     if (io_mod.getenv("FX_BENCH") == null and startup.provider == .gateway) {
         if (alloc.create(http_pool.HttpPool)) |pool| {
             pool.* = http_pool.HttpPool.init(alloc);
-            gateway_pool = pool;
+            scope.gateway_pool = pool;
             if (cfg.provider_set.gateway.agent_stream) |stream| {
                 var stamped = stream;
                 stamped.context = pool;
@@ -1946,7 +1995,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer notice_writer.deinit();
         if (diagnostic.note()) |text| {
-            try notice_writer.writer.print("fx ask: note: {s}", .{text});
+            const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
+            try notice_writer.writer.print("fx ask: {s}: {s}", .{ label, text });
         } else {
             try notice_writer.writer.print(
                 "fx ask: config {s}: {s}",
@@ -1981,13 +2031,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference);
     }
 
-    var owned_resumed_model: ?[]u8 = null;
-    defer if (owned_resumed_model) |model| alloc.free(model);
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
     var presenter: ?ask_presentation.Runtime = null;
-    defer if (presenter) |*value| value.deinit();
+    scope.presenter = &presenter;
     var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
-    defer ctx.deinit();
+    scope.ctx = &ctx;
     ctx.use_process_interrupt_flag = options.deps.install_headless_interrupt;
     try ctx.checkCancellation();
     var worker_events_drained = false;
@@ -2048,8 +2096,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         if (startup.model_source == .process_override) {
             ctx.model = startup.selected_model;
         } else if (ctx.requested_resume != null) {
-            owned_resumed_model = try alloc.dupe(u8, ctx.model);
-            ctx.model = owned_resumed_model.?;
+            scope.owned_resumed_model = try alloc.dupe(u8, ctx.model);
+            ctx.model = scope.owned_resumed_model.?;
         }
         // Environment precedence survives resume without rewriting the saved
         // profile preference. CLI flags below remain the final per-run layer.
@@ -2098,11 +2146,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .fast_mode = ctx.fast_mode,
             .ultrafast_mode = ctx.ultrafast_mode,
         }, options.output_mode == .terminal_no_color);
+        presenter.?.command_rows = .{
+            .registry = ctx.toolRegistry(),
+            .workspace_root = ctx.workspace_root,
+            .sessions = .{ .terminal_client = &ctx.terminal_client, .managed_executions = &ctx.managed_executions },
+        };
         ctx.presenter = &presenter.?;
     }
 
     var routed_credential: ?credentials.Credential = null;
-    defer if (routed_credential) |*credential| credential.deinit(alloc);
+    scope.routed_credential = &routed_credential;
     if (cfg.auth_mode == .host_managed) {
         ctx.api_key = "";
         ctx.gateway_team = null;
@@ -2123,9 +2176,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 startup.credential_source_preference
             else
                 null;
+            // The same Ctrl-C rule as the startup refresh above: it ends a
+            // resumed session's refresh that has not sent.
+            var routed_transport: oauth_transport.Cancellable = .{
+                .inner = cfg.gateway_provider.oauth_transport,
+                .cancel_flag = startupCancelFlag(options.deps, &never_interrupted),
+                .cancel_until_sent = true,
+            };
             routed_credential = try auth_runtime.prepareCredential(
                 alloc,
-                cfg.gateway_provider.oauth_transport,
+                routed_transport.provider(),
                 cfg.secret_store,
                 ctx.provider,
                 preferred_source,
@@ -2135,6 +2195,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
             break :routed &routed_credential.?;
         };
+        // A Ctrl-C after the resumed session's refresh sent ends the run here,
+        // before the Token Pass check or the image catalog starts.
+        try ctx.checkCancellation();
         ctx.api_key = credential.token;
         ctx.gateway_team = credential.gatewayTeam();
         ctx.credential_source = credential.source;
@@ -2151,7 +2214,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // when nothing chose the model. The check refreshes the saved answer
     // while the turn runs, and waits for it only when fx has none.
     var token_pass_run: ?token_pass_check.Check = null;
-    defer if (token_pass_run) |*check| check.finish(alloc, "ask_finished");
+    scope.token_pass_run = &token_pass_run;
     // Unit tests share the real provider bundles, so a test's check would ask
     // AI Gateway, and a request it walked away from frees into the test
     // allocator after the test ended.
@@ -2198,14 +2261,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
 
     const restored_image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
-    defer types.freeImageAttachmentSlice(alloc, restored_image_catalog);
+    scope.restored_image_catalog = restored_image_catalog;
     const restored_image_bounds = try image_attachments.calculate_next_image_id(restored_image_catalog);
 
     const current_images = try types.dupeImageAttachmentSlice(alloc, options.images);
-    defer types.freeImageAttachmentSlice(alloc, current_images);
-    defer if (options.save_session and !ctx.prompt_snapshot_committed) {
-        image_attachments.deleteUnreferencedImageSnapshots(current_images, restored_image_catalog);
-    };
+    scope.current_images = current_images;
+    scope.delete_unreferenced_images = options.save_session;
     if (current_images.len > 0) {
         try ctx.checkCancellation();
         _ = std.math.add(
@@ -2219,7 +2280,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
 
     const authorized_image_catalog = try ctx.session.snapshotImageCatalog(alloc, current_images);
-    defer types.freeImageAttachmentSlice(alloc, authorized_image_catalog);
+    scope.authorized_image_catalog = authorized_image_catalog;
 
     try ctx.checkCancellation();
     ctx.loaded_skills = try options.deps.load_skills(
@@ -2258,21 +2319,18 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .subagent_available = ctx.subagent_host != null,
         .behind_toolbox = ctx.toolbox_behind.slice(),
     }, session_child_capability != null, ctx.sandbox_policy != null);
-    defer tool_projection.deinit(alloc);
+    scope.tool_projection = &tool_projection;
 
     const context_history = try ctx.session.snapshotHistory(alloc);
-    defer types.freeHistoryTurnSlice(alloc, context_history);
-    const root_user_intent_context = try auto_classifier_context.buildCanonicalRootUserContext(
-        alloc,
-        owned_prompt,
-        ctx.session.agent.history.items,
-    );
-    defer alloc.free(root_user_intent_context);
+    scope.context_history = context_history;
     ctx.active_turn_id = debug_trace.nextTurnId();
     ctx.user_turn_id = ctx.active_turn_id;
 
     const job: worker_runtime.QueuedPrompt = .{
         .turn_id = ctx.active_turn_id,
+        // The user gave `fx ask` this prompt. A report's turn after it takes
+        // the report's author.
+        .author = .user,
         .prompt = owned_prompt,
         .images = current_images,
         .authorized_image_catalog = authorized_image_catalog,
@@ -2285,7 +2343,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .permission_mode = ctx.permission_mode,
         .history = context_history,
         .unversioned_history_count = ctx.session.unversionedHistoryEnd(),
-        .root_user_intent_context = root_user_intent_context,
         .grants = &.{},
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
@@ -2302,9 +2359,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         owned_prompt,
         options.save_session and ctx.requested_resume == null,
     );
-    defer if (title_task) |task| completeAskTitleTask(&ctx, task);
+    scope.title_task = title_task;
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer toolbox_arena_state.deinit();
+    scope.toolbox_arena_state = &toolbox_arena_state;
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
     const turn_config: agent_runtime.Config = .{
         .system_prompt = cfg.prompt_policy.system_prompt,
@@ -2766,8 +2823,13 @@ fn refreshGatewayCredential(
         debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
         return null;
     }
+    var transport: oauth_transport.Cancellable = .{
+        .inner = ctx.cfg.gateway_provider.oauth_transport,
+        .cancel_flag = ctx.cancelFlag(),
+        .cancel_until_sent = true,
+    };
     var refreshed = (try auth_runtime.refreshCredentialForAccount(
-        ctx.cfg.gateway_provider.oauth_transport,
+        transport.provider(),
         ctx.alloc,
         source,
         mode,
@@ -4651,7 +4713,7 @@ fn mapTerminalAnswer(
         if (ordinal > 0 and ordinal <= options.len) {
             try out.writer.print("{{\"option\":{d}}}", .{ordinal - 1});
         } else {
-            try std.json.Stringify.value(.{ .value = trimmed }, .{}, &out.writer);
+            try text_utils.writeJsonCompact(.{ .value = trimmed }, &out.writer);
         }
         return out.toOwnedSlice();
     }
@@ -5144,11 +5206,11 @@ fn renderTurnStartEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"turn_start\",\"session_id\":");
-    try std.json.Stringify.value(session_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(session_id, &out.writer);
     try out.writer.writeAll(",\"model\":");
-    try std.json.Stringify.value(model, .{}, &out.writer);
+    try text_utils.writeJsonCompact(model, &out.writer);
     try out.writer.writeAll(",\"provider\":");
-    try std.json.Stringify.value(provider, .{}, &out.writer);
+    try text_utils.writeJsonCompact(provider, &out.writer);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
@@ -5162,11 +5224,11 @@ fn renderToolStartEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"tool_start\",\"call_id\":");
-    try std.json.Stringify.value(call_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
-    try std.json.Stringify.value(name, .{}, &out.writer);
+    try text_utils.writeJsonCompact(name, &out.writer);
     try out.writer.writeAll(",\"target\":");
-    try std.json.Stringify.value(target, .{}, &out.writer);
+    try text_utils.writeJsonCompact(target, &out.writer);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
@@ -5181,14 +5243,14 @@ fn renderToolEndEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"tool_end\",\"call_id\":");
-    try std.json.Stringify.value(call_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
-    try std.json.Stringify.value(name, .{}, &out.writer);
+    try text_utils.writeJsonCompact(name, &out.writer);
     try out.writer.writeAll(",\"status\":");
-    try std.json.Stringify.value(status, .{}, &out.writer);
+    try text_utils.writeJsonCompact(status, &out.writer);
     if (err_text) |text| {
         try out.writer.writeAll(",\"error\":");
-        try std.json.Stringify.value(text, .{}, &out.writer);
+        try text_utils.writeJsonCompact(text, &out.writer);
     }
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
@@ -5210,43 +5272,42 @@ fn renderFinalJsonResult(alloc: Allocator, result: PromptRunResult) ![]u8 {
 
 fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     try writer.writeAll("\"output\":");
-    try std.json.Stringify.value(result.assistant_output, .{}, writer);
+    try text_utils.writeJsonCompact(result.assistant_output, writer);
     try writer.writeAll(",\"final_output\":");
-    try std.json.Stringify.value(result.final_output, .{}, writer);
+    try text_utils.writeJsonCompact(result.final_output, writer);
     try writer.print(",\"exit_code\":{d}", .{result.exit_code});
     try writer.writeAll(",\"model\":");
-    try std.json.Stringify.value(result.model, .{}, writer);
+    try text_utils.writeJsonCompact(result.model, writer);
     if (result.served_model.len > 0) {
         try writer.writeAll(",\"served_model\":");
-        try std.json.Stringify.value(result.served_model, .{}, writer);
+        try text_utils.writeJsonCompact(result.served_model, writer);
     }
     try writer.writeAll(",\"resolved_provider\":");
     if (result.resolved_provider.len > 0) {
-        try std.json.Stringify.value(result.resolved_provider, .{}, writer);
+        try text_utils.writeJsonCompact(result.resolved_provider, writer);
     } else {
         try writer.writeAll("null");
     }
     try writer.writeAll(",\"session_id\":");
-    try std.json.Stringify.value(result.session_id, .{}, writer);
+    try text_utils.writeJsonCompact(result.session_id, writer);
     try writer.print(",\"steps\":{d}", .{result.step_count});
     try writer.writeAll(",\"tool_calls\":[");
     for (result.tool_calls, 0..) |tc, i| {
         if (i > 0) try writer.writeAll(",");
         try writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(tc.name, .{}, writer);
+        try text_utils.writeJsonCompact(tc.name, writer);
         try writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(tc.status, .{}, writer);
+        try text_utils.writeJsonCompact(tc.status, writer);
         if (tc.action) |action| {
             try writer.writeAll(",\"action\":");
-            try std.json.Stringify.value(@tagName(action), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(action), writer);
         }
         if (tc.error_category) |category| {
             try writer.writeAll(",\"error\":{\"category\":");
-            try std.json.Stringify.value(@tagName(category), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(category), writer);
             try writer.writeAll(",\"code\":");
-            try std.json.Stringify.value(
+            try text_utils.writeJsonCompact(
                 tc.error_code orelse "tool_failed",
-                .{},
                 writer,
             );
             try writer.writeByte('}');
@@ -5257,14 +5318,14 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         }
         if (tc.ask_question_text) |text| {
             try writer.writeAll(",\"question\":");
-            try std.json.Stringify.value(text, .{}, writer);
+            try text_utils.writeJsonCompact(text, writer);
         }
         if (tc.web_search_completion) |completion| {
             try writer.print(",\"web_search\":{{\"searches\":{d},\"duration_ms\":{d}}}", .{ completion.searches, completion.duration_ms });
         }
         if (tc.web_fetch_completion) |completion| {
             try writer.writeAll(",\"web_fetch\":{\"url\":");
-            try std.json.Stringify.value(completion.url(), .{}, writer);
+            try text_utils.writeJsonCompact(completion.url(), writer);
             try writer.print(",\"bytes\":{d},\"status\":{d},\"duration_ms\":{d},\"cache_hit\":{s},\"artifact\":\"{s}\"}}", .{
                 completion.bytes,
                 completion.status,
@@ -5286,12 +5347,12 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
             if (i > 0) try writer.writeByte(',');
             try writer.writeAll("{\"name\":");
             if (entry.name) |name| {
-                try std.json.Stringify.value(name, .{}, writer);
+                try text_utils.writeJsonCompact(name, writer);
             } else {
                 try writer.writeAll("null");
             }
             try writer.writeAll(",\"id\":");
-            try std.json.Stringify.value(entry.id, .{}, writer);
+            try text_utils.writeJsonCompact(entry.id, writer);
             try writer.writeAll(",\"usage\":");
             try writeUsageJson(writer, entry.usage);
             try writer.writeByte('}');
@@ -5300,7 +5361,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     }
     if (result.error_code) |error_code| {
         try writer.writeAll(",\"error\":");
-        try std.json.Stringify.value(error_code, .{}, writer);
+        try text_utils.writeJsonCompact(error_code, writer);
     }
     if (result.auth_failure) |failure| {
         try writer.writeAll(",\"auth_failure\":");
@@ -5319,11 +5380,11 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     for (result.notices, 0..) |notice, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"topic\":");
-        try std.json.Stringify.value(notice.topic, .{}, writer);
+        try text_utils.writeJsonCompact(notice.topic, writer);
         try writer.writeAll(",\"tone\":");
-        try std.json.Stringify.value(notice.tone, .{}, writer);
+        try text_utils.writeJsonCompact(notice.tone, writer);
         try writer.writeAll(",\"text\":");
-        try std.json.Stringify.value(notice.text, .{}, writer);
+        try text_utils.writeJsonCompact(notice.text, writer);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');
@@ -5336,9 +5397,9 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
 /// so a count reads the same wherever it sits.
 fn writeUsageJson(writer: *std.Io.Writer, usage: types.Usage) !void {
     try writer.writeAll("{\"input_tokens\":");
-    try std.json.Stringify.value(usage.input_tokens, .{}, writer);
+    try text_utils.writeJsonCompact(usage.input_tokens, writer);
     try writer.writeAll(",\"output_tokens\":");
-    try std.json.Stringify.value(usage.output_tokens, .{}, writer);
+    try text_utils.writeJsonCompact(usage.output_tokens, writer);
     // Present only when the provider reports caching, so a missing count
     // never reads as zero cached tokens.
     if (usage.cache_read_tokens) |tokens| try writer.print(",\"cache_read_tokens\":{d}", .{tokens});
@@ -7501,6 +7562,7 @@ test "fx ask captures stop for the run's cancel, not for a subagent report that 
     // worker frees what it queues with `std.heap.c_allocator`.
     const queue_alloc = std.heap.c_allocator;
     try ctx.worker.admitInteractivePrompt(queue_alloc, .{
+        .author = .child,
         .prompt = try queue_alloc.dupe(u8, "report"),
         .images = &.{},
         .model = try queue_alloc.dupe(u8, "model"),
@@ -7776,6 +7838,35 @@ test "headless ask redelivers consumed SIGINT after restoring the previous handl
     const later = try process_group.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" } });
     std.testing.allocator.free(later.stdout);
     std.testing.allocator.free(later.stderr);
+}
+
+test "a headless ask run that ends after fx took a close signal waits for the closer, even before its save" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    closer.resetForTest();
+    defer closer.resetForTest();
+    // The handler takes SIGTERM before any closer thread can wake, so the
+    // save has not begun: the moment between the handler and the closer.
+    closer.handler(.TERM);
+    var scope = try headless_interrupt.Scope.install(true);
+    const Restorer = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), run_scope: *headless_interrupt.Scope) void {
+            run_scope.deinit();
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var restorer = Restorer{};
+    const thread = try std.Thread.spawn(.{}, Restorer.run, .{ &restorer, &scope });
+    while (closer.heldClaimsForTest() == 0 and !restorer.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const held = closer.heldClaimsForTest() == 1 and !restorer.returned.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the restore ends.
+    closer.resetForTest();
+    thread.join();
+    // The run neither ended fx nor gave the signals back.
+    try std.testing.expect(held);
 }
 
 test "headless ask returns nonzero when the restored SIGINT handler returns" {
@@ -11132,11 +11223,11 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
         try deps.append_turn_piece.?(deps.ctx, .{
             .user = .{ .text = @constCast("resume me") },
             .execution = .{},
-            .recovery_record = .{ .save = rec1 },
+            .recovery_record = .{ .save = .{ .record = rec1 } },
         });
-        try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
+        try std.testing.expect(try save_rec(deps.ctx, .{ .save = .{ .record = rec2 } }));
         try std.testing.expect(try save_rec(deps.ctx, .clear));
-        try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
+        try std.testing.expect(try save_rec(deps.ctx, .{ .save = .{ .record = rec2 } }));
     }
 
     var reopened_store = try session_adapter.Store.open(alloc, home);
@@ -12454,4 +12545,45 @@ test "formatStreamStartTarget abbreviates nested new files under symlinked works
     }, null);
     defer alloc.free(target);
     try std.testing.expectEqualStrings("a/b/c/new.txt", target);
+}
+
+/// Stalls a Codex refresh's token request before its send and sets the turn's
+/// cancel from inside the request, as a Ctrl-C does mid-turn.
+const CancelBeforeGatedCodexSend = struct {
+    cancel: *std.atomic.Value(bool),
+
+    fn provider(self: *CancelBeforeGatedCodexSend) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, _: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *CancelBeforeGatedCodexSend = @ptrCast(@alignCast(raw.?));
+        const gate = request.send_gate orelse return error.TestUnexpectedResult;
+        self.cancel.store(true, .seq_cst);
+        if (gate.cancelBeforeSend()) return error.Cancelled;
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a cancel" {
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    var ctx: AskContext = undefined;
+    ctx.alloc = alloc;
+    ctx.cfg = testConfig();
+    ctx.worker = .{};
+    ctx.use_process_interrupt_flag = false;
+    var refresh: CancelBeforeGatedCodexSend = .{ .cancel = &ctx.worker.worker_cancel_requested };
+    ctx.cfg.gateway_provider.oauth_transport = refresh.provider();
+
+    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(@ptrCast(&ctx), alloc, .chatgpt_subscription, .force, null, null));
 }

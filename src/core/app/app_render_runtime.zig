@@ -521,23 +521,91 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyThemeUpdate(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !void {
+            ui_render.noteTerminalMode(light);
             if (!ui_render.themeNeedsUpdate(light, rgb)) return;
+            _ = try redrawInTheme(app, light, rgb);
+        }
 
+        /// Applies a `theme` setting value now, as `/theme` does: `light` or
+        /// `dark` pins fx's own theme, a name loads that theme for the
+        /// terminal's mode, and null follows the terminal. Returns whether a
+        /// named theme took effect; false for a name means it does not fit the
+        /// terminal's mode, so fx shows its own theme, as it would at startup.
+        pub fn applyThemeSetting(app: *App, value: ?[]const u8) !bool {
+            const rgb = ui_render.activeTerminalBackground();
+            const was_pinned = shared_theme.variantPinned();
+            const choice = if (value) |text| shared_theme.classifyValue(text) else null;
+            if (choice) |selected| switch (selected) {
+                .pin_light, .pin_dark => {
+                    shared_theme.setSource(null, true);
+                    _ = try redrawInTheme(app, selected == .pin_light, rgb);
+                    return false;
+                },
+                .custom => |name| {
+                    shared_theme.setSource(name, false);
+                    if (was_pinned) watchTerminalMode(app);
+                    return redrawInTheme(app, terminalLight(), rgb);
+                },
+            };
+            shared_theme.setSource(null, false);
+            if (was_pinned) watchTerminalMode(app);
+            _ = try redrawInTheme(app, terminalLight(), rgb);
+            return false;
+        }
+
+        /// The terminal's mode for resolving a theme: the last detected one,
+        /// or the applied theme's when fx never detected it (it started
+        /// pinned); `watchTerminalMode` then corrects it from the terminal.
+        fn terminalLight() bool {
+            return ui_render.terminalModeLight() orelse ui_render.is_light;
+        }
+
+        /// Leaving a light/dark pin, asks the terminal to report its mode, as
+        /// startup does when the theme is not pinned, so its changes apply.
+        fn watchTerminalMode(app: *App) void {
+            if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return;
+            app.terminal.enableThemeNotifications() catch |err| {
+                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+            };
+            app.terminal.requestThemeColorScheme() catch |err| {
+                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+            };
+        }
+
+        /// Resolves the configured theme for a `light` or dark terminal and
+        /// redraws the transcript in it. Returns whether a named theme took
+        /// effect; false means fx's own theme for that mode is showing.
+        pub fn redrawInTheme(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !bool {
             // Resolve the target first so the retint rewrites the old theme's
             // escapes into the new theme's, custom pairs included.
             const prior_theme = shared_theme.current();
             var resolved_target: ?shared_theme.Theme = null;
-            if (shared_theme.sourceName() orelse ui_render.explicitThemeName()) |name| {
+            // A light/dark pin, such as `/theme dark`, shows fx's own theme
+            // even when FX_THEME names one.
+            const configured = shared_theme.sourceName() orelse
+                if (shared_theme.variantPinned()) null else ui_render.explicitThemeName();
+            if (configured) |name| {
                 // Custom themes re-resolve on live flips: sibling swap or
                 // builtin fallback, same rule as startup, keeping the mod pin
                 // taken at startup so mid-session updates never mix versions.
-                resolved_target = (if (comptime @hasField(App, "theme_source"))
-                    app.theme_source.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })
+                // The theme resolves into a scratch arena, and the session
+                // keeps one copy of each theme it applies. An app without
+                // that store keeps the theme in its own allocator.
+                const keeps_themes = comptime @hasField(App, "applied_themes");
+                var scratch = std.heap.ArenaAllocator.init(app.alloc);
+                defer scratch.deinit();
+                const theme_alloc = if (keeps_themes) scratch.allocator() else app.alloc;
+                const options: shared_theme.ParseOptions = .{ .truecolor = ui_render.truecolorIsEnabled() };
+                const resolved = (if (comptime @hasField(App, "theme_source"))
+                    app.theme_source.resolveNamedFor(app.alloc, theme_alloc, name, light, options)
                 else
-                    shared_theme.resolveNamed(app.alloc, name, light, .{ .truecolor = ui_render.truecolorIsEnabled() })) catch |err| blk: {
+                    shared_theme.resolveNamed(theme_alloc, name, light, options)) catch |err| blk: {
                     debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
+                if (resolved) |theme| {
+                    resolved_target = if (keeps_themes) try app.applied_themes.keep(app.alloc, theme) else theme;
+                }
             }
             const target = resolved_target orelse shared_theme.builtin(light);
             const prior_rgb = ui_render.activeTerminalBackground();
@@ -550,7 +618,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("theme", "theme_transcript_retint_failed err={s} kept=old_colors", .{@errorName(err)});
                 ui_render.applyTheme(prior_theme, prior_rgb);
                 app.shell.setCommandOutputRenderPolicy(shellStyles());
-                return;
+                return false;
             };
             app.pacer.retintForTheme(app.alloc, prior_theme, target) catch |err| {
                 debug_trace.logf("theme", "theme_pending_retint_failed err={s} kept=old_colors", .{@errorName(err)});
@@ -560,6 +628,7 @@ pub fn Runtime(comptime App: type) type {
                 @import("app_agents_runtime.zig").Runtime(App).retintHiddenScreens(app, prior_theme, target);
             }
             try redrawTranscriptsInNewStyles(app, "transcript_redrawn_in_new_theme");
+            return resolved_target != null;
         }
 
         /// Draws every transcript again after a change to how its entries
@@ -756,10 +825,10 @@ pub fn Runtime(comptime App: type) type {
                 effort
             else if (pending_model != null and model_supports_effort)
                 pendingPickerEffort(visible_capabilities, model_query, app.input_runtime.picker.model_picker_effort_index)
-            else if (active_capabilities_pending or model_capabilities.reasoningEffortSupported(visible_capabilities, agent.effort))
+            else if (active_capabilities_pending)
                 agent.effort
             else
-                .auto;
+                model_capabilities.effectiveEffort(visible_capabilities, agent.effort);
             const active_fast_mode_model_bound = if (comptime @hasDecl(App, "fastModeModelBound"))
                 app.fastModeModelBound(agent)
             else
@@ -1238,7 +1307,7 @@ pub fn Runtime(comptime App: type) type {
         fn transcriptInputPending(context: *anyopaque) bool {
             const app: *App = @ptrCast(@alignCast(context));
             if (app.terminal_input_runtime.hasPendingTerminalInput()) return true;
-            const state = app.terminal.pollInput(0) catch |err| {
+            const state = app.terminal.peekInput() catch |err| {
                 debug_trace.logf(
                     "frame_schedule",
                     "input_poll_failed err={s}",
@@ -1904,6 +1973,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             else
                 presentation_shell.committedRowProvenance();
+            const frame_diff_trace = debug_trace.isScopeEnabled("frame_diff");
             var counters: render_engine.frame_builder.TraceCounters = .{};
             try build_checkpoint.poll(checkpoint);
             if (footer_frame.paint.reset_terminal) {
@@ -1942,7 +2012,7 @@ pub fn Runtime(comptime App: type) type {
                     } else null,
                     .footer_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintFooter },
                     .activity_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintActivity },
-                    .trace_counters = &counters,
+                    .trace_counters = if (frame_diff_trace) &counters else null,
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
                         .row_provenance = observation_rows,
@@ -1953,22 +2023,24 @@ pub fn Runtime(comptime App: type) type {
                 },
             );
             const scroll_commit = result.scrollCommit(scroll_plan);
-            debug_trace.logf(
-                "frame_diff",
-                "attempt_result transcript_body={s} body_paints={d} retained_changed_cells={d} document_append_bytes={d} planned_scroll_rows={d} committed_scroll_rows={d} accepted_scroll_rows={d} unplanned_scroll_rows={d} changed_cells={d} shadow_state={s}",
-                .{
-                    @tagName(transcript_body),
-                    counters.body_paints,
-                    counters.retained_transcript_changed_cells,
-                    document_append.bytes.len,
-                    scroll_commit.planned_terminal_scroll_rows,
-                    scroll_commit.physical_terminal_scroll_rows,
-                    scroll_commit.accepted_terminal_scroll_rows,
-                    scroll_commit.unplanned_terminal_scroll_rows,
-                    result.changed_cells,
-                    @tagName(result.state()),
-                },
-            );
+            if (frame_diff_trace) {
+                debug_trace.logf(
+                    "frame_diff",
+                    "attempt_result transcript_body={s} body_paints={d} retained_changed_cells={d} document_append_bytes={d} planned_scroll_rows={d} committed_scroll_rows={d} accepted_scroll_rows={d} unplanned_scroll_rows={d} changed_cells={d} shadow_state={s}",
+                    .{
+                        @tagName(transcript_body),
+                        counters.body_paints,
+                        counters.retained_transcript_changed_cells,
+                        document_append.bytes.len,
+                        scroll_commit.planned_terminal_scroll_rows,
+                        scroll_commit.physical_terminal_scroll_rows,
+                        scroll_commit.accepted_terminal_scroll_rows,
+                        scroll_commit.unplanned_terminal_scroll_rows,
+                        result.changed_cells,
+                        @tagName(result.state()),
+                    },
+                );
+            }
 
             if (presentation_commits_transcript) {
                 const transition_ptr: ?*transcript_runtime.TranscriptTransition =
@@ -3502,15 +3574,17 @@ fn sentMessageRow(screen: *const vt_emulator.Grid) !u16 {
     return error.TestExpectedSentMessage;
 }
 
-/// Every cell from the column after the rail to the screen's last column has
-/// `fill`, and the rail's column keeps the terminal's background.
+/// Every cell from the column after the rail to the column before the right
+/// edge has `fill`, and the rail's column and the last one keep the
+/// terminal's background.
 fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Color) !void {
     const row = try sentMessageRow(screen);
     try std.testing.expect(screen.cellAt(row, 1).?.style.bg.eql(.default));
     var col: u16 = 2;
-    while (col <= screen.cols) : (col += 1) {
+    while (col < screen.cols) : (col += 1) {
         try std.testing.expect(screen.cellAt(row, col).?.style.bg.eql(fill));
     }
+    try std.testing.expect(screen.cellAt(row, screen.cols).?.style.bg.eql(.default));
 }
 
 test "a new terminal background on the same side repaints sent messages in its fill" {
@@ -4084,7 +4158,7 @@ const BufferedInputCheckpointTestApp = struct {
     };
 
     const Terminal = struct {
-        fn pollInput(_: *Terminal, _: i32) !PollState {
+        fn peekInput(_: *Terminal) !PollState {
             return .{};
         }
     };
@@ -4101,6 +4175,32 @@ test "transcript checkpoint sees input retained above an empty terminal" {
     var checkpoint = Runtime(BufferedInputCheckpointTestApp).transcriptBuildCheckpoint(&app).?;
 
     try std.testing.expectError(error.InputPending, build_checkpoint.poll(&checkpoint));
+}
+
+const WakeKeepingTestApp = struct {
+    terminal: shell_runtime.TerminalState = .{},
+    input_runtime: core_input_runtime.Runtime = .{},
+    terminal_input_runtime: ui_input.Runtime = .{},
+};
+
+test "the transcript's input check leaves a resize wake for the event loop" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const wake_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (wake_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const wake = [_]u8{1};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(wake_pipe[1], &wake, 1));
+    var app = WakeKeepingTestApp{ .terminal = .{ .stdin_fd = stdin_pipe[0], .resize_wake_pipe = wake_pipe } };
+
+    try std.testing.expect(!Runtime(WakeKeepingTestApp).transcriptInputPending(&app));
+
+    var fds = [_]std.posix.pollfd{.{ .fd = wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 0));
 }
 
 const CoordinatorFaultTestApp = struct {
@@ -6992,7 +7092,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Skills 1"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "skills   < All >"));
 
     const options = [_]types.QuestionOption{
         .{ .label = "Inspect repo state", .description = null },
@@ -7011,7 +7111,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Skills 1"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "skills   < All >"));
 
     try app.shell.writeTranscript(alloc, &app.metrics, "background transcript update\n", true);
     app.shell.render_requests.request(.transcript);
@@ -7491,8 +7591,8 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
 
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Models 0"));
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Loading models"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "models   < All >"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "loading models"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "model catalog transcript stays behind"));
 
     try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{
@@ -7508,7 +7608,7 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Loading models"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "loading models"));
 
     app.model_cache.closeMenu();
     app.shell.render_requests.request(.footer);
@@ -7606,7 +7706,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
     try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.none, app.terminal.alternate_screen_owner);
     try std.testing.expectEqualStrings("$pure", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("pure", app.skills.menu.query());
-    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Skills 1"));
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "skills   < All >"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "transcript behind inline skills"));
 
     app.skills.closeMenu();

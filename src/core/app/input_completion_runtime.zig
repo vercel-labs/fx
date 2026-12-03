@@ -179,14 +179,23 @@ pub fn CompletionRuntime(comptime App: type) type {
             return null;
         }
 
-        fn navigateSlashCompletion(app: *App, delta: i32, count: usize) void {
-            navigatePickerOptions(&app.input_runtime.picker.slash_completion_index, &app.input_runtime.picker.slash_completion_window_start, count, delta);
+        fn navigateSlashCompletion(app: *App, agent: *AppAgent, delta: i32, count: usize) !void {
+            const rows = try slashCompletionVisibleRows(app, agent, count);
+            list_window.advanceSelectionWithin(&app.input_runtime.picker.slash_completion_index, &app.input_runtime.picker.slash_completion_window_start, count, delta, rows);
         }
 
-        pub fn routeSlashCompletionMove(app: *App, agent: *AppAgent, delta: i32) bool {
+        /// The rows the footer shows slash completions in now, so the window
+        /// moves exactly as the drawn one does.
+        fn slashCompletionVisibleRows(app: *App, agent: *AppAgent, count: usize) !u16 {
+            const budget = try footerRowBudget(app, agent);
+            const prefix = command_specs.slashCompletionPrefix(app.slashRegistry(), app.input_runtime.edit_state.input.items) orelse "";
+            return picker_presentation.slashCompletionVisibleRows(prefix, count, app.shell.layout.rows, budget.input_extra, budget.banner_rows);
+        }
+
+        pub fn routeSlashCompletionMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             const count = visibleSlashCompletionCount(app, agent);
             if (count == 0) return false;
-            navigateSlashCompletion(app, delta, count);
+            try navigateSlashCompletion(app, agent, delta, count);
             return true;
         }
 
@@ -234,7 +243,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             const visible_slash_count = if (capped.input_extra == 0) visibleSlashCompletionCount(app, agent) else 0;
             if (visible_slash_count > 0) {
                 app.input_runtime.vertical_navigation.reset();
-                navigateSlashCompletion(app, picker_delta, visible_slash_count);
+                try navigateSlashCompletion(app, agent, picker_delta, visible_slash_count);
                 return;
             }
 
@@ -379,7 +388,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn routeVisiblePickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (try routeNonSlashPickerMove(app, agent, delta)) return true;
-            return routeSlashCompletionMove(app, agent, delta);
+            return try routeSlashCompletionMove(app, agent, delta);
         }
 
         fn routeNonSlashPickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
@@ -657,26 +666,26 @@ pub fn CompletionRuntime(comptime App: type) type {
             return app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state) != null;
         }
 
-        fn copyReplies(agent: *AppAgent, buffer: *[3][]const u8) []const []const u8 {
+        fn copyReplies(agent: *AppAgent, buffer: [][]const u8) []const []const u8 {
             if (comptime agents.hasAgentField(App, "session")) {
                 if (comptime @hasDecl(@TypeOf(agent.session), "copyReplies")) return agent.session.copyReplies(buffer);
             }
             return &.{};
         }
 
-        pub fn copyPickerStale(app: *App, agent: *AppAgent) !bool {
+        pub fn copyPickerStale(app: *App, agent: *AppAgent) bool {
             const picker = &app.input_runtime.picker;
             if (picker.copy_snapshot_count == null) return false;
-            var buffer: [3][]const u8 = undefined;
-            return !try picker.reconcileCopySnapshot(app.alloc, @intFromPtr(agent), copyReplies(agent, &buffer));
+            var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
+            return !picker.reconcileCopySnapshot(@intFromPtr(agent), copyReplies(agent, &buffer));
         }
 
         /// Labels borrow picker storage until the next call or picker deinit.
         pub fn copyPickerCompletions(app: *App, agent: *AppAgent) ![]const []const u8 {
             const query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state) orelse return &.{};
-            var replies: [3][]const u8 = undefined;
+            var replies: [picker_state.max_copy_replies][]const u8 = undefined;
             const found = copyReplies(agent, &replies);
-            if (!try app.input_runtime.picker.reconcileCopySnapshot(app.alloc, @intFromPtr(agent), found)) return &.{};
+            if (!app.input_runtime.picker.reconcileCopySnapshot(@intFromPtr(agent), found)) return &.{};
             const picker = &app.input_runtime.picker;
             if (!picker.copy_completion_cached) {
                 const targets = try copy_targets.collect(app.alloc, found);
@@ -1411,7 +1420,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                         try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, model_capabilities.reasoningEffortIndex(capabilities, effort), true, false, .fast);
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, effort, pickerFastMode(app, agent, model), false);
+                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, pickedEffort(app, agent, raw, effort), pickerFastMode(app, agent, model), false);
                     }
                     app.shell.render_requests.request(.footer);
                     return true;
@@ -1427,7 +1436,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     };
                     const effort = model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index);
                     app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                    try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, capabilities, effort, speed.fast_mode, speed.ultrafast_mode);
+                    try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, capabilities, pickedEffort(app, agent, capabilities, effort), speed.fast_mode, speed.ultrafast_mode);
                     app.shell.render_requests.request(.footer);
                     return true;
                 },
@@ -1480,18 +1489,18 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// agent's model, not the one on screen (`app.model_choice_target`).
         /// `reason` names the opener in the traces of what it closes.
         pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
-            if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
             // made for a subagent never costs them what they typed.
             if (comptime @hasField(App, "input_runtime")) {
+                // A model picker already open gives its draft back as the
+                // menus close, so the draft set aside below is the person's
+                // and not a picker's query.
                 closeComposerMenusForPicker(app, reason);
-                // A Ctrl+P flow gives its draft back first, so the draft set
-                // aside below is the person's and not the catalog's query. A
-                // card picker already open keeps the draft it set aside.
-                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
-                app.input_runtime.stashModelPickerDraft();
+                app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
             }
+            // After the close, which lets go of an earlier picker's agent.
+            if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
             try openCurrentModelPicker(app);
         }
 
@@ -1584,11 +1593,13 @@ pub fn CompletionRuntime(comptime App: type) type {
             } else {
                 try setModelComposerText(app, "/model {s} auto ", .{model});
             }
-            // Preselect the product effort default, and Fast mode when supported.
+            // Preselect the level the model runs at for the saved effort
+            // (`model_capabilities.reasoningEffortIndex`), so Enter keeps it,
+            // and Fast mode when supported.
             try app.input_runtime.picker.beginModelPickerFlow(
                 app.alloc,
                 model,
-                model_capabilities.reasoningEffortIndex(capabilities, .auto),
+                model_capabilities.reasoningEffortIndex(capabilities, pickerTarget(app, agent).effort),
                 supports_fast,
                 false,
                 stage,
@@ -1604,6 +1615,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             var offered = capabilities;
             offered.supports_fast_mode = token_pass.offersFastMode(token_pass_team.paysFor(model), capabilities.supports_fast_mode);
             return offered;
+        }
+
+        /// The effort a pick saves: the saved effort itself when `picked` is the
+        /// level the model runs at for it, as the picker preselects it, so Enter
+        /// keeps the wish for the models that offer it; else `picked`.
+        fn pickedEffort(app: *App, agent: *AppAgent, capabilities: model_capabilities.Capabilities, picked: types.ReasoningEffort) types.ReasoningEffort {
+            const wish = pickerTarget(app, agent).effort;
+            return if (model_capabilities.effectiveEffort(capabilities, wish).eql(picked)) wish else picked;
         }
 
         /// The agent a picker pick applies to: the one a wait card or worker
@@ -1840,10 +1859,40 @@ pub fn CompletionRuntime(comptime App: type) type {
     };
 }
 
+test "copy picker keeps no copy of the replies it lists" {
+    const TestSession = struct {
+        replies: []const []const u8,
+        pub fn copyReplies(self: *const @This(), out: [][]const u8) []const []const u8 {
+            @memcpy(out[0..self.replies.len], self.replies);
+            return out[0..self.replies.len];
+        }
+    };
+    const TestApp = struct {
+        alloc: std.mem.Allocator,
+        input_runtime: core_input_runtime.Runtime = .{},
+        main_agent: struct { session: TestSession },
+    };
+    const reply = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(reply);
+    @memset(reply, 'a');
+    var live: @import("../shared/testing_allocator.zig").LiveBytes = .{ .child = std.testing.allocator };
+    var app: TestApp = .{ .alloc = live.allocator(), .main_agent = .{ .session = .{ .replies = &.{ reply, reply, reply } } } };
+    defer app.input_runtime.deinit(app.alloc);
+    const rt = CompletionRuntime(TestApp);
+    try app.input_runtime.edit_state.setText(app.alloc, "/copy ");
+    const labels = try rt.copyPickerCompletions(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 4), labels.len);
+    try std.testing.expect(live.live < 4096);
+
+    // A changed reply is still seen after the picker is built.
+    reply[reply.len / 2] = 'b';
+    try std.testing.expect(rt.copyPickerStale(&app, &app.main_agent));
+}
+
 test "copy picker caches labels until the snapshot resets" {
     const TestSession = struct {
         replies: []const []const u8,
-        pub fn copyReplies(self: *const @This(), out: *[3][]const u8) []const []const u8 {
+        pub fn copyReplies(self: *const @This(), out: [][]const u8) []const []const u8 {
             @memcpy(out[0..self.replies.len], self.replies);
             return out[0..self.replies.len];
         }
@@ -1886,7 +1935,7 @@ test "copy picker caches labels until the snapshot resets" {
 test "copy picker lists and filters the selected agent replies" {
     const TestSession = struct {
         replies: []const []const u8,
-        pub fn copyReplies(self: *const @This(), out: *[3][]const u8) []const []const u8 {
+        pub fn copyReplies(self: *const @This(), out: [][]const u8) []const []const u8 {
             @memcpy(out[0..self.replies.len], self.replies);
             return out[0..self.replies.len];
         }
@@ -1918,7 +1967,7 @@ test "copy picker lists and filters the selected agent replies" {
     try std.testing.expect(labels.len > 0);
     try std.testing.expectEqualStrings(targets[1].name, labels[0]);
     var other_agent = app.main_agent;
-    try std.testing.expect(try rt.copyPickerStale(&app, &other_agent));
+    try std.testing.expect(rt.copyPickerStale(&app, &other_agent));
     other_agent.session.replies = &.{};
     try app.input_runtime.edit_state.setText(app.alloc, "/copy ");
     app.input_runtime.picker.resetActiveCompletionIndex();
@@ -1947,11 +1996,11 @@ test "copy picker lists and filters the selected agent replies" {
     try std.testing.expect(try rt.autocompleteCopyPickerSelection(&app, &app.main_agent));
     try std.testing.expect(app.input_runtime.picker.copy_snapshot_count != null);
     app.main_agent.session.replies = &.{ "```\nsame\nalt\n```", "```\nsame\nnew\n```", "```\nsame\nold\n```" };
-    try std.testing.expect(try rt.copyPickerStale(&app, &app.main_agent));
+    try std.testing.expect(rt.copyPickerStale(&app, &app.main_agent));
     try std.testing.expect(!try rt.autocompleteCopyPickerSelection(&app, &app.main_agent));
     try std.testing.expectEqualStrings("/copy code_same_2", app.input_runtime.edit_state.input.items);
     app.input_runtime.picker.resetActiveCompletionIndex();
-    try std.testing.expect(!(try rt.copyPickerStale(&app, &app.main_agent)));
+    try std.testing.expect(!(rt.copyPickerStale(&app, &app.main_agent)));
 }
 
 const FilePickerTestApp = struct {

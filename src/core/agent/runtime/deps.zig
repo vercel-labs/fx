@@ -1,7 +1,6 @@
 const std = @import("std");
 const observation = @import("observation.zig");
 const cache_warmer = @import("cache_warmer.zig");
-const skill_contract = @import("../../skills/skill_contract.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const auth_runtime = @import("../../auth/auth_runtime.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -16,6 +15,7 @@ const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
+const request_recovery = @import("request_recovery.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
 
@@ -29,7 +29,6 @@ const WorkerEvent = worker_runtime.WorkerEvent;
 
 const DeferredToolCompletion = tool_contracts.DeferredToolCompletion;
 const DiffEntryPayload = tool_contracts.DiffEntryPayload;
-const ToolCallValidationResult = tool_contracts.ToolCallValidationResult;
 const ToolCallValidationTexts = tool_contracts.ToolCallValidationTexts;
 const ToolExecutionRequest = tool_contracts.ToolExecutionRequest;
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
@@ -505,6 +504,12 @@ pub const AgentRuntimeDeps = struct {
         return self.push_system_notice(self.ctx, text);
     }
 
+    /// A plain notice about the context in the transcript where the host shows one, else the plain system notice.
+    pub fn pushContextInformation(self: *const AgentRuntimeDeps, text: []const u8) !void {
+        if (self.push_interactive_notice) |push| return push(self.ctx, .{ .topic = "context", .tone = .neutral, .body = text });
+        return self.push_system_notice(self.ctx, text);
+    }
+
     pub fn pushTurnFailureNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
         if (self.push_turn_failure_notice) |push| return push(self.ctx, text);
         return self.push_system_notice(self.ctx, text);
@@ -517,6 +522,9 @@ pub const AgentRuntimeDeps = struct {
     }
 
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
+        // No tool starts once a close has saved the turn
+        // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+        request_recovery.RequestRecovery.holdWhileClosing();
         // No tool acts before the turn's start capture is saved (D98).
         if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);
         if (self.reach_workspace) |reach| if (reachedDirectory(request.authority)) |dir| reach(self.ctx, dir, request.call.name);

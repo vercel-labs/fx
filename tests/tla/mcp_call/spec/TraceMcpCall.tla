@@ -5,11 +5,12 @@
 (* tests/tla/drivers/mcp_call/code-to-spec.ts runs event sequences through *)
 (* the harness around src/core/mcp_host/mcp_call.zig, with crashes (the    *)
 (* process is killed), forged and revoked tokens, duplicated, late, and    *)
-(* garbage answers, disconnects at every stage, lost replies, and stops    *)
-(* and subagent ends mid-call. It writes each run as one sequence of       *)
-(* states into TraceData.tla. Each state is what the core showed           *)
-(* (abstract(state) and the effects of the step) plus the event the driver *)
-(* sent. The harness prints sets as JSON arrays; Load reads them as sets.  *)
+(* garbage answers, disconnects at every stage, lost replies, queue        *)
+(* deadlines, and stops and subagent ends mid-call. It writes each run as  *)
+(* one sequence of states into TraceData.tla. Each state is what the core  *)
+(* showed (abstract(state) and the effects of the step) plus the event the *)
+(* driver sent. The harness prints sets as JSON arrays; Load reads them as *)
+(* sets.                                                                   *)
 (*                                                                         *)
 (* TLC walks every trace. ConformsToSpec holds when every recorded step is *)
 (* a step of McpCall's Next, so each trace is a behavior of the model; the *)
@@ -18,7 +19,7 @@
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TraceData
 
-CONSTANTS MaxInFlight, MaxIds
+CONSTANTS MaxInFlight, MaxEntries, MaxIds
 
 VARIABLES open, registered, followed, next, entries, out, act, trace, at
 
@@ -72,7 +73,7 @@ CrashResets == MC!CrashResets
 AdmitOnlyValid == MC!AdmitOnlyValid
 RefusalsAreQuiet == MC!RefusalsAreQuiet
 FreshIds == MC!FreshIds
-CallOnlyFromAuthorizing == MC!CallOnlyFromAuthorizing
+CallOnlyWhenAllowed == MC!CallOnlyWhenAllowed
 StagesOnlyAdvance == MC!StagesOnlyAdvance
 OneReplyPerRequest == MC!OneReplyPerRequest
 ReplyMatchesOutcome == MC!ReplyMatchesOutcome
@@ -81,4 +82,7 @@ DroppedStateIsLogged == MC!DroppedStateIsLogged
 AdmitOnlyFollowed == MC!AdmitOnlyFollowed
 UnfollowKeepsOwner == MC!UnfollowKeepsOwner
 CancelLetsGo == MC!CancelLetsGo
+WorkConserving == MC!WorkConserving
+FifoPromotion == MC!FifoPromotion
+GoneLetsGo == MC!GoneLetsGo
 =============================================================================

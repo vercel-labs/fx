@@ -2365,6 +2365,7 @@ test "common Stop handler errors fail open" {
 /// A prompt the worker owns, allocated the way its queue frees it.
 fn ownedWorkerPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "provider/model"),

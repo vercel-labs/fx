@@ -2,6 +2,8 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const configured_provider = @import("../config/configured_provider.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -205,20 +207,10 @@ pub fn Runtime(comptime App: type) type {
                     },
                 }, true),
                 .failed => |failure| {
-                    const classified = auth_runtime.classifyCredentialFailure(failure.source, failure.err);
-                    if (classified.source == .google_subscription and classified.damaged_google_session) {
-                        debug_trace.logf("auth", "resumed credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
-                        try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = credentials.google_session_damaged_message }, true);
-                    } else {
-                        const message = if (auth_runtime.preparationError(classified)) |err|
-                            auth_runtime.preparationFailureNotice(err).?
-                        else
-                            "Authentication is unavailable. Run /provider to repair this source.";
-                        debug_trace.logf("auth", "resumed credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
-                        const body = try app.alloc.print("{s}: {s}", .{ credentials.sourceLabel(failure.source), message });
-                        defer app.alloc.free(body);
-                        try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = body }, true);
-                    }
+                    debug_trace.logf("auth", "resumed credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
+                    const body = try credentialFailureText(app.alloc, failure);
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = body }, true);
                 },
             }
             app.shell.render_requests.request(.footer);
@@ -300,7 +292,7 @@ pub fn Runtime(comptime App: type) type {
                     .tone = .warning,
                     .body = switch (err) {
                         error.DisconnectNeedsGoogle => "/logout: --disconnect works only with google",
-                        else => "usage: /logout [vercel|google|codex|grok] [--disconnect]",
+                        else => "usage: /" ++ builtin_commands.logout_usage,
                     },
                 });
                 return;
@@ -1661,7 +1653,8 @@ pub fn Runtime(comptime App: type) type {
             })) {
                 .prepare => {},
                 .no_change => {
-                    const body = try app.alloc.print("Already using {s}.", .{provider_catalog.label(target)});
+                    const label = if (target == .configured) target.label() else provider_catalog.label(target);
+                    const body = try app.alloc.print("Already using {s}.", .{label});
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
                         .topic = "provider",
@@ -1689,6 +1682,12 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer settings.deinit(app.alloc);
+            if (comptime @hasField(App, "provider_selection")) {
+                if (target == .configured) {
+                    try switchToConfiguredProvider(app, agent, target, &settings);
+                    return;
+                }
+            }
             const catalog_provider = app.providerCatalog(target) orelse {
                 try app.writeDomainNotice(.{
                     .topic = "provider",
@@ -1712,6 +1711,157 @@ pub fn Runtime(comptime App: type) type {
                 .primary_model = if (intent == .post_oauth and provider_runtime.providerOf(app, agent).eql(target)) provider_runtime.modelOf(app, agent) else null,
                 .preferred_model = if (intent == .post_oauth) settings.models.get(target) else io_mod.getenv("FX_MODEL") orelse settings.models.get(target),
             });
+        }
+
+        /// Saves a finished switch and says what happened: the switch itself, or
+        /// that it holds for this run only because the selection was not saved.
+        fn persistAndAnnounceSwitch(app: *App, agent: *AppAgent, target: model_provider.ProviderId, body: []const u8) !void {
+            if (comptime @hasDecl(App, "persistRuntimePreferences")) {
+                var persistence = app.persistRuntimePreferences(agent, .{
+                    .provider = target,
+                    .model = provider_runtime.modelOf(app, agent),
+                });
+                defer persistence.deinit(app.alloc);
+                if (persistence.settings_error != null or persistence.session_error != null) {
+                    debug_trace.logf(
+                        "provider",
+                        "runtime switch persistence failed settings={s} session={s}",
+                        .{
+                            if (persistence.settings_error) |err| @errorName(err) else "none",
+                            if (persistence.session_error) |err| @errorName(err) else "none",
+                        },
+                    );
+                    try app.writeDomainNotice(.{
+                        .topic = "provider",
+                        .tone = .warning,
+                        .body = "Provider switched for this run, but the selection could not be saved.",
+                    }, true);
+                } else {
+                    try app.writeDomainNotice(.{
+                        .topic = "provider",
+                        .tone = .neutral,
+                        .body = body,
+                    }, true);
+                }
+            } else {
+                var persistence = config_runtime.attemptUserPreferences(app.alloc, .{
+                    .provider = target,
+                    .model_preference = .{
+                        .provider = target,
+                        .model = provider_runtime.modelOf(app, agent),
+                    },
+                });
+                defer persistence.deinit(app.alloc);
+                switch (persistence) {
+                    .outcome => try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = body }, true),
+                    .failure => |failure| {
+                        debug_trace.logf("provider", "runtime switch persistence failed err={s}", .{@errorName(failure.err)});
+                        try app.writeDomainNotice(.{
+                            .topic = "provider",
+                            .tone = .warning,
+                            .body = "Provider switched for this run, but the selection could not be saved.",
+                        }, true);
+                    },
+                }
+            }
+        }
+
+        /// A configured connection switches on the input path, as a resumed
+        /// session restores its credential: the credential is an environment read
+        /// or an empty token, and a command helper runs only at request time.
+        fn switchToConfiguredProvider(
+            app: *App,
+            agent: *AppAgent,
+            target: model_provider.ProviderId,
+            settings: *config_runtime.Settings,
+        ) !void {
+            const definition = app.provider_selection.definitions.get(target.label()) orelse {
+                const body = try app.alloc.print(
+                    "Configured provider {s} is no longer defined. The current provider is unchanged.",
+                    .{target.label()},
+                );
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = body }, true);
+                return;
+            };
+            const model = settings.models.get(target) orelse configured_provider.firstDeclaredModel(definition) orelse {
+                const body = try app.alloc.print(
+                    "{s} declares no models; save one under \"models\" in {s}, or add models to the connection.",
+                    .{ definition.id, profile_paths.displayText("~/.fx/settings.json") },
+                );
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "provider", .tone = .warning, .body = body }, true);
+                return;
+            };
+
+            const previous = provider_runtime.providerOf(app, agent);
+            const selection = selectProviderCredential(app, target) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                debug_trace.logf("auth", "configured switch credential load failed err={s}", .{@errorName(err)});
+                try app.writeDomainNotice(.{
+                    .topic = "auth",
+                    .tone = .@"error",
+                    .body = "Could not load authentication settings. The current provider is unchanged.",
+                }, true);
+                return;
+            };
+            switch (selection) {
+                .selected, .unchanged => {},
+                .missing => {
+                    const body = try app.alloc.print(
+                        "Configured provider authentication is unavailable. Check the connection's auth in {s}. The current provider is unchanged.",
+                        .{profile_paths.displayText("~/.fx/settings.json")},
+                    );
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = body }, true);
+                    return;
+                },
+                .failed => |failure| {
+                    debug_trace.logf("auth", "configured switch credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
+                    const reason = try credentialFailureText(app.alloc, failure);
+                    defer app.alloc.free(reason);
+                    const body = try app.alloc.print("{s} The current provider is unchanged.", .{reason});
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = body }, true);
+                    return;
+                },
+            }
+
+            if (!previous.same_authority(target)) app.auth.cancelPromptCredentialRefresh();
+            try adoptProviderSwitch(app, agent, target, model);
+            app.model_cache.resetForProviderChange();
+
+            const body = try app.alloc.print(
+                "Switched to {s} with {s}.",
+                .{ target.label(), provider_runtime.modelOf(app, agent) },
+            );
+            defer app.alloc.free(body);
+            try persistAndAnnounceSwitch(app, agent, target, body);
+            try resumePromptAfterPreparation(app, agent);
+        }
+
+        /// A prompt held for sign-in continues once a switch or sign-in applied.
+        fn resumePromptAfterPreparation(app: *App, agent: *AppAgent) !void {
+            if (comptime agents.hasAgentField(App, "submission")) {
+                if (agent.submission.pending) |pending| {
+                    if (pending.phase == .awaiting_auth) requestPromptRetryAfterAuth(app, agent);
+                }
+            }
+            try resumePromptAfterAuth(app, agent);
+        }
+
+        /// The notice for a credential that did not load, shared by a resumed
+        /// session and a configured switch. The caller frees the text.
+        fn credentialFailureText(alloc: std.mem.Allocator, failure: credentials.LoadFailure) ![]u8 {
+            const classified = auth_runtime.classifyCredentialFailure(failure.source, failure.err);
+            if (classified.source == .google_subscription and classified.damaged_google_session) {
+                return alloc.dupe(u8, credentials.google_session_damaged_message);
+            }
+            const message = if (auth_runtime.preparationError(classified)) |err|
+                auth_runtime.preparationFailureNotice(err).?
+            else
+                "Authentication is unavailable. Run /provider to repair this source.";
+            return alloc.print("{s}: {s}", .{ credentials.sourceLabel(failure.source), message });
         }
 
         fn pendingPromptBlocksPreparation(_: *const App, agent: *const AppAgent) bool {
@@ -1784,12 +1934,7 @@ pub fn Runtime(comptime App: type) type {
                 .team => try finishTeamPreparation(app, agent, task),
             };
             if (applied) {
-                if (comptime agents.hasAgentField(App, "submission")) {
-                    if (agent.submission.pending) |pending| {
-                        if (pending.phase == .awaiting_auth) requestPromptRetryAfterAuth(app, agent);
-                    }
-                }
-                try resumePromptAfterAuth(app, agent);
+                try resumePromptAfterPreparation(app, agent);
                 return;
             }
             if (task.input.intent == .provider) {
@@ -1946,54 +2091,7 @@ pub fn Runtime(comptime App: type) type {
                 .{ provider_catalog.label(target), provider_runtime.modelOf(app, agent) },
             );
             defer app.alloc.free(body);
-            if (comptime @hasDecl(App, "persistRuntimePreferences")) {
-                var persistence = app.persistRuntimePreferences(agent, .{
-                    .provider = target,
-                    .model = provider_runtime.modelOf(app, agent),
-                });
-                defer persistence.deinit(app.alloc);
-                if (persistence.settings_error != null or persistence.session_error != null) {
-                    debug_trace.logf(
-                        "provider",
-                        "runtime switch persistence failed settings={s} session={s}",
-                        .{
-                            if (persistence.settings_error) |err| @errorName(err) else "none",
-                            if (persistence.session_error) |err| @errorName(err) else "none",
-                        },
-                    );
-                    try app.writeDomainNotice(.{
-                        .topic = "provider",
-                        .tone = .warning,
-                        .body = "Provider switched for this run, but the selection could not be saved.",
-                    }, true);
-                } else {
-                    try app.writeDomainNotice(.{
-                        .topic = "provider",
-                        .tone = .neutral,
-                        .body = body,
-                    }, true);
-                }
-            } else {
-                var persistence = config_runtime.attemptUserPreferences(app.alloc, .{
-                    .provider = target,
-                    .model_preference = .{
-                        .provider = target,
-                        .model = provider_runtime.modelOf(app, agent),
-                    },
-                });
-                defer persistence.deinit(app.alloc);
-                switch (persistence) {
-                    .outcome => try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = body }, true),
-                    .failure => |failure| {
-                        debug_trace.logf("provider", "runtime switch persistence failed err={s}", .{@errorName(failure.err)});
-                        try app.writeDomainNotice(.{
-                            .topic = "provider",
-                            .tone = .warning,
-                            .body = "Provider switched for this run, but the selection could not be saved.",
-                        }, true);
-                    },
-                }
-            }
+            try persistAndAnnounceSwitch(app, agent, target, body);
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -3125,6 +3223,10 @@ const TestModelCache = struct {
     reset_count: usize = 0,
 
     fn reset(self: *TestModelCache) void {
+        self.reset_count += 1;
+    }
+
+    fn resetForProviderChange(self: *TestModelCache) void {
         self.reset_count += 1;
     }
 };
@@ -5050,6 +5152,10 @@ test "gemini API key save switches to Google and persists preference despite dam
                 self.resets += 1;
             }
 
+            fn resetForProviderChange(self: *@This()) void {
+                self.resets += 1;
+            }
+
             fn adoptOwnedCatalog(
                 self: *@This(),
                 _: credentials.CatalogAccess,
@@ -5194,4 +5300,246 @@ test "gemini API key save switches to Google and persists preference despite dam
     try Runtime(GeminiSwitchApp).collectProviderPreparationFacts(&app2, app2.agent());
     try std.testing.expectEqual(model_provider.ProviderId.google, app2.provider_selection.selection().provider);
     try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app2.auth.credentialSource());
+}
+
+const configured_switch_settings =
+    "{\"provider\":\"gateway\",\"providers\":{" ++
+    "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"local-model\":{}}}," ++
+    "\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_VAULT_TOKEN\"},\"model_metadata\":{\"vault-model\":{}}}}," ++
+    "\"models\":{\"local\":\"local-model\"}}";
+
+/// Runs the switch path with the real auth runtime, so credentials, settings,
+/// and the prompt hold behave as they do in the app.
+const ConfiguredSwitchApp = struct {
+    alloc: std.mem.Allocator,
+    workspace_root: []const u8,
+    auth: auth_runtime.Runtime = .{},
+    provider_selection: provider_runtime.Runtime,
+    main_agent: struct {
+        submission: @import("input_submit_runtime.zig").State = .{},
+        stream: struct { active: bool = false } = .{},
+        worker: struct {
+            queued: usize = 0,
+
+            fn queuedPromptCount(self: @This()) usize {
+                return self.queued;
+            }
+        } = .{},
+    } = .{},
+    model_cache: struct {
+        models_path: []const u8 = "/models",
+        resets: usize = 0,
+
+        fn reset(self: *@This()) void {
+            self.resets += 1;
+        }
+
+        fn resetForProviderChange(self: *@This()) void {
+            self.resets += 1;
+        }
+    } = .{},
+    shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+    transcript: std.ArrayList(u8) = .empty,
+    prompt_retries: usize = 0,
+    prompt_resumes: usize = 0,
+
+    fn deinit(self: *ConfiguredSwitchApp) void {
+        self.auth.deinit(self.alloc);
+        self.provider_selection.deinit();
+        self.transcript.deinit(self.alloc);
+    }
+
+    fn writeDomainNotice(self: *ConfiguredSwitchApp, notice: types.SemanticNotice, _: bool) !void {
+        try self.transcript.appendSlice(self.alloc, notice.body);
+        try self.transcript.append(self.alloc, '\n');
+    }
+
+    fn flushBeforeBlockingExternalWork(_: *ConfiguredSwitchApp) !void {}
+
+    fn urlOpener(_: *ConfiguredSwitchApp) host.UrlOpener {
+        return host.unavailable_url_opener;
+    }
+
+    pub fn startModelCacheWarmup(_: *ConfiguredSwitchApp) void {}
+
+    pub fn providerCatalog(_: *ConfiguredSwitchApp, _: model_provider.ProviderId) ?model_catalog.Provider {
+        return null;
+    }
+
+    pub fn requestPromptRetryAfterAuth(self: *ConfiguredSwitchApp, _: anytype) void {
+        self.prompt_retries += 1;
+    }
+
+    pub fn resumePromptAfterAuth(self: *ConfiguredSwitchApp, _: anytype) !void {
+        self.prompt_resumes += 1;
+    }
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+};
+
+/// Writes the shared settings into a fresh home and loads the connections
+/// from it. The caller owns `home` and frees it.
+fn openConfiguredSwitchApp(
+    alloc: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    home: []const u8,
+) !ConfiguredSwitchApp {
+    try tmp.dir.createDirPath(std.testing.io, ".fx");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/settings.json",
+        .data = configured_switch_settings,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    var app = ConfiguredSwitchApp{
+        .alloc = alloc,
+        .workspace_root = home,
+        .provider_selection = .init(alloc),
+    };
+    errdefer app.deinit();
+    app.provider_selection.definitions = try config_runtime.loadConfiguredProviders(alloc);
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    return app;
+}
+
+fn bindConfiguredTest(app: *ConfiguredSwitchApp, name: []const u8) !model_provider.ProviderId {
+    return try model_provider.parse(name).?.bind(app.provider_selection.definitions);
+}
+
+test "a configured switch with a gateway credential leaves the configured credential active" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "AI_GATEWAY_API_KEY", "gateway-test-key" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+
+    _ = try app.auth.selectForProvider(alloc, .gateway, null);
+    try std.testing.expectEqual(@as(?credentials.Source, .ai_gateway_api_key), app.auth.credentialSource());
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expectEqual(@as(?credentials.Source, .configured), app.auth.credentialSource());
+    try std.testing.expect(app.provider_selection.selection().provider.eql(local));
+    try std.testing.expectEqualStrings("local-model", app.provider_selection.selection().model);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with local-model.") != null);
+}
+
+test "a configured switch while a provider preparation is pending is refused and changes nothing" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const settings_before = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
+    defer alloc.free(settings_before);
+
+    try app.auth.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual, .fallback = null } },
+        .catalog_provider = .{ .fetch_fn = emptyConfiguredSwitchCatalog },
+        .models_path = "/models",
+    });
+    defer {
+        _ = app.auth.cancelProviderPreparation();
+        app.auth.stopProviderPreparation();
+    }
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Provider preparation is still in progress. ctrl+c cancels.") != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
+    const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
+    defer alloc.free(settings_after);
+    try std.testing.expectEqualStrings(settings_before, settings_after);
+}
+
+fn emptyConfiguredSwitchCatalog(
+    _: ?*anyopaque,
+    _: std.mem.Allocator,
+    _: model_catalog.FetchInput,
+) std.mem.Allocator.Error!model_catalog.ProviderResult {
+    return .{ .catalog = .empty };
+}
+
+test "a configured switch with queued prompts is refused as busy and changes nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    app.main_agent.worker.queued = 1;
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, provider_busy_message) != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
+    try std.testing.expectEqual(@as(usize, 0), app.model_cache.resets);
+}
+
+test "a prompt held for sign-in is retried and resumed after a configured switch" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    app.main_agent.submission.pending = .{ .draft = .{ .turn_id = 9, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    app.main_agent.submission.pending.?.phase = .awaiting_auth;
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expectEqual(@as(usize, 1), app.prompt_retries);
+    try std.testing.expectEqual(@as(usize, 1), app.prompt_resumes);
+}
+
+test "a configured connection whose bearer variable is unset is refused and changes nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "AI_GATEWAY_API_KEY", "gateway-test-key" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    _ = try app.auth.selectForProvider(alloc, .gateway, null);
+    const settings_before = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
+    defer alloc.free(settings_before);
+
+    const vault = try bindConfiguredTest(&app, "vault");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = vault });
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Configured provider authentication is unavailable.") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "The current provider is unchanged.") != null);
+    try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
+    try std.testing.expectEqual(@as(?credentials.Source, .ai_gateway_api_key), app.auth.credentialSource());
+    const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
+    defer alloc.free(settings_after);
+    try std.testing.expectEqualStrings(settings_before, settings_after);
 }

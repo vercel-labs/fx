@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { compactionRecordPath, logLines, sessionDir } from "./saved-sessions";
+import { compactionRecordPath, endedLogLines, logLines, rebuildLog, sessionDir } from "./saved-sessions";
 import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
@@ -75,7 +76,7 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
     // The turn is only a user message and a final reply, which both stay, so
     // there is nothing for the model to summarize.
     expect(summaryCalls).toBe(0);
-    const checkpoints = logLines(home, seed.session_id).filter((line: any) => line.kind === "compacted");
+    const checkpoints = endedLogLines(home, seed.session_id).filter((line: any) => line.kind === "compacted");
     expect(checkpoints.length).toBe(1);
     const saved: string = (checkpoints[0] as any).data.summary;
     expect(saved.startsWith(checkpointMarker)).toBe(true);
@@ -186,7 +187,9 @@ async function toolboxRun(model: string, label: string, phases: { phase: string;
       const found = request.prompt.find((message: any) => message.role === "system" && typeof message.content === "string" && message.content.startsWith(TOOLBOX_MENU));
       return found?.content ?? null;
     });
-    const result = { home, sessionId, bodies: agentBodies, menus, outputs, errors, compactions: logLines(home, sessionId).filter((line: any) => line.kind === "compacted").length };
+    // Each run's exit code was checked against the one expected, so fx ended on its own.
+    const lines = endedLogLines(home, sessionId);
+    const result = { home, sessionId, bodies: agentBodies, menus, outputs, errors, compactions: lines.filter((line: any) => line.kind === "compacted").length };
     passed = true;
     return result;
   } finally {
@@ -508,3 +511,244 @@ for (const testCase of followUpCancelCases) test(`a cancel during the compaction
     close();
   }
 }, 90_000);
+
+// When a compaction's first notes skip a turn, its follow-up writes out only
+// what it asks for: the entries in force, the skipped turn, and the turns on
+// each side of it.
+type Heading = { turn: number; tool: number };
+const followUpAsk = "Your notes on the turns above left some out.";
+
+function lastUserText(request: { prompt?: { role: string; content: unknown }[] }): string {
+  const user = (request.prompt ?? []).findLast((message) => message.role === "user");
+  if (!user) return "";
+  if (typeof user.content === "string") return user.content;
+  return (user.content as { text?: string }[]).map((part) => part.text ?? "").join("");
+}
+
+// The turns a notes request lists, each by its first tool call.
+function turnHeadings(text: string): Heading[] {
+  return [...text.matchAll(/^Turn (\d+) \(T(\d+)/gm)].map((match) => ({ turn: Number(match[1]), tool: Number(match[2]) }));
+}
+
+function turnNotes(headings: Heading[], work: string): string {
+  return headings.map((heading) => `Turn ${heading.turn}\nIn between: ${work}\nT${heading.tool}: read note.txt`).join("\n\n");
+}
+
+// A session in a fresh profile whose Gateway answers with `reply`. `ask`
+// runs one `fx ask` in it; `done` stops the Gateway, and keeps the folder
+// when the test failed.
+function followUpSession(label: string, reply: (request: any) => Response) {
+  const root = mkdtempSync(join(tmpdir(), `fx-follow-up-${label}-`)), home = join(root, "home"), cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  writeFileSync(join(cwd, "note.txt"), "a short note\n");
+  const model = "fixture/compaction";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  const gateway = startDynamicFakeGateway((body: string) => reply(JSON.parse(body)), { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-follow-up", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  let asks = 0;
+  async function ask(args: string[], prompt: string): Promise<{ session_id: string; output: string }> {
+    const name = `ask-${++asks}`, stdout = join(root, `${name}.stdout`), stderr = join(root, `${name}.stderr`);
+    const child = Bun.spawn([binary, "ask", "--json", ...args, prompt], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+    try {
+      expect(await child.exited, readFileSync(stdout, "utf8")).toBe(0);
+      // Tool activity goes to stderr; a crash would too.
+      expect(readFileSync(stderr, "utf8")).not.toMatch(/panic|unreachable|segmentation fault/i);
+      return JSON.parse(readFileSync(stdout, "utf8"));
+    } finally { clearTimeout(timer); }
+  }
+  function latestCheckpoint(id: string) {
+    const saved = endedLogLines(home, id).filter((line: any) => line.kind === "compacted").at(-1) as any;
+    return JSON.parse(saved.data.summary.slice(checkpointMarker.length));
+  }
+  function done(passed: boolean) {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else console.error(`follow-up evidence retained: ${root}`);
+  }
+  return { ask, latestCheckpoint, done };
+}
+
+test("a follow-up for a turn a folding compaction's notes skipped leaves out the compaction it folded", async () => {
+  let reads = 0, compactions = 0, followUp = "";
+  let skipped: Heading = { turn: 0, tool: 0 };
+  const longReply = (tag: string) => Array.from({ length: 1200 }, (_, n) => `${tag} line ${n}: earlier work kept only by the summary.\n`).join("");
+  const session = followUpSession("fold", (request) => {
+    const text = lastUserText(request);
+    if (text.includes(followUpAsk)) {
+      followUp = text;
+      return fakeGatewayFinalText(turnNotes([skipped], "Read the note again."));
+    }
+    if (text.includes("Write the compaction notes")) {
+      compactions += 1;
+      const asked = turnHeadings(text);
+      if (compactions === 1) return fakeGatewayFinalText(`${turnNotes(asked, "Read the note.")}\n\nRules:\nR1 (M1): "Keep rule alpha unchanged."`);
+      // The second compaction folds the first: its notes write that one's
+      // summary and skip a turn.
+      skipped = asked[Math.floor(asked.length / 2)]!;
+      return fakeGatewayFinalText(`${turnNotes(asked.filter((heading) => heading !== skipped), "Read the note.")}\n\nFacts:\nF1 (T${asked[0]!.tool}): the second wave read the note\n\nEarlier:\nFOLDED_SUMMARY`);
+    }
+    if (request.prompt.at(-1)?.role === "tool") return finalTextWithoutUsage(longReply(`TURN_${reads}`));
+    reads += 1;
+    return fakeGatewayToolCall(`read_${reads}`, "read_file", { path: "note.txt" });
+  });
+  let passed = false;
+  try {
+    const id = (await session.ask([], "Keep rule alpha unchanged. FIRST_TURN_MARKER: read note.txt.")).session_id;
+    for (let turn = 2; turn <= 30 && compactions < 2; turn++) await session.ask(["--resume", id], `Turn ${turn}: read note.txt.`);
+    expect(compactions).toBe(2);
+    expect(followUp.startsWith('[Rules, facts, decisions and status so far]\nR1 (M1): "Keep rule alpha unchanged."\nF1 (T')).toBe(true);
+    expect(followUp).toContain(`[Turn ${skipped.turn}]\n`);
+    expect(followUp).not.toContain("[The earlier compacted conversation");
+    expect(followUp).not.toContain("FIRST_TURN_MARKER");
+    const latest = session.latestCheckpoint(id);
+    expect(latest.earlier).toBe("FOLDED_SUMMARY");
+    expect(latest.turns.find((turn: { number: number }) => turn.number === skipped.turn)?.work).toBe("Read the note again.");
+    passed = true;
+  } finally {
+    session.done(passed);
+  }
+}, 120_000);
+
+// The provider refuses the turn's request as too long, so the summary's room
+// is three quarters of that request, and the entry the first notes add does
+// not fit the follow-up whole.
+test("a follow-up over its room keeps the ID and both ends of a long entry the first notes added", async () => {
+  let reads = 0, refused = false, followUp = "", phase: "seed" | "turn" = "seed";
+  let skipped: Heading = { turn: 0, tool: 0 };
+  const fact = `F1 (T1): CRITICAL_START ${"detail ".repeat(3_500)}CRITICAL_END`;
+  const session = followUpSession("clip", (request) => {
+    const text = lastUserText(request);
+    if (text.includes(followUpAsk)) {
+      followUp = text;
+      return fakeGatewayFinalText(turnNotes([skipped], "Read the note again."));
+    }
+    if (text.includes("Write the compaction notes")) {
+      const asked = turnHeadings(text);
+      skipped = asked[Math.floor(asked.length / 2)]!;
+      return fakeGatewayFinalText(`${turnNotes(asked.filter((heading) => heading !== skipped), "Read the note.")}\n\nFacts:\n${fact}`);
+    }
+    if (phase === "turn") {
+      if (refused) return fakeGatewayFinalText("DONE_AFTER_THE_FOLLOW_UP");
+      refused = true;
+      return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "maximum context length exceeded" } }, { status: 400 });
+    }
+    if (request.prompt.at(-1)?.role === "tool") return finalTextWithoutUsage(`Read it. ${"reply ".repeat(200)}`);
+    reads += 1;
+    return fakeGatewayToolCall(`read_${reads}`, "read_file", { path: "note.txt" });
+  });
+  let passed = false;
+  try {
+    const id = (await session.ask([], "Read note.txt.")).session_id;
+    for (let turn = 2; turn <= 5; turn++) await session.ask(["--resume", id], `Turn ${turn}: read note.txt.`);
+    phase = "turn";
+    expect((await session.ask(["--resume", id], "Go on.")).output).toBe("DONE_AFTER_THE_FOLLOW_UP");
+    expect(followUp.startsWith("[Rules, facts, decisions and status so far]\nF1 (T1): CRITICAL_START detail ")).toBe(true);
+    expect(followUp).toContain(" bytes left out here]\n");
+    expect(followUp).toContain("CRITICAL_END\n");
+    expect(followUp).toContain(`[Turn ${skipped.turn}]\n`);
+    // The checkpoint keeps the entry whole.
+    const latest = session.latestCheckpoint(id);
+    expect(latest.entries.find((entry: { id: string }) => entry.id === "F1")?.text).toBe(fact);
+    expect(latest.turns.find((turn: { number: number }) => turn.number === skipped.turn)?.work).toBe("Read the note again.");
+    passed = true;
+  } finally {
+    session.done(passed);
+  }
+}, 120_000);
+
+/// The rule entry an automatic compaction saves when the summary quotes
+/// `quoted` as the user's rule, after a saved question's result is rewritten
+/// to `answers`.
+async function compactedRuleAfterAnswers(answers: string, quoted: string): Promise<string> {
+  const root = mkdtempSync(join(tmpdir(), "fx-policy-answers-")), home = join(root, "home"), cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  const model = "fixture/compaction";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  let phase = "seed", seedCalls = 0, summaryCalls = 0;
+  const gateway = startDynamicFakeGateway((body: string) => {
+    const request = JSON.parse(body);
+    if (request.tools?.length === 0 && request.toolChoice?.type === "none") {
+      summaryCalls++;
+      return fakeGatewayFinalText(`Turn 1\nIn between: asked a question.\nT1: asked whether to ship\n\nRules:\n- R1 (T1): "${quoted}"`);
+    }
+    if (phase !== "seed") return fakeGatewayFinalText("RESUMED_OK");
+    seedCalls++;
+    if (seedCalls === 1) {
+      return fakeGatewayToolCall("ask_1", "ask_user_question", {
+        questions: [{ question: "Ship?", options: [{ label: "deploy now" }, { label: "wait" }] }],
+      });
+    }
+    // A reply large enough that the resume compacts the turn.
+    return finalTextWithoutUsage(BIG_REPLY);
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-compaction-policy", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  async function ask(args: string[], label: string, prompt?: string) {
+    const stdout = join(root, `${label}.stdout`), stderr = join(root, `${label}.stderr`);
+    const input = join(root, `${label}.input`);
+    if (prompt !== undefined) writeFileSync(input, prompt);
+    const child = Bun.spawn([binary, "ask", "--json", ...args], { cwd, env, stdin: prompt === undefined ? "ignore" : Bun.file(input), stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
+    try {
+      expect(await child.exited).toBe(0);
+      expect(readFileSync(stderr, "utf8")).toBe("");
+      return JSON.parse(readFileSync(stdout, "utf8"));
+    } finally { clearTimeout(timer); }
+  }
+  try {
+    // The prompt holds none of the quoted words.
+    const id: string = (await ask([], "seed", "Handle the release question.")).session_id;
+    // The question's saved result, as a blob the log names by its digest.
+    const bytes = Buffer.from(answers, "utf8");
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(join(sessionDir(home, id), "blobs", digest), bytes);
+    let rewritten = 0;
+    rebuildLog(home, id, (line) => {
+      if (line.kind !== "item" || line.type !== "tool_result" || line.data?.tool_name !== "ask_user_question") return line;
+      rewritten += 1;
+      const data = { ...line.data, artifact_ref: line.data.artifact_ref.replace(/[0-9a-f]{64}/, digest), stored_bytes: bytes.length, preview: answers };
+      if (data.output_bytes !== undefined) data.output_bytes = bytes.length;
+      return { ...line, data };
+    });
+    expect(rewritten).toBe(1);
+    phase = "continue";
+    expect((await ask(["--resume", id, "Continue after the saved question."], "continue")).output).toBe("RESUMED_OK");
+    expect(summaryCalls).toBeGreaterThan(0);
+    const checkpoints = endedLogLines(home, id).filter((line: any) => line.kind === "compacted");
+    expect(checkpoints.length).toBe(1);
+    const saved: string = (checkpoints[0] as any).data.summary;
+    expect(saved.startsWith(checkpointMarker)).toBe(true);
+    return JSON.parse(saved.slice(checkpointMarker.length)).entries[0].text;
+  } finally {
+    gateway.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// A saved question's answer is the user's words only when fx can read it as
+// text, as it writes it (`types.answeredQuestions`): compaction then keeps a
+// rule that quotes it, and otherwise marks the quote.
+test("automatic compaction takes a saved question's answer as the user's words only when it is a JSON string", async () => {
+  const notTheirs = "[check: not the user's exact words]";
+  // The answer as fx writes it.
+  expect(await compactedRuleAfterAnswers('[{"question":"Ship?","answer":"deploy now"}]', "deploy now")).toBe('R1 (T1): "deploy now"');
+  // The answer "yes" or the question "Ship?" as an array of its bytes, and a
+  // byte that is not UTF-8: none lists answers.
+  expect(await compactedRuleAfterAnswers('[{"question":"Ship?","answer":[121,101,115]}]', "yes")).toBe(`R1 (T1): "yes" ${notTheirs}`);
+  expect(await compactedRuleAfterAnswers('[{"question":[83,104,105,112,63],"answer":"deploy now"}]', "deploy now")).toBe(`R1 (T1): "deploy now" ${notTheirs}`);
+  expect(await compactedRuleAfterAnswers('[{"answer":[255]}]', "no answer")).toBe(`R1 (T1): "no answer" ${notTheirs}`);
+}, 180_000);

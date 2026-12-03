@@ -37,19 +37,19 @@ pub fn acquire(
         if (io_mod.acquireTimedAdvisoryLockWithOps(dir, name, 0, ops)) |advisory| {
             const now = io_mod.awakeMilliTimestamp();
             writeStamp(advisory.file, now, scope);
-            debug_trace.logf(scope, "{s} lock taken stamp={d} started={d}", .{ label, now, started });
+            debug_trace.logfDynamic(scope, "{s} lock taken stamp={d} started={d}", .{ label, now, started });
             return .{ .lock = advisory, .stamp_ms = now };
         } else |err| if (err != error.LockBusy) return err;
         const stamp = readStamp(dir, name);
         const now = io_mod.awakeMilliTimestamp();
         if (expired(stamp, started, now, wait_ms)) {
-            debug_trace.logf(scope, "{s} lock given up stamp={?d} started={d} at={d}", .{ label, stamp, started, now });
+            debug_trace.logfDynamic(scope, "{s} lock given up stamp={?d} started={d} at={d}", .{ label, stamp, started, now });
             return error.LockBusy;
         }
         // Only a waiter that sleeps says it waits; a try-lock gives up above.
         if (!waited) {
             waited = true;
-            debug_trace.logf(scope, "{s} lock waiting started={d}", .{ label, started });
+            debug_trace.logfDynamic(scope, "{s} lock waiting started={d}", .{ label, started });
         }
         if (comptime builtin.is_test) {
             if (test_busy_event.load(.acquire)) |ev| ev.set(io_mod.getIo());
@@ -62,7 +62,7 @@ pub fn acquire(
 pub fn restamp(file: std.Io.File, scope: []const u8, label: []const u8) i64 {
     const now = io_mod.awakeMilliTimestamp();
     writeStamp(file, now, scope);
-    debug_trace.logf(scope, "{s} lock stamped stamp={d}", .{ label, now });
+    debug_trace.logfDynamic(scope, "{s} lock stamped stamp={d}", .{ label, now });
     return now;
 }
 
@@ -73,7 +73,7 @@ pub fn writeStamp(file: std.Io.File, now_ms: i64, scope: []const u8) void {
     var bytes: [8]u8 = undefined;
     std.mem.writeInt(i64, &bytes, now_ms, .little);
     file.writePositionalAll(io_mod.getIo(), &bytes, 0) catch |err|
-        debug_trace.logf(scope, "lock stamp not written err={s}", .{@errorName(err)});
+        debug_trace.logfDynamic(scope, "lock stamp not written err={s}", .{@errorName(err)});
 }
 
 /// The stamp the holder of lock file `name` wrote, or null when there is none to read.

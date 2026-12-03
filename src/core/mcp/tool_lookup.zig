@@ -166,7 +166,7 @@ pub fn writeHelp(arena: Allocator, out: *Writer, schema_json: []const u8) HelpEr
         try out.writeAll("  ");
         try out.writeAll(line);
         const description = if (entry.value_ptr.* == .object) tool_args.optionalStringArg(entry.value_ptr.object, "description") else null;
-        if (description) |text| if (text.len > 0) {
+        if (description) |text| if (std.mem.trim(u8, text, &std.ascii.whitespace).len > 0) {
             try out.splatByteAll(' ', @min(width, max_name_column) -| line.len + 2);
             try writeSafe(arena, out, text, max_argument_description_bytes);
         };
@@ -193,7 +193,7 @@ fn writeKey(arena: Allocator, out: *Writer, key: []const u8) WriteError!void {
     } else true;
     if (plain) return out.writeAll(key);
     const safe = try text_utils.encodeTerminalSafeInline(arena, key, 128);
-    try std.json.Stringify.value(safe.bytes, .{}, out);
+    try text_utils.writeJsonCompact(safe.bytes, out);
 }
 
 /// A JSON Schema as a short type: `string`, `"a" | "b"`, `number[]`,
@@ -283,7 +283,7 @@ fn writeNamedType(arena: Allocator, out: *Writer, object: std.json.ObjectMap, na
 fn writeLiteral(arena: Allocator, out: *Writer, literal: std.json.Value) WriteError!void {
     var buffer: [max_literal_bytes * 2]u8 = undefined;
     var json: Writer = .fixed(&buffer);
-    std.json.Stringify.value(literal, .{}, &json) catch {};
+    text_utils.writeJsonCompact(literal, &json) catch {};
     const text = json.buffered();
     if (text.len == 0) return out.writeAll("any");
     try writeSafe(arena, out, text, max_literal_bytes);
@@ -301,8 +301,11 @@ fn writeSafe(arena: Allocator, out: *Writer, text: []const u8, max_bytes: usize)
 /// Writes a tool's description line by line, each as `writeSafe` does, at
 /// most `max_help_description_bytes` in all.
 fn writeDescription(arena: Allocator, out: *Writer, text: []const u8) WriteError!void {
+    const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+    // A blank description writes nothing, as a missing one does.
+    if (trimmed.len == 0) return;
     var budget: usize = max_help_description_bytes;
-    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, " \t\r\n"), '\n');
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
     while (lines.next()) |line| {
         const safe = try text_utils.encodeTerminalSafeInline(arena, line, budget);
         try out.writeAll(safe.bytes);
@@ -473,7 +476,7 @@ test "text the search encoded for the model reads plainly, and stays terminal-sa
     const description = try model_context_encoding.scalarAlloc(arena, "Ask about a repo\nand get an answer & \"more\" <here>\x1b[2J.");
     var page: Writer.Allocating = .init(arena);
     try page.writer.writeAll("{\"tools\":[{\"name\":\"mcp_deepwiki_ask_wiki_question\",\"description\":");
-    try std.json.Stringify.value(description, .{}, &page.writer);
+    try text_utils.writeJsonCompact(description, &page.writer);
     try page.writer.writeAll("}],\"count\":1}");
     var out: Writer.Allocating = .init(arena);
     _ = try writeToolLines(arena, &out.writer, page.written());
@@ -482,7 +485,7 @@ test "text the search encoded for the model reads plainly, and stays terminal-sa
     const reason = try model_context_encoding.scalarAlloc(arena, "MCP server 'say \"hi\"' is unavailable:\n\x1b]52;c;x\x07 it exited");
     var empty: Writer.Allocating = .init(arena);
     try empty.writer.writeAll("{\"tools\":[],\"count\":0,\"unavailable\":[");
-    try std.json.Stringify.value(reason, .{}, &empty.writer);
+    try text_utils.writeJsonCompact(reason, &empty.writer);
     try empty.writer.writeAll("]}");
     var none: Writer.Allocating = .init(arena);
     const result = try writeToolLines(arena, &none.writer, empty.written());
@@ -499,7 +502,7 @@ test "help decodes the description and server instructions, not the arguments" {
     const merged = try arena.print("{s}\n\nServer instructions: {s}", .{ encoded_description, encoded_instructions });
     var schema: Writer.Allocating = .init(arena);
     try schema.writer.writeAll("{\"name\":\"mcp_context7_resolve-library-id\",\"description\":");
-    try std.json.Stringify.value(merged, .{}, &schema.writer);
+    try text_utils.writeJsonCompact(merged, &schema.writer);
     try schema.writer.writeAll(",\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Use 'Next.js' &amp; not \\\"nextjs\\\"\"}}}}");
     var out: Writer.Allocating = .init(arena);
     try writeHelp(arena, &out.writer, schema.written());
@@ -515,4 +518,74 @@ test "help decodes the description and server instructions, not the arguments" {
         \\  query: string  Use 'Next.js' &amp; not "nextjs"
         \\
     , out.written());
+}
+
+test "help's description drops a vertical tab or form feed at its end, with no blank line after it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schemas = [_][]const u8{
+        "{\"name\":\"read\",\"description\":\"Reads a file.\\n\\u000b\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"Reads a file.\\r\\n\\u000c\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    for (schemas) |schema| {
+        var out: Writer.Allocating = .init(arena);
+        try writeHelp(arena, &out.writer, schema);
+        try testing.expectEqualStrings("read\nReads a file.\n\nArguments: none; pass {} or nothing.\n", out.written());
+    }
+}
+
+test "help's description drops blank lines at its start, with no blank line after the name" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schemas = [_][]const u8{
+        "{\"name\":\"read\",\"description\":\"\\nReads after a break.\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"\\r\\n \\u000b\\nReads after a break.\\n\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    for (schemas) |schema| {
+        var out: Writer.Allocating = .init(arena);
+        try writeHelp(arena, &out.writer, schema);
+        try testing.expectEqualStrings("read\nReads after a break.\n\nArguments: none; pass {} or nothing.\n", out.written());
+    }
+}
+
+test "help pads an argument only for a description with words, so a blank one ends its line" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: Writer.Allocating = .init(arena);
+    try writeHelp(arena, &out.writer,
+        \\{"name":"read","description":"Reads a file.","inputSchema":{"type":"object","required":["path","mode"],"properties":{
+        \\"path":{"type":"string","description":"   \n\u000b"},
+        \\"mode":{"type":"string","description":""},
+        \\"text":{"type":"string","description":"The text"}
+        \\}}}
+    );
+    try testing.expectEqualStrings(
+        \\read
+        \\Reads a file.
+        \\
+        \\Arguments, as one JSON object:
+        \\  path: string
+        \\  mode: string
+        \\  text?: string  The text
+        \\
+    , out.written());
+}
+
+test "help writes no line for a blank description, as for none" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schemas = [_][]const u8{
+        "{\"name\":\"read\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"   \\n\\u000b\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    for (schemas) |schema| {
+        var out: Writer.Allocating = .init(arena);
+        try writeHelp(arena, &out.writer, schema);
+        try testing.expectEqualStrings("read\n\nArguments: none; pass {} or nothing.\n", out.written());
+    }
 }

@@ -21,7 +21,6 @@ const served_model = @import("../config/served_model.zig");
 const web_fetch_artifacts = @import("web_fetch_artifacts.zig");
 const command_replay_store = @import("command_replay_store.zig");
 const session_child_store = @import("session_child_store.zig");
-const command_contract = @import("../execution/command_contract.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -1803,6 +1802,14 @@ pub const SessionRuntime = struct {
         if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
     }
 
+    /// Puts back a turn `takeNewestTurn` took, once turns may have been added
+    /// or the history replaced since, as a compaction replaces it: the
+    /// history may need to grow. On failure the caller still owns the turn.
+    pub fn restoreTakenTurn(self: *SessionRuntime, alloc: Allocator, taken: TakenTurn) Allocator.Error!void {
+        try self.agent.history.append(alloc, taken.turn);
+        if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
+    }
+
     pub fn historyLen(self: *const SessionRuntime) usize {
         return self.agent.history.items.len;
     }
@@ -1880,7 +1887,7 @@ pub const SessionRuntime = struct {
             self.disarmCacheWarming("history_compacted");
             // This compaction did what a pending `/compact` asked for, as in
             // `commitCompactedHistory`, so the next turn does not compact again.
-            self.agent.compaction_requested = false;
+            self.agent.requested_compaction = null;
             // The conversation goes on after compacting: it keeps its toolbox
             // menu (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
             self.agent.dropHistory(alloc);
@@ -1899,7 +1906,7 @@ pub const SessionRuntime = struct {
         self.disarmCacheWarming("history_compacted");
         // This compaction did what a pending `/compact` asked for, so the
         // next turn does not compact again.
-        self.agent.compaction_requested = false;
+        self.agent.requested_compaction = null;
         self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
@@ -1944,9 +1951,9 @@ pub const SessionRuntime = struct {
         return mutable.conversation_language;
     }
 
-    /// Returns up to three nonempty replies, newest first. The slice uses buffer;
-    /// its text borrows from history until that history changes.
-    pub fn copyReplies(self: *const SessionRuntime, buffer: *[3][]const u8) []const []const u8 {
+    /// Returns up to `buffer.len` nonempty replies, newest first. The slice uses
+    /// buffer; its text borrows from history until that history changes.
+    pub fn copyReplies(self: *const SessionRuntime, buffer: [][]const u8) []const []const u8 {
         var count: usize = 0;
         var i = self.agent.history.items.len;
         while (i > 0 and count < buffer.len) {
@@ -4384,12 +4391,12 @@ test "a committed compaction checkpoint finishes a pending /compact, and another
     defer runtime.deinit(alloc);
 
     try runtime.appendAssistantHistoryTurn(alloc, "first exact prompt", "first exact reply");
-    runtime.agent.compaction_requested = true;
+    runtime.agent.requestCompaction("fixture/model");
     try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
         .user = .{ .text = @constCast("second exact prompt") },
         .assistant = @constCast("second exact reply"),
     } });
-    try std.testing.expect(runtime.agent.compaction_requested);
+    try std.testing.expect(runtime.agent.requested_compaction != null);
 
     // The checkpoint does what the pending `/compact` asked for, as
     // `commitCompactedHistory` does, so the next turn does not compact again.
@@ -4399,7 +4406,7 @@ test "a committed compaction checkpoint finishes a pending /compact, and another
         .compaction_count = 1,
     } });
     try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
-    try std.testing.expect(!runtime.agent.compaction_requested);
+    try std.testing.expect(runtime.agent.requested_compaction == null);
 }
 
 test "accepted semantic checkpoint releases summarized model memory" {
@@ -5530,4 +5537,26 @@ test "the newest turn can be taken out and given back" {
     const first = runtime.takeNewestTurn().?;
     freeHistoryTurn(alloc, first.turn);
     try std.testing.expect(runtime.takeNewestTurn() == null);
+}
+
+test "a taken turn goes back after a compaction replaced the history with no room left" {
+    const alloc = std.testing.allocator;
+    var runtime = SessionRuntime.init(8);
+    defer runtime.deinit(alloc);
+    try runtime.appendAssistantHistoryTurn(alloc, "first", "one");
+    try runtime.appendAssistantHistoryTurn(alloc, "stopped", "two");
+    runtime.unversioned_history_len = 2;
+    const taken = runtime.takeNewestTurn().?;
+
+    // A compaction during the continued turn: its history holds exactly the summary.
+    const compacted = try alloc.alloc(HistoryTurn, 1);
+    compacted[0] = .{ .compacted_summary = .{ .summary = try alloc.dupe(u8, "summary"), .removed_turn_count = 1, .compaction_count = 1 } };
+    runtime.commitCompactedHistory(alloc, compacted);
+    try std.testing.expectEqual(runtime.agent.history.items.len, runtime.agent.history.capacity);
+
+    try runtime.restoreTakenTurn(alloc, taken);
+    try std.testing.expectEqual(@as(usize, 2), runtime.historyLen());
+    try std.testing.expect(runtime.agent.history.items[0] == .compacted_summary);
+    try std.testing.expectEqualStrings("stopped", runtime.agent.history.items[1].assistant.user.text);
+    try std.testing.expectEqual(@as(usize, 2), runtime.unversionedHistoryEnd());
 }

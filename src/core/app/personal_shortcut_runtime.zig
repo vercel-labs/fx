@@ -20,9 +20,8 @@ pub const State = struct {
 /// bytes are not parsed again until the profile changes.
 pub fn reconcile(state: *State, stamp: ?profile_shortcuts.Stamp, load: profile_shortcuts.Load) void {
     switch (load) {
-        .absent => state.map = .{},
-        .loaded => |map| state.map = map,
-        .invalid => {},
+        .absent => state.map.clear(),
+        .loaded, .invalid => {},
     }
     state.stamp = stamp;
 }
@@ -96,7 +95,6 @@ test "the profile notice names a refused command and says what stays active" {
 test "reconcile clears only on a real absence and keeps the last good map" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"alt+m\":\"/model\"}", .{});
     defer parsed.deinit();
-    const map = try shortcut_rules.parseJsonObject(parsed.value, builtin_commands.shortcutMayBind);
 
     var first = std.mem.zeroes(profile_shortcuts.Stamp);
     first.size = 1;
@@ -104,7 +102,8 @@ test "reconcile clears only on a real absence and keeps the last good map" {
     second.size = 2;
 
     var state: State = .{};
-    reconcile(&state, first, .{ .loaded = map });
+    try shortcut_rules.parseJsonObjectInto(parsed.value, builtin_commands.shortcutMayBind, &state.map);
+    reconcile(&state, first, .loaded);
     try std.testing.expect(state.map.find(shortcut_rules.Chord.parse("alt+m").?) != null);
     try std.testing.expectEqual(first.size, state.stamp.?.size);
 
@@ -140,7 +139,7 @@ pub fn Runtime(comptime App: type) type {
                 try writeRefusal(app, refusal, model);
                 return;
             }
-            try Commands.selectModelFromPicker(app, agent, model, preset.effort, preset.fast_mode, false);
+            try Commands.selectModelFromPickerFrom(app, agent, model, capabilities, preset.effort, preset.fast_mode, false);
             app.shell.render_requests.request(.footer);
         }
 
@@ -156,7 +155,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             if (std.meta.eql(stamp, app.personal_shortcuts.stamp)) return;
-            const load = profile_shortcuts.read(app.alloc, home_dir) catch |err| {
+            const load = profile_shortcuts.readInto(app.alloc, home_dir, &app.personal_shortcuts.map) catch |err| {
                 debug_trace.logf("shortcuts", "reload kept last map stage=read err={s}", .{@errorName(err)});
                 return;
             };

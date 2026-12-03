@@ -1,5 +1,7 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const domain = @import("domain.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -353,7 +355,8 @@ fn validateOverrideText(
     model: ?[]const u8,
     effort: ?[]const u8,
 ) ValidationError!?types.ReasoningEffort {
-    if (model) |raw| try validateText(raw, domain.max_model_bytes, error.InvalidModel);
+    // The child saves its model, so it is held to the saved model rule here, before any child session exists.
+    if (model) |raw| durable_model.validate(raw) catch return error.InvalidModel;
     if (effort) |raw| {
         return types.ReasoningEffort.parse(raw) orelse error.InvalidEffort;
     }
@@ -550,7 +553,7 @@ fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Erro
         try writer.writeAll(",\"subagents\":[");
         for (names, 0..) |name, index| {
             if (index > 0) try writer.writeByte(',');
-            try std.json.Stringify.value(name, .{}, writer);
+            try text_utils.writeJsonCompact(name, writer);
         }
         try writer.writeByte(']');
     };
@@ -559,7 +562,7 @@ fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Erro
 
 fn writeOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
     if (value) |text| {
-        try std.json.Stringify.value(text, .{}, writer);
+        try text_utils.writeJsonCompact(text, writer);
     } else {
         try writer.writeAll("null");
     }
@@ -621,6 +624,37 @@ test "validateRequest frees duplicated batch close names when list append fails"
         error.OutOfMemory,
         validateRequest(failing.allocator(), .{ .close = .{ .agents = &.{"alpha"} } }),
     );
+}
+
+test "a subagent request model of exactly the durable model bound is accepted" {
+    const alloc = std.testing.allocator;
+    const bound_model: [1024]u8 = @splat('m');
+    var request = try validateRequest(alloc, .{ .message = .{ .agent = "a", .message = "t", .model = &bound_model } });
+    defer request.deinit(alloc);
+}
+
+test "a subagent request model up to the durable model bound is accepted and a longer one is refused" {
+    const alloc = std.testing.allocator;
+    const accepted_model: [300]u8 = @splat('m');
+    var request = try validateRequest(alloc, .{ .message = .{ .agent = "a", .message = "t", .model = &accepted_model } });
+    defer request.deinit(alloc);
+    const refused_model: [1025]u8 = @splat('m');
+    try std.testing.expectError(error.InvalidModel, validateRequest(alloc, .{ .message = .{ .agent = "a", .message = "t", .model = &refused_model } }));
+}
+
+test "a subagent request model is held to the saved model rule, so a control byte or an untrimmed id is refused" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "x\r\ny", "x\ty", "x\x1by", "x\x7fy", " openai/gpt-5", "openai/gpt-5\n" }) |model| {
+        std.testing.expectError(
+            error.InvalidModel,
+            validateRequest(alloc, .{ .message = .{ .agent = "a", .message = "t", .model = model } }),
+        ) catch |err| {
+            std.debug.print("model {f}\n", .{std.zig.fmtString(model)});
+            return err;
+        };
+    }
+    var request = try validateRequest(alloc, .{ .message = .{ .agent = "a", .message = "t", .model = "openai/gpt-5 mini" } });
+    defer request.deinit(alloc);
 }
 
 test "an empty optional string is refused here, so only the decoder treats one as absent" {

@@ -8,7 +8,7 @@
 (* sequence of records [def, configured, loaded, replies, sent, notices]:  *)
 (* the model's metadata and the effort fx ran with, whether the settings   *)
 (* loaded, the replies the fake server served in order, what each request  *)
-(* fx sent carried, and how many ignored-effort notices fx showed.         *)
+(* fx sent carried, and how many effort notices fx showed.                 *)
 (*                                                                         *)
 (* A turn starts whenever replies remain and fx is idle, so the replies    *)
 (* give the turn boundaries: a turn ends at an "answer", or at a "cut" fx  *)

@@ -1,9 +1,9 @@
 const std = @import("std");
+const text_utils = @import("../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permissions = @import("../../permissions/permissions.zig");
-const shell_snapshot = @import("../../terminal/shell_snapshot.zig");
 const types = @import("../../shared/types.zig");
 const pathing = @import("../../workspace/pathing.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -227,7 +227,6 @@ pub const TerminalValidationRetryState = struct {
     ) Allocator.Error!void {
         if (!std.mem.eql(u8, call.name, "shell")) return;
         if (try tool_result_errors.inspectTerminalActionFieldCorrection(
-            alloc,
             model_output,
         ) == null) return;
 
@@ -927,7 +926,7 @@ fn dynamicToolReviewSchema(
         if (!std.mem.eql(u8, tool.name, name)) continue;
         var input: std.Io.Writer.Allocating = .init(arena);
         defer input.deinit();
-        std.json.Stringify.value(tool.input_schema, .{}, &input.writer) catch |err| switch (err) {
+        text_utils.writeJsonCompact(tool.input_schema, &input.writer) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
         };
         const schema_json = @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written()) catch |err| switch (err) {

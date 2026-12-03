@@ -28,7 +28,6 @@ const model_catalog = @import("../gateway/model_catalog.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const credentials = @import("../auth/credentials.zig");
 const model_provider = @import("../config/model_provider.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const process_tree = @import("../execution/process_tree.zig");
@@ -1068,9 +1067,10 @@ test "a child still running at the deadline is killed with its group and its wai
     try std.testing.expect(!left);
 }
 
-/// Starts `probe` and returns the pid its script writes to `name` in `dir`. On an error, such as a pid that is
-/// not positive, it first stops the probe with what it started and joins its waiter, so a failed test leaves no
-/// check running and no waiter reading the test's stack.
+/// Starts `probe` and returns the pid its script writes to `name` in `dir`. A text that is not a number yet is
+/// read again; a pid that names no one process fails at once with `error.PidNotPositive`. On an error,
+/// it first stops the probe with what it started and joins its waiter, so a failed test leaves no check running
+/// and no waiter reading the test's stack.
 fn spawnAwaitingPid(alloc: Allocator, probe: *ProcessProbe, waiters: *std.Io.Group, dir: std.Io.Dir, name: []const u8) !std.posix.pid_t {
     probe.spawn(waiters, null);
     errdefer _ = wait(io_mod.milliTimestamp(), null, &.{probe}, waiters, null);
@@ -1078,8 +1078,7 @@ fn spawnAwaitingPid(alloc: Allocator, probe: *ProcessProbe, waiters: *std.Io.Gro
         if (dir.readFileAlloc(io_mod.getIo(), name, alloc, .limited(32))) |text| {
             defer alloc.free(text);
             if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| {
-                if (pid <= 0) return error.PidNotPositive;
-                return pid;
+                return testing_pid.check(pid) catch error.PidNotPositive;
             } else |_| {}
         } else |_| {}
         io_mod.sleep(5 * std.time.ns_per_ms);
@@ -1087,14 +1086,14 @@ fn spawnAwaitingPid(alloc: Allocator, probe: *ProcessProbe, waiters: *std.Io.Gro
     return error.PidNotWritten;
 }
 
-test "a check whose pid file holds a pid that is not positive is stopped and its waiter joined before the test fails" {
+test "a check whose pid file holds a pid that names no one process is stopped and its waiter joined before the test fails" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
-    const cases = [_]struct { bad: []const u8, name: []const u8 }{ .{ .bad = "0", .name = "zero.pid" }, .{ .bad = "-1", .name = "minus.pid" } };
+    const cases = [_]struct { bad: []const u8, name: []const u8 }{ .{ .bad = "0", .name = "zero.pid" }, .{ .bad = "-1", .name = "minus.pid" }, .{ .bad = "1", .name = "one.pid" } };
     for (cases) |case| {
         const pid_file = try std.Io.Dir.path.join(alloc, &.{ dir, case.name });
         defer alloc.free(pid_file);
@@ -1513,15 +1512,21 @@ const StopWatchdog = struct {
 const stop_path_hung_fmt = "{s} had not returned after {d} ms, so the watchdog killed the processes it waited on: the stop path did not end them\n";
 
 /// Kills each of `pids` and its group. A pid of 0 or 1 would signal the test's
-/// own group or every process, so it is skipped.
+/// own group or every process, so it is skipped (`testing_pid.group`).
 fn killStarted(pids: []const std.posix.pid_t) void {
     for (pids) |pid| {
-        if (pid <= 1) continue;
+        const group = testing_pid.group(pid) catch continue;
         // A group that has already ended is what the kill is for.
-        std.posix.kill(-pid, .KILL) catch {};
+        std.posix.kill(group, .KILL) catch {};
         // So is a process that has.
         std.posix.kill(pid, .KILL) catch {};
     }
+}
+
+/// Ends a check's process and its group unless its waiter has reaped it (`done`): after the reap, its pid may name
+/// another process.
+fn killUnreaped(pid: std.posix.pid_t, done: *const std.atomic.Value(bool)) void {
+    if (!done.load(.acquire)) killStarted(&.{pid});
 }
 
 test "an ending signal during the fan-out stops what started, starts nothing more, and is returned" {
@@ -1533,17 +1538,20 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
     const first = try ProcessProbe.create(alloc, "first", &.{ "/bin/sh", "-c", "sleep 30" }, null);
     first.spawn(&waiters, null);
     var waited = false;
+    // Set once `startServerChildren` returns, so the errdefer drops the checks it queued too.
+    var servers_opt: ?*ServerChecks = null;
     // A test that fails before the stop must not return while a waiter still reads this stack.
     errdefer if (!waited) {
-        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, null);
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, servers_opt);
     };
     // A test that fails before `wait` ends it leaves no `sleep` behind.
-    defer if (!first.done.load(.acquire)) killStarted(&.{first.pid});
+    defer killUnreaped(first.pid, &first.done);
     try processes.append(alloc, first);
     // The handler's whole work, as if the signal reached it now.
     recordStopSignal(.TERM);
     const later = [_]mcp_runtime.Status{.{ .name = "later", .source = .profile, .transport = .stdio, .state = .idle }};
     var servers = try startServerChildren(alloc, &waiters, &processes, &later, "/nonexistent/fx", io_mod.milliTimestamp() + 60_000, 60_000, 4);
+    servers_opt = &servers;
     try std.testing.expectEqual(@as(usize, 0), servers.next);
     try std.testing.expect(try startGh(alloc, &waiters, &processes) == null);
     const started = io_mod.milliTimestamp();
@@ -1567,6 +1575,49 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
     try std.testing.expectEqual(@as(std.posix.pid_t, 0), processes.items[1].pid);
 }
 
+test "an early cleanup with server checks queued drops each one, starts none, and returns well under the grace" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try startTraceForTest(alloc, tmp);
+    defer debug_trace.resetForTest();
+    var waiters: std.Io.Group = .init;
+    var processes: std.ArrayList(*ProcessProbe) = .empty;
+    for ([_][]const u8{ "first", "second", "third", "fourth", "fifth" }) |name| try processes.append(alloc, try ProcessProbe.create(alloc, name, &.{ "/bin/sh", "-c", "sleep 30" }, null));
+    var servers: ServerChecks = .{ .probes = processes.items, .cap = 2 };
+    servers.startMore(&waiters, io_mod.milliTimestamp() + 30_000);
+    var waited = false;
+    // A test that fails before the cleanup must not return while a waiter still reads this stack.
+    errdefer if (!waited) {
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, &servers);
+    };
+    try std.testing.expectEqual(@as(usize, 2), servers.next);
+    // The deadline has already passed, so the cleanup must end the two running checks and drop the three queued ones.
+    const started = io_mod.milliTimestamp();
+    const stopped_by = wait(started, null, processes.items, &waiters, &servers);
+    waited = true;
+    try std.testing.expect(stopped_by == null);
+    try std.testing.expect(io_mod.milliTimestamp() - started < 500);
+    try std.testing.expectEqual(processes.items.len, servers.next);
+    for (processes.items, 0..) |p, i| {
+        try std.testing.expect(p.done.load(.acquire));
+        if (i < 2) {
+            try std.testing.expect(p.stopped.load(.acquire) and p.term.? == .signal);
+        } else {
+            try std.testing.expect(p.not_started and !p.start_cutoff);
+            try std.testing.expectEqual(@as(std.posix.pid_t, 0), p.pid);
+        }
+    }
+    const trace = try readTraceForTest(alloc, tmp);
+    // Only the two checks that the cap let start were ever started.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "starting check "));
+    for (processes.items[2..]) |p| {
+        const line = try alloc.print("check {s} was never started, since doctor's limit came while it waited for a slot; dropping it", .{p.name});
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
+    }
+}
+
 test "no more server checks run at once than the cap, and the next starts when one ends" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -1579,7 +1630,7 @@ test "no more server checks run at once than the cap, and the next starts when o
     var waited = false;
     // A test that fails before the stop must not return while a waiter still reads this stack.
     errdefer if (!waited) {
-        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, null);
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, &servers);
     };
     try std.testing.expectEqual(@as(usize, 2), servers.next);
     // Both still run, so no slot is free.
@@ -1814,7 +1865,7 @@ const forker_reap_ms: i64 = 1_000;
 fn killForkerLeftovers(dir: std.Io.Dir, forkers: []const ?*ProcessProbe) void {
     for (forkers) |forker| {
         const probe = forker orelse continue;
-        if (!probe.done.load(.acquire)) killStarted(&.{probe.pid});
+        killUnreaped(probe.pid, &probe.done);
     }
     var it = dir.iterate();
     while (it.next(io_mod.getIo()) catch null) |entry| {
@@ -1954,7 +2005,7 @@ test "stopping a check that keeps starting processes in groups of their own leav
         // A test that fails before the stop must not return while a waiter still reads this stack. `wait` is not
         // used here: its stop path reaches `killTree`, whose `test_after_listing` hook holds this test's stop.
         errdefer if (!waited) {
-            killStarted(&.{probe.pid});
+            killUnreaped(probe.pid, &probe.done);
             waiters.cancel(io_mod.getIo());
         };
         // Once it has started one, so the stop meets it while it starts more.
@@ -2005,6 +2056,23 @@ test "stopping a check that keeps starting processes in groups of their own leav
     if (!gone) std.debug.print("{d} of the {d} processes the forkers started were still alive {d} ms after the stops\n", .{ alive, started, forker_reap_ms });
     try std.testing.expect(gone);
     try std.testing.expect(started > 0);
+}
+
+test "a check whose waiter has reaped it is not signalled again, and one it has not is ended" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    // This test's own `sleep`, which it reaps itself, stands in for the check: its pid stays its own until then.
+    for ([_]bool{ true, false }) |reaped| {
+        var child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
+        const pid = child.id.?;
+        var done: std.atomic.Value(bool) = .init(reaped);
+        killUnreaped(pid, &done);
+        // SIGTERM goes after any signal `killUnreaped` sent, so the signal the child ended by says which came first.
+        std.posix.kill(pid, .TERM) catch {};
+        const term = try child.wait(io);
+        try std.testing.expect(term == .signal);
+        try std.testing.expectEqual(if (reaped) std.posix.SIG.TERM else std.posix.SIG.KILL, term.signal);
+    }
 }
 
 test "a check that has already exited does not hold up the stop of the others" {

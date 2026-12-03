@@ -328,6 +328,10 @@ test "the flag parser keeps its laws on fuzzed command lines" {
     });
 }
 
+test "every saved input of the cli_flags fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").cli_flags);
+}
+
 /// The input splits at zero bytes into up to 16 arguments, which parse
 /// against `fx ask`'s options. The parser must stop on its own, return only
 /// documented options with values borrowed from the arguments, agree with

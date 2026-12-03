@@ -373,6 +373,10 @@ test "a saved file-index snapshot loads or is refused on fuzzed bytes" {
     });
 }
 
+test "every saved input of the file_index_snapshot fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").file_index_snapshot);
+}
+
 const SnapshotFuzz = struct { dir: []const u8 };
 
 /// Saves a tree whose skipped entries come from the input and loads it back,

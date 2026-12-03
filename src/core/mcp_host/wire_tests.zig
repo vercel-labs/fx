@@ -81,6 +81,8 @@ fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
     // The engine's rules for a bracketed authority and for a space or control character are core's.
     try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
     try testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url));
+    // And so is the rule for the port of a host that is not bracketed.
+    try testing.expectEqual(mcp.elicitation_url.authorityPortIsBad(url), url_authority.authorityPortIsBad(url));
     if (mcp.elicitation_url.classify(url) != .ok) return;
     try testing.expect(mcp.auth.discovery.parseUrl(url) != null);
     try testing.expect(mcp.auth.discovery.secureOrLoopback(url));
@@ -129,6 +131,10 @@ test "the engine reads an object's field names as std.json decodes them" {
     });
 }
 
+test "every saved input of the mcp_object_fields fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_object_fields);
+}
+
 test "a round the engine read gets the answer the text form gets, with its keys and state as written" {
     try testing.fuzz({}, fuzzInputRound, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -137,6 +143,10 @@ test "a round the engine read gets the answer the text form gets, with its keys 
             "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"x\":{\"a\":0,\"a\":1}}}}}",
         }) ++ @import("fuzz_corpus").mcp_input_round.*),
     });
+}
+
+test "every saved input of the mcp_input_round fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_input_round);
 }
 
 /// More than the round's own limit (128 KiB) and a key, so a saved input at that edge fits.
@@ -971,6 +981,10 @@ test "the engine's equality and length limits of a form's strings and an answer'
     });
 }
 
+test "every saved input of the mcp_elicitation_escapes fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation_escapes);
+}
+
 // ---- the grace for a refused line that names no request ----
 //
 // `src/mcp/core/request.zig` holds the rules, and `tests/tla/mcp/Request.tla` states them.
@@ -979,6 +993,10 @@ test "a fuzzed run of requests, lines that name no request, replies, progress an
     try testing.fuzz({}, fuzzGrace, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_request_grace.*),
     });
+}
+
+test "every saved input of the mcp_request_grace fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_request_grace);
 }
 
 /// Each byte is one step: its last decimal digit picks the step and the rest picks a request, so a
@@ -1078,6 +1096,72 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
     }
 }
 
+/// A saved credential of any shape: `restore` takes it or returns false, and
+/// a false keeps the credential in use.
+fn fuzzAuthRestore(_: void, smith: *testing.Smith) !void {
+    var client: mcp.http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: mcp.auth.client.Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    try testing.expect(try a.restore("{\"access\":\"at1\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}"));
+    var buffer: [1024]u8 = undefined;
+    const len = smith.sliceWeightedBytes(&buffer, &.{
+        .rangeAtMost(u8, 0x20, 0x7e, 8),
+        .rangeAtMost(u8, 0x00, 0xff, 1),
+        .value(u8, '{', 3),
+        .value(u8, '}', 3),
+        .value(u8, '"', 5),
+        .value(u8, '\\', 2),
+        .value(u8, ':', 3),
+        .value(u8, ',', 3),
+    });
+    const taken = a.restore(buffer[0..len]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.TestUnexpectedResult,
+    };
+    if (taken) {
+        try testing.expect(mcp.auth.oauth.validToken(a.access.?));
+        try testing.expect(a.cred != null);
+        // Whatever expiry and skew it saved, the next request asks for a
+        // refresh or goes out: the check never aborts.
+        a.actions.clearRetainingCapacity();
+        a.beforeSend(1) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expect(a.actions.items.len > 0);
+    } else {
+        try testing.expectEqualStrings("at1", a.access.?);
+        try testing.expectEqualStrings("http://127.0.0.1:9/token", a.cred.?.token_endpoint);
+    }
+}
+
+test "a saved credential of any shape is taken whole or not at all" {
+    try testing.fuzz({}, fuzzAuthRestore, .{
+        // Its first read is a slice, so each seed is saved with its length.
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            "not json",
+            "{\"access\":\"at2\"}",
+            "{\"access\":\"at\\r\\n2\",\"method\":\"none\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\"}",
+            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":\"soon\",\"skew_ms\":-1,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"r\",\"client_id\":\"c\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\",7],\"step_up\":{}}",
+            "{\"access\":\"at2\",\"token_endpoint\":\"https://0.0.0.0:1/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"dpop\"}",
+            // The expiry and skew at the edges of i64, which the next request adds to the clock.
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":9223372036854775807,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":-9223372036854775808,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":4102444800000,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+        }) ++ @import("fuzz_corpus").mcp_auth_restore.*),
+    });
+}
+
+test "every saved input of the mcp_auth_restore fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_auth_restore);
+}
+
 test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses" {
     try testing.fuzz({}, fuzzOauthAnswers, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -1093,7 +1177,7 @@ test "every saved input of the OAuth answers target holds the length of the body
     // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
     for (@import("fuzz_corpus").mcp_oauth_answers) |input| {
         testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < 7) catch |err| {
-            std.debug.print("saved input {s}\n", .{input});
+            std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
             return err;
         };
     }
@@ -1136,7 +1220,8 @@ fn expectedTokenFailure(a: std.mem.Allocator, status: u16, body: []const u8) ![]
     var fields: [4]?[]const u8 = .{ null, null, null, null };
     const json = if (wire.objectFields(body, &.{ "error", "error_description", "token_type", "access_token" }, &fields)) true else |_| false;
     if (!json) fields = .{ null, null, null, null };
-    const code: []const u8 = if (fields[0]) |raw| (try wire.decodeString(a, raw)) orelse "" else "";
+    const decoded: []const u8 = if (fields[0]) |raw| (try wire.decodeString(a, raw)) orelse "" else "";
+    const code = std.mem.trim(u8, decoded, &std.ascii.whitespace);
     const shown = code.len != 0 and for (code) |byte| {
         if (byte < 0x20 or byte == 0x7f) break false;
     } else true;
@@ -1175,6 +1260,10 @@ test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {
             "Bearer error=, error_description=\"unterminated",
         }) ++ @import("fuzz_corpus").mcp_challenge.*),
     });
+}
+
+test "every saved input of the mcp_challenge fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_challenge);
 }
 
 /// What a server's challenge can make the engine keep, whatever its bytes:

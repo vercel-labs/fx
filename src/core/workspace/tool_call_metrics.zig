@@ -778,6 +778,10 @@ test "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes" {
     });
 }
 
+test "every saved input of the trace_cuts fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_cuts);
+}
+
 fn fuzzTraceCuts(_: void, smith: *std.testing.Smith) !void {
     var buffer: [512]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));

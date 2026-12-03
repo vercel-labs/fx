@@ -972,7 +972,7 @@ pub fn toolDescription(arena: Allocator, raw: []const u8) !?[]const u8 {
     if (value != .object) return null;
     const d = value.object.get("description") orelse return null;
     if (d != .string) return null;
-    const line = std.mem.trim(u8, d.string[0 .. std.mem.findScalar(u8, d.string, '\n') orelse d.string.len], " \t\r");
+    const line = std.mem.trim(u8, d.string[0 .. std.mem.findScalar(u8, d.string, '\n') orelse d.string.len], &std.ascii.whitespace);
     return line;
 }
 
@@ -1566,6 +1566,15 @@ test "FXC-2450: toolDescription returns OutOfMemory when the tool JSON parse run
     const first_line = (try toolDescription(arena.allocator(), "{\"description\":\"Reads a file.\\nMore.\"}")).?;
     try std.testing.expectEqualStrings("Reads a file.", first_line);
     try std.testing.expectEqual(@as(?[]const u8, null), try toolDescription(arena.allocator(), "not json"));
+}
+
+test "a tool description's first line drops every ASCII whitespace byte around it, VT and FF too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("", (try toolDescription(a, "{\"description\":\"\\u000b\"}")).?);
+    try std.testing.expectEqualStrings("", (try toolDescription(a, "{\"description\":\"\\u000c\\nMore.\"}")).?);
+    try std.testing.expectEqualStrings("Reads a file.", (try toolDescription(a, "{\"description\":\" \\u000bReads a file.\\u000c\\r\\nMore.\"}")).?);
 }
 
 test "a server name is letters, digits, underscores, and hyphens" {

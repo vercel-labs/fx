@@ -126,3 +126,7 @@ test "Rex answer readers tolerate arbitrary bytes" {
         }) ++ @import("fuzz_corpus").rex_rename_answers.*),
     });
 }
+
+test "every saved input of the rex_rename_answers fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").rex_rename_answers);
+}

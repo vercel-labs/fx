@@ -2,6 +2,8 @@ const std = @import("std");
 const block = @import("../agent/presentation/block_parse.zig");
 const text_util = @import("../agent/presentation/text_util.zig");
 const ansi = @import("../agent/presentation/ansi.zig");
+const collections = @import("../shared/collections.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 
 pub const Target = struct {
     name: []const u8,
@@ -13,13 +15,16 @@ const max_name_len = 48;
 const suffix_group_len = max_name_len - 1 - 20 - 1;
 
 const Names = struct {
-    used: std.StringHashMap(void),
-    next_suffix: std.StringHashMap(usize),
+    used: collections.StringArrayMap(void) = .empty,
+    next_suffix: collections.StringArrayMap(usize) = .empty,
+    /// The most targets to keep; `collect` sets `max_targets`.
+    limit: usize = std.math.maxInt(usize),
 };
 
 /// The caller owns the returned slice, names, and text until `free`.
 /// Replies are supplied newest first; the caller selects at most three.
 /// Candidate names are ASCII, at most 48 bytes, and unique within this result.
+/// At most `max_targets` targets come back, the newest reply's first.
 /// Unclosed fences run to the end of their container. Tables require pipe rows.
 pub fn collect(alloc: std.mem.Allocator, replies: []const []const u8) ![]Target {
     var targets: std.ArrayList(Target) = .empty;
@@ -30,21 +35,24 @@ pub fn collect(alloc: std.mem.Allocator, replies: []const []const u8) ![]Target 
         }
         targets.deinit(alloc);
     }
-    var names: Names = .{ .used = .init(alloc), .next_suffix = .init(alloc) };
-    defer names.used.deinit();
-    defer names.next_suffix.deinit();
+    var names: Names = .{ .limit = max_targets };
+    defer names.used.deinit(alloc);
+    defer names.next_suffix.deinit(alloc);
     try add(alloc, &targets, &names, "all", "", if (replies.len == 0) "" else replies[0]);
 
     for (replies) |reply| try scan(alloc, &targets, &names, reply, 0);
+    if (targets.items.len == max_targets) debug_trace.logf("input", "copy targets reached cap={d}; later blocks are not offered", .{max_targets});
     return targets.toOwnedSlice(alloc);
 }
 
 const max_nesting = 16;
+/// The most targets `/copy` offers from its replies, so the picker's lists have a cap (RULES.md R3.7).
+const max_targets = 1000;
 
 fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, reply: []const u8, depth: usize) anyerror!void {
     var pos: usize = 0;
     var previous_blank = true;
-    while (pos < reply.len) {
+    while (pos < reply.len and targets.items.len < names.limit) {
         const start = pos;
         const line = nextLine(reply, &pos);
         const was_blank = previous_blank;
@@ -308,8 +316,11 @@ fn startsBlock(line: []const u8, reply: []const u8, after_line: usize) bool {
     return block.isPipeLine(line);
 }
 
+/// The bytes around a line's content that do not count as content.
+const line_space = " \t\r";
+
 fn firstContent(line: []const u8) []const u8 {
-    return std.mem.trim(u8, line, " \t\r");
+    return std.mem.trim(u8, line, line_space);
 }
 
 fn isShellLanguage(language: []const u8) bool {
@@ -319,11 +330,14 @@ fn isShellLanguage(language: []const u8) bool {
     return false;
 }
 
+/// The first line of `content` with code in it, as written: not blank, and in
+/// a shell block not a `#` comment.
 fn firstCodeLine(content: []const u8, shell: bool) []const u8 {
     var pos: usize = 0;
     while (pos < content.len) {
-        const line = firstContent(nextLine(content, &pos));
-        if (line.len == 0 or (shell and line[0] == '#')) continue;
+        const line = nextLine(content, &pos);
+        const code = firstContent(line);
+        if (code.len == 0 or (shell and code[0] == '#')) continue;
         return line;
     }
     return "";
@@ -332,53 +346,234 @@ fn firstCodeLine(content: []const u8, shell: bool) []const u8 {
 fn addCode(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, language: []const u8, content: []const u8) !void {
     const shell = isShellLanguage(language);
     const first_line = firstCodeLine(content, shell);
-    const prompt = language.len == 0 and promptCommand(first_line) != null;
-    if (!shell and !prompt) {
+    // A block is a prompted transcript only when its first command shows the
+    // prompt, so a later `$ ` line, such as one inside a heredoc, is just text.
+    const prompted = promptCommand(first_line) != null;
+    if (!shell and !(prompted and language.len == 0)) {
         try add(alloc, targets, names, "code", if (first_line.len == 0) language else first_line, content);
         return;
     }
-    const commands = try shellCommands(alloc, content);
+    if (!prompted) {
+        try add(alloc, targets, names, "cmd", if (first_line.len == 0) language else first_line, content);
+        return;
+    }
+    const commands = try promptedCommands(alloc, content);
     defer alloc.free(commands);
     const label = firstCodeLine(commands, true);
     try add(alloc, targets, names, "cmd", if (label.len == 0) language else label, commands);
 }
 
-/// The text after a `$ ` prompt, or null when the line has no prompt.
+/// The text after a `$ ` prompt, or null when the line has no prompt. Both the
+/// block's kind and its copied text read each line through this one function.
 fn promptCommand(line: []const u8) ?[]const u8 {
-    const trimmed = text_util.leftTrim(line);
+    const trimmed = std.mem.trimStart(u8, line, line_space);
     return if (std.mem.startsWith(u8, trimmed, "$ ")) trimmed[2..] else null;
 }
 
-/// What a person pastes into a shell. In a block that shows `$ ` prompts, the
-/// lines without one are the commands' output, so only the prompted commands
-/// stay, without the prompt, with the lines that a trailing backslash joins to
-/// them. A block without prompts stays as it is. The caller owns the result.
-fn shellCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
+/// What a person pastes into a shell from a prompted transcript: each
+/// prompted command without its prompt, and each line a continued command
+/// goes on to, as written. The other lines are the commands' output. The
+/// caller owns the result.
+fn promptedCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var pos: usize = 0;
-    var prompted = false;
-    var continued = false;
+    // The command being read while it goes on past its line.
+    var command: ?ShellCommand = null;
     while (pos < content.len) {
         const start = pos;
         const line = nextLine(content, &pos);
-        const kept = if (promptCommand(line)) |command| blk: {
-            prompted = true;
-            break :blk command;
-        } else if (continued) line else continue;
+        const kept = if (command != null) line else blk: {
+            const prompted = promptCommand(line) orelse continue;
+            command = .{};
+            break :blk prompted;
+        };
         try out.appendSlice(alloc, kept);
         try out.appendSlice(alloc, content[start + line.len .. pos]);
-        continued = std.mem.endsWith(u8, kept, "\\");
-    }
-    if (!prompted) {
-        out.deinit(alloc);
-        return alloc.dupe(u8, content);
+        if (!command.?.continuesAfter(kept)) command = null;
     }
     return out.toOwnedSlice(alloc);
 }
 
+/// One command as a POSIX shell reads it, line by line (Shell Command
+/// Language 2.2, 2.3, and 2.6): the quotes and substitutions still open,
+/// innermost last, and whether the next byte starts a word, since only a `#`
+/// that starts a word starts a comment. Quotes nest inside `$(...)`, `${...}`,
+/// and backquotes, so a `"` there does not close the `"` around them. It reads
+/// no grammar: a `case` pattern without its optional `(`, such as `foo)`,
+/// closes a `$(...)` early.
+const ShellCommand = struct {
+    const Context = enum {
+        single,
+        double,
+        /// `$'...'`, where a backslash quotes the next byte.
+        ansi_c,
+        /// `` `...` ``, which ends at the next backquote a backslash does not quote.
+        backquote,
+        /// `$(...)`, or a `(` inside one: a command of its own.
+        command,
+        /// `${...}`.
+        parameter,
+    };
+    /// Deeper than anyone writes. A deeper command ends at its line, so a
+    /// hostile reply cannot make the reader keep more state.
+    const max_depth = 16;
+
+    open: [max_depth]Context = undefined,
+    depth: usize = 0,
+    word_start: bool = true,
+    /// Set when a line ends in `$` and a line continuation, so the first byte
+    /// of the next line is the one after the `$`, as in `$\<newline>(`. Its
+    /// value says whether `$'` quotes there.
+    pending_dollar: ?bool = null,
+
+    /// What one byte does in the innermost open context.
+    const Step = union(enum) {
+        /// Part of a word, or text inside quotes.
+        word,
+        /// Ends a word, so a `#` after it starts a comment.
+        separator,
+        /// Opens a context. After `$`, the next byte is part of the opener.
+        opens: Context,
+        closes,
+        comment,
+    };
+
+    /// Reads `line`, without its line ending, and says whether the command
+    /// goes on to the next line: through a backslash right before the newline,
+    /// outside single quotes and comments, or through a quote or substitution
+    /// still open.
+    fn continuesAfter(self: *ShellCommand, line: []const u8) bool {
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const byte = line[i];
+            const innermost: ?Context = if (self.depth == 0) null else self.open[self.depth - 1];
+            if (byte == '\\' and innermost != .single) {
+                // The removed newline joins the next line to this word.
+                if (i + 1 == line.len) return true;
+                // An escaped byte after a `$`, as in `$\<newline>\(`, opens nothing.
+                self.pending_dollar = null;
+                i += 1;
+                self.word_start = false;
+                continue;
+            }
+            const next: u8 = if (i + 1 < line.len) line[i + 1] else '\n';
+            // The byte after a `$` that ended the line before, past its line continuation.
+            const after_dollar: ?Step = if (self.pending_dollar) |ansi_c| blk: {
+                self.pending_dollar = null;
+                const opened = expansion(byte, ansi_c);
+                break :blk if (opened == .opens) opened else null;
+            } else null;
+            if (byte == '$' and next == '\\' and i + 2 == line.len) self.pending_dollar = dollarQuotes(self, innermost);
+            const step: Step = if (after_dollar) |opened| opened else if (innermost) |context| switch (context) {
+                .single, .ansi_c => if (byte == '\'') .closes else .word,
+                .backquote => if (byte == '`') .closes else .word,
+                .double => switch (byte) {
+                    '"' => .closes,
+                    '`' => .{ .opens = .backquote },
+                    '$' => expansion(next, false),
+                    else => .word,
+                },
+                .parameter => switch (byte) {
+                    '}' => .closes,
+                    '"' => .{ .opens = .double },
+                    '\'' => if (self.inDoubleQuotes()) .word else .{ .opens = .single },
+                    '`' => .{ .opens = .backquote },
+                    '$' => expansion(next, !self.inDoubleQuotes()),
+                    else => .word,
+                },
+                .command => switch (byte) {
+                    '(' => .{ .opens = .command },
+                    ')' => .closes,
+                    else => self.commandStep(byte, next),
+                },
+            } else switch (byte) {
+                '(', ')' => .separator,
+                else => self.commandStep(byte, next),
+            };
+            switch (step) {
+                .word => self.word_start = false,
+                .separator => self.word_start = true,
+                .opens => |context| {
+                    if (self.depth == max_depth) return false;
+                    self.open[self.depth] = context;
+                    self.depth += 1;
+                    if (byte == '$') i += 1;
+                    self.word_start = context == .command;
+                },
+                .closes => {
+                    self.depth -= 1;
+                    self.word_start = false;
+                },
+                // A comment ends the line. Inside `$(...)` the command goes on.
+                .comment => return self.depth > 0,
+            }
+        }
+        // A real newline ends the line, so a `$` that a line continuation
+        // carried onto this empty line is followed by the newline and opens
+        // nothing: in `$\<newline><newline>(`, the `(` is plain.
+        self.pending_dollar = null;
+        // Inside `$(...)` the newline ends the word, so a `#` that starts the
+        // next line starts a comment. Inside quotes it is part of the word.
+        if (self.depth > 0 and self.open[self.depth - 1] == .command) self.word_start = true;
+        return self.depth > 0;
+    }
+
+    /// A byte where a command's words are read: at the top or inside `$(...)`.
+    fn commandStep(self: *const ShellCommand, byte: u8, next: u8) Step {
+        return switch (byte) {
+            '\'' => .{ .opens = .single },
+            '"' => .{ .opens = .double },
+            '`' => .{ .opens = .backquote },
+            '$' => expansion(next, true),
+            '#' => if (self.word_start) .comment else .word,
+            ' ', '\t', ';', '&', '|', '<', '>' => .separator,
+            else => .word,
+        };
+    }
+
+    /// Whether a `$` in `innermost` can open anything, and if so whether `$'`
+    /// quotes there, as `expansion` reads it. Null where `$` is plain text.
+    fn dollarQuotes(self: *const ShellCommand, innermost: ?Context) ?bool {
+        const context = innermost orelse return true;
+        return switch (context) {
+            .single, .ansi_c, .backquote => null,
+            .double => false,
+            .parameter => !self.inDoubleQuotes(),
+            .command => true,
+        };
+    }
+
+    /// What `$` opens with the byte after it. `$'` quotes only outside
+    /// double quotes.
+    fn expansion(next: u8, ansi_c: bool) Step {
+        return switch (next) {
+            '(' => .{ .opens = .command },
+            '{' => .{ .opens = .parameter },
+            '\'' => if (ansi_c) .{ .opens = .ansi_c } else .word,
+            else => .word,
+        };
+    }
+
+    /// Whether the innermost `${...}` sits inside double quotes, where a `'`
+    /// is plain text. A `$(...)` starts its own quoting.
+    fn inDoubleQuotes(self: *const ShellCommand) bool {
+        var i = self.depth - 1;
+        while (i > 0) {
+            i -= 1;
+            switch (self.open[i]) {
+                .double => return true,
+                .command => return false,
+                else => {},
+            }
+        }
+        return false;
+    }
+};
+
 // Only ASCII letters and digits enter labels; source control bytes cannot reach the terminal.
 fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, kind: []const u8, content: []const u8, text: []const u8) !void {
+    if (targets.items.len >= names.limit) return;
     var buf: [max_name_len]u8 = undefined;
     @memcpy(buf[0..kind.len], kind);
     var len = kind.len;
@@ -407,7 +602,7 @@ fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names,
         // Every truncated suffix collision shares this prefix, even as digit counts grow.
         const stored = entry.key_ptr.*;
         const group = stored[0..@min(stored.len, suffix_group_len)];
-        const next = try names.next_suffix.getOrPut(group);
+        const next = try names.next_suffix.getOrPut(alloc, group);
         if (!next.found_existing) next.value_ptr.* = 2;
         while (true) {
             const number = next.value_ptr.*;
@@ -429,7 +624,7 @@ fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names,
     errdefer alloc.free(owned_name);
     const owned_text = try alloc.dupe(u8, text);
     errdefer alloc.free(owned_text);
-    try names.used.put(owned_name, {});
+    try names.used.put(alloc, owned_name, {});
     errdefer _ = names.used.remove(owned_name);
     try targets.append(alloc, .{ .name = owned_name, .text = owned_text });
 }
@@ -478,18 +673,55 @@ fn unwrapList(alloc: std.mem.Allocator, source: []const u8, base_indent: usize) 
     errdefer out.deinit(alloc);
     var pos: usize = 0;
     var column: usize = 0;
+    // An item's block starts after its task box, as `scan` reads it, and a
+    // fence that opens there strips each body line to the column that
+    // `fenceBodyColumn` picks, until it closes.
+    var item_fence: ?block.CodeFence = null;
+    var fence_body_column: usize = 0;
     while (pos < source.len) {
         const start = pos;
         const line = nextLine(source, &pos);
         const item_column = if (indentation(line) == base_indent) listContentColumn(line) else null;
-        const body = if (item_column) |next_column| blk: {
+        var body: []const u8 = undefined;
+        if (item_fence) |open| {
+            body = block.stripFenceIndent(line, fence_body_column);
+            if (block.closesCodeFence(line, open)) item_fence = null;
+        } else if (item_column) |next_column| {
             column = next_column;
-            break :blk line[column..];
-        } else block.stripFenceIndent(line, column);
+            body = listContent(line).?;
+            item_fence = block.parseCodeFence(body);
+            if (item_fence) |open| {
+                var fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+                // After a task box, the spaces before the fence count in its
+                // column and leave its line, so the inner scan does not strip
+                // them from the body a second time.
+                if (fence_column > column) {
+                    fence_column += open.indent;
+                    body = body[open.indent..];
+                }
+                fence_body_column = fenceBodyColumn(source[pos..], open, column, fence_column);
+            }
+        } else {
+            body = block.stripFenceIndent(line, column);
+        }
         try out.appendSlice(alloc, body);
         try out.appendSlice(alloc, source[start + line.len .. pos]);
     }
     return out.toOwnedSlice(alloc);
+}
+
+// A fence after a task box sits right of the item's column. Its body can sit
+// at the fence or nearer the item, so strip the least indentation of its
+// nonblank lines, kept between the two columns, to keep the code's own.
+fn fenceBodyColumn(rest: []const u8, open: block.CodeFence, item_column: usize, fence_column: usize) usize {
+    var least = fence_column;
+    var pos: usize = 0;
+    while (pos < rest.len) {
+        const line = nextLine(rest, &pos);
+        if (block.closesCodeFence(line, open)) break;
+        if (!text_util.isBlankMarkdownLine(line)) least = @min(least, indentation(line));
+    }
+    return @max(least, item_column);
 }
 
 // Remove only Markdown indentation; preserve each original line ending.
@@ -835,6 +1067,61 @@ test "indented code copies its lines without the blank lines after it" {
     try std.testing.expectEqualStrings("last block\r\n", targets[4].text);
 }
 
+fn findTarget(targets: []const Target, name: []const u8) ?Target {
+    for (targets) |target| {
+        if (std.mem.eql(u8, target.name, name)) return target;
+    }
+    return null;
+}
+
+test "task list items open fences and headings like other list items" {
+    const reply = "Task list test:\n- [x] ```sh\n      echo task_secret_cmd\n      ```\n- [ ] # Task Heading\n\n" ++
+        "- [X] ```\n  two space body\n  ```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqualStrings("echo task_secret_cmd\n", findTarget(targets, "cmd_echo_task_secret_cmd").?.text);
+    try std.testing.expectEqualStrings("# Task Heading\n", findTarget(targets, "heading_task_heading").?.text);
+    try std.testing.expectEqualStrings("two space body\n", findTarget(targets, "code_two_space_body").?.text);
+    for (targets) |target| try std.testing.expect(!std.mem.startsWith(u8, target.name, "code_task"));
+}
+
+test "a task list fence keeps the indentation inside its body" {
+    const reply = "- [X] ```python\n  def f():\n\n      return 1\n  ```\n" ++
+        "- [ ] ```\n    four\n      six\n    ```\n" ++
+        "- [x] ```\n      flush\n        nested\n      ```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqualStrings("def f():\n\n    return 1\n", findTarget(targets, "code_def_f").?.text);
+    try std.testing.expectEqualStrings("four\n  six\n", findTarget(targets, "code_four").?.text);
+    try std.testing.expectEqualStrings("flush\n  nested\n", findTarget(targets, "code_flush").?.text);
+}
+
+test "spaces between a task box and its fence are stripped once" {
+    const reply = "- [X]   ```python\n  def extra_sp():\n      return 2\n  ```\n" ++
+        "- [ ]     ```\n          deep\n            nested\n          ```\n" ++
+        "-   ```\n  def g():\n      return 3\n  ```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqualStrings("def extra_sp():\n    return 2\n", findTarget(targets, "code_def_extra_sp").?.text);
+    try std.testing.expectEqualStrings("deep\n  nested\n", findTarget(targets, "code_deep").?.text);
+    // Without a task box the fence strips its own indent from the item's
+    // content, as CommonMark reads it.
+    try std.testing.expectEqualStrings("def g():\n  return 3\n", findTarget(targets, "code_def_g").?.text);
+}
+
+test "collect keeps at most max_targets targets" {
+    const alloc = std.testing.allocator;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..max_targets + 50) |i| try reply.print(alloc, "# heading {d}\n", .{i});
+    const targets = try collect(alloc, &.{ reply.items, "# older\n" });
+    defer free(alloc, targets);
+    try std.testing.expectEqual(@as(usize, max_targets), targets.len);
+    try std.testing.expectEqualStrings("all", targets[0].name);
+    try std.testing.expectEqualStrings("heading_heading_0", targets[1].name);
+    try std.testing.expect(findTarget(targets, "heading_older") == null);
+}
+
 test "nested quote depth is bounded" {
     const alloc = std.testing.allocator;
     for ([_]usize{ max_nesting, max_nesting + 1, 200 }) |depth| {
@@ -1021,6 +1308,283 @@ test "command targets copy only the prompted commands" {
     }
 }
 
+test "a shell block whose first command has no prompt copies as it is" {
+    const reply = "```bash\ncat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_cat_eof_docs_md", targets[1].name);
+    try std.testing.expectEqualStrings("cat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n", targets[1].text);
+}
+
+test "an even run of trailing backslashes ends the command" {
+    const reply = "```bash\n$ echo foo\\\\\nfoo\\\n$ echo done\ndone\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_echo_foo", targets[1].name);
+    try std.testing.expectEqualStrings("echo foo\\\\\necho done\n", targets[1].text);
+}
+
+test "a continued line stays as written even when it starts with a prompt" {
+    const reply = "```bash\r\n$ printf '%s\\n' \\\r\n  $ HOME \\\r\n\\\r\n  last\r\nprinted\r\n$ echo done\r\n```\r\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_printf_s_n", targets[1].name);
+    try std.testing.expectEqualStrings("printf '%s\\n' \\\r\n  $ HOME \\\r\n\\\r\n  last\r\necho done\r\n", targets[1].text);
+}
+
+test "a prompt after a bare carriage return is read the same way for the kind and the text" {
+    const reply = "```bash\n\r$ echo bare_cr\noutput\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_echo_bare_cr", targets[1].name);
+    try std.testing.expectEqualStrings("echo bare_cr\n", targets[1].text);
+}
+
+test "a backslash in a shell comment does not continue the command" {
+    const reply = "```bash\n$ echo hi # note \\\nhi\n$ echo a;# also a comment \\\na\n$ echo done\ndone\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("echo hi # note \\\necho a;# also a comment \\\necho done\n", targets[1].text);
+}
+
+test "a prompted command goes on while a quote is open, and quoted or mid-word # starts no comment" {
+    const reply = "```bash\r\n" ++
+        "$ echo \"first\r\n" ++
+        "second\" 'x # \\' \\\r\n" ++
+        "  third\r\n" ++
+        "out\r\n" ++
+        "$ echo a#b \\\r\n" ++
+        "  more\r\n" ++
+        "$ echo '#' # tail \\\r\n" ++
+        "gone\r\n" ++
+        "```\r\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_echo_first", targets[1].name);
+    try std.testing.expectEqualStrings("echo \"first\r\nsecond\" 'x # \\' \\\r\n  third\r\n" ++
+        "echo a#b \\\r\n  more\r\n" ++
+        "echo '#' # tail \\\r\n", targets[1].text);
+}
+
+fn expectPromptedCommands(block_body: []const u8, expected: []const u8) !void {
+    const reply = try std.mem.concat(std.testing.allocator, u8, &.{ "```bash\n", block_body, "```\n" });
+    defer std.testing.allocator.free(reply);
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings(expected, targets[1].text);
+}
+
+test "quotes and # inside $(...) and ${...} in double quotes do not end the outer quote" {
+    try expectPromptedCommands(
+        "$ name=\"$(awk -F'\"' '{print $2}' config.json)\"\n" ++
+            "$ echo \"$name\"\n" ++
+            "fx\n" ++
+            "$ echo \"msg: $(echo \"don't\")\"\n" ++
+            "msg: don't\n" ++
+            "$ echo \"$(echo \"a # b\")\" \\\n" ++
+            "  next\n" ++
+            "a # b next\n" ++
+            "$ echo \"${msg:-\"don't\"}\"\n" ++
+            "don't\n" ++
+            "$ echo ${x:-'a }'} $((16#ff)) $( (cd /; pwd) )\n" ++
+            "a } 255 /\n",
+        "name=\"$(awk -F'\"' '{print $2}' config.json)\"\n" ++
+            "echo \"$name\"\n" ++
+            "echo \"msg: $(echo \"don't\")\"\n" ++
+            "echo \"$(echo \"a # b\")\" \\\n  next\n" ++
+            "echo \"${msg:-\"don't\"}\"\n" ++
+            "echo ${x:-'a }'} $((16#ff)) $( (cd /; pwd) )\n",
+    );
+}
+
+test "a # inside backquotes ends at the closing backquote" {
+    try expectPromptedCommands(
+        "$ echo `echo hi # note` \\\n" ++
+            "  more\n" ++
+            "hi more\n" ++
+            "$ echo done\n" ++
+            "done\n",
+        "echo `echo hi # note` \\\n  more\necho done\n",
+    );
+}
+
+test "an escaped quote inside $'...' does not close it, and $' in double quotes is plain text" {
+    try expectPromptedCommands(
+        "$ echo $'it\\'s fine'\n" ++
+            "it's fine\n" ++
+            "$ echo \"cost: $'5\"\n" ++
+            "cost: $'5\n" ++
+            "$ echo after_ansic\n" ++
+            "after_ansic\n",
+        "echo $'it\\'s fine'\necho \"cost: $'5\"\necho after_ansic\n",
+    );
+}
+
+test "prompted command edges: escaped quotes, joined lines, comments in substitutions, open quotes at the end" {
+    // `\"` keeps the quote open and `\\"` closes it.
+    try expectPromptedCommands(
+        "$ echo \"a \\\" b\"\n" ++
+            "a \" b\n" ++
+            "$ echo \"a\\\\\"\n" ++
+            "a\\\n" ++
+            "$ echo ok\n" ++
+            "ok\n",
+        "echo \"a \\\" b\"\necho \"a\\\\\"\necho ok\n",
+    );
+    // A joined line keeps the word state: after a space `#` starts a comment,
+    // right after a word it does not.
+    try expectPromptedCommands(
+        "$ echo a \\\n" ++
+            "# comment \\\n" ++
+            "out\n" ++
+            "$ echo a\\\n" ++
+            "#notcomment\n" ++
+            "a#notcomment\n",
+        "echo a \\\n# comment \\\necho a\\\n#notcomment\n",
+    );
+    // A comment inside $(...) runs to the end of its line, and the
+    // substitution goes on.
+    try expectPromptedCommands(
+        "$ x=$(echo a # (not closed)\n" ++
+            "echo b)\n" ++
+            "$ echo next\n" ++
+            "next\n",
+        "x=$(echo a # (not closed)\necho b)\necho next\n",
+    );
+    // A quote still open where the block ends keeps every line.
+    try expectPromptedCommands(
+        "$ echo \"open\n" ++
+            "still quoted\n",
+        "echo \"open\nstill quoted\n",
+    );
+}
+
+test "a $ before a line continuation opens the substitution on the next line" {
+    // sh, dash, bash, and zsh read `$\<newline>(` as `$(`, so the command goes
+    // on until its `)`, and the line after it is output.
+    const reply = "```bash\n$ echo $\\\n(echo a;\necho b)\na b\n$ echo done\ndone\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("echo $\\\n(echo a;\necho b)\necho done\n", targets[1].text);
+    // An escaped byte after the continuation opens nothing, so the command
+    // ends at its line.
+    const escaped = "```bash\n$ echo $\\\n\\(echo a;\necho b)\n$ echo done\ndone\n```\n";
+    const plain = try collect(std.testing.allocator, &.{escaped});
+    defer free(std.testing.allocator, plain);
+    try std.testing.expectEqualStrings("echo $\\\n\\(echo a;\necho done\n", plain[1].text);
+}
+
+test "a $ that a line continuation carries onto an empty line opens nothing" {
+    // sh, dash, bash, and zsh read `$\<newline><newline>(` as a `$` and a
+    // newline, so the `$` is plain, the `(` opens nothing, and the command
+    // ends at its closing quote. The lines after it are output.
+    const Case = struct { reply: []const u8, name: []const u8, commands: []const u8 };
+    for ([_]Case{
+        .{
+            .reply = "```bash\n$ echo \"$\\\n\n(hello\"\n$\n(hello\n$ echo done\ndone\n```\n",
+            .name = "cmd_echo",
+            .commands = "echo \"$\\\n\n(hello\"\necho done\n",
+        },
+        .{
+            .reply = "```bash\n$ printf \"${x:-$\\\n\n(hello}\"\n$\n(hello\n$ echo done\ndone\n```\n",
+            .name = "cmd_printf_x",
+            .commands = "printf \"${x:-$\\\n\n(hello}\"\necho done\n",
+        },
+    }) |case| {
+        const targets = try collect(std.testing.allocator, &.{case.reply});
+        defer free(std.testing.allocator, targets);
+        errdefer std.debug.print("reply: {s}\n", .{case.reply});
+        try std.testing.expectEqualStrings(case.commands, (findTarget(targets, case.name) orelse return error.TestExpectedEqual).text);
+    }
+}
+
+test "a $ before line continuations opens what the next line starts" {
+    // sh, dash, and bash read `$\<newline>\<newline>(` as `$(`,
+    // `$\<newline>{` as `${`, and `$\<newline>'` as `$'`, so each command
+    // goes on to its closing byte.
+    const Case = struct { reply: []const u8, name: []const u8, commands: []const u8 };
+    for ([_]Case{
+        .{
+            .reply = "```bash\n$ echo $\\\n\\\n(echo a;\necho b)\na b\n$ echo done\ndone\n```\n",
+            .name = "cmd_echo",
+            .commands = "echo $\\\n\\\n(echo a;\necho b)\necho done\n",
+        },
+        .{
+            .reply = "```bash\n$ echo $\\\n{x:-a\nb}\na\nb\n$ echo done\ndone\n```\n",
+            .name = "cmd_echo",
+            .commands = "echo $\\\n{x:-a\nb}\necho done\n",
+        },
+        .{
+            .reply = "```bash\n$ echo $\\\n'a\nb'\na\nb\n$ echo done\ndone\n```\n",
+            .name = "cmd_echo",
+            .commands = "echo $\\\n'a\nb'\necho done\n",
+        },
+    }) |case| {
+        const targets = try collect(std.testing.allocator, &.{case.reply});
+        defer free(std.testing.allocator, targets);
+        errdefer std.debug.print("reply: {s}\n", .{case.reply});
+        try std.testing.expectEqualStrings(case.commands, (findTarget(targets, case.name) orelse return error.TestExpectedEqual).text);
+    }
+}
+
+test "a # that starts a line inside $(...) starts a comment" {
+    try expectPromptedCommands(
+        "$ x=$(echo a\n" ++
+            "# 1) step\n" ++
+            "echo b)\n" ++
+            "$ echo next\n" ++
+            "next\n" ++
+            "$ y=$(echo a\n" ++
+            "# don't print\n" ++
+            "echo b)\n" ++
+            "$ echo after\n" ++
+            "after\n" ++
+            // A newline inside quotes stays in the word, so `#c` is no comment.
+            "$ z=$(echo \"a\n" ++
+            "b\"#c)\n" ++
+            "$ echo end\n" ++
+            "end\n",
+        "x=$(echo a\n# 1) step\necho b)\necho next\n" ++
+            "y=$(echo a\n# don't print\necho b)\necho after\n" ++
+            "z=$(echo \"a\nb\"#c)\necho end\n",
+    );
+}
+
+test "nesting deeper than ShellCommand.max_depth ends the command at its line" {
+    const alloc = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    try body.appendSlice(alloc, "$ echo ");
+    for (0..ShellCommand.max_depth + 1) |_| try body.appendSlice(alloc, "\"$(");
+    const first_line_end = body.items.len;
+    try body.appendSlice(alloc, "\noutput\n$ echo after\n");
+    const expected = try std.mem.concat(alloc, u8, &.{ body.items[2..first_line_end], "\necho after\n" });
+    defer alloc.free(expected);
+    try expectPromptedCommands(body.items, expected);
+}
+
+test "allocation failures in command targets release everything" {
+    const Case = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const targets = try collect(alloc, &.{"```sh\necho plain\n```\n" ++
+                "```bash\n# setup\n$ npm test \\\n  --watch\nok\n```\n" ++
+                "```\n$ make\nbuilt\n```\n" ++
+                "```python\n$ echo hi\n```\n\n" ++
+                "    indented\n\n\n"});
+            defer free(alloc, targets);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, Case.run, .{});
+}
+
 test "three replies extract owned targets in appearance order" {
     const replies = [_][]const u8{
         "> Once upon a time...\r\n> the end\r\n\r\n| A | B | C |\r\n| - | - | - |\r\n| 1 | 2 | 3 |\r\n",
@@ -1094,10 +1658,10 @@ test "list retains nested items continuation blanks and nested fences" {
 test "truncated names share a collision counter" {
     const alloc = std.testing.allocator;
     var targets: std.ArrayList(Target) = .empty;
-    var names: Names = .{ .used = .init(alloc), .next_suffix = .init(alloc) };
+    var names: Names = .{};
     defer {
-        names.next_suffix.deinit();
-        names.used.deinit();
+        names.next_suffix.deinit(alloc);
+        names.used.deinit(alloc);
         for (targets.items) |target| {
             alloc.free(target.name);
             alloc.free(target.text);
@@ -1145,10 +1709,14 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
     try std.testing.fuzz({}, fuzzCollect, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
+            "```sh\n$ x=$(echo a\n# 1) don't\necho \"b\nc\"#d)\n$ y\nout\n```\n",
             "# Title\n\nIntro text.\n\n```bash\n# note\n$ npm test \\\n  --watch\nok\n```\n",
             "> quote\n> - item\n>   ```sh\n>   $ echo hi\n>   ```\n\x00| a | b |\n| - | - |\n| 1 | 2 |\n",
             "- one\n  - two\n    - three\n\n    indented\n\n\n[^1]: note\n  more\x00Term\n: definition\n\n---\n\n\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n\x00older",
             "~~~~\n```\nunclosed\r\n",
+            "```bash\n\r$ echo \"a # b\n c\" # d \\\nout\n$ x '\\\n' \\\\\n```\n",
+            "```sh\n$ echo \"$(printf \"%s\" \"${x:-'y'}\" `a # b` $'c\\'d') # e\" \\\n$((1#2)) (f)\nout\n$ x=$(y # )\nz)\n```\n",
+            "- [X]   ```python\n  def f():\n      return 1\n  ```\n- [ ]     ~~~\n          x\n  ~~~\n-   ```\n  y\n",
         }) ++ @import("fuzz_corpus").copy_targets.*),
     });
 }
@@ -1196,5 +1764,6 @@ fn expectTargetProperties(alloc: std.mem.Allocator, replies: []const []const u8)
         try std.testing.expect(target.text.len <= longest);
         copied += target.text.len;
     }
+    try std.testing.expect(targets.len <= max_targets);
     try std.testing.expect(copied <= (max_nesting + 2) * total);
 }

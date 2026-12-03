@@ -17,20 +17,21 @@ pub const Owner = enum {
     auth_picker,
 };
 
-/// How long a sign-in paste may wait for its next read. A paste that waits
-/// longer has lost its end marker, so it ends and the person's keys are
-/// their own again.
-const sign_in_stall_ms: i64 = 1000;
+/// How long a paste that ends on a stall may wait for its next read. A paste
+/// that waits longer has lost its end marker, so it ends and the person's
+/// keys are their own again.
+const paste_stall_ms: i64 = 1000;
 
 /// Whether `owner` holds a secret, which the paste wipes when it ends.
 fn holdsSecret(owner: Owner) bool {
     return owner == .auth_code or owner == .auth_picker;
 }
 
-/// Whether a paste owned by `owner` ends once it stalls. Only sign-in pastes
-/// do: their whole text is a secret, so a stalled one is dropped, not sent.
+/// Whether a paste owned by `owner` ends once it stalls: a sign-in paste and a
+/// composer paste. Either one is dropped, not kept in part, so a stalled
+/// paste never puts half a key in the key field or half a paste in the draft.
 fn endsWhenStalled(owner: Owner) bool {
-    return holdsSecret(owner);
+    return holdsSecret(owner) or owner == .composer;
 }
 
 pub const InputLimits = struct {
@@ -158,7 +159,7 @@ pub const State = struct {
             self.noteStarted(now_ms);
             return false;
         }
-        return now_ms - self.last_bytes_ms >= sign_in_stall_ms;
+        return now_ms - self.last_bytes_ms >= paste_stall_ms;
     }
 
     pub fn ingestDecodedSlice(
@@ -451,7 +452,7 @@ fn ownerLabel(owner: Owner) []const u8 {
     };
 }
 
-test "a sign-in paste stalls only after a second with no bytes, however its bytes are read" {
+test "a sign-in or composer paste stalls only after a second with no bytes, however its bytes are read" {
     var state: State = .{};
     defer state.deinit(std.testing.allocator);
     state.begin(.auth_picker, 1 << 20);
@@ -469,8 +470,12 @@ test "a sign-in paste stalls only after a second with no bytes, however its byte
     try std.testing.expect(!state.stalled(now + 499));
     try std.testing.expect(state.stalled(now + 500));
 
-    // A composer paste never ends on a stall.
+    // A composer paste stalls the same way, and a question's answer does not.
     state.begin(.composer, 64);
+    state.noteStarted(0);
+    try std.testing.expect(!state.stalled(999));
+    try std.testing.expect(state.stalled(1_000));
+    state.begin(.question_freeform, 64);
     state.noteStarted(0);
     try std.testing.expect(!state.stalled(60_000));
 }
@@ -1109,6 +1114,10 @@ test "paste_framing keeps its laws on fuzzed bytes" {
             "one\r\ntwo\r\n",
         }) ++ @import("fuzz_corpus").paste_framing.*),
     });
+}
+
+test "every saved input of the paste_framing fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").paste_framing);
 }
 
 fn readTraceFileForTest(alloc: Allocator, path: []const u8) ![]u8 {

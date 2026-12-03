@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import time
 import unittest
 
 from scripts.tests.workflow_text import WORKFLOWS, workflow_files, workflow_jobs
@@ -28,7 +29,7 @@ FX_BUILD = "fx-linux-x86_64"
 def downloads_fx_build(job: str) -> bool:
     """Whether a step of `job` names the fx build, as an artifact name or a
     download pattern, quoted or not, with or without a trailing comment."""
-    for key, value in re.findall(r"(?m)^\s+(name|pattern):[ \t]*(.+?)[ \t]*$", job):
+    for key, value in re.findall(r"(?m)^[ \t]+(name|pattern):[ \t]*(.+?)[ \t]*$", job):
         value = re.sub(r"[ \t]+#.*$", "", value).strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
@@ -143,9 +144,18 @@ class CiJobLimitTests(unittest.TestCase):
         workflow = "on: push\njobs:\n  gate:\n    uses: ./.github/workflows/ci.yml\n  run:\n    runs-on: ubuntu-24.04\n    steps: []\n"
         self.assertEqual(["run"], unlimited_jobs(workflow))
 
+    def test_reading_a_job_for_the_fx_build_is_linear_on_blank_lines(self) -> None:
+        # An indent that may cross lines retries every later blank line from
+        # each line start, which is quadratic: seconds at this size.
+        job = "    steps:\n" + " \n" * 40_000 + "      - uses: actions/download-artifact@v4\n        with:\n          name: fx-linux-x86_64\n"
+        start = time.perf_counter()
+        self.assertTrue(downloads_fx_build(job))
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+
     def test_the_build_job_still_makes_the_fx_build(self) -> None:
         build = workflow_jobs(CI.read_text(encoding="utf-8"))["build"]
-        self.assertRegex(build, r"(?m)^\s+name: fx-linux-x86_64[ \t]*$")
+        self.assertRegex(build, r"(?m)^[ \t]+name: fx-linux-x86_64[ \t]*$")
         self.assertEqual("ubuntu-24.04", job_key(build, "runs-on"))
 
 

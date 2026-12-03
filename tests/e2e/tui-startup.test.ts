@@ -28,6 +28,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const SKIP_TMUX = !tmuxAvailable();
@@ -73,7 +74,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 44", 5_000);
+      const pane = await session.waitForText("Commands 45", 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -162,8 +163,10 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
         await session.waitForComposer(10_000);
         await session.sendText("/help");
+        // Typing "/help" opens the command menu, whose one row puts the
+        // description at another column, so wait for the catalog Enter opens.
         const wide = await session.waitForPane(
-          (pane) => pane.includes("/help") && pane.includes("show available slash commands"),
+          (pane) => pane.includes("tab category") && pane.includes("show available slash commands"),
           5_000,
         );
         const wideHelp = wide.split("\n").find(
@@ -226,6 +229,9 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
             FX_AUTO_UPGRADE: "0",
             FX_DISABLE_KEYCHAIN: "1",
             FX_TEST_SKIP_ONBOARDING: "1",
+            // The narrow widths below leave room for this model's label, so
+            // the test does not follow the built-in default's name.
+            FX_MODEL: "spacexai/grok-4.7",
           },
           stderrPath,
           width: 100,
@@ -841,7 +847,7 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         await session.waitForComposer(10_000);
         expect(loaded()).toBe(false);
         await session.sendText("/mcp");
-        await session.waitForText("MCP servers  1", 5_000);
+        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
         // Still being read when the menu shows.
         expect(loaded()).toBe(false);
         // Once they're read, the menu goes on working.
@@ -849,7 +855,7 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         while (!loaded() && Date.now() < deadline) await Bun.sleep(50);
         expect(loaded()).toBe(true);
         await session.sendKeys("Enter");
-        await session.waitForText("› Remove        /mcp remove remote", 5_000);
+        await session.waitForText("  Remove        /mcp remove remote", 5_000);
       } finally {
         holder.kill();
         if (session) {
