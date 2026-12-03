@@ -11645,6 +11645,19 @@ test "app_input_runtime an effort menu move after the terminal shrinks starts fr
     try std.testing.expectEqual(drawn, menu.window_start);
 }
 
+test "app_input_runtime the /settings effort notice draws escapes in the model id as text" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const model = "acme/\x1b[31mred";
+    app.selected_model.clearRetainingCapacity();
+    try app.selected_model.appendSlice(alloc, model);
+    app.setGatewayControls(model, &routing_cycle_efforts, false);
+
+    try app_commands.applySettingsCatalogChange(&app, .{ .setting = .effort, .value = "xhigh" });
+    try std.testing.expectEqualStrings("xhigh is not available for acme/\\x1b[31mred", app.notice_body.items);
+}
+
 test "app_input_runtime shift+tab leaves the permission mode alone while the effort menu is open" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

@@ -2581,6 +2581,8 @@ pub const ModelListSnapshot = struct {
         };
     }
 
+    /// Ids and names come from catalogs and settings, so their escapes show
+    /// as text (R4.6); the JSON keeps them as they are.
     pub fn renderText(self: ModelListSnapshot, alloc: Allocator) ![]u8 {
         if (self.connections.len == 0) return self.renderActiveText(alloc);
 
@@ -2596,25 +2598,25 @@ pub const ModelListSnapshot = struct {
 
     fn writeConnectionText(w: *std.Io.Writer, connection: ConnectionModels) !void {
         if (connection.mod_name) |mod| {
-            try w.print("[models] {s} (mod {s}): ", .{ connection.name, mod });
+            try w.print("[models] {f} (mod {f}): ", .{ text_utils.terminalSafe(connection.name), text_utils.terminalSafe(mod) });
         } else {
-            try w.print("[models] {s} (settings): ", .{connection.name});
+            try w.print("[models] {f} (settings): ", .{text_utils.terminalSafe(connection.name)});
         }
         if (connection.ids.len == 0) {
             try w.writeAll("no models declared\n");
         } else {
             try w.print("{d} declared\n", .{connection.ids.len});
         }
-        for (connection.ids) |id| try w.print(" - {s}\n", .{id});
+        for (connection.ids) |id| try w.print(" - {f}\n", .{text_utils.terminalSafe(id)});
     }
 
     fn renderActiveText(self: ModelListSnapshot, alloc: Allocator) ![]u8 {
         if (self.ids.len == 0) {
             const provider_name = self.emptyCatalogProviderName();
             if (self.catalogExplanation()) |explanation| {
-                return alloc.print("[models] no models returned by {s}\n[models] {s}\n", .{ provider_name, explanation });
+                return alloc.print("[models] no models returned by {f}\n[models] {s}\n", .{ text_utils.terminalSafe(provider_name), explanation });
             }
-            return alloc.print("[models] no models returned by {s}\n", .{provider_name});
+            return alloc.print("[models] no models returned by {f}\n", .{text_utils.terminalSafe(provider_name)});
         }
 
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2625,9 +2627,9 @@ pub const ModelListSnapshot = struct {
         const shown = self.shownCount();
         for (self.ids[0..shown]) |id| {
             if (self.provider != .gateway) {
-                try out.writer.print(" - {s} · {s}\n", .{ id, providerDisplayName(&self.provider) });
+                try out.writer.print(" - {f} · {f}\n", .{ text_utils.terminalSafe(id), text_utils.terminalSafe(providerDisplayName(&self.provider)) });
             } else {
-                try out.writer.print(" - {s}\n", .{id});
+                try out.writer.print(" - {f}\n", .{text_utils.terminalSafe(id)});
             }
         }
         if (self.ids.len > shown) {
@@ -2642,9 +2644,9 @@ pub const ModelListSnapshot = struct {
         if (self.ids.len == 0) {
             const provider_name = self.emptyCatalogProviderName();
             if (self.catalogExplanation()) |explanation| {
-                return alloc.print("no models returned by {s}\n{s}", .{ provider_name, explanation });
+                return alloc.print("no models returned by {f}\n{s}", .{ text_utils.terminalSafe(provider_name), explanation });
             }
-            return alloc.print("no models returned by {s}", .{provider_name});
+            return alloc.print("no models returned by {f}", .{text_utils.terminalSafe(provider_name)});
         }
 
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2653,9 +2655,9 @@ pub const ModelListSnapshot = struct {
         const shown = self.shownCount();
         for (self.ids[0..shown]) |id| {
             if (self.provider != .gateway) {
-                try out.writer.print("\n - {s} · {s}", .{ id, providerDisplayName(&self.provider) });
+                try out.writer.print("\n - {f} · {f}", .{ text_utils.terminalSafe(id), text_utils.terminalSafe(providerDisplayName(&self.provider)) });
             } else {
-                try out.writer.print("\n - {s}", .{id});
+                try out.writer.print("\n - {f}", .{text_utils.terminalSafe(id)});
             }
         }
         if (self.ids.len > shown) try out.writer.print("\n ... and {d} more", .{self.ids.len - shown});
@@ -5046,6 +5048,31 @@ test "core model list snapshot handles limits and empty lists" {
         "{\"kind\":\"models\",\"count\":0,\"shown_count\":0,\"more_count\":0,\"private_models_hidden\":false,\"ids\":[]}",
         empty_json,
     );
+}
+
+test "model list text draws escapes in model ids and connection names as text, and its json keeps them" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{"acme/\x1b[31mred\x1b]0;owned\x07"};
+    const other_ids = [_][]const u8{"local\xc2\x9b31m"};
+    const connections = [_]ConnectionModels{.{ .name = "conn\x1b[2J", .mod_name = "kit\x07", .ids = &other_ids }};
+    const snapshot = ModelListSnapshot{ .ids = &ids, .connections = &connections };
+
+    const text = try snapshot.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "[models] 1 available\n - acme/\\x1b[31mred\\x1b]0;owned\\x07\n" ++
+            "[models] conn\\x1b[2J (mod kit\\x07): 1 declared\n - local\\u{009b}31m\n" ++
+            "[models] use one with fx provider <name> or /provider\n",
+        text,
+    );
+
+    const body = try snapshot.renderInteractiveBody(alloc);
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings("1 available\n - acme/\\x1b[31mred\\x1b]0;owned\\x07", body);
+
+    const json = try snapshot.renderJson(alloc);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\\u001b[31mred") != null);
 }
 
 test "model list adds one section per other connection in text and json" {

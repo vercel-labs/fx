@@ -2611,8 +2611,8 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
             const capabilities = app.resolvedModelCapabilities(provider_runtime.model(app));
             if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) {
                 const message = try app.alloc.print(
-                    "{s} is not available for {s}",
-                    .{ effort.displayLabel(), provider_runtime.model(app) },
+                    "{s} is not available for {f}",
+                    .{ effort.displayLabel(), text_utils.terminalSafe(provider_runtime.model(app)) },
                 );
                 defer app.alloc.free(message);
                 try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
