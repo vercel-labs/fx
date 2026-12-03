@@ -27466,6 +27466,62 @@ test("ACP hides fast mode for a session whose folder's model has no fast lane wh
   }
 }, 45000);
 
+const TOKEN_PASS_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash";
+const BUILTIN_DEFAULT_MODEL = "spacexai/grok-4.7";
+
+/// A catalog without Token Pass marks, so only the credits check answers for
+/// the team, in which both start models have a fast lane.
+function folderTokenPassCatalog() {
+  const lanes = { pricing: { fast: { input: "0.1", output: "0.2" } } };
+  return [
+    { id: BUILTIN_DEFAULT_MODEL, type: "language", tags: ["tool-use"], ...lanes },
+    { id: FOLDER_SESSION_MODEL, type: "language", tags: ["tool-use"] },
+    { id: "zai/glm-5.3-flash", type: "language", tags: ["tool-use"] },
+    { id: TOKEN_PASS_DEFAULT_MODEL, type: "language", tags: ["tool-use"], ...lanes },
+  ];
+}
+
+// The launch folder chose the connection's model, so `initialize` keeps it
+// and records no Token Pass start. A session in a folder where nothing chose
+// the model starts as the TUI starts there: it waits for the team's Token
+// Pass answer, then runs the Token Pass default at standard speed for a team
+// with Token Pass, and the built-in default with the folder's speeds otherwise.
+for (const hasPass of [true, false]) {
+  test(`ACP starts a session in a folder that chose no model on the start model for a team ${hasPass ? "with" : "without"} Token Pass`, async () => {
+    const root = createIsolatedRoot("fx-acp-folder-token-pass-");
+    const gateway = startFakeGateway([finalText("Done.")], {
+      models: folderTokenPassCatalog(),
+      // The answer comes late, so a session/new that does not wait for it
+      // starts on the built-in default.
+      usage: (url) => url.pathname === "/coding-agent/v1/credits"
+        ? Bun.sleep(700).then(() => Response.json({ balance: "5.00", token_pass: hasPass ? { remaining: "79.92906" } : null }))
+        : null,
+    });
+    let client: AcpClient | undefined;
+    try {
+      writeFolderEntries(root, { models: { gateway: FOLDER_SESSION_MODEL } }, { fast_mode: true });
+      const run = await promptInOtherFolder(root, gateway, "Hello.", {
+        mode: "full-access",
+        env: { FX_MODEL: undefined },
+      });
+      client = run.client;
+      expect(run.stopReason).toBe("end_turn");
+      const model = hasPass ? TOKEN_PASS_DEFAULT_MODEL : BUILTIN_DEFAULT_MODEL;
+      expect(currentOption(run.created, "model")).toBe(model);
+      // Token Pass credit pays only for standard speed.
+      expect(currentOption(run.created, "fast")).toBe(hasPass ? "false" : "true");
+      expect(gateway.requests[0]!.headers.get("ai-language-model-id")).toBe(model);
+      // fx acp has no notice like the TUI's "Token Pass is not active".
+      expect(JSON.stringify(run.messages)).not.toContain("Token Pass");
+      expect(client.stderr).toBe("");
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45000);
+}
+
 // A client that joins a session works with the session's own settings, from
 // the session's folder, not with those of the folder its own connection
 // started in.
