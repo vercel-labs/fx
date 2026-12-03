@@ -8,6 +8,10 @@ const file_mutation_contract = @import("../../host/tools/file_mutation_contract.
 const tool_admission = @import("../../host/tools/tool_admission.zig");
 const tool_dispatch = @import("../tools/tools.zig").tool_dispatch;
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
+const test_builtin_tools = if (@import("builtin").is_test)
+    @import("../../builtins/tools.zig")
+else
+    struct {};
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -1163,8 +1167,7 @@ test "late resolved applicable targets ignore candidates resolved at preparation
 }
 
 fn checkPreparationAllocationFailures(alloc: Allocator, workspace: []const u8) !void {
-    const builtin_tools = @import("../../builtins/tools.zig");
-    const tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    const tools = [_]tool_dispatch.Tool{test_builtin_tools.write_file};
     var result = try prepareReadyCall(alloc, .{
         .id = "write",
         .name = "write_file",
