@@ -183,7 +183,19 @@ Then subscribe it to libfx's topic in `vercel.json`:
 
 The trigger makes the route private: it has no public URL, and only Vercel Queues can call it. Keep `wakeHandler()` on that route only. An app whose own World queues to a route the internet can reach must check that each request comes from its queue before it calls `wakeHandler()`. libfx runs only inputs its sessions already stored, but a forged request can still wake a session.
 
-That's all. When no other invocation holds the session, `prompt()` runs the turn in the request that called it, so the first model request goes out without a queue hop, and the function stays alive for the turn after the route responds. Vercel Queues keeps the prompt until after that request's time limit, and if the request dies mid-turn, that delivery continues the turn. Other turns go through Vercel Queues to this route:
+That's all. When no other invocation holds the session, `prompt()` runs the turn in the request that called it, so the first model request goes out without a queue hop, and the function stays alive for the turn after the route responds. Vercel Queues keeps the prompt until after that request's time limit, and if the request dies mid-turn, that delivery continues the turn.
+
+Name the route's `functions` key in `vercel({ holdFunction })`, and Vercel Queues holds the prompt for the request instead:
+
+```js
+import { vercel } from "libfx/durable-vercel";
+
+const durability = vercel({ holdFunction: "app/api/libfx/route.js" });
+```
+
+The request then runs the prompt as its message's first delivery, so nothing waits for the request's time limit, and if the request dies mid-turn, Vercel Queues delivers the message to the route, which continues the turn. Vercel names the trigger's consumer group after that key, and the hold is taken for that group. A route that belongs to a Vercel service also passes `holdService`, its service's name. A route whose trigger names its group some other way, such as `"default"` in generated Build Output configuration, passes `holdConsumerGroup` instead. When the queue doesn't hold a prompt, it delivers it to the route.
+
+Other turns go through Vercel Queues to this route:
 
 - When a turn gets within 30 seconds of the function's time limit, libfx stops it, and the next invocation continues it. `vercel({ reserveMs })` from `libfx/durable-vercel` changes that margin.
 - When the function gets `SIGTERM`, as Vercel sends before it stops an instance, libfx hands the process's turns off with `agent.handOff({ within: 250 })`, and the next invocation continues them. Vercel gives a function 500 milliseconds after `SIGTERM`, so a turn that reaches no safe point in the first 250 is cut off, leaving time to store that. Then libfx raises `SIGTERM` again, so the process ends as it would have without libfx: Node.js exits by the signal when nothing else listens, and a `SIGTERM` listener of your app's own runs a second time. For a listener that must run once, set `handOffOnSigterm: false`, then call `await agent.handOff({ within })` from that listener and end the process there. A container or daemon gets a longer grace period, which `createFxAgent({ handOffOnSigterm: { within: 25_000 } })` puts to use.
