@@ -542,27 +542,23 @@ pub fn Runtime(comptime App: type) type {
             switch (if (value) |text| themes.parseValue(text) orelse .fx else .fx) {
                 inline .light, .dark => |_, tag| {
                     shared_theme.setSource(null, if (tag == .light) .light else .dark);
-                    _ = try redrawInThemeFrom(app, tag == .light, rgb, prior_source);
+                    _ = try redrawInThemeFrom(app, tag == .light, rgb, prior_source, false);
                     return false;
                 },
                 .off => {
                     shared_theme.setSource(null, .off);
-                    _ = try redrawInThemeFrom(app, terminalLight(), rgb, prior_source);
+                    _ = try redrawInThemeFrom(app, terminalLight(), rgb, prior_source, false);
                     return false;
                 },
                 .named => |name| {
                     shared_theme.setSource(name, .none);
-                    // Picking a theme finds its source again, so a file
-                    // added, fixed, or removed since the last pick applies.
-                    // Light and dark flips keep the source and its mod pin.
-                    if (comptime @hasField(App, "theme_source")) app.theme_source.deinit(app.alloc);
                     if (was_pinned) watchTerminalMode(app);
-                    return redrawInThemeFrom(app, terminalLight(), rgb, prior_source);
+                    return redrawInThemeFrom(app, terminalLight(), rgb, prior_source, true);
                 },
                 .fx => {
                     shared_theme.setSource(null, .none);
                     if (was_pinned) watchTerminalMode(app);
-                    _ = try redrawInThemeFrom(app, terminalLight(), rgb, prior_source);
+                    _ = try redrawInThemeFrom(app, terminalLight(), rgb, prior_source, false);
                     return false;
                 },
             }
@@ -605,12 +601,23 @@ pub fn Runtime(comptime App: type) type {
         /// redraws the transcript in it. Returns whether a named theme took
         /// effect; false means fx's own theme for that mode is showing.
         pub fn redrawInTheme(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !bool {
-            return redrawInThemeFrom(app, light, rgb, shared_theme.currentSource());
+            return redrawInThemeFrom(app, light, rgb, shared_theme.currentSource(), false);
         }
 
         /// `redrawInTheme` after a switch from `prior_source`, which a failed
-        /// redraw puts back with the prior theme.
-        fn redrawInThemeFrom(app: *App, light: bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source) !bool {
+        /// redraw puts back with the prior theme. A `pick`, as `/theme <name>`
+        /// makes, finds the theme's source again, so a file added, fixed, or
+        /// removed since the last pick applies; the new source replaces the
+        /// app's only once the redraw holds, so a failed pick keeps the prior
+        /// theme's files and mod pin. Light and dark flips keep the source.
+        fn redrawInThemeFrom(app: *App, light: bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source, pick: bool) !bool {
+            const has_source = comptime @hasField(App, "theme_source");
+            var picked: if (has_source) @FieldType(App, "theme_source") else void = if (has_source) .{} else {};
+            var picked_taken = false;
+            // An app without a source has nothing to pick into.
+            _ = &picked;
+            _ = &picked_taken;
+            defer if (has_source and !picked_taken) picked.deinit(app.alloc);
             // Resolve the target first so the retint rewrites the old theme's
             // escapes into the new theme's, custom pairs included.
             const prior_theme = shared_theme.current();
@@ -630,15 +637,20 @@ pub fn Runtime(comptime App: type) type {
                 defer scratch.deinit();
                 const theme_alloc = if (keeps_themes) scratch.allocator() else app.alloc;
                 const options: shared_theme.ParseOptions = .{ .truecolor = ui_render.truecolorIsEnabled() };
-                const resolved = (if (comptime @hasField(App, "theme_source"))
-                    app.theme_source.resolve(app.alloc, theme_alloc, name, light, options)
+                const resolved = (if (has_source)
+                    (if (pick) &picked else &app.theme_source).resolve(app.alloc, theme_alloc, name, light, options)
                 else
                     themes.resolveNamed(theme_alloc, name, light, options)) catch |err| blk: {
                     debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
                     break :blk null;
                 };
                 if (if (resolved) |result| result.loaded() else null) |theme| {
-                    resolved_target = if (keeps_themes) try app.applied_themes.keep(app.alloc, theme) else theme;
+                    resolved_target = if (keeps_themes) app.applied_themes.keep(app.alloc, theme) catch |err| {
+                        // Nothing is applied yet: the prior theme stays, and
+                        // so does its source.
+                        shared_theme.restoreSource(prior_source);
+                        return err;
+                    } else theme;
                 }
             }
             const target = resolved_target orelse if (shared_theme.sourcePin() == .off)
@@ -661,6 +673,11 @@ pub fn Runtime(comptime App: type) type {
             };
             // `/theme` marks a named theme current only while it shows.
             shared_theme.noteSourceShown(resolved_target != null);
+            if (has_source and pick) {
+                app.theme_source.deinit(app.alloc);
+                app.theme_source = picked;
+                picked_taken = true;
+            }
             app.pacer.retintForTheme(app.alloc, prior_theme, target) catch |err| {
                 debug_trace.logf("theme", "theme_pending_retint_failed err={s} kept=old_colors", .{@errorName(err)});
             };
@@ -3010,6 +3027,145 @@ const RetintFailsApp = struct {
         pub fn retintForTheme(_: *Pacer, _: std.mem.Allocator, _: shared_theme.Theme, _: shared_theme.Theme) !void {}
     };
 };
+
+/// An app whose theme store cannot keep a theme, so a switch to a named
+/// theme fails before it applies anything.
+const KeepFailsApp = struct {
+    alloc: std.mem.Allocator,
+    shell: RetintFailsApp.Shell = .{},
+    pacer: RetintFailsApp.Pacer = .{},
+    metrics: u8 = 0,
+    applied_themes: Store = .{},
+
+    const Store = struct {
+        pub fn keep(_: *Store, _: std.mem.Allocator, _: shared_theme.Theme) !shared_theme.Theme {
+            return error.OutOfMemory;
+        }
+    };
+};
+
+test "a switch whose theme cannot be kept leaves the prior theme and its source" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    // The terminal's own colors pinned; then `/theme geist`.
+    var app: KeepFailsApp = .{ .alloc = alloc };
+    const terminal_colors = shared_theme.off(false);
+    ui_render.applyTheme(terminal_colors, null);
+    shared_theme.setSource(null, .off);
+    try std.testing.expectError(error.OutOfMemory, Runtime(KeepFailsApp).applyThemeSetting(&app, "geist"));
+    try std.testing.expect(ui_render.dim_style.ptr == terminal_colors.dim_style.ptr);
+    try std.testing.expect(shared_theme.sourceName() == null);
+    try std.testing.expectEqual(shared_theme.Pin.off, shared_theme.sourcePin());
+}
+
+test "a failed pick of another named theme keeps the prior theme's files watched" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/mytheme.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#00FF00\"}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    // An app without a theme store keeps resolved themes in its own
+    // allocator, so an arena holds them here.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const SourceApp = struct {
+        alloc: std.mem.Allocator,
+        shell: RetintFailsApp.Shell = .{},
+        pacer: RetintFailsApp.Pacer = .{},
+        metrics: u8 = 0,
+        theme_source: themes.Source = .{},
+    };
+    var app: SourceApp = .{ .alloc = arena.allocator() };
+    defer app.theme_source.deinit(app.alloc);
+
+    // mytheme on screen from the person's file, its files watched.
+    const resolved = try app.theme_source.resolve(app.alloc, app.alloc, "mytheme", false, .{});
+    ui_render.applyTheme(resolved.loaded().?, null);
+    shared_theme.setSource("mytheme", .none);
+    shared_theme.noteSourceShown(true);
+    const stamp = app.theme_source.filesStamp("mytheme");
+    try std.testing.expect(stamp != null);
+
+    // `/theme geist`, whose transcript retint runs out of memory.
+    try std.testing.expect(!try Runtime(SourceApp).applyThemeSetting(&app, "geist"));
+    try std.testing.expectEqualStrings("mytheme", shared_theme.sourceName().?);
+    try std.testing.expectEqual(stamp, app.theme_source.filesStamp("mytheme"));
+}
+
+test "a pick of another named theme watches its files once it shows" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/mytheme.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#00FF00\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/other.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#0000FF\"}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const SourceApp = struct {
+        alloc: std.mem.Allocator,
+        shell: Shell = .{},
+        pacer: RetintFailsApp.Pacer = .{},
+        metrics: u8 = 0,
+        theme_source: themes.Source = .{},
+
+        /// A transcript whose retint holds.
+        const Shell = struct {
+            render_requests: RetintFailsApp.Shell.Requests = .{},
+
+            pub fn setCommandOutputRenderPolicy(_: *Shell, _: anytype) void {}
+            pub fn retintEntriesForTheme(_: *Shell, _: std.mem.Allocator, _: shared_theme.Theme, _: shared_theme.Theme) !void {}
+            pub fn redrawEntriesInActiveStyles(_: *Shell, _: std.mem.Allocator) !void {}
+            pub fn markTranscriptContentDirty(_: *Shell) void {}
+            pub fn requestTerminalReset(_: *Shell, _: anytype) !void {}
+        };
+    };
+    var app: SourceApp = .{ .alloc = arena.allocator() };
+    defer app.theme_source.deinit(app.alloc);
+
+    const resolved = try app.theme_source.resolve(app.alloc, app.alloc, "mytheme", false, .{});
+    ui_render.applyTheme(resolved.loaded().?, null);
+    shared_theme.setSource("mytheme", .none);
+    shared_theme.noteSourceShown(true);
+
+    // `/theme other`: an edit to other.json now applies live.
+    try std.testing.expect(try Runtime(SourceApp).applyThemeSetting(&app, "other"));
+    try std.testing.expectEqualStrings("other", shared_theme.sourceName().?);
+    try std.testing.expect(app.theme_source.filesStamp("other") != null);
+    try std.testing.expect(app.theme_source.filesStamp("mytheme") == null);
+}
 
 test "a theme switch whose redraw fails puts the theme and its source back" {
     var app: RetintFailsApp = .{ .alloc = std.testing.allocator };

@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
@@ -625,47 +625,52 @@ async function withFx(
   keepStderr = false,
 ) {
   const gateway = startDynamicFakeGateway(respond, gatewayOptions);
-  const home = createIsolatedTestHome();
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
-  const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
-  setupHome(home);
   const sessions: TmuxSession[] = [];
-  const tape = join(workspace, "fx.fxtape");
-  // Every fx here traces the input scope, so a test can see why a switch key
-  // opened no list. A test that reads its own trace passes its path in `env`.
-  switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
-  const launch = async (args = "") => {
-    const session = await TmuxSession.create({
-      cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
-      cwd: workspace,
-      stderrPath,
-      env: {
-        HOME: home,
-        AI_GATEWAY_API_KEY: "fake-switch-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-        FX_MODEL: FAKE_GATEWAY_MODEL,
-        FX_PERMISSION_MODE: "auto",
-        FX_AUTO_UPGRADE: "0",
-        FX_SOUND: "0",
-        FX_TRACE_LOG: switchTrace,
-        // A test that reads its own trace decides what it records; every other
-        // fx here records the input scope, which holds the refusal lines.
-        ...(env.FX_TRACE_LOG === undefined && env.FX_TRACE_SCOPES === undefined ? { FX_TRACE_SCOPES: "input" } : {}),
-        ...(record && sessions.length === 0 ? { FX_RECORD: tape } : {}),
-        ...env,
-      },
-      width: 120,
-      height: 40,
-    });
-    sessions.push(session);
-    await session.waitForComposer(30_000);
-    return session;
-  };
+  let home: string | undefined;
+  let workspace: string | undefined;
+  let bodyFailed = false;
   try {
+    home = createIsolatedTestHome();
+    workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
+    const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+    setupHome(home);
+    const tape = join(workspace, "fx.fxtape");
+    // Every fx here traces the input scope, so a test can see why a switch key
+    // opened no list. A test that reads its own trace passes its path in `env`.
+    switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
+    const activeHome = home;
+    const activeWorkspace = workspace;
+    const launch = async (args = "") => {
+      const session = await TmuxSession.create({
+        cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
+        cwd: activeWorkspace,
+        stderrPath,
+        env: {
+          HOME: activeHome,
+          AI_GATEWAY_API_KEY: "fake-switch-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: switchTrace,
+          // A test that reads its own trace decides what it records; every other
+          // fx here records the input scope, which holds the refusal lines.
+          ...(env.FX_TRACE_LOG === undefined && env.FX_TRACE_SCOPES === undefined ? { FX_TRACE_SCOPES: "input" } : {}),
+          ...(record && sessions.length === 0 ? { FX_RECORD: tape } : {}),
+          ...env,
+        },
+        width: 120,
+        height: 40,
+      });
+      sessions.push(session);
+      await session.waitForComposer(30_000);
+      return session;
+    };
     await run(await launch(launchArgs), {
       workspace,
       home,
@@ -676,14 +681,19 @@ async function withFx(
       stderrPath,
     });
     return gateway.requests.map((request) => request.body);
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    gateway.stop();
-    try {
-      for (const session of sessions) await session.kill();
-    } finally {
-      cleanupIsolatedTestHome(home);
-      rmSync(workspace, { recursive: true, force: true });
-    }
+    await runTeardown(
+      [
+        ["gateway.stop", () => gateway.stop()],
+        ...sessions.map((session) => ["session.kill", () => session.kill()] as const),
+        ["cleanupIsolatedTestHome", () => { if (home) cleanupIsolatedTestHome(home); }],
+        ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+      ],
+      bodyFailed,
+    );
   }
 }
 

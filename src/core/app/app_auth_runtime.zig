@@ -136,6 +136,63 @@ fn teamUnansweredText(alloc: std.mem.Allocator, team: login_flow.Team, http_stat
 
 /// Why fx kept the team and the provider when a team pick must also switch
 /// to AI Gateway and AI Gateway did not answer. The caller owns the text.
+/// Why a provider switch stopped at the target's model list, and what to do
+/// next. `post_oauth` says a subscription sign-in just finished. The caller
+/// owns the returned text.
+fn providerCatalogFailureText(
+    alloc: std.mem.Allocator,
+    target: model_provider.ProviderId,
+    post_oauth: bool,
+    failure: model_catalog.Failure,
+) std.mem.Allocator.Error![]u8 {
+    const lead = if (post_oauth) "Subscription sign-in completed, but " else "";
+    const name = provider_catalog.label(target);
+    const unchanged = " The current provider is unchanged.";
+    var status_buf: [16]u8 = undefined;
+    const status: []const u8 = if (failure.http_status) |code|
+        std.mem.print(&status_buf, " (HTTP {d})", .{@backingInt(code)}) catch ""
+    else
+        "";
+    return switch (failure.category) {
+        .cancellation => alloc.dupe(u8, "Provider switching was cancelled." ++ unchanged),
+        .transport => alloc.print("{s}fx couldn't connect to {s} to load {s}. Check your network connection or firewall." ++ unchanged, .{
+            lead,
+            model_catalog.serviceName(target),
+            if (post_oauth) "its model catalog" else "the target provider catalog",
+        }),
+        .authentication => alloc.print("{s}{s} did not accept the sign-in for its model list{s}. Sign in again with /login, then switch again." ++ unchanged, .{ lead, name, status }),
+        .rate_limited => alloc.print("{s}{s} is busy{s}, so fx could not load its model list. Try again in a moment." ++ unchanged, .{ lead, name, status }),
+        .gateway_unavailable => alloc.print("{s}{s} did not answer{s}, so fx could not load its model list. Try again in a moment." ++ unchanged, .{ lead, name, status }),
+        .malformed_response => alloc.print("{s}{s} sent a model list fx could not read{s}. Try again in a moment." ++ unchanged, .{ lead, name, status }),
+        .http_status => alloc.print("{s}{s} refused the model list request{s}." ++ unchanged, .{ lead, name, status }),
+        .resource_exhausted => alloc.print("{s}fx ran out of memory while it loaded the {s} model list." ++ unchanged, .{ lead, name }),
+        .runtime => alloc.print("{s}fx could not load the {s} model list because of an internal error." ++ unchanged, .{ lead, name }),
+    };
+}
+
+test "a provider switch that stops at the model list says why, with the HTTP status" {
+    const alloc = std.testing.allocator;
+    const Case = struct { target: model_provider.ProviderId, post_oauth: bool, failure: model_catalog.Failure, want: []const u8 };
+    const cases = [_]Case{
+        .{ .target = .codex, .post_oauth = false, .failure = .{ .category = .gateway_unavailable, .http_status = @fromBackingInt(@intCast(503)) }, .want = "Codex subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
+        .{ .target = .grok, .post_oauth = false, .failure = .{ .category = .rate_limited, .http_status = @fromBackingInt(@intCast(429)) }, .want = "Grok subscription is busy (HTTP 429), so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(401)) }, .want = "Vercel AI Gateway did not accept the sign-in for its model list (HTTP 401). Sign in again with /login, then switch again. The current provider is unchanged." },
+        .{ .target = .codex, .post_oauth = true, .failure = .{ .category = .malformed_response, .http_status = @fromBackingInt(@intCast(200)) }, .want = "Subscription sign-in completed, but Codex subscription sent a model list fx could not read (HTTP 200). Try again in a moment. The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .http_status, .http_status = @fromBackingInt(@intCast(404)) }, .want = "Vercel AI Gateway refused the model list request (HTTP 404). The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .gateway_unavailable }, .want = "Vercel AI Gateway did not answer, so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
+        // These two keep the texts fx already shows.
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .transport }, .want = "fx couldn't connect to AI Gateway to load the target provider catalog. Check your network connection or firewall. The current provider is unchanged." },
+        .{ .target = .codex, .post_oauth = false, .failure = .{ .category = .cancellation }, .want = "Provider switching was cancelled. The current provider is unchanged." },
+        .{ .target = .grok, .post_oauth = false, .failure = .{ .category = .resource_exhausted }, .want = "fx ran out of memory while it loaded the Grok subscription model list. The current provider is unchanged." },
+        .{ .target = .google, .post_oauth = false, .failure = .{ .category = .runtime }, .want = "fx could not load the Google model list because of an internal error. The current provider is unchanged." },
+    };
+    for (cases) |case| {
+        const body = try providerCatalogFailureText(alloc, case.target, case.post_oauth, case.failure);
+        defer alloc.free(body);
+        try std.testing.expectEqualStrings(case.want, body);
+    }
+}
+
 fn teamUnansweredSwitchText(alloc: std.mem.Allocator, team: login_flow.Team, http_status: u16) std.mem.Allocator.Error![]u8 {
     if (http_status == 0) {
         return alloc.print("fx could not reach AI Gateway to check {s}, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.", .{team.name});
@@ -2263,21 +2320,9 @@ pub fn Runtime(comptime App: type) type {
                 .catalog => |catalog| catalog,
                 .failure => |failure| {
                     debug_trace.logf("provider", "catalog rejected provider={t} category={t}", .{ target, failure.category });
-                    // A connection fx could not make is named as one.
-                    const unreachable_body = if (failure.category == .transport)
-                        try app.alloc.print("{s}fx couldn't connect to {s} to load {s}. Check your network connection or firewall. The current provider is unchanged.", .{
-                            if (intent == .post_oauth) "Subscription sign-in completed, but " else "",
-                            model_catalog.serviceName(target),
-                            if (intent == .post_oauth) "its model catalog" else "the target provider catalog",
-                        })
-                    else
-                        null;
-                    defer if (unreachable_body) |body| app.alloc.free(body);
-                    try app.writeDomainNotice(.{
-                        .topic = "provider",
-                        .tone = .@"error",
-                        .body = unreachable_body orelse if (failure.category == .cancellation) "Provider switching was cancelled. The current provider is unchanged." else providerFailureMessage(intent, "The target provider catalog could not be validated. The current provider is unchanged.", "Subscription sign-in completed, but its model catalog could not be validated. The current provider is unchanged."),
-                    }, true);
+                    const body = try providerCatalogFailureText(app.alloc, target, intent == .post_oauth, failure);
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = body }, true);
                     return false;
                 },
             };
@@ -2593,7 +2638,10 @@ pub fn Runtime(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .@"error",
-                    .body = "The selected Vercel team could not be validated. The current team is unchanged.",
+                    .body = if (err == error.NoSession)
+                        "The fx login for this team list is no longer available. Run /login to sign in again. The current team is unchanged."
+                    else
+                        "That Vercel team is no longer in the team list. Open the team list again and choose a team. The current team is unchanged.",
                 }, true);
                 return false;
             };

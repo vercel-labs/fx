@@ -7,7 +7,7 @@
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+CDPATH='' cd -- "$repo_root"
 # The one-step check below compares paths that pwd -P resolved with it.
 repo_root="$(pwd -P)"
 # shellcheck source=scripts/zig-imports.sh

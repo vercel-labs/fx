@@ -755,14 +755,18 @@ pub fn Runtime(comptime App: type) type {
             picker.team_column_window_start = 0;
 
             const selection = app.auth.loadedTeamSelection() orelse return;
+            // Only the rows the column shows can be the default, so the
+            // cursor never wraps past the column (`columnOptions`).
+            const shown = selection.teams.items[0..@min(selection.teams.items.len, provider_picker_catalog.max_team_options)];
+            const saved = if (savedTeamIndex(selection)) |found| (if (found < shown.len) found else null) else null;
             // The saved team when fx can use it, else the first team it can
             // use (`tests/tla/team_readiness/TeamPick.tla` NeverDefaultKnownRefused).
-            const index = team_readiness.defaultIndex(selection.teams.items, savedTeamIndex(selection));
-            if (index >= selection.teams.items.len) return;
+            const index = team_readiness.defaultIndex(shown, saved);
+            if (index >= shown.len) return;
             picker.team_column_index = index;
             picker.team_column_window_start = list_window.updateEdgeStart(
                 0,
-                selection.teams.items.len,
+                shown.len,
                 index,
                 list_window.default_max_picker_rows,
             );

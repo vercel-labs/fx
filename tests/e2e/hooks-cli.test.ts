@@ -658,6 +658,49 @@ describe("fx hook", () => {
     }
   });
 
+  test("a script that a shell reads from its input stays named though the command also writes it", async () => {
+    // sh, dash, and bash read ./a.sh as the script in each command: an input redirect before sh, in a subshell,
+    // after the group around sh, or after sh's arguments feeds sh.
+    const commands: Record<string, string> = {
+      lead: "false && echo x > ./a.sh; <./a.sh sh",
+      fd0: "false && echo x > ./a.sh; 0<./a.sh sh",
+      subshell: "false && echo x > ./a.sh; (<./a.sh sh)",
+      group: "false && echo x > ./a.sh; { sh; } <./a.sh",
+      operand: "false && echo x > ./a.sh; sh -s foo <./a.sh",
+    };
+    // `;` ends sh, so cat only reads ./in.txt, and the written ./in.txt is state.
+    const stale = "false && echo x > ./in.txt; sh; <./in.txt cat";
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "shell",
+            hooks: [
+              ...Object.entries(commands).map(([id, command]) => ({ type: "command", id, command })),
+              { type: "command", id: "stale", command: stale },
+            ],
+          },
+        ],
+      },
+    });
+    for (const file of ["a.sh", "in.txt"]) writeFileSync(join(root.workspace, file), "exit 0\n");
+
+    for (const id of Object.keys(commands)) {
+      const shown = await hook(root, ["hook", "show", id, "--json"]);
+      expect(shown.code).toBe(0);
+      expect({ id, named: JSON.parse(shown.stdout).hook.named_files }).toEqual({ id, named: [join(root.workspace, "a.sh")] });
+      expect((await hook(root, ["hook", "trust", id])).code).toBe(0);
+    }
+    const shownStale = await hook(root, ["hook", "show", "stale", "--json"]);
+    expect(shownStale.code).toBe(0);
+    expect(JSON.parse(shownStale.stdout).hook.named_files).toEqual([]);
+
+    // A change to ./a.sh needs trust again for each command that runs it.
+    writeFileSync(join(root.workspace, "a.sh"), "echo changed\nexit 0\n");
+    const listed = (await hook(root, ["hook", "list"])).stdout;
+    for (const id of Object.keys(commands)) expect(listed).toMatch(statusRow(id, "changed"));
+  });
+
   test(
     "SIGINT to fx hook test ends fx and the hook's process group",
     async () => {

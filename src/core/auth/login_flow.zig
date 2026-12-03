@@ -333,6 +333,31 @@ fn checkTeamsUntil(
     }
 }
 
+/// Checks the team at `index` on this thread, unless the list already says
+/// it needs a sign-in. A cancel leaves it `unchecked`.
+fn checkOneTeam(
+    alloc: Allocator,
+    selection: *TeamSelection,
+    index: usize,
+    checker: TeamChecker,
+    cancel_flag: *std.atomic.Value(bool),
+) Allocator.Error!void {
+    const session = selection.session orelse return;
+    const team = &selection.teams.items[index];
+    if (team.state != .unchecked) return;
+    var job: TeamCheckJob = .{
+        .alloc = alloc,
+        .checker = checker,
+        // Borrowed: the token and the team outlive the check.
+        .credential = .{ .token = @constCast(session.access_token), .source = .fx_login, .team_id = team.id, .team_slug = team.slug },
+        .cancel_flag = cancel_flag,
+    };
+    job.run();
+    if (job.failure) |err| return err;
+    team.state = job.state;
+    traceTeamCheck(index, team.*, job.tries);
+}
+
 fn checkTeamBatch(
     alloc: Allocator,
     selection: *TeamSelection,
@@ -356,9 +381,16 @@ fn checkTeamBatch(
         // Without a thread to spare, the check runs here.
         if (futures[slot] == null) jobs[slot].run();
     }
+    // Every job of the batch lives in this frame, so all of them finish
+    // before any failure returns (RULES.md R3.9).
+    for (futures[0..batch.len]) |*slot_future| {
+        if (slot_future.*) |*future| future.await(io_mod.getIo());
+        slot_future.* = null;
+    }
+    for (jobs[0..batch.len]) |job| {
+        if (job.failure) |err| return err;
+    }
     for (batch, 0..) |team_index, slot| {
-        if (futures[slot]) |*future| future.await(io_mod.getIo());
-        if (jobs[slot].failure) |err| return err;
         const team = &selection.teams.items[team_index];
         team.state = jobs[slot].state;
         traceTeamCheck(team_index, team.*, jobs[slot].tries);
@@ -393,6 +425,9 @@ fn limitedReason(limited_by: team_readiness.LimitedBy) []const u8 {
 pub const TeamValidationResult = enum {
     accepted,
     rejected,
+    /// AI Gateway did not answer, and the caller cannot switch without its
+    /// answer: nothing is saved.
+    unanswered,
 };
 
 pub const TeamValidator = struct {
@@ -420,8 +455,10 @@ pub fn validateAndSelectTeam(
 ) !SelectedTeam {
     var candidate = try selection.validationCredential(alloc, selected_index);
     defer candidate.deinit(alloc);
-    if (try validator.validate(candidate) != .accepted) {
-        return error.TeamValidationFailed;
+    switch (try validator.validate(candidate)) {
+        .accepted => {},
+        .rejected => return error.TeamValidationFailed,
+        .unanswered => return error.TeamUnanswered,
     }
     return selection.select(alloc, selected_index);
 }
@@ -1181,7 +1218,13 @@ fn completeTeamSignIn(
     const target_index = teamIndexById(selection.teams.items, context.team_id);
     const target: ?*const Team = if (target_index) |index| &selection.teams.items[index] else null;
     selection.session = try take_login_session(alloc, issuer_url, client_id, token, target, io_mod.milliTimestamp());
-    if (context.checker) |checker| try checkTeams(alloc, &selection, checker, context.cancel_flag);
+    if (context.checker) |checker| {
+        // The save rests on the team itself, so fx asks about it first, by
+        // itself, with every try and no list time limit: a team past the
+        // list's checks is never saved unchecked.
+        if (target_index) |index| try checkOneTeam(alloc, &selection, index, checker, context.cancel_flag);
+        try checkTeams(alloc, &selection, checker, context.cancel_flag);
+    }
 
     const plan = team_readiness.afterTeamSignIn(if (target_index) |index| selection.teams.items[index].state else null);
     sign_in_trace.record(.team_sso, !team_readiness.savesNewLogin(plan), "outcome=signed_in plan={t}", .{plan});
@@ -2078,7 +2121,8 @@ fn nextPageCursor(page: std.json.ObjectMap) ?i64 {
     const next = pagination.object.get("next") orelse return null;
     return switch (next) {
         .integer => |value| if (value > 0) value else null,
-        .float => |value| if (value > 0 and value < 9.0e15) @intFromFloat(value) else null,
+        // A cursor below 1 would truncate to `until=0`.
+        .float => |value| if (value >= 1 and value < 9.0e15) @intFromFloat(value) else null,
         else => null,
     };
 }
@@ -2475,9 +2519,15 @@ test "a teams page keeps what the list says about access to each team, and its n
         \\{"teams":[],"pagination":{"next":"1612"}}
         ,
         \\{"teams":[],"pagination":[]}
+        ,
+        // A cursor below 1 would ask for `until=0`.
+        \\{"teams":[],"pagination":{"next":0.5}}
+        ,
+        \\{"teams":[],"pagination":{"next":-3}}
     }) |last_page| {
         try std.testing.expectEqual(@as(?i64, null), try parseTeamsPage(alloc, last_page, &teams));
     }
+    try std.testing.expectEqual(@as(?i64, 1), try parseTeamsPage(alloc, "{\"teams\":[],\"pagination\":{\"next\":1.5}}", &teams));
 }
 
 fn fuzzParseTeamsPage(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -3299,6 +3349,62 @@ fn testTeamSignInContext(alloc: Allocator, team_id: []const u8, answers: *const 
         .cancel_flag = cancel_flag,
     };
     return context;
+}
+
+test "a team sign-in checks its own team first, so a team past the list's checks is never saved unchecked" {
+    const alloc = std.testing.allocator;
+    // 17 usable teams come before the target, so the list's 16 checks never
+    // reach it; AI Gateway refuses the target for the new login.
+    var body: std.Io.Writer.Allocating = .init(alloc);
+    defer body.deinit();
+    try body.writer.writeAll("{\"teams\":[");
+    for (0..17) |n| try body.writer.print("{{\"id\":\"team_u{d}\",\"slug\":\"u-{d}\",\"name\":\"U {d}\"}},", .{ n, n, n });
+    try body.writer.writeAll("{\"id\":\"team_saml\",\"slug\":\"playground\",\"name\":\"Playground\",\"saml\":{\"enforced\":true}}]}");
+    var transport: TeamSignInTransport = .{ .teams_body = body.written() };
+    const answers: TeamAnswers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }} };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
+    defer TeamSignInContext.deinit(context, alloc);
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+
+    var completion = try completeTeamSignIn(context, alloc, transport.provider(), "https://vercel.test", "client", &token);
+    defer completion.deinit(alloc);
+
+    // The old login stays: nothing to save, and the new login is revoked.
+    try std.testing.expect(completion.vercel.session == null);
+    try std.testing.expectEqual(@as(usize, 2), transport.revocations);
+    try std.testing.expectEqualDeep(
+        team_readiness.State{ .refused = .{ .reason = .no_access, .http_status = 403 } },
+        completion.vercel.teams.items[17].state,
+    );
+}
+
+test "a team check that fails waits for every other check of its batch before it returns" {
+    const alloc = std.testing.allocator;
+    const Checks = struct {
+        var finished = std.atomic.Value(usize).init(0);
+        fn check(_: ?*anyopaque, _: Allocator, credential: credentials.Credential, _: *std.atomic.Value(bool)) Allocator.Error!team_readiness.Answer {
+            if (std.mem.eql(u8, credential.team_id.?, "team_0")) return error.OutOfMemory;
+            io_mod.sleep(100 * std.time.ns_per_ms);
+            _ = finished.fetchAdd(1, .seq_cst);
+            return .{ .models = 1 };
+        }
+    };
+    Checks.finished.store(0, .seq_cst);
+    var transport: TeamSignInTransport = .{ .teams_body =
+        \\{"teams":[{"id":"team_0","slug":"t-0","name":"T 0"},{"id":"team_1","slug":"t-1","name":"T 1"},{"id":"team_2","slug":"t-2","name":"T 2"},{"id":"team_3","slug":"t-3","name":"T 3"}]}
+    };
+    var selection: TeamSelection = .{ .teams = try fetchTeams(alloc, transport.provider(), "token", "https://vercel.test") };
+    defer selection.deinit(alloc);
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    selection.session = try take_login_session(alloc, "https://vercel.test", "client", &token, null, 0);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    try std.testing.expectError(error.OutOfMemory, checkTeams(alloc, &selection, .{ .check_fn = Checks.check }, &cancel_flag));
+    // No check still runs on the returned batch's memory.
+    try std.testing.expectEqual(@as(usize, 3), Checks.finished.load(.seq_cst));
 }
 
 test "a team sign-in keeps the new login only when AI Gateway serves the team with it, and revokes it otherwise" {

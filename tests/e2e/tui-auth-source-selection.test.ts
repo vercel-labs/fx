@@ -1075,21 +1075,69 @@ async function completeDisplayedCodexLogin(
   );
 }
 
+const SUBSCRIPTION_LINK_POLL_INTERVAL_MS = 25;
+
+function extractDisplayedSubscriptionLoginUrl(
+  escapes: string,
+  label: string,
+  authorizationUrlPrefix: string,
+): string | null {
+  if (!escapes.includes(label)) return null;
+  let searchFrom = 0;
+  while (searchFrom < escapes.length) {
+    const urlStart = escapes.indexOf(authorizationUrlPrefix, searchFrom);
+    if (urlStart < 0) return null;
+    const linkStart = escapes.lastIndexOf("\x1b]8;", urlStart);
+    const urlEnd = escapes.indexOf("\x1b\\", urlStart);
+    if (
+      linkStart >= 0 &&
+      urlEnd > urlStart &&
+      escapes.indexOf("\x1b\\", linkStart) === urlEnd &&
+      !/[\x00-\x1f\x7f]/.test(escapes.slice(linkStart + 4, urlStart))
+    ) {
+      const candidate = escapes.slice(urlStart, urlEnd);
+      if (!/[\x00-\x20\x7f]/.test(candidate)) return candidate;
+    }
+    searchFrom = urlStart + authorizationUrlPrefix.length;
+  }
+  return null;
+}
+
+async function waitForDisplayedSubscriptionLoginUrl(
+  activeSession: Pick<TmuxSession, "capturePaneEscapes">,
+  label: string,
+  authorizationUrlPrefix: string,
+  timeoutMs = TIMEOUT,
+  pollIntervalMs = SUBSCRIPTION_LINK_POLL_INTERVAL_MS,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const escapes = await activeSession.capturePaneEscapes();
+    const authorizationUrl = extractDisplayedSubscriptionLoginUrl(
+      escapes,
+      label,
+      authorizationUrlPrefix,
+    );
+    if (authorizationUrl !== null) return authorizationUrl;
+    if (Date.now() >= deadline) {
+      throw new Error(`${label} hyperlink was not rendered within ${timeoutMs}ms`);
+    }
+    if (pollIntervalMs > 0) await Bun.sleep(pollIntervalMs);
+  }
+}
+
 async function completeDisplayedSubscriptionLogin(
   activeSession: TmuxSession,
   label: string,
   authorizationUrlPrefix: string,
   expectedStatus = 200,
 ) {
-  await activeSession.waitForText(label, TIMEOUT);
-  const escapes = await activeSession.capturePaneEscapes();
-  const urlStart = escapes.indexOf(authorizationUrlPrefix);
-  const linkStart = escapes.lastIndexOf("\x1b]8;", urlStart);
-  const urlEnd = escapes.indexOf("\x1b\\", urlStart);
-  if (urlStart < 0 || linkStart < 0 || urlEnd < 0) {
-    throw new Error(`${label} hyperlink was not rendered`);
-  }
-  const authorizationUrl = escapes.slice(urlStart, urlEnd);
+  const authorizationUrl = await waitForDisplayedSubscriptionLoginUrl(
+    activeSession,
+    label,
+    authorizationUrlPrefix,
+    TIMEOUT,
+  );
   const response = await fetch(authorizationUrl, { redirect: "follow" });
   expect(response.status).toBe(expectedStatus);
 }
@@ -11547,7 +11595,10 @@ for (const provider of ["codex", "grok"] as const) {
             expect(gateway.requests).toHaveLength(0);
             expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe(provider);
           } else {
-            await session.waitForText("The target provider catalog could not be validated.", TIMEOUT);
+            // The notice names the provider and the status it answered.
+            await session.waitForPane((pane) => collapsedText(pane).includes(
+              `${provider === "codex" ? "Codex" : "Grok"} subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. The current provider is unchanged.`,
+            ), TIMEOUT);
             expect(gateway.requests).toHaveLength(0);
             expect(responses()).toHaveLength(0);
             expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("gateway");
@@ -11868,7 +11919,9 @@ tmuxTest("provider preparation resumes a held prompt after explicit provider ret
     await session.sendText("Retain this prompt across the explicit provider retry.");
     await waitForTrace(trace, "pending_prompt_adopted", 3000);
     release();
-    await session.waitForText("The target provider catalog could not be validated.", TIMEOUT);
+    await session.waitForPane((pane) => collapsedText(pane).includes(
+      "Codex subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. The current provider is unchanged.",
+    ), TIMEOUT);
     await openProviderPicker(session);
     await session.sendLiteral("codex");
     await session.sendKeys("Enter");
@@ -12768,6 +12821,71 @@ tmuxTest("a team page larger than 1 MiB still lists its teams", async () => {
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
+tmuxTest("/login opens on a saved team past the first 128 teams and keeps it on Enter", async () => {
+  const teams: FakeTeam[] = Array.from({ length: 150 }, (_, i) => ({ id: `team_${i + 1}`, slug: `team-${i + 1}`, name: `Team ${i + 1}` }));
+  const { authPath } = await startTeamReadiness({}, teams, "team_140", { teamsPageSize: 20 });
+  await openTeamColumnFromLogin("team-140");
+  await session!.sendKeys("Enter");
+  await session!.waitForText("Changed Vercel team to Team 140 (team-140).", TIMEOUT);
+  expect(savedTeamId(authPath)).toBe("team_140");
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}, 60_000);
+
+/** `fx teams` on a saved team that AI Gateway answers 503 for. */
+async function runTeamsOnBusyTeam(provider: "gateway" | "codex") {
+  home = mkdtempSync(join(tmpdir(), "fx-cli-teams-busy-"));
+  gateway = startFakeGateway([], {
+    models: (request) => new URL(request.url).searchParams.get("teamId") === "team_busy"
+      ? new Response("unavailable", { status: 503 })
+      : [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+  });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+    teams: [{ id: "team_busy", slug: "busy-team", name: "Busy Team" }, { id: "team_ok", slug: "ok-team", name: "Ok Team" }],
+  });
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_busy");
+  const settingsPath = join(home, ".fx", "settings.json");
+  writeFileSync(settingsPath, JSON.stringify({ provider, models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }));
+  const authPath = join(home, ".fx", "auth.json");
+  const beforeAuth = readFileSync(authPath, "utf8");
+  const result = await runFx(["teams"], {
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: ENV_TOKEN,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+      FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
+      FX_MODEL: undefined,
+      FX_SOUND: "0",
+    },
+    // Enter takes the default row: the saved team, which AI Gateway may serve.
+    stdin: "\n",
+    timeoutMs: TIMEOUT,
+  });
+  return { result, authPath, beforeAuth, settingsPath };
+}
+
+test("fx teams switches to a team AI Gateway is only busy for, with a warning", async () => {
+  const { result, authPath } = await runTeamsOnBusyTeam("gateway");
+  expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+  expect(result.stdout).toContain("Busy Team (busy-team) (AI Gateway busy)");
+  expect(result.stdout).toContain("Selected Vercel team: Busy Team (busy-team).");
+  expect(result.stderr).toContain("AI Gateway did not answer for busy-team (HTTP 503). fx switched to it and retries on your next prompt.");
+  expect(savedTeamId(authPath)).toBe("team_busy");
+  expect(savedCredentialSource(home!)).toBe("fx_login");
+}, 60_000);
+
+test("fx teams keeps the team and the provider when the switch to AI Gateway gets no answer", async () => {
+  const { result, authPath, beforeAuth, settingsPath } = await runTeamsOnBusyTeam("codex");
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("fx teams: AI Gateway did not answer for busy-team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.");
+  expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
+}, 60_000);
+
 tmuxTest("a 401 on one team marks that team and never says to sign in again", async () => {
   const { authPath } = await startTeamReadiness({ team_saved: [401], team_next: ["ok"] });
   await openTeamColumnFromLogin("next-team");
@@ -12790,3 +12908,93 @@ tmuxTest("a 401 on every team says the login is refused and to run /login", asyn
   expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
+
+test("waitForDisplayedSubscriptionLoginUrl waits past a mid-repaint snapshot until one capture holds both label and OSC 8 link", async () => {
+  const prefix = "http://127.0.0.1:53688/oauth/authorize?";
+  const fullUrl = `${prefix}response_type=code&state=abc123`;
+  const frame2 = [
+    "Sign in with Codex",
+    `  Open   \x1b]8;id=fx-codex-auth;${fullUrl}\x1b\\Authorize with Codex\x1b]8;;\x1b\\`,
+  ].join("\n");
+  // Simulates macOS 1,024-byte PTY chunk 1 of frame 3: row 21 overwritten by
+  // progress text and row 27 truncated inside the OSC 8 URL before ST (\x1b\\).
+  const midFrame3 = [
+    "● refuser was cancelled",
+    "• Generating (0s) (↑93 ↓5)",
+    "Sign in with Codex",
+    `  Open   \x1b]8;id=fx-codex-auth;${prefix}response_type=co`,
+  ].join("\n");
+  const labelWithoutLink = "Sign in with Codex\n  Open   Authorize with Codex";
+  const linkWithoutLabel = `Sign in with Codex\n  Open   \x1b]8;id=fx-codex-auth;${fullUrl}\x1b\\pending\x1b]8;;\x1b\\`;
+  const plainUrlAfterOtherLink = [
+    "Sign in with Codex",
+    `  \x1b]8;;https://other.example\x1b\\other\x1b]8;;\x1b\\ ${fullUrl} Authorize with Codex`,
+  ].join("\n");
+  const truncatedBeforeLaterLink = [
+    "Sign in with Codex",
+    `  Open   \x1b]8;id=fx-codex-auth;${prefix}response_type=co`,
+    `  \x1b]8;;https://other.example\x1b\\other\x1b]8;;\x1b\\ Authorize with Codex`,
+  ].join("\n");
+  const fullFrame3 = [
+    "● refuser was cancelled",
+    "• Generating (0s) (↑93 ↓5)",
+    "Sign in with Codex",
+    `  Open   \x1b]8;id=fx-codex-auth;${fullUrl}\x1b\\Authorize with Codex\x1b]8;;\x1b\\`,
+  ].join("\n");
+
+  expect(extractDisplayedSubscriptionLoginUrl(frame2, "Authorize with Codex", prefix)).toBe(fullUrl);
+
+  const snapshots = [
+    midFrame3,
+    labelWithoutLink,
+    linkWithoutLabel,
+    plainUrlAfterOtherLink,
+    truncatedBeforeLaterLink,
+    fullFrame3,
+  ];
+  let escapeCalls = 0;
+  const scripted = {
+    async capturePaneEscapes() {
+      const idx = Math.min(escapeCalls, snapshots.length - 1);
+      escapeCalls += 1;
+      return snapshots[idx]!;
+    },
+  };
+
+  const url = await waitForDisplayedSubscriptionLoginUrl(
+    scripted,
+    "Authorize with Codex",
+    prefix,
+    1_000,
+    0,
+  );
+  expect(url).toBe(fullUrl);
+  expect(escapeCalls).toBe(snapshots.length);
+
+  // Google and Grok labels work through the same extractor.
+  const googlePrefix = "http://127.0.0.1:53688/o/oauth2/v2/auth?";
+  const googleUrl = `${googlePrefix}client_id=test&state=xyz`;
+  expect(
+    extractDisplayedSubscriptionLoginUrl(
+      `Sign in with Google\n  Open   \x1b]8;id=fx-google-auth;${googleUrl}\x1b\\Continue with Google\x1b]8;;\x1b\\`,
+      "Continue with Google",
+      googlePrefix,
+    ),
+  ).toBe(googleUrl);
+
+  // Timeout error must name the missing label.
+  const alwaysMissing = {
+    async capturePaneEscapes() {
+      return "Sign in with Grok\n  Open   Authorize with Grok";
+    },
+  };
+  await expect(
+    waitForDisplayedSubscriptionLoginUrl(
+      alwaysMissing,
+      "Authorize with Grok",
+      "http://127.0.0.1:53688/oauth2/authorize?",
+      5,
+      0,
+    ),
+  ).rejects.toThrow("Authorize with Grok");
+});

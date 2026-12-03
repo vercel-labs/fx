@@ -14,7 +14,7 @@ export LC_ALL=C
 source "$(dirname -- "${BASH_SOURCE[0]}")/zig-imports.sh"
 
 repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+CDPATH='' cd -- "$repo_root"
 
 # -a reads binary files, such as saved fuzz inputs, as text, so the
 # allowed paths in them are filtered like any other line. -o prints each
