@@ -17093,6 +17093,42 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an su -c script's note reads only its first line, and no here-document body",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-first-line-note-");
+      // A newline ends the script's first command, so the first script runs `sudo -u` and then `root`,
+      // and the second gives `rm -rf` no target: its next lines are a here-document's body. The third
+      // script's first line is a forced removal, and the line after it is a second command.
+      const gateway = startFakeGateway([
+        fakeShellRun("su_first_line_1", "su -c 'sudo -u\nroot rm -rf /tmp/x'"),
+        fakeShellRun("su_first_line_2", "su -c 'rm -rf<<EOF\nfoo\nEOF'"),
+        fakeShellRun("su_first_line_3", "su -c 'sudo -u root rm -rf /tmp/x\necho done'"),
+        finalText("all three commands refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the three commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).includes("risk: command may remove files forcefully"),
+          );
+        expect(notes).toEqual([false, false, true]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "an su -c script's removal note reads the line continuation after a process substitution's word",
     async () => {
       const root = createIsolatedRoot("fx-acp-procsub-risk-note-");

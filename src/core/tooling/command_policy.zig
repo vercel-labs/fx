@@ -338,11 +338,44 @@ noinline fn warning_in_su_script(outer: SuScript) ?DestructiveEffect {
             if (joined.ptr == copy.ptr) free = 1 - free;
             break :blk joined;
         } else script.text;
-        switch (readCommandPosition(text)) {
+        // The script's first command ends with its first line, as
+        // `su -c 'sudo -u<newline>root rm -rf x'` runs `sudo -u` and then
+        // `root`, and a here-document's body on the lines after it is no
+        // command, so a first line that opens one gets no note.
+        const first_line = text[0..firstLineEnd(text)];
+        if (command_classification.opensHereDocument(first_line)) return null;
+        switch (readCommandPosition(first_line)) {
             .effect => |effect| return effect,
             .su_script => |next| script = next,
         }
     }
+}
+
+/// Where the first line of `script` ends: at its first newline outside
+/// quotes, substitutions, and line continuations, or at the newline that
+/// ends a comment. A word that never closes takes the rest of the script.
+fn firstLineEnd(script: []const u8) usize {
+    var at: usize = 0;
+    while (at < script.len) {
+        const joined = command_lex.skipLineContinuations(script, at);
+        if (joined != at) {
+            at = joined;
+            continue;
+        }
+        switch (script[at]) {
+            ' ', '\t' => {
+                at += 1;
+                continue;
+            },
+            '\n' => return at,
+            '#' => return std.mem.findScalarPos(u8, script, at, '\n') orelse script.len,
+            else => {},
+        }
+        const end = command_classification.word_end(script, at) orelse return script.len;
+        // An operator, such as the `;` of `a; b`, is a word of no bytes.
+        at = if (end == at) at + 1 else end;
+    }
+    return script.len;
 }
 
 /// The script as su gets it, copied to `buffer`. In double quotes the outer
@@ -1314,6 +1347,42 @@ test "command notes read no command in the here-document of an assignment in an 
             return err;
         };
     }
+}
+
+test "an su -c script's first command ends with its first line, and a here-document after it is data" {
+    // The shell that su starts ends the first command at its first newline,
+    // and reads a here-document's body as data, so none of these runs `rm`
+    // or `git reset --hard`: sudo, git, rm, or su gets no more words.
+    for ([_][]const u8{
+        "su -c 'sudo -n<<EOF\nrm -rf /tmp/x\nEOF'",
+        "su -c 'sudo -u root<<EOF\nrm -rf /tmp/x\nEOF'",
+        "su -c 'sudo -u\nroot rm -rf /tmp/x'",
+        "su -c 'git reset -q<<EOF\n--hard\nEOF'",
+        "su -c 'git reset\n--hard'",
+        "su -c 'rm -rf<<EOF\nfoo\nEOF'",
+        "su -c 'rm -rf\nfoo'",
+        "su -c \"su -c\n'rm -rf /tmp/x'\"",
+        // A comment ends with its line, so the next line is a command of its own.
+        "su -c 'sudo -u # root\nroot rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // A newline in quotes, or one that a line continuation removes, is part
+    // of the first line, so these run `rm`.
+    for ([_][]const u8{
+        "su -c 'rm -rf \"/tmp/a\nb\"'",
+        "su -c 'sudo -u root rm -rf /tmp/x\necho done'",
+        "su -c 'sudo -u \\\nroot rm -rf /tmp/x'",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c 'git reset --hard\necho done'").?);
 }
 
 test "timeout's and env's arguments end at a newline" {
