@@ -685,4 +685,78 @@ describe(" outer ", () => {
       expect(runs).toEqual(["sibling", "padded", "nested-ws", "padded", "nested-ws"]);
     });
   });
+
+  test("uses targeted retry on large files where Bun prints a trailing failed-tests recap", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      const markerPath = join(dir, "recap-flaky");
+      writeFileSync(
+        join(dir, "recap.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const marker = ${JSON.stringify(markerPath)};
+for (let i = 1; i <= 25; i += 1) {
+  test(\`passing #\${i}\`, () => {
+    appendFileSync(log, \`pass-\${i}\\n\`);
+    expect(1).toBe(1);
+  });
+}
+test("single flaky in large file", () => {
+  appendFileSync(log, "flaky\\n");
+  if (!existsSync(marker)) {
+    writeFileSync(marker, "1");
+    expect(1).toBe(2);
+  }
+});
+`,
+      );
+
+      const res = runScript(["recap.test.ts"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain("1 tests failed:");
+      expect(out).toContain("Retrying 1 failed E2E test(s) after resetting tmux: recap.test.ts");
+      expect(out).toContain("::warning title=E2E passed only on retry::recap.test.ts");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs.filter((r) => r.startsWith("pass-"))).toHaveLength(25);
+      expect(runs.filter((r) => r === "flaky")).toHaveLength(2);
+    });
+  });
+
+  test("uses targeted retry when fast failures omit the duration bracket", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      const markerPath = join(dir, "fast-flaky");
+      writeFileSync(
+        join(dir, "fast.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const marker = ${JSON.stringify(markerPath)};
+const firstRun = !existsSync(marker);
+if (firstRun) writeFileSync(marker, "1");
+test("passing sibling", () => {
+  appendFileSync(log, "sibling\\n");
+  expect(1).toBe(1);
+});
+for (let i = 1; i <= 15; i += 1) {
+  test(\`instant \${i}\`, () => {
+    appendFileSync(log, \`instant-\${i}\\n\`);
+    if (firstRun) throw new Error("boom");
+  });
+}
+`,
+      );
+
+      const res = runScript(["fast.test.ts"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain("Retrying 15 failed E2E test(s) after resetting tmux: fast.test.ts");
+      expect(out).toContain("::warning title=E2E passed only on retry::fast.test.ts");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs.filter((r) => r === "sibling")).toHaveLength(1);
+      expect(runs.filter((r) => r.startsWith("instant-"))).toHaveLength(30);
+    });
+  });
 });

@@ -28,24 +28,48 @@ build_retry_filter() {
     const maxRetries = Number(process.argv[2]);
     const text = fs.readFileSync(process.argv[1], "utf8");
     const ansi = /\x1b\[[0-9;]*[A-Za-z]/g;
-    const failLine = /^(?:\(fail\)|✗) (.+) \[\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\]$/;
+    const failLine = /^(?:\(fail\)|✗) (.+?)(?: \[\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\])?$/;
+    const recapHeaderLine = /^(\d+)\s+tests?\s+failed:$/;
     const ranLine = /^Ran\s+\d+\s+tests?\s+across\s+1\s+file\./;
     const failSummaryLine = /^\s*(\d+)\s+fail$/;
     const errorSummaryLine = /^\s*([1-9]\d*)\s+errors?$/;
 
     const names = [];
+    let recapNames = [];
+    let recapExpected = null;
+    let inRecap = false;
     let sawRanSummary = false;
     let sawErrorSummary = false;
     let summaryFailCount = null;
 
     for (const raw of text.split(/\r?\n/)) {
       const line = raw.replace(ansi, "");
+      const trimmed = line.trim();
+      if (inRecap) {
+        if (trimmed === "") {
+          inRecap = false;
+          continue;
+        }
+        const rfm = line.match(failLine);
+        if (rfm) {
+          recapNames.push(rfm[1]);
+          continue;
+        }
+        inRecap = false;
+        recapExpected = null;
+      }
+      const rh = trimmed.match(recapHeaderLine);
+      if (rh) {
+        recapExpected = Number(rh[1]);
+        recapNames = [];
+        inRecap = true;
+        continue;
+      }
       const fm = line.match(failLine);
       if (fm) {
         names.push(fm[1]);
         continue;
       }
-      const trimmed = line.trim();
       if (ranLine.test(trimmed)) {
         sawRanSummary = true;
         continue;
@@ -66,7 +90,10 @@ build_retry_filter() {
       summaryFailCount === null ||
       names.length === 0 ||
       names.length > maxRetries ||
-      names.length !== summaryFailCount
+      names.length !== summaryFailCount ||
+      (recapExpected !== null &&
+        (recapNames.length !== recapExpected ||
+          recapNames.length !== names.length))
     ) {
       process.exit(0);
     }
