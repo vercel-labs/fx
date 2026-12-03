@@ -12,7 +12,7 @@ from scripts import check_libfx_folder
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-PENDING = "# engine folders not moved yet\nsrc/core/agent/\n!src/core/agent/presentation/\nsrc/core/shared/\n"
+PENDING = "# engine folders not moved yet\nsrc/core/agent/\n!src/core/agent/screen/\nsrc/core/shared/\n"
 BASE = {
     "src/libfx/lib.zig": (
         'const std = @import("std");\n'
@@ -27,7 +27,7 @@ BASE = {
     "src/libfx/recovery/recovery.zig": 'const own = @import("own.zig");\n',
     "src/libfx/recovery/own.zig": "",
     "src/core/agent/agent_runtime.zig": "",
-    "src/core/agent/presentation/code_highlight.zig": "",
+    "src/core/agent/screen/card.zig": "",
     "src/core/shared/io.zig": "",
     "src/core/config/config.zig": "",
     "scripts/libfx-folder-pending.txt": PENDING,
@@ -89,10 +89,10 @@ class CheckLibfxFolderTests(unittest.TestCase):
 
     def test_a_file_the_host_keeps_inside_an_engine_folder_is_a_host_import(self) -> None:
         code, err, _ = self.run_check(
-            {"src/libfx/socket.zig": 'const highlight = @import("../core/agent/presentation/code_highlight.zig");\n'}
+            {"src/libfx/socket.zig": 'const highlight = @import("../core/agent/screen/card.zig");\n'}
         )
         self.assertEqual(1, code)
-        self.assertIn("src/core/agent/presentation/code_highlight.zig", err)
+        self.assertIn("src/core/agent/screen/card.zig", err)
 
     def test_write_baseline_records_each_host_import_once(self) -> None:
         files = {

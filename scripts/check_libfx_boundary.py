@@ -78,13 +78,6 @@ HOST_KEPT = (
     "src/core/session/prompt_history_provider.zig",
     "src/core/session/js_host_prompt_history.zig",
 )
-# Screen code in engine folders; the TUI split moves it, so it gets no lib.zig name.
-TUI_BOUND = (
-    "src/host/agent/assistant_presentation.zig",
-    "src/host/agent/question_prompt.zig",
-    "src/host/agent/wait_card.zig",
-    "src/core/agent/presentation/",
-)
 # Areas whose host imports all go through lib.zig.
 CLOSED_AREAS: tuple[str, ...] = (
     "compactor",
@@ -227,7 +220,7 @@ class HostReport:
 
 def engine_area(target: str) -> str | None:
     """The engine area `target` belongs to, or None for a file the host may import."""
-    if target.startswith(HOST_KEPT) or target.startswith(TUI_BOUND):
+    if target.startswith(HOST_KEPT):
         return None
     for name, prefixes in ENGINE_AREAS:
         if target.startswith(prefixes):

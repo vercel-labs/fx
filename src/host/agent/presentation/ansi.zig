@@ -1,3 +1,4 @@
+//! Screen code that the engine still reaches through `src/host/agent/assistant_presentation.zig`; it moves with that file when L18g splits it (R-L18).
 const std = @import("std");
 const shared_theme = @import("../../../core/shared/theme.zig");
 const Allocator = std.mem.Allocator;

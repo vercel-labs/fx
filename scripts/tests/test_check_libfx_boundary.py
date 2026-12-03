@@ -349,16 +349,16 @@ class HostThroughLibTests(unittest.TestCase):
         found = self.report(
             {
                 "src/core/app/d.zig": (
-                    'const a = @import("../agent/assistant_presentation.zig");\n'
-                    'const b = @import("../agent/presentation/code_highlight.zig");\n'
+                    'const a = @import("../../host/agent/assistant_presentation.zig");\n'
+                    'const b = @import("../../ui/agent/code_highlight.zig");\n'
                     'const c = @import("../../host/permissions/approval_prompt.zig");\n'
                     'const d = @import("../../host/tools/tool_admission.zig");\n'
                     'const e = @import("../../host/tools/file_mutation_contract.zig");\n'
                     'const f = @import("../../host/permissions/auto_classifier.zig");\n'
                     'const g = @import("../config/config.zig");\n'
                 ),
-                "src/core/agent/assistant_presentation.zig": "",
-                "src/core/agent/presentation/code_highlight.zig": "",
+                "src/host/agent/assistant_presentation.zig": "",
+                "src/ui/agent/code_highlight.zig": "",
                 "src/host/permissions/approval_prompt.zig": "",
                 "src/host/tools/tool_admission.zig": "",
                 "src/host/tools/file_mutation_contract.zig": "",
