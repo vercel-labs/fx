@@ -205,6 +205,11 @@ class DetectCiNeedTests(unittest.TestCase):
 
         self.assert_needs(libfx=False, mcp=False, turns=False)
 
+    def test_the_subagent_logic_under_libfx_needs_the_subagent_and_turn_event_checks(self) -> None:
+        # Every file under src/libfx/ is code a turn runs through, and the
+        # subagent models check the subagent logic that lives there.
+        self.commit_each(("src/libfx/subagent/managed_owner.zig",), libfx=False, mcp=False, subagent=True, turns=True)
+
     def test_the_mcp_core_under_libfx_needs_the_mcp_and_turn_event_checks(self) -> None:
         # Every file under src/libfx/ is code a turn runs through, and the MCP
         # core, the engine's core and its client protocol live there.
@@ -322,7 +327,6 @@ class DetectCiNeedTests(unittest.TestCase):
 
     def test_subagent_and_session_write_paths_need_only_that_check(self) -> None:
         self.commit_each((
-            "src/core/subagent/managed_owner.zig",
             "src/host/subagent/tool_host.zig",
             "src/core/session/session_adapter.zig",
             "tests/tla/subagent/StopMessage.tla",
@@ -497,11 +501,11 @@ class DetectCiNeedTests(unittest.TestCase):
         self.assertIn("src/mcp/café.zig", text)
 
     def test_quoted_path_triggers_its_check(self) -> None:
-        self.write('src/core/subagent/a "quoted" name.zig', "pub fn run() void {}\n")
+        self.write('src/core/session/a "quoted" name.zig', "pub fn run() void {}\n")
         self.commit("quoted path")
 
         text = self.assert_needs(libfx=False, mcp=False, subagent=True)
-        self.assertIn('src/core/subagent/a "quoted" name.zig', text)
+        self.assertIn('src/core/session/a "quoted" name.zig', text)
 
     def test_newline_in_path_triggers_its_check_without_crashing(self) -> None:
         self.write("src/ui/transcript/transcript_window_x\ny.zig", "pub fn draw() void {}\n")

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Model-check main's messages into its subagents' running turns
-# (Owner.steer in src/core/subagent/managed_owner.zig) with TLC and require
+# (Owner.steer in src/libfx/subagent/managed_owner.zig) with TLC and require
 # each config's expected verdict.
 #
 # StopMessage models main's stop and its next messages to a subagent
@@ -159,7 +159,7 @@
 #
 # ParentApproval models a subagent's approval request reaching main and main
 # answering it (requestChildPermission and registerApproval in
-# src/core/subagent/execution.zig, noteChildApproval and answerApproval in
+# src/libfx/subagent/execution.zig, noteChildApproval and answerApproval in
 # tool_host.zig, the registry in approval_registry.zig, awaitMailOrQuiet and
 # the fx ask loop in src/core/cli/cli_ask.zig). The request is registered
 # before its note is posted, and the mark that counts it noted runs only after

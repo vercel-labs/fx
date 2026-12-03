@@ -370,7 +370,7 @@ ChildEnds(k) ==
 Deadline(k) == ChildEnds(k)
 
 \* A refused request is sent again with no new prompt: the parent's follow-up
-\* takes it as one (`parent_may_continue`, src/core/subagent/managed_owner.zig:
+\* takes it as one (`parent_may_continue`, src/libfx/subagent/managed_owner.zig:
 \* 371-373). The request is on the wire, nothing waits, and the row clears:
 \* the probe on b205b3bfd4 shows `event=responding ... status=clear` on the
 \* resend's first byte (P1), so this action clears the row too.

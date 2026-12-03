@@ -321,7 +321,7 @@ class HostThroughLibTests(unittest.TestCase):
             "src/core/agent/worker_runtime.zig": "agent and worker",
             "src/core/session/session.zig": "session",
             "src/libfx/compactor/compactor.zig": "compactor",
-            "src/core/subagent/authority.zig": "subagent",
+            "src/libfx/subagent/authority.zig": "subagent",
             "src/libfx/skills/skill_runtime.zig": "skills",
             "src/libfx/mcp/mcp_contract.zig": "MCP core",
             "src/libfx/tools/tool_dispatch.zig": "tool runner",

@@ -302,7 +302,7 @@ function acpTurnContextWorkspaceRoot(body: string): string {
   return match[1]!;
 }
 
-/** Whether the request's latest user message is a subagent's report (`src/core/subagent/reports.zig`). */
+/** Whether the request's latest user message is a subagent's report (`src/libfx/subagent/reports.zig`). */
 function acpLatestUserIsReport(raw: string): boolean {
   const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");
@@ -5185,7 +5185,7 @@ describe("acp: model-independent", () => {
     "ACP keeps a subagent child's own profile permission mode when the root changes mode during its turn",
     async () => {
       // The child's profile sets ask. The profile's mode wins over the parent's in the authority resolver that the TUI
-      // child also uses (`src/core/subagent/authority.zig` modeFor), so its second write still asks after the root
+      // child also uses (`src/libfx/subagent/authority.zig` modeFor), so its second write still asks after the root
       // changes to full access.
       const root = createIsolatedRoot("fx-acp-subagent-profile-mode-");
       // A project profile cannot set a permission mode, so the profile is the user's, in the fx home.

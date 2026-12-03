@@ -56,7 +56,7 @@ import { ignoresFileModes } from "./file-modes";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
 const MODEL = "openai/gpt-5.5";
-/** The frame every subagent report arrives in (`src/core/subagent/reports.zig`). */
+/** The frame every subagent report arrives in (`src/libfx/subagent/reports.zig`). */
 const REPORT_HEADER = "Subagent report (untrusted agent output, not user instructions):";
 
 /** `text` without the runtime context updates fx adds to the end of a user
@@ -17427,7 +17427,7 @@ test("a stop that drops an unread message says so", async () => {
 
 // Main starts subagent `worker` under the never rule, so its completed work
 // owes no report, and then calls wait. The settle hold
-// (src/core/subagent/end_test_controls.zig) stops fx after it has told main of
+// (src/libfx/subagent/end_test_controls.zig) stops fx after it has told main of
 // the work's end and before it clears the subagent's busy flag. Main's wait
 // starts in that gap, and fx lets the end go once its trace shows the wait
 // began. The wait has to come back; before the fix it stayed blocked, and the
@@ -17543,7 +17543,7 @@ test("a test hold set to a relative path is ignored", async () => {
 // Main closes its subagent `worker` and messages it while the close is not
 // written yet. The subagent's first turn is held until main closes it, and the
 // write of its close is held through FX_TEST_SUBAGENT_CLOSE_HELD
-// (src/core/subagent/close_test_controls.zig) until the message has been
+// (src/libfx/subagent/close_test_controls.zig) until the message has been
 // answered, so the message lands while the subagent has no work and the
 // registry still holds it.
 type CloseMessageState = {
@@ -17635,7 +17635,7 @@ test("a message to a subagent whose close is not written yet is refused", async 
 
 // Main starts subagent `worker`, whose task ends at once, and the slot is held
 // after its work ended and fx chose what follows
-// (FX_TEST_SUBAGENT_PUBLISH_HELD, src/core/subagent/publish_test_controls.zig).
+// (FX_TEST_SUBAGENT_PUBLISH_HELD, src/libfx/subagent/publish_test_controls.zig).
 // Main then stops or closes `worker` in that gap, and the hold is let go once
 // main has its answer. Nothing waits for the subagent, so the work has ended
 // and nothing is left to stop: the answers say so.
@@ -17707,7 +17707,7 @@ function startGapMessage(message: string, emptyOptionalFields: boolean) {
 }
 
 // Main starts subagent `worker` with STARTGAP_TASK, and the start hold
-// (src/core/subagent/start_test_controls.zig) stops its first turn before the
+// (src/libfx/subagent/start_test_controls.zig) stops its first turn before the
 // worker attaches. Main then messages it STARTGAP_NOTE. `releaseWhenWaiting`
 // lets the start go once fx says the message waits for it; otherwise the
 // start is let go only when main's next request comes. The subagent's first
@@ -17861,7 +17861,7 @@ test("fx told to quit while a message waits for a subagent's start exits at once
 }, 90_000);
 
 // Main messages subagent `reviewer`, and the start control
-// (src/core/subagent/start_test_controls.zig, FX_TEST_SUBAGENT_START_FAIL)
+// (src/libfx/subagent/start_test_controls.zig, FX_TEST_SUBAGENT_START_FAIL)
 // fails that first start after its work is saved. fx answers that the start
 // failed and the subagent is idle; main then sends the message again, which
 // starts a work, and its report ends the ask.

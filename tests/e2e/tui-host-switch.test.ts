@@ -1481,7 +1481,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
 
   // Main starts subagent `worker` under the never rule, so its completed work
   // owes no report, and calls wait. The settle hold
-  // (src/core/subagent/end_test_controls.zig) stops fx after it has told main
+  // (src/libfx/subagent/end_test_controls.zig) stops fx after it has told main
   // of the work's end and before it clears the subagent's busy flag. Main's
   // wait starts in that gap, and fx lets the end go once its trace shows the
   // wait began. The wait has to come back and main has to finish its turn.
@@ -1589,7 +1589,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   // Main starts subagent `worker`, whose first turn the start hold
-  // (src/core/subagent/start_test_controls.zig) stops before its worker
+  // (src/libfx/subagent/start_test_controls.zig) stops before its worker
   // attaches, then messages it SWITCH_START_NOTE, which waits for that turn
   // to begin. `noteAnswer` is what main heard back.
   function startGapGateway(state: { noteCalled: boolean; noteAnswer: string }) {

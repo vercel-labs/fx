@@ -47,7 +47,7 @@ All paths are relative to fx at `46408935b`.
 - The four host copies of the save logic:
   `src/core/app/app_session_runtime.zig::Persistence` (line 1210),
   `src/core/cli/cli_ask.zig:3102`, `src/acp/prompt.zig:2143`,
-  `src/core/subagent/execution.zig:509`.
+  `src/libfx/subagent/execution.zig:509`.
 - `src/core/app/app_session_runtime.zig:2604` and `:1754` make `-c` remember
   only the interactive app's sessions; `session_store.zig:1168` resolves
   `--resume last` as the newest session in the workspace from any host.
@@ -810,7 +810,7 @@ Settled in the 2026-09-27 pre-wiring API check:
   work item, and `State.children` lists every child with its newest work,
   outcome, data and seq. **Why:** fx needs the whole list, not only running
   work, to continue a named child, detect replaced work and report status
-  (`src/core/subagent/child_state.zig` `Kind`, `Phase`, and `Outcome`), and this removes
+  (`src/libfx/subagent/child_state.zig` `Kind`, `Phase`, and `Outcome`), and this removes
   `children.json` without a second owner. **Alternative:** keep
   `children.json` next to v2 for now, which gives the same state two owners.
 - **D23 Decision:** "continue" after an interrupted turn starts a new turn

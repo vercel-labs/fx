@@ -28,7 +28,7 @@
 (* src/host/subagent/tool_host.zig (continueYieldedWorks and               *)
 (* yieldedContinuationCandidate), its child-turn question in               *)
 (* src/core/session/session_adapter.zig (Store.childTurnYielded), and      *)
-(* src/core/subagent/reports.zig (pendingReports, the fold), the host      *)
+(* src/libfx/subagent/reports.zig (pendingReports, the fold), the host     *)
 (* in src/core/app/app_session_runtime.zig (enableSubagentHostV2), the     *)
 (* held start in src/host/subagent/tool_host.zig (startHeldContinues) and  *)
 (* src/core/app/app_agents_runtime.zig (takePosts), and the child's slot   *)

@@ -29,7 +29,7 @@ Every column except the last two comes from the current code. Rows 1 and 2 add t
 | --- | --- | --- |
 | The `@` file picker | `src/core/workspace/file_index.zig:1-9` | It searches up to 100,000 paths per keystroke from pre-lowercased buffers, rejects impossible paths with a per-path ASCII bitmap, ranks by best alignment, returns highlight spans, and folds Unicode case. A per-item field API would be slower and would drop the spans. |
 | The agent's capability and skill search | `src/core/shared/lexical_relevance.zig`, `src/libfx/tools/capability_retrieval.zig`, `src/tools/skills/skill_search.zig` | They rank natural-language requests by word relevance. Fuzzy hits would hand the agent the wrong tools. |
-| Subagent model overrides | `matchCatalogModel` (`src/core/subagent/model_contract.zig:30`) | It resolves only confident matches and relies on `fuzzyModelScore`'s fixed score bands (`:41-45`). `fuzzyModelScore` stays for it. |
+| Subagent model overrides | `matchCatalogModel` (`src/libfx/subagent/model_contract.zig:30`) | It resolves only confident matches and relies on `fuzzyModelScore`'s fixed score bands (`:41-45`). `fuzzyModelScore` stays for it. |
 | Ghost completions | `firstSlashCompletion` (`command_specs.zig:490`), `firstSkillNameCompletion` (`skill_runtime.zig:1399`) | They complete the text already typed, so they must stay prefix matches. |
 | Fixed argument completions | `argCompletionMatches` (`command_specs.zig:1031`) for `/permissions`, `/statusline`, `/sound`, `/workspace`, and `/allowlist` | They complete command syntax one word at a time. With the engine, `/allowlist local a` would also offer `local remove`. |
 
