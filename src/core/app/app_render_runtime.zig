@@ -1958,8 +1958,8 @@ pub fn Runtime(comptime App: type) type {
                     },
                 },
             );
+            const scroll_commit = result.scrollCommit(scroll_plan);
             if (frame_diff_trace) {
-                const scroll_commit = result.scrollCommit(scroll_plan);
                 debug_trace.logf(
                     "frame_diff",
                     "attempt_result transcript_body={s} body_paints={d} retained_changed_cells={d} document_append_bytes={d} planned_scroll_rows={d} committed_scroll_rows={d} accepted_scroll_rows={d} unplanned_scroll_rows={d} changed_cells={d} shadow_state={s}",
