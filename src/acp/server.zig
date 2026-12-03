@@ -4702,12 +4702,22 @@ fn queueLibfxSteering(
     const id = input_id orelse return active.steering.enqueue(state.alloc, text);
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    try active.steering.enqueueInput(state.alloc, text, id);
+    active.steering.enqueueInput(state.alloc, text, id) catch |err| switch (err) {
+        error.SteeringNotActive => if (keepsLateInputs(active)) try active.steering.holdLateInput(state.alloc, text, id) else return err,
+        else => return err,
+    };
     const journal = if (active.journal) |*value| value else return;
     journal.append(alloc, active.session_id, .{ .input_accepted = .{ .id = id, .text = text } }) catch |err| {
         _ = active.steering.withdraw(state.alloc, id);
         return err;
     };
+}
+
+/// Whether a libfx input that arrives after its turn stopped taking input is kept for the next turn. A host
+/// that runs withdrawn inputs itself (`hostRunsWithdrawnInputs`) takes the refusal instead.
+fn keepsLateInputs(active: *const ActiveSessionState) bool {
+    const journal = active.journal orelse return true;
+    return !journal.host_runs_withdrawn;
 }
 
 /// Takes back a libfx steer the running turn has not handed to the model:
