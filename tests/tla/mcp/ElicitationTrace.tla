@@ -2,7 +2,7 @@
 \* Trace wrapper for Elicitation.tla (U11). tests/bun/bridge.ts generates
 \* TraceObs from the records of one remote (instance "remote").
 \*
-\* Mapping from the Zig core (src/mcp/core/elicitation.zig):
+\* Mapping from the Zig core (src/libfx/mcp/core/elicitation.zig):
 \*   - Records ask, answer, cancel, end, and complete are the model's Ask,
 \*     Answer, ServerCancel, SessionEnd, and Complete. Elicitations are
 \*     numbered from 1 in the order asked, and n is the model's r.

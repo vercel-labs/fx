@@ -2,7 +2,7 @@
 \* Trace wrapper for AuthGate.tla (U09). tests/bun/bridge.ts generates TraceObs
 \* from the records of one remote (instance "remote").
 \*
-\* Mapping from the Zig core (src/mcp/core/auth.zig, Gate):
+\* Mapping from the Zig core (src/libfx/mcp/core/auth.zig, Gate):
 \*   - Each record is one action, named as in the model in snake_case, with
 \*     its parameters in the data (`expiring`, `rotate`, `refreshable`).
 \*   - `key` is the request's U02 id or the auxiliary key; Keys are those the

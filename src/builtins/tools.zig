@@ -10,7 +10,7 @@ const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const tool_specs = @import("../core/tooling/tool_specs.zig");
 const types = @import("../core/shared/types.zig");
 const model_context_encoding = @import("../core/shared/model_context_encoding.zig");
-const compactor = @import("../core/compactor/compactor.zig");
+const compactor = @import("../libfx/compactor/compactor.zig");
 const capability_retrieval = @import("../core/tooling/capability_retrieval.zig");
 const permission_gate = @import("../core/permissions/permission_gate.zig");
 const ask_user_question_impl = @import("../tools/agent/ask_user_question.zig");
@@ -129,7 +129,7 @@ const shell_process_properties = [_]model_tool_schema.Property{
 pub const toolbox = ToolSpec{
     .name = "toolbox",
     // Opening and searching are fx's own work; a run shows as the tool it
-    // runs (`src/acp/tool_call_presentation.zig` shownCall).
+    // runs (`src/protocol/libfx/tool_call_presentation.zig` shownCall).
     .internal = true,
     .description = toolbox_description,
     .model_schema = .{

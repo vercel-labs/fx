@@ -17,7 +17,7 @@
 \*     (server, slot, answer) for 2025; engine.respond(call handle, values)
 \*     for 2026.
 \*   - finish(req): a question the caller hadn't taken goes with the call.
-\*   - src/mcp/core/elicitation.zig Table.step `.asked`: the lowest free slot
+\*   - src/libfx/mcp/core/elicitation.zig Table.step `.asked`: the lowest free slot
 \*     (a slot is reused once freed); `.server_cancelled` frees it.
 \*   - src/mcp/engine.zig call: handles are never reused (next_handle).
 \*

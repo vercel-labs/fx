@@ -6,7 +6,7 @@ const editor_state = @import("editor_state.zig");
 const input_limit_rejection = @import("input_limit_rejection.zig");
 const picker_state = @import("picker_state.zig");
 const registered_entities = @import("registered_entities.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
+const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
 const vertical_navigation = @import("vertical_navigation.zig");
 
 const Allocator = std.mem.Allocator;

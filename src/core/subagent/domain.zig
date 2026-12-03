@@ -1,5 +1,5 @@
 const std = @import("std");
-const mcp_access = @import("../mcp/access_policy.zig");
+const mcp_access = @import("../../libfx/mcp/mcp.zig").access_policy;
 const model_provider = @import("../config/model_provider.zig");
 const session_layout = @import("../session/session_layout.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");

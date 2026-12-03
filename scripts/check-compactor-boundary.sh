@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fx-compactor keeps all compaction logic in src/core/compactor behind one
+# fx-compactor keeps all compaction logic in src/libfx/compactor behind one
 # front door, compactor.zig. Code outside imports only that file, and the
 # compactor imports only fx's shared basics; anything else it needs, such as
 # the model caller and the record store, is handed in through its API.
@@ -11,7 +11,7 @@ cd "$repo_root"
 # shellcheck source=scripts/zig-imports.sh
 source scripts/zig-imports.sh
 
-folder="src/core/compactor"
+folder="src/libfx/compactor"
 
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards; it is a generated, test-only list, not a dependency.
@@ -24,7 +24,7 @@ if [[ -n "$reaching_in" ]]; then
   exit 1
 fi
 
-allowed='^\.\./(shared/(types|debug_trace|token_estimate|text_utils|io|history_range|testing_allocator|json_decode|sort_utils)|config/(model_capabilities|model_provider))\.zig$'
+allowed='^\.\./\.\./core/(shared/(types|debug_trace|token_estimate|text_utils|io|history_range|testing_allocator|json_decode|sort_utils)|config/(model_capabilities|model_provider))\.zig$'
 reaching_out=""
 inside_imports="$(zig_imports -- "$folder")"
 while IFS= read -r line; do

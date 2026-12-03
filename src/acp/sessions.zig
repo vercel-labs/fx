@@ -6,18 +6,38 @@ const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const agent_frame = @import("../core/shared/agent_frame.zig");
 const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
-const turn_continuation = @import("../core/continuation/continuation.zig");
+const turn_continuation = @import("../libfx/continuation/continuation.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
-const transport = @import("transport.zig");
-const libfx_hooks = @import("libfx_hooks.zig");
+const frame_writer = @import("../protocol/libfx/writer.zig");
+const libfx_hooks = @import("../protocol/libfx/libfx_hooks.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const acp_types = @import("../protocol/acp/types.zig");
-const fx_messages = @import("fx_messages.zig");
+const fx_messages = @import("../protocol/libfx/fx_messages.zig");
+const session_info = @import("../protocol/libfx/session_info.zig");
+const sessionInfoParams = session_info.sessionInfoParams;
+const usageUpdateParams = session_info.usageUpdateParams;
+const writeModelConfigOption = session_info.writeModelConfigOption;
+const writeProviderConfigOption = session_info.writeProviderConfigOption;
+const writeModeConfigOption = session_info.writeModeConfigOption;
+const writeModesArray = session_info.writeModesArray;
+const writeFastConfigOption = session_info.writeFastConfigOption;
+const writeUltrafastConfigOption = session_info.writeUltrafastConfigOption;
+const writeEffortConfigOption = session_info.writeEffortConfigOption;
+const history_replay = @import("../protocol/libfx/history_replay.zig");
+const ReplayIds = history_replay.ReplayIds;
+const ReplayToolCall = history_replay.ReplayToolCall;
+const ReplayFrame = history_replay.ReplayFrame;
+const sendUserHistoryChunk = history_replay.sendUserHistoryChunk;
+const sendUserImageChunk = history_replay.sendUserImageChunk;
+const sendReplayFrames = history_replay.sendReplayFrames;
+const sendCompactionHistory = history_replay.sendCompactionHistory;
+const sendAgentHistoryChunk = history_replay.sendAgentHistoryChunk;
+const sendAgentHistoryChunkChecked = history_replay.sendAgentHistoryChunkChecked;
 const mcp_servers = @import("mcp_servers.zig");
 const client_instructions = @import("client_instructions.zig");
-const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
+const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
 const session_codec = @import("../core/session/session_codec.zig");
@@ -30,13 +50,14 @@ const js_host_session_store = @import("../core/session/js_host_session_store.zig
 const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
-const tool_call_presentation = @import("tool_call_presentation.zig");
+const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
+const member_tools = @import("member_tools.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
-const mcp_contract = @import("../core/mcp/mcp_contract.zig");
-const project_config = @import("../core/mcp/project_config.zig");
+const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
+const project_config = @import("../libfx/mcp/mcp.zig").project_config;
 const builtin_mcp = @import("../builtins/mcp.zig");
-const workspace_config = @import("../core/mcp/workspace_config.zig");
+const workspace_config = @import("../libfx/mcp/mcp.zig").workspace_config;
 const config_runtime = @import("../core/config/config_runtime.zig");
 const permissions = @import("../core/permissions/permissions.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
@@ -119,7 +140,7 @@ test "hook configuration OOM is not converted to an ACP parameter error" {
             fixture.alloc_index = 0;
         }
         var state: server.ServerState = undefined;
-        state.writer = transport.Writer.initCallback(&fixture, Fixture.write);
+        state.writer = frame_writer.Writer.initCallback(&fixture, Fixture.write);
         var message: jsonrpc.Message = .{ .params_raw = "{}" };
         try std.testing.expectError(error.OutOfMemory, handler(&state, alloc, &message));
         try std.testing.expectEqual(@as(usize, 0), fixture.writes);
@@ -354,7 +375,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     var state = server.ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.init(),
+        .writer = frame_writer.Writer.init(),
         .configured_model = @constCast("openai/test"),
         .configured_ultrafast_mode = true,
     };
@@ -377,7 +398,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .cancel_flag = .init(false),
         .pending_prompt_id = null,
     };
-    active.client_writer = transport.Writer.initCallback(&active, server.forwardToMain);
+    active.client_writer = frame_writer.Writer.initCallback(&active, server.forwardToMain);
     defer active.session_rt.deinit(alloc);
     defer active.wasm_state.?.deinit(alloc);
     defer if (active.wasm_revision) |revision| alloc.free(revision);
@@ -828,6 +849,12 @@ fn followSharedSession(
     const main_record = server.holdMain(session);
     defer main_record.drop();
     if (main_record.connection_id == state.connection_id) return false;
+    // A session whose close has begun takes no joiner, and its request changes nothing. `joinSession`
+    // looks again in the hold that lists the joiner.
+    if (server.closeDecided(session)) {
+        try state.writer.writeError(alloc, msg.id, server.closingSessionRefused(session_id));
+        return true;
+    }
     if (requested_system_prompt) |text| switch (commitClientSystemPrompt(session, text)) {
         .unchanged, .applied => {},
         .save_failed => |err| {
@@ -874,6 +901,9 @@ fn joinSession(
     defer if (kind.replaysHistory()) session.session_write_mutex.unlock(io_mod.getIo());
     session.audience_mutex.lockUncancelable(io_mod.getIo());
     defer session.audience_mutex.unlock(io_mod.getIo());
+    // The decision to close is made in a hold of this lock, so a join either comes before it, and the
+    // closer sees this member, or sees the mark (`close_decided`) and is refused.
+    if (session.close_decided) return state.writer.writeError(alloc, msg.id, server.closingSessionRefused(session.session_id));
     // The joiner's record is made first: the replay writes through it while the audience lock is held.
     try server.reserveMemberLocked(session, state.host.alloc);
     try state.memberships.ensureUnusedCapacity(state.alloc, 1);
@@ -1245,7 +1275,10 @@ fn reuseOpenSession(
     }
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
+    // The host is freed only in the session's close (`stopSubagentHost`), which starts only when no member
+    // is listed, so a member's reload reads it without the lock.
     if (state.host.cfg.allowsNativeTools()) if (session.subagent_host) |subagents| {
+        @import("../protocol/libfx/prompt_test_controls.zig").noteSubagentHostInHand(subagents);
         const interrupted = subagents.interruptApprovalWaits();
         if (interrupted > 0) {
             debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session.session_id, interrupted });
@@ -1704,7 +1737,7 @@ const ConversionNotice = struct {
         // Not a saved message of any turn, so it keeps fx's random id, as a
         // live message does.
         var ids: ReplayIds = .{ .turn = null };
-        sendAgentHistoryChunk(notice.state, notice.alloc, notice.session_id, &ids, text) catch |err|
+        sendAgentHistoryChunk(replayClient(notice.state), notice.alloc, notice.session_id, &ids, text) catch |err|
             debug_trace.logf("acp", "event=conversion_notice_dropped err={s}", .{@errorName(err)});
     }
 };
@@ -2005,6 +2038,16 @@ fn replayHistoryIfIdle(session: *server.ActiveSessionState, alloc: Allocator, so
     return true;
 }
 
+/// The replay client for `member`: its writer and what it takes.
+fn replayClient(member: *const server.Member) history_replay.ReplayClient {
+    return .{
+        .writer = member.writer,
+        .extensions = member.extensions,
+        .client_compaction = member.client_compaction,
+        .steer_input = member.sendsSteerInput(),
+    };
+}
+
 fn sendActiveHistoryUpdates(
     state: *server.Member,
     active: *server.ActiveSessionState,
@@ -2027,7 +2070,7 @@ fn sendActiveHistoryUpdates(
             /// A saved session's log keeps each compaction in its place
             /// among the turns, as a summary `appendNumbered` never sees.
             pub fn compaction(self: *@This(), number: usize) !void {
-                try sendCompactionHistory(self.state, self.alloc, self.session.session_id, number);
+                try sendCompactionHistory(replayClient(self.state), self.alloc, self.session.session_id, number);
             }
         };
         var visitor = Visitor{ .state = state, .session = active, .alloc = alloc, .sources = sources };
@@ -2035,41 +2078,6 @@ fn sendActiveHistoryUpdates(
     }
     for (active.session_rt.agent.history.items, 0..) |turn, index| {
         try sendHistoryTurnAsUpdates(state, active, alloc, sources, turn, index + 1);
-    }
-}
-
-/// Gives each replayed message of one turn its id, `turn-{n}-{k}`: the
-/// turn's number in the session log and the message's place in the turn's
-/// replay, so every load gives a saved message the same id. A turn the
-/// log gave no number gets fx's random ids, as a live message does. An id is
-/// valid until the next `take`.
-const ReplayIds = struct {
-    turn: ?u64,
-    next: usize = 0,
-    buffer: acp_types.ReplayMessageIdBuffer = undefined,
-    random: acp_types.MessageIdBuffer = undefined,
-
-    fn take(self: *ReplayIds) []const u8 {
-        defer self.next += 1;
-        if (self.turn) |turn| return acp_types.writeReplayMessageId(&self.buffer, turn, self.next);
-        return fx_messages.generateMessageId(&self.random);
-    }
-};
-
-test "a replayed message takes its turn and place as its id" {
-    var ids: ReplayIds = .{ .turn = 7 };
-    try std.testing.expectEqualStrings("turn-7-0", ids.take());
-    try std.testing.expectEqualStrings("turn-7-1", ids.take());
-
-    // A turn the log gave no number keeps fx's random ids, one per message.
-    var unnumbered: ReplayIds = .{ .turn = null };
-    var first: acp_types.MessageIdBuffer = undefined;
-    @memcpy(&first, unnumbered.take());
-    var second: acp_types.MessageIdBuffer = undefined;
-    @memcpy(&second, unnumbered.take());
-    try std.testing.expect(!std.mem.eql(u8, &first, &second));
-    for ([_]*const acp_types.MessageIdBuffer{ &first, &second }) |id| {
-        for (id) |c| try std.testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
     }
 }
 
@@ -2086,21 +2094,21 @@ fn sendHistoryTurnAsUpdates(
     switch (turn) {
         .assistant => |assistant| try sendUserHistoryTurn(state, alloc, session_id, &ids, assistant.user),
         .interrupted => |interrupted| try sendUserHistoryTurn(state, alloc, session_id, &ids, interrupted.user),
-        .compacted_summary => |summary| return sendCompactionHistory(state, alloc, session_id, summary.compaction_count),
+        .compacted_summary => |summary| return sendCompactionHistory(replayClient(state), alloc, session_id, summary.compaction_count),
     }
 
     switch (turn) {
         .assistant => |assistant| {
             try sendExecutionHistory(state, session, alloc, sources, &ids, assistant.execution);
-            try sendAgentHistoryChunk(state, alloc, session_id, &ids, assistant.assistant);
+            try sendAgentHistoryChunk(replayClient(state), alloc, session_id, &ids, assistant.assistant);
         },
         .interrupted => |i| {
             try sendExecutionHistory(state, session, alloc, sources, &ids, i.execution);
             if (i.assistant) |assistant| {
-                if (assistant.len > 0) try sendAgentHistoryChunk(state, alloc, session_id, &ids, assistant);
+                if (assistant.len > 0) try sendAgentHistoryChunk(replayClient(state), alloc, session_id, &ids, assistant);
             }
             try sendAgentHistoryChunk(
-                state,
+                replayClient(state),
                 alloc,
                 session_id,
                 &ids,
@@ -2121,7 +2129,7 @@ fn sendUserHistoryTurn(
     // A turn the terminal app sent to resume an interrupted request replays
     // as the line it showed, not as fx's note to the model.
     if (std.mem.eql(u8, user.text, session_runtime.resumed_request_prompt)) {
-        return sendAgentHistoryChunk(state, alloc, session_id, ids, session_runtime.resumed_request_notice.body);
+        return sendAgentHistoryChunk(replayClient(state), alloc, session_id, ids, session_runtime.resumed_request_notice.body);
     }
     // A turn a subagent's report or message started is not the user's
     // words, so it never replays as theirs; the agent's reply still does.
@@ -2131,7 +2139,7 @@ fn sendUserHistoryTurn(
     }
     const stable_message_id = ids.take();
     if (user.text.len > 0) {
-        try sendUserHistoryChunk(state, alloc, session_id, stable_message_id, user.text);
+        try sendUserHistoryChunk(replayClient(state), alloc, session_id, stable_message_id, user.text);
     }
     for (user.images) |attachment| {
         var snapshot = image_attachments.loadVerifiedSnapshot(alloc, attachment, .{}) catch |err| {
@@ -2147,45 +2155,12 @@ fn sendUserHistoryTurn(
                 "Image #{d} unavailable",
                 .{attachment.id},
             );
-            try sendUserHistoryChunk(state, alloc, session_id, stable_message_id, notice);
+            try sendUserHistoryChunk(replayClient(state), alloc, session_id, stable_message_id, notice);
             continue;
         };
         defer snapshot.deinit(alloc);
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try out.writer.writeAll("{\"sessionId\":");
-        try writeJsonStr(session_id, &out.writer);
-        try out.writer.writeAll(",\"update\":");
-        try acp_types.writeUserImageChunk(
-            &out.writer,
-            stable_message_id,
-            snapshot.media_type,
-            snapshot.bytes,
-        );
-        try out.writer.writeAll("}");
-        try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+        try sendUserImageChunk(replayClient(state), alloc, session_id, stable_message_id, snapshot.media_type, snapshot.bytes);
     }
-}
-
-fn sendUserHistoryChunk(
-    state: *server.Member,
-    alloc: Allocator,
-    session_id: []const u8,
-    message_id: []const u8,
-    text: []const u8,
-) !void {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeUserMessageChunk(
-        &out.writer,
-        message_id,
-        text,
-    );
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
 fn sendExecutionHistory(
@@ -2206,7 +2181,7 @@ fn sendExecutionHistory(
         defer session.tool_identities_mutex.unlock(io_mod.getIo());
         break :frames try planExecutionReplay(
             arena_state.allocator(),
-            tool_call_presentation.activeToolRegistry(state),
+            member_tools.activeToolRegistry(state),
             sessionHost(state, session),
             &session.tool_identities,
             .{
@@ -2217,51 +2192,8 @@ fn sendExecutionHistory(
             execution,
         );
     };
-    for (frames) |frame| {
-        switch (frame) {
-            .assistant_text => |text| try sendAgentHistoryChunk(state, alloc, session_id, ids, text),
-            .steering_text => |text| {
-                // A subagent's report a boundary took is not the user's
-                // message, so it isn't replayed as one.
-                if (agent_frame.isFrame(text)) {
-                    debug_trace.logf("acp", "event=history_steering_skipped reason=subagent_frame bytes={d}", .{text.len});
-                    continue;
-                }
-                // fx's resume notice is not the user's words: it replays as
-                // the notice the terminal app shows.
-                if (std.mem.eql(u8, text, turn_continuation.resume_notice)) {
-                    try sendAgentHistoryChunk(state, alloc, session_id, ids, session_runtime.resumed_request_notice.body);
-                    continue;
-                }
-                // Nor is fx's own prompt to a stalled turn.
-                if (recovery_prompt.fromSaved(text) != null) {
-                    debug_trace.logf("acp", "event=history_steering_skipped reason=recovery_prompt bytes={d}", .{text.len});
-                    continue;
-                }
-                try sendSteeringHistoryChunk(state, alloc, session_id, ids, text);
-            },
-            .tool_call => |call| try sendHistoryToolCall(state, alloc, session_id, call),
-        }
-    }
+    try sendReplayFrames(replayClient(state), alloc, session_id, ids, frames);
 }
-
-const ReplayToolCall = struct {
-    id: []const u8,
-    name: []const u8,
-    title: []const u8,
-    meta: acp_types.ToolCallMeta,
-    kind: acp_types.ToolCallKind,
-    status: acp_types.ToolCallStatus,
-    raw_input: ?std.json.Value,
-    content_text: ?[]const u8,
-};
-
-const ReplayFrame = union(enum) {
-    assistant_text: []const u8,
-    /// A steering message the turn absorbed, replayed where it was inserted.
-    steering_text: []const u8,
-    tool_call: ReplayToolCall,
-};
 
 fn replayStatus(result: ?types.PersistedToolResult) acp_types.ToolCallStatus {
     const r = result orelse return .pending;
@@ -2433,83 +2365,6 @@ fn appendSteeringReplay(
     return index;
 }
 
-fn sendHistoryToolCall(
-    state: *server.Member,
-    alloc: Allocator,
-    session_id: []const u8,
-    call: ReplayToolCall,
-) !void {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    const meta: ?acp_types.ToolCallMeta = if (state.extensions.contains(.tool_call)) call.meta else null;
-    try fx_messages.writeToolCall(&out.writer, call.id, call.name, call.title, call.kind, .pending, call.raw_input, meta);
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
-    if (call.status == .pending) return;
-    out.clearRetainingCapacity();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeToolCallUpdate(&out.writer, call.id, call.status, call.content_text);
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
-}
-
-/// Replays absorbed steering. The original request ID is not persisted, so the
-/// frame carries a null `requestId`.
-fn sendSteeringHistoryChunk(state: *server.Member, alloc: Allocator, session_id: []const u8, ids: *ReplayIds, text: []const u8) !void {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeSteeringUserMessageChunk(
-        &out.writer,
-        ids.take(),
-        text,
-        null,
-        null,
-        state.sendsSteerInput(),
-        null,
-    );
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
-}
-
-/// A saved compaction, replayed in its place as one `completed` update with
-/// the id it had live, for a client that lists ACP's `session.compaction`
-/// (`src/protocol/spec/sh-fx.md` "Turn events").
-fn sendCompactionHistory(state: *server.Member, alloc: Allocator, session_id: []const u8, number: usize) !void {
-    if (!state.client_compaction) return;
-    var id: [32]u8 = undefined;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeCompactionUpdate(&out.writer, try acp_types.writeCompactionId(&id, number), .completed, null);
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
-}
-
-fn sendAgentHistoryChunk(state: *server.Member, alloc: Allocator, session_id: []const u8, ids: *ReplayIds, text: []const u8) !void {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeAgentMessageChunk(
-        &out.writer,
-        ids.take(),
-        text,
-    );
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
-}
-
 fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -2524,7 +2379,11 @@ fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 
 
 /// Reports pending accepted prompts on load/resume through `agent_message_chunk`
 /// (same channel as `interruptedTurnNotice` and `ConversionNotice`), then marks
-/// them withdrawn so they are never sent to the model or re-reported.
+/// them withdrawn so they are never sent to the model or re-reported. When the
+/// notice cannot be made or sent, or is dropped because the client is gone
+/// (`sendAgentHistoryChunkChecked`), the client never saw it, so they stay pending
+/// and the next load reports them (`tests/tla/session/AcceptedInput.tla`
+/// NoSilentDrop, a2_withdraw_unshown).
 fn notifyPendingAcceptedInputs(
     member: *server.Member,
     active: *server.ActiveSessionState,
@@ -2544,7 +2403,7 @@ fn notifyPendingAcceptedInputs(
             debug_trace.logf("session", "event=pending_accepted_inputs_read_failed surface=acp err={s}", .{@errorName(err)});
             const notice = try session_adapter.formatPendingRestoreFailedNotice(alloc, err);
             defer alloc.free(notice);
-            sendAgentHistoryChunk(member, alloc, session_id, &ids, notice) catch |send_err| {
+            sendAgentHistoryChunk(replayClient(member), alloc, session_id, &ids, notice) catch |send_err| {
                 debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(send_err)});
             };
             return;
@@ -2553,20 +2412,26 @@ fn notifyPendingAcceptedInputs(
     defer pending.deinit(alloc);
     if (pending.ids.len == 0 and pending.unreadable_ids.len == 0) return;
 
+    var notice_sent = false;
     if (pending.ids.len > 0) {
         if (formatPendingInputsNotice(alloc, pending.texts)) |notice| {
             defer alloc.free(notice);
-            sendAgentHistoryChunk(member, alloc, session_id, &ids, notice) catch |err| {
+            if (sendAgentHistoryChunkChecked(replayClient(member), alloc, session_id, &ids, notice)) {
+                notice_sent = true;
+            } else |err| {
                 debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
-            };
+            }
         } else |err| {
             debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+        }
+        if (!notice_sent) {
+            debug_trace.logf("session", "event=pending_inputs_kept surface=acp count={d} reason=notice_not_sent", .{pending.ids.len});
         }
     }
 
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    if (pending.ids.len > 0) {
+    if (notice_sent) {
         v2.recordInputsWithdrawn(pending.ids) catch |err| {
             debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ pending.ids.len, @errorName(err) });
         };
@@ -2615,14 +2480,7 @@ fn sessionInfoUpdate(alloc: Allocator, active: *server.ActiveSessionState, owns_
     const updated_at = (try formatIso8601(alloc, std.math.clamp(updated_at_ms, 0, local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
     defer alloc.free(updated_at);
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(active.session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeSessionInfoUpdate(&out.writer, metadata.title, updated_at);
-    try out.writer.writeAll("}");
-    return try out.toOwnedSlice();
+    return try sessionInfoParams(alloc, active.session_id, metadata.title, updated_at);
 }
 
 /// Sends `active`'s title and time to the connection that loads it, `state`,
@@ -2664,14 +2522,7 @@ fn sessionUsageUpdate(
     };
     const context_window = capabilities.context_window orelse return null;
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(active.session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeUsageUpdate(&out.writer, used, context_window);
-    try out.writer.writeAll("}");
-    return try out.toOwnedSlice();
+    return try usageUpdateParams(alloc, active.session_id, used, context_window);
 }
 
 /// The turn's usage update, to every audience member. The turn passes its own
@@ -2693,111 +2544,12 @@ pub fn sendTurnSessionUsageUpdate(
 
 /// Writes one `session/update` with `json` to every audience member, the owner first.
 fn sendToAudience(active: *server.ActiveSessionState, alloc: Allocator, json: []const u8) !void {
-    var audience = server.lockAudience(active);
-    defer audience.unlock();
+    const audience = server.sessionSink(active).hold();
+    defer audience.release();
     try audience.deliver(alloc, "session/update", .none, json, null);
 }
 
 const formatIso8601 = fx_messages.formatIso8601;
-
-pub fn writeModelConfigOption(
-    w: *std.Io.Writer,
-    current: []const u8,
-    catalog: ?[]const model_catalog.ModelCatalogEntry,
-) !void {
-    try w.writeAll("{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current, w);
-    try w.writeAll(",\"options\":[");
-    const entries = catalog orelse &.{};
-    var wrote_current = false;
-    for (entries, 0..) |entry, i| {
-        const id = entry.id;
-        if (i > 0) try w.writeAll(",");
-        try w.writeAll("{\"value\":");
-        try writeJsonStr(id, w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(id, w);
-        try w.writeAll("}");
-        if (std.mem.eql(u8, id, current)) wrote_current = true;
-    }
-    if (!wrote_current) {
-        if (entries.len > 0) try w.writeAll(",");
-        try w.writeAll("{\"value\":");
-        try writeJsonStr(current, w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(current, w);
-        try w.writeAll("}");
-    }
-    try w.writeAll("]}");
-}
-
-pub fn writeProviderConfigOption(
-    w: *std.Io.Writer,
-    current: model_provider.ProviderId,
-    definitions: []const @import("../core/config/configured_provider.zig").Definition,
-) !void {
-    try w.writeAll("{\"id\":\"provider\",\"name\":\"Provider\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current.label(), w);
-    try w.writeAll(",\"options\":[{\"value\":\"gateway\",\"name\":\"Vercel AI Gateway\"},{\"value\":\"codex\",\"name\":\"Codex subscription\"}");
-    if (comptime !host_target.is_wasm) {
-        try w.writeAll(",{\"value\":\"grok\",\"name\":\"Grok subscription\"}");
-        for (definitions) |definition| {
-            try w.writeAll(",{\"value\":");
-            try writeJsonStr(definition.id, w);
-            try w.writeAll(",\"name\":");
-            try writeJsonStr(definition.id, w);
-            try w.writeAll("}");
-        }
-    }
-    try w.writeAll("]}");
-}
-
-/// `permission_mode_key` adds `sh.fx/permissionMode` to each value, for a
-/// client that lists it.
-pub fn writeModeConfigOption(
-    w: *std.Io.Writer,
-    registry: mode_registry.Registry,
-    current: []const u8,
-    permission_mode_key: bool,
-) !void {
-    try w.writeAll("{\"id\":\"mode\",\"name\":\"Session Mode\",\"description\":\"Controls how the agent requests permission\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current, w);
-    try w.writeAll(",\"options\":[");
-    for (registry.modes, 0..) |mode, i| {
-        if (i > 0) try w.writeAll(",");
-        try w.writeAll("{\"value\":");
-        try writeJsonStr(mode.id, w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(mode.name, w);
-        try w.writeAll(",\"description\":");
-        try writeJsonStr(mode.description, w);
-        if (permission_mode_key) {
-            // ACP leaves extra value fields to `_meta`. The key keeps the
-            // original names, including `yolo` for full access, which
-            // settings no longer save.
-            try w.writeAll(",\"_meta\":{\"sh.fx/permissionMode\":");
-            try writeJsonStr(@tagName(mode.permission_mode), w);
-            try w.writeAll("}");
-        }
-        try w.writeAll("}");
-    }
-    try w.writeAll("]}");
-}
-
-fn writeModesArray(w: *std.Io.Writer, registry: mode_registry.Registry) !void {
-    try w.writeAll("[");
-    for (registry.modes, 0..) |mode, i| {
-        if (i > 0) try w.writeAll(",");
-        try w.writeAll("{\"id\":");
-        try writeJsonStr(mode.id, w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(mode.name, w);
-        try w.writeAll(",\"description\":");
-        try writeJsonStr(mode.description, w);
-        try w.writeAll("}");
-    }
-    try w.writeAll("]");
-}
 
 pub const EffortConfigState = struct {
     efforts: model_capabilities.ReasoningEffortOptions,
@@ -2831,28 +2583,6 @@ pub fn fastConfigState(state: *server.ServerState, active: *const server.ActiveS
     return active.fast_mode;
 }
 
-pub fn writeFastConfigOption(w: *std.Io.Writer, current: bool) !void {
-    try w.writeAll("{\"id\":\"fast\",\"name\":\"Fast Mode\",\"description\":\"Uses the model's fast lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(if (current) "true" else "false", w);
-    try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
-}
-
-test "writeFastConfigOption produces an off/on select with the current value" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeFastConfigOption(&out.writer, true);
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
-    defer parsed.deinit();
-    const option = parsed.value.object;
-    try std.testing.expectEqualStrings("fast", option.get("id").?.string);
-    try std.testing.expectEqualStrings("true", option.get("currentValue").?.string);
-    const choices = option.get("options").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), choices.len);
-    try std.testing.expectEqualStrings("false", choices[0].object.get("value").?.string);
-    try std.testing.expectEqualStrings("true", choices[1].object.get("value").?.string);
-}
-
 /// Active-session ultrafast selector state. The option is exposed only where
 /// `model_capabilities.ultrafastSupported` allows Ultrafast.
 /// Call with `catalog_mutex` held.
@@ -2866,68 +2596,12 @@ pub fn ultrafastConfigState(state: *server.ServerState, active: *const server.Ac
     return active.ultrafast_mode;
 }
 
-pub fn writeUltrafastConfigOption(w: *std.Io.Writer, current: bool) !void {
-    try w.writeAll("{\"id\":\"ultrafast\",\"name\":\"Ultrafast Mode\",\"description\":\"Uses the model's ultrafast Gateway lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(if (current) "true" else "false", w);
-    try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
-}
-
 pub fn effortSupportedBy(efforts: model_capabilities.ReasoningEffortOptions, effort: types.ReasoningEffort) bool {
     if (effort == .auto) return true;
     for (efforts.slice()) |option| {
         if (option.eql(effort)) return true;
     }
     return false;
-}
-
-pub fn writeEffortConfigOption(
-    w: *std.Io.Writer,
-    efforts: model_capabilities.ReasoningEffortOptions,
-    current: types.ReasoningEffort,
-) !void {
-    try w.writeAll("{\"id\":\"effort\",\"name\":\"Reasoning Effort\",\"description\":\"Controls how much the model thinks before responding\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current.label(), w);
-    try w.writeAll(",\"options\":[{\"value\":\"auto\",\"name\":\"default\"}");
-    var current_listed = current == .auto;
-    for (efforts.slice()) |effort| {
-        if (effort.eql(current)) current_listed = true;
-        try w.writeAll(",{\"value\":");
-        try writeJsonStr(effort.label(), w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(effort.displayLabel(), w);
-        try w.writeAll("}");
-    }
-    // A persisted effort the active model does not advertise still renders, so
-    // the select never shows a value outside its own option list.
-    if (!current_listed) {
-        try w.writeAll(",{\"value\":");
-        try writeJsonStr(current.label(), w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(current.displayLabel(), w);
-        try w.writeAll("}");
-    }
-    try w.writeAll("]}");
-}
-
-test "writeEffortConfigOption produces thought_level select with auto first" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    const efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
-        types.ReasoningEffort.literal("low"),
-        types.ReasoningEffort.literal("high"),
-    });
-    try writeEffortConfigOption(&out.writer, efforts, .literal("high"));
-    const items = out.writer.buffered();
-    try std.testing.expect(std.mem.find(u8, items, "\"id\":\"effort\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "\"category\":\"thought_level\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"high\"") != null);
-    const auto_index = std.mem.find(u8, items, "\"value\":\"auto\"").?;
-    const low_index = std.mem.find(u8, items, "\"value\":\"low\"").?;
-    try std.testing.expect(auto_index < low_index);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, items, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("select", parsed.value.object.get("type").?.string);
 }
 
 test "effortSupportedBy accepts auto and advertised names only" {
@@ -2938,21 +2612,6 @@ test "effortSupportedBy accepts auto and advertised names only" {
     try std.testing.expect(effortSupportedBy(efforts, .auto));
     try std.testing.expect(effortSupportedBy(efforts, .literal("high")));
     try std.testing.expect(!effortSupportedBy(efforts, .literal("max")));
-}
-
-test "writeEffortConfigOption appends an unadvertised current effort" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    const efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
-        types.ReasoningEffort.literal("low"),
-    });
-    try writeEffortConfigOption(&out.writer, efforts, .literal("max"));
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
-    defer parsed.deinit();
-    const options = parsed.value.object.get("options").?.array;
-    try std.testing.expectEqual(@as(usize, 3), options.items.len);
-    try std.testing.expectEqualStrings("max", options.items[2].object.get("value").?.string);
 }
 
 test "formatIso8601 produces valid format" {
@@ -2983,78 +2642,6 @@ test "formatIso8601 has no value outside 1970 to 9999 and keeps 9999-12-31" {
 
 // ACP clients take the first option with category `model` as the model
 // picker (`tests/tla/acp/AcpConfigCategories.tla` ModelPickerFirst).
-test "only the model option uses the model config category" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("[");
-    try writeProviderConfigOption(&out.writer, .gateway, &.{});
-    try out.writer.writeAll(",");
-    try writeModelConfigOption(&out.writer, "example/model", null);
-    try out.writer.writeAll(",");
-    try writeFastConfigOption(&out.writer, true);
-    try out.writer.writeAll(",");
-    try writeUltrafastConfigOption(&out.writer, false);
-    try out.writer.writeAll("]");
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
-    defer parsed.deinit();
-    const expected = [_]struct { id: []const u8, category: []const u8 }{
-        .{ .id = "provider", .category = "model_config" },
-        .{ .id = "model", .category = "model" },
-        .{ .id = "fast", .category = "model_config" },
-        .{ .id = "ultrafast", .category = "model_config" },
-    };
-    try std.testing.expectEqual(expected.len, parsed.value.array.items.len);
-    for (expected, parsed.value.array.items) |want, item| {
-        try std.testing.expectEqualStrings(want.id, item.object.get("id").?.string);
-        try std.testing.expectEqualStrings(want.category, item.object.get("category").?.string);
-    }
-}
-
-test "writeModelConfigOption produces valid json with single model fallback" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeModelConfigOption(&out.writer, "gpt-4", null);
-    const items = out.writer.buffered();
-    try std.testing.expect(std.mem.find(u8, items, "\"id\":\"model\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"gpt-4\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "\"value\":\"gpt-4\"") != null);
-}
-
-test "writeModelConfigOption includes all cached model ids" {
-    const alloc = std.testing.allocator;
-    const entries = [_]model_catalog.ModelCatalogEntry{
-        .{ .id = @constCast("anthropic/claude-opus-4.6"), .model_type = @constCast("language") },
-        .{ .id = @constCast("openai/gpt-4o"), .model_type = @constCast("language") },
-        .{ .id = @constCast("xai/grok-3"), .model_type = @constCast("language") },
-    };
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeModelConfigOption(&out.writer, "openai/gpt-4o", &entries);
-    const items = out.writer.buffered();
-    try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"openai/gpt-4o\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "anthropic/claude-opus-4.6") != null);
-    try std.testing.expect(std.mem.find(u8, items, "openai/gpt-4o") != null);
-    try std.testing.expect(std.mem.find(u8, items, "xai/grok-3") != null);
-}
-
-test "writeModelConfigOption appends current model when not in cached list" {
-    const alloc = std.testing.allocator;
-    const entries = [_]model_catalog.ModelCatalogEntry{
-        .{ .id = @constCast("anthropic/claude-opus-4.6"), .model_type = @constCast("language") },
-    };
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeModelConfigOption(&out.writer, "custom/my-model", &entries);
-    const items = out.writer.buffered();
-    try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"custom/my-model\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "anthropic/claude-opus-4.6") != null);
-    try std.testing.expect(std.mem.find(u8, items, "custom/my-model") != null);
-}
-
 test "writeModeConfigOption produces valid json with all modes" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -3569,7 +3156,7 @@ test "execution replay plan interleaves assistant text and orphan results" {
 /// A session to replay history for in tests that open none.
 fn testReplaySession(state: *server.ServerState, session: *server.ActiveSessionState, session_id: []const u8) void {
     session.* = undefined;
-    session.client_writer = transport.Writer.initCallback(session, server.forwardToMain);
+    session.client_writer = frame_writer.Writer.initCallback(session, server.forwardToMain);
     session.waiting_prompts = .{};
     server.attachOpenerForTest(session, state) catch unreachable;
     session.session_id = @constCast(session_id);
@@ -4258,6 +3845,265 @@ test "ACP new and loaded sessions provide a writable subagent host" {
     try std.testing.expect(std.mem.find(u8, captured, "\"id\":2") != null);
 }
 
+/// Parks the first of two callers that stop one subagent host at once. A caller that the red code lets
+/// stop a host already stopped stays parked, as its stop would use freed memory, so the gate outlives the test.
+var two_stoppers_gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{};
+
+// The last holder's end stops a session's subagent host while a client that joined after its look closes
+// the session, which stops the same host. Only one caller may stop it: the other must find no host.
+test "two callers that stop one session's subagent host at once stop it only once" {
+    const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    defer state.deinit();
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&state, arena, &new_msg);
+    const session = server.firstSession(&state).?;
+    try std.testing.expect(session.subagent_host != null);
+
+    var takes = std.atomic.Value(usize).init(0);
+    prompt_test_controls.subagent_host_takes = &takes;
+    defer prompt_test_controls.subagent_host_takes = null;
+    prompt_test_controls.subagent_host_gate = &two_stoppers_gate;
+    defer prompt_test_controls.subagent_host_gate = null;
+    const Stopper = struct {
+        fn run(stopped: *server.ActiveSessionState) void {
+            server.disableSubagentHost(stopped);
+        }
+    };
+    // The first caller has the host in hand and parks before it stops it.
+    const first = try std.Thread.spawn(.{}, Stopper.run, .{session});
+    two_stoppers_gate.awaitReached();
+    // The second caller comes while the first is inside.
+    server.disableSubagentHost(session);
+    if (takes.load(.seq_cst) != 1) {
+        // Both callers had the host in hand. The parked one would stop freed memory, so it stays parked.
+        first.detach();
+        return error.TestUnexpectedResult;
+    }
+    two_stoppers_gate.release();
+    first.join();
+    try std.testing.expect(session.subagent_host == null);
+    server.closeSession(&state, session);
+}
+
+/// Parks a session/close that has the session's subagent host in hand. A close that the red code lets
+/// hold a host another caller then stops stays parked, as its use would read freed memory, so the gate
+/// outlives the test.
+var close_in_hand_gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{};
+
+// A client's session/close stops the session's subagent tree while another caller, such as the last
+// holder's end after its look, stops the same host. The close must take the host from the session in the
+// same hold that stops it, so it never holds a host that the other caller frees.
+test "a session/close that stops the subagent host while another caller stops it never holds a host the other took" {
+    const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    defer state.deinit();
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&state, arena, &new_msg);
+    const session = server.firstSession(&state).?;
+    try std.testing.expect(session.subagent_host != null);
+
+    var taken_in_hand = std.atomic.Value(usize).init(0);
+    prompt_test_controls.subagent_host_taken_in_hand = &taken_in_hand;
+    defer prompt_test_controls.subagent_host_taken_in_hand = null;
+    prompt_test_controls.subagent_host_in_hand_gate = &close_in_hand_gate;
+    defer prompt_test_controls.subagent_host_in_hand_gate = null;
+    defer prompt_test_controls.subagent_host_in_hand.store(0, .seq_cst);
+    const Closer = struct {
+        fn run(closed: *server.ActiveSessionState) void {
+            server.stopSubagentsForSwitch(closed);
+            // A close that stops the host in one hold parks nowhere: it marks the gate as it ends.
+            close_in_hand_gate.mark();
+        }
+    };
+    // The close runs until it holds the host outside the lock, or to its end.
+    const closer = try std.Thread.spawn(.{}, Closer.run, .{session});
+    close_in_hand_gate.awaitReached();
+    // The other caller stops the host now.
+    server.disableSubagentHost(session);
+    if (taken_in_hand.load(.seq_cst) != 0) {
+        // The close holds the host the other caller just freed. Its use would read freed memory, so it
+        // stays parked.
+        closer.detach();
+        return error.TestUnexpectedResult;
+    }
+    close_in_hand_gate.release();
+    closer.join();
+    try std.testing.expect(session.subagent_host == null);
+    server.closeSession(&state, session);
+}
+
+// fx acp's end frees a session's subagent host only in the session's close, after the close began, so no
+// client that joins after the end looked at the session, and no turn it starts, holds a freed host.
+test "fx acp's end stops a session's subagent host only after the session's close began" {
+    const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    var state_open = true;
+    defer if (state_open) state.deinit();
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&state, arena, &new_msg);
+    try std.testing.expect(server.firstSession(&state).?.subagent_host != null);
+
+    var open_stops = std.atomic.Value(usize).init(0);
+    var takes = std.atomic.Value(usize).init(0);
+    prompt_test_controls.subagent_host_open_stops = &open_stops;
+    defer prompt_test_controls.subagent_host_open_stops = null;
+    prompt_test_controls.subagent_host_takes = &takes;
+    defer prompt_test_controls.subagent_host_takes = null;
+    state_open = false;
+    state.deinit();
+    try std.testing.expectEqual(@as(usize, 1), takes.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), open_stops.load(.seq_cst));
+}
+
+/// Parks the joiner's reload that holds the host. A reload that the red code lets hold a host the close
+/// then stops stays parked, as its use would read freed memory, so the gate outlives the test.
+var reload_in_hand_gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{};
+var close_decided_gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{};
+
+// The last holder of an empty session decides to close it. A client that joins after that decision and
+// before the close takes the session out of the table, and then loads it again, must never hold the
+// subagent host that the close stops.
+test "a client that joins after the last holder decided to close never holds the subagent host that the close stops" {
+    if (comptime !server.follow_supported) return error.SkipZigTest;
+    const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var owner_capture = try tmp.dir.createFile(io_mod.getIo(), "owner.jsonl", .{ .read = true });
+    defer owner_capture.close(io_mod.getIo());
+    var joiner_capture = try tmp.dir.createFile(io_mod.getIo(), "joiner.jsonl", .{ .read = true });
+    defer joiner_capture.close(io_mod.getIo());
+    var owner = try initAcpSessionTestState(&test_host, arena, workspace_path, owner_capture);
+    owner.connection_id = 1;
+    defer owner.deinit();
+    owner.host.store = try session_adapter.Store.open(owner.host.alloc, home_path);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&owner, arena, &new_msg);
+    const session = server.firstSession(&owner).?;
+    try std.testing.expect(session.subagent_host != null);
+    const load_params = try arena.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ session.session_id, workspace_path });
+    var joiner = try initAcpSessionTestState(&test_host, arena, workspace_path, joiner_capture);
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+
+    var taken_in_hand = std.atomic.Value(usize).init(0);
+    prompt_test_controls.subagent_host_taken_in_hand = &taken_in_hand;
+    defer prompt_test_controls.subagent_host_taken_in_hand = null;
+    prompt_test_controls.subagent_host_in_hand_gate = &reload_in_hand_gate;
+    defer prompt_test_controls.subagent_host_in_hand_gate = null;
+    defer prompt_test_controls.subagent_host_in_hand.store(0, .seq_cst);
+    prompt_test_controls.close_decided_gate = &close_decided_gate;
+    defer prompt_test_controls.close_decided_gate = null;
+
+    // The owner's input ends: it is the last member, then the last holder, and it decides to close.
+    try std.testing.expect(!server.leaveMember(&owner, session, .left));
+    const Holder = struct {
+        fn run(holder: *server.ServerState, held: *server.ActiveSessionState) void {
+            server.releaseMembershipForSession(holder, held, .left);
+        }
+    };
+    const holder = try std.Thread.spawn(.{}, Holder.run, .{ &owner, session });
+    close_decided_gate.awaitReached();
+
+    // A client joins now, and loads the session again.
+    const Joiner = struct {
+        fn run(state: *server.ServerState, params: []const u8) void {
+            // Not the testing allocator: a reload that the red code parks for good keeps this memory.
+            var join_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer join_arena.deinit();
+            var join_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/load", .params_raw = params };
+            handleLoadSession(state, join_arena.allocator(), &join_msg) catch {};
+            var reload_msg = jsonrpc.Message{ .id = .{ .integer = 3 }, .method = "session/load", .params_raw = params };
+            handleLoadSession(state, join_arena.allocator(), &reload_msg) catch {};
+            // A reload that holds no host parks nowhere: it marks the gate as it ends.
+            reload_in_hand_gate.mark();
+        }
+    };
+    const loader = try std.Thread.spawn(.{}, Joiner.run, .{ &joiner, load_params });
+    reload_in_hand_gate.awaitReached();
+    // The close goes on, and stops the host.
+    close_decided_gate.release();
+    holder.join();
+    if (taken_in_hand.load(.seq_cst) != 0) {
+        // The reload holds the host the close just freed. Its use would read freed memory, so it stays parked.
+        loader.detach();
+        return error.TestUnexpectedResult;
+    }
+    reload_in_hand_gate.release();
+    loader.join();
+}
+
 test "a switch away from a session drops the reports its host queued and closes its host" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4697,7 +4543,7 @@ fn joinTestState(alloc: Allocator, proc: *server.Host, frames: *JoinFrames, root
     return .{
         .alloc = alloc,
         .host = proc,
-        .writer = transport.Writer.initCallback(frames, JoinFrames.write),
+        .writer = frame_writer.Writer.initCallback(frames, JoinFrames.write),
         .launch = .{ .root = try alloc.dupe(u8, root) },
     };
 }
@@ -4830,6 +4676,37 @@ test "a joiner's first clients list names both clients, comes before its load an
     try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "\"clients\":[{\"clientId\":\"c1\",\"main\":true},{\"clientId\":\"c2\",\"main\":false}]") != null);
 }
 
+test "a load of a session whose last client closed it gets -32002 with a load-again message and joins nothing" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+    // The owner, the last member, closes the session: its close is decided before it starts.
+    try std.testing.expect(!server.leaveMember(&owner, session, .closed));
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"cwd\":\"/elsewhere\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "\"code\":-32002") != null);
+    try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "Session is closing; load it again") != null);
+    try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "\"sessionId\":\"session_joined\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), joiner.memberships.items.len);
+    server.closeSession(&owner, session);
+}
+
 test "a resume joins a session another connection has open, with no replay" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
@@ -4938,7 +4815,7 @@ test "a follower connection that ends detaches from the session it followed" {
 }
 
 /// A connection whose writer the test chooses, for the tests that need more than a capture.
-fn joinTestStateOn(alloc: Allocator, proc: *server.Host, writer: transport.Writer, root: []const u8) !server.ServerState {
+fn joinTestStateOn(alloc: Allocator, proc: *server.Host, writer: frame_writer.Writer, root: []const u8) !server.ServerState {
     proc.cfg = acpSessionTestConfig();
     return .{
         .alloc = alloc,
@@ -5048,7 +4925,7 @@ test "a joiner's answer comes before an owner update sent right after the join" 
     try commitJoinTestTurn(alloc, session, "question one", "answer one");
 
     var send = SendOnAnswer{ .alloc = alloc, .frames = &joiner_frames, .session = session };
-    var joiner = try joinTestStateOn(alloc, &test_host, transport.Writer.initCallback(&send, SendOnAnswer.write), "/tmp/elsewhere");
+    var joiner = try joinTestStateOn(alloc, &test_host, frame_writer.Writer.initCallback(&send, SendOnAnswer.write), "/tmp/elsewhere");
     joiner.connection_id = 2;
     defer joiner.deinit();
     // Declared after the joiner, so the thread finishes before the joiner is freed.
@@ -5254,7 +5131,7 @@ test "the owner's load with a new system prompt during a turn is answered, and t
     state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
     var frames = JoinFrames{ .alloc = alloc };
     defer frames.deinit();
-    state.writer = transport.Writer.initCallback(&frames, JoinFrames.write);
+    state.writer = frame_writer.Writer.initCallback(&frames, JoinFrames.write);
 
     const created_params = try newParamsWithPrompt(alloc, "OLD_CLIENT_PROMPT");
     defer alloc.free(created_params);
@@ -5312,7 +5189,7 @@ test "a joined client's load with a new system prompt during the owner's turn is
     state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
     var owner_frames = JoinFrames{ .alloc = alloc };
     defer owner_frames.deinit();
-    state.writer = transport.Writer.initCallback(&owner_frames, JoinFrames.write);
+    state.writer = frame_writer.Writer.initCallback(&owner_frames, JoinFrames.write);
 
     const created_params = try newParamsWithPrompt(alloc, "OLD_CLIENT_PROMPT");
     defer alloc.free(created_params);
@@ -5368,7 +5245,7 @@ test "a changed client system prompt is saved with its session, and a restore re
     state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
     var frames = JoinFrames{ .alloc = alloc };
     defer frames.deinit();
-    state.writer = transport.Writer.initCallback(&frames, JoinFrames.write);
+    state.writer = frame_writer.Writer.initCallback(&frames, JoinFrames.write);
 
     const created_params = try newParamsWithPrompt(alloc, "OLD_CLIENT_PROMPT");
     defer alloc.free(created_params);
@@ -5532,7 +5409,321 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
     }
 }
 
-test "eb03: failed ACP restore notice still withdraws accepted inputs" {
+/// The `session/update` lines of `out` that a history replay sends, with the
+/// session id shown as `<sid>` and each random 32-digit message id as `<id>`.
+/// The caller frees the result.
+fn replayLinesForTest(alloc: Allocator, out: []const u8, sid: []const u8) ![]u8 {
+    const kinds = [_][]const u8{ "user_message_chunk", "agent_message_chunk", "tool_call", "tool_call_update", "compaction_update" };
+    var kept: std.ArrayList(u8) = .empty;
+    defer kept.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        for (kinds) |kind| {
+            var tag_buf: [64]u8 = undefined;
+            const tag = try std.mem.print(&tag_buf, "\"sessionUpdate\":\"{s}\"", .{kind});
+            if (std.mem.find(u8, line, "\"method\":\"session/update\"") != null and std.mem.find(u8, line, tag) != null) {
+                try kept.appendSlice(alloc, line);
+                try kept.append(alloc, '\n');
+                break;
+            }
+        }
+    }
+    const named = try std.mem.replaceOwned(u8, alloc, kept.items, sid, "<sid>");
+    defer alloc.free(named);
+    var hidden: std.ArrayList(u8) = .empty;
+    errdefer hidden.deinit(alloc);
+    var index: usize = 0;
+    while (index < named.len) {
+        var end = index;
+        while (end < named.len and std.ascii.isHex(named[end]) and !std.ascii.isUpper(named[end])) end += 1;
+        if (end - index == 32) {
+            try hidden.appendSlice(alloc, "<id>");
+        } else if (end > index) {
+            try hidden.appendSlice(alloc, named[index..end]);
+        } else {
+            try hidden.append(alloc, named[index]);
+            end = index + 1;
+        }
+        index = end;
+    }
+    return hidden.toOwnedSlice(alloc);
+}
+
+// Pins the bytes a `session/load` replays to a client that lists tool calls,
+// steering and compactions, and to a plain one: user text and an image, the
+// agent's text, a shell call with its command result, an MCP call with its
+// recorded server and title, absorbed steering, a compaction, and the notice
+// for an accepted prompt that was not delivered. The expected bytes are the
+// ones fx sent before the replay's senders moved to `src/protocol/libfx/`.
+test "a session/load replays every kind of saved item with the same bytes for each kind of client" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Client = struct { rich: bool, expected: []const u8 };
+    const clients = [_]Client{
+        .{ .rich = true, .expected =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"Build it and look at this."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==","mimeType":"image/png"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"Running the build."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_run","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"printf ok"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_run","status":"completed","content":[{"type":"content","content":{"type":"text","text":"exit_code=0\n<stdout>\nok\n</stdout>\n"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-2","content":{"type":"text","text":"The build passed."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-3","content":{"type":"text","text":"Also check the docs."},"_meta":{"sh.fx/steerInput":{"requestId":null}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_docs","name":"mcp_docs_search","title":"Search the docs","kind":"other","status":"pending","rawInput":{"query":"replay"},"_meta":{"sh.fx/toolCall":{"internal":false,"mcp":{"server":"docs","tool":"search"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_docs","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Found 3 pages."}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-4","content":{"type":"text","text":"Done."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"compaction_update","compactionId":"compaction-1","status":"completed"}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-2-0","content":{"type":"text","text":"Anything else?"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-2-1","content":{"type":"text","text":"No."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"1 prompt you sent before fx stopped was not delivered:\n\nPlease update the README too."}}}}
+        ++ "\n" },
+        .{ .rich = false, .expected =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"Build it and look at this."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==","mimeType":"image/png"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"Running the build."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_run","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"printf ok"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_run","status":"completed","content":[{"type":"content","content":{"type":"text","text":"exit_code=0\n<stdout>\nok\n</stdout>\n"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-2","content":{"type":"text","text":"The build passed."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-3","content":{"type":"text","text":"Also check the docs."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_docs","name":"mcp_docs_search","title":"Search the docs","kind":"other","status":"pending","rawInput":{"query":"replay"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_docs","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Found 3 pages."}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-4","content":{"type":"text","text":"Done."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-2-0","content":{"type":"text","text":"Anything else?"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-2-1","content":{"type":"text","text":"No."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"1 prompt you sent before fx stopped was not delivered:\n\nPlease update the README too."}}}}
+        ++ "\n" },
+    };
+    for (clients) |client| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home_path);
+        const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace_path);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-new.jsonl", .{ .read = true });
+        defer capture.close(io_mod.getIo());
+        var test_host = server.testHost(arena);
+        defer test_host.deinit();
+        var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+        defer state.deinit();
+        state.host.cfg.auth_mode = .host_managed;
+        state.credential_source = .host_managed;
+        state.host.cfg.allow_acp_mcp = false;
+        state.host.cfg.home_override = home_path;
+        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+        if (client.rich) {
+            state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .prompt_delivery });
+            state.client_compaction = true;
+        }
+
+        var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+        try handleNewSession(&state, arena, &new_msg);
+        const session = server.firstSession(&state).?;
+        const v2 = session.v2.?;
+        try session.tool_identities.remember(state.host.alloc, .{ .v2 = v2 }, "mcp_docs_search", .{
+            .server = try arena.dupe(u8, "docs"),
+            .tool = try arena.dupe(u8, "search"),
+            .title = try arena.dupe(u8, "Search the docs"),
+        });
+
+        const png = [_]u8{ 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&png, &digest, .{});
+        const digest_hex = std.fmt.bytesToHex(digest, .lower);
+        var images = [_]types.ImageAttachment{.{
+            .id = 1,
+            .path = try arena.dupe(u8, "shot.png"),
+            .media_type = try arena.dupe(u8, "image/png"),
+            .inline_data = try arena.dupe(u8, &png),
+            .snapshot_sha256 = try arena.dupe(u8, &digest_hex),
+        }};
+        var calls_one = [_]types.ToolCall{.{ .id = "call_run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"printf ok\"}" }};
+        var results_one = [_]types.PersistedToolResult{.{
+            .tool_call_id = try arena.dupe(u8, "call_run"),
+            .tool_name = try arena.dupe(u8, "shell"),
+            .status = .success,
+            .output = try arena.dupe(u8, "exit_code=0\n<stdout>\nok\n</stdout>\n"),
+            .output_bytes = 31,
+            .stored_output_bytes = 31,
+        }};
+        var calls_two = [_]types.ToolCall{.{ .id = "call_docs", .name = "mcp_docs_search", .arguments_json = "{\"query\":\"replay\"}" }};
+        var results_two = [_]types.PersistedToolResult{.{
+            .tool_call_id = try arena.dupe(u8, "call_docs"),
+            .tool_name = try arena.dupe(u8, "mcp_docs_search"),
+            .status = .success,
+            .output = try arena.dupe(u8, "Found 3 pages."),
+            .output_bytes = 14,
+            .stored_output_bytes = 14,
+        }};
+        var steps = [_]types.ToolExecutionStep{
+            .{ .assistant = try arena.dupe(u8, "Running the build."), .tool_calls = &calls_one, .tool_results = &results_one },
+            .{ .tool_calls = &calls_two, .tool_results = &results_two },
+        };
+        var steering = [_]types.PersistedSteering{.{
+            .text = try arena.dupe(u8, "Also check the docs."),
+            .assistant_prefix = try arena.dupe(u8, "The build passed."),
+            .after_tool_step_count = 1,
+        }};
+        var first_turn: types.HistoryTurn = .{ .assistant = .{
+            .user = .{ .text = try arena.dupe(u8, "Build it and look at this."), .images = &images },
+            .assistant = try arena.dupe(u8, "Done."),
+            .execution = .{ .tool_steps = &steps, .steering = &steering },
+        } };
+        try v2.prepareTurn(&first_turn);
+        try v2.commitTurn(first_turn, types.ConversationLanguage.default());
+        try v2.commitCompaction(.{ .summary = try arena.dupe(u8, "The build passed."), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+        try v2.commitTurn(.{ .assistant = .{
+            .user = .{ .text = try arena.dupe(u8, "Anything else?") },
+            .assistant = try arena.dupe(u8, "No."),
+        } }, types.ConversationLanguage.default());
+        _ = try v2.recordInputAccepted("Please update the README too.");
+        const sid = try arena.dupe(u8, session.session_id);
+        server.closeSession(&state, session);
+
+        var load_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-load.jsonl", .{ .read = true });
+        defer load_capture.close(io_mod.getIo());
+        state.writer = .{ .stdout = load_capture };
+        var load_msg = jsonrpc.Message{
+            .id = .{ .integer = 2 },
+            .method = "session/load",
+            .params_raw = try arena.print("{{\"sessionId\":\"{s}\",\"mcpServers\":[]}}", .{sid}),
+        };
+        try handleLoadSession(&state, arena, &load_msg);
+        try load_capture.sync(io_mod.getIo());
+        var read_back = try tmp.dir.openFile(io_mod.getIo(), "acp-load.jsonl", .{});
+        defer read_back.close(io_mod.getIo());
+        const out = try io_mod.readFileToEnd(alloc, &read_back, 256 * 1024);
+        defer alloc.free(out);
+        const replayed = try replayLinesForTest(alloc, out, sid);
+        defer alloc.free(replayed);
+        try std.testing.expectEqualStrings(client.expected, replayed);
+    }
+}
+
+/// `out` with `replacements` made and each ISO 8601 time shown as `<time>`.
+/// The caller frees the result.
+fn infoLinesForTest(alloc: Allocator, out: []const u8, replacements: []const [2][]const u8) ![]u8 {
+    var text = try alloc.dupe(u8, out);
+    errdefer alloc.free(text);
+    for (replacements) |pair| {
+        const next = try std.mem.replaceOwned(u8, alloc, text, pair[0], pair[1]);
+        alloc.free(text);
+        text = next;
+    }
+    var shown: std.ArrayList(u8) = .empty;
+    errdefer shown.deinit(alloc);
+    var index: usize = 0;
+    while (index < text.len) {
+        // A time such as 2026-12-02T10:04:44.123Z.
+        if (index + 20 <= text.len and std.ascii.isDigit(text[index]) and text[index + 4] == '-' and text[index + 10] == 'T') {
+            if (std.mem.findScalarPos(u8, text, index, 'Z')) |end| if (end - index <= 24) {
+                try shown.appendSlice(alloc, "<time>");
+                index = end + 1;
+                continue;
+            };
+        }
+        try shown.append(alloc, text[index]);
+        index += 1;
+    }
+    alloc.free(text);
+    return shown.toOwnedSlice(alloc);
+}
+
+// Pins the bytes a client gets for a new session's config options and modes,
+// and for a turn's session info and usage updates, for a client that lists
+// `sh.fx/permissionMode` and for a plain one. The expected bytes are the ones
+// fx sent before the writers moved to `src/protocol/libfx/session_info.zig`.
+test "a session's info, usage and config options reach each kind of client with the same bytes" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Client = struct { rich: bool, expected: []const u8 };
+    const clients = [_]Client{
+        .{ .rich = true, .expected =
+        \\{"jsonrpc":"2.0","id":1,"result":{"sessionId":"<sid>","configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes","_meta":{"sh.fx/permissionMode":"ask"}},{"value":"inspect","name":"Inspect","description":"Inspect a workspace","_meta":{"sh.fx/permissionMode":"ask"}}]},{"id":"effort","name":"Reasoning Effort","description":"Controls how much the model thinks before responding","category":"thought_level","type":"select","currentValue":"auto","options":[{"value":"auto","name":"default"},{"value":"low","name":"low"},{"value":"high","name":"high"}]},{"id":"fast","name":"Fast Mode","description":"Uses the model's fast lane","category":"model_config","type":"select","currentValue":"false","options":[{"value":"false","name":"off"},{"value":"true","name":"on"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"session_info_update","title":"Untitled session","updatedAt":"<time>"}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"usage_update","used":4096,"size":200000}}}
+        ++ "\n" },
+        .{ .rich = false, .expected =
+        \\{"jsonrpc":"2.0","id":1,"result":{"sessionId":"<sid>","configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]},{"id":"effort","name":"Reasoning Effort","description":"Controls how much the model thinks before responding","category":"thought_level","type":"select","currentValue":"auto","options":[{"value":"auto","name":"default"},{"value":"low","name":"low"},{"value":"high","name":"high"}]},{"id":"fast","name":"Fast Mode","description":"Uses the model's fast lane","category":"model_config","type":"select","currentValue":"false","options":[{"value":"false","name":"off"},{"value":"true","name":"on"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"session_info_update","title":"Untitled session","updatedAt":"<time>"}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"usage_update","used":4096,"size":200000}}}
+        ++ "\n" },
+    };
+    for (clients) |client| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home_path);
+        const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace_path);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-new.jsonl", .{ .read = true });
+        defer capture.close(io_mod.getIo());
+        var test_host = server.testHost(arena);
+        defer test_host.deinit();
+        var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+        defer state.deinit();
+        state.host.cfg.auth_mode = .host_managed;
+        state.credential_source = .host_managed;
+        state.host.cfg.allow_acp_mcp = false;
+        state.host.cfg.home_override = home_path;
+        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+        if (client.rich) state.extensions = sh_fx.Set.initMany(&.{.permission_mode});
+        // A model with a context window, two effort levels and a fast lane, so the usage
+        // update is sent and the effort and fast options are listed.
+        const StandIn = struct {
+            fn capabilities(_: []const u8) model_capabilities.Capabilities {
+                return .{
+                    .context_window = 200_000,
+                    .reasoning_efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
+                        types.ReasoningEffort.literal("low"),
+                        types.ReasoningEffort.literal("high"),
+                    }),
+                    .supports_fast_mode = true,
+                };
+            }
+        };
+        state.host.cfg.provider_set.gateway.fallback_model_capabilities_fn = StandIn.capabilities;
+
+        var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+        try handleNewSession(&state, arena, &new_msg);
+        const session = server.firstSession(&state).?;
+        session.context_used.store(4096, .release);
+        try sendTurnSessionInfoUpdate(session, alloc, true);
+        try sendTurnSessionUsageUpdate(session, session.model, session.provider, alloc);
+        try capture.sync(io_mod.getIo());
+
+        var read_back = try tmp.dir.openFile(io_mod.getIo(), "acp-new.jsonl", .{});
+        defer read_back.close(io_mod.getIo());
+        const out = try io_mod.readFileToEnd(alloc, &read_back, 256 * 1024);
+        defer alloc.free(out);
+        const shown = try infoLinesForTest(alloc, out, &.{
+            .{ session.session_id, "<sid>" },
+            .{ workspace_path, "<workspace>" },
+            .{ home_path, "<home>" },
+        });
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(client.expected, shown);
+    }
+}
+
+// X102. A load reports an accepted input that never reached a turn with a "not delivered" notice, and
+// then withdraws it. When that notice cannot be sent, the client never saw it, so the input stays
+// pending and the next load reports it (`tests/tla/session/AcceptedInput.tla` NoSilentDrop,
+// a2_withdraw_unshown).
+test "eb03: a failed ACP restore notice leaves the accepted input pending for the next load" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -5570,7 +5761,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         .user = .{ .text = @constCast("initial turn") },
         .assistant = @constCast("initial reply"),
     } }, types.ConversationLanguage.default());
-    _ = try v2.recordInputAccepted("withdraw despite acp notice error");
+    _ = try v2.recordInputAccepted("kept despite acp notice error");
     const sid = try arena.dupe(u8, server.firstSession(&state).?.session_id);
     server.closeSession(&state, server.firstSession(&state).?);
 
@@ -5580,7 +5771,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         }
     };
     var sink: u8 = 0;
-    state.writer = transport.Writer.initCallback(&sink, FailingWriter.write);
+    state.writer = frame_writer.Writer.initCallback(&sink, FailingWriter.write);
     const reopened = try session_adapter.Session.resumeSession(alloc, &state.host.store.?, .{ .id = sid }, workspace_path, .acp);
     var reopened_session: server.ActiveSessionState = .{
         .session_id = try alloc.dupe(u8, sid),
@@ -5610,11 +5801,13 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
     defer member.destroy();
 
     try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
-    var remaining = try reopened.pendingAcceptedInputs(alloc);
-    defer remaining.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+    {
+        var remaining = try reopened.pendingAcceptedInputs(alloc);
+        defer remaining.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), remaining.ids.len);
+    }
 
-    // Reloading on the same open handle sees the withdrawal at seq > opened_last_seq.
+    // The next load on the same open handle sends the notice, and then withdraws the input.
     var second_calls: usize = 0;
     const CountWriter = struct {
         fn write(raw: ?*anyopaque, _: []const u8) !void {
@@ -5622,9 +5815,20 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
             count.* += 1;
         }
     };
-    state.writer = transport.Writer.initCallback(&second_calls, CountWriter.write);
+    state.writer = frame_writer.Writer.initCallback(&second_calls, CountWriter.write);
     try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
-    try std.testing.expectEqual(@as(usize, 0), second_calls);
+    try std.testing.expect(second_calls > 0);
+    {
+        var remaining = try reopened.pendingAcceptedInputs(alloc);
+        defer remaining.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+    }
+
+    // A load after that sees the withdrawal at seq > opened_last_seq, and sends nothing.
+    var third_calls: usize = 0;
+    state.writer = frame_writer.Writer.initCallback(&third_calls, CountWriter.write);
+    try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
+    try std.testing.expectEqual(@as(usize, 0), third_calls);
 }
 
 test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mutex" {
@@ -5726,7 +5930,7 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
 
     var ctx = SyncWriter{ .mutex = &reopened_session.session_write_mutex };
     defer ctx.frames.deinit(alloc);
-    state.writer = transport.Writer.initCallback(&ctx, SyncWriter.write);
+    state.writer = frame_writer.Writer.initCallback(&ctx, SyncWriter.write);
 
     const holder = try std.Thread.spawn(.{}, SyncWriter.holdLock, .{&ctx});
     ctx.locked_ready.waitUncancelable(io_mod.getIo());

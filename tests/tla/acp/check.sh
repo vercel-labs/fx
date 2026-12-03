@@ -61,7 +61,7 @@
 # AcpSessionReaders: the two readers of one session, the owner's and a follower's:
 # a start claims the prompt slot and waits while a taken turn is joined, a reap
 # takes a finished turn out and joins it, and a close refuses new starts, unregisters,
-# waits for the uses, and frees. Its Today config shows
+# waits for the uses, waits for the running turn to end in its slot, and frees. Its Today config shows
 # fx today, where two starts can both see an empty slot. The design (Rules TRUE)
 # is not landed yet, and the model says so at its top.
 # AcpSharedInput: two clients on one session, the owner and a follower, and the
@@ -93,12 +93,30 @@
 # whoever started it, on a close, and on an input end unless the leaver or the
 # turn's sender kept (LastLeaveStopsUnkeptTurn): mutant-b-left-turn-runs is the
 # model before that rule, which let a turn that an earlier leaver left running go
-# on, and mutant-b-left-turn-runs-others shows that it breaks no other rule. An
-# input end where the leaver or the turn's sender kept leaves a turn of that
+# on, and mutant-b-left-turn-runs-others shows that it breaks no other rule. The
+# last close ends every queued prompt, those an earlier last leave left to run
+# included (LastCloseEndsQueuedWork): mutant-b-last-close-keeps-left-work
+# withdraws only the closer's own, and its -others config breaks no other rule.
+# The last member's input end keeps its queued prompts (LastInputEndKeepsQueue):
+# mutant-b-stale-follows is fx before the last leave looked at the members at that
+# moment, whose stale leaver withdrew them as a follower's and then closed at once.
+# mutant-b-wait-no-recheck is fx's last holder before it looked at the members
+# again after waiting for kept work: it closes on a client that joined during the
+# wait (StaysOpenWhileMember).
+# An input end where the leaver or the turn's sender kept leaves a turn of that
 # sender running (LastInputEndKeepsKeptTurn): mutant-b-last-stops-kept stops a
 # kept turn at the last input end, mutant-b-stop-kept-queued stops it there only
 # while its sender has a prompt queued, and each -others config shows that its
-# mutant breaks no other rule.
+# mutant breaks no other rule. A turn keeps by its own sender's keep, also when
+# it is a queued prompt of another client than the turn before it:
+# mutant-b-keep-carries-kept is fx before, where the record kept a kept turn's
+# keep for the next sender's turn (LastLeaveStopsUnkeptTurn; its -others config
+# also leaves out LastLeaverRule, the same rule for a last leaver that sent the
+# turn), and mutant-b-keep-carries-unkept carries an unkept turn's keep
+# (LastInputEndKeepsKeptTurn). mutant-b-stale-holders is fx before a holder
+# looked at the holder count and lowered it in one step: a last member that sees
+# the hold of a leaver that has not let go yet only lets go too, and nobody
+# closes the session (LastHolderCloses).
 #
 # AcpApprovals: approvals across the clients of one session. A turn's permission
 # question goes to every client that has the session open. The first valid answer
@@ -362,10 +380,23 @@ AcpSessionStaysOpen mutant-b-holder-keeps-open LastHolderCloses
 AcpSessionStaysOpen mutant-b-stale-close StaysOpenWhileMember
 AcpSessionStaysOpen mutant-b-left-turn-runs LastLeaveStopsUnkeptTurn
 AcpSessionStaysOpen mutant-b-left-turn-runs-others -
+AcpSessionStaysOpen mutant-b-last-close-keeps-left-work LastCloseEndsQueuedWork
+AcpSessionStaysOpen mutant-b-last-close-keeps-left-work-others -
+AcpSessionStaysOpen mutant-b-stale-follows LastInputEndKeepsQueue
+AcpSessionStaysOpen mutant-b-stale-follows-others -
+AcpSessionStaysOpen mutant-b-wait-no-recheck StaysOpenWhileMember
 AcpSessionStaysOpen mutant-b-last-stops-kept LastInputEndKeepsKeptTurn
 AcpSessionStaysOpen mutant-b-last-stops-kept-others -
 AcpSessionStaysOpen mutant-b-stop-kept-queued LastInputEndKeepsKeptTurn
 AcpSessionStaysOpen mutant-b-stop-kept-queued-others -
+AcpSessionStaysOpen mutant-b-keep-carries-kept LastLeaveStopsUnkeptTurn
+AcpSessionStaysOpen mutant-b-keep-carries-kept-others -
+AcpSessionStaysOpen mutant-b-keep-carries-unkept LastInputEndKeepsKeptTurn
+AcpSessionStaysOpen mutant-b-keep-carries-unkept-others -
+AcpSessionStaysOpen mutant-b-stale-holders LastHolderCloses
+AcpSessionStaysOpen mutant-b-join-while-closing NoJoinWhileClosing
+AcpSessionStaysOpen mutant-b-join-while-closing-keep LastKeepQueueRuns
+AcpSessionStaysOpen mutant-b-join-while-closing-others -
 AcpSessionStaysOpen simulate-ideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-nonideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-ideal-b simulate -simulate num=20000 -depth 20 -seed 1

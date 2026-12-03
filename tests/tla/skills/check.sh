@@ -1,5 +1,5 @@
 #!/bin/sh
-# Model-check the project skill walk (src/core/skills/skill_runtime.zig
+# Model-check the project skill walk (src/libfx/skills/skill_runtime.zig
 # appendWorkspaceRoots) with TLC and require each config's expected verdict.
 #
 # skill-walk.cfg is the design and must pass. skill-walk-today.cfg is fx

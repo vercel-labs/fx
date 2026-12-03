@@ -8,7 +8,7 @@ const types = @import("../../../shared/types.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session_codec.zig");
-const continuation = @import("../../../continuation/continuation.zig");
+const continuation = @import("../../../../libfx/continuation/continuation.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
 const result_store = @import("../../../session/result_store.zig");
 const debug_trace = @import("../../../shared/debug_trace.zig");
@@ -37,7 +37,7 @@ const runtime_tool_batch = @import("../tool_batch.zig");
 const runtime_tool_contracts = @import("../tool_contracts.zig");
 const runtime_tool_presentation = @import("../tool_presentation.zig");
 const runtime_telemetry = @import("../telemetry.zig");
-const recovery = @import("../../../recovery/recovery.zig");
+const recovery = @import("../../../../libfx/recovery/recovery.zig");
 const command_admission = @import("../../../permissions/command_admission.zig");
 const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
@@ -48,7 +48,7 @@ const auto_classifier_context = @import("../../../permissions/auto_classifier_co
 
 const test_support = @import("support.zig");
 const text_utils = @import("../../../shared/text_utils.zig");
-const compactor = @import("../../../compactor/compactor.zig");
+const compactor = @import("../../../../libfx/compactor/compactor.zig");
 
 const ChatMessage = types.ChatMessage;
 const PermissionGrant = types.PermissionGrant;
@@ -4079,7 +4079,7 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     defer alloc.free(skill_path);
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = skill_path,

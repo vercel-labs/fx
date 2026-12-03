@@ -44,6 +44,6 @@ The bridge is built. An item stays open until its own done criterion has evidenc
 
 ## E. Related work outside this design
 
-- [ ] **E1** Separate PR: a normal MCP call keeps its full result past 64 KiB, saved behind a handle instead of cut (`src/core/mcp/tool_result.zig:245-267`). Done when its own test passes. Note: on `main`, a saved session already keeps a big MCP result whole behind a handle (`tests/e2e/mcp-stdio.test.ts` "fx ask keeps a big MCP result whole behind a handle"); only `--no-save` cuts it. Re-scope before starting.
+- [ ] **E1** Separate PR: a normal MCP call keeps its full result past 64 KiB, saved behind a handle instead of cut (`src/libfx/mcp/tool_result.zig:245-267`). Done when its own test passes. Note: on `main`, a saved session already keeps a big MCP result whole behind a handle (`tests/e2e/mcp-stdio.test.ts` "fx ask keeps a big MCP result whole behind a handle"); only `--no-save` cuts it. Re-scope before starting.
 - [ ] **E2** The result size setting for `fx mcp call`, defaulting to the MCP client's own limit. Done when a config test covers the default and an override. Status: a constant, `mcp_call_capability.max_result_bytes`, 16 MiB.
 - [x] **E3** The agent's instructions say when to use `fx mcp call`: for big or filtered results, and normal MCP calls for small answers. Done when the instruction text lands with a test that it is present. Evidence: the `model_catalog.zig` test "render exposes sorted server summaries without tool metadata".
