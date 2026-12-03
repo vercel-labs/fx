@@ -1047,6 +1047,11 @@ pub fn Runtime(comptime App: type) type {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             }
             const render_requests = activeRenderRequests(app);
+            // A full-transcript, catalog or approval screen has the terminal: its
+            // frame draws no composer, so it must not count as one.
+            if (comptime @hasField(App, "terminal")) {
+                render_requests.composer_hidden = app.terminal.alternate_screen_owner != .none;
+            }
             var attempt = (try render_requests.beginAttempt()) orelse return;
             const snapshot = attempt.snapshot;
             var reason_buf: [128]u8 = undefined;

@@ -120,6 +120,9 @@ pub const RenderRequestState = struct {
     /// restore of undelivered prompts waits for this count to move before it
     /// withdraws them from the session log.
     committed_footer_frames: u64 = 0,
+    /// Whether an alternate-screen owner has the terminal, so the next frames
+    /// draw no composer and do not count in `committed_footer_frames`.
+    composer_hidden: bool = false,
 
     pub fn observeCompactionRevision(self: *RenderRequestState, revision: u64) void {
         if (self.observed_compaction_revision == revision) return;
@@ -321,7 +324,7 @@ pub const RenderRequestState = struct {
     ) void {
         std.debug.assert(self.attempt_active);
         const was_visible = self.animation_visible;
-        if (snapshot.reasons.contains(.footer) or snapshot.reasons.contains(.first_frame)) {
+        if (!self.composer_hidden and (snapshot.reasons.contains(.footer) or snapshot.reasons.contains(.first_frame))) {
             self.committed_footer_frames += 1;
         }
 

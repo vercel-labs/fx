@@ -735,10 +735,12 @@ ResumeSession ==
     /\ Reopen(FALSE)
 
 (* Step 2 of Design A2 restore: the person sees the restored prompts. The   *)
-(* TUI draws them in the composer, in a frame that it commits               *)
-(* (`src/core/app/app_session_runtime.zig` `finishWithdrawalAfterFrame`),   *)
-(* and fx acp sends its notice (`src/acp/sessions.zig`                      *)
-(* `notifyPendingAcceptedInputs`).                                          *)
+(* TUI draws them in the composer, in a frame that draws the composer and   *)
+(* commits (`finishWithdrawalAfterFrame` in                                 *)
+(* `src/core/app/app_session_runtime.zig`). A frame under a full-transcript,  *)
+(* catalog or approval screen hides the composer, so it does not count        *)
+(* (`composer_hidden` in `src/ui/render_request.zig`). fx acp sends its      *)
+(* notice (`src/acp/sessions.zig` `notifyPendingAcceptedInputs`).            *)
 ShowRestored ==
     /\ ~crashed
     /\ inSession
