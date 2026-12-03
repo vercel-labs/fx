@@ -37,6 +37,25 @@ pub const ArmInput = struct {
     started_ms: i64,
 };
 
+/// Reads, for a ping the provider refused, the stored login another fx
+/// process renewed: a socket of its own, which the host fills when it creates
+/// the warmer, so only host code reads the credential store
+/// (`tests/tla/libfx/Sockets.tla` HostProviderOnly). `read_fn` returns the
+/// stored token of the same source, account and team, owned by the caller,
+/// or null when the store holds none or still holds `rejected`. It runs on
+/// the warmer's task, and `context` must stay valid until the warmer stops.
+pub const StoredCredentialReader = struct {
+    context: ?*anyopaque = null,
+    read_fn: *const fn (
+        context: ?*anyopaque,
+        alloc: Allocator,
+        source: ?types.CredentialSource,
+        account_id: ?[]const u8,
+        team: ?[]const u8,
+        rejected: []const u8,
+    ) Allocator.Error!?[]u8,
+};
+
 /// One armed request, owned by the warmer.
 const Snapshot = struct {
     provider: agent_stream_provider.Provider,
@@ -118,6 +137,8 @@ pub const Warmer = struct {
     /// Ping usage the agent loop has not recorded yet.
     usage: ?types.Usage = null,
     cancel: std.atomic.Value(bool) = .init(false),
+    /// The host's reader for a refused ping; null keeps no resend.
+    stored_credential: ?StoredCredentialReader = null,
 
     /// Uses c_allocator: the warmer and its task outlive any caller scope.
     pub fn create() !*Warmer {
@@ -564,6 +585,9 @@ const FakeProvider = struct {
     usage: types.Usage = .{ .cache_read_tokens = 9_530, .cache_write_tokens = 0, .output_tokens = 1 },
     fail: bool = false,
     block: bool = false,
+    /// Each ping's credential, and the one key the provider refuses with 401.
+    keys: std.ArrayList([]u8) = .empty,
+    refuse_key: ?[]const u8 = null,
 
     fn provider(self: *FakeProvider) agent_stream_provider.Provider {
         return .{ .context = self, .stream_fn = stream };
@@ -578,6 +602,7 @@ const FakeProvider = struct {
             try self.bodies.append(testing.allocator, try testing.allocator.dupe(u8, request.prepared_request_body.?));
             try self.models.append(testing.allocator, try testing.allocator.dupe(u8, request.model));
             try self.session_ids.append(testing.allocator, if (request.session_id) |id| try testing.allocator.dupe(u8, id) else null);
+            try self.keys.append(testing.allocator, try testing.allocator.dupe(u8, request.credential.secret() orelse ""));
             self.max_output_tokens = request.max_output_tokens;
             self.retry_count = request.retry_count;
             if (request.deadline) |deadline| {
@@ -592,6 +617,9 @@ const FakeProvider = struct {
             return error.Cancelled;
         }
         if (self.fail) return agent_stream_provider.failResult(error.TestPingFailed);
+        if (self.refuse_key) |refused| if (std.mem.eql(u8, request.credential.secret() orelse "", refused)) {
+            return .{ .failed = .{ .kind = .unauthorized, .http_status = .unauthorized } };
+        };
         return .{ .completed = .{ .completion = .{ .usage = self.usage } } };
     }
 
@@ -609,6 +637,36 @@ const FakeProvider = struct {
         self.models.deinit(testing.allocator);
         for (self.session_ids.items) |id| if (id) |value| testing.allocator.free(value);
         self.session_ids.deinit(testing.allocator);
+        for (self.keys.items) |key| testing.allocator.free(key);
+        self.keys.deinit(testing.allocator);
+    }
+};
+
+/// A host's stored-credential reader that counts its reads and hands back a
+/// renewed login.
+const SpyReader = struct {
+    reads: std.atomic.Value(usize) = .init(0),
+    sign_in_matched: std.atomic.Value(bool) = .init(false),
+
+    fn reader(self: *SpyReader) StoredCredentialReader {
+        return .{ .context = self, .read_fn = read };
+    }
+
+    fn read(
+        context: ?*anyopaque,
+        alloc: Allocator,
+        source: ?types.CredentialSource,
+        account_id: ?[]const u8,
+        team: ?[]const u8,
+        rejected: []const u8,
+    ) Allocator.Error!?[]u8 {
+        const self: *SpyReader = @ptrCast(@alignCast(context.?));
+        _ = self.reads.fetchAdd(1, .acq_rel);
+        self.sign_in_matched.store(source == .fx_login and
+            std.mem.eql(u8, account_id orelse "", "acct") and
+            std.mem.eql(u8, team orelse "", "team") and
+            std.mem.eql(u8, rejected, "key"), .release);
+        return try alloc.dupe(u8, "renewed");
     }
 };
 
@@ -640,6 +698,10 @@ fn waitFor(comptime condition: fn (*FakeProvider) bool, fake: *FakeProvider) !vo
         io_mod.sleep(std.time.ns_per_ms);
     }
     return error.TestTimedOut;
+}
+
+fn pingedTwice(fake: *FakeProvider) bool {
+    return fake.pings() >= 2;
 }
 
 fn pinged(fake: *FakeProvider) bool {
@@ -687,6 +749,40 @@ test "a due ping resends the exact request with a one-token reply and keeps its 
     warmer.disarm("request");
     try testing.expect(!warmer.state.armed);
     try testing.expectEqual(@as(?*Snapshot, null), warmer.armed);
+}
+
+test "a refused ping reads the renewed login once through the host's reader and sends it" {
+    var fake: FakeProvider = .{ .refuse_key = "key" };
+    defer fake.deinit();
+    var spy: SpyReader = .{};
+    const warmer = try Warmer.create();
+    defer warmer.destroy();
+    warmer.stored_credential = spy.reader();
+    warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
+    warmer.arm(.{
+        .provider = fake.provider(),
+        .model = "anthropic/claude-opus-5.5",
+        .session_id = "s1",
+        .body = test_body,
+        .api_key = "key",
+        .credential_source = .fx_login,
+        .account_id = "acct",
+        .gateway_team = "team",
+        .started_ms = io_mod.milliTimestamp() - warmer.timing.interval(),
+    });
+    try waitFor(pingedTwice, &fake);
+    for (0..2_000) |_| {
+        if (warmerSettled(warmer)) break;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    // Only the host's reader read the store, once, for the refused ping's
+    // sign-in (`tests/tla/libfx/Sockets.tla` HostProviderOnly), and the ping
+    // went out again with the login it gave.
+    try testing.expectEqual(@as(usize, 1), spy.reads.load(.acquire));
+    try testing.expect(spy.sign_in_matched.load(.acquire));
+    try testing.expectEqualStrings("key", fake.keys.items[0]);
+    try testing.expectEqualStrings("renewed", fake.keys.items[1]);
+    try testing.expect(warmer.state.armed);
 }
 
 test "a failed ping stops warming until the next arm" {
