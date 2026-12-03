@@ -12,7 +12,7 @@
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
-CDPATH='' cd "$repo_root"
+CDPATH='' cd -- "$repo_root"
 # shellcheck source=scripts/zig-imports.sh
 source scripts/zig-imports.sh
 

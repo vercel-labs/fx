@@ -13,7 +13,7 @@
 #   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
 set -eu
 
-CDPATH='' cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")"
 
 jar="${TLA2TOOLS_JAR:-$HOME/.local/share/tla/tla2tools.jar}"
 if [ ! -f "$jar" ]; then

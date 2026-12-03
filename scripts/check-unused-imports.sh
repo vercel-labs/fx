@@ -6,6 +6,6 @@
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
-CDPATH='' cd "$repo_root"
+CDPATH='' cd -- "$repo_root"
 
-exec python3 -m scripts.check_unused_imports
+exec python3 -B -m scripts.check_unused_imports

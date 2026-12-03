@@ -6,7 +6,7 @@
 # one-frame write, and each mutant-* plants one bug its property must catch.
 set -eu
 
-CDPATH='' cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")"
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 

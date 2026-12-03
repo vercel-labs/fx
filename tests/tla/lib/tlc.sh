@@ -1,7 +1,7 @@
 # shellcheck shell=sh
 # Shared TLC helpers for the check.sh scripts under tests/tla/. Source it:
 #
-#   . "$(dirname "$0")/../lib/tlc.sh"
+#   . "$(dirname -- "$0")/../lib/tlc.sh"
 #
 # tlc_find sets $tlc_java and $tlc_jar, or exits 2 with a message. It uses
 # TLA2TOOLS_JAR, or ~/.local/share/tla/tla2tools.jar, and the first working
