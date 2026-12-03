@@ -254,8 +254,10 @@ fn composeItemRow(
 
     const option_count = settings_catalog.optionCount(&snapshot, item.id);
     if (option_count == 0) {
+        // A value with no options is free text, such as the active model id,
+        // which can come from an outside catalog (R4.6).
         try row.appendSlice(alloc, ui_render.selected_completion_style);
-        try row_text.appendSingleLineEllipsized(alloc, &row, item.value, @as(usize, width) -| value_col);
+        try row_text.appendTerminalSafeSingleLine(alloc, &row, item.value, @as(usize, width) -| value_col);
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
@@ -456,6 +458,26 @@ test "settings model choices remain visible within the inline row budget" {
         var row = try composeSettingsMenuRow(alloc, projection, row_index, 100, rows);
         defer row.deinit(alloc);
         if (std.mem.find(u8, row.items, "provider/one") != null) found_model = true;
+    }
+    try std.testing.expect(found_model);
+}
+
+test "the settings Model row draws the active model's escape bytes as text" {
+    const alloc = std.testing.allocator;
+    var snapshot = test_snapshot;
+    snapshot.model = "acme/\x1b[31mred\x1b]0;owned\x07";
+    // Model, collapsed, so its row draws the active value.
+    const projection: render_input.SettingsMenuProjection = .{ .active = true, .selected_index = 6, .snapshot = snapshot };
+    const rows = menuRowCount(projection, 100, 8);
+    var found_model = false;
+    var row_index: u16 = 0;
+    while (row_index < rows) : (row_index += 1) {
+        var row = try composeSettingsMenuRow(alloc, projection, row_index, 100, rows);
+        defer row.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x1b[31m") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x1b]0;") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x07") == null);
+        if (std.mem.find(u8, row.items, "acme/\\x1b[31mred") != null) found_model = true;
     }
     try std.testing.expect(found_model);
 }
