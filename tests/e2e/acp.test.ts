@@ -27242,30 +27242,35 @@ test("ACP sends no cache pings for a Claude session whose folder's profile entry
 
 test("ACP compacts a session at the auto_compact_percent the profile's entry for its folder sets", async () => {
   const root = createIsolatedRoot("fx-acp-folder-compact-");
-  const isSummary = (raw: string) =>
-    JSON.parse(raw).toolChoice?.type === "none" || raw.includes("Write the compaction notes");
-  const gateway = startDynamicFakeGateway((raw) => {
-    if (isSummary(raw)) return finalText("Facts:\nF1: FOLDER_COMPACT_HANDOFF: the user said hello twice.");
-    return fakeGatewaySse([
-      { type: "text-delta", id: "answer_1", delta: "FOLDER_COMPACT_REPLY" },
-      {
-        type: "finish",
-        finishReason: { unified: "stop", raw: "stop" },
-        usage: { inputTokens: { total: 30_000, noCache: 30_000, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 10 } },
-      },
-    ]);
-  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 100_000, max_tokens: 8_192 }] });
+  const tracePath = join(root.root, "trace.log");
+  // Each reply reports the input it took, as a provider does, so fx sizes the
+  // next request from it. A provider that writes the summary itself gets the
+  // compaction request, so the compactor's trace shows the compaction.
+  const gateway = startDynamicFakeGateway(() => fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: "FOLDER_COMPACT_REPLY" },
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: { inputTokens: { total: 105_000, noCache: 105_000, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 4 } },
+    },
+  ]), { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 400_000, max_tokens: 8_192 }] });
   let client: AcpClient | undefined;
   try {
-    // The first turn uses 30% of the window: past the folder's 10%, under the launch folder's 80%.
+    // One-letter words count as a token each, so the turn's requests hold about
+    // 105k of the 400k window: past the folder's 10%, under the launch folder's 80%.
     writeFolderEntries(root, { auto_compact_percent: 80 }, { auto_compact_percent: 10 });
-    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access" });
+    const run = await promptInOtherFolder(root, gateway, "a ".repeat(100_000), {
+      mode: "full-access",
+      env: { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+    });
     client = run.client;
     expect(run.stopReason).toBe("end_turn");
     sendPrompt(client, 11, "Hello again.");
     const second = await readUntilResponses(client, [11]);
     expect(second.responses.get(11)!.result.stopReason).toBe("end_turn");
-    expect(gateway.requests.filter((request) => isSummary(request.body)).length).toBeGreaterThan(0);
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).toContain("compact_at_percent=10");
+    expect(trace).toContain("room after compaction");
   } finally {
     await client?.close();
     gateway.stop();
