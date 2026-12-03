@@ -499,33 +499,50 @@ fn is_accepted_command_identifier(token: []const u8) bool {
     return saw_letter and !prev_hyphen;
 }
 
-/// The end of the shell word that starts at or after `start`, past blanks,
-/// with where it starts. Null when the word is never closed.
-fn nextWord(command: []const u8, start: usize) ?struct { start: usize, end: usize } {
-    const word_start = skip_whitespace(command, start);
-    return .{ .start = word_start, .end = word_end(command, word_start) orelse return null };
-}
-
-/// The next argument a program gets after `start`, past the redirections
-/// before it, and where its word starts and ends. A word such as `-o> out` is the
-/// argument `-o` and a redirection, and `> out` and `2>&1` are only
-/// redirections, so the program never gets them. The text is empty at the end
-/// or at a control operator. Null when a word is never closed.
+/// The next argument a program gets after `start`, past blanks, line
+/// continuations, and the redirections before it, and where its word starts
+/// and ends. A word such as `-o> out` is the argument `-o` and a redirection,
+/// and `> out` and `2>&1` are only redirections, so the program never gets
+/// them. The text is empty at the end, at a newline, at a comment, or at a
+/// control operator, where the command's arguments end. Null when a word is
+/// never closed, or when a word it reads holds a here-document, whose body on
+/// the lines after it is no command.
 fn nextArgument(command: []const u8, start: usize) ?struct { text: []const u8, start: usize, end: usize } {
     var cursor = start;
     while (true) {
-        const word = nextWord(command, cursor) orelse return null;
-        if (word.end == word.start) return .{ .text = "", .start = word.start, .end = word.end };
-        const text = argumentPart(command[word.start..word.end]);
-        if (text.len > 0) return .{ .text = text, .start = word.start, .end = word.end };
-        cursor = word.end;
+        const at = skipArgumentBlanks(command, cursor);
+        if (at >= command.len or command[at] == '\n' or command[at] == '#') return .{ .text = "", .start = at, .end = at };
+        const end = word_end(command, at) orelse return null;
+        if (end == at) return .{ .text = "", .start = at, .end = at };
+        const word = command[at..end];
+        if (holdsHereDocument(word)) return null;
+        const text = argumentPart(word);
+        if (text.len > 0) return .{ .text = text, .start = at, .end = end };
+        cursor = end;
     }
+}
+
+/// Past the blanks and line continuations at `start`, but not past a newline,
+/// which ends a command.
+fn skipArgumentBlanks(command: []const u8, start: usize) usize {
+    var at = start;
+    while (at < command.len) {
+        if (command[at] == ' ' or command[at] == '\t') {
+            at += 1;
+            continue;
+        }
+        const next = lex.skipLineContinuations(command, at);
+        if (next == at) break;
+        at = next;
+    }
+    return at;
 }
 
 /// The part of a shell word before its first redirection, which is all the
 /// program gets of it: `-o` of `-o> out`, and nothing of `> out`, `&> out`,
 /// or `2>&1`, whose digits name a file descriptor. A `<` or `>` in quotes or
-/// after a `\` is part of the argument.
+/// after a `\` is part of the argument, and a line continuation is no byte of
+/// it, as in `2\<newline>> out`.
 fn argumentPart(word: []const u8) []const u8 {
     var quote: u8 = 0;
     var i: usize = 0;
@@ -542,47 +559,111 @@ fn argumentPart(word: []const u8) []const u8 {
         switch (ch) {
             '\\' => i += 1,
             '\'', '"' => quote = ch,
-            '<', '>' => return if (is_all_digits(word[0..i])) "" else word[0..i],
-            '&' => if (i + 1 < word.len and word[i + 1] == '>') return word[0..i],
+            '<', '>' => return if (isJoinedDigits(word[0..i])) "" else word[0..i],
+            '&' => if (lex.byteAfterContinuations(word, i + 1) == '>') return word[0..i],
             else => {},
         }
     }
     return word;
 }
 
-fn is_all_digits(text: []const u8) bool {
-    for (text) |ch| {
+/// Whether an unquoted `<<` or `<<-` in `word` opens a here-document. A
+/// here-string, `<<<`, opens none.
+fn holdsHereDocument(word: []const u8) bool {
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < word.len) : (i += 1) {
+        const ch = word[i];
+        if (quote != 0) {
+            if (ch == quote) {
+                quote = 0;
+            } else if (quote == '"' and ch == '\\') {
+                i += 1;
+            }
+            continue;
+        }
+        switch (ch) {
+            '\\' => i += 1,
+            '\'', '"' => quote = ch,
+            '<' => {
+                const second = lex.skipLineContinuations(word, i + 1);
+                if (second >= word.len or word[second] != '<') continue;
+                const third = lex.skipLineContinuations(word, second + 1);
+                if (third >= word.len or word[third] != '<') return true;
+                i = third;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Whether `text`, with its line continuations taken out, is only digits.
+fn isJoinedDigits(text: []const u8) bool {
+    var bytes: JoinedBytes = .{ .text = text };
+    while (bytes.next()) |ch| {
         if (!is_ascii_digit(ch)) return false;
     }
     return true;
 }
 
+/// The bytes of `text` with its line continuations taken out, as the shell
+/// reads a word.
+const JoinedBytes = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn next(self: *JoinedBytes) ?u8 {
+        self.at = lex.skipLineContinuations(self.text, self.at);
+        if (self.at >= self.text.len) return null;
+        self.at += 1;
+        return self.text[self.at - 1];
+    }
+};
+
+/// Whether `text`, with its line continuations taken out, is `want`.
+fn joinedEql(text: []const u8, want: []const u8) bool {
+    var bytes: JoinedBytes = .{ .text = text };
+    for (want) |byte| {
+        if ((bytes.next() orelse return false) != byte) return false;
+    }
+    return bytes.next() == null;
+}
+
 /// Where `nice`'s own arguments, `-n N` or `-N`, end after `start`. They are
 /// read as the arguments nice gets, so a quoted space stays in one, a word
-/// ends at a control operator, and a redirection is none: in
-/// `nice -n > out rm`, `rm` is the value of `-n`. Null when a word is never
-/// closed.
+/// ends at a control operator or a newline, and a redirection is none: in
+/// `nice -n > out rm`, `rm` is the value of `-n`. When `-n` has no value
+/// before an operator, a newline, or a comment, nice fails there and the
+/// command after it runs, so the arguments end there. Null when a word is
+/// never closed or holds a here-document.
 fn skip_nice_args(command: []const u8, start: usize) ?usize {
     const first = nextArgument(command, start) orelse return null;
-    if (std.mem.eql(u8, first.text, "-n")) {
+    if (joinedEql(first.text, "-n")) {
         const value = nextArgument(command, first.end) orelse return null;
-        return if (value.text.len == 0) start else value.end;
+        return if (value.text.len == 0 and value.end >= command.len) start else value.end;
     }
-    if (first.text.len > 1 and first.text[0] == '-' and is_ascii_digit(first.text[1])) return first.end;
+    var bytes: JoinedBytes = .{ .text = first.text };
+    if (bytes.next() == '-') {
+        if (bytes.next()) |second| if (is_ascii_digit(second)) return first.end;
+    }
     return start;
 }
 
 /// Where `stdbuf`'s own arguments, the ones that start with `-`, end after
 /// `start`. `-i`, `-o`, and `-e` without a mode of their own take the next
-/// argument as it, so in `stdbuf -o> out rm`, `rm` is the mode. Null when a
-/// word is never closed.
+/// argument as it, so in `stdbuf -o> out rm`, `rm` is the mode. The
+/// redirections after the last option go with it, up to the program or to
+/// the operator, newline, or comment that ends the command. Null when a word
+/// is never closed or holds a here-document.
 fn skip_stdbuf_args(command: []const u8, start: usize) ?usize {
     var cursor = start;
     while (true) {
         const option = nextArgument(command, cursor) orelse return null;
-        if (option.text.len == 0) return cursor;
+        if (option.text.len == 0) return if (option.start >= command.len) cursor else option.start;
         // The program starts here, after any redirections before it.
-        if (option.text[0] != '-') return option.start;
+        var bytes: JoinedBytes = .{ .text = option.text };
+        if (bytes.next() != '-') return option.start;
         cursor = option.end;
         if (stdbufOptionTakesMode(option.text)) cursor = (nextArgument(command, cursor) orelse return null).end;
     }
@@ -591,7 +672,7 @@ fn skip_stdbuf_args(command: []const u8, start: usize) ?usize {
 /// Whether a `stdbuf` option names no mode itself, so the next argument is it.
 fn stdbufOptionTakesMode(option: []const u8) bool {
     for ([_][]const u8{ "-i", "-o", "-e", "--input", "--output", "--error" }) |name| {
-        if (std.mem.eql(u8, option, name)) return true;
+        if (joinedEql(option, name)) return true;
     }
     return false;
 }
@@ -1194,6 +1275,21 @@ test "nice and stdbuf read the arguments they get, and a redirection is none of 
     // A `>` in quotes or after a `\` is an argument, here the value of `-n`.
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n '>' rm -rf /tmp/x"));
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n \\> rm -rf /tmp/x"));
+}
+
+test "nice's and stdbuf's arguments end where the command does" {
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n > out\nrm -rf /tmp/x"));
+    // The tail starts at the comment or the operator, which the analysis reads.
+    try std.testing.expectEqualStrings("# -o\nrm -rf /tmp/x", analysis_command_tail("stdbuf -o # -o\nrm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("# c\nrm -rf /tmp/x", analysis_command_tail("nice -n # c\nrm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("; rm -rf /tmp/x", analysis_command_tail("nice -n > out; rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("; rm -rf /tmp/x", analysis_command_tail("stdbuf -oL > out; rm -rf /tmp/x"));
+    // A here-document keeps the whole command, whose analysis reads no body.
+    const heredoc = "stdbuf -oL << EOF\nrm -rf /tmp/x\nEOF";
+    try std.testing.expectEqualStrings(heredoc, analysis_command_tail(heredoc));
+    // Line continuations are no bytes of an argument.
+    try std.testing.expectEqualStrings("-rf /tmp/x", analysis_command_tail("nice -n 2\\\n> out rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -\\\nn 5 rm -rf /tmp/x"));
 }
 
 test "a redirection still waits for its target after blanks" {
