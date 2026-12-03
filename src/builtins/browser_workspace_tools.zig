@@ -1,8 +1,8 @@
 const std = @import("std");
 const builtin_tools = @import("tools.zig");
 const browser_shell = @import("../tools/shell/browser_shell.zig");
-const tool_set = @import("../core/tooling/tool_set.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+const tool_set = @import("../core/tooling/tooling.zig").tool_set;
+const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
 
 const shell_description =
     "Run one completion-only command inside the browser workspace with action=run. This clean root-fixed shell is the workspace interface. Native host paths, git, Node, npm, Python, managed running handles, TTY input, and operating-system access are unavailable.";
@@ -75,7 +75,7 @@ test "browser workspace projects exactly one completion-only shell" {
 }
 
 test "browser workspace model-facing tool contract stays byte exact" {
-    const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
+    const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
     const schema_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(
         std.testing.allocator,
         registry.tools[0].model_schema,

@@ -4,7 +4,7 @@ const stream_provider = @import("../stream_provider.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const image_attachments = @import("../../images/image_attachments.zig");
 const types = @import("../../shared/types.zig");
-const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
+const tool_result_errors = @import("../../tooling/tooling.zig").tool_result_errors;
 const text_utils = @import("../../shared/text_utils.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
 

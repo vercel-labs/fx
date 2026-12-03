@@ -12,7 +12,7 @@ const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse_stream = @import("sse.zig");
-const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
+const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
 const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;

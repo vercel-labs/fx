@@ -346,7 +346,7 @@ pub fn Runtime(comptime App: type) type {
 }
 
 const TestStd = @import("std");
-const TestApprovalPrompt = @import("../permissions/approval_prompt.zig");
+const TestApprovalPrompt = @import("../../host/permissions/approval_prompt.zig");
 const TestSessionAdapter = @import("../../libfx/lib.zig").session_adapter;
 const TestSessionRuntime = @import("app_session_runtime.zig");
 const TestAuthRuntime = @import("../auth/auth_runtime.zig");

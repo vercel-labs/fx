@@ -1,6 +1,6 @@
 const std = @import("std");
 const gateway_client = @import("../../gateway/client.zig");
-const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
+const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
 const stream_provider = @import("../../core/agent/stream_provider.zig");

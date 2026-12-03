@@ -8,13 +8,14 @@ const runtime_profile = @import("../../libfx/lib.zig").runtime_profile;
 const jsonrpc = @import("../jsonrpc.zig");
 const connection = @import("connection.zig");
 const text_utils = @import("../../libfx/lib.zig").text_utils;
+const steering_limits = @import("../../libfx/lib.zig").steering_limits;
 
 const Allocator = std.mem.Allocator;
 const RequestId = jsonrpc.RequestId;
 
-pub const max_message_bytes: usize = 64 * 1024;
-pub const max_messages: usize = 64;
-pub const max_queued_bytes: usize = 1024 * 1024;
+pub const max_message_bytes: usize = steering_limits.max_message_bytes;
+pub const max_messages: usize = steering_limits.max_messages;
+pub const max_queued_bytes: usize = steering_limits.max_queued_bytes;
 
 const max_input_id_bytes: usize = 128;
 
@@ -177,11 +178,15 @@ pub const Runtime = struct {
     /// A steer that cannot join the turn, such as one with images, waits to
     /// run next: the turn ends at its next safe point.
     handoff_pending: bool = false,
+    /// Host steers that no turn took and no journal holds. The next turn joins them when it opens,
+    /// so they run in that turn, before anything that arrives after it opens (sh-fx.md "Steers").
+    held: std.ArrayList(Entry) = .empty,
 
     pub fn open(self: *Runtime, alloc: Allocator) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.clearLocked(alloc, "new_turn");
+        self.joinHeldLocked(alloc);
         self.accepting = true;
         self.step = null;
         self.phase = .reply;
@@ -643,6 +648,8 @@ pub const Runtime = struct {
             self.queued_bytes -= handed_back.text.len;
             freeEntry(backing, handed_back);
         }
+        // Out of memory keeps the host steers queued, and clearLocked then drops and traces them.
+        self.holdHostSteersLocked(backing) catch {};
         self.clearLocked(backing, reason);
         return .{ .absorbed = absorbed, .untaken = untaken };
     }
@@ -731,6 +738,7 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         self.accepting = false;
         self.clearLocked(alloc, reason);
+        self.dropHeldLocked(alloc, reason);
     }
 
     pub fn clear(self: *Runtime, alloc: Allocator, reason: []const u8) void {
@@ -754,9 +762,41 @@ pub const Runtime = struct {
         self.queued_bytes = 0;
     }
 
+    /// Puts the held host steers at the front of the queue, ahead of anything the turn takes.
+    /// The caller holds the mutex. If the queue cannot grow, they stay held and the trace says so.
+    fn joinHeldLocked(self: *Runtime, alloc: Allocator) void {
+        if (self.held.items.len == 0) return;
+        self.messages.insertSlice(alloc, 0, self.held.items) catch {
+            debug_trace.logf("acp", "held steering messages wait for the next turn count={d} reason=out_of_memory", .{self.held.items.len});
+            return;
+        };
+        for (self.held.items) |entry| self.queued_bytes += entry.text.len;
+        self.held.clearRetainingCapacity();
+    }
+
+    /// Moves the queued host steers, the ones no turn took, into `held`. The caller holds the
+    /// mutex, and has already taken the ACP steers out of the queue.
+    fn holdHostSteersLocked(self: *Runtime, alloc: Allocator) Allocator.Error!void {
+        try self.held.ensureUnusedCapacity(alloc, self.messages.items.len);
+        while (self.messages.items.len > 0) {
+            const entry = self.messages.orderedRemove(0);
+            self.queued_bytes -= entry.text.len;
+            self.held.appendAssumeCapacity(entry);
+        }
+    }
+
+    fn dropHeldLocked(self: *Runtime, alloc: Allocator, reason: []const u8) void {
+        if (self.held.items.len > 0) {
+            debug_trace.logf("acp", "dropped held steering messages={d} reason={s}", .{ self.held.items.len, reason });
+        }
+        for (self.held.items) |entry| freeEntry(alloc, entry);
+        self.held.clearRetainingCapacity();
+    }
+
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         self.close(alloc, "runtime_deinit");
         self.clearToolCallsLocked(alloc);
+        self.held.deinit(alloc);
         self.messages.deinit(alloc);
         self.absorbed.deinit(alloc);
         self.tool_calls.deinit(alloc);
@@ -1090,6 +1130,40 @@ test "steering runtime keeps a libfx input out of the untaken ACP steers" {
     try std.testing.expectEqual(@as(usize, 1), finished.untaken.len);
     try std.testing.expectEqualStrings("acp steer", finished.untaken[0].text);
     try std.testing.expectEqual(@as(usize, 0), runtime.messages.items.len);
+}
+
+test "a libfx input no turn takes runs in the next turn when no journal holds it" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.open(alloc);
+    try runtime.enqueueInput(alloc, "keep this", "in_1");
+
+    // A host steer has no request to answer, so it is not one of the ACP steers the line takes.
+    const finished = try runtime.finishTurn(alloc, alloc, "test");
+    defer finished.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), finished.untaken.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.messages.items.len);
+
+    runtime.open(alloc);
+    const drained = try runtime.takeAll(alloc, alloc, false);
+    defer freeDrained(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 1), drained.texts.len);
+    try std.testing.expectEqualStrings("keep this", drained.texts[0]);
+}
+
+test "a held libfx input leaves with the session when the session closes" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.open(alloc);
+    try runtime.enqueueInput(alloc, "lost with the session", "in_9");
+    const finished = try runtime.finishTurn(alloc, alloc, "test");
+    defer finished.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), runtime.held.items.len);
+
+    runtime.close(alloc, "session_release");
+    try std.testing.expectEqual(@as(usize, 0), runtime.held.items.len);
 }
 
 test "a withdrawal from one connection leaves a queued steer with the same request id from another connection" {

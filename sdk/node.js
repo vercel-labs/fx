@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { bundledAssetUrl } from "./bundled-asset.js";
 import { CoreOutput } from "./core-output.js";
 import { fetchCleanupAction, cleanupTimeoutMs, cleanupByteLimit, retryAfterSeconds } from "./fetch-cleanup.js";
-import { checkHandOffBound, createDurableAgentFactory, memory, wakeHandler } from "./durable.js";
+import { checkHandOffBound, createDurableAgentFactory, defaultHandOffMs, memory, wakeHandler } from "./durable.js";
 import { fxHarness } from "./fx-harness.js";
 import {
   createFxEngine as createEngine,
@@ -719,7 +719,7 @@ const createDurableFxAgent = createDurableAgentFactory({
 
 // How long a turn may run on after SIGTERM before it is cut off: half the
 // 500 ms a Vercel function gets, so the cut-off's writes fit in the rest.
-const sigtermHandOffMs = 250;
+const sigtermHandOffMs = defaultHandOffMs;
 // The agents that hand off on SIGTERM, each with its bound; one process
 // listener serves them all.
 const sigtermAgents = new Map();

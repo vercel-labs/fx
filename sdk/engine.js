@@ -266,6 +266,8 @@ const imageWindowLimits = Symbol.for("libfx.imageWindow");
 // Marks an error the core answered a request with, as opposed to one from a
 // core that stopped answering.
 export const coreAnswered = Symbol.for("libfx.coreAnswered");
+// The host refused a prompt because its turn was cancelled before the prompt was sent.
+class CancelledBeforePrompt extends Error {}
 
 /**
  * Another writer took over the session after this agent loaded it. A
@@ -1662,7 +1664,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const send = (message) => {
     if (closing) throw new Error("fx agent is closing");
     emit("acp.send", { message });
-    if (message.method === "session/prompt" && activeTurn?.cancelled) throw new Error("Cancelled");
+    if (message.method === "session/prompt" && activeTurn?.cancelled) throw new CancelledBeforePrompt("Cancelled");
     runtime.write(`${JSON.stringify(message)}\n`);
     if (message.method === "session/prompt") activeTurn?.promptWritten();
   };
@@ -1855,6 +1857,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           "sh.fx/hostSteering": {},
           "sh.fx/journal": {},
           "sh.fx/hooks": {},
+          "sh.fx/contextNotice": {},
           ...(hostTools.descriptors.length ? { "sh.fx/hostTools": { tools: hostTools.descriptors } } : {}),
         },
       },
@@ -2144,7 +2147,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const eventFor = (update) => {
       if (update.sessionUpdate === "agent_message_chunk") {
         const delta = update.content?.text;
-        if (!delta || delta.startsWith("[context]")) return null;
+        // The core marks its context notices, so model text that starts with "[context]" is kept.
+        if (!delta || update._meta?.["sh.fx/contextNotice"]) return null;
         return { type: "text_delta", delta };
       }
       if (update.sessionUpdate === "agent_thought_chunk") {
@@ -2316,7 +2320,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       if (!resolvePromptStart) return apply();
       const bytes = encoder.encode(text).length;
       if (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes) {
-        return Promise.reject(new Error("steering queue is full"));
+        return Promise.reject(new Error("Steering queue is full"));
       }
       pendingSteeringCount++;
       pendingSteeringBytes += bytes;
@@ -2476,7 +2480,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       return turn;
     }
     activeTurn = turn;
-    runtime.openSteering?.();
+    // Without a journal the runtime keeps the steers this turn never takes, for the next turn.
+    runtime.openSteering?.({ keepUntaken: !journal });
     const abort = () => turn.cancel();
     signal?.addEventListener("abort", abort, { once: true });
     const imagePrepCancelled = asyncImages ? new Promise((resolve, reject) => {
@@ -2537,7 +2542,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           terminalError = reportJournalFailure();
           throw terminalError;
         }
-        if (cancelled && error.message === "Cancelled") return { stopReason: "cancelled" };
+        if (cancelled && error instanceof CancelledBeforePrompt) return { stopReason: "cancelled" };
         terminalError = error;
         throw terminalError;
       })
@@ -2547,8 +2552,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         resumeOutput = null;
         signal?.removeEventListener("abort", abort);
         if (activeTurn === turn) activeTurn = null;
-        // A steer still queued when the turn ends never reached the model.
-        if (typeof runtime.withdrawSteering === "function") {
+        // A steer still queued when the turn ends never reached the model. Only a journal withdraws it: a
+        // plain turn's runtime keeps it for the next turn.
+        if (journal && typeof runtime.withdrawSteering === "function") {
           const untaken = [...steers.keys()].filter((id) => runtime.withdrawSteering(id));
           rejectInputWaiters(untaken.map((id) => `accepted:${id}`), new Error("the turn ended before it took the steer"));
         }

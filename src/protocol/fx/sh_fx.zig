@@ -53,6 +53,9 @@ pub const Extension = enum {
     /// `sh.fx/listChanges`: after a change to the list of a folder's sessions is saved, fx
     /// sends `_sh.fx/session/list_changed` to a client that listed that folder or every folder.
     list_changes,
+    /// `sh.fx/contextNotice` on an `agent_message_chunk` that carries a context notice's text, so a
+    /// client that lists it can hide that text and keep the model's own text.
+    context_notice,
 
     pub fn capabilityName(self: Extension) []const u8 {
         return switch (self) {
@@ -72,6 +75,7 @@ pub const Extension = enum {
             .session_clients => "sh.fx/sessionClients",
             .session_state => "sh.fx/sessionState",
             .list_changes => "sh.fx/listChanges",
+            .context_notice => "sh.fx/contextNotice",
         };
     }
 };
