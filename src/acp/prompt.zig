@@ -7416,6 +7416,41 @@ test "another client's fast start override checks its start model under the cata
     try loop.runBesideRefreshes(&first, session);
 }
 
+/// A catalog whose model lists two reasoning efforts, which the effort
+/// override's check reads from the catalog itself.
+fn answerCatalogWithEfforts(_: ?*anyopaque, alloc: Allocator, input: gateway_model_catalog.FetchInput) Allocator.Error!gateway_model_catalog.ProviderResult {
+    if (input.connected) |connected| connected.store(true, .release);
+    var entries: std.ArrayList(gateway_model_catalog.ModelCatalogEntry) = .empty;
+    errdefer gateway_model_catalog.freeModelCatalog(alloc, &entries);
+    var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
+    errdefer efforts.deinit(alloc);
+    try efforts.appendSlice(alloc, &.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") });
+    const id = try alloc.dupe(u8, "test-model");
+    errdefer alloc.free(id);
+    const model_type = try alloc.dupe(u8, "language");
+    errdefer alloc.free(model_type);
+    try entries.append(alloc, .{ .id = id, .model_type = model_type, .has_reasoning = true, .reasoning_efforts = efforts });
+    return .{ .catalog = entries };
+}
+
+test "another client's effort start override reads the catalog's effort list under the catalog lock" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.cfg.provider_set.gateway.model_catalog.?.fetch_fn = answerCatalogWithEfforts;
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+
+    fixture.host.cfg.effort_override = "high";
+    var states: [8]server.ServerState = undefined;
+    var loop = InitializeLoop{ .fixture = &fixture, .states = &states };
+    defer loop.deinit();
+    try loop.runBesideRefreshes(&first, session);
+}
+
 test "a tool context sends its turn's own copy of the sign-in" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
