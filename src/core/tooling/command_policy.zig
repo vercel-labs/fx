@@ -1781,8 +1781,23 @@ test "the join reads a # right after a process substitution's ) as part of the w
     for ([_][]const u8{ "(echo 1)#2 r\\\nm", "cat <(echo 1) #2 r\\\nm" }) |command| {
         try std.testing.expectEqualStrings(command, joinLineContinuations(command, &buffer));
     }
+    // The `#` starts no comment, so a `<<` after it on the line is read, and
+    // the command stays as written.
+    const here_document = "r\\\nm <(echo 1)#2 <<EOF\nx\\\ny\nEOF";
+    try std.testing.expectEqualStrings(here_document, joinLineContinuations(here_document, &buffer));
     // A pair before one is still removed, so the su -c script runs `rm`.
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c 'r\\\nm -rf /tmp/x <(echo 1)#2'").?);
+    // A pair after one is removed too: sudo -p takes `<(pwd)#2` as its
+    // prompt, and the script runs `rm`, as with a plain prompt.
+    for ([_][]const u8{ "su -c 'sudo -p <(pwd)#2 r\\\nm -rf /tmp/x'", "su -c 'sudo -p a#2 r\\\nm -rf /tmp/x'" }) |command| {
+        const note = command_risk_note_for(command) orelse {
+            std.debug.print("command: {s}\n", .{command});
+            return error.TestExpectedNote;
+        };
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", note);
+    }
+    // After a blank, the `#` starts a comment, and the next line runs `m`.
+    try std.testing.expect(command_risk_note_for("su -c 'sudo -p <(pwd) #2 r\\\nm -rf /tmp/x'") == null);
 }
 
 test "semantic annotation ignores unknown base command" {
