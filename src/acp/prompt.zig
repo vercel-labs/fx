@@ -7193,6 +7193,50 @@ test "a session keeps the custom providers it opened with after another client's
     try std.testing.expectEqualStrings("local", fixture.selectSessionProvider(session));
 }
 
+/// Initializes the connections in `states` one after another on its own
+/// thread, while the test's thread reads; the test ends them afterwards.
+const ConnectLoop = struct {
+    fixture: *ProviderProfileFixture,
+    states: []server.ServerState,
+    done: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ConnectLoop) void {
+        for (self.states) |*state| {
+            self.fixture.connect(std.testing.allocator, state) catch {
+                self.failed.store(true, .seq_cst);
+                return;
+            };
+            _ = self.done.fetchAdd(1, .seq_cst);
+        }
+    }
+
+    fn deinit(self: *ConnectLoop) void {
+        for (self.states[0..self.done.load(.seq_cst)]) |*state| state.deinit();
+    }
+};
+
+test "another client's initialize leaves a session's custom providers alone while its prompt reads them" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+
+    var states: [8]server.ServerState = undefined;
+    var loop = ConnectLoop{ .fixture = &fixture, .states = &states };
+    const thread = try std.Thread.spawn(.{}, ConnectLoop.run, .{&loop});
+    while (loop.done.load(.seq_cst) < states.len and !loop.failed.load(.seq_cst)) {
+        try std.testing.expectEqualStrings("local", fixture.selectSessionProvider(session));
+    }
+    thread.join();
+    defer loop.deinit();
+    try std.testing.expect(!loop.failed.load(.seq_cst));
+}
+
 test "a tool context sends its turn's own copy of the sign-in" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
