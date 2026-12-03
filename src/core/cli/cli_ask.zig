@@ -2193,6 +2193,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
             break :routed &routed_credential.?;
         };
+        // A Ctrl-C after the resumed session's refresh sent ends the run here,
+        // before the Token Pass check or the image catalog starts.
+        try ctx.checkCancellation();
         ctx.api_key = credential.token;
         ctx.gateway_team = credential.gatewayTeam();
         ctx.credential_source = credential.source;
@@ -2818,8 +2821,13 @@ fn refreshGatewayCredential(
         debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
         return null;
     }
+    var transport: oauth_transport.Cancellable = .{
+        .inner = ctx.cfg.gateway_provider.oauth_transport,
+        .cancel_flag = ctx.cancelFlag(),
+        .cancel_until_sent = true,
+    };
     var refreshed = (try auth_runtime.refreshCredentialForAccount(
-        ctx.cfg.gateway_provider.oauth_transport,
+        transport.provider(),
         ctx.alloc,
         source,
         mode,
@@ -12506,4 +12514,45 @@ test "formatStreamStartTarget abbreviates nested new files under symlinked works
     }, null);
     defer alloc.free(target);
     try std.testing.expectEqualStrings("a/b/c/new.txt", target);
+}
+
+/// Stalls a Codex refresh's token request before its send and sets the turn's
+/// cancel from inside the request, as a Ctrl-C does mid-turn.
+const CancelBeforeGatedCodexSend = struct {
+    cancel: *std.atomic.Value(bool),
+
+    fn provider(self: *CancelBeforeGatedCodexSend) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, _: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *CancelBeforeGatedCodexSend = @ptrCast(@alignCast(raw.?));
+        const gate = request.send_gate orelse return error.TestUnexpectedResult;
+        self.cancel.store(true, .seq_cst);
+        if (gate.cancelBeforeSend()) return error.Cancelled;
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a cancel" {
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    var ctx: AskContext = undefined;
+    ctx.alloc = alloc;
+    ctx.cfg = testConfig();
+    ctx.worker = .{};
+    ctx.use_process_interrupt_flag = false;
+    var refresh: CancelBeforeGatedCodexSend = .{ .cancel = &ctx.worker.worker_cancel_requested };
+    ctx.cfg.gateway_provider.oauth_transport = refresh.provider();
+
+    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(@ptrCast(&ctx), alloc, .chatgpt_subscription, .force, null, null));
 }
