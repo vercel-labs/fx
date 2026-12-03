@@ -333,8 +333,11 @@ pub const MarkdownProcessor = struct {
             // delimiter row may still follow them, so they look before the cut.
             const held_pipe_rows = preview.in_pipe_block;
             if (held_pipe_rows) {
-                hideBlockMarkersOnlyLine(&preview, &result);
+                // The header decides from the open line as it arrived, before
+                // a line of only block markers is hidden: `###` or `> ` is no
+                // delimiter row, and `| :` may not fit under the cap.
                 try completeOpenTableHeader(alloc, &preview, &result);
+                hideBlockMarkersOnlyLine(&preview, &result);
             }
             const table_row = try opensTableRowSafe(alloc, &preview);
             // The line handler ends held rows that the whole open line does
@@ -352,7 +355,10 @@ pub const MarkdownProcessor = struct {
             }
             if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
             hideBlockMarkersOnlyLine(&preview, &result);
-            if (!held_pipe_rows) try completeOpenTableHeader(alloc, &preview, &result);
+            // Only a line that can be a table header gets the guessed
+            // delimiter row. A cut line is prose, though its decided part
+            // could fit under the cap with a delimiter row after it.
+            if (!held_pipe_rows and table_row) try completeOpenTableHeader(alloc, &preview, &result);
         }
         try preview.flushWithCompletions(alloc, &out, completions);
         try collector.appendPendingText(&out);
@@ -363,8 +369,14 @@ pub const MarkdownProcessor = struct {
     /// True when a held pipe block takes `line` as one more row: a pipe line
     /// that fits under the pipe buffer cap. Any other line ends the block first.
     fn pipeBlockTakes(self: *const MarkdownProcessor, line: []const u8) bool {
-        return bp.isPipeLine(line) and self.pipe_buf.items.len < ansi.max_pipe_buffer_bytes and
-            line.len < ansi.max_pipe_buffer_bytes - self.pipe_buf.items.len;
+        return bp.isPipeLine(line) and self.pipeBlockHasRoom(line.len);
+    }
+
+    /// True when a line of `line_bytes` bytes fits after the held pipe rows
+    /// under the pipe buffer cap.
+    fn pipeBlockHasRoom(self: *const MarkdownProcessor, line_bytes: usize) bool {
+        return self.pipe_buf.items.len < ansi.max_pipe_buffer_bytes and
+            line_bytes < ansi.max_pipe_buffer_bytes - self.pipe_buf.items.len;
     }
 
     /// True when `line` goes on the footnote body being read, which the line
@@ -997,12 +1009,22 @@ const EventCollector = struct {
 fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result: *ProvisionalResult) !void {
     if (preview.in_pipe_block) {
         if (!isSingleHeaderLine(preview.pipe_buf.items)) return;
-        // No delimiter row, not even the shortest, fits under the cap after
-        // this header, so the commit can never make it a table.
-        if (!preview.pipeBlockTakes("-|")) return;
         const header = std.mem.trimEnd(u8, preview.pipe_buf.items, "\n");
         if (!startsWithPipe(header) or bp.isSeparatorLine(header)) return;
-        if (!acceptsDelimiterNext(preview.line_buf.items)) return;
+        const open = preview.line_buf.items;
+        if (!acceptsDelimiterNext(open)) return;
+        // The delimiter row still to come is at least the open line, and one
+        // more byte when the open line is no delimiter row yet, or `-|` when
+        // none of it came yet. When that does not fit under the cap after
+        // this header, the commit can never make it a table. The open line
+        // holds only delimiter bytes, which escaping keeps as they are.
+        const delimiter_bytes = if (open.len == 0)
+            "-|".len
+        else if (bp.isSeparatorLine(open))
+            open.len
+        else
+            open.len + 1;
+        if (!preview.pipeBlockHasRoom(delimiter_bytes)) return;
         try appendDelimiterRow(alloc, &preview.pipe_buf, tableColumnCount(header));
         preview.pipe_last_line_has_lf = true;
         result.table_header_completed = true;
@@ -1025,8 +1047,9 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
     const open = preview.safe_line.items;
     std.debug.assert(startsWithPipe(open));
     if (bp.isSeparatorLine(open)) return;
+    // `opensTableRowSafe` found that a delimiter row after this line makes a
+    // table, which is why the caller guesses a header for it.
     const columns = tableColumnCount(open);
-    if (!try wouldFormTable(alloc, preview, columns)) return;
     try preview.pipe_buf.appendSlice(alloc, open);
     try preview.pipe_buf.append(alloc, '\n');
     preview.open_pipe_row = std.mem.count(u8, preview.pipe_buf.items, "\n") - 1;
@@ -1090,12 +1113,20 @@ fn opensTableRow(p: *const MarkdownProcessor, line: []const u8) bool {
     return isSingleHeaderLine(p.pipe_buf.items) and hasOnlyDelimiterBytes(line);
 }
 
-/// `opensTableRow` for the processor's raw open line.
+/// `opensTableRow` for the processor's raw open line. With no held rows, a
+/// pipe line is a table row only when the preview can show it as a header:
+/// a delimiter row after it would make a table (`completeOpenTableHeader`).
+/// Any other pipe line ends as prose, so the open-line rules decide it.
 fn opensTableRowSafe(alloc: Allocator, p: *const MarkdownProcessor) !bool {
+    // Escaping keeps a leading pipe, and every escape starts with a backslash,
+    // so prose, most of a reply, stops here without a copy.
+    if (!p.in_pipe_block and !startsWithPipe(p.line_buf.items)) return false;
     var safe: std.ArrayList(u8) = .empty;
     defer safe.deinit(alloc);
     try text_utils.appendTerminalSafeText(alloc, &safe, p.line_buf.items);
-    return opensTableRow(p, safe.items);
+    if (!opensTableRow(p, safe.items)) return false;
+    if (p.in_pipe_block or bp.isSeparatorLine(safe.items)) return true;
+    return wouldFormTable(alloc, p, tableColumnCount(safe.items));
 }
 
 /// Only a row that starts with a pipe may be a guessed table header. A list
@@ -1107,13 +1138,12 @@ fn startsWithPipe(row: []const u8) bool {
 }
 
 /// The open line after a held header row decides whether the preview adds a
-/// delimiter row. Empty, or the start of a delimiter row with no dash yet
-/// (`|`, `| :`): it adds one. A delimiter row with a dash makes the table by
-/// itself, so the preview waits and does not add a second one. Any other line,
-/// such as a second text row, means the header is not a table.
+/// delimiter row. Empty, or a line of only delimiter bytes that can still be
+/// the delimiter row (`|`, `| :`, `|---`): it adds one, which stands in for
+/// that line. Any other line, such as a second text row, `###`, or `> `,
+/// means the header is not a table.
 fn acceptsDelimiterNext(open: []const u8) bool {
-    if (open.len == 0) return true;
-    return startsWithPipe(open) and hasOnlyDelimiterBytes(open) and !bp.isSeparatorLine(open);
+    return hasOnlyDelimiterBytes(open);
 }
 
 fn hasOnlyDelimiterBytes(line: []const u8) bool {
@@ -5395,13 +5425,69 @@ test "a header row that leaves no room for a delimiter row never previews as a t
     defer header.deinit(alloc);
     const header_end = " |\n";
     try header.appendSlice(alloc, "| ");
-    try header.appendNTimes(alloc, 'h', ansi.max_pipe_buffer_bytes - 2 - "| ".len - header_end.len);
+    // So that the shortest delimiter row, `-|`, does not fit after it.
+    try header.appendNTimes(alloc, 'h', ansi.max_pipe_buffer_bytes - "-|".len - "| ".len - header_end.len);
     try header.appendSlice(alloc, header_end);
     const pushed = try std.mem.concat(alloc, u8, &.{ header.items, "| :" });
     defer alloc.free(pushed);
     const whole = try std.mem.concat(alloc, u8, &.{ header.items, "| :--- |\nafter\n" });
     defer alloc.free(whole);
     try expectShownBeforeFinal(alloc, pushed, whole);
+}
+
+/// A pipe line of `total_bytes` bytes: `| `, then `fill`, then `line_end`.
+fn pipeLineOfLength(alloc: Allocator, total_bytes: usize, fill: u8, line_end: []const u8) ![]u8 {
+    const start = "| ";
+    const line = try alloc.alloc(u8, total_bytes);
+    @memcpy(line[0..start.len], start);
+    @memset(line[start.len .. total_bytes - line_end.len], fill);
+    @memcpy(line[total_bytes - line_end.len ..], line_end);
+    return line;
+}
+
+test "a header row whose open delimiter row cannot fit under the cap never previews as a table" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { header_bytes: usize, open: []const u8, rest: []const u8 }{
+        .{ .header_bytes = 32765, .open = "| :", .rest = "--- |\nafter\n" },
+        .{ .header_bytes = 32760, .open = "| :-------", .rest = " |\nafter\n" },
+    };
+    for (cases) |case| {
+        const header = try pipeLineOfLength(alloc, case.header_bytes, 'h', " |\n");
+        defer alloc.free(header);
+        // The whole delimiter row cannot fit, so the commit keeps the rows as prose.
+        try std.testing.expect(case.header_bytes + case.open.len + 1 > ansi.max_pipe_buffer_bytes);
+        const pushed = try std.mem.concat(alloc, u8, &.{ header, case.open });
+        defer alloc.free(pushed);
+        const whole = try std.mem.concat(alloc, u8, &.{ header, case.open, case.rest });
+        defer alloc.free(whole);
+        try expectShownBeforeFinal(alloc, pushed, whole);
+    }
+}
+
+test "a header row followed by block markers that start no delimiter row never previews as a table" {
+    const alloc = std.testing.allocator;
+    try expectShownBeforeFinal(alloc, "| A | B |\n###", "| A | B |\n### Heading\n");
+    try expectShownBeforeFinal(alloc, "| A | B |\n> ", "| A | B |\n> quoted\n");
+}
+
+test "an open first pipe line with no room for a delimiter row shows only its decided words" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { bytes: usize, fill: u8, end: []const u8 }{
+        // One column: the header fits, and the shortest delimiter row does not.
+        .{ .bytes = 32766, .fill = 'a', .end = " **bo" },
+        // Escaped, the line is four times as long as it is raw.
+        .{ .bytes = 8197, .fill = 0x1b, .end = " **bo" },
+        // Two columns: the shortest delimiter row fits, and the committed
+        // table probe's `|---|---|` does not.
+        .{ .bytes = ansi.max_pipe_buffer_bytes - 6, .fill = 'a', .end = " | b **bo" },
+    };
+    for (cases) |case| {
+        const pushed = try pipeLineOfLength(alloc, case.bytes, case.fill, case.end);
+        defer alloc.free(pushed);
+        const whole = try std.mem.concat(alloc, u8, &.{ pushed, " and no close\n" });
+        defer alloc.free(whole);
+        try expectShownBeforeFinal(alloc, pushed, whole);
+    }
 }
 
 /// Counts what the cut-point check compared and skipped.
