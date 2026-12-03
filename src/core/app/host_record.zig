@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const json_decode = @import("../shared/json_decode.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 
@@ -149,12 +150,13 @@ pub fn encode(alloc: Allocator, record: Record) ![]u8 {
 
 /// Reads record `group_id` from `bytes`, copying every string into `arena`.
 /// Rejects another version, a malformed file, any unsafe id or profile name,
-/// and a profile list that doesn't match the sessions.
+/// and a profile list that doesn't match the sessions. `encode` writes each
+/// id and name as a JSON string, so one saved as an array of numbers is not
+/// fx's.
 pub fn decode(arena: Allocator, group_id: []const u8, bytes: []const u8) !Record {
     if (!isValidId(group_id)) return error.InvalidHostRecord;
-    const parsed = std.json.parseFromSlice(Wire, arena, bytes, .{ .ignore_unknown_fields = true }) catch
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true }) catch
         return error.InvalidHostRecord;
-    const wire = parsed.value;
     if (wire.version != format_version) return error.InvalidHostRecord;
     const sessions = try arena.alloc([]const u8, wire.sessions.len);
     for (wire.sessions, sessions) |id, *copy| {
@@ -437,6 +439,20 @@ test "restoring holds for fuzzed sets of records" {
     });
 }
 
+test "a host record reads its session ids and profiles only from JSON strings" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const record = try decode(arena, "0123456789abcdef", "{\"version\":1,\"updated_ms\":1,\"sessions\":[\"s1\",\"s2\"],\"profiles\":[\"main\",null]}");
+    try std.testing.expectEqualStrings("s1", record.sessions[0]);
+    try std.testing.expectEqualStrings("main", record.profiles[0].?);
+    // "s1" and "main" as arrays of their bytes, which `encode` never writes.
+    for ([_][]const u8{
+        "{\"version\":1,\"updated_ms\":1,\"sessions\":[[115,49],\"s2\"],\"profiles\":[\"main\",null]}",
+        "{\"version\":1,\"updated_ms\":1,\"sessions\":[\"s1\",\"s2\"],\"profiles\":[[109,97,105,110],null]}",
+    }) |bytes| try std.testing.expectError(error.InvalidHostRecord, decode(arena, "0123456789abcdef", bytes));
+}
+
 test "a host record file decodes or is refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzDecode, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -445,6 +461,8 @@ test "a host record file decodes or is refused on fuzzed bytes" {
             "{\"version\":2}",
             "[]",
             "\xff\x00{",
+            // A session id as an array of its bytes, which fx never writes.
+            "{\"version\":1,\"updated_ms\":5,\"sessions\":[[97,98,99]]}",
         }) ++ @import("fuzz_corpus").host_record_decode.*),
     });
 }

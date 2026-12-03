@@ -74,7 +74,9 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
     // Checked before the config request, so a hung-up terminal ends the install with no request.
     if (action == .install) try failIfTerminalsHungUp();
     const config_url = try alloc.print("{s}/api/slack/install/config", .{origin});
-    const config = (try json_decode.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
+    // fx.sh answers with JSON strings, which `validate_config` then checks,
+    // so a field as an array of numbers is refused.
+    const config = (try json_decode.text_only.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
     try validate_config(config);
     const token_url = if (test_origin(origin)) try alloc.print("{s}/api/oauth.v2.access", .{origin}) else "https://slack.com/api/oauth.v2.access";
     const identity_url = if (test_origin(origin)) try alloc.print("{s}/api/auth.test", .{origin}) else "https://slack.com/api/auth.test";

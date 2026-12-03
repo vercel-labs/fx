@@ -713,6 +713,8 @@ fn fuzzStoreDocument(_: void, smith: *std.testing.Smith) !void {
         try testing.expectEqualStrings(a.credential, b.credential);
         try testing.expectEqualStrings(a.workspace orelse "", b.workspace orelse "");
         try testing.expectEqual(a.workspace == null, b.workspace == null);
+        try testing.expectEqualStrings(a.mod_name orelse "", b.mod_name orelse "");
+        try testing.expectEqual(a.mod_name == null, b.mod_name == null);
     }
 }
 
@@ -753,7 +755,8 @@ test "a saved server's name, address, mod and credential read only from JSON str
 
 test "a store document that parses always saves back readable" {
     try std.testing.fuzz({}, fuzzStoreDocument, .{
-        .corpus = &.{
+        // Its first read is a slice, so each seed is saved with its length.
+        .corpus = &(@import("fuzz_seed").slices(.{
             "{\"version\":2,\"servers\":[]}",
             "{\"version\":1,\"imported_v1\":true,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{}\"}]}",
             "{\"version\":2,\"servers\":[{\"name\":\"github\",\"url\":\"https://mcp.example.com/mcp\",\"workspace\":\"/Users/example/a\",\"credential\":\"{\\\"access\\\":\\\"a\\\"}\"}]}",
@@ -763,9 +766,15 @@ test "a store document that parses always saves back readable" {
             // workspace path that is not UTF-8, which it does.
             "{\"version\":2,\"servers\":[{\"name\":[103],\"url\":\"u\",\"credential\":\"{}\"}]}",
             "{\"version\":2,\"servers\":[{\"name\":\"g\",\"url\":\"u\",\"workspace\":[47,255],\"credential\":\"{}\"}]}",
+            // A mod server's login.
+            "{\"version\":2,\"servers\":[{\"name\":\"fs\",\"url\":\"https://a.example/mcp\",\"mod_name\":\"alpha\",\"credential\":\"{}\"}]}",
             "not json",
-        },
+        }) ++ @import("fuzz_corpus").mcp_credential_store.*),
     });
+}
+
+test "every saved input of the mcp_credential_store fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_credential_store);
 }
 
 test "one fx holds a login's refresh lock at a time, and each login has its own" {

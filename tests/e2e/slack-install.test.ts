@@ -233,6 +233,40 @@ function slackHangupEnv(home: string, origin: string) {
   return fxChildEnv({ HOME: home, FX_NO_OPEN_BROWSER: '1', FX_TEST_SLACK_ORIGIN: origin, FX_DISABLE_KEYCHAIN: '1', FX_AUTO_UPGRADE: '0', FX_TEST_SKIP_ONBOARDING: '1', FX_SOUND: '0' });
 }
 
+test('a Slack config whose fields are lists of bytes is refused before fx waits for the browser', async () => {
+  const config: Record<string, string> = { client_id: '123.456', app_id: 'AFX', team_id: 'TVERCEL', scope: 'app_mentions:read', redirect_uri: 'https://fx.sh/api/slack/oauth/callback' };
+  // The config as fx.sh sends it, then a field as an array of its bytes.
+  for (const key of [null, 'client_id', 'team_id']) {
+    const home = mkdtempSync(join(tmpdir(), 'fx-slack-config-'));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const served = key === null ? config : { ...config, [key]: [...Buffer.from(config[key]!)] };
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      if (new URL(request.url).pathname === '/api/slack/install/config') return Response.json(served);
+      return new Response('Not found', { status: 404 });
+    } });
+    cleanup.push(() => server.stop(true));
+    const proc = Bun.spawn([FX_BIN, 'slack', 'install', '--json'], { env: slackHangupEnv(home, `http://127.0.0.1:${server.port}`), stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+    cleanup.push(() => { try { proc.kill(); } catch {} });
+    let stderr = '';
+    const reading = (async () => { for await (const chunk of proc.stderr) stderr += new TextDecoder().decode(chunk); })();
+    const until = Date.now() + 10_000;
+    while (Date.now() < until && proc.exitCode === null && !stderr.includes('Open on this computer')) await Bun.sleep(10);
+    if (key === null) {
+      // A config fx can read: fx waits for the browser.
+      expect(stderr).toContain('Open on this computer');
+      expect(proc.exitCode).toBeNull();
+      proc.kill();
+    } else {
+      // fx refuses the config and never starts to wait.
+      expect(stderr).not.toContain('Open on this computer');
+      expect(await proc.exited).not.toBe(0);
+      await reading;
+      expect(stderr).not.toContain('Open on this computer');
+    }
+    expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
+  }
+}, 40_000);
+
 test('FXC-2568: fx slack install exits 129 quietly when its terminal hangs up while it waits for the browser', async () => {
   const home = mkdtempSync(join(tmpdir(), 'fx-slack-hangup-'));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
