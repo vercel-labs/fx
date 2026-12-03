@@ -30,19 +30,19 @@
 \* when the host filled it; then hookLog records the hooks and the socket's
 \* steps in the order they ran, and HookOrder states that order as the code
 \* runs it today:
-\*   src/core/agent/runtime/orchestrator.zig, streamMainCompletion
+\*   src/libfx/agent/runtime/orchestrator.zig, streamMainCompletion
 \*     PreModelRequest, the model request, then PostModelRequest
 \*   orchestrator.zig, processQueuedPromptLoop
 \*     the loop over the prepared calls runs PreToolUse for every call of the
 \*     step before any call is reviewed, asked about, or run; then each call
 \*     in turn; then PostToolBatch, after the step's last call, before the
 \*     next model request
-\*   src/core/agent/runtime/user_hooks.zig, preToolUse
+\*   src/libfx/agent/runtime/user_hooks.zig, preToolUse
 \*     returns at once for a call that is not ready: a call to a name the host
 \*     did not make available, or a provider tool, gets no PreToolUse
 \*   src/host/tools/tool_admission.zig, permissionRequestVerdictOf
 \*     the PermissionRequest hooks run right before the host would be asked
-\*   src/core/agent/runtime/tool_batch.zig, appendToolResultContent
+\*   src/libfx/agent/runtime/tool_batch.zig, appendToolResultContent
 \*     PostToolUse (or PostToolUseFailure) runs on the tool's own output as
 \*     its result is recorded, before the next call; a denied call and an
 \*     unsupported one get none
@@ -51,7 +51,7 @@
 \* for the person, and AskWithoutPolicy covers that answer as the host's).
 \* After PowerOff the host runs no hooks. The engine reaches the user's hooks
 \* only through that field:
-\*   src/core/agent/runtime/user_hooks.zig, TurnHooks
+\*   src/libfx/agent/runtime/user_hooks.zig, TurnHooks
 \*     a turn's hooks are the UserHooksRuntime the host passes in its
 \*     lifecycle context (acp/prompt.zig and the TUI pass the session's);
 \*     active() is false without one, and every hook runs through its
@@ -72,11 +72,11 @@
 \*   src/core/terminal/native_session.zig, writeAction
 \*     once the turn is cancelled, each lease step returns Cancelled, the
 \*     deferred release among them
-\*   src/core/agent/runtime/orchestrator.zig, processQueuedPromptLoop
+\*   src/libfx/agent/runtime/orchestrator.zig, processQueuedPromptLoop
 \*     the turn tracks the session before the write runs, and stops tracking
 \*     it only when the write succeeded; a second write to the same session
 \*     keeps the one entry (finalization.zig track_agent_terminal_lease)
-\*   src/core/agent/runtime/finalization.zig, finish and leaveOpenForResume
+\*   src/libfx/agent/runtime/finalization.zig, finish and leaveOpenForResume
 \*     however the turn ends, cancelled or not, it asks the host to release
 \*     every session it still tracks; a release that meets a person's lease
 \*     or no session counts as done (shell.zig LeaseReleaseRun)
@@ -89,16 +89,16 @@
 \* carries every model request, and the host owns every credential. The
 \* provider part follows a turn's requests and the cache warmer's pings, as
 \* the code runs them today:
-\*   src/core/agent/runtime/gateway_step.zig, streamModelCompletion
+\*   src/libfx/agent/runtime/gateway_step.zig, streamModelCompletion
 \*     every model request goes through the provider it is given; the turn,
 \*     the compactor, image and vision requests are given the socket's
-\*   src/core/agent/runtime/orchestrator.zig, armCacheWarming
+\*   src/libfx/agent/runtime/orchestrator.zig, armCacheWarming
 \*     the warmer is armed with the socket's provider, and each ping is the
 \*     last request again, sent through it (cache_warmer.zig sendPing)
-\*   src/core/agent/runtime/credential_renewal.zig, loadCheckingSignIn
+\*   src/libfx/agent/runtime/credential_renewal.zig, loadCheckingSignIn
 \*     after the provider refuses a turn's credential, the engine asks the
 \*     host for a new one through Socket.refresh_gateway_credential
-\*   src/core/agent/runtime/cache_warmer.zig, adoptStoredCredential
+\*   src/libfx/agent/runtime/cache_warmer.zig, adoptStoredCredential
 \*     after the provider refuses a ping's credential, the warmer gets the
 \*     stored login through the host's reader (StoredCredentialReader),
 \*     which the host gives it when it creates the warmer; before that, the
@@ -114,12 +114,12 @@
 \* fills, as the subagent host does for a child) decides what each tool call
 \* may do. The authority part follows a step's calls as the code runs them
 \* today:
-\*   src/core/agent/runtime/orchestrator.zig, processQueuedPromptLoop
+\*   src/libfx/agent/runtime/orchestrator.zig, processQueuedPromptLoop
 \*     each call asks the host for its authority (resolveLiveToolAuthority)
 \*     before it is reviewed or asked about, asks again after the
 \*     permission check until the host's generation holds, and runs with
 \*     the authority it got (the call's .live_authority)
-\*   src/core/agent/runtime/deps.zig, LiveToolAuthorityProvider
+\*   src/libfx/agent/runtime/deps.zig, LiveToolAuthorityProvider
 \*     the answer borrows the call's action arena, which lives through the
 \*     call's admission and run and no longer
 \* Modelling choices: the asks of one call are one step, and the host's

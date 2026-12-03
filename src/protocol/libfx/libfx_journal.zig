@@ -1,7 +1,7 @@
 //! The ACP side of the libfx journal. A journaled session sends each event
 //! to the host as a `_sh.fx/journal/append` notification, in `seq` order, and
 //! opens from the events the host stored through `_sh.fx/journal/open`.
-//! The events themselves are `core/agent/runtime/journal.zig`'s.
+//! The events themselves are `src/libfx/agent/runtime/journal.zig`'s.
 const std = @import("std");
 const observation = @import("../../libfx/lib.zig").observation;
 const jsonrpc = @import("../jsonrpc.zig");

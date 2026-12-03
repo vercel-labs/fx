@@ -8,7 +8,7 @@
 (*     (`user` or `steering`) and `input_delivered` carrying the prompt id *)
 (*     (`src/core/session/session_adapter.zig` `recordInputAccepted`,      *)
 (*     `writePieces` with `input_delivered`, `recordInputsWithdrawn`;      *)
-(*     `src/core/agent/worker_runtime.zig` `accepted_input_hooks`;         *)
+(*     `src/libfx/agent/worker_runtime.zig` `accepted_input_hooks`;         *)
 (*     `src/core/app/app_session_runtime.zig`                              *)
 (*     `restorePendingAcceptedInputs`).                                    *)
 (*     fx acp follows a2 too, with two steps of its own: `HandBack`, where *)

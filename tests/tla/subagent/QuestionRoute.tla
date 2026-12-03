@@ -93,7 +93,7 @@ Finish(a) ==
 \* A running turn takes its waiting mail at the step boundary before its
 \* next model request, so a new tool call, main's box included, starts only
 \* with no mail waiting (`takeSteeringBoundaryIntoInner` in
-\* src/core/agent/worker_runtime.zig).
+\* src/libfx/agent/worker_runtime.zig).
 BeginTool(a) ==
     /\ turn[a] = "running"
     /\ mail[a] = <<>>

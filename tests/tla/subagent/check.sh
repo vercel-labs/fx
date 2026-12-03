@@ -5,7 +5,7 @@
 #
 # StopMessage models main's stop and its next messages to a subagent
 # (Runtime.stopChild and the message path in tool_host.zig, and the subagent
-# group in src/core/agent/runtime/parallel_execution.zig). stop-message.cfg and
+# group in src/libfx/agent/runtime/parallel_execution.zig). stop-message.cfg and
 # stop-message-deep.cfg are the design and must pass, with every rule.
 # stop-message-today.cfg, -today-order.cfg, -today-loss.cfg and
 # -today-start.cfg are fx before it, one defect each. Each
@@ -96,7 +96,7 @@
 #
 # MainMail models how a subagent's report or message reaches main
 # (postMailWith, takeSteeringBoundaryIntoInner and finishProcessing in
-# src/core/agent/worker_runtime.zig, runAskTurn in src/core/cli/cli_ask.zig)
+# src/libfx/agent/worker_runtime.zig, runAskTurn in src/core/cli/cli_ask.zig)
 # and what wait says about it (Runtime.waitForMail in tool_host.zig).
 # main-mail.cfg is the design where turns take mail, the app and fx ask;
 # main-mail-acp.cfg is ACP, whose turns never do. Both must pass.

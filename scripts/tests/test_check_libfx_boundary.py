@@ -277,8 +277,8 @@ class HostThroughLibTests(unittest.TestCase):
         found = self.report(
             {
                 "src/core/app/a.zig": 'const libfx = @import("../../libfx/lib.zig");\n',
-                "src/libfx/lib.zig": 'pub const agent_runtime = @import("../core/agent/agent_runtime.zig");\n',
-                "src/core/agent/agent_runtime.zig": "",
+                "src/libfx/lib.zig": 'pub const agent_runtime = @import("agent/agent_runtime.zig");\n',
+                "src/libfx/agent/agent_runtime.zig": "",
             }
         )
         self.assertEqual(([], [], []), (found.new, found.stale, found.closed))
@@ -286,12 +286,12 @@ class HostThroughLibTests(unittest.TestCase):
     def test_a_new_direct_engine_import_from_the_host_fails(self) -> None:
         found = self.report(
             {
-                "src/core/app/a.zig": 'const std = @import("std");\nconst worker = @import("../agent/worker_runtime.zig");\n',
-                "src/core/agent/worker_runtime.zig": "",
+                "src/core/app/a.zig": 'const std = @import("std");\nconst worker = @import("../../libfx/agent/worker_runtime.zig");\n',
+                "src/libfx/agent/worker_runtime.zig": "",
             }
         )
         self.assertEqual(
-            [("src/core/app/a.zig", 2, "src/core/agent/worker_runtime.zig", "agent and worker")],
+            [("src/core/app/a.zig", 2, "src/libfx/agent/worker_runtime.zig", "agent and worker")],
             [(e.source, e.line, e.target, e.area) for e in found.new],
         )
 
@@ -331,7 +331,7 @@ class HostThroughLibTests(unittest.TestCase):
 
     def test_each_area_the_plan_sends_to_libfx_counts(self) -> None:
         targets = {
-            "src/core/agent/worker_runtime.zig": "agent and worker",
+            "src/libfx/agent/worker_runtime.zig": "agent and worker",
             "src/core/session/session.zig": "session",
             "src/libfx/compactor/compactor.zig": "compactor",
             "src/libfx/subagent/authority.zig": "subagent",
@@ -365,7 +365,7 @@ class HostThroughLibTests(unittest.TestCase):
                 "src/host/permissions/auto_classifier.zig": "",
                 "src/core/config/config.zig": "",
                 "src/ui/render.zig": 'const w = @import("../core/agent/worker_runtime.zig");\n',
-                "src/core/agent/worker_runtime.zig": "",
+                "src/libfx/agent/worker_runtime.zig": "",
             }
         )
         self.assertEqual(([], [], []), (found.new, found.stale, found.closed))
@@ -378,8 +378,8 @@ class HostThroughLibTests(unittest.TestCase):
                 {
                     **ROOTS,
                     "src/acp/server.zig": "",
-                    "src/core/app/a.zig": 'const w = @import("../agent/worker_runtime.zig");\nconst c = @import("../../libfx/compactor/compactor.zig");\n',
-                    "src/core/agent/worker_runtime.zig": "",
+                    "src/core/app/a.zig": 'const w = @import("../../libfx/agent/worker_runtime.zig");\nconst c = @import("../../libfx/compactor/compactor.zig");\n',
+                    "src/libfx/agent/worker_runtime.zig": "",
                     "src/libfx/compactor/compactor.zig": "",
                     check_libfx_boundary.HOST_BASELINE: "src/core/app/a.zig -> src/libfx/compactor/compactor.zig\nsrc/main.zig -> src/core/session/session.zig\n",
                 },
@@ -389,7 +389,7 @@ class HostThroughLibTests(unittest.TestCase):
                 status = check_libfx_boundary.main(["--repo", str(root), "--closed", "compactor"])
         self.assertEqual(1, status)
         text = stderr.getvalue()
-        self.assertIn("src/core/app/a.zig:1 imports src/core/agent/worker_runtime.zig directly (agent and worker); reach it through src/libfx/lib.zig", text)
+        self.assertIn("src/core/app/a.zig:1 imports src/libfx/agent/worker_runtime.zig directly (agent and worker); reach it through src/libfx/lib.zig", text)
         self.assertIn("src/main.zig -> src/core/session/session.zig is in the baseline but no longer imported; remove the line", text)
         self.assertIn("src/core/app/a.zig:2 imports src/libfx/compactor/compactor.zig, in a closed area (compactor)", text)
 

@@ -40,9 +40,9 @@ All paths are relative to fx at `46408935b`.
 - `src/core/session/session_event.zig::Envelope` (line 847) and
   `src/core/session/session_event.zig::ConversationEvent` (line 174) are
   today's line envelope and history event kinds.
-- `src/core/agent/runtime/deps.zig::AgentRuntimeDeps` (line 189) holds the
+- `src/libfx/agent/runtime/deps.zig::AgentRuntimeDeps` (line 189) holds the
   persistence callbacks the agent loop uses.
-- `src/core/agent/runtime/orchestrator.zig:3857` (`persistRecoveryCheckpoint`)
+- `src/libfx/agent/runtime/orchestrator.zig:3857` (`persistRecoveryCheckpoint`)
   rebuilds the whole current turn at each of 13 step boundaries.
 - The four host copies of the save logic:
   `src/core/app/app_session_runtime.zig::Persistence` (line 1210),
@@ -1657,7 +1657,7 @@ rewriting a cached prompt prefix):
   - **Carrier:** no provider gets a note as a message of its own. Each
     request appends a note to the end of the last tool result of its step,
     past that step's permission feedback, the same way for a live and a
-    resumed turn (`src/core/agent/stream_provider.zig` carryContextNotes);
+    resumed turn (`src/libfx/agent/stream_provider.zig` carryContextNotes);
     the saved order does not change. The session-start instructions always
     say what such a block is and that the user's instructions come first
     (`src/builtins/context.zig` project_instruction_guidance), so they do
@@ -1736,7 +1736,7 @@ permission mode does not rewrite a cached prompt prefix):
     boundary, before its steering. It rides on the turn's user message when
     the change happened between turns, and on the tool result of the step
     that made it otherwise. Tool output escapes the tag the way it escapes
-    `<scoped-rules` (`src/core/agent/stream_provider.zig` carryContextNotes).
+    `<scoped-rules` (`src/libfx/agent/stream_provider.zig` carryContextNotes).
     The system prompt says what the block is and that its values replace
     the runtime context from then on (`src/builtins/system_prompt.md`);
     without that line, GPT-6.1 kept the instructions' permission mode.
@@ -1748,7 +1748,7 @@ permission mode does not rewrite a cached prompt prefix):
     turn, so nothing the turn already saved is written again (D87). The
     summary record is one write, with its copy in it. Later turns and
     resumes read the copy from the summary and send the same bytes after it
-    (`src/core/agent/runtime/runtime_context.zig` restartAfterSummary,
+    (`src/libfx/agent/runtime/runtime_context.zig` restartAfterSummary,
     `tests/tla/prompt_context/PromptCache.tla` "summary"). A turn that
     captured its own copy keeps it, and so does a turn the summary kept:
     the requests after the summary then send the kept turn's copy, not the

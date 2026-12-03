@@ -194,7 +194,7 @@ export function committedRootTurns(home: string): number {
 /// Waits until the saved root sessions hold more than `after` committed
 /// turns. A fake model holds a child's answer on it: a report that arrives
 /// while the parent's turn still runs joins that turn (`postMail` in
-/// `src/core/agent/worker_runtime.zig`), so the receipt never gets its own
+/// `src/libfx/agent/worker_runtime.zig`), so the receipt never gets its own
 /// step.
 export async function waitForRootTurnCommitted(home: string, after = 0, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -207,7 +207,7 @@ export async function waitForRootTurnCommitted(home: string, after = 0, timeoutM
 
 /// Holds a fake child's answer until the parent has saved the turn that sent
 /// its message. A report that arrives while that turn still runs joins it
-/// (`postMail` in `src/core/agent/worker_runtime.zig`), and the receipt would
+/// (`postMail` in `src/libfx/agent/worker_runtime.zig`), and the receipt would
 /// get no request of its own, so a test's request counts and its reading of
 /// the report would depend on which side is faster. A wait gives up after
 /// `waitMs` (`waitForRootTurnCommitted`'s bound when unset): keep it below the

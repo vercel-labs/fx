@@ -100,7 +100,7 @@ function allReports(raw: string): Record<string, unknown>[] {
 }
 const DEFAULT_MODEL = "spacexai/grok-4.7";
 /** What fx says when it cannot connect to the model catalog and drops fast
- * mode (`catalogDownNotice` in `src/core/agent/runtime/orchestrator.zig`). */
+ * mode (`catalogDownNotice` in `src/libfx/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_FAST_NOTICE =
   "fx couldn't connect to AI Gateway to load the model catalog, so fast mode is off until it loads. Check your network connection or firewall.";
 const DELAY_MS = 32_500;
@@ -6666,7 +6666,7 @@ describe("gateway stream lifecycle", () => {
   });
 
   // The repeated shell failure guard (`ShellExecutionFailureRetryState` in
-  // src/core/agent/runtime/tool_admission.zig) ends a turn only when the same
+  // src/libfx/agent/runtime/tool_admission.zig) ends a turn only when the same
   // command fails in three steps in a row with no file change in between.
   const SHELL_FAILURE_STOP = "Repeated identical shell failures stopped the tool loop.";
   const FAILING_SCRIPT = "echo 'label is 84 chars, max 80' >&2\nexit 1\n";
@@ -16992,7 +16992,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 // Statuses and streams the request-recovery campaign found ending turns that a
 // resend outlives: every 5xx retries like 503, a failure fx does not retry
 // names its own status, and a stream event that is not JSON is resent like a
-// dropped stream (src/core/agent/stream_provider.zig FailureKind.fromHttpStatus,
+// dropped stream (src/libfx/agent/stream_provider.zig FailureKind.fromHttpStatus,
 // src/gateway/client.zig consumeSseStreamTraced).
 describe("request recovery across statuses and garbled streams", () => {
   function statusResponse(status: number, body: string, contentType = "application/json"): Response {

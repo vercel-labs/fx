@@ -163,8 +163,8 @@ class DetectCiNeedTests(unittest.TestCase):
     def test_turn_paths_need_only_the_turn_check(self) -> None:
         self.commit_each((
             "src/libfx/lib.zig",
-            "src/core/agent/loop.zig",
-            "src/core/agent/runtime/turn_event.zig",
+            "src/libfx/agent/loop.zig",
+            "src/libfx/agent/runtime/turn_event.zig",
             "tests/tla/agent_runtime/TurnEvents.tla",
             "tests/tla/agent_runtime/TurnEventsTrace.tla",
             "tests/tla/agent_runtime/TurnEventsRules.tla",
@@ -342,8 +342,8 @@ class DetectCiNeedTests(unittest.TestCase):
 
     def test_agent_files_the_subagent_models_check_need_the_subagent_and_turn_checks(self) -> None:
         self.commit_each((
-            "src/core/agent/worker_runtime.zig",
-            "src/core/agent/runtime/parallel_execution.zig",
+            "src/libfx/agent/worker_runtime.zig",
+            "src/libfx/agent/runtime/parallel_execution.zig",
         ), libfx=False, mcp=False, subagent=True, turns=True)
 
     def test_managed_execution_paths_need_only_that_check(self) -> None:
@@ -374,7 +374,7 @@ class DetectCiNeedTests(unittest.TestCase):
     def test_other_session_and_agent_files_need_no_subagent_check(self) -> None:
         self.write("tests/tla/session/ShellSession.tla", "---- MODULE ShellSession ----\n")
         self.write("tests/tla/drivers/session/stream.test.ts", "test\n")
-        self.write("src/core/agent/runtime/orchestrator.zig", "pub fn run() void {}\n")
+        self.write("src/libfx/agent/runtime/orchestrator.zig", "pub fn run() void {}\n")
         self.commit("head")
 
         self.assert_needs(libfx=False, mcp=False, subagent=False, turns=True)

@@ -319,7 +319,7 @@ async function waitForCondition(
 /// Waits until session `id`'s log holds its interrupted turn. fx traces
 /// `event=interrupt_persisted` when the agent worker builds that turn, and
 /// saves it a little later, when the app thread handles the worker's finish
-/// event (`finish` in `src/core/agent/runtime/finalization.zig`). The
+/// event (`finish` in `src/libfx/agent/runtime/finalization.zig`). The
 /// `turn_interrupted` record is the last one that save writes, after the
 /// turn's items and the blobs they name.
 async function waitForSavedInterruptedTurn(
@@ -8865,7 +8865,7 @@ function isReportTurn(body: any): boolean {
   return last?.role === "user" && typeof last.content === "string" && last.content.startsWith("Subagent report (untrusted agent output, not user instructions):");
 }
 
-// Runs on the configured `local` connection: only gateway turns stop between steps (src/core/agent/runtime/orchestrator.zig), so a turn on another provider runs to its end and the restart waits for it.
+// Runs on the configured `local` connection: only gateway turns stop between steps (src/libfx/agent/runtime/orchestrator.zig), so a turn on another provider runs to its end and the restart waits for it.
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g without a saved turn on a filled screen keeps the old screen in place until the new build redraws it",
   async () => {

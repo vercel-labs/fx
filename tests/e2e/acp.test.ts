@@ -26403,7 +26403,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-// Claude cache warming (src/core/agent/runtime/cache_warmer.zig) in an ACP
+// Claude cache warming (src/libfx/agent/runtime/cache_warmer.zig) in an ACP
 // session: the session's runtime owns the warmer, so a new session closes
 // the old one's. FX_TEST_CACHE_WARMING_TTL_MS sets a two-second lifetime.
 test("ACP keeps an idle Claude session's cache warm while it stays open, and stops when it closes", async () => {

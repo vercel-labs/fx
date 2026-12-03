@@ -20,7 +20,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 # tests/tla/import_rules/ImportRules.tla sees only the modules the reader
 # reports, so a change to the reader's list must change this one too.
 FRONT_DOORS = {
-    "src/core/agent": "agent.zig",
+    "src/libfx/agent": "agent.zig",
     "src/core/agents": "agents.zig",
     "src/libfx/hooks": "hooks.zig",
     "src/libfx/permissions": "permissions.zig",
@@ -132,7 +132,7 @@ class ImportGraphTests(unittest.TestCase):
         self.assertEqual("src/core/agents", module_of("src/core/agents/agent.zig"))
         self.assertEqual("src/libfx/session_manager", module_of("src/libfx/session_manager/log/reader.zig"))
         self.assertIsNone(module_of("src/core/agents_menu.zig"))
-        self.assertEqual("src/core/agent", module_of("src/core/agent/worker_runtime.zig"))
+        self.assertEqual("src/libfx/agent", module_of("src/libfx/agent/worker_runtime.zig"))
         self.assertIsNone(module_of("src/core/agent_menu.zig"))
 
     def test_a_module_inside_another_module_owns_its_files(self) -> None:

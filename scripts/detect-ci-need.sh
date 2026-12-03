@@ -318,7 +318,7 @@ while IFS= read -r -d '' path; do
   # The turn event driver's libfx surfaces. Many of these paths start other
   # checks in the arms above, so they are checked here on their own.
   case "$path" in
-    sdk/* | src/napi_*.zig | src/wasm_core_main.zig | src/libfx/* | src/acp/* | src/libfx/agent/*)
+    sdk/* | src/napi_*.zig | src/wasm_core_main.zig | src/libfx/* | src/acp/*)
       require_turns "$path: code a turn runs through on libfx changed" ;;
     tests/tla/agent_runtime/TurnEvents* | tests/tla/agent_runtime/TurnRules.tla | tests/tla/agent_runtime/MCTurnEvents.tla | tests/tla/agent_runtime/turn-events*)
       require_turns "$path: turn event model changed" ;;
