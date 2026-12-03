@@ -385,7 +385,7 @@ pub fn redirection_kind(value: []const u8) ?RedirectionKind {
 }
 
 /// The control operators that end a command in a list or a pipeline.
-pub const list_operators = [_][]const u8{ ";", "|", "||", "&", "&&" };
+const list_operators = [_][]const u8{ ";", "|", "||", "&", "&&" };
 
 /// The control operators that `tokenize_argv` gives as tokens of their own,
 /// the ones control_operator_len reads: the list operators and the ones
