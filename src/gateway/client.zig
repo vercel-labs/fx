@@ -26,6 +26,7 @@ const json_depth = @import("../core/shared/json_depth.zig");
 const host_stream_provider = @import("host_stream_provider.zig");
 const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 const host_transport_testing = @import("host_transport_testing.zig");
@@ -5656,7 +5657,7 @@ fn consumeSseStreamTraced(
 
         if (std.mem.eql(u8, event_type, "response-metadata")) {
             if (root.object.get("modelId")) |model_val| {
-                if (model_val == .string and model_val.string.len > 0 and model_val.string.len <= 128) {
+                if (model_val == .string and model_val.string.len > 0 and model_val.string.len <= durable_model.max_bytes) {
                     if (resolved_model) |existing| {
                         if (!std.mem.eql(u8, existing, model_val.string)) {
                             generation_metadata_invalid = true;
@@ -6230,6 +6231,30 @@ test "consumeSseStream captures generation identity metadata" {
         completion.generation_id.?,
     );
     try std.testing.expect(!completion.generation_metadata_invalid);
+}
+
+test "consumeSseStream accepts response-metadata model IDs up to durable_model.max_bytes" {
+    const alloc = std.testing.allocator;
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const lengths = [_]usize{ 300, durable_model.max_bytes, durable_model.max_bytes + 1 };
+    for (lengths) |model_len| {
+        const model_id = try alloc.alloc(u8, model_len);
+        defer alloc.free(model_id);
+        @memset(model_id, 'm');
+        const payload = try alloc.print(
+            "data: {{\"type\":\"response-metadata\",\"modelId\":\"{s}\"}}\n\n" ++
+                "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}}}}\n\n",
+            .{model_id},
+        );
+        defer alloc.free(payload);
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqual(model_len > durable_model.max_bytes, completion.generation_metadata_invalid);
+    }
 }
 
 test "consumeSseStream captures the resolved routing provider" {
