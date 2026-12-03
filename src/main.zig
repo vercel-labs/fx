@@ -5525,6 +5525,13 @@ test "a /new whose scrollback handoff must wait keeps a waiting /model <name> un
     try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy != null);
     try std.testing.expect(app.model_cache.holdsModelQuery());
     try std.testing.expect(!app.model_cache.heldModelQueryIsStale());
+
+    // The full transcript closes and the switch goes ahead: the name was for
+    // the chat that closed.
+    app.terminal.alternate_screen_owner = .none;
+    try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, app.screenAgent());
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+    try std.testing.expect(app.model_cache.heldModelQueryIsStale());
 }
 
 test "partial session handoff resize cancels the pending transition without exiting" {
