@@ -5443,7 +5443,9 @@ fn handleKernelCheckpoint(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    return answerJournalMethod(state, alloc, msg, "Invalid checkpoint params", libfx_checkpoint.checkpoint);
+    var found = (try findJournalSession(state, alloc, msg, "Invalid checkpoint params")) orelse return;
+    defer found.parsed.deinit();
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_checkpoint.checkpoint(alloc, found.session, found.parsed.value));
 }
 
 /// `_sh.fx/session/restore` (`libfx_checkpoint.restore`).
@@ -5452,41 +5454,64 @@ fn handleKernelRestore(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    return answerJournalMethod(state, alloc, msg, "Invalid restore params", libfx_checkpoint.restore);
+    var found = (try findJournalSession(state, alloc, msg, "Invalid restore params")) orelse return;
+    defer found.parsed.deinit();
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_checkpoint.restore(alloc, found.session, found.parsed.value));
 }
 
-/// Parses a checkpoint, restore or snapshot request, finds its session, and
-/// writes what `method` answers for it. `invalid_params` names the request
-/// whose params do not parse.
-fn answerJournalMethod(
+/// A libfx journal request's params and the view of its session.
+const FoundJournalSession = struct {
+    parsed: std.json.Parsed(std.json.Value),
+    session: libfx_checkpoint.JournalSession,
+};
+
+/// Parses a checkpoint, restore, snapshot or journal request and finds its
+/// session. Null when it writes the error instead: `invalid_params` when the
+/// params do not parse, or the unknown session. The caller frees `parsed`.
+fn findJournalSession(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
     comptime invalid_params: []const u8,
-    comptime method: anytype,
-) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_params,
-        .message = invalid_params,
-    });
-    defer parsed.deinit();
-    const active = activeLibfxSession(state, parsed.value) orelse
-        return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const answer = try method(alloc, .{
+) !?FoundJournalSession {
+    var parsed = libfxSessionId(alloc, msg) catch {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = invalid_params,
+        });
+        return null;
+    };
+    const active = activeLibfxSession(state, parsed.value) orelse {
+        defer parsed.deinit();
+        try state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
+        return null;
+    };
+    return .{ .parsed = parsed, .session = .{
         .agent = &active.session_rt.agent,
+        .runtime = &active.session_rt,
         .journal = &active.journal,
         .write_mutex = &active.session_write_mutex,
         .attachments = state.host.cfg.host_attachments,
-    }, parsed.value);
+        .staged_images = &active.staged_images,
+        .staging_needed = &active.staging_needed,
+        .staging_limits = .{
+            .max_images = max_staged_images,
+            .max_bytes = max_staged_image_bytes,
+            .max_image_bytes = image_attachments.max_image_bytes,
+        },
+    } };
+}
+
+/// Writes a journal method's answer and frees it.
+fn writeJournalAnswer(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, answer: libfx_checkpoint.Answer) !void {
     defer answer.deinit(alloc);
     switch (answer) {
-        .result => |body| try state.writer.writeResponse(alloc, msg.id, body),
-        .failed => |err| try state.writer.writeError(alloc, msg.id, err),
+        .result => |body| try state.writer.writeResponse(alloc, id, body),
+        .failed => |err| try state.writer.writeError(alloc, id, err),
     }
 }
 
-/// Opens a new libfx session's journal from the events its host stored,
-/// passed as one JSON array attachment. No attachment is an empty journal.
+/// `_sh.fx/journal/open` (`libfx_checkpoint.openJournal`).
 fn handleKernelJournalOpen(
     state: *ServerState,
     alloc: Allocator,
@@ -5498,191 +5523,9 @@ fn handleKernelJournalOpen(
         .code = ErrorCode.invalid_params,
         .message = "The journal needs the sh.fx/journal capability in clientCapabilities._meta",
     });
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid journal params",
-    });
-    defer parsed.deinit();
-    const active = activeLibfxSession(state, parsed.value) orelse
-        return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const invalid: jsonrpc.RpcError = .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid journal",
-    };
-    const too_large: jsonrpc.RpcError = .{
-        .code = ErrorCode.invalid_params,
-        .message = "Journal is too large",
-    };
-    var events: ?[]u8 = null;
-    defer if (events) |bytes| alloc.free(bytes);
-    if (parsed.value.object.get("journalAttachment")) |reference| {
-        const attachment = host_attachments.idFromJson(reference) orelse
-            return state.writer.writeError(alloc, msg.id, invalid);
-        const store = state.host.cfg.host_attachments orelse return state.writer.writeError(alloc, msg.id, invalid);
-        events = store.take(alloc, attachment, libfx_journal.max_load_bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AttachmentUnavailable => return state.writer.writeError(alloc, msg.id, invalid),
-            error.AttachmentTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
-        };
-    }
-
-    var snapshot: ?[]u8 = null;
-    defer if (snapshot) |bytes| alloc.free(bytes);
-    if (parsed.value.object.get("snapshotAttachment")) |reference| {
-        const attachment = host_attachments.idFromJson(reference) orelse
-            return state.writer.writeError(alloc, msg.id, invalid);
-        const store = state.host.cfg.host_attachments orelse return state.writer.writeError(alloc, msg.id, invalid);
-        snapshot = store.take(alloc, attachment, journal_events.max_snapshot_bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AttachmentUnavailable => return state.writer.writeError(alloc, msg.id, invalid),
-            error.AttachmentTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
-        };
-    }
-
-    active.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer active.session_write_mutex.unlock(io_mod.getIo());
-    if (active.journal != null) return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_request,
-        .message = "Journal is already open",
-    });
-    // A host that stores every input before handing it in, as libfx's
-    // session executor does, needs no wait before a request carries one.
-    const inputs_durable = if (parsed.value.object.get("inputsDurable")) |value| switch (value) {
-        .bool => |durable| durable,
-        else => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Invalid journal params",
-        }),
-    } else false;
-    // A host with an image store stores each prompt image before it sends
-    // it, so the journal names stored images instead of holding their bytes.
-    const image_store = if (parsed.value.object.get("imageStore")) |value| switch (value) {
-        .bool => |enabled| enabled,
-        else => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Invalid journal params",
-        }),
-    } else false;
-    const window = imageWindowParam(parsed.value.object.get("imageWindow")) orelse return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid journal params",
-    });
-    var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &active.staged_images };
-    defer images.deinit();
-    const journal, const opened = libfx_journal.open(
-        alloc,
-        state.alloc,
-        &state.writer,
-        &active.session_rt,
-        events orelse "[]",
-        snapshot,
-        inputs_durable,
-        &images,
-        image_store,
-        window,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // The host stages them from its store, then opens again.
-        error.ImagesMissing => {
-            var needed: StagedTotals = .{ .images = active.staged_images.images.count(), .bytes = active.staged_images.bytes };
-            for (images.missing.values()) |size| {
-                needed.images +|= 1;
-                needed.bytes +|= size;
-            }
-            active.staging_needed = needed;
-            return writeImagesNeeded(state, alloc, msg.id, images.missing.keys());
-        },
-        error.AgentNotFresh => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_request,
-            .message = "A journal opens only on a new session",
-        }),
-        error.UnsupportedJournalVersion => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Journal was written by a newer fx",
-        }),
-        error.OutOfOrderJournalEvent => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "Journal events are out of order",
-        }),
-        error.JournalTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
-        error.JournalTooManyTurns => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = std.fmt.comptimePrint("Journal holds more than {d} turns", .{journal_events.max_history_turns}),
-        }),
-        error.InvalidJournal => return state.writer.writeError(alloc, msg.id, invalid),
-    };
-    defer opened.checkpoint_meta.free(alloc);
-    active.journal = journal;
-    // The history holds its own copies of every staged image it named.
-    active.staged_images.clear(state.alloc);
-    active.staging_needed = .{};
-    // The host runs the follow-ups the journal held, after any resume.
-    const follow_ups = active.journal.?.takeFollowUps();
-    defer journal_events.freePendingInputs(state.alloc, follow_ups);
-    var response: std.Io.Writer.Allocating = .init(alloc);
-    defer response.deinit();
-    try response.writer.print("{{\"turns\":{d},\"resumable\":{s}", .{
-        opened.turns,
-        if (opened.resumable) "true" else "false",
-    });
-    // The open turn stopped at the host's time, not in a crash.
-    if (opened.yielded) try response.writer.writeAll(",\"yielded\":true");
-    if (!opened.checkpoint_meta.isEmpty()) {
-        try response.writer.writeAll(",\"checkpointMeta\":");
-        try opened.checkpoint_meta.writeJson(&response.writer);
-    }
-    // The host's ids for the open turn and the last one, so a retried prompt
-    // can continue or skip its turn instead of running it twice.
-    if (opened.open_turn_id.slice()) |id| {
-        try response.writer.writeAll(",\"openTurnId\":");
-        try writeJsonStr(id, &response.writer);
-    }
-    if (opened.last_turn_id.slice()) |id| {
-        try response.writer.writeAll(",\"lastTurnId\":");
-        try writeJsonStr(id, &response.writer);
-    }
-    // The calls the open turn left running, which the host may have the
-    // resume run again instead of leaving them to the model.
-    const running = active.journal.?.ambiguousCalls();
-    if (running.len > 0) {
-        try response.writer.writeAll(",\"runningCalls\":[");
-        for (running, 0..) |call, index| {
-            if (index > 0) try response.writer.writeByte(',');
-            try response.writer.writeAll("{\"id\":");
-            try writeJsonStr(call.id, &response.writer);
-            try response.writer.writeAll(",\"name\":");
-            try writeJsonStr(call.name, &response.writer);
-            try response.writer.writeAll(",\"arguments\":");
-            try writeJsonStr(call.arguments_json, &response.writer);
-            try response.writer.writeByte('}');
-        }
-        try response.writer.writeByte(']');
-    }
-    try response.writer.writeAll(",\"followUps\":[");
-    for (follow_ups, 0..) |follow_up, index| {
-        if (index > 0) try response.writer.writeByte(',');
-        try response.writer.writeAll("{\"id\":");
-        try writeJsonStr(follow_up.id, &response.writer);
-        try response.writer.writeAll(",\"text\":");
-        try writeJsonStr(follow_up.text, &response.writer);
-        try response.writer.writeByte('}');
-    }
-    try response.writer.writeAll("]}");
-    try state.writer.writeResponse(alloc, msg.id, response.written());
-}
-
-/// Answers an open whose saved history names images the host has not
-/// staged: every such name, so one round of staging serves the next open.
-fn writeImagesNeeded(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, names: []const session_codec.ImageName) !void {
-    var response: std.Io.Writer.Allocating = .init(alloc);
-    defer response.deinit();
-    try response.writer.writeAll("{\"imagesNeeded\":[");
-    for (names, 0..) |name, index| {
-        if (index > 0) try response.writer.writeByte(',');
-        try response.writer.print("\"{s}\"", .{&name});
-    }
-    try response.writer.writeAll("]}");
-    try state.writer.writeResponse(alloc, id, response.written());
+    var found = (try findJournalSession(state, alloc, msg, "Invalid journal params")) orelse return;
+    defer found.parsed.deinit();
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_checkpoint.openJournal(alloc, state.alloc, &state.writer, found.session, found.parsed.value));
 }
 
 /// The most images, and image bytes, a host may stage for one open: those of
@@ -5695,95 +5538,17 @@ fn writeImagesNeeded(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Request
 const max_staged_images = (session_codec.ImageWindow{}).max_images + image_attachments.max_libfx_prompt_images;
 const max_staged_image_bytes = (session_codec.ImageWindow{}).max_bytes + image_attachments.max_libfx_prompt_images_bytes;
 
-const StagedTotals = struct { images: usize = 0, bytes: usize = 0 };
+const StagedTotals = libfx_checkpoint.StagedTotals;
 
-/// The image window an open asks for, `{images, bytes}`, each at most the
-/// default: a host may keep fewer images, never more than an open stages.
-/// Null when the value is not one.
-fn imageWindowParam(value: ?std.json.Value) ?session_codec.ImageWindow {
-    const defaults: session_codec.ImageWindow = .{};
-    const object = switch (value orelse return defaults) {
-        .object => |object| object,
-        else => return null,
-    };
-    var window = defaults;
-    var iterator = object.iterator();
-    while (iterator.next()) |entry| {
-        const limit = switch (entry.value_ptr.*) {
-            .integer => |integer| std.math.cast(usize, integer) orelse return null,
-            else => return null,
-        };
-        if (limit == 0) return null;
-        if (std.mem.eql(u8, entry.key_ptr.*, "images")) {
-            window.max_images = @min(limit, defaults.max_images);
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "bytes")) {
-            window.max_bytes = @min(limit, defaults.max_bytes);
-        } else return null;
-    }
-    return window;
-}
-
-/// Stages images from the host's store for the journal the session opens
-/// next. `images` is `[{name, attachment}]`; each attachment holds the bytes
-/// whose SHA-256 is the name.
+/// `_sh.fx/journal/stage_images` (`libfx_checkpoint.stageImages`).
 fn handleKernelJournalImages(
     state: *ServerState,
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    const invalid: jsonrpc.RpcError = .{
-        .code = ErrorCode.invalid_params,
-        .message = "Invalid journal images",
-    };
-    const too_large: jsonrpc.RpcError = .{
-        .code = ErrorCode.invalid_params,
-        .message = "Journal images are too large",
-    };
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, invalid);
-    defer parsed.deinit();
-    const active = activeLibfxSession(state, parsed.value) orelse
-        return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    const store = state.host.cfg.host_attachments orelse return state.writer.writeError(alloc, msg.id, invalid);
-    const list = parsed.value.object.get("images") orelse return state.writer.writeError(alloc, msg.id, invalid);
-    if (list != .array or list.array.items.len == 0) return state.writer.writeError(alloc, msg.id, invalid);
-
-    active.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer active.session_write_mutex.unlock(io_mod.getIo());
-    if (active.journal != null) return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_request,
-        .message = "Journal is already open",
-    });
-    for (list.array.items) |item| {
-        if (item != .object) return state.writer.writeError(alloc, msg.id, invalid);
-        const name_value = item.object.get("name") orelse return state.writer.writeError(alloc, msg.id, invalid);
-        if (name_value != .string) return state.writer.writeError(alloc, msg.id, invalid);
-        const name = session_codec.imageName(name_value.string) orelse return state.writer.writeError(alloc, msg.id, invalid);
-        const reference = item.object.get("attachment") orelse return state.writer.writeError(alloc, msg.id, invalid);
-        const attachment = host_attachments.idFromJson(reference) orelse return state.writer.writeError(alloc, msg.id, invalid);
-        if (active.staged_images.images.count() >= @max(max_staged_images, active.staging_needed.images)) return state.writer.writeError(alloc, msg.id, too_large);
-        const bytes = store.take(state.alloc, attachment, image_attachments.max_image_bytes) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AttachmentUnavailable => return state.writer.writeError(alloc, msg.id, invalid),
-            error.AttachmentTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
-        };
-        if (bytes.len > @max(max_staged_image_bytes, active.staging_needed.bytes) -| active.staged_images.bytes) {
-            state.alloc.free(bytes);
-            return state.writer.writeError(alloc, msg.id, too_large);
-        }
-        active.staged_images.add(state.alloc, name, bytes) catch |err| {
-            state.alloc.free(bytes);
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.ImageNameMismatch => state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_params,
-                    .message = "Image does not match its name",
-                }),
-            };
-        };
-    }
-    const written = try alloc.print("{{\"staged\":{d}}}", .{active.staged_images.images.count()});
-    defer alloc.free(written);
-    try state.writer.writeResponse(alloc, msg.id, written);
+    var found = (try findJournalSession(state, alloc, msg, "Invalid journal images")) orelse return;
+    defer found.parsed.deinit();
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_checkpoint.stageImages(alloc, state.alloc, found.session, found.parsed.value));
 }
 
 /// `_sh.fx/journal/snapshot` (`libfx_checkpoint.snapshot`).
@@ -5792,7 +5557,9 @@ fn handleKernelSnapshot(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    return answerJournalMethod(state, alloc, msg, "Invalid snapshot params", libfx_checkpoint.snapshot);
+    var found = (try findJournalSession(state, alloc, msg, "Invalid snapshot params")) orelse return;
+    defer found.parsed.deinit();
+    try writeJournalAnswer(state, alloc, msg.id, try libfx_checkpoint.snapshot(alloc, found.session, found.parsed.value));
 }
 
 /// Records a follow-up the host queued behind the running turn, so a journal
