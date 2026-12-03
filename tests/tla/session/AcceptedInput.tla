@@ -721,6 +721,9 @@ Reopen(isRestart) ==
        /\ crashed' = FALSE
        /\ inSession' = TRUE
        /\ afterRestart' = IF isRestart THEN TRUE ELSE afterRestart
+       \* A restored id must be shown again by a new frame before it can be
+       \* withdrawn, so the restore forgets that the person saw it before.
+       /\ seenRestore' = seenRestore \ Range(restored)
        /\ UNCHANGED <<delivered, everShown, withdrawn, restoredToComposer,
                       failedAccept, submitted, acceptedOrder, crashes, switches,
                       ambientTurns, inFlight, inFlightAccept, inFlightWithdraw>>
