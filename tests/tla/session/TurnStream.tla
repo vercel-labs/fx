@@ -418,7 +418,7 @@ Yield ==
                  stampedAt, recovered, supersedes, unexplained, reparsed,
                  anyParsed, last, stale, failedAt>>
 
-(* fx dies or its window closes at a boundary (`src/core/session_manager/`   *)
+(* fx dies or its window closes at a boundary (`src/libfx/session_manager/`  *)
 (* ends the open turn `crash` or `closed`): its log gets only an             *)
 (* interruption, with no yield marker, and nothing more is streamed.         *)
 Crash ==

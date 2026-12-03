@@ -5,7 +5,7 @@ const profile_shortcuts = @import("../config/profile_shortcuts.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const provider_runtime = @import("provider_runtime.zig");
-const session_commands = @import("../session/session_commands.zig");
+const session_commands = @import("session_commands.zig");
 
 /// The personal shortcut map held by the app, and the profile stamp it was
 /// read at. Input and render only read `map`; `reloadAfterTurn` replaces it.

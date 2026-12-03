@@ -1,15 +1,15 @@
 const std = @import("std");
-const toolbox = @import("../../tooling/toolbox.zig");
-const skill_invocation = @import("../../skills/skill_invocation.zig");
+const toolbox = @import("../../tooling/tooling.zig").toolbox;
+const skill_invocation = @import("../../../libfx/skills/skills.zig").skill_invocation;
 const types = @import("../../shared/types.zig");
-const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
+const tool_result_limits = @import("../../tooling/tooling.zig").tool_result_limits;
 const session_child_store = @import("../../session/session_child_store.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
 const context_limits = @import("../../config/context_limits.zig");
-const compactor = @import("../../compactor/compactor.zig");
+const compactor = @import("../../../libfx/compactor/compactor.zig");
 const workspace_access = @import("../../workspace/workspace_access.zig");
 const provider_set = @import("../../gateway/provider_set.zig");
-const model_tool_schema = @import("../../tooling/model_tool_schema.zig");
+const model_tool_schema = @import("../../tooling/tooling.zig").model_tool_schema;
 const stream_provider = @import("../stream_provider.zig");
 
 const ReasoningEffort = types.ReasoningEffort;
@@ -65,7 +65,7 @@ pub const Config = struct {
     recovery_sign_in_closed_flag: ?*std.atomic.Value(bool) = null,
     /// Set by a host that restarts between steps, which only the TUI does
     /// for an upgrade (Ctrl+G): the turn stops at its next step boundary
-    /// after its first model request (`src/core/quiesce/`).
+    /// after its first model request (`src/libfx/quiesce/`).
     yield_flag: ?*const std.atomic.Value(bool) = null,
     review_enabled: bool = false,
     fast_mode: bool = false,

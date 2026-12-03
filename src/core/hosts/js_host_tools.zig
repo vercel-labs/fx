@@ -1,6 +1,6 @@
 const std = @import("std");
-const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-const tool_content = @import("../tooling/tool_content.zig");
+const tool_dispatch = @import("../tooling/tooling.zig").tool_dispatch;
+const tool_content = @import("../tooling/tooling.zig").tool_content;
 const image_data = @import("../images/image_data.zig");
 
 const Allocator = std.mem.Allocator;

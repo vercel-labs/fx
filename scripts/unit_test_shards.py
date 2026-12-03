@@ -47,21 +47,39 @@ IMPORTS_FILE = "unit_test_files.zig"
 # `zig build test` runs unconditionally (`test_step.dependOn(...)` in build.zig).
 TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "zig build test-session-manager": (
-        "core/session_manager/api.zig",
+        "libfx/session_manager/api.zig",
         (
-            'root_source_file = b.path("src/core/session_manager/api.zig")',
-            "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
+            'root_source_file = b.path("src/libfx/session_manager/api.zig")',
+            "const session_manager_tests = b.addTest(.{ .root_module = session_manager_test_modules.session_manager });",
             "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
             "test_step.dependOn(&run_session_manager_tests.step);",
         ),
     ),
     "zig build test-session-manager (hooks)": (
-        "core/session_manager/api.zig",
+        "libfx/session_manager/api.zig",
         (
-            'root_source_file = b.path("src/core/session_manager/api.zig")',
-            "const session_manager_hook_tests = b.addTest(.{ .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora), });",
+            'root_source_file = b.path("src/libfx/session_manager/api.zig")',
+            "const session_manager_hook_tests = b.addTest(.{ .root_module = session_manager_hook_test_modules.session_manager });",
             "const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);",
             "test_step.dependOn(&run_session_manager_hook_tests.step);",
+        ),
+    ),
+    "zig build test-session-manager (storage)": (
+        "core/session_storage/session_storage.zig",
+        (
+            'root_source_file = b.path("src/core/session_storage/session_storage.zig")',
+            "const session_storage_tests = b.addTest(.{ .root_module = session_manager_test_modules.session_storage });",
+            "const run_session_storage_tests = b.addRunArtifact(session_storage_tests);",
+            "test_step.dependOn(&run_session_storage_tests.step);",
+        ),
+    ),
+    "zig build test-session-manager (storage, hooks)": (
+        "core/session_storage/session_storage.zig",
+        (
+            'root_source_file = b.path("src/core/session_storage/session_storage.zig")',
+            "const session_storage_hook_tests = b.addTest(.{ .root_module = session_manager_hook_test_modules.session_storage });",
+            "const run_session_storage_hook_tests = b.addRunArtifact(session_storage_hook_tests);",
+            "test_step.dependOn(&run_session_storage_hook_tests.step);",
         ),
     ),
     "its own module in zig build test": (
@@ -85,16 +103,17 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
 # Files with named tests that fx's own test binary does not build, each with
 # the build that runs them.
 OUTSIDE_FX_TESTS = {
-    "core/session_manager/api": "zig build test-session-manager",
-    "core/session_manager/catalog": "zig build test-session-manager",
-    "core/session_manager/fold": "zig build test-session-manager",
-    "core/session_manager/lock_wait": "zig build test-session-manager",
-    "core/session_manager/log": "zig build test-session-manager",
-    "core/session_manager/schema": "zig build test-session-manager",
-    "core/session_manager/session": "zig build test-session-manager",
-    "core/session_manager/storage": "zig build test-session-manager",
-    "core/session_manager/storage_fault": "zig build test-session-manager (hooks)",
-    "core/session_manager/trace": "zig build test-session-manager (hooks)",
+    "libfx/session_manager/api": "zig build test-session-manager",
+    "libfx/session_manager/catalog": "zig build test-session-manager",
+    "libfx/session_manager/fold": "zig build test-session-manager",
+    "libfx/session_manager/lock_record": "zig build test-session-manager",
+    "libfx/session_manager/log": "zig build test-session-manager",
+    "libfx/session_manager/schema": "zig build test-session-manager",
+    "libfx/session_manager/session": "zig build test-session-manager",
+    "libfx/session_manager/trace": "zig build test-session-manager (hooks)",
+    "core/session_storage/lock_wait": "zig build test-session-manager (storage)",
+    "core/session_storage/storage": "zig build test-session-manager (storage)",
+    "core/session_storage/storage_fault": "zig build test-session-manager (storage, hooks)",
     "fuzz_seed": "its own module in zig build test",
     "core/flight_recorder/lab": "zig build test-flight-recorder-lab",
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",

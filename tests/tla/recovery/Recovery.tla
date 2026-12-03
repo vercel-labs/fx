@@ -1,6 +1,6 @@
 ------------------------------- MODULE Recovery -------------------------------
 (***************************************************************************)
-(* fx's recovery module for one request (src/core/recovery/recovery.zig),  *)
+(* fx's recovery module for one request (src/libfx/recovery/recovery.zig), *)
 (* and the world around it.                                                *)
 (*                                                                         *)
 (* The module is a pure state machine: fx reports an event, step() returns *)
@@ -637,7 +637,7 @@ Relaunch ==
     /\ dropped' = FALSE /\ drops' = 0 /\ UNCHANGED refuses
 
 \* fx stops the request for its own restart (Ctrl+G for an upgrade), at
-\* the save right before a send (src/core/quiesce/quiesce.zig): it sends
+\* the save right before a send (src/libfx/quiesce/quiesce.zig): it sends
 \* `closing`, so the record is clean, and exits before the send leaves.
 \* A yield is not a fault: nothing went wrong in the world. Once is enough
 \* for every rule below.

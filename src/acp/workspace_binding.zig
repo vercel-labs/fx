@@ -5,18 +5,20 @@
 //! `session/resume` name it in `cwd`, or take the directory `fx acp` was
 //! launched in; the session then uses it for file access, shell commands,
 //! project instructions, project skills, project MCP servers, and its session
-//! record. Connection settings such as model, provider, credentials, and
-//! permission policy stay as resolved at `initialize`. The libfx kernel's one
-//! session uses the launch workspace.
+//! record, and it reads its step and tool-result limits and its `context`
+//! setting from that folder's settings, as the TUI and `fx ask` do. Connection settings such as model,
+//! provider, credentials, and permission policy stay as resolved at
+//! `initialize`. The libfx kernel's one session uses the launch workspace.
 
 const std = @import("std");
 const server = @import("server.zig");
-const skill_loading = @import("../core/skills/skill_loading.zig");
+const skill_loading = @import("../libfx/skills/skills.zig").skill_loading;
 const builtin_skills = @import("../builtins/skills.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
-const skill_runtime = @import("../core/skills/skill_runtime.zig");
+const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
+const startup_state = @import("../core/config/startup_state.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 
 const Allocator = std.mem.Allocator;
@@ -35,6 +37,8 @@ pub const Binding = struct {
     root: []u8,
     access: workspace_access.WorkspaceAccess,
     skills: skill_loading.LoadedSkills,
+    /// From the folder's settings, read when the session opens.
+    folder: startup_state.FolderSettings,
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.root);
@@ -66,14 +70,17 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch return error.CwdUnavailable;
     dir.close(io_mod.getIo());
 
-    var access = try loadAccess(state, alloc, root);
+    var detailed = try loadSettings(state, alloc, root);
+    defer detailed.deinit(alloc);
+    var access = try loadAccess(state, alloc, root, &detailed);
     errdefer access.deinit(alloc);
+    const folder = startup_state.resolveFolderSettings(state.host.cfg.default_agent_step_limit, &detailed.settings);
     var skills = try skill_loading.loadSkills(alloc, root, builtin_skills.root_policy);
     errdefer skills.deinit(alloc);
     skill_runtime.traceDiagnostics("acp_session_workspace", skills.diagnostics);
 
     root_owned = false;
-    return .{ .root = root, .access = access, .skills = skills };
+    return .{ .root = root, .access = access, .skills = skills, .folder = folder };
 }
 
 /// The workspace root a session request names, as `prepare` stages it,
@@ -106,9 +113,11 @@ fn requestedCwd(alloc: Allocator, params_raw: ?[]const u8) PrepareError!?[]u8 {
     return try alloc.dupe(u8, cwd.string);
 }
 
-/// Saved directories come from the profile entry for the new root; command
-/// line directories and suppression apply to every session.
-fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!workspace_access.WorkspaceAccess {
+/// The merged settings for the new root: the profile, its entry for the root,
+/// and the root's `.fx.json`. A profile entry that does not parse fails the
+/// session, as `fx acp`, `fx ask`, and the TUI started in that root fail; a
+/// `.fx.json` that does not parse is left out, as on those surfaces.
+fn loadSettings(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!config_runtime.DetailedSettings {
     var detailed = (if (state.host.cfg.home_override) |home|
         config_runtime.loadMergedSettingsDetailedFromHome(alloc, home, root)
     else
@@ -119,7 +128,22 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
             return error.WorkspaceSettingsUnavailable;
         },
     };
-    defer detailed.deinit(alloc);
+    if (state.host.cfg.auth_mode == .local and startup_state.profileUnreadable(detailed.diagnostics)) {
+        detailed.deinit(alloc);
+        debug_trace.logf("acp", "session workspace settings unavailable: the profile entry for the folder does not parse", .{});
+        return error.WorkspaceSettingsUnavailable;
+    }
+    return detailed;
+}
+
+/// Saved directories come from the profile entry for the new root; command
+/// line directories and suppression apply to every session.
+fn loadAccess(
+    state: *const server.ServerState,
+    alloc: Allocator,
+    root: []const u8,
+    detailed: *const config_runtime.DetailedSettings,
+) PrepareError!workspace_access.WorkspaceAccess {
     const saved: []const []const u8 = if (detailed.additional_directory_sources) |paths| paths else &.{};
     return workspace_access.WorkspaceAccess.init(
         alloc,

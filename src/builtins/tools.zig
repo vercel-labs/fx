@@ -3,16 +3,16 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const host_target = @import("../core/hosts/target.zig");
 const builtin_gateway = @import("gateway.zig");
-const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
-const tool_projection = @import("../core/tooling/tool_projection.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
-const tool_set_contract = @import("../core/tooling/tool_set.zig");
-const tool_specs = @import("../core/tooling/tool_specs.zig");
+const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const tool_projection = @import("../core/tooling/tooling.zig").tool_projection;
+const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
+const tool_set_contract = @import("../core/tooling/tooling.zig").tool_set;
+const tool_specs = @import("../core/tooling/tooling.zig").tool_specs;
 const types = @import("../core/shared/types.zig");
 const model_context_encoding = @import("../core/shared/model_context_encoding.zig");
-const compactor = @import("../core/compactor/compactor.zig");
-const capability_retrieval = @import("../core/tooling/capability_retrieval.zig");
-const permission_gate = @import("../core/permissions/permission_gate.zig");
+const compactor = @import("../libfx/compactor/compactor.zig");
+const capability_retrieval = @import("../core/tooling/tooling.zig").capability_retrieval;
+const permission_gate = @import("../libfx/permissions/permissions.zig").permission_gate;
 const ask_user_question_impl = @import("../tools/agent/ask_user_question.zig");
 const question_answer = @import("../core/agent/question_answer.zig");
 const subagent_impl = @import("../tools/agent/subagent.zig");
@@ -1852,7 +1852,7 @@ test "production registry keeps vision route-filtered from ordinary projections"
 
 test "every built-in tool but toolbox, the tools it replaces, and vision can move" {
     const tool_placement = @import("../core/config/tool_placement.zig");
-    const toolbox_core = @import("../core/tooling/toolbox.zig");
+    const toolbox_core = @import("../core/tooling/tooling.zig").toolbox;
     for (all) |tool| {
         const fixed = std.mem.eql(u8, tool.name, toolbox_core.tool_name) or
             toolbox_core.isReplaced(tool.name) or

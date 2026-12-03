@@ -1,17 +1,18 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
-const agent_runtime = @import("../agent/agent_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
+const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const question_answer = @import("../agent/question_answer.zig");
+const input_restore_test_controls = @import("input_restore_test_controls.zig");
+const question_answer = @import("../../libfx/lib.zig").question_answer;
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
-const tool_admission = @import("../agent/runtime/tool_admission.zig");
-const tool_presentation = @import("../agent/runtime/tool_presentation.zig");
-const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
+const tool_admission = @import("../../libfx/lib.zig").agent_tool_admission;
+const tool_presentation = @import("../../libfx/lib.zig").agent_tool_presentation;
+const runtime_execution_memory = @import("../../libfx/lib.zig").agent_execution_memory;
 const debug_trace = @import("../shared/debug_trace.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -31,14 +32,14 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const session_runtime = @import("../session/session.zig");
-const session_catalog = @import("../session/session_catalog.zig");
-const session_codec = @import("../session/session_codec.zig");
-const continuation = @import("../continuation/continuation.zig");
-const js_host_session_store = @import("../session/js_host_session_store.zig");
-const session_child_store = @import("../session/session_child_store.zig");
-const result_store = @import("../session/result_store.zig");
-const command_replay_store = @import("../session/command_replay_store.zig");
+const session_runtime = @import("../../libfx/lib.zig").session;
+const session_catalog = @import("../../libfx/lib.zig").session_catalog;
+const session_codec = @import("../../libfx/lib.zig").session_codec;
+const continuation = @import("../../libfx/continuation/continuation.zig");
+const js_host_session_store = @import("../../libfx/lib.zig").js_host_session_store;
+const session_child_store = @import("../../libfx/lib.zig").session_child_store;
+const result_store = @import("../../libfx/lib.zig").result_store;
+const command_replay_store = @import("../../libfx/lib.zig").command_replay_store;
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const tooling_presentation = @import("../../libfx/lib.zig").tool_presentation;
 const tool_args = @import("../../libfx/lib.zig").tool_args;
@@ -46,13 +47,13 @@ const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const toolbox = @import("../../libfx/lib.zig").toolbox;
 const captured_command = @import("../../libfx/lib.zig").captured_command;
 const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
-const session_display_metadata = @import("../session/session_display_metadata.zig");
-const session_title_generation = @import("../session/session_title_generation.zig");
-const session_adapter = @import("../session/session_adapter.zig");
+const session_display_metadata = @import("../../libfx/lib.zig").session_display_metadata;
+const session_title_generation = @import("../../libfx/lib.zig").session_title_generation;
+const session_adapter = @import("../../libfx/lib.zig").session_adapter;
 const turn_capture = @import("../workspace/turn_capture.zig");
-const session_store = @import("../session/session_store.zig");
-const session_catalog_cache = @import("../session/session_catalog_cache.zig");
-const session_summary_codec = @import("../session/session_summary_codec.zig");
+const session_store = @import("../../libfx/lib.zig").session_store;
+const session_catalog_cache = @import("../../libfx/lib.zig").session_catalog_cache;
+const session_summary_codec = @import("../../libfx/lib.zig").session_summary_codec;
 const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
 const subagent_child_state = @import("../../libfx/lib.zig").subagent_child_state;
 const subagent_reports = @import("../../libfx/lib.zig").subagent_reports;
@@ -78,7 +79,7 @@ const ui_input = @import("../../ui/input/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const update_notes = @import("../upgrade/update_notes.zig");
 const update_target = @import("../upgrade/update_target.zig");
-const session_persistence = @import("../session/session_persistence.zig");
+const session_persistence = @import("../../libfx/lib.zig").session_persistence;
 const BackgroundSessionPolicy = session_persistence.BackgroundSessionPolicy;
 const LiveSessionWait = session_persistence.LiveSessionWait;
 pub const SessionPickerScope = session_persistence.SessionPickerScope;
@@ -2236,6 +2237,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn pollPendingInputRestore(app: *App, agent: *AppAgent) !void {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
             const restore = &agent.session_persistence.pending_input_restore;
+            finishWithdrawalAfterFrame(app, agent);
             restore.reapRetired();
             if (restore.state == .queued) {
                 if (comptime @hasField(App, "shell")) {
@@ -2258,6 +2260,7 @@ pub fn Runtime(comptime App: type) type {
             const task = restore.takeCompleted() orelse return;
             defer task.deinit();
             try applyPendingInputRestore(app, agent, task);
+            input_restore_test_controls.holdAfterRestore();
         }
 
         fn applyPendingInputRestore(
@@ -2385,16 +2388,59 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("session", "event=restore_notice_failed err={s}", .{@errorName(err)});
                 }
             }
+            // The prompts leave the log only once a frame has drawn the composer
+            // that holds them, so a crash before the person sees them restores
+            // them again (`finishWithdrawalAfterFrame`).
+            if (comptime composerFramesCounted()) {
+                const frames = app.shell.render_requests.committed_footer_frames;
+                if (agent.session_persistence.pending_input_restore.awaitFrame(task.session_id, pending.ids, pending.unreadable_ids, frames)) |_| {
+                    return;
+                } else |err| {
+                    debug_trace.logf("session", "event=restored_input_wait_failed withdrawn_now=true err={s}", .{@errorName(err)});
+                }
+            }
+            withdrawRestoredInputs(agent, v2, pending.ids, pending.unreadable_ids);
+        }
+
+        /// Whether the app counts the committed frames that draw its composer.
+        fn composerFramesCounted() bool {
+            if (!@hasField(App, "shell")) return false;
+            const Shell = @FieldType(App, "shell");
+            if (!@hasField(Shell, "render_requests")) return false;
+            return @hasField(@FieldType(Shell, "render_requests"), "committed_footer_frames");
+        }
+
+        /// Withdraws the prompts a restore put back once a frame drew the
+        /// composer after it.
+        fn finishWithdrawalAfterFrame(app: *App, agent: *AppAgent) void {
+            if (comptime !composerFramesCounted()) return;
+            const restore = &agent.session_persistence.pending_input_restore;
+            var waiting = restore.takeAfterFrame(app.shell.render_requests.committed_footer_frames) orelse return;
+            defer waiting.deinit();
+            const count = waiting.ids.len + waiting.unreadable_ids.len;
+            const v2 = agent.session_persistence.v2 orelse {
+                debug_trace.logf("session", "event=restored_input_withdrawal_dropped reason=not_writable session={s} count={d}", .{ waiting.session_id, count });
+                return;
+            };
+            const active_id = activeSessionId(agent);
+            if (active_id == null or !std.mem.eql(u8, active_id.?, waiting.session_id)) {
+                debug_trace.logf("session", "event=restored_input_withdrawal_dropped reason=session_changed session={s} count={d}", .{ waiting.session_id, count });
+                return;
+            }
+            withdrawRestoredInputs(agent, v2, waiting.ids, waiting.unreadable_ids);
+        }
+
+        fn withdrawRestoredInputs(agent: *AppAgent, v2: *session_adapter.Session, ids: []const u64, unreadable_ids: []const u64) void {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-            if (pending.ids.len > 0) {
-                v2.recordInputsWithdrawn(pending.ids) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_batch_failed count={d} err={s}", .{ pending.ids.len, @errorName(err) });
+            if (ids.len > 0) {
+                v2.recordInputsWithdrawn(ids) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_batch_failed count={d} err={s}", .{ ids.len, @errorName(err) });
                 };
             }
-            if (pending.unreadable_ids.len > 0) {
-                v2.recordInputsWithdrawn(pending.unreadable_ids) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_unreadable_failed count={d} err={s}", .{ pending.unreadable_ids.len, @errorName(err) });
+            if (unreadable_ids.len > 0) {
+                v2.recordInputsWithdrawn(unreadable_ids) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_unreadable_failed count={d} err={s}", .{ unreadable_ids.len, @errorName(err) });
                 };
             }
         }
@@ -14065,7 +14111,7 @@ const TitleGenerationFakeApp = struct {
         self.alloc.free(self.workspace_root);
     }
 
-    pub fn agentStreamProvider(self: *TitleGenerationFakeApp) @import("../agent/stream_provider.zig").Provider {
+    pub fn agentStreamProvider(self: *TitleGenerationFakeApp) @import("../../libfx/lib.zig").stream_provider.Provider {
         return .{ .context = self, .stream_fn = titleStream };
     }
 
@@ -14073,7 +14119,7 @@ const TitleGenerationFakeApp = struct {
         return "test/title-model";
     }
 
-    fn titleStream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+    fn titleStream(raw: ?*anyopaque, _: Allocator, request: @import("../../libfx/lib.zig").stream_provider.ModelRequest) anyerror!@import("../../libfx/lib.zig").stream_provider.Result {
         const self: *TitleGenerationFakeApp = @ptrCast(@alignCast(raw.?));
         try std.testing.expectEqualStrings("test/title-model", request.model);
         try std.testing.expectEqual(@as(usize, 1), request.messages.len);
@@ -14645,7 +14691,16 @@ const Eb03SwitchApp = struct {
     }
 };
 
+/// Runs a restore to its end as the main loop does: the restore, one frame that
+/// draws the composer, and the poll after it, which withdraws the prompts.
 fn eb03DrainPendingInputRestore(app: anytype, agent: anytype) !void {
+    try eb03ApplyPendingInputRestore(app, agent);
+    try eb03DrawComposerFrame(app);
+    try Runtime(@TypeOf(app.*)).pollPendingInputRestore(app, agent);
+}
+
+/// Runs a restore until it put the prompts back, before any frame draws them.
+fn eb03ApplyPendingInputRestore(app: anytype, agent: anytype) !void {
     const restore_test_controls = @import("restore_test_controls.zig");
     try Runtime(@TypeOf(app.*)).pollPendingInputRestore(app, agent);
     restore_test_controls.awaitRunning(&agent.session_persistence.pending_input_restore);
@@ -14653,6 +14708,13 @@ fn eb03DrainPendingInputRestore(app: anytype, agent: anytype) !void {
     if (agent.session_persistence.pending_input_restore.isActive()) {
         return error.TestPendingInputRestoreStillActive;
     }
+}
+
+/// Commits one frame that draws the footer, which holds the composer.
+fn eb03DrawComposerFrame(app: anytype) !void {
+    app.shell.render_requests.request(.footer);
+    var attempt = (try app.shell.render_requests.beginAttempt()) orelse return error.TestFrameNotAdmitted;
+    attempt.commit(0, 50, false);
 }
 
 fn eb03MakeQueuedPrompt(alloc: Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
@@ -14716,6 +14778,55 @@ test "eb03: restore on resume into empty composer writes singular notice and wit
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
     _ = id1;
+}
+
+test "eb03: a restore withdraws its prompts only after a frame draws the composer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    _ = try v2.recordInputAccepted("queued before crash");
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+    try eb03ApplyPendingInputRestore(&app, (&app).agent());
+
+    // The prompt is in the composer, and no frame has drawn it: it stays accepted,
+    // so a crash now restores it again on the next resume.
+    try std.testing.expectEqualStrings("queued before crash", app.input_runtime.edit_state.input.items);
+    try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
+    var before = try app.agent().session_persistence.v2.?.pendingAcceptedInputs(alloc);
+    defer before.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), before.ids.len);
+
+    try eb03DrawComposerFrame(&app);
+    try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
+    var after = try app.agent().session_persistence.v2.?.pendingAcceptedInputs(alloc);
+    defer after.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), after.ids.len);
 }
 
 test "eb03: restore on resume appends to non-empty composer and emits plural notice" {

@@ -1,6 +1,6 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 

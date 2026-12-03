@@ -148,7 +148,6 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/drivers/sdk/ui-order.ts",
             "tests/tla/drivers/sdk/recovery-process.mjs",
             "src/core/hosts/host.zig",
-            "src/core/session_manager/api.zig",
             "scripts/sdk-model-check.sh",
         ), libfx=True, mcp=False)
 
@@ -206,11 +205,20 @@ class DetectCiNeedTests(unittest.TestCase):
 
         self.assert_needs(libfx=False, mcp=False, turns=False)
 
+    def test_the_mcp_core_under_libfx_needs_the_mcp_and_turn_event_checks(self) -> None:
+        # Every file under src/libfx/ is code a turn runs through, and the MCP
+        # core, the engine's core and its client protocol live there.
+        self.commit_each(
+            ("src/libfx/mcp/config.zig", "src/libfx/mcp/core/engine.zig", "src/libfx/mcp/protocol/wire.zig"),
+            libfx=False,
+            mcp=True,
+            turns=True,
+        )
+
     def test_mcp_paths_need_only_the_mcp_check(self) -> None:
         self.commit_each((
             "src/mcp/engine.zig",
             "src/core/mcp_host/host.zig",
-            "src/core/mcp/config.zig",
             "src/core/shared/net_connect.zig",
             "tests/tla/mcp/Engine.tla",
             "tests/tla/mcp_host/Host.tla",
@@ -258,7 +266,7 @@ class DetectCiNeedTests(unittest.TestCase):
 
     def test_files_that_only_call_into_the_mcp_host_need_no_mcp_check(self) -> None:
         self.write("src/main.zig", "pub fn main() void {}\n")
-        self.write("src/core/tooling/tool_runtime.zig", "pub fn run() void {}\n")
+        self.write("src/host/tools/tool_runtime.zig", "pub fn run() void {}\n")
         self.write("src/core/app/app_render_runtime.zig", "pub fn draw() void {}\n")
         self.write("src/builtins/commands.zig", "pub fn list() void {}\n")
         self.commit("head")
@@ -295,6 +303,22 @@ class DetectCiNeedTests(unittest.TestCase):
             transcript_window=True,
             subagent=True,
         )
+
+    def test_the_session_storage_needs_the_libfx_and_storage_socket_checks(self) -> None:
+        self.commit_each(("src/core/session_storage/storage.zig",), libfx=True, mcp=False, subagent=True)
+
+    def test_the_session_format_needs_the_libfx_storage_socket_and_turn_checks(self) -> None:
+        # Every file under src/libfx/ is code a turn runs through.
+        self.commit_each(("src/libfx/session_manager/api.zig",), libfx=True, mcp=False, subagent=True, turns=True)
+
+    def test_the_storage_socket_model_and_driver_need_only_the_session_write_check(self) -> None:
+        self.commit_each((
+            "tests/tla/session_manager/StorageSocket.tla",
+            "tests/tla/session_manager/StorageSocket-mutant-cut_is_noop.cfg",
+            "tests/tla/session_manager/check.sh",
+            "tests/tla/drivers/session_manager/storage-socket.test.ts",
+            "tests/tla/drivers/session_manager/storage_socket_lab.zig",
+        ), libfx=False, mcp=False, subagent=True)
 
     def test_subagent_and_session_write_paths_need_only_that_check(self) -> None:
         self.commit_each((

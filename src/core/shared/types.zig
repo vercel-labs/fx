@@ -1,8 +1,8 @@
 const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
-const recovery = @import("../recovery/recovery.zig");
+const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
+const recovery = @import("../../libfx/recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
 const json_depth = @import("json_depth.zig");
@@ -312,7 +312,7 @@ pub const ToolLifecycleEvent = union(enum) {
         /// Borrowed for this push only.
         arguments_json: ?[]const u8 = null,
         /// The MCP tool the call runs, from the session's MCP catalog or its
-        /// record of the tools it called (src/core/mcp/tool_call_identities.zig);
+        /// record of the tools it called (src/libfx/mcp/tool_call_identities.zig);
         /// null for any other call, or one neither knows. Borrowed for this
         /// push only. Only the transcript's compact rows read it.
         mcp_tool: ?McpToolName = null,
@@ -592,7 +592,7 @@ pub const RouteRecoveryStatus = struct {
     pub const label_max_bytes: usize = 512;
 
     pub const Kind = enum {
-        // The recovery module's status kinds (`src/core/recovery/recovery.zig`
+        // The recovery module's status kinds (`src/libfx/recovery/recovery.zig`
         // `Status.Kind`). Its `clear` reaches hosts as the
         // `clear_route_recovery_status` event instead of a status.
         waiting,
@@ -1178,7 +1178,7 @@ pub const ToolCall = struct {
 };
 
 /// The prefix of every MCP tool name fx gives the model, which
-/// `src/core/mcp/tool_names.zig` builds.
+/// `src/libfx/mcp/tool_names.zig` builds.
 pub const mcp_tool_prefix = "mcp_";
 
 /// Whether `name` has the shape of an MCP tool name fx gives the model.
@@ -3234,7 +3234,7 @@ pub const AssistantHistoryTurn = struct {
 };
 
 /// What a turn write does with the recovery module's record for the model
-/// request in flight (`src/core/recovery/recovery.zig` `Record`): leave it,
+/// request in flight (`src/libfx/recovery/recovery.zig` `Record`): leave it,
 /// save these bytes, or clear it because the request's response is complete.
 /// A model request a previous fx process left unfinished, which a turn
 /// resumes: the record its turn saved last, if any, and whether it was

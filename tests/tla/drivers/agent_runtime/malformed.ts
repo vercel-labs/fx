@@ -77,7 +77,7 @@ const SEARCH = "search again if you still need one";
 const RECONCILE = "Reconcile the available tool evidence";
 const REGENERATE = "fx did not execute that call";
 const FAILED = "could not be read 3 times in a row";
-// The shortest backoff is 1 s (src/core/recovery/recovery.zig backoff_ms); a
+// The shortest backoff is 1 s (src/libfx/recovery/recovery.zig backoff_ms); a
 // request that comes sooner after the one before did not wait.
 const WAIT_MS = 700;
 const tlaDir = join(TLA_ROOT, "agent_runtime");

@@ -8,7 +8,7 @@ const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const terminal_ui_projection = @import("../terminal/ui_projection.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -34,7 +34,7 @@ const event_loop = @import("../../ui/event_loop.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const surface_invalidation = @import("../../ui/footer/surface_invalidation.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
-const approval_prompt = @import("../permissions/approval_prompt.zig");
+const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
@@ -43,7 +43,7 @@ const ui_input = @import("../../ui/input/runtime.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const approval_screen = @import("../../ui/approval_screen.zig");
 const full_transcript_screen = @import("../../ui/full_transcript_screen.zig");
-const session_child_store = @import("../session/session_child_store.zig");
+const session_child_store = @import("../../libfx/lib.zig").session_child_store;
 const render_engine = @import("../../ui/render_engine.zig");
 const build_checkpoint = @import("../../ui/render_engine/build_checkpoint.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
@@ -1047,6 +1047,11 @@ pub fn Runtime(comptime App: type) type {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             }
             const render_requests = activeRenderRequests(app);
+            // A full-transcript, catalog or approval screen has the terminal: its
+            // frame draws no composer, so it must not count as one.
+            if (comptime @hasField(App, "terminal")) {
+                render_requests.composer_hidden = app.terminal.alternate_screen_owner != .none;
+            }
             var attempt = (try render_requests.beginAttempt()) orelse return;
             const snapshot = attempt.snapshot;
             var reason_buf: [128]u8 = undefined;
@@ -4564,8 +4569,8 @@ const CoordinatorTestWorker = struct {
     pub fn snapshotSteeringPresentation(
         self: *const @This(),
         alloc: std.mem.Allocator,
-    ) !@import("../agent/worker_runtime.zig").SteeringPresentationSnapshot {
-        var snapshot: @import("../agent/worker_runtime.zig").SteeringPresentationSnapshot = .{};
+    ) !@import("../../libfx/lib.zig").worker_runtime.SteeringPresentationSnapshot {
+        var snapshot: @import("../../libfx/lib.zig").worker_runtime.SteeringPresentationSnapshot = .{};
         errdefer snapshot.deinit(alloc);
         if (self.steering_messages.len == 0) return snapshot;
         snapshot.messages = try alloc.alloc([]u8, self.steering_messages.len);
@@ -4588,7 +4593,7 @@ const CoordinatorTestWorker = struct {
         self: *@This(),
         _: u64,
         response: permission_request.OwnedPermissionResponse,
-    ) @import("../agent/worker_runtime.zig").PermissionSubmissionResult {
+    ) @import("../../libfx/lib.zig").worker_runtime.PermissionSubmissionResult {
         var owned = response;
         defer owned.deinit();
         self.submitted_permission = owned.decision;
@@ -7050,7 +7055,7 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
     var file = try tmp.dir.createFile(std.testing.io, "resume-twenty-inline.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var summaries: [25]@import("../session/session_store.zig").SessionSummary = undefined;
+    var summaries: [25]@import("../../libfx/lib.zig").session_store.SessionSummary = undefined;
     for (&summaries) |*summary| {
         summary.* = .{
             .id = @constCast("session-id"),
@@ -7191,7 +7196,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
         .{ .name = "six", .description = "", .path = "/skills/six/SKILL.md", .source = .global_fx },
         .{ .name = "seven", .description = "", .path = "/skills/seven/SKILL.md", .source = .global_fx },
     };
-    var summaries: [25]@import("../session/session_store.zig").SessionSummary = undefined;
+    var summaries: [25]@import("../../libfx/lib.zig").session_store.SessionSummary = undefined;
     for (&summaries) |*summary| {
         summary.* = .{
             .id = @constCast("session-id"),
@@ -8493,4 +8498,34 @@ test "core.app_render_runtime coordinator physically scrolls preserved shell row
     try std.testing.expect(try coordinatorRowHasText(terminal, 1));
     try std.testing.expect(try coordinatorGridContains(terminal, "WRAPPED_TAIL"));
     try std.testing.expect(try coordinatorGridContains(terminal, "run /login"));
+}
+
+test "a committed footer frame under an alternate-screen owner leaves the restore count unchanged" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "footer-count.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+
+    // The composer is on screen, so a committed footer frame counts.
+    app.shell.render_requests.request(.footer);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const composer_frames = app.shell.render_requests.committed_footer_frames;
+    try std.testing.expect(composer_frames > 0);
+
+    // A full-transcript screen has the terminal, so the composer is hidden and
+    // the committed footer frame does not count.
+    app.terminal.alternate_screen_owner = .full_transcript;
+    app.shell.render_requests.request(.footer);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expectEqual(composer_frames, app.shell.render_requests.committed_footer_frames);
 }

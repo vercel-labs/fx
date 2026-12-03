@@ -1,7 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin_mod = @import("builtin");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
+const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const types = @import("../shared/types.zig");
 
