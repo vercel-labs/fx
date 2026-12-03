@@ -113,6 +113,93 @@ class CheckLibfxFolderTests(unittest.TestCase):
         with redirect_stderr(err_buffer):
             self.assertEqual(0, check_libfx_folder.main(["--repo", str(root)]))
 
+    def test_a_planted_product_import_of_fx_s_pack_fails_even_with_a_baseline_line(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/builtins/tools.zig": "",
+                "src/libfx/socket.zig": 'const pack = @import("../builtins/tools.zig");\n',
+                "scripts/libfx-folder-baseline.txt": "src/libfx/socket.zig -> src/builtins/tools.zig\n",
+            }
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:1 imports src/builtins/tools.zig", err)
+        self.assertIn("src/builtins/", err)
+
+    def test_a_product_import_of_fx_s_pack_after_a_test_block_fails(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/builtins/tools.zig": "",
+                "src/libfx/socket.zig": (
+                    'test "a brace in a string } does not end the block" {\n'
+                    '    _ = "{";\n'
+                    "}\n"
+                    'fn fuzzRegistry() void {\n'
+                    '    const pack = @import("../builtins/tools.zig");\n'
+                    "    _ = pack;\n"
+                    "}\n"
+                ),
+            }
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:5 imports src/builtins/tools.zig", err)
+
+    def test_test_code_may_import_fx_s_pack_with_no_baseline_line(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/builtins/tools.zig": "",
+                "src/builtins/gateway.zig": "",
+                "src/libfx/socket.zig": (
+                    "const builtin = @import(\"builtin\");\n"
+                    "const test_builtin_tools = if (builtin.is_test)\n"
+                    '    @import("../builtins/tools.zig")\n'
+                    "else\n"
+                    "    struct {};\n"
+                    'const test_gateway = if (@import("builtin").is_test) @import("../builtins/gateway.zig").provider else {};\n'
+                    'test "the pack fills the registry" {\n'
+                    "    if (true) {\n"
+                    '        const registry = @import("../builtins/tools.zig").registry;\n'
+                    "        _ = registry;\n"
+                    "    }\n"
+                    "}\n"
+                ),
+                "src/libfx/agent/tests/flow.zig": 'const pack = @import("../../../builtins/tools.zig");\n',
+                "src/libfx/agent/flow_tests.zig": 'const pack = @import("../../builtins/tools.zig");\n',
+            }
+        )
+        self.assertEqual(0, code, err)
+
+    def test_an_import_in_the_else_branch_of_is_test_is_product_code(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/builtins/tools.zig": "",
+                "src/libfx/socket.zig": (
+                    "const builtin = @import(\"builtin\");\n"
+                    'const pack = if (builtin.is_test) struct {} else @import("../builtins/tools.zig");\n'
+                ),
+            }
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:2 imports src/builtins/tools.zig", err)
+
+    def test_write_baseline_records_no_import_of_fx_s_pack(self) -> None:
+        files = {
+            "src/builtins/tools.zig": "",
+            "src/libfx/socket.zig": (
+                'const config = @import("../core/config/config.zig");\n'
+                'test "pack" {\n'
+                '    _ = @import("../builtins/tools.zig");\n'
+                "}\n"
+            ),
+        }
+        code, err, root = self.run_check(files, "--write-baseline")
+        self.assertEqual(0, code, err)
+        lines = [
+            line
+            for line in (root / "scripts/libfx-folder-baseline.txt").read_text(encoding="utf-8").splitlines()
+            if line and not line.startswith("#")
+        ]
+        self.assertEqual(["src/libfx/socket.zig -> src/core/config/config.zig"], lines)
+
     def test_the_repository_passes(self) -> None:
         err = io.StringIO()
         with redirect_stderr(err):
