@@ -2363,6 +2363,7 @@ class LeaderSocketClient {
   private buffer = "";
   private nextId = 1;
   private closed = false;
+  private ended = false;
   private waiters: Array<() => void> = [];
 
   private constructor(private readonly socket: ReturnType<typeof createConnection>) {
@@ -2384,6 +2385,10 @@ class LeaderSocketClient {
     };
     socket.on("close", markClosed);
     socket.on("error", markClosed);
+    socket.on("end", () => {
+      this.ended = true;
+      this.wake();
+    });
   }
 
   /// Connects to the leader socket at `socketPath`.
@@ -2440,6 +2445,11 @@ class LeaderSocketClient {
     return this.closed;
   }
 
+  /// Whether the leader has ended its side of the stream, or the socket has closed or failed.
+  get reachedEnd(): boolean {
+    return this.ended || this.closed;
+  }
+
   /// Answers a request the leader sent, such as session/request_permission.
   respond(id: number | string, result: object): void {
     this.socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
@@ -2448,6 +2458,11 @@ class LeaderSocketClient {
   /// Stops reading the socket, so the leader's writes to it wait until they time out.
   pauseReads(): void {
     this.socket.pause();
+  }
+
+  /// Reads the socket again, so the buffered answers arrive and then the end of the stream.
+  resumeReads(): void {
+    this.socket.resume();
   }
 
   private async until(predicate: () => boolean, label: string, timeoutMs: number): Promise<void> {
@@ -22379,6 +22394,254 @@ describe("acp: model-independent", () => {
         const entry = latestClients(parsedLines(owner))!.find((client) => client.clientId === joined.clientId)!;
         expect("clientInfo" in entry).toBe(false);
         expect(entry.main).toBe(false);
+      } finally {
+        follower?.close();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a leader client whose answer is cut loses its connection, and no later line follows the cut one",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-leader-cut-");
+      const gateway = startFakeGateway([finalText("CUT_DONE")]);
+      const tracePath = join(root.root, "trace.log");
+      let owner: AcpClient | undefined;
+      let stalled: ReturnType<typeof createConnection> | undefined;
+      try {
+        owner = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...leaderEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp" },
+        });
+        const { sessionId } = await publishLedSession(owner, "CUT_PROMPT");
+        const record = JSON.parse(sessionLock(root.home, sessionId));
+
+        // The client sends many requests and stops reading. Their answers fill the socket, so
+        // one answer's write runs past the leader's one-second limit and that line is cut.
+        const requests = 6000;
+        let received = "";
+        stalled = createConnection({ path: record.socket });
+        stalled.on("error", () => {});
+        stalled.setEncoding("utf8");
+        stalled.on("data", (chunk: string) => {
+          received += chunk;
+        });
+        stalled.on("connect", () => {
+          for (let id = 1; id <= requests; id++) {
+            stalled!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+          }
+          stalled!.pause();
+        });
+        // The leader logs its cut before it shuts the socket. Reading only after that line proves a
+        // cut happened, rather than hoping a fixed wait lands after it.
+        await waitForCondition(
+          "the leader's frame-cut trace line",
+          () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=leader_frame_cut"),
+          TIMEOUT,
+        );
+
+        // The client reads to the end. A cut line breaks the stream, so the leader must end the
+        // connection, and then the client sees end of file. Before the fix the leader keeps
+        // answering, and the client never reaches the end.
+        const ended = await new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), 10000);
+          stalled!.on("end", () => {
+            clearTimeout(timer);
+            resolve(true);
+          });
+          stalled!.on("close", () => {
+            clearTimeout(timer);
+            resolve(true);
+          });
+          stalled!.resume();
+        });
+        // Every complete line must be one JSON-RPC frame. A cut frame followed by another frame
+        // makes one line that is not JSON.
+        const complete = received.split("\n").slice(0, -1);
+        const broken = complete.filter((line) => {
+          try {
+            JSON.parse(line);
+            return false;
+          } catch {
+            return true;
+          }
+        });
+        expect(broken).toEqual([]);
+        expect(ended).toBe(true);
+        // The leader itself keeps serving its other clients.
+        expect(await leaderAnswers(record.socket)).toBe(true);
+      } finally {
+        stalled?.destroy();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a follower's answer that names an option the question did not offer grants nothing",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-unoffered-");
+      const target = join(root.external, "unoffered.txt");
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { edit: { [`${root.external}/**`]: "ask" } } }),
+      );
+      const gateway = startFakeGateway([
+        finalText("TURN_ONE"),
+        fileToolCall("unoffered_call_1", target, "written\n"),
+        finalText("UNOFFERED_DONE"),
+      ]);
+      let owner: AcpClient | undefined;
+      let follower: LeaderSocketClient | undefined;
+      try {
+        owner = await AcpClient.create({ cwd: root.workspace, env: leaderEnv(root, gateway) });
+        const { sessionId } = await publishLedSession(owner, "TURN_ONE_PROMPT");
+        const socket = (JSON.parse(sessionLock(root.home, sessionId)) as { socket: string }).socket;
+        const asked = (await owner.request(
+          "session/set_config_option",
+          { sessionId, configId: "mode", value: "ask" },
+          20,
+        )) as any;
+        expect(asked.error).toBeUndefined();
+        // The owner leaves its question unanswered, so only the follower answers it.
+        owner.holdPermissionRequests();
+        follower = await followSession(socket, sessionId, root);
+
+        sendPrompt(owner, 10, "WRITE_NEEDS_APPROVAL");
+        await follower.waitForMessage(
+          (message) => message.method === "session/request_permission",
+          "the permission question",
+        );
+        const question = follower.received.find((message) => message.method === "session/request_permission");
+        // The question the follower gets does not offer allow_always, because only the sender may grant it.
+        expect(question.params.options.map((option: any) => option.optionId)).not.toContain("allow_always");
+        follower.respond(question.id, { outcome: { outcome: "selected", optionId: "allow_always" } });
+
+        // The core refuses an answer that names an option the question did not offer to this client,
+        // and a refused answer does not decide the question: it stays open for the sender.
+        await Bun.sleep(1000);
+        expect(gateway.requests.length).toBe(2);
+        expect(existsSync(target)).toBe(false);
+        const ownerQuestion = parsedLines(owner).find((message) => message.method === "session/request_permission");
+        owner.send({ jsonrpc: "2.0", id: ownerQuestion.id, result: { outcome: { outcome: "selected", optionId: "reject_once" } } });
+        expect((await readResponse(owner, 10)).result.stopReason).toBe("end_turn");
+        expect(existsSync(target)).toBe(false);
+      } finally {
+        follower?.close();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a prompt that the client cancels as it sends it ends with stopReason cancelled, not an error",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-cancel-answer-");
+      const gateway = startFakeGateway([finalText("CANCEL_DONE")]);
+      let acp: AcpClient | undefined;
+      try {
+        acp = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await acp.request("initialize", { protocolVersion: 1 }, 1);
+        const created = (await acp.request("session/new", { mcpServers: [] }, 2)) as any;
+        const sessionId = created.result.sessionId as string;
+        await acp.readLine(); // the session/update notification that session/new sends
+        // The prompt and its cancel leave in one write, so the cancel can land before the turn starts.
+        sendPrompt(acp, 3, "CANCEL_AS_SENT");
+        acp.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+        const answer = await readResponse(acp, 3);
+        expect(answer.error).toBeUndefined();
+        expect(answer.result.stopReason).toBe("cancelled");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a follower whose answer is cut is treated as gone: its queued prompt never runs, and the owner keeps its session",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-cut-member-");
+      const heldReply = deferred<Response>();
+      const gateway = startFakeGateway([
+        finalText("TURN_ONE"),
+        () => heldReply.promise,
+        finalText("AFTER_CUT_DONE"),
+      ]);
+      const tracePath = join(root.root, "trace.log");
+      let owner: AcpClient | undefined;
+      let follower: LeaderSocketClient | undefined;
+      try {
+        owner = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...leaderEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp" },
+        });
+        const { sessionId } = await publishLedSession(owner, "TURN_ONE_PROMPT");
+        const socket = (JSON.parse(sessionLock(root.home, sessionId)) as { socket: string }).socket;
+        sendPrompt(owner, 10, "RUNNING_PROMPT");
+        await waitForCondition("the held model reply", () => gateway.requests.length === 2, TIMEOUT);
+
+        // The follower queues a prompt behind the running turn. A refused prompt is answered after
+        // it, so once that answer arrives the queued prompt is in the session's line.
+        follower = await followSession(socket, sessionId, root);
+        follower.start("session/prompt", {
+          sessionId,
+          prompt: [{ type: "text", text: "CUT_QUEUED_PROMPT" }],
+          _meta: { "sh.fx/delivery": "queue" },
+        });
+        await expectRefusedWhileRunning(follower, sessionId);
+
+        // Then the follower stops reading and sends refused prompts, whose answers fill its socket
+        // until one answer's write runs past the leader's limit and is cut.
+        follower.pauseReads();
+        for (let i = 0; i < 6000; i++) {
+          follower.start("session/prompt", { sessionId, prompt: [{ type: "text", text: "FLOOD" }] });
+        }
+        await waitForCondition(
+          "the leader's frame-cut trace line",
+          () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=leader_frame_cut"),
+          TIMEOUT,
+        );
+        // The follower reads its buffered answers. The leader withdraws the follower's waiting input
+        // as the member leaves, which the trace records before the turn is released.
+        follower.resumeReads();
+        await waitForCondition(
+          "the cut follower's queued prompt withdrawn",
+          () => readFileSync(tracePath, "utf8").includes("request=3 reason=follower_left"),
+          TIMEOUT,
+        );
+
+        // The owner's session stays open and its leader still answers.
+        expect(await leaderAnswers(socket)).toBe(true);
+        heldReply.resolve(finalText("RUNNING_DONE"));
+        await waitForCondition("the cut follower's end of stream", () => follower!.reachedEnd, TIMEOUT);
+        expect((await readResponse(owner, 10)).result.stopReason).toBe("end_turn");
+        sendPrompt(owner, 11, "AFTER_CUT_PROMPT");
+        const after = await readResponse(owner, 11);
+        expect(after.result.stopReason).toBe("end_turn");
+
+        // The queued prompt was withdrawn with the cut member: it never reached the model, and the
+        // owner's next prompt is the third request.
+        expect(gateway.requests.length).toBe(3);
+        expect(gateway.requests.some((request) => request.body.includes("CUT_QUEUED_PROMPT"))).toBe(false);
+        expect(gateway.requests[2]!.body).toContain("AFTER_CUT_PROMPT");
+        expect(readFileSync(tracePath, "utf8")).toMatch(/event=waiting_input_dropped session=\S+ request=3 reason=follower_left/);
+
+        // Once the owner leaves, fx acp exits.
+        owner.endStdin();
+        expect(await owner.waitForExit(TIMEOUT)).toBe(0);
       } finally {
         follower?.close();
         await owner?.close();

@@ -1,13 +1,13 @@
 const std = @import("std");
 const selected_schema = @import("selected_schema.zig");
 const tool_names = @import("tool_names.zig");
-const permissions = @import("../../core/permissions/permissions.zig");
-const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
+const permissions = @import("../permissions/permissions.zig");
+const tool_result_limits = @import("../../core/tooling/tooling.zig").tool_result_limits;
 const types = @import("../../core/shared/types.zig");
 const context_limits = @import("../../core/config/context_limits.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
-const capability_retrieval = @import("../../core/tooling/capability_retrieval.zig");
-const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
+const capability_retrieval = @import("../../core/tooling/tooling.zig").capability_retrieval;
+const tool_mcp_runtime = @import("../../core/tooling/tooling.zig").tool_mcp_runtime;
 const Allocator = std.mem.Allocator;
 const mcp_server_instruction_search_bytes = context_limits.Name.mcp_server_instructions_bytes.defaultBytes();
 const mcp_tool_description_search_bytes: usize = 2 * 1024;

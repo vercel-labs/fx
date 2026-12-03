@@ -266,7 +266,7 @@ class DetectCiNeedTests(unittest.TestCase):
 
     def test_files_that_only_call_into_the_mcp_host_need_no_mcp_check(self) -> None:
         self.write("src/main.zig", "pub fn main() void {}\n")
-        self.write("src/core/tooling/tool_runtime.zig", "pub fn run() void {}\n")
+        self.write("src/host/tools/tool_runtime.zig", "pub fn run() void {}\n")
         self.write("src/core/app/app_render_runtime.zig", "pub fn draw() void {}\n")
         self.write("src/builtins/commands.zig", "pub fn list() void {}\n")
         self.commit("head")

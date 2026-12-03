@@ -71,7 +71,7 @@ After `initialize`, these rules apply to the connection:
 - Each side ignores the names it doesn't know in the other side's list.
 - A request that would make fx send a client an extension's messages, such as `_sh.fx/journal/open` or a session's hook settings, fails with `-32602` when that client doesn't list the extension.
 
-Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/logPosition` and `sh.fx/sessionClients`, the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`, the subagents section defines `sh.fx/subagentPrompts`, the fork section defines `sh.fx/fork` and `sh.fx/rewind`, the turn diff section defines `sh.fx/turnDiff`, the turn events section defines `sh.fx/turnProgress`, `sh.fx/modelCalls`, and `sh.fx/usage`, the section on keeping turns after a disconnect defines `sh.fx/keepTurnOnDisconnect`, the sections for a host define `sh.fx/journal`, `sh.fx/hooks`, and `sh.fx/hostTools`, and the section on details defines `sh.fx/toolCall`, `sh.fx/permissionMode`, and `sh.fx/modelResponseRecovery`.
+Each extension's section defines its capabilities, which `AgentCapabilitiesMeta` and `ClientCapabilitiesMeta` in `sh-fx.schema.json` also list. The steering section defines `sh.fx/promptDelivery` and `sh.fx/hostSteering`, the following section defines `sh.fx/logPosition` and `sh.fx/sessionClients`, the status section defines `sh.fx/sessionState` and `sh.fx/listChanges`, the subagents section defines `sh.fx/subagentPrompts`, the fork section defines `sh.fx/fork` and `sh.fx/rewind`, the turn diff section defines `sh.fx/turnDiff`, the turn events section defines `sh.fx/turnProgress`, `sh.fx/modelCalls`, and `sh.fx/usage`, the section on keeping turns after a disconnect defines `sh.fx/keepTurnOnDisconnect`, the sections for a host define `sh.fx/journal`, `sh.fx/hooks`, and `sh.fx/hostTools`, and the section on details defines `sh.fx/toolCall`, `sh.fx/permissionMode`, `sh.fx/modelResponseRecovery`, and `sh.fx/contextNotice`.
 
 ## Extensions
 
@@ -704,13 +704,14 @@ A client that runs tools for fx lists them in the value of its `sh.fx/hostTools`
 
 ### Details on standard messages
 
-Four keys add fx's details to standard ACP messages. Each has a capability of the same name, which fx always lists and a client lists to receive the key:
+Five keys add fx's details to standard ACP messages. Each has a capability of the same name, which fx always lists and a client lists to receive the key:
 
 | Key | Where | What it carries |
 | --- | --- | --- |
 | `sh.fx/toolCall` | `tool_call` updates | Whether the call is fx's own bookkeeping step, and the server and tool name of an MCP call |
 | `sh.fx/permissionMode` | each value of the `mode` config option | The permission mode that the session mode applies, with fx's original names, such as `yolo` for full access |
 | `sh.fx/modelResponseRecovery` | `session_info_update` | A model request that an earlier fx process was running when it stopped. fx sends this update only to a client that lists the key |
+| `sh.fx/contextNotice` | `agent_message_chunk` | A context notice that a client without ACP notices receives as text. The key marks that text as a notice, so a client that lists it can hide the text and keep the model's own text. fx sends the key only to a client that lists it |
 | `sh.fx/commandResult` | the `tool_call_update` that ends a shell call | The command, its folder, how it ended, how long it ran, the size of its output, and where fx saved the whole output |
 
 `sh.fx/commandResult` lets a client show a shell call's result without reading the call's text. Values fx doesn't know, such as the exit code of a command that a signal stopped, are left out, and so are `terminationIndeterminate` and `outputIncomplete` when they are false:

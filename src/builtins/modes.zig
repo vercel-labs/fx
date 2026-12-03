@@ -3,8 +3,8 @@ const std = @import("std");
 const builtin_tools = @import("tools.zig");
 const mode_contract = @import("../core/modes/mode_contract.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
-const tool_set_contract = @import("../core/tooling/tool_set.zig");
-const tool_projection = @import("../core/tooling/tool_projection.zig");
+const tool_set_contract = @import("../core/tooling/tooling.zig").tool_set;
+const tool_projection = @import("../core/tooling/tooling.zig").tool_projection;
 
 pub const ModeSpec = mode_contract.ModeSpec;
 pub const ToolPolicy = mode_contract.ToolPolicy;

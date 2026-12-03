@@ -52,7 +52,7 @@ normalize() {
   printf '%s\n' "$joined"
 }
 
-# Imports are relative to the importing file, and src/core/hooks also has
+# Imports are relative to the importing file, and src/libfx/hooks also has
 # files named like this engine's, so resolve each path before comparing.
 # Only a path that names "hooks" can resolve inside the folder, so the rest
 # skip it without running a command.

@@ -324,8 +324,8 @@ class HostThroughLibTests(unittest.TestCase):
             "src/core/subagent/authority.zig": "subagent",
             "src/libfx/skills/skill_runtime.zig": "skills",
             "src/libfx/mcp/mcp_contract.zig": "MCP core",
-            "src/core/tooling/tool_runtime.zig": "tool runner",
-            "src/core/permissions/permissions.zig": "permissions",
+            "src/core/tooling/tool_dispatch.zig": "tool runner",
+            "src/libfx/permissions/permissions.zig": "permissions",
         }
         files = {path: "" for path in targets}
         files["src/main.zig"] = "".join(f'const x{i} = @import("{path[4:]}");\n' for i, path in enumerate(targets))
@@ -338,18 +338,18 @@ class HostThroughLibTests(unittest.TestCase):
                 "src/core/app/d.zig": (
                     'const a = @import("../agent/assistant_presentation.zig");\n'
                     'const b = @import("../agent/presentation/code_highlight.zig");\n'
-                    'const c = @import("../permissions/approval_prompt.zig");\n'
-                    'const d = @import("../tooling/tool_admission.zig");\n'
-                    'const e = @import("../tooling/file_mutation_contract.zig");\n'
-                    'const f = @import("../permissions/auto_classifier.zig");\n'
+                    'const c = @import("../../host/permissions/approval_prompt.zig");\n'
+                    'const d = @import("../../host/tools/tool_admission.zig");\n'
+                    'const e = @import("../../host/tools/file_mutation_contract.zig");\n'
+                    'const f = @import("../../host/permissions/auto_classifier.zig");\n'
                     'const g = @import("../config/config.zig");\n'
                 ),
                 "src/core/agent/assistant_presentation.zig": "",
                 "src/core/agent/presentation/code_highlight.zig": "",
-                "src/core/permissions/approval_prompt.zig": "",
-                "src/core/tooling/tool_admission.zig": "",
-                "src/core/tooling/file_mutation_contract.zig": "",
-                "src/core/permissions/auto_classifier.zig": "",
+                "src/host/permissions/approval_prompt.zig": "",
+                "src/host/tools/tool_admission.zig": "",
+                "src/host/tools/file_mutation_contract.zig": "",
+                "src/host/permissions/auto_classifier.zig": "",
                 "src/core/config/config.zig": "",
                 "src/ui/render.zig": 'const w = @import("../core/agent/worker_runtime.zig");\n',
                 "src/core/agent/worker_runtime.zig": "",

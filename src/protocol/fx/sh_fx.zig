@@ -50,6 +50,9 @@ pub const Extension = enum {
     /// `_sh.fx/session/state_update`, and gives the state in `session/status`
     /// and in the rows of `session/list`.
     session_state,
+    /// `sh.fx/contextNotice` on an `agent_message_chunk` that carries a context notice's text, so a
+    /// client that lists it can hide that text and keep the model's own text.
+    context_notice,
 
     pub fn capabilityName(self: Extension) []const u8 {
         return switch (self) {
@@ -68,6 +71,7 @@ pub const Extension = enum {
             .keep_turn_on_disconnect => "sh.fx/keepTurnOnDisconnect",
             .session_clients => "sh.fx/sessionClients",
             .session_state => "sh.fx/sessionState",
+            .context_notice => "sh.fx/contextNotice",
         };
     }
 };
