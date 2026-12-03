@@ -136,9 +136,13 @@ function runFx(args: string[], cwd: string, env: Record<string, string | undefin
 
 // A second `fx acp` that loads one session: initialize, then session/load. Returns the
 // answer to session/load.
-async function acpLoad(sessionId: string, cwd: string, env: Record<string, string | undefined>): Promise<{ result?: unknown; error?: { code: number; message: string } } | null> {
+// `stderr` collects what fx acp writes to stderr. The takeover check passes a trace scope in env,
+// so a kept folder shows its reason. `whileHeld` runs after the answer, while fx acp still holds
+// the session, before its stdin closes: a close clears its record.
+async function acpLoad(sessionId: string, cwd: string, env: Record<string, string | undefined>, stderr: { text: string } = { text: "" }, whileHeld: () => void = () => {}): Promise<{ result?: unknown; error?: { code: number; message: string } } | null> {
   const load = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd, mcpServers: [] } });
   const child = spawn(binary, ["acp"], { cwd, env: env as NodeJS.ProcessEnv, stdio: ["pipe", "pipe", "pipe"] });
+  child.stderr.on("data", (chunk) => (stderr.text += chunk));
   let stdout = "";
   const answered = new Promise<unknown>((resolve) => {
     child.stdout.on("data", (chunk) => {
@@ -157,6 +161,7 @@ async function acpLoad(sessionId: string, cwd: string, env: Record<string, strin
   child.stdin.write(`${INIT}\n`);
   child.stdin.write(`${load}\n`);
   const value = (await Promise.race([answered, new Promise((resolve) => setTimeout(() => resolve(null), 60_000))])) as any;
+  whileHeld();
   // Closing stdin ends fx acp the normal way, which removes the leader folder it made.
   child.stdin.end();
   const exited = await new Promise<boolean>((resolve) => {
@@ -267,17 +272,27 @@ async function main(): Promise<void> {
     await paneDead(tui2, TIMEOUT_MS);
     const crashed = heldLock(home);
     const crashedRecord = crashed ? recordOf(crashed.bytes) : null;
+    const crashedSession = crashed ? basename(dirname(crashed.path)) : "";
     const deadFolders = leaderFolders(tmp);
     check("CrashLeavesRecord", crashedRecord?.pid === pid && deadFolders.length === 1, `record pid ${crashedRecord?.pid ?? "none"} (killed ${pid}), leader folders ${deadFolders.length}`);
 
-    // 6. fx acp on the same home loads the session: it takes the lock, removes the dead
-    // folder before its own record is written.
+    // 6. fx acp on the same home loads the session the crashed TUI held (the second turn's
+    // session, not the first one, whose lock /quit cleared): it takes the lock, removes the
+    // dead folder before its own record is written.
     const deadFolder = deadFolders[0];
-    await acpLoad(sessionId, workspace, env);
-    const afterTakeover = heldLock(home);
+    const takeoverStderr = { text: "" };
+    const beforeTakeover = heldLock(home);
+    const during: { lock?: Lock; folders: string[] } = { folders: [] };
+    await acpLoad(crashedSession, workspace, { ...env, FX_TRACE_STDERR: "1", FX_TRACE_SCOPES: "acp" }, takeoverStderr, () => {
+      during.lock = heldLock(home);
+      during.folders = leaderFolders(tmp);
+    });
+    const afterTakeover = during.lock;
     const takenRecord = afterTakeover ? recordOf(afterTakeover.bytes) : null;
-    const remaining = leaderFolders(tmp);
-    check("DeadFolderTakenOver", deadFolder !== undefined && !remaining.includes(deadFolder) && takenRecord !== null && takenRecord.pid !== pid, `dead folder ${deadFolder ? (remaining.includes(deadFolder) ? "kept" : "removed") : "absent (the crash left none)"}, lock ${takenRecord ? "names another process" : "holds no record"}`);
+    const remaining = during.folders;
+    const keep = takeoverStderr.text.split("\n").filter((line) => line.includes("dead_leader")).join(" | ");
+    const before = beforeTakeover ? recordOf(beforeTakeover.bytes)?.pid : "none";
+    check("DeadFolderTakenOver", deadFolder !== undefined && !remaining.includes(deadFolder) && takenRecord !== null && takenRecord.pid !== pid, `dead folder ${deadFolder ? (remaining.includes(deadFolder) ? "kept" : "removed") : "absent (the crash left none)"}, lock before ${before} (killed ${pid}), lock after ${takenRecord ? "names another process" : "holds no record"}, trace ${keep || "none"}, stderr ${JSON.stringify(takeoverStderr.text.slice(0, 600))}`);
 
     await tui.kill();
     await tui2.kill();

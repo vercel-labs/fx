@@ -39,12 +39,18 @@ NoMatch == TRUE
 \* One observed step, as the model takes it. Any other operation matches nothing.
 \* A read's found answer must match the lock the model holds: a record when one
 \* is recorded, none otherwise.
+\* The driver reads only after the TUI has recorded itself. So a read that finds no record is
+\* taken only when no live, listening process holds the lock. RecordFollowsLock is a leads-to,
+\* which no finite trace can violate; this guard checks the same rule at the one point the
+\* driver observes.
+LiveListeningHolder == IF holder \in Procs THEN alive[holder] /\ listening[holder] ELSE FALSE
+
 ClientStep(o) ==
     CASE o.op = "start" -> Start(o.who)
       [] o.op = "listen" -> Listen(o.who)
       [] o.op = "lock" -> Lock(o.who)
       [] o.op = "record" -> Record(o.who)
-      [] o.op = "read" -> (Read /\ ((o.found = "none") <=> (record = None)))
+      [] o.op = "read" -> (Read /\ ((o.found = "none") <=> (record = None)) /\ ((o.found = "none") => ~LiveListeningHolder))
       [] o.op = "connect" -> (Connect /\ fstep' = "connected")
       [] o.op = "clear" -> Clear(o.who)
       [] o.op = "unlock" -> Unlock(o.who)
