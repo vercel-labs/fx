@@ -711,10 +711,15 @@ const CatalogWorker = struct {
 
 /// Whether the store holds more than `session_limit` sessions, from their
 /// folder names alone.
-fn holdsMoreSessionsThan(store: session_store.Store, alloc: Allocator, session_limit: usize) !bool {
+fn holdsMoreSessionsThan(
+    store: session_store.Store,
+    alloc: Allocator,
+    session_limit: usize,
+    cancel: ?*const std.atomic.Value(bool),
+) !bool {
     var candidates = store.readOnlyCandidates();
     var session_count: usize = 0;
-    while (try candidates.nextId(alloc, null)) |id| {
+    while (try candidates.nextId(alloc, cancel)) |id| {
         alloc.free(id);
         session_count += 1;
         if (session_count > session_limit) return true;
@@ -752,7 +757,7 @@ pub fn listActionableCatalog(
     };
     // Worker storage is independent of the caller's allocator and ends after the merge.
     const worker_alloc = std.heap.c_allocator;
-    const start_helpers = try holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads);
+    const start_helpers = try holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads, external_cancel);
     var workers: [4]CatalogWorker = undefined;
     for (&workers) |*worker| worker.* = .{ .read = &read, .alloc = worker_alloc };
     defer for (&workers) |*worker| {
@@ -951,9 +956,9 @@ test "a store holds more sessions than the limit only past it" {
     defer alloc.free(home);
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
-    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 3));
-    try std.testing.expect(try holdsMoreSessionsThan(store, alloc, 2));
-    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 4));
+    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 3, null));
+    try std.testing.expect(try holdsMoreSessionsThan(store, alloc, 2, null));
+    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 4, null));
 }
 
 test "catalog rows encode exactly what the reader decodes, and bind their fingerprint" {
@@ -1188,7 +1193,7 @@ test "the caller's stop reaches the reads this pass makes" {
     };
     try std.testing.expect(!read.syncCancel());
     external.store(true, .release);
-    // The internal flag every read below is told about now says so too.
+    // The pass still notices it between sessions.
     try std.testing.expect(read.syncCancel());
     try std.testing.expect(internal.load(.acquire));
     _ = alloc;
@@ -1206,7 +1211,8 @@ test "the caller's stop ends a listing that is already reading a large session" 
         defer doc.deinit(alloc);
         try doc.appendSlice(alloc, "{\"schema_version\":2,\"id\":\"big\",\"created_at_ms\":1,\"updated_at_ms\":2,\"workspace_root\":null,\"conversation_language\":\"en\",\"history\":[");
         const entry = "{\"user\":\"u\",\"assistant\":\"a\"},";
-        while (doc.items.len < 32 * 1024 * 1024) try doc.appendSlice(alloc, entry);
+        const fixture_bytes = 32 * 1024 * 1024;
+        while (doc.items.len < fixture_bytes) try doc.appendSlice(alloc, entry);
         try doc.appendSlice(alloc, "{\"user\":\"u\",\"assistant\":\"a\"}]}");
         var file = try tmp.dir.createFile(std.testing.io, ".fx/sessions/big/session.json", .{});
         defer file.close(std.testing.io);
@@ -1217,14 +1223,23 @@ test "the caller's stop ends a listing that is already reading a large session" 
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
 
+    // How long reading this session takes, so the stop can be placed inside
+    // that read rather than at a fixed wait a slow machine could outrun.
+    const started = std.Io.Timestamp.now(io_mod.getIo(), .awake);
+    var uncancelled = try listActionableCatalog(store, alloc, null, null);
+    defer uncancelled.deinit(alloc);
+    const read_ns: u64 = @intCast(std.Io.Timestamp.now(io_mod.getIo(), .awake).nanoseconds - started.nanoseconds);
+
     var cancel = std.atomic.Value(bool).init(false);
     const Flip = struct {
-        fn run(flag: *std.atomic.Value(bool)) void {
-            io_mod.sleep(10 * std.time.ns_per_ms);
+        fn run(flag: *std.atomic.Value(bool), at_ns: u64) void {
+            io_mod.sleep(at_ns);
             flag.store(true, .release);
         }
     };
-    const thread = try std.Thread.spawn(.{}, Flip.run, .{&cancel});
+    // A third of that read: the second one is warmer, but not three times
+    // faster, so the stop still lands while the files are being read.
+    const thread = try std.Thread.spawn(.{}, Flip.run, .{ &cancel, read_ns / 3 });
     defer thread.join();
 
     // The flag is the caller's, and it is set while the read is running: the
@@ -1258,4 +1273,25 @@ test "a cancelled pass keeps the rows it verified and drops the rest" {
     defer after.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), after.parsed.?.len);
     try std.testing.expectEqualStrings("benchmark-verified", after.parsed.?[0].id);
+}
+
+test "a listing whose caller already stopped reads nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    {
+        var file = try tmp.dir.createFile(std.testing.io, ".fx/sessions/one/session.json", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, "{}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+
+    var cancel = std.atomic.Value(bool).init(true);
+    // Nothing is read and nothing is written: the pass ends where it starts.
+    try std.testing.expectError(error.Cancelled, listActionableCatalog(store, alloc, null, &cancel));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, ".resume-catalog", .{}));
 }
