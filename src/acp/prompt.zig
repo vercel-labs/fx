@@ -7468,6 +7468,26 @@ test "another client's ultrafast start override reads the catalog under the cata
     try loop.runBesideRefreshes(&first, session);
 }
 
+test "another client's session/new waits for the catalog's first load under the catalog lock" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+
+    const new_params = try std.fmt.allocPrint(alloc, "{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{fixture.workspace});
+    defer alloc.free(new_params);
+    var states: [8]server.ServerState = undefined;
+    var loop = InitializeLoop{ .fixture = &fixture, .states = &states, .then = "session/new", .then_params = new_params };
+    defer loop.deinit();
+    try loop.runBesideRefreshes(&first, session);
+}
+
 test "a tool context sends its turn's own copy of the sign-in" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
