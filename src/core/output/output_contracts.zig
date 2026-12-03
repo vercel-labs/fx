@@ -2218,13 +2218,15 @@ pub const StatusSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
 
-        try out.writer.print("[status] model={s}\n", .{self.model});
+        // Ids, names, and paths are outside text, so their escapes show as
+        // text, as in the `/status` panel (R4.6).
+        try out.writer.print("[status] model={f}\n", .{text_utils.terminalSafe(self.model)});
         if (self.model_origin) |origin| try out.writer.print("[status] model_origin={s}\n", .{origin});
         if (self.effort) |*effort| try out.writer.print("[status] effort={s}\n", .{effort.label()});
         if (self.provider != .gateway) {
-            try out.writer.print("[status] model_source={s}\n", .{providerDisplayName(&self.provider)});
+            try out.writer.print("[status] model_source={f}\n", .{text_utils.terminalSafe(providerDisplayName(&self.provider))});
         }
-        if (self.provider_endpoint) |endpoint| try out.writer.print("[status] provider_endpoint={s}\n", .{endpoint});
+        if (self.provider_endpoint) |endpoint| try out.writer.print("[status] provider_endpoint={f}\n", .{text_utils.terminalSafe(endpoint)});
         try out.writer.print("[status] update_channel={s}\n", .{self.update_channel});
         try out.writer.print("[status] build_channel={s}\n", .{self.build_channel});
         if (self.build_revision.len > 0) {
@@ -2247,24 +2249,25 @@ pub const StatusSnapshot = struct {
                 .{warning.additional_matches},
             );
         }
-        try out.writer.print("[status] auth={s}\n", .{self.auth.activeSourceLabel()});
+        try out.writer.print("[status] auth={f}\n", .{text_utils.terminalSafe(self.auth.activeSourceLabel())});
         if (self.provider != .gateway) {
-            try out.writer.writeAll("[status] connected_providers=");
-            try self.writeConnections(&out.writer);
-            try out.writer.writeByte('\n');
+            var connections: std.Io.Writer.Allocating = .init(alloc);
+            defer connections.deinit();
+            try self.writeConnections(&connections.writer);
+            try out.writer.print("[status] connected_providers={f}\n", .{text_utils.terminalSafe(connections.written())});
         }
         try out.writer.print("[status] auth_refreshable={}\n", .{self.auth.refreshable()});
         if (self.auth.expired) try out.writer.writeAll("[status] auth_expired=true\n");
         if (self.auth_help) |help| {
-            try out.writer.print("[status] auth_help={s}\n", .{help});
+            try out.writer.print("[status] auth_help={f}\n", .{text_utils.terminalSafe(help)});
         }
         if (self.auth.team) |team| {
-            try out.writer.print("[status] team={s}\n", .{team});
+            try out.writer.print("[status] team={f}\n", .{text_utils.terminalSafe(team)});
         }
         try out.writer.print("[status] permission_mode={s}\n", .{permissions.permissionModeDisplayLabel(self.permission_mode)});
-        try out.writer.print("[status] workspace={s}\n", .{self.workspace_root});
+        try out.writer.print("[status] workspace={f}\n", .{text_utils.terminalSafe(self.workspace_root)});
         try writeHooksText(&out.writer, self.hooks);
-        if (self.fx_home) |path| try out.writer.print("[status] fx_home={s}\n", .{path});
+        if (self.fx_home) |path| try out.writer.print("[status] fx_home={f}\n", .{text_utils.terminalSafe(path)});
         try out.writer.print("[status] history_turns={d}\n", .{self.history_turns});
         try out.writer.print("[status] session_permission_grants={d}\n", .{self.session_permission_grants});
         try out.writer.print("[status] agent_step_limit={d}\n", .{self.agent_step_limit});
@@ -4618,6 +4621,27 @@ test "status reports the effort a new session starts with after the model" {
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "effort") == null);
     try expectSnapshotWithout(json, "\"effort\":\"xhigh\",", plain);
+}
+
+test "status text draws escapes in ids, names, and paths as text" {
+    const snapshot = StatusSnapshot{
+        .model = "acme/\x1b[31mred\x1b]0;owned\x07",
+        .provider_endpoint = "http://127.0.0.1/\x1b[2J",
+        .auth_help = "sign in\x1b[31m",
+        .permission_mode = .ask,
+        .workspace_root = "/tmp/\x1b[31mwork",
+        .fx_home = "/tmp/\x1b]0;home\x07",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "[status] model=acme/\\x1b[31mred\\x1b]0;owned\\x07\n"));
+    try std.testing.expect(std.mem.find(u8, text, "[status] provider_endpoint=http://127.0.0.1/\\x1b[2J\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[status] workspace=/tmp/\\x1b[31mwork\n") != null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
 }
 
 test "status JSON lists the session modes after the permission mode" {

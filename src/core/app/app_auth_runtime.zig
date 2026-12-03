@@ -2118,8 +2118,8 @@ pub fn Runtime(comptime App: type) type {
             app.model_cache.resetForProviderChange();
 
             const body = try app.alloc.print(
-                "Switched to {s} with {s}.",
-                .{ target.label(), provider_runtime.modelOf(app, agent) },
+                "Switched to {f} with {f}.",
+                .{ text_utils.terminalSafe(target.label()), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) },
             );
             defer app.alloc.free(body);
             try persistAndAnnounceSwitch(app, agent, target, body);
@@ -2361,8 +2361,8 @@ pub fn Runtime(comptime App: type) type {
             if (credential) |*value| _ = app.auth.adoptCredential(app.alloc, value);
 
             const body = try app.alloc.print(
-                "Switched to {s} with {s}.",
-                .{ provider_catalog.label(target), provider_runtime.modelOf(app, agent) },
+                "Switched to {s} with {f}.",
+                .{ provider_catalog.label(target), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) },
             );
             defer app.alloc.free(body);
             try persistAndAnnounceSwitch(app, agent, target, body);
@@ -5874,10 +5874,20 @@ fn openConfiguredSwitchApp(
     tmp: *std.testing.TmpDir,
     home: []const u8,
 ) !ConfiguredSwitchApp {
+    return openConfiguredSwitchAppWith(alloc, tmp, home, configured_switch_settings);
+}
+
+/// `openConfiguredSwitchApp` with its own `settings`.
+fn openConfiguredSwitchAppWith(
+    alloc: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    home: []const u8,
+    settings: []const u8,
+) !ConfiguredSwitchApp {
     try tmp.dir.createDirPath(std.testing.io, ".fx");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = ".fx/settings.json",
-        .data = configured_switch_settings,
+        .data = settings,
         .flags = .{ .permissions = .fromMode(0o600) },
     });
     var app = ConfiguredSwitchApp{
@@ -5919,6 +5929,28 @@ test "a configured switch with a gateway credential leaves the configured creden
     try std.testing.expect(app.provider_selection.selection().provider.eql(local));
     try std.testing.expectEqualStrings("local-model", app.provider_selection.selection().model);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with local-model.") != null);
+}
+
+test "a configured switch draws escapes in the model id as text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    // The connection's model is the person's own text, with a color in it.
+    var app = try openConfiguredSwitchAppWith(alloc, &tmp, home, "{\"provider\":\"gateway\",\"providers\":{" ++
+        "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"acme\\u001b[31mred\":{}}}}," ++
+        "\"models\":{\"local\":\"acme\\u001b[31mred\"}}");
+    defer app.deinit();
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expectEqualStrings("acme\x1b[31mred", app.provider_selection.selection().model);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with acme\\x1b[31mred.") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "\x1b[31mred") == null);
 }
 
 test "a configured switch while a provider preparation is pending is refused and changes nothing" {

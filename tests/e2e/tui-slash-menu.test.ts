@@ -4162,6 +4162,57 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "escape bytes in a catalog model id show as text in the /model picker, the switch notice, and the status line",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      // A color and a window title in the id. Drawn raw, the terminal would
+      // color "red", show "acme/red", and retitle the window "owned".
+      const hostile = "acme/\x1b[31mred\x1b]0;owned\x07";
+      const shown = "acme/\\x1b[31mred\\x1b]0;owned\\x07";
+      gateway = startFakeGateway([], {
+        models: [
+          { id: hostile, type: "language", released: 300, tags: ["tool-use"], context_window: 128_000 },
+          { id: "openai/gpt-safe", type: "language", released: 100, tags: ["tool-use"], context_window: 128_000 },
+        ],
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-model-picker-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: "openai/gpt-safe",
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+      });
+      await session.waitForComposer(10_000);
+
+      await session.sendLiteralText("/model acme");
+      await session.waitForText(shown, 10_000);
+      await session.sendKeys("Enter");
+      await session.waitForText(`* Switched to ${shown}`, 5_000);
+
+      const pane = (await session.capturePaneGrid()).join("\n");
+      expect(pane).toContain(`Switched to ${shown} (effort: default, speed: normal)`);
+      expect(pane.split("\n").find((line) => line.startsWith("auto · "))).toBe("auto · \\x1b[31mred\\x1b]0;owned\\x07");
+      expect(await session.paneTitle()).toBe(runningBinaryTitle(fixture.workspace));
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "model completion lists newer model versions first",
     async () => {
       const fixture = createModelsMenuFixture();
