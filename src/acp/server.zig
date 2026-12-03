@@ -14657,6 +14657,150 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"result\":\"withdrawn\"") != null);
 }
 
+/// The frames a kernel handler writes in a steering pin, in order.
+const SteerFrames = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(raw: ?*anyopaque, line: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        try self.bytes.appendSlice(std.testing.allocator, line);
+    }
+
+    fn since(self: *const @This(), before: usize) []const u8 {
+        return self.bytes.items[before..];
+    }
+};
+
+fn steerReply(state: *ServerState, arena: Allocator, frames: *SteerFrames, params_raw: []const u8) ![]const u8 {
+    const before = frames.bytes.items.len;
+    const msg = jsonrpc.Message{ .id = .{ .integer = 9 }, .method = sh_fx.method.session_steer, .params_raw = params_raw };
+    try handleKernelSteer(state, arena, &msg);
+    return frames.since(before);
+}
+
+fn expectRefused(reply: []const u8, code: []const u8, message: []const u8) !void {
+    try std.testing.expect(std.mem.find(u8, reply, code) != null);
+    try std.testing.expect(std.mem.find(u8, reply, message) != null);
+}
+
+test "handleKernelSteer refuses each bad steer with its code and text, and answers an accepted one with null" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var frames = SteerFrames{};
+    defer frames.bytes.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg.minimal_kernel = true;
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&frames, SteerFrames.write),
+    };
+    defer state.deinit();
+    var value = try acceptedInputTestSession(alloc, "s-steer", null);
+    value.journal = .{ .writer = &state.writer };
+    const session = try openSession(&state, value, null);
+
+    // No turn runs yet, so the steering runtime is not open.
+    const not_open = try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"hi\"}");
+    try expectRefused(not_open, "\"code\":-32600", "No prompt is running");
+
+    session.steering.open(alloc);
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"\"}"),
+        "\"code\":-32602",
+        "Steering text cannot be empty",
+    );
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\"}"),
+        "\"code\":-32602",
+        "Missing steering text",
+    );
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":5}"),
+        "\"code\":-32602",
+        "Invalid steering text",
+    );
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"x\",\"id\":5}"),
+        "\"code\":-32602",
+        "Invalid input id",
+    );
+
+    const oversized = try arena.alloc(u8, libfx_steering.max_message_bytes + 1);
+    @memset(oversized, 'a');
+    const too_big = try std.fmt.allocPrint(arena, "{{\"sessionId\":\"s-steer\",\"text\":\"{s}\"}}", .{oversized});
+    try expectRefused(
+        try steerReply(&state, arena, &frames, too_big),
+        "\"code\":-32602",
+        "Steering text exceeds the 64 KiB limit",
+    );
+
+    try session.steering.enqueueInput(alloc, "first", "in_1");
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"again\",\"id\":\"in_1\"}"),
+        "\"code\":-32602",
+        "Invalid or repeated input id",
+    );
+
+    const accepted = try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"go\"}");
+    try std.testing.expect(std.mem.find(u8, accepted, "\"result\":null") != null);
+    try std.testing.expect(std.mem.find(u8, accepted, "\"error\"") == null);
+
+    // A full queue refuses the next steer. Fill it with steers until one is refused.
+    while (session.steering.enqueue(alloc, "x")) |_| {} else |_| {}
+    try expectRefused(
+        try steerReply(&state, arena, &frames, "{\"sessionId\":\"s-steer\",\"text\":\"one more\"}"),
+        "\"code\":-32600",
+        "Steering queue is full",
+    );
+}
+
+test "handleKernelHandoff marks the open turn's steering for handoff and answers null, and an unknown session gets an error" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var frames = SteerFrames{};
+    defer frames.bytes.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg.minimal_kernel = true;
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&frames, SteerFrames.write),
+    };
+    defer state.deinit();
+    var value = try acceptedInputTestSession(alloc, "s-handoff", null);
+    value.journal = .{ .writer = &state.writer };
+    const session = try openSession(&state, value, null);
+    session.steering.open(alloc);
+    try std.testing.expect(!session.steering.handoffPending());
+
+    const handoff = jsonrpc.Message{
+        .id = .{ .integer = 4 },
+        .method = sh_fx.method.session_end_turn_for_steer,
+        .params_raw = "{\"sessionId\":\"s-handoff\"}",
+    };
+    try handleKernelHandoff(&state, arena, &handoff);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "\"result\":null") != null);
+    try std.testing.expect(session.steering.handoffPending());
+
+    const before = frames.bytes.items.len;
+    const unknown = jsonrpc.Message{
+        .id = .{ .integer = 5 },
+        .method = sh_fx.method.session_end_turn_for_steer,
+        .params_raw = "{\"sessionId\":\"no-such-session\"}",
+    };
+    try handleKernelHandoff(&state, arena, &unknown);
+    try std.testing.expect(std.mem.find(u8, frames.since(before), "\"error\"") != null);
+}
+
 test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, and answers it cancelled" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
