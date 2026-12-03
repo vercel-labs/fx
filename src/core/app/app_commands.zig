@@ -23,6 +23,7 @@ const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
 const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const copy_targets = @import("copy_targets.zig");
 const picker_state = @import("../input/picker_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -44,6 +45,7 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const skill_commands = @import("../skills/skill_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
 // The on/off helpers the settings menu, the statusline, and the typed commands share
@@ -2385,55 +2387,80 @@ fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
     }, true);
 }
 
-/// "geist, breadbin, dotmatrix, or beige": the named themes `/theme` offers.
-const named_theme_choices = blk: {
-    var text: []const u8 = "";
-    for (shared_theme.named_themes, 0..) |theme, i| {
-        const separator = if (i == 0) "" else if (i + 1 == shared_theme.named_themes.len) ", or " else ", ";
-        text = text ++ separator ++ theme.name;
-    }
-    break :blk text;
-};
+/// The theme list `/theme` reads: the app's live catalog, or, for an app
+/// without one, the themes that need no file, kept in `held`.
+fn themeCatalog(app: anytype, held: *?themes.Catalog) !*const themes.Catalog {
+    if (comptime @hasField(@TypeOf(app.*), "theme_catalog")) return app.theme_catalog.current(app.alloc);
+    held.* = try themes.builtinCatalog(app.alloc);
+    return &held.*.?;
+}
 
 /// `/theme <name>` applies a theme now and saves it as the `theme` setting,
 /// as `fx config set theme <name>` does. Bare `/theme` names the current
-/// theme and the ones fx ships.
+/// theme and the choices. A theme file that does not load says why, and the
+/// current theme stays.
 fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     const App = @TypeOf(app.*);
     const value = std.mem.trim(u8, rest, " \t");
-    if (value.len == 0) {
-        const current = shared_theme.sourceName() orelse if (shared_theme.variantPinned())
-            (if (shared_theme.current().light) "light" else "dark")
-        else
-            "fx (follows the terminal)";
-        const body = try app.alloc.print("{f} · choose {s}", .{ text_utils.terminalSafe(current), named_theme_choices });
-        defer app.alloc.free(body);
-        try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body }, true);
+    const parsed = themes.parseValue(value) orelse {
+        var held: ?themes.Catalog = null;
+        defer if (held) |*list| list.deinit();
+        var body: std.Io.Writer.Allocating = .init(app.alloc);
+        defer body.deinit();
+        const active = themes.activeValue();
+        if (try themes.shownValue(app.alloc) == null) {
+            try body.writer.print("{f} does not load, so fx uses its own colors · choose ", .{text_utils.terminalSafe(active)});
+        } else {
+            try body.writer.print("{f}{s} · choose ", .{ text_utils.terminalSafe(active), if (std.mem.eql(u8, active, "fx")) " (follows the terminal)" else "" });
+        }
+        try themes.writeChoices(&body.writer, try themeCatalog(app, &held));
+        if (terminal_env.noColor()) try body.writer.writeAll(" · NO_COLOR is set, so fx shows no colors");
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body.written() }, true);
         return;
-    }
-    const known = switch (shared_theme.classifyValue(value).?) {
-        .pin_light, .pin_dark => true,
-        .custom => |name| shared_theme.themeLoads(app.alloc, name),
     };
-    if (!known) {
-        const body = try app.alloc.print("no theme named {f}; choose {s}", .{ text_utils.terminalSafe(value), named_theme_choices });
-        defer app.alloc.free(body);
-        try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body }, true);
-        return;
+    if (parsed == .named) {
+        const result = try themes.check(app.alloc, parsed.named);
+        if (result != .loads) {
+            var held: ?themes.Catalog = null;
+            defer if (held) |*list| list.deinit();
+            const list = try themeCatalog(app, &held);
+            // The list also holds files whose name /theme cannot take.
+            const broken: ?themes.Broken = switch (result) {
+                .broken => |found| found,
+                else => if (list.find(parsed.named)) |entry| themes.brokenOf(entry) else null,
+            };
+            var body: std.Io.Writer.Allocating = .init(app.alloc);
+            defer body.deinit();
+            if (broken) |*found| {
+                try themes.writeBroken(&body.writer, found);
+                try body.writer.writeAll(", so ");
+                try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc));
+                try body.writer.writeAll(" · fix the file, or pick another with /theme");
+            } else {
+                try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(parsed.named)});
+                try themes.writeChoices(&body.writer, list);
+            }
+            try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+            return;
+        }
     }
     if (comptime !@hasDecl(App, "applyThemeSetting")) return;
 
-    const named_applied = try app.applyThemeSetting(value);
+    const named_applied = try app.applyThemeSetting(parsed.text());
     // A host that owns configuration, such as a browser, has no settings
     // file, so the theme lasts for this session there.
     if (comptime !runtime_profile.allows(App, .js_host_config)) {
-        const patch: config_runtime.UserSettingsPatch = .{ .theme = value };
+        const patch: config_runtime.UserSettingsPatch = .{ .theme = parsed.text() };
         var attempt = config_runtime.attemptUserPreferences(app.alloc, patch);
         defer attempt.deinit(app.alloc);
         switch (attempt) {
             .failure => |failure| try session_commands.reportUserSettingsFailure(app, "theme", failure.err, failure.cleanup, true),
             .outcome => |outcome| _ = try session_commands.reportUserSettingsCommit(app, "theme", patch, outcome, null, false),
         }
+    }
+
+    if (terminal_env.noColor()) {
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = "NO_COLOR is set, so fx shows no colors until it is unset" }, true);
     }
 
     // FX_THEME wins over the setting at startup; say so, or the next launch
@@ -2444,8 +2471,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = env_body }, true);
     };
 
-    const is_named = shared_theme.classifyValue(value).? == .custom;
-    if (is_named and !named_applied) {
+    if (parsed == .named and !named_applied) {
         // fx applies a named theme only in a terminal of its own mode.
         const mode = if (shared_theme.current().light) "light" else "dark";
         const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(value), mode, mode });
@@ -2453,7 +2479,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
         return;
     }
-    const applied_body = try app.alloc.print("{f}", .{text_utils.terminalSafe(value)});
+    const applied_body = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.text())});
     defer app.alloc.free(applied_body);
     try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = applied_body }, true);
 }
@@ -4051,19 +4077,46 @@ test "/theme quotes the typed name, FX_THEME, and the saved theme as text" {
     try env.put("FX_THEME", "\x1b[31mINJECTED_ENV\x1b[0m");
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
-    defer shared_theme.setSource(null, false);
+    defer shared_theme.setSource(null, .none);
 
     var app = ThemeCommandTestApp{ .alloc = alloc };
     defer app.deinit();
     try handleThemeCommand(&app, "\x1b[31mtyped\x1b]0;owned\x07");
     try handleThemeCommand(&app, "geist");
-    shared_theme.setSource("\x1b[2Jsaved", false);
+    shared_theme.setSource("\x1b[2Jsaved", .none);
     try handleThemeCommand(&app, "");
 
     try std.testing.expect(text_utils.isTerminalSafeText(app.notices.items));
     try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named \\x1b[31mtyped") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "FX_THEME=\\x1b[31mINJECTED_ENV") != null);
-    try std.testing.expect(std.mem.find(u8, app.notices.items, "\\x1b[2Jsaved · choose") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "\\x1b[2Jsaved does not load, so fx uses its own colors · choose") != null);
+}
+
+test "/theme says fx shows its own colors while the active name does not load" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/half.json", .data = "{ \"type\": \"dark\", \"colors\": " });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+
+    // As after a startup whose settings name a theme this fx does not have.
+    shared_theme.setSource("nope", .none);
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "half");
+    try handleThemeCommand(&app, "");
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "~/.fx/themes/half.json is not valid JSON, so fx uses its own colors · fix the file") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "nope does not load, so fx uses its own colors · choose") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "fx keeps nope") == null);
 }
 
 test "/theme accepts a theme from an enabled mod" {
@@ -4087,7 +4140,7 @@ test "/theme accepts a theme from an enabled mod" {
     try env.put("HOME", home);
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
-    defer shared_theme.setSource(null, false);
+    defer shared_theme.setSource(null, .none);
     var app = ThemeCommandTestApp{ .alloc = alloc };
     defer app.deinit();
     try handleThemeCommand(&app, "modocean");

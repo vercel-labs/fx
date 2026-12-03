@@ -73,6 +73,7 @@ const app_agents_runtime = @import("core/app/app_agents_runtime.zig");
 const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
 const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
+const app_theme_runtime = @import("core/app/app_theme_runtime.zig");
 const app_instances_runtime = @import("core/app/app_instances_runtime.zig");
 const profiles = @import("core/profiles/profiles.zig");
 const app_workspace_runtime = @import("core/app/app_workspace_runtime.zig");
@@ -491,7 +492,7 @@ const App = struct {
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
         var registry = builtin_commands.slash_registry;
-        registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries };
+        registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
     }
 
@@ -738,12 +739,16 @@ const App = struct {
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
-    theme_source: @import("core/shared/theme.zig").PinnedSource = .{},
+    theme_source: @import("core/themes/themes.zig").Source = .{},
     /// Every theme `/theme` and live mode flips applied, kept until exit
     /// (app_render_runtime.zig `redrawInTheme`).
     applied_themes: @import("core/shared/theme.zig").AppliedThemes = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
+    /// The themes `/theme` lists and completes.
+    theme_catalog: @import("core/themes/themes.zig").Live = .{},
+    /// What the live check last saw of the profile's theme.
+    theme_sync: app_theme_runtime.State = .{},
     skills: skill_runtime.Runtime = .{},
     file_index: file_index_mod.FileIndex = .{},
     context_enabled: bool = true,
@@ -1246,7 +1251,7 @@ const App = struct {
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
         }
-        self.applied_themes.deinit();
+        RenderAppRuntime.releaseAppliedThemes(self);
         shutdown_trace.mark("mcp_children_terminated");
         self.hook_gate.deinit();
         if (comptime !host_target.is_wasm) {
@@ -1361,9 +1366,10 @@ const App = struct {
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
         }
-        self.applied_themes.deinit();
+        RenderAppRuntime.releaseAppliedThemes(self);
         shutdown_trace.mark("mcp_deinit");
         self.launch_completion.deinit();
+        self.theme_catalog.deinit(self.alloc);
         self.skills.deinit(std.heap.c_allocator);
         main_agent.context_snapshot.deinit(self.alloc);
         self.main_agent.profile.deinit();
@@ -3683,6 +3689,9 @@ const App = struct {
     fn collectThemeFacts(self: *App) !void {
         const now_ms = io_mod.milliTimestamp();
         InputAppRuntime.pollThemeMonitor(self, now_ms);
+        // A theme another surface chose, or an edit to the active theme's
+        // file, pins included.
+        if (!self.sessionPickerOpenHoldsTheme()) app_theme_runtime.Runtime(App).collect(self, now_ms);
 
         // A configured light|dark pin (FX_THEME or the settings "theme" key)
         // locks the variant; keep owning protocol bytes (monitor started) but
@@ -3801,6 +3810,9 @@ const App = struct {
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
+            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        }
+        if (self.theme_catalog.collect(self.alloc, self.input_runtime.edit_state.input.items, @import("core/themes/themes.zig").activeValue())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         try app_commands.Handlers(App).collectShellSnapshotFacts(self);
@@ -5513,6 +5525,13 @@ test "a /new whose scrollback handoff must wait keeps a waiting /model <name> un
     try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy != null);
     try std.testing.expect(app.model_cache.holdsModelQuery());
     try std.testing.expect(!app.model_cache.heldModelQueryIsStale());
+
+    // The full transcript closes and the switch goes ahead: the name was for
+    // the chat that closed.
+    app.terminal.alternate_screen_owner = .none;
+    try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, app.screenAgent());
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+    try std.testing.expect(app.model_cache.heldModelQueryIsStale());
 }
 
 test "partial session handoff resize cancels the pending transition without exiting" {
@@ -8187,7 +8206,7 @@ test "open file approval alternate screen keeps later pending text paused out of
     try std.testing.expectEqual(@as(usize, 0), app.shell.notebook.entries.items.len);
 }
 
-test "a transcript keeps its resume handoff through a visit and drops it when another agent's takes the screen" {
+test "a transcript's owed resumed rows stay with it through a visit and while another agent's is on screen" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -8197,30 +8216,29 @@ test "a transcript keeps its resume handoff through a visit and drops it when an
     defer app.input_runtime.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
-    // Main's resume handed its flow to the commit anchor, and the next frame
-    // has not repainted it yet.
-    app.shell.resume_handoff_repaint_pending = true;
+    // Main's resume installed its flow, and no frame has written it yet.
+    app.shell.installed_flow_unwritten = true;
 
     // A hidden agent's work swaps main's transcript out only until it
-    // returns, so main's rows are still on screen.
+    // returns; the fact belongs to main's transcript, not the child's.
     const Body = struct {
         fn run(_: void, a: *App, _: *agents.Agent) anyerror!void {
-            try std.testing.expect(!a.shell.resume_handoff_repaint_pending);
+            try std.testing.expect(!a.shell.installed_flow_unwritten);
         }
     };
     try App.AgentsAppRuntime.visit(&app, child, {}, Body.run);
-    try std.testing.expect(app.shell.resume_handoff_repaint_pending);
+    try std.testing.expect(app.shell.installed_flow_unwritten);
 
-    // Showing the subagent takes main's rows off the screen. Main comes back
-    // before the checks, so a failed check never leaves the subagent on
-    // screen for the cleanup.
+    // Showing the subagent takes main's rows off the screen; they are still
+    // owed when main comes back. Main comes back before the checks, so a
+    // failed check never leaves the subagent on screen for the cleanup.
     try App.AgentsAppRuntime.show(&app, child);
     const shown = app.agent_on_screen;
-    const held_off_screen = app.main_screen.transcript.resume_handoff_repaint_pending;
+    const owed_off_screen = app.main_screen.transcript.installed_flow_unwritten;
     try App.AgentsAppRuntime.show(&app, null);
     try std.testing.expect(shown == child);
-    try std.testing.expect(!held_off_screen);
-    try std.testing.expect(!app.shell.resume_handoff_repaint_pending);
+    try std.testing.expect(owed_off_screen);
+    try std.testing.expect(app.shell.installed_flow_unwritten);
 }
 
 test "the tick visits only the child agents with work waiting" {
@@ -12414,7 +12432,7 @@ test "a subagent's view is rebuilt from its saved conversation without touching 
     };
     try std.testing.expect(saw_task);
     try std.testing.expect(saw_answer);
-    try std.testing.expect(view.pending_resume_source != null);
+    try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
     try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
     try std.testing.expectEqualStrings("SCREEN_DIM", app.shell.command_output_render.styles.dim_style);
 }
@@ -12440,39 +12458,27 @@ fn buildFirstRunChild(alloc: std.mem.Allocator, app: *App, on_screen: bool) !*ap
     return child;
 }
 
-test "a hidden subagent's first run builds its view without a stale resume flow" {
+test "a subagent's first run builds its view and owes its rows until its first paint, hidden or on screen" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
-    defer app.shell.deinit(alloc);
-    defer app.pacer.deinit(alloc);
-    defer App.AgentsAppRuntime.deinitChildren(&app);
-    const child = try buildFirstRunChild(alloc, &app, false);
-    defer child.agent.session.agent.history.deinit(alloc);
+    for ([_]bool{ false, true }) |on_screen| {
+        var app = App{ .alloc = alloc };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        const child = try buildFirstRunChild(alloc, &app, on_screen);
+        defer child.agent.session.agent.history.deinit(alloc);
 
-    const view = &child.screen.transcript.notebook;
-    var saw_task = false;
-    for (view.entries.items) |entry| switch (entry) {
-        .user_turn => |user| saw_task = saw_task or std.mem.eql(u8, user.turn.text, "EARLIER_TASK"),
-        else => {},
-    };
-    try std.testing.expect(saw_task);
-    try std.testing.expect(view.pending_resume_source == null);
-    try std.testing.expect(child.view_built);
-    try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
-}
-
-test "a subagent on screen keeps its resume flow for its first paint" {
-    const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
-    defer app.shell.deinit(alloc);
-    defer app.pacer.deinit(alloc);
-    defer App.AgentsAppRuntime.deinitChildren(&app);
-    const child = try buildFirstRunChild(alloc, &app, true);
-    defer child.agent.session.agent.history.deinit(alloc);
-
-    const view = &child.screen.transcript.notebook;
-    try std.testing.expect(view.pending_resume_source != null);
-    try std.testing.expect(child.view_built);
+        const view = &child.screen.transcript.notebook;
+        var saw_task = false;
+        for (view.entries.items) |entry| switch (entry) {
+            .user_turn => |user| saw_task = saw_task or std.mem.eql(u8, user.turn.text, "EARLIER_TASK"),
+            else => {},
+        };
+        try std.testing.expect(saw_task);
+        try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
+        try std.testing.expect(child.view_built);
+        try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
+    }
 }
 
 test "a theme change rewrites hidden agents' transcripts and paced text" {

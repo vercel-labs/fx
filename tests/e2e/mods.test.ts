@@ -1583,8 +1583,8 @@ describe("mod threats in the installed store", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("a mod theme file that links outside the mod does not load", async () => {
-    // Defense: the theme loader lists a mod's `themes/` and skips any entry that is
-    // not a regular file (`item.kind != .file` in `theme.zig`), so a link is never read.
+    // Defense: the theme loader reads a mod's theme file only as itself, never
+    // through a link (`readThemeFile` in `src/core/themes/source.zig`).
     const f = fixture(body => completion(body.model, "themed `reply`"));
     try {
       const folder = makeModFolder(f, "theme-link", { name: "theme-link", version: "1.0.0", description: "Themes" }, {

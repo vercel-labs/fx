@@ -840,10 +840,12 @@ pub fn preparedSlashMenuLayout(
 }
 
 /// Rows that show slash completions, as the footer draws them: the menu
-/// frame for commands and skills, which gives a row to `↓ N more` when the
-/// list overflows, or the plain list for argument completions.
+/// frame for commands and skills, or the plain list for argument
+/// completions. Each gives a row to `↓ N more` when its list overflows.
 pub fn slashCompletionVisibleRows(prefix: []const u8, result_count: usize, terminal_rows: u16, input_extra: u16, banner_rows: u16) u16 {
-    if (command_specs.argCompletionAnchor(prefix) != 0) return activeListPickerReservedRows(terminal_rows, input_extra, banner_rows);
+    if (command_specs.argCompletionAnchor(prefix) != 0) {
+        return list_window.visibleRowsWithMore(result_count, activeListPickerReservedRows(terminal_rows, input_extra, banner_rows));
+    }
     const layout = slashMenuLayoutForCounts(result_count, result_count, 0, 0, terminal_rows, input_extra, banner_rows) orelse return 0;
     return layout.selectable_rows;
 }
@@ -1364,55 +1366,28 @@ fn mixedSlashCompletionLabel(registry: command_specs.SlashRegistry, prefix: []co
     };
 }
 
-const SlashMenuRowContent = struct {
-    label: []const u8,
-    description: []const u8,
-    metadata: []const u8,
-};
-
-fn slashMenuRowContent(
-    registry: command_specs.SlashRegistry,
-    prefix: []const u8,
-    skills: []const skill_runtime.Skill,
-    match_idx: usize,
-    include_metadata: bool,
-) ?SlashMenuRowContent {
-    return switch (mixedSlashCompletionEntry(registry, prefix, skills, match_idx) orelse return null) {
-        .command => |command_idx| .{
-            .label = command_specs.nthSlashCompletionLabel(registry, prefix, command_idx) orelse return null,
-            .description = command_specs.nthSlashCompletionDescription(registry, prefix, command_idx) orelse "",
-            .metadata = if (include_metadata)
-                if (command_specs.nthSlashCompletionCategory(registry, prefix, command_idx)) |category| category.label() else ""
-            else
-                "",
-        },
-        .skill => |skill| .{
-            .label = skill.name,
-            .description = skill.description,
-            .metadata = if (include_metadata) skill_runtime.skillShortLabel(skill) else "",
-        },
+/// Column `column` of a command's row: 0 its name, 1 its description, and
+/// 2 its category when categories are on.
+fn slashCommandCell(registry: command_specs.SlashRegistry, prefix: []const u8, command_idx: usize, column: usize, include_metadata: bool) []const u8 {
+    return switch (column) {
+        0 => command_specs.nthSlashCompletionLabel(registry, prefix, command_idx) orelse "",
+        1 => command_specs.nthSlashCompletionDescription(registry, prefix, command_idx) orelse "",
+        else => if (!include_metadata)
+            ""
+        else if (command_specs.nthSlashCompletionCategory(registry, prefix, command_idx)) |category|
+            category.label()
+        else
+            "",
     };
 }
 
-fn preparedSlashMenuRowContent(
-    prepared: *const PreparedSlashMenu,
-    match_idx: usize,
-    include_metadata: bool,
-) ?SlashMenuRowContent {
-    return switch (prepared.entryAt(match_idx) orelse return null) {
-        .command => |command_idx| .{
-            .label = command_specs.nthSlashCompletionLabel(prepared.registry, prepared.prefix, command_idx) orelse return null,
-            .description = command_specs.nthSlashCompletionDescription(prepared.registry, prepared.prefix, command_idx) orelse "",
-            .metadata = if (include_metadata)
-                if (command_specs.nthSlashCompletionCategory(prepared.registry, prepared.prefix, command_idx)) |category| category.label() else ""
-            else
-                "",
-        },
-        .skill => |skill| .{
-            .label = skill.name,
-            .description = skill.description,
-            .metadata = if (include_metadata) skill_runtime.skillShortLabel(skill.*) else "",
-        },
+/// Column `column` of a skill's row: 0 its name, 1 its description, and 2
+/// its source when categories are on.
+fn slashSkillCell(skill: skill_runtime.Skill, column: usize, include_metadata: bool) []const u8 {
+    return switch (column) {
+        0 => skill.name,
+        1 => skill.description,
+        else => if (include_metadata) skill_runtime.skillShortLabel(skill) else "",
     };
 }
 
@@ -1425,18 +1400,19 @@ pub const SlashMenuFrame = struct {
     skills: []const skill_runtime.Skill = &.{},
     include_metadata: bool,
 
-    fn content(self: *const SlashMenuFrame, index: usize) ?SlashMenuRowContent {
-        if (self.prepared) |prepared| return preparedSlashMenuRowContent(prepared, index, self.include_metadata);
-        return slashMenuRowContent(self.registry, self.prefix, self.skills, index, self.include_metadata);
-    }
-
+    /// The frame asks for every cell of every item on each paint, so a cell
+    /// looks up only its own column's text.
     fn cell(ctx: *const anyopaque, item: usize, column: usize, _: []u8) []const u8 {
         const self: *const SlashMenuFrame = @ptrCast(@alignCast(ctx));
-        const row = self.content(item) orelse return "";
-        return switch (column) {
-            0 => row.label,
-            1 => row.description,
-            else => row.metadata,
+        if (self.prepared) |prepared| {
+            return switch (prepared.entryAt(item) orelse return "") {
+                .command => |command_idx| slashCommandCell(prepared.registry, prepared.prefix, command_idx, column, self.include_metadata),
+                .skill => |skill| slashSkillCell(skill.*, column, self.include_metadata),
+            };
+        }
+        return switch (mixedSlashCompletionEntry(self.registry, self.prefix, self.skills, item) orelse return "") {
+            .command => |command_idx| slashCommandCell(self.registry, self.prefix, command_idx, column, self.include_metadata),
+            .skill => |skill| slashSkillCell(skill, column, self.include_metadata),
         };
     }
 
@@ -1495,6 +1471,22 @@ pub fn composeSlashCompletionOptionRow(
         try row.appendSlice(alloc, ui_render.reset_style);
     }
 
+    return row;
+}
+
+/// The plain list's last row when items follow the window: how many, in
+/// the column the items start in.
+pub fn composeListMoreRow(alloc: Allocator, start_col: u16, hidden_below: usize, width: u16) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    if (width == 0 or hidden_below == 0) return row;
+    const label_col: u16 = if (start_col > 1) start_col else 3;
+    try row_text.appendAbsoluteColumn(alloc, &row, label_col);
+    var buf: [48]u8 = undefined;
+    const more = std.mem.print(&buf, "↓ {d} more", .{hidden_below}) catch "↓ more";
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendSlice(alloc, more);
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
@@ -1564,6 +1556,18 @@ const picker_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "configure fx", .presentation_category = .general },
 };
 const picker_test_slash_registry = command_specs.SlashRegistry{ .commands = picker_test_slash_specs[0..] };
+
+test "an argument list that overflows shows one row fewer and says how many follow" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(u16, 5), slashCompletionVisibleRows("/theme ", 11, 40, 0, 0));
+    try std.testing.expectEqual(@as(u16, 4), slashCompletionVisibleRows("/theme ", 4, 40, 0, 0));
+    var row = try composeListMoreRow(alloc, 8, 6, 80);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "↓ 6 more") != null);
+    var none = try composeListMoreRow(alloc, 8, 0, 80);
+    defer none.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), none.items.len);
+}
 
 test "footer composes slash completions as vertical described rows" {
     const alloc = std.testing.allocator;

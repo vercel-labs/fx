@@ -44,7 +44,8 @@ const ProviderRow = union(enum) {
 pub const ColumnBuffer = struct {
     labels: [max_options][]const u8 = undefined,
     annotations: [max_options][]const u8 = undefined,
-    /// Parallel to `labels` in the provider stage only.
+    /// Parallel to `labels` in the provider stage only, and empty while the
+    /// column shows a `ColumnStatus` line instead of options.
     provider_rows: [max_options]ProviderRow = undefined,
     count: usize = 0,
     /// Backing bytes for the API key column, whose single row is composed per
@@ -66,9 +67,35 @@ pub fn supported(comptime App: type) bool {
         provider_runtime.supported(App);
 }
 
+/// The line a column shows in place of its options while the credentials are
+/// checked or the team list loads. It is not a row: no key acts on it, and
+/// `ColumnBuffer.provider_rows` holds nothing for it.
+const ColumnStatus = enum {
+    checking_credentials,
+    loading_teams,
+
+    fn label(self: ColumnStatus) []const u8 {
+        return switch (self) {
+            .checking_credentials => "checking credentials...",
+            .loading_teams => auth_runtime.team_list_loading_label,
+        };
+    }
+};
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+
+        /// What the column shows in place of its options, or null when it
+        /// lists options. `columnOptions` and every key handler read this one
+        /// rule, so a key never acts on a status line.
+        fn columnStatus(app: *App) ?ColumnStatus {
+            if (app.auth.sourceInventoryRefreshActive()) return .checking_credentials;
+            if (comptime @hasDecl(@TypeOf(app.auth), "teamListLoading")) {
+                if (app.auth.teamListLoading()) return .loading_teams;
+            }
+            return null;
+        }
         /// Fills one column with its options and their `current` annotations,
         /// then narrows both to what the typed query matches.
         pub fn columnOptions(
@@ -80,19 +107,11 @@ pub fn Runtime(comptime App: type) type {
             // a caller-retained buffer.
             column.count = 0;
             if (comptime !supported(App)) return 0;
-            if (app.auth.sourceInventoryRefreshActive()) {
-                column.labels[0] = "checking credentials...";
+            if (columnStatus(app)) |status| {
+                column.labels[0] = status.label();
                 column.annotations[0] = "";
                 column.count = 1;
                 return column.count;
-            }
-            if (comptime @hasDecl(@TypeOf(app.auth), "teamListLoading")) {
-                if (app.auth.teamListLoading()) {
-                    column.labels[0] = auth_runtime.team_list_loading_label;
-                    column.annotations[0] = "";
-                    column.count = 1;
-                    return column.count;
-                }
             }
             const active_provider = provider_runtime.provider(app);
             var count: usize = 0;
@@ -228,19 +247,20 @@ pub fn Runtime(comptime App: type) type {
             return app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null;
         }
 
-        pub fn navigate(app: *App, delta: i32) void {
+        /// Moves the selection in the active column, a list `rows` rows tall.
+        pub fn navigate(app: *App, delta: i32, rows: u16) void {
             if (comptime !supported(App)) return;
-            if (app.auth.sourceInventoryRefreshActive()) return;
+            if (columnStatus(app) != null) return;
             if (!hasQuery(app)) return;
             const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
             var column: ColumnBuffer = .{};
             const count = columnOptions(app, query, &column);
             const picker = &app.input_runtime.picker;
             switch (query.stage) {
-                .provider => list_window.advanceSelection(&picker.provider_column_index, &picker.provider_column_window_start, count, delta),
-                .method => list_window.advanceSelection(&picker.method_column_index, &picker.method_column_window_start, count, delta),
-                .team => list_window.advanceSelection(&picker.team_column_index, &picker.team_column_window_start, count, delta),
-                .key_source => list_window.advanceSelection(&picker.key_source_column_index, &picker.key_source_column_window_start, count, delta),
+                .provider => list_window.advanceSelectionWithin(&picker.provider_column_index, &picker.provider_column_window_start, count, delta, rows),
+                .method => list_window.advanceSelectionWithin(&picker.method_column_index, &picker.method_column_window_start, count, delta, rows),
+                .team => list_window.advanceSelectionWithin(&picker.team_column_index, &picker.team_column_window_start, count, delta, rows),
+                .key_source => list_window.advanceSelectionWithin(&picker.key_source_column_index, &picker.key_source_column_window_start, count, delta, rows),
                 .api_key => {},
             }
         }
@@ -250,7 +270,7 @@ pub fn Runtime(comptime App: type) type {
         /// composer replacement does), so the stage is re-established after.
         pub fn autocomplete(app: *App) !void {
             if (comptime !supported(App)) return;
-            if (app.auth.sourceInventoryRefreshActive()) return;
+            if (columnStatus(app) != null) return;
             if (!hasQuery(app)) return;
             const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
             const stage = query.stage;
@@ -289,7 +309,7 @@ pub fn Runtime(comptime App: type) type {
         /// never commits and never touches the network.
         pub fn advanceOnSpace(app: *App) !bool {
             if (comptime !supported(App)) return false;
-            if (app.auth.sourceInventoryRefreshActive()) return false;
+            if (columnStatus(app) != null) return false;
             if (!hasQuery(app)) return false;
             const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return false;
             if (app.input_runtime.edit_state.cursor != app.input_runtime.edit_state.input.items.len) return false;
@@ -313,12 +333,9 @@ pub fn Runtime(comptime App: type) type {
         pub fn submit(app: *App) !bool {
             if (comptime !supported(App)) return false;
             if (!hasQuery(app)) return false;
-            if (app.auth.sourceInventoryRefreshActive()) return true;
-            if (comptime @hasDecl(@TypeOf(app.auth), "teamListLoading")) {
-                if (app.auth.teamListLoading()) {
-                    debug_trace.logf("provider", "provider picker ignored enter reason=team_list_loading", .{});
-                    return true;
-                }
+            if (columnStatus(app)) |status| {
+                debug_trace.logf("provider", "provider picker ignored enter reason={t}", .{status});
+                return true;
             }
             const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return false;
             var column: ColumnBuffer = .{};
@@ -887,12 +904,17 @@ const ColumnTestApp = struct {
         mask_count: usize = 0,
         save_in_flight: bool = false,
         inventory_refresh_active: bool = false,
+        team_list_loading: bool = false,
         available: auth_runtime.SourceSet = .empty,
         google_plan_label: []const u8 = "",
         google_plan_current_label: []const u8 = "",
 
         fn sourceInventoryRefreshActive(self: *const TestAuth) bool {
             return self.inventory_refresh_active;
+        }
+
+        pub fn teamListLoading(self: *const TestAuth) bool {
+            return self.team_list_loading;
         }
 
         fn credentialSource(self: *const TestAuth) ?credentials.Source {
@@ -1062,7 +1084,7 @@ test "provider picker loading preserves query and selection instead of exposing 
     try std.testing.expectEqual(@as(usize, 1), pending.count);
     try std.testing.expectEqualStrings("checking credentials...", pending.labels[0]);
     try Runtime(ColumnTestApp).autocomplete(&app);
-    Runtime(ColumnTestApp).navigate(&app, 1);
+    Runtime(ColumnTestApp).navigate(&app, 1, list_window.default_max_picker_rows);
     try std.testing.expectEqualStrings("/provider co", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.provider_column_index);
 
@@ -1344,4 +1366,29 @@ test "the highlighted row wins when it has the typed label, else the first exact
     app.input_runtime.picker.provider_column_index = 1;
     try std.testing.expectEqual(@as(?usize, null), rt.typedIndex(&app, partial, &column));
     try std.testing.expectEqual(@as(?usize, 1), rt.selectedIndex(&app, partial, &column));
+}
+
+test "Tab and the arrows act on no row while the column shows a loading status" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    // The team list loads, then the credentials are checked: both show one
+    // status line in place of the options.
+    for ([_]bool{ true, false }) |teams_loading| {
+        app.auth.team_list_loading = teams_loading;
+        app.auth.inventory_refresh_active = !teams_loading;
+        try app.input_runtime.textReplacementState().replace(alloc, "/provider ");
+        app.input_runtime.picker.provider_column_index = 0;
+
+        var column: ColumnBuffer = .{};
+        fillColumn(&app, .provider, "", &column);
+        try std.testing.expectEqual(@as(usize, 1), column.count);
+
+        try rt.autocomplete(&app);
+        try std.testing.expectEqualStrings("/provider ", app.input_runtime.edit_state.input.items);
+        rt.navigate(&app, 1, list_window.default_max_picker_rows);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.provider_column_index);
+    }
 }

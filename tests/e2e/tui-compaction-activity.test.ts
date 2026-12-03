@@ -231,11 +231,9 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
     if (lines < 18_000) return;
     const tracePath = join(root, `terminal-${launchIndex}.trace`);
     // Wait only after submission: the composer accepts input during restoration,
-    // but replies need the immutable history source to hand off to the live one.
-    // 18k rows / 64 per frame needs about 282 frames. Debug observations reached
-    // 77 ms median / 134 ms max per frame; 60s bounds the drain, not the reply.
-    await until(() => readFileSync(tracePath, "utf8").includes("resume historical flow committed"),
-      `resume history-source handoff in ${tracePath}`, 60_000);
+    // and the resumed flow's first frame commits before the reply can show.
+    await until(() => readFileSync(tracePath, "utf8").includes("resumed history owed rows="),
+      `resumed flow's first frame in ${tracePath}`, 60_000);
   }
   function durable() {
     const bytes = readFileSync(eventsPath);

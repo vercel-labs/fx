@@ -12,8 +12,7 @@
 // started left behind.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fxBin, outDir, REPO_ROOT, runTlc, TLA_ROOT } from "../lib/tlc";
 
@@ -53,7 +52,8 @@ const running = (marker: string) => spawnSync("/usr/bin/pgrep", ["-f", marker]).
  * it is signed out.
  */
 async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed: Observation; ms: number; span: number; left: string }> {
-  const root = mkdtempSync(join(tmpdir(), "fx-tla-doctor-"));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-tla-doctor-")));
   try {
     const home = join(root, "h");
     const ws = join(root, "w");
@@ -164,7 +164,8 @@ describe("fx doctor along Doctor.tla", () => {
   }
 
   test("SIGTERM while doctor starts its checks ends it by the signal with nothing left", async () => {
-    const root = mkdtempSync(join(tmpdir(), "fx-tla-doctor-signal-"));
+    // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+    const root = realpathSync(mkdtempSync(join("/tmp", "fx-tla-doctor-signal-")));
     // Names and a server line unique to this run, so no other fx on the
     // machine matches them.
     const run = `${process.pid}${Date.now() % 100_000}`;

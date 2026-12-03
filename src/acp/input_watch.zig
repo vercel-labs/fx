@@ -1,4 +1,4 @@
-//! Reads the client's input on a thread of its own while the reader's thread
+//! Reads the client's input in a task of its own while the reader's thread
 //! waits inside a request, such as for the model catalog's load. Nothing else
 //! reads the input then, so without it EOF and a cancel would wait for the
 //! load (RULES R2.4, R2.5). The end of the input, or a cancel of the waiting
@@ -17,7 +17,7 @@ const Allocator = std.mem.Allocator;
 pub const Watch = struct {
     alloc: Allocator,
     /// Null when nothing reads the client's input, as outside the read loop.
-    /// While the thread runs, only the thread touches it.
+    /// While the task runs, only the task touches it.
     reader: ?*jsonrpc.Reader,
     /// The request that waits. A `$/cancel_request` for it ends the wait, and
     /// so does a `session/cancel` of the session a `session/load` or
@@ -25,13 +25,15 @@ pub const Watch = struct {
     request: ?*const jsonrpc.Message,
     /// The wait's cancel flag.
     cancelled: std.atomic.Value(bool) = .init(false),
-    thread: ?std.Thread = null,
-    /// `stop` writes to it to wake the thread.
+    /// The task that runs `run`, from `start` until `stop` awaits it.
+    task: ?std.Io.Future(void) = null,
+    /// `stop` writes to it to wake the task.
     stop_pipe: [2]std.posix.fd_t = .{ -1, -1 },
 
-    /// Starts the thread. The watch must stay where it is until `stop`. After
+    /// Starts the task. The watch must stay where it is until `stop`. After
     /// the end of the input it only sets the flag. A reader that reads
-    /// through a callback, such as libfx's, has no file to wait on, so its
+    /// through a callback, such as libfx's, has no file to wait on, and an Io
+    /// that cannot run the task beside this thread starts nothing, so their
     /// wait goes on as before.
     pub fn start(self: *Watch) void {
         const reader = self.reader orelse return;
@@ -45,20 +47,20 @@ pub const Watch = struct {
             debug_trace.logf("acp", "input watch not started err={s}", .{@errorName(err)});
             return;
         };
-        self.thread = std.Thread.spawn(.{}, run, .{self}) catch |err| {
+        self.task = std.Io.concurrent(io_mod.getIo(), run, .{self}) catch |err| {
             debug_trace.logf("acp", "input watch not started err={s}", .{@errorName(err)});
             self.closeStopPipe();
             return;
         };
     }
 
-    /// Ends the thread and gives the reader back to the reader's thread.
+    /// Ends the task and gives the reader back to the reader's thread.
     pub fn stop(self: *Watch) void {
-        const thread = self.thread orelse return;
+        const task = if (self.task) |*task| task else return;
         const byte = [1]u8{0};
         _ = std.c.write(self.stop_pipe[1], &byte, 1);
-        thread.join();
-        self.thread = null;
+        task.await(io_mod.getIo());
+        self.task = null;
         self.closeStopPipe();
     }
 
@@ -223,7 +225,7 @@ test "a session/cancel ends the wait of a session/load or session/resume of its 
 const PipeInput = struct {
     fds: [2]std.posix.fd_t,
     reader: jsonrpc.Reader,
-    /// Counted on the watch's thread.
+    /// Counted in the watch's task.
     reads: std.atomic.Value(usize) = .init(0),
     /// When set, each read waits for `release` first, so a test can catch
     /// the watch inside a read.
@@ -307,6 +309,14 @@ const PipeInput = struct {
     }
 };
 
+/// Waits for a watch that ends on its own, at the end of the input, a cancel,
+/// or the read ahead's limit, without waking it as `stop` does.
+fn awaitOwnEnd(watch: *Watch) void {
+    watch.task.?.await(io_mod.getIo());
+    watch.task = null;
+    watch.closeStopPipe();
+}
+
 test "the end of the input ends the wait, and the reader still returns each line read during it" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -320,10 +330,8 @@ test "the end of the input ends the wait, and the reader still returns each line
     watch.start();
     try input.send("{\"id\":3}\n{\"id\":4}\n{\"id\"");
     input.end();
-    // The thread ends on its own at the end of the input.
-    watch.thread.?.join();
-    watch.thread = null;
-    watch.closeStopPipe();
+    // The task ends on its own at the end of the input.
+    awaitOwnEnd(&watch);
 
     try std.testing.expect(watch.cancelled.load(.seq_cst));
     const reads = input.reads.load(.seq_cst);
@@ -339,7 +347,7 @@ test "the end of the input ends the wait, and the reader still returns each line
     later.start();
     defer later.stop();
     try std.testing.expect(later.cancelled.load(.seq_cst));
-    try std.testing.expect(later.thread == null);
+    try std.testing.expect(later.task == null);
 }
 
 test "an input that cannot be polled stops the watch before it reads, and the reader takes the input after the wait" {
@@ -350,7 +358,7 @@ test "an input that cannot be polled stops the watch before it reads, and the re
     defer input.deinit();
     var request = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
     defer jsonrpc.freeMessage(alloc, &request);
-    // A watch that read this cancel would end the wait, and the thread with it.
+    // A watch that read this cancel would end the wait, and the task with it.
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
     try input.send(cancel ++ "\n");
     // poll reports a descriptor that is not open as it reports a device it
@@ -359,10 +367,8 @@ test "an input that cannot be polled stops the watch before it reads, and the re
 
     var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
     watch.start();
-    // The thread ends on its own, without a read.
-    watch.thread.?.join();
-    watch.thread = null;
-    watch.closeStopPipe();
+    // The task ends on its own, without a read.
+    awaitOwnEnd(&watch);
 
     try std.testing.expect(!watch.cancelled.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 0), input.reads.load(.seq_cst));
@@ -391,10 +397,8 @@ test "a cancel ends the wait, also one the reader read with the request" {
         // The input ends after the cancel, so a watch that missed the cancel
         // would read the end, and the check below fails rather than hangs.
         input.end();
-        // The thread ends on its own once it reads the cancel.
-        watch.thread.?.join();
-        watch.thread = null;
-        watch.closeStopPipe();
+        // The task ends on its own once it reads the cancel.
+        awaitOwnEnd(&watch);
 
         try std.testing.expect(watch.cancelled.load(.seq_cst));
         try input.expectLine(alloc, "{\"id\":3}");
@@ -443,7 +447,7 @@ test "stop ends a watch that read nothing and leaves the input to the reader" {
 
     var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
     watch.start();
-    try std.testing.expect(watch.thread != null);
+    try std.testing.expect(watch.task != null);
     watch.stop();
 
     try std.testing.expect(!watch.cancelled.load(.seq_cst));
@@ -452,7 +456,7 @@ test "stop ends a watch that read nothing and leaves the input to the reader" {
     try input.expectLine(alloc, "{\"id\":3}");
 }
 
-test "stop returns only once the watch's thread has ended, also when the thread is inside a read" {
+test "stop returns only once the watch's task has ended, also when the task is inside a read" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;
@@ -465,7 +469,7 @@ test "stop returns only once the watch's thread has ended, also when the thread 
     var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
     watch.start();
     try input.send("{\"id\":3}\n");
-    // The watch's thread is inside its read, held there.
+    // The watch's task is inside its read, held there.
     try PipeInput.awaitFlag(&input.in_read);
     const Stopper = struct {
         fn run(target: *Watch, returned: *std.atomic.Value(bool)) void {
@@ -475,9 +479,9 @@ test "stop returns only once the watch's thread has ended, also when the thread 
     };
     var returned = std.atomic.Value(bool).init(false);
     const stopper = try std.Thread.spawn(.{}, Stopper.run, .{ &watch, &returned });
-    // A stop that does not join returns within this window, while the read
-    // is still held. A stop that joins returns only after the release below,
-    // so the window adds no wait to what the test proves.
+    // A stop that does not await the task returns within this window, while
+    // the read is still held. A stop that awaits it returns only after the
+    // release below, so the window adds no wait to what the test proves.
     const window_end_ms = io_mod.milliTimestamp() + 200;
     while (!returned.load(.seq_cst) and io_mod.milliTimestamp() < window_end_ms) {
         // A failed yield only spins once more.
@@ -488,11 +492,77 @@ test "stop returns only once the watch's thread has ended, also when the thread 
     stopper.join();
 
     try std.testing.expect(!returned_during_read);
-    try std.testing.expect(watch.thread == null);
+    try std.testing.expect(watch.task == null);
     // The line the held read took is the reader's.
     input.end();
     try input.expectLine(alloc, "{\"id\":3}");
     try std.testing.expect((try input.reader.readLine(alloc)) == null);
+}
+
+/// From `install` until `deinit`, `io_mod.getIo()` counts the tasks it starts
+/// with `concurrent` and the futures it awaits.
+const CountingIo = struct {
+    previous: ?std.Io,
+
+    var vtable: std.Io.VTable = undefined;
+    var base: std.Io = undefined;
+    var started: std.atomic.Value(u32) = .init(0);
+    var awaited: std.atomic.Value(u32) = .init(0);
+
+    fn install() CountingIo {
+        base = io_mod.getIo();
+        vtable = base.vtable.*;
+        vtable.concurrent = concurrent;
+        vtable.await = countAwait;
+        started.store(0, .seq_cst);
+        awaited.store(0, .seq_cst);
+        return .{ .previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &vtable }) };
+    }
+
+    fn deinit(self: *CountingIo) void {
+        io_mod.restoreIoForTest(self.previous);
+    }
+
+    fn concurrent(
+        userdata: ?*anyopaque,
+        result_len: usize,
+        result_alignment: std.mem.Alignment,
+        context: []const u8,
+        context_alignment: std.mem.Alignment,
+        start: *const fn (context: *const anyopaque, result: *anyopaque) void,
+    ) std.Io.ConcurrentError!*std.Io.AnyFuture {
+        _ = started.fetchAdd(1, .seq_cst);
+        return base.vtable.concurrent(userdata, result_len, result_alignment, context, context_alignment, start);
+    }
+
+    fn countAwait(userdata: ?*anyopaque, any_future: *std.Io.AnyFuture, result: []u8, result_alignment: std.mem.Alignment) void {
+        _ = awaited.fetchAdd(1, .seq_cst);
+        base.vtable.await(userdata, any_future, result, result_alignment);
+    }
+};
+
+test "the watch runs as a task of the Io, and stop awaits it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var counting = CountingIo.install();
+    defer counting.deinit();
+    var input: PipeInput = undefined;
+    try input.init();
+    defer input.deinit();
+    var request = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+    defer jsonrpc.freeMessage(alloc, &request);
+
+    var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
+    watch.start();
+    try std.testing.expectEqual(@as(u32, 1), CountingIo.started.load(.seq_cst));
+    // The task reads what the client sends, so it is the one that runs.
+    try input.send("{\"id\":3}\n");
+    try input.awaitReads(1);
+    try std.testing.expectEqual(@as(u32, 0), CountingIo.awaited.load(.seq_cst));
+    watch.stop();
+    try std.testing.expectEqual(@as(u32, 1), CountingIo.awaited.load(.seq_cst));
+    input.end();
+    try input.expectLine(alloc, "{\"id\":3}");
 }
 
 /// `count` lines, `{"id":0}` to `{"id":count-1}`, each with its newline.
@@ -531,10 +601,8 @@ test "a cancel behind more than 64 KiB of other lines still ends the wait, and t
     // reads; another thread sends, so a watch that stops early fails the
     // checks below rather than hanging the test.
     const sender = try std.Thread.spawn(.{}, sendThenEnd, .{ &input, lines, cancel ++ "\n" });
-    // The thread ends on its own once it reads the cancel.
-    watch.thread.?.join();
-    watch.thread = null;
-    watch.closeStopPipe();
+    // The task ends on its own once it reads the cancel.
+    awaitOwnEnd(&watch);
     const cancelled = watch.cancelled.load(.seq_cst);
     const ended = input.reader.ended;
     // The reader takes what the watch left, which lets the sender finish.
@@ -576,10 +644,8 @@ test "past the read ahead's limit the watch stops reading, and the reader takes 
     // The watch stops at the limit, so the rest waits in the pipe until the
     // reader takes it: another thread sends.
     const sender = try std.Thread.spawn(.{}, sendThenEnd, .{ &input, lines, cancel ++ "\n" });
-    // The thread ends on its own at the limit, without the cancel.
-    watch.thread.?.join();
-    watch.thread = null;
-    watch.closeStopPipe();
+    // The task ends on its own at the limit, without the cancel.
+    awaitOwnEnd(&watch);
     const cancelled = watch.cancelled.load(.seq_cst);
     const held = input.reader.unread().len;
     // The reader takes the rest, which lets the sender finish.
@@ -597,7 +663,7 @@ test "a watch outside the read loop, or of a reader with no file, starts nothing
     var outside: Watch = .{ .alloc = alloc, .reader = null, .request = null };
     outside.start();
     defer outside.stop();
-    try std.testing.expect(outside.thread == null);
+    try std.testing.expect(outside.task == null);
 
     const Empty = struct {
         fn read(_: ?*anyopaque, _: []u8) usize {
@@ -608,6 +674,6 @@ test "a watch outside the read loop, or of a reader with no file, starts nothing
     var watch: Watch = .{ .alloc = alloc, .reader = &callback, .request = null };
     watch.start();
     defer watch.stop();
-    try std.testing.expect(watch.thread == null);
+    try std.testing.expect(watch.task == null);
     try std.testing.expect(!watch.cancelled.load(.seq_cst));
 }

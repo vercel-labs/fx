@@ -1664,10 +1664,6 @@ pub fn Commands(comptime App: type) type {
             }
         }
 
-        /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
-        /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
-        /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
-        /// now; a change that a hook holds reads them again when it finishes.
         /// Drops the `/model <name>` still waiting for the catalog when a model
         /// choice starts for the agent on screen, which typed it: the newer
         /// choice wins. A choice for another agent, such as a subagent's from
@@ -1678,6 +1674,10 @@ pub fn Commands(comptime App: type) type {
             app.dropHeldModelQuery("model_chosen");
         }
 
+        /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
+        /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
+        /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
+        /// now; a change that a hook holds reads them again when it finishes.
         fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
             if (comptime !@hasField(App, "hook_gate")) return applyModelChange(app, agent, change, picked);
             if (std.mem.eql(u8, change.from, change.to)) return applyModelChange(app, agent, change, picked);

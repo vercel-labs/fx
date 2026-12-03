@@ -1155,7 +1155,8 @@ describe("fx ask presentation", () => {
       const prompt = "Stream the formatted reply.";
       const calibration = "Calibration **bold** line.\n\n";
       const openRun = "Streaming **bold";
-      const closedRun = " words** and";
+      // The last two words wait: a later word could still move them to another row.
+      const closedRun = " words** and then more";
       const streamedRest = " `code` here.\n\n| a | b |";
       const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
       const fullReply = `${calibration}${openRun}${closedRun}${streamedRest}${ending}`;
@@ -1381,6 +1382,54 @@ describe("fx ask presentation", () => {
     },
     TIMEOUT,
   );
+
+  for (const scenario of [
+    {
+      name: "a theme fx ask cannot load is named in a notice, and the reply shows in fx's own colors",
+      theme: "nope",
+      notice: "theme: FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
+    },
+    { name: "theme off draws fx ask in the terminal's own colors", theme: "off", notice: "" },
+  ]) {
+    test.skipIf(!tmuxAvailable())(
+      scenario.name,
+      async () => {
+        const root = createRoot();
+        const gateway = startFakeGateway([fakeGatewayFinalText(MARKDOWN)]);
+        gateways.push(gateway);
+        const stderrPath = join(root.root, "stderr.log");
+        writeFileSync(stderrPath, "");
+
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--no-save", "Render the theme fixture."]),
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root.home, gateway), FX_THEME: scenario.theme, NO_COLOR: undefined },
+          width: 120,
+          height: 40,
+          remainOnExit: true,
+          stderrPath,
+        });
+        sessions.push(session);
+
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+        const escaped = await session.captureFullScrollbackEscapes();
+        expect(escaped).toContain("answer");
+        // Wrapping can break a line with no space to keep.
+        const flat = escaped.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, "");
+        if (scenario.theme === "off") {
+          expect(escaped).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+          expect(flat).not.toContain("theme:");
+        } else {
+          // fx's own keyword color, dark or light by the terminal.
+          expect(escaped).toMatch(/\x1b\[38;5;(252|238)mconst\x1b\[39m/);
+          expect(flat.split(scenario.notice.replace(/\s+/g, "")).length - 1).toBe(1);
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      },
+      TIMEOUT,
+    );
+  }
 
   test.skipIf(!tmuxAvailable())(
     "TTY tables wider than the pane wrap cells inside the grid",

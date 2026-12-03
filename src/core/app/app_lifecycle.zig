@@ -12,6 +12,7 @@ const closer = @import("../agent/runtime/closer.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const types = @import("../shared/types.zig");
 const startup_state = @import("../config/startup_state.zig");
@@ -267,40 +268,48 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     );
     ui_render.setTruecolorSupport(truecolor);
     // Theme selection: FX_THEME wins over the settings "theme" key; an empty
-    // FX_THEME counts as unset per the codebase convention. light/dark pin the
-    // builtin variant and skip the OSC 11 probe; any other value names a theme
-    // file under ~/.fx/themes.
+    // FX_THEME counts as unset per the codebase convention. light, dark, and
+    // off pin their theme and skip the OSC 11 probe; fx follows the terminal;
+    // any other value names a theme.
     var configured_theme: ?[]const u8 = state.theme;
-    if (startup_state.themeEnvOverride()) |value| configured_theme = value;
-    if (if (configured_theme) |value| shared_theme.classifyValue(value) else null) |choice| {
-        switch (choice) {
-            .pin_light, .pin_dark => {
-                const light = choice == .pin_light;
-                // The flag marks "pinned", not the direction: any configured
-                // pin locks live theme updates out.
-                shared_theme.setSource(null, true);
-                ui_render.initTheme(light, null);
-            },
-            .custom => |name| {
-                shared_theme.setSource(name, false);
-                const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
-                ui_render.noteTerminalMode(detected.light);
-                const custom_theme = state.theme_source.resolveNamed(cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
-                    debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
-                    break :blk null;
-                };
-                if (custom_theme) |resolved| {
-                    ui_render.applyTheme(resolved, detected.rgb);
-                } else {
-                    ui_render.initTheme(detected.light, detected.rgb);
-                }
-            },
-        }
-    } else {
-        shared_theme.setSource(null, false);
-        const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
-        ui_render.noteTerminalMode(detected.light);
-        ui_render.initTheme(detected.light, detected.rgb);
+    var theme_origin: themes.Origin = .settings;
+    if (startup_state.themeEnvOverride()) |value| {
+        configured_theme = value;
+        theme_origin = .env;
+    }
+    const theme_value: themes.Value = if (configured_theme) |text| themes.parseValue(text) orelse .fx else .fx;
+    switch (theme_value) {
+        .light, .dark => {
+            // Any configured pin locks live theme updates out.
+            shared_theme.setSource(null, if (theme_value == .light) .light else .dark);
+            ui_render.initTheme(theme_value == .light, null);
+        },
+        .off => {
+            // The terminal's own colors look the same in either mode.
+            shared_theme.setSource(null, .off);
+            ui_render.applyTheme(shared_theme.off(false), null);
+        },
+        .named => |name| {
+            shared_theme.setSource(name, .none);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
+            ui_render.noteTerminalMode(detected.light);
+            const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
+                debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
+                break :blk null;
+            };
+            if (if (resolved) |result| result.loaded() else null) |theme| {
+                ui_render.applyTheme(theme, detected.rgb);
+            } else {
+                ui_render.initTheme(detected.light, detected.rgb);
+            }
+            if (resolved) |*result| state.theme_notice = try themes.fallbackNotice(cfg.alloc, theme_origin, name, result, null);
+        },
+        .fx => {
+            shared_theme.setSource(null, .none);
+            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal);
+            ui_render.noteTerminalMode(detected.light);
+            ui_render.initTheme(detected.light, detected.rgb);
+        },
     }
     // Custom themes keep live monitoring: terminal mode flips re-resolve the
     // theme pair. Only a configured light/dark pin locks updates out.

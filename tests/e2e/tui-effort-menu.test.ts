@@ -1047,6 +1047,32 @@ test.skipIf(!tmuxAvailable())("a typed /model <id> <effort> saves the typed leve
   }
 }, TIMEOUT * 2);
 
+test.skipIf(!tmuxAvailable())("Tab on the Fast step and Left back to the effort step keep the saved effort of an untouched /model pick", async () => {
+  // acme/quick lists low and high and offers Fast mode, so the saved xhigh runs at high.
+  const quick = { ...catalog[0]!, id: "acme/quick", released: 140, tags: ["reasoning", "tool-use", "fast"], pricing: { fast: { input: "0.1", output: "0.2" } }, reasoning_options: [{ type: "effort", values: ["low", "high"] }] };
+  const flows: Array<{ name: string; keys: string[] }> = [
+    { name: "Tab on Fast", keys: ["Enter", "Enter", "Tab", "Enter"] },
+    { name: "Left from Fast", keys: ["Enter", "Enter", "Left", "Enter", "Enter"] },
+  ];
+  for (const flow of flows) {
+    const current = await launch({ settings: { effort: "xhigh" }, catalog: [...catalog, quick] });
+    const { session } = current;
+    await session.waitForPane((pane) => /^auto · thinker · xhigh/m.test(pane), 5_000);
+    await session.sendLiteral("/model acme/quick");
+    await session.waitForText("acme/quick", 5_000);
+    for (const key of flow.keys) {
+      await session.sendKeys(key);
+      await Bun.sleep(150);
+    }
+    await session.waitForPane((pane) => /^auto · quick · high/m.test(pane), 5_000);
+    await session.waitForComposer(5_000);
+    // Nothing was typed, so the saved wish stays xhigh.
+    expect(savedEffort(current), flow.name).toBe("xhigh");
+    expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+    await quit(current);
+  }
+}, TIMEOUT * 2);
+
 test.skipIf(!tmuxAvailable())("picking a model with /model starts its effort step on the level it runs at, and Enter keeps the saved effort", async () => {
   // acme/narrow lists only low and high, so the saved xhigh runs at high.
   const narrow = { ...catalog[0]!, id: "acme/narrow", released: 150, reasoning_options: [{ type: "effort", values: ["low", "high"] }] };
