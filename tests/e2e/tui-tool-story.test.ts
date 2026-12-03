@@ -133,6 +133,14 @@ const HERE_DOCUMENT: StoryStep[] = [
   { at: 1, text: "The notes are saved." },
 ];
 
+// Commands that sh reads only once it removes their line continuations,
+// and arithmetic in double quotes whose `$( )` has quotes of its own.
+const JOINED_LINES: StoryStep[] = [
+  { at: 0, calls: [sh('echo "$(( $(printf "\\\\\n" | wc -c) ))"\nls -la')] },
+  { at: 1, text: "Next I save the notes.", calls: [sh("cat > notes.md <\\\n<'EOF'\nThe model's notes\nEOF\nwc -l notes.md")] },
+  { at: 2, text: "The notes are saved." },
+];
+
 // A command with a space after it, as a real session's model sent it: first
 // long enough that its run returns while it still runs, then quick. It
 // searches the test's own saved sessions.
@@ -1102,6 +1110,38 @@ test.skipIf(!tmuxAvailable())(
       // The document's text is not shell words, so the row shows the steps.
       expect(lines).toContain("● Ran cat, wc ✓");
       expect(lines.some((line) => line.includes("model's") || line.includes("<<"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("The notes are saved.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a command whose operator a line continuation splits shows its steps, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(JOINED_LINES, {
+      prompt: "count the bytes and save the notes",
+      finalText: "The notes are saved.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // The arithmetic's quotes end no quotes around it, and `<\<newline><`
+      // opens the here-document, so its text never shows.
+      expect(lines).toContain("● Ran echo, ls ✓");
+      expect(lines).toContain("● Ran cat, wc ✓");
+      expect(lines.some((line) => line.includes("model's") || line.includes("wc -c"))).toBe(false);
     };
     expectSteps(paneLines(pane));
 
