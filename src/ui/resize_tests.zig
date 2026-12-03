@@ -2936,7 +2936,7 @@ fn nonBlankRunLength(h: *Harness, first: u16) !u16 {
     return count;
 }
 
-test "an open table draws its rows as the committed table does" {
+test "an open table draws nothing until it is complete, then draws once as committed" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 80, 30, 4);
     defer h.deinit();
@@ -2944,47 +2944,31 @@ test "an open table draws its rows as the committed table does" {
 
     var open = DocumentStream{ .h = &h };
     defer open.deinit();
-    try open.push("| name | value |\n| --- | --- |\n| a | 1 |\n| b | 2 |\n| c | 3");
+    try open.push("Intro\n");
+    // The header alone, then the rows: any later line with a pipe could still join.
+    for ([_][]const u8{ "| name | value |", "\n| --- | --- |\n| a | 1 |\n| b | 2 |\n| c | 3", "\nnext" }) |chunk| {
+        try open.push(chunk);
+        try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "name"));
+        try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "|"));
+        _ = try findRowContaining(&h, "Intro");
+    }
 
+    try open.push(" line\n\nDone.\n");
     const first = try findRowContaining(&h, "name");
-    const count = try nonBlankRunLength(&h, first);
-    try std.testing.expect(count >= 4);
-    var open_text: std.ArrayList(u8) = .empty;
-    defer open_text.deinit(alloc);
-    try appendRows(&h, first, count, &open_text);
-    try std.testing.expect(std.mem.find(u8, open_text.items, "| --- |") == null);
-    try std.testing.expect(std.mem.find(u8, open_text.items, "| a |") == null);
-    var open_styled: std.ArrayList(u8) = .empty;
-    defer open_styled.deinit(alloc);
-    try appendStyledRows(&h, first, count, &open_styled);
-
-    try open.push("\n\nDone.\n");
-    try std.testing.expectEqual(first, try findRowContaining(&h, "name"));
-    var committed_text: std.ArrayList(u8) = .empty;
-    defer committed_text.deinit(alloc);
-    try appendRows(&h, first, count, &committed_text);
-    try std.testing.expectEqualStrings(committed_text.items, open_text.items);
-    var committed_styled: std.ArrayList(u8) = .empty;
-    defer committed_styled.deinit(alloc);
-    try appendStyledRows(&h, first, count, &committed_styled);
-    try std.testing.expectEqualStrings(committed_styled.items, open_styled.items);
-}
-
-test "a table header with no delimiter yet draws as a header, never as raw pipes" {
-    var h = try Harness.init(std.testing.allocator, 80, 30, 4);
-    defer h.deinit();
-    try h.shell.initViewport(&h.metrics, 1);
-
-    var open = DocumentStream{ .h = &h };
-    defer open.deinit();
-    try open.push("| name | value |");
-
-    const row = try findRowContaining(&h, "name");
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(h.alloc);
-    try h.vt.rowTextTrimmed(row, &buf);
-    try std.testing.expect(std.mem.find(u8, buf.items, "|") == null);
-    try std.testing.expect(std.mem.find(u8, buf.items, "value") != null);
+    var reference = try Harness.init(alloc, 80, 30, 4);
+    defer reference.deinit();
+    try reference.shell.initViewport(&reference.metrics, 1);
+    var whole = DocumentStream{ .h = &reference };
+    defer whole.deinit();
+    try whole.push("Intro\n| name | value |\n| --- | --- |\n| a | 1 |\n| b | 2 |\n| c | 3\nnext line\n\nDone.\n");
+    try std.testing.expectEqual(try findRowContaining(&reference, "name"), first);
+    var live_text: std.ArrayList(u8) = .empty;
+    defer live_text.deinit(alloc);
+    var reference_text: std.ArrayList(u8) = .empty;
+    defer reference_text.deinit(alloc);
+    try appendStyledRows(&h, first, try nonBlankRunLength(&h, first), &live_text);
+    try appendStyledRows(&reference, first, try nonBlankRunLength(&reference, first), &reference_text);
+    try std.testing.expectEqualStrings(reference_text.items, live_text.items);
 }
 
 test "an open code fence draws its lines as the committed block does" {
@@ -3039,7 +3023,7 @@ const tall_table_text = blk: {
     break :blk text;
 };
 
-test "a tall open table shows its newest rows and enters no history until it commits" {
+test "a tall open table shows nothing and enters no history until it commits" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 80, 24, 4);
     defer h.deinit();
@@ -3052,9 +3036,8 @@ test "a tall open table shows its newest rows and enters no history until it com
     for (tall_table_rows) |row| try open.push(row);
 
     try std.testing.expect(historyOffset(&h) <= 1);
-    const newest = try findRowContaining(&h, "row 60");
-    try std.testing.expect(newest + 2 >= h.shell.layout.content_bottom);
-    try std.testing.expect(newest <= h.shell.layout.content_bottom);
+    // The table is not complete, so none of its rows shows yet.
+    try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "row 60"));
 
     try open.push("\n\nDone.\n");
 
@@ -3226,7 +3209,8 @@ test "a 49-row open table never loses visible rows when it commits" {
         try std.testing.expect(!saw_table or present >= max_seen);
         max_seen = @max(max_seen, present);
     }
-    try std.testing.expect(saw_table);
+    // A table shows nothing until it is complete.
+    try std.testing.expect(!saw_table);
 
     try stream.processor.pushWithCompletions(alloc, "| row 49 | 49 |\n\nDone.\n", &stream.formatted, completions);
     try stream.commitText(&stream.formatted);
@@ -3310,7 +3294,8 @@ test "a 49-row open table committing mid-growth into a code block never loses vi
         try std.testing.expect(!saw_table or present >= max_seen);
         max_seen = @max(max_seen, present);
     }
-    try std.testing.expect(saw_table);
+    // A table shows nothing until it is complete.
+    try std.testing.expect(!saw_table);
 
     var rest: std.ArrayList(u8) = .empty;
     defer rest.deinit(alloc);
