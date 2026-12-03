@@ -1,5 +1,5 @@
 const std = @import("std");
-const domain = @import("../../libfx/subagent/subagent.zig").domain;
+const domain = @import("../subagent/subagent.zig").domain;
 
 const Allocator = std.mem.Allocator;
 

@@ -11373,8 +11373,8 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
     const alloc = std.testing.allocator;
     const app_session_runtime = @import("../core/app/app_session_runtime.zig");
     const restore_test_controls = @import("../core/app/restore_test_controls.zig");
-    const session_adapter = @import("../core/session/session.zig").session_adapter;
-    const session_persistence = @import("../core/session/session.zig").session_persistence;
+    const session_adapter = @import("../libfx/session/session.zig").session_adapter;
+    const session_persistence = @import("../libfx/session/session.zig").session_persistence;
 
     const VtRestoreApp = struct {
         alloc: Allocator,

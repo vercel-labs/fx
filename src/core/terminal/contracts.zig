@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const session_layout = @import("../session/session.zig").session_layout;
+const session_layout = @import("../../libfx/session/session.zig").session_layout;
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;

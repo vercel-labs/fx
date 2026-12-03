@@ -1,5 +1,5 @@
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("../../core/shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 const session_id_random_bytes: usize = 9;

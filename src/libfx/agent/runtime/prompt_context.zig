@@ -302,7 +302,7 @@ test "buildProviderPrompt separates instructions from chronological messages" {
 }
 
 test "buildProviderPrompt keeps compacted session context out of instructions" {
-    const session_runtime = @import("../../../core/session/session.zig");
+    const session_runtime = @import("../../session/session.zig");
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

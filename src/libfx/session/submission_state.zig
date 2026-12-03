@@ -4,9 +4,9 @@
 //! `src/core/app/input_submit_runtime.zig` runs it.
 
 const std = @import("std");
-const types = @import("../shared/types.zig");
-const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
-const compaction_activity = @import("../output/compaction_activity.zig");
+const types = @import("../../core/shared/types.zig");
+const worker_runtime = @import("../agent/agent.zig").worker_runtime;
+const compaction_activity = @import("../../core/output/compaction_activity.zig");
 
 pub const PendingPhase = enum {
     awaiting_frame,

@@ -21,9 +21,9 @@ const history_range = @import("../../../core/shared/history_range.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const diff_mod = @import("../../../core/output/diff.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
-const session_runtime = @import("../../../core/session/session.zig");
-const session_codec = @import("../../../core/session/session.zig").session_codec;
-const result_store = @import("../../../core/session/session.zig").result_store;
+const session_runtime = @import("../../session/session.zig");
+const session_codec = @import("../../session/session.zig").session_codec;
+const result_store = @import("../../session/session.zig").result_store;
 const debug_trace = @import("../../../core/shared/debug_trace.zig");
 const gateway_error_format = @import("../../../core/shared/gateway_error_format.zig");
 const diagnostics = @import("../../../core/workspace/diagnostics.zig");
@@ -9061,7 +9061,7 @@ test "automatic compaction interruption persists transport cancellation and pres
 
 test "compaction activity transaction settles only after publication and preserves failures" {
     const support = @import("tests/support.zig");
-    const session_child_store = @import("../../../core/session/session.zig").session_child_store;
+    const session_child_store = @import("../../session/session.zig").session_child_store;
     const Host = struct {
         fake: support.FakeAgentRuntimeDeps,
         worker: worker_runtime.WorkerRuntime = .{},

@@ -1,7 +1,7 @@
 const std = @import("std");
 const types = @import("../../../core/shared/types.zig");
 const text_utils = @import("../../../core/shared/text_utils.zig");
-const session_codec = @import("../../../core/session/session.zig").session_codec;
+const session_codec = @import("../../session/session.zig").session_codec;
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;

@@ -1,7 +1,7 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const config_runtime = @import("../config/config_runtime.zig");
-const io_mod = @import("../shared/io.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const config_runtime = @import("../../core/config/config_runtime.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
 const session_event = @import("session_event.zig");
@@ -119,7 +119,7 @@ pub fn loadSchemaV3ReadOnly(
         return error.InvalidSessionFormat;
     }
     if (try replayed.state.archive_legacy_recovery(alloc)) {
-        @import("../shared/debug_trace.zig").logf("session", "legacy recovery archived session_id={s} reason=unverifiable_route_authority", .{session_id});
+        @import("../../core/shared/debug_trace.zig").logf("session", "legacy recovery archived session_id={s} reason=unverifiable_route_authority", .{session_id});
     }
     const state = replayed.takeState();
     return .{

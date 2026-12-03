@@ -27,9 +27,9 @@
 //!   create it.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const session_event = @import("session_event.zig");
-const types = @import("../shared/types.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 

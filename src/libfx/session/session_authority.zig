@@ -1,5 +1,5 @@
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const session_event = @import("session_event.zig");
 const session_log = @import("session_log.zig");
 const session_projection = @import("session_projection.zig");

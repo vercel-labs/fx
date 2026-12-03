@@ -37,7 +37,7 @@
 //! - `tests/tla/session_manager/rollout/pr-1116/PR1116Terminal.tla`: hosted terminal state
 
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const sm = @import("session_manager");
 const session_storage = @import("session_storage");
@@ -46,14 +46,14 @@ pub const LogCursor = sm.Cursor;
 /// The session manager's rule for a session id, for code that may not
 /// import the session manager itself.
 pub const validSessionId = sm.validId;
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const write_test_controls = @import("write_test_controls.zig");
-const io_mod = @import("../shared/io.zig");
-const types = @import("../shared/types.zig");
-const agent_frame = @import("../shared/agent_frame.zig");
-const image_attachments = @import("../images/image_attachments.zig");
-const image_data = @import("../images/image_data.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const types = @import("../../core/shared/types.zig");
+const agent_frame = @import("../../core/shared/agent_frame.zig");
+const image_attachments = @import("../../core/images/image_attachments.zig");
+const image_data = @import("../../core/images/image_data.zig");
+const profile_paths = @import("../../core/shared/profile_paths.zig");
 const session_event = @import("session_event.zig");
 const result_store = @import("result_store.zig");
 const session_log = @import("session_log.zig");
@@ -65,16 +65,16 @@ const session_store = @import("session_store.zig");
 const session_summary_codec = @import("session_summary_codec.zig");
 const v1_conversion = @import("v1_conversion.zig");
 const session_catalog_cache = @import("session_catalog_cache.zig");
-const child_state = @import("../../libfx/subagent/subagent.zig").child_state;
-const subagent_domain = @import("../../libfx/subagent/subagent.zig").domain;
+const child_state = @import("../subagent/subagent.zig").child_state;
+const subagent_domain = @import("../subagent/subagent.zig").domain;
 const artifact_digest = @import("artifact_digest.zig");
-const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
-const model_provider = @import("../config/model_provider.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const history_range = @import("../shared/history_range.zig");
-const json_decode = @import("../shared/json_decode.zig");
-const continuation_rule = @import("../../libfx/continuation/continuation.zig");
-const runtime_profile = @import("../hosts/runtime_profile.zig");
+const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
+const model_provider = @import("../../core/config/model_provider.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const history_range = @import("../../core/shared/history_range.zig");
+const json_decode = @import("../../core/shared/json_decode.zig");
+const continuation_rule = @import("../continuation/continuation.zig");
+const runtime_profile = @import("../../core/hosts/runtime_profile.zig");
 
 const durable_sessions_enabled = runtime_profile.host.durable_sessions;
 

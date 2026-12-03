@@ -122,7 +122,7 @@ function noteKind(content: string): "note" | "skilltext" | "skillnote" | null {
   return null;
 }
 
-/** The note a resumed turn's user message carries when earlier shell handles are gone (src/core/session/session.zig stale_shell_handles_note). */
+/** The note a resumed turn's user message carries when earlier shell handles are gone (src/libfx/session/session.zig stale_shell_handles_note). */
 export const STALE_SHELL_NOTE = "Runtime context: fx restarted since this session was last active";
 
 /** Opens the note a changed runtime context rides in (src/libfx/agent/runtime/runtime_context.zig update_open_tag). */

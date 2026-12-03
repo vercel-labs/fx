@@ -72,7 +72,7 @@ const indexer = @import("../indexer/indexer.zig");
 const policy = @import("workspace_capture.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
-const session_adapter = @import("../session/session.zig").session_adapter;
+const session_adapter = @import("../../libfx/session/session.zig").session_adapter;
 
 const Allocator = std.mem.Allocator;
 

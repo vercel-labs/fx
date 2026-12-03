@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const child_state = @import("child_state.zig");
-const session_adapter = @import("../../core/session/session.zig").session_adapter;
+const session_adapter = @import("../session/session.zig").session_adapter;
 const tool_result_limits = @import("../tools/tools.zig").tool_result_limits;
 const types = @import("../../core/shared/types.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");

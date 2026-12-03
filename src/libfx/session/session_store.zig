@@ -1,9 +1,9 @@
 const std = @import("std");
-const config_runtime = @import("../config/config_runtime.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const image_attachments = @import("../images/image_attachments.zig");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const config_runtime = @import("../../core/config/config_runtime.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const image_attachments = @import("../../core/images/image_attachments.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const profile_paths = @import("../../core/shared/profile_paths.zig");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
 const session_child_store = @import("session_child_store.zig");
@@ -13,7 +13,7 @@ const session_log = @import("session_log.zig");
 const session_replay = @import("session_replay.zig");
 const session_projection = @import("session_projection.zig");
 const session_display_metadata = @import("session_display_metadata.zig");
-const subagent_child_state = @import("../../libfx/subagent/subagent.zig").child_state;
+const subagent_child_state = @import("../subagent/subagent.zig").child_state;
 const Allocator = std.mem.Allocator;
 
 const authority_module = @import("session_authority.zig");

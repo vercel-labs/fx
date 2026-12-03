@@ -5,9 +5,9 @@ const debug_trace = @import("../../../core/shared/debug_trace.zig");
 const types = @import("../../../core/shared/types.zig");
 const image_data = @import("../../../core/images/image_data.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");
-const result_store = @import("../../../core/session/session.zig").result_store;
-const command_replay_store = @import("../../../core/session/session.zig").command_replay_store;
-const session_child_store = @import("../../../core/session/session.zig").session_child_store;
+const result_store = @import("../../session/session.zig").result_store;
+const command_replay_store = @import("../../session/session.zig").command_replay_store;
+const session_child_store = @import("../../session/session.zig").session_child_store;
 const command_output_content = @import("../../tools/tools.zig").command_output_content;
 const io_mod = @import("../../../core/shared/io.zig");
 const continuation = @import("../../continuation/continuation.zig");
@@ -195,7 +195,7 @@ test "a saved parent steer gives the parent's own words, and a user's steer give
 
 test "restored steering survives execution memory round trips" {
     const alloc = std.testing.allocator;
-    const session = @import("../../../core/session/session.zig");
+    const session = @import("../../session/session.zig");
     var calls = [_]ToolCall{toolCall("restored", "read_file", "{\"path\":\"fixture\"}")};
     var results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("restored"),
@@ -242,7 +242,7 @@ test "restored steering survives execution memory round trips" {
 
 /// `execution` as a saved turn encodes it.
 fn encodedTurn(alloc: Allocator, execution: types.ExecutionMemory) ![]u8 {
-    const session_codec = @import("../../../core/session/session.zig").session_codec;
+    const session_codec = @import("../../session/session.zig").session_codec;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try session_codec.writeHistoryTurn(&out.writer, .{ .assistant = .{
@@ -293,7 +293,7 @@ test "a tool result without a usable stamp is stamped when rebuilt, as before" {
 
 test "a turn resumed from its checkpoint keeps each result's stamp" {
     const alloc = std.testing.allocator;
-    const session = @import("../../../core/session/session.zig");
+    const session = @import("../../session/session.zig");
     var calls = [_]ToolCall{ toolCall("kept", "read_file", "{}"), toolCall("unstamped", "read_file", "{}") };
     var results = [_]types.PersistedToolResult{
         .{ .tool_call_id = @constCast("kept"), .tool_name = @constCast("read_file"), .status = .success, .output = @constCast("ok"), .output_bytes = 2, .stored_output_bytes = 2, .created_at_ms = 1_700_000_000_123 },
@@ -365,7 +365,7 @@ const FuzzPlan = struct {
 /// resumes it, to give every result the stamp its message carries. A turn
 /// whose every result carries one encodes the same bytes each time.
 fn fuzzStableStamps(_: void, smith: *std.testing.Smith) !void {
-    const session = @import("../../../core/session/session.zig");
+    const session = @import("../../session/session.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -432,7 +432,7 @@ fn fuzzStableStamps(_: void, smith: *std.testing.Smith) !void {
 
 test "empty restored steering keeps its checkpoint boundary" {
     const alloc = std.testing.allocator;
-    const session = @import("../../../core/session/session.zig");
+    const session = @import("../../session/session.zig");
     var steering = [_]types.PersistedSteering{.{ .text = @constCast(""), .after_tool_step_count = 0 }};
     var messages: std.ArrayList(ChatMessage) = .empty;
     defer messages.deinit(alloc);
@@ -679,7 +679,7 @@ pub fn rewrapRestoredSteering(arena: Allocator, messages: []const ChatMessage) A
 
 test "restored steering reaches the request in the envelope the model saw" {
     const alloc = std.testing.allocator;
-    const session = @import("../../../core/session/session.zig");
+    const session = @import("../../session/session.zig");
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2612,7 +2612,7 @@ fn contextNote(text: []const u8) ChatMessage {
 
 test "execution memory records each context note boundary, before that boundary's steering (D93)" {
     const alloc = std.testing.allocator;
-    const session = @import("../../../core/session/session.zig");
+    const session = @import("../../session/session.zig");
     const gateway = @import("../../../builtins/gateway.zig");
     const agent_stream_provider = @import("../stream_provider.zig");
     const steering = try steeringMessage(alloc, "after first");
@@ -2692,7 +2692,7 @@ test "execution memory records each context note boundary, before that boundary'
 
 test "restored context notes survive execution memory round trips (D93)" {
     const alloc = std.testing.allocator;
-    const session = @import("../../../core/session/session.zig");
+    const session = @import("../../session/session.zig");
     var calls = [_]ToolCall{toolCall("restored", "read_file", "{\"path\":\"fixture\"}")};
     var results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("restored"),
@@ -2746,7 +2746,7 @@ test "restored context notes survive execution memory round trips (D93)" {
 
 test "fx's prompt to a stalled turn is saved as steering and comes back as the plain prompt" {
     const alloc = std.testing.allocator;
-    const session = @import("../../../core/session/session.zig");
+    const session = @import("../../session/session.zig");
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2795,7 +2795,7 @@ test "fx's prompt to a stalled turn is saved as steering and comes back as the p
 
 test "a tool's notice and a Stop hook's message save and come back as the turn sent them" {
     const alloc = std.testing.allocator;
-    const session = @import("../../../core/session/session.zig");
+    const session = @import("../../session/session.zig");
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2969,7 +2969,7 @@ test "boundary notes join before the steering the last step ended with, and afte
 // next boundary's notes join before it.
 test "a turn's messages come back from a save in the order the step loop sent them (seeded)" {
     const alloc = std.testing.allocator;
-    const session = @import("../../../core/session/session.zig");
+    const session = @import("../../session/session.zig");
     const Check = struct {
         /// A user message fx sends with no steering marker, no feedback flag,
         /// and no note flag: the save has no place for it, and the step loop

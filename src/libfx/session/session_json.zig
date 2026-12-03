@@ -1,10 +1,10 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const image_data = @import("../images/image_data.zig");
-const mem_utils = @import("../shared/mem_utils.zig");
-const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
-const types = @import("../shared/types.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const image_data = @import("../../core/images/image_data.zig");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
+const tool_result_errors = @import("../tools/tools.zig").tool_result_errors;
+const types = @import("../../core/shared/types.zig");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
 
@@ -1720,7 +1720,7 @@ test "old assistant session JSON without execution parses as empty memory" {
 }
 
 test "legacy session JSON repairs duplicate-key tool arguments before projection" {
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
     const alloc = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});

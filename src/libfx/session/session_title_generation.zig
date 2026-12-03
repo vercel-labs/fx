@@ -1,18 +1,18 @@
 const std = @import("std");
-const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
-const auth_runtime = @import("../auth/auth_runtime.zig");
-const auth_transition = @import("../auth/auth_transition.zig");
-const credentials = @import("../auth/credentials.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
+const observation = @import("../agent/agent.zig").runtime_observation;
+const auth_runtime = @import("../../core/auth/auth_runtime.zig");
+const auth_transition = @import("../../core/auth/auth_transition.zig");
+const credentials = @import("../../core/auth/credentials.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const session_display_metadata = @import("session_display_metadata.zig");
 const session = @import("session.zig");
-const stream_provider = @import("../../libfx/agent/agent.zig").stream_provider;
-const gateway_step = @import("../../libfx/agent/agent.zig").runtime_gateway_step;
-const types = @import("../shared/types.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const stored_login_testing = @import("../auth/stored_login_testing.zig");
+const stream_provider = @import("../agent/agent.zig").stream_provider;
+const gateway_step = @import("../agent/agent.zig").runtime_gateway_step;
+const types = @import("../../core/shared/types.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const stored_login_testing = @import("../../core/auth/stored_login_testing.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -727,7 +727,7 @@ test "run sanitizes provider content into a generated title" {
         }
     };
     var cancelled = std.atomic.Value(bool).init(false);
-    var capture: @import("../../libfx/agent/agent.zig").runtime_observation_testing.Capture = .{};
+    var capture: @import("../agent/agent.zig").runtime_observation_testing.Capture = .{};
     var observer = capture.observer();
     const outcome = try run(std.testing.allocator, .{
         .observer = &observer,

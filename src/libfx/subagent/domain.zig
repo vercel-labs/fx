@@ -1,7 +1,7 @@
 const std = @import("std");
 const mcp_access = @import("../mcp/mcp.zig").access_policy;
 const model_provider = @import("../../core/config/model_provider.zig");
-const session_layout = @import("../../core/session/session.zig").session_layout;
+const session_layout = @import("../session/session.zig").session_layout;
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
 const types = @import("../../core/shared/types.zig");
 

@@ -53,7 +53,7 @@ NOT_READ = (f"src/{IMPORTS_FILE}",)
 DOORS = {
     "src/libfx/agent": "src/libfx/agent/agent.zig",
     "src/core/agents": "src/core/agents/agents.zig",
-    "src/core/session": "src/core/session/session.zig",
+    "src/libfx/session": "src/libfx/session/session.zig",
     "src/libfx/hooks": "src/libfx/hooks/hooks.zig",
     "src/libfx/permissions": "src/libfx/permissions/permissions.zig",
     "src/libfx/compactor": "src/libfx/compactor/compactor.zig",

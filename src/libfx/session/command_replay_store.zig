@@ -1,9 +1,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
+const command_output_content = @import("../tools/tools.zig").command_output_content;
+const io_mod = @import("../../core/shared/io.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const types = @import("../../core/shared/types.zig");
 const artifact_digest = @import("artifact_digest.zig");
 const session_child_store = @import("session_child_store.zig");
 
@@ -181,7 +181,7 @@ pub const EphemeralStore = struct {
         defer self.mutex.unlock(io);
         if (self.files.contains(handle)) return error.ReplayNameCollision;
         try self.files.put(self.alloc, owned_handle, stored_file);
-        @import("../shared/debug_trace.zig").logf(
+        @import("../../core/shared/debug_trace.zig").logf(
             "session",
             "command replay ephemeral backing opened handle_bytes={d}",
             .{handle.len},
@@ -832,7 +832,7 @@ pub const Capture = struct {
             .unavailable, .retained, .consumed => {},
         }
         self.state = .unavailable;
-        @import("../shared/debug_trace.zig").logf(
+        @import("../../core/shared/debug_trace.zig").logf(
             "session",
             "command replay capture unavailable err={s}",
             .{@errorName(err)},
@@ -843,7 +843,7 @@ pub const Capture = struct {
         const backing = self.backing orelse return;
         switch (backing) {
             .saved => |capability| capability.delete(.command_artifacts, handle) catch |err| {
-                @import("../shared/debug_trace.zig").logf(
+                @import("../../core/shared/debug_trace.zig").logf(
                     "session",
                     "command replay orphan cleanup failed handle_bytes={d} err={s}",
                     .{ handle.len, @errorName(err) },
@@ -853,7 +853,7 @@ pub const Capture = struct {
             // A spool is unlinked already and goes when it closes; a kept
             // blob stays with the session, which a fork may share.
             .blobs => if (artifact_digest.blobHash(handle) != null) {
-                @import("../shared/debug_trace.zig").logf(
+                @import("../../core/shared/debug_trace.zig").logf(
                     "session",
                     "event=sessions_v2_replay_kept handle_bytes={d} reason=blob",
                     .{handle.len},

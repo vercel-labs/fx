@@ -1,9 +1,9 @@
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const image_attachments = @import("../images/image_attachments.zig");
-const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const image_attachments = @import("../../core/images/image_attachments.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const session = @import("session.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 

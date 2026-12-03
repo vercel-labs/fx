@@ -1,8 +1,8 @@
 const std = @import("std");
-const config_runtime = @import("../config/config_runtime.zig");
-const io_mod = @import("../shared/io.zig");
+const config_runtime = @import("../../core/config/config_runtime.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const session_child_store = @import("session_child_store.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 

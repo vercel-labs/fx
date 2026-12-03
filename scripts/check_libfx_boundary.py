@@ -64,7 +64,7 @@ HOST_FILES = ("src/main.zig",)
 HOST_FOLDERS = ("src/core/app/", "src/core/cli/")
 ENGINE_AREAS = (
     ("agent and worker", ("src/libfx/agent/",)),
-    ("session", ("src/core/session/",)),
+    ("session", ("src/libfx/session/",)),
     ("compactor", ("src/libfx/compactor/",)),
     ("subagent", ("src/libfx/subagent/",)),
     ("skills", ("src/libfx/skills/",)),

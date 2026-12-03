@@ -5,7 +5,7 @@ const debug_trace = @import("../../../../core/shared/debug_trace.zig");
 const io_mod = @import("../../../../core/shared/io.zig");
 const tool_result_errors = @import("../../../tools/tools.zig").tool_result_errors;
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
-const session_runtime = @import("../../../../core/session/session.zig");
+const session_runtime = @import("../../../session/session.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const builtin_tools = @import("../../../../builtins/tools.zig");
 const tool_dispatch = @import("../../../tools/tools.zig").tool_dispatch;
@@ -2765,7 +2765,7 @@ test "common Stop interruption keeps only completed calls from a partially attem
     );
 
     // The interrupted turn is saved and read back the way a resume reads it.
-    const session_adapter = @import("../../../../core/session/session.zig").session_adapter;
+    const session_adapter = @import("../../../session/session.zig").session_adapter;
     var store = try session_adapter.Store.open(alloc, result_dir);
     defer store.deinit(alloc);
     var model = "test-model".*;
@@ -2884,7 +2884,7 @@ test "two standalone compaction cuts retain matching request and finalization hi
 }
 
 test "a turn a compaction cut keeps its summarized step in the session log, and resume sends what fx sends live (D87)" {
-    const session_adapter = @import("../../../../core/session/session.zig").session_adapter;
+    const session_adapter = @import("../../../session/session.zig").session_adapter;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

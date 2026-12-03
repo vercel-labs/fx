@@ -2,7 +2,7 @@ const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const profile_paths = @import("../../core/shared/profile_paths.zig");
-const session_codec = @import("../../core/session/session.zig").session_codec;
+const session_codec = @import("../../libfx/session/session.zig").session_codec;
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
