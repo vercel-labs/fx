@@ -323,8 +323,9 @@ function fixtureGit(fixture: Fixture, args: string[], gitDir?: string): string {
 /// The `workspace_capture` items of a session's log, as their records (D98).
 /// Pass `killed` when fx was SIGKILLed, since its log may end torn.
 function workspaceCaptures(fixture: Fixture, id: string, killed = false): any[] {
-  const text = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8");
-  const lines = killed ? parseCompleteJsonlLines<any>(text) : parseEndedJsonlLines<any>(text);
+  const lines = killed
+    ? parseCompleteJsonlLines<any>(readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8"))
+    : (endedLogLines(fixture.home, id) as any[]);
   return lines
     .filter((line) => line.kind === "item" && line.type === "workspace_capture")
     .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
