@@ -643,20 +643,25 @@ describe("fx mod list, show, ls and rm", () => {
       expect(refused.stderr).not.toMatch(/[ \t]\n/);
       const added = await fxMod(f, ["add", "--yes", blank]);
       expect(added.code, added.stderr).toBe(0);
+      expect(added.stderr).toContain("Mod: blank (1.0.0)");
       expect(added.stderr).not.toMatch(descriptionRow);
       expect(added.stderr).not.toMatch(/[ \t]\n/);
 
       const shown = await fxMod(f, ["show", "blank"]);
       expect(shown.code).toBe(0);
+      expect(shown.stdout).toContain("blank\n  status       on\n");
       expect(shown.stdout).not.toMatch(descriptionRow);
       expect(shown.stdout).not.toMatch(/[ \t]\n/);
       const json = await fxMod(f, ["show", "blank", "--json"]);
       expect(json.code).toBe(0);
       expect(JSON.parse(json.stdout).description).toBe("   ");
 
-      // A description with words keeps its row.
-      expect((await fxMod(f, ["add", "--yes", worded])).code).toBe(0);
+      // A description with words keeps its row, on the install screen and in show.
+      const wordedAdded = await fxMod(f, ["add", "--yes", worded]);
+      expect(wordedAdded.code, wordedAdded.stderr).toBe(0);
+      expect(wordedAdded.stderr).toContain("  description  Coding plan\n");
       const wordedShown = await fxMod(f, ["show", "worded"]);
+      expect(wordedShown.code).toBe(0);
       expect(wordedShown.stdout).toContain("  description  Coding plan\n");
     } finally { f.close(); }
   }, 60000);
