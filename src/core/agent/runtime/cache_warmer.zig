@@ -344,6 +344,8 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
             .tenant_context = snapshot.gateway_team,
         } },
         .session_id = snapshot.session_id,
+        // Only main turns warm the cache (`cache_warming.skipReason`).
+        .agent_trace = .{ .kind = .main },
         .model = snapshot.model,
         // One attempt: a ping that fails is not worth a second.
         .retry_count = 1,
