@@ -163,8 +163,10 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
         await session.waitForComposer(10_000);
         await session.sendText("/help");
+        // Typing "/help" opens the command menu, whose one row puts the
+        // description at another column, so wait for the catalog Enter opens.
         const wide = await session.waitForPane(
-          (pane) => pane.includes("/help") && pane.includes("show available slash commands"),
+          (pane) => pane.includes("tab category") && pane.includes("show available slash commands"),
           5_000,
         );
         const wideHelp = wide.split("\n").find(
@@ -227,6 +229,9 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
             FX_AUTO_UPGRADE: "0",
             FX_DISABLE_KEYCHAIN: "1",
             FX_TEST_SKIP_ONBOARDING: "1",
+            // The narrow widths below leave room for this model's label, so
+            // the test does not follow the built-in default's name.
+            FX_MODEL: "spacexai/grok-4.7",
           },
           stderrPath,
           width: 100,
@@ -1134,6 +1139,8 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       );
       expect(picker).not.toContain("Connections");
       expect(picker).not.toContain("Credential source");
+      const providerRows = [...picker.matchAll(/^\s*[›>]?\s*(vercel|google|codex|grok)\b/gm)].map((match) => match[1]);
+      expect(providerRows).toEqual(["vercel", "google", "codex", "grok"]);
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => pane.includes("oauth") && pane.includes("api-key"),
@@ -1173,6 +1180,19 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       expect(initial).toContain("Sign in with Vercel");
       expect(initial).toContain("Add an API key");
       expect(initial).toContain("esc to set up later");
+      const choiceRows = initial
+        .split("\n")
+        .map((line) => line.replace(/^\s*›?\s*/, "").trimEnd())
+        .filter((line) => /^(Sign in with|Gemini API key|Add an API key)/.test(line))
+        .map((line) => line.replace(/\s{2,}.*$/, ""));
+      expect(choiceRows).toEqual([
+        "Sign in with Vercel",
+        "Sign in with Google (AI Ultra)",
+        "Gemini API key",
+        "Sign in with Codex",
+        "Sign in with Grok",
+        "Add an API key",
+      ]);
       expect(initial).not.toContain("Change team");
       expect(initial).not.toContain("Switch credential");
       expect(initial).not.toContain("Skip for now");

@@ -1,4 +1,6 @@
 const std = @import("std");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const builtin = @import("builtin");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -9,7 +11,6 @@ const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const tool_files = @import("../../core/workspace/tool_files.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -33,7 +34,7 @@ pub const Input = struct {
 
 /// Decodes glob_files JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "glob_files" };
+    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "glob_files" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const object = parsed.value.object;
@@ -380,10 +381,10 @@ fn globArgsJson(alloc: Allocator, pattern: []const u8, maybe_path: ?[]const u8) 
     defer out.deinit();
 
     try out.writer.writeAll("{\"pattern\":");
-    try std.json.Stringify.value(pattern, .{}, &out.writer);
+    try text_utils.writeJsonCompact(pattern, &out.writer);
     if (maybe_path) |path| {
         try out.writer.writeAll(",\"path\":");
-        try std.json.Stringify.value(path, .{}, &out.writer);
+        try text_utils.writeJsonCompact(path, &out.writer);
     }
     try out.writer.writeByte('}');
     return try out.toOwnedSlice();
@@ -463,6 +464,18 @@ fn createNumberedFiles(tmp: *std.testing.TmpDir, count: usize) !void {
             try file.writeStreamingAll(io_mod.getIo(), "x\n");
         }
     }
+}
+
+test "glob_files decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments = "{\"pattern\":\"**/*.zig\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("**/*.zig", input.pattern);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "glob_files decodes invalid argument shapes as failures" {

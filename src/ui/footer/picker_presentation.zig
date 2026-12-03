@@ -942,7 +942,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     // brightness alone, like the question panel; other pickers keep the filled row.
     // Exhaustive over PickerKind; `.usage` draws through composeAndPushUsageMenuRows.
     const selected_style = switch (kind) {
-        .model_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
+        .model_stage, .copy_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
         .file, .slash, .skills, .help, .settings, .sessions, .fork, .agents, .mcp, .auth => ui_render.approval_button_inactive_style,
     };
     const base_style = if (selected) selected_style else ui_render.dim_style;
@@ -1053,6 +1053,7 @@ pub fn composePickerStatusRowWithProvider(
             .effort => "no matching effort",
             .fast => "no matching mode",
         },
+        .copy_stage => if (failed) "copy targets changed or unavailable; edit to refresh" else "no matching copy targets",
         .provider_stage => switch (provider_stage) {
             .provider => "no matching providers",
             .method => "no matching sign-in methods",
@@ -2337,21 +2338,21 @@ test "auth onboarding composes the welcome copy and setup choices" {
     defer selected_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, selected_row.items, "› Sign in with Vercel") != null);
 
-    var chatgpt_row = try composeAuthPickerRow(alloc, view, 9, authPickerRowCount(view), 100);
-    defer chatgpt_row.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, chatgpt_row.items, "Sign in with Codex") != null);
-
-    var grok_row = try composeAuthPickerRow(alloc, view, 10, authPickerRowCount(view), 100);
-    defer grok_row.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, grok_row.items, "Sign in with Grok") != null);
-
-    var google_plan_row = try composeAuthPickerRow(alloc, view, 11, authPickerRowCount(view), 100);
+    var google_plan_row = try composeAuthPickerRow(alloc, view, 9, authPickerRowCount(view), 100);
     defer google_plan_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, google_plan_row.items, "Sign in with Google (AI Ultra)") != null);
 
-    var gemini_row = try composeAuthPickerRow(alloc, view, 12, authPickerRowCount(view), 100);
+    var gemini_row = try composeAuthPickerRow(alloc, view, 10, authPickerRowCount(view), 100);
     defer gemini_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, gemini_row.items, "Gemini API key") != null);
+
+    var chatgpt_row = try composeAuthPickerRow(alloc, view, 11, authPickerRowCount(view), 100);
+    defer chatgpt_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, chatgpt_row.items, "Sign in with Codex") != null);
+
+    var grok_row = try composeAuthPickerRow(alloc, view, 12, authPickerRowCount(view), 100);
+    defer grok_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, grok_row.items, "Sign in with Grok") != null);
 
     var unselected_row = try composeAuthPickerRow(alloc, view, 13, authPickerRowCount(view), 100);
     defer unselected_row.deinit(alloc);
@@ -2371,7 +2372,7 @@ test "auth onboarding composes the welcome copy and setup choices" {
     }
     try std.testing.expect(std.mem.find(u8, compact_screen.items, "Sign in with Vercel") != null);
     try std.testing.expect(std.mem.find(u8, compact_screen.items, "Add an API key") != null);
-    try std.testing.expect(std.mem.find(u8, compact_screen.items, "Sign in with Codex") != null);
+    try std.testing.expect(std.mem.find(u8, compact_screen.items, "Sign in with Google (AI Ultra)") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Sign in with Grok") != null);
 }
 
@@ -2521,7 +2522,7 @@ test "auth picker renders the staged switch and disabled team screens" {
     };
     const provider_rows = authPickerRowCount(provider_view);
     try std.testing.expectEqual(@as(u16, 6), provider_rows);
-    var google_row = try composeAuthPickerRow(alloc, provider_view, 5, provider_rows, 80);
+    var google_row = try composeAuthPickerRow(alloc, provider_view, 3, provider_rows, 80);
     defer google_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, google_row.items, "Google") != null);
     try std.testing.expect(std.mem.find(u8, google_row.items, "Gemini API key") == null);

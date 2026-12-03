@@ -12,6 +12,8 @@ const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
+const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+const tooling_presentation = @import("../core/tooling/tool_presentation.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
@@ -25,6 +27,15 @@ const prepare_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?7l";
 const thinking_activity_label = "• Thinking";
 /// Autowrap is on only while an outside prompt prints; see `beginOutsidePrompt`.
 const outside_prompt_terminal_sequence = "\x1b[?7h";
+
+/// The tools and workspace a started command's row is read against
+/// (`TranscriptRuntime.nameStartedCommand`). Borrowed from `fx ask`'s run.
+pub const CommandRows = struct {
+    registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    /// The run's terminal sessions, for the row of a call that acts on one.
+    sessions: tooling_presentation.LiveSessions,
+};
 
 pub const Runtime = struct {
     alloc: Allocator,
@@ -40,6 +51,9 @@ pub const Runtime = struct {
     /// for calls that started before the prompt have no row here; see `pushToolLifecycle`.
     restarted_below_prompt: bool = false,
     pending_error: ?anyerror = null,
+    /// What names a started command's row as the TUI does (R1.4); `fx ask`
+    /// sets it once its tools are known. Null leaves core's status line.
+    command_rows: ?CommandRows = null,
     /// Taken by every push, so only one thread writes the live area at a time.
     /// `beginOutsidePrompt` takes it too and keeps it until `endOutsidePrompt`,
     /// so pushes from other threads wait while a prompt owns the screen.
@@ -184,10 +198,8 @@ pub const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.unlock();
-        self.checkPendingError() catch |err| {
-            assistant_presentation.freeEventSlice(alloc, events);
-            return err;
-        };
+        // On an error `events` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
+        try self.checkPendingError();
         const id = self.shell.stageAssistantTail(alloc, events);
         self.shell.applyStagedAssistantTail(self.alloc, id);
         self.render() catch |err| self.rememberFailure(err);
@@ -211,6 +223,10 @@ pub const Runtime = struct {
             if (err != error.UnknownToolLifecycleIdentity or !self.restarted_below_prompt) return self.failWith(err);
             debug_trace.logf("ask", "tool event for a call that started above the prompt has no row here", .{});
             return;
+        };
+        if (self.command_rows) |rows| switch (event) {
+            .authoritative_started => |started| self.shell.nameStartedCommand(self.alloc, rows.registry, rows.workspace_root, rows.sessions, started),
+            else => {},
         };
         self.render() catch |err| return self.failWith(err);
         switch (event) {
@@ -895,6 +911,47 @@ test "ask presentation retains a streaming write failure until finish" {
     };
     const write_err = observed orelse return error.TestExpectedError;
     try std.testing.expectError(write_err, runtime.finish());
+}
+
+test "ask presentation leaves a refused tail's events to the caller after a write failure" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const output = try tmp.dir.createFile(std.testing.io, "ask-tail-failure.log", .{ .read = true });
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 48,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+    output.close(io_mod.getIo());
+
+    var observed: ?anyerror = null;
+    runtime.pushText("answer\n") catch |err| {
+        observed = err;
+    };
+    const write_err = observed orelse return error.TestExpectedError;
+
+    // The stream frees the events itself when the sink fails, so the sink must not.
+    const events = try alloc.alloc(assistant_presentation.Event, 1);
+    events[0] = .{ .text = try alloc.dupe(u8, "tail after the hang-up") };
+    const sink = runtime.semanticSink();
+    try std.testing.expectError(write_err, sink.assistant_tail.?(sink.ctx, alloc, events));
+    assistant_presentation.freeEventSlice(alloc, events);
+    try std.testing.expectEqual(@as(usize, 0), runtime.shell.assistant_tail.items.len);
 }
 
 fn testShadowContains(alloc: Allocator, runtime: *const Runtime, needle: []const u8) !bool {

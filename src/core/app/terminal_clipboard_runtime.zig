@@ -63,10 +63,17 @@ pub fn Runtime(comptime App: type) type {
             if (app.terminal_input_runtime.terminal_theme_monitor.takeDroppedClipboardStart()) {
                 reader.dropReplyStart(app.alloc, now_ms);
             }
-            reader.poll(app.alloc, now_ms);
+            // A reply whose rest waits unread was only read late, so a due
+            // deadline waits while terminal bytes wait.
+            if (!(reader.due(now_ms) and terminalInputWaiting(app))) reader.poll(app.alloc, now_ms);
             try handleImageOutcome(app);
             try handleTextOutcome(app);
             try handlePasteEventOutcome(app, now_ms);
+        }
+
+        fn terminalInputWaiting(app: *App) bool {
+            if (comptime !@hasDecl(App, "terminalInputWaiting")) return false;
+            return app.terminalInputWaiting();
         }
 
         fn handleImageOutcome(app: *App) !void {
@@ -381,6 +388,11 @@ const ClipboardTestFakeApp = struct {
     notice_tone: ?TestTypes.NoticeTone = null,
     write_buf: [1024]u8 = undefined,
     write_sink: TestStd.Io.Writer = undefined,
+    terminal_input_waiting: bool = false,
+
+    pub fn terminalInputWaiting(self: *ClipboardTestFakeApp) bool {
+        return self.terminal_input_waiting;
+    }
 
     fn attachWriteSink(self: *ClipboardTestFakeApp) void {
         self.write_sink = .fixed(&self.write_buf);
@@ -459,6 +471,23 @@ fn deliverTestDataChunk(app: *ClipboardTestFakeApp, mime_b64: []const u8, bytes:
     const data_body = try TestStd.fmt.allocPrint(app.alloc, "type=read:status=DATA:mime={s};{s}", .{ mime_b64, b64 });
     defer app.alloc.free(data_body);
     deliverTestClipboardPacket(app, data_body);
+}
+
+test "terminal clipboard keeps an open packet whose rest waits unread" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+    reader.beginPacket(app.alloc, 10);
+    for ("type=read:status=") |byte| _ = reader.feedOwnedByte(app.alloc, byte, 10);
+
+    app.terminal_input_waiting = true;
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expect(reader.owner == .packet);
+
+    app.terminal_input_waiting = false;
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expect(reader.owner != .packet);
 }
 
 test "terminal clipboard listing with text writes exact request and pastes reply into composer" {

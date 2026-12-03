@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const approval_registry = @import("approval_registry.zig");
 const reports = @import("reports.zig");
-const agents = @import("../agents/agents.zig");
 const authority = @import("authority.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
@@ -17,7 +16,6 @@ const publish_test_controls = @import("publish_test_controls.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const session_codec = @import("../session/session_codec.zig");
-const session_store = @import("../session/session_store.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -63,6 +61,17 @@ const Slot = struct {
     /// and counts them (`stop`,
     /// `tests/tla/subagent/StopMessage.tla` NoSilentLoss).
     unstarted: usize = 0,
+    /// How many of the parent's messages `unstarted` held when the hosted
+    /// turn began (`hostedTurnBegins`), so a start the child's worker then
+    /// refuses, as it does while fx waits to restart for an upgrade, reports
+    /// them as never run. Guarded by the owner's lock.
+    begun_messages: usize = 0,
+    /// Set once the work's turn begins: at the attach of a plain turn, or
+    /// when the child's own agent begins a hosted one (`hostedTurnBegins`),
+    /// and cleared when the host chooses the slot's next work (`markNext`).
+    /// Until then, and until the work's end is saved, its start is in
+    /// flight (`startInFlight`). Guarded by the owner's lock.
+    turn_begun: bool = false,
     /// Set by the host once it has no next work for the slot, which then
     /// finishes. A start for the child waits for that.
     ending: bool = false,
@@ -182,18 +191,34 @@ pub const WorkEnd = struct {
     /// `dropped_by_user` with it, since a notice names no work and carries no
     /// end facts.
     closed_by_user: bool = false,
-    /// Why the work never began, for one that failed because its slot could
-    /// not start: its report says the message never ran. A static string.
-    start_failure: ?[]const u8 = null,
-    /// How many of the parent's messages that work carried, for the report of
-    /// one that failed because its slot could not start. 0 for a continuation
-    /// of a turn the upgrade restart stopped, which carries none.
-    start_messages: usize = 1,
-    /// With `start_failure`: the registry still held an earlier work for the
+    /// With `startFailure`: the registry still held an earlier work for the
     /// child when the work could not begin, so another message to it may be
     /// refused. The report then points the owner to `status`.
     start_held: bool = false,
+
+    /// The name of the error that kept the work from beginning, for one whose
+    /// turn never began: its slot could not start, or the child's worker
+    /// refused its turn, as it does while fx waits to restart. Its failure
+    /// says so (`start_failed_code`), and the finish saves the failure, so a
+    /// report posted after a restart names the same cause. Borrows `self`.
+    pub fn startFailure(self: *const WorkEnd) ?[]const u8 {
+        const failure = if (self.failure) |*value| value.view() else return null;
+        const prefix = start_failed_code ++ ": ";
+        if (!std.mem.startsWith(u8, failure, prefix)) return null;
+        return failure[prefix.len..];
+    }
+
+    /// How many of the parent's messages a work that never began carried: 0
+    /// for a continuation of a turn the upgrade restart stopped, which
+    /// carries none.
+    pub fn startMessages(self: *const WorkEnd) usize {
+        return self.end.unrun_messages orelse 1;
+    }
 };
+
+/// The failure code of a work whose turn never began
+/// (`WorkEnd.startFailure`).
+pub const start_failed_code = "start_failed";
 
 /// The host's hook for a work's end, called on the child's slot thread with
 /// no lock held. It returns true when it has installed the child's next
@@ -349,10 +374,6 @@ pub const Owner = struct {
         const attached = slot.work_id orelse return .starting;
         if (!std.mem.eql(u8, attached, work_id)) return .waiting;
         const worker = slot.worker orelse return .waiting;
-        if (worker.stopsForRestart()) {
-            debug_trace.logf("subagent", "event=steer_refused reason=upgrade_restart child_id={s} work_id={s}", .{ child_id, work_id });
-            return .restarting;
-        }
         if (!worker.isProcessing()) return .starting;
         // The limit is this child's unread messages at one moment. A read
         // one stays only for a replay of its call, so it never counts.
@@ -376,7 +397,15 @@ pub const Owner = struct {
             item.receipt.state.store(.not_applied, .seq_cst);
             worker_runtime.freeQueuedPrompt(self.alloc, prompt);
         };
-        accepted = try worker.admitActiveSteering(self.alloc, prompt);
+        // A turn that stops for fx's restart refuses it under its worker's
+        // lock, where Ctrl+G asks (`WorkerRuntime.enqueuePromptLocked`).
+        accepted = worker.admitActiveSteering(self.alloc, prompt) catch |err| switch (err) {
+            error.ReceiverRestarting => {
+                debug_trace.logf("subagent", "event=steer_refused reason=upgrade_restart child_id={s} work_id={s}", .{ child_id, work_id });
+                return .restarting;
+            },
+            else => |other| return other,
+        };
         if (!accepted) return .waiting;
         // A request that waits for a follow-up the parent may give takes the
         // parent's message as one, as it takes the user's Enter.
@@ -571,7 +600,24 @@ pub const Owner = struct {
             slot.continues_yielded = false;
             slot.ended = false;
             slot.unstarted = messages;
+            slot.turn_begun = false;
         }
+    }
+
+    /// Whether a work this owner started has not begun its turn and its end
+    /// is not saved yet: from the host's choice of the work until the
+    /// child's worker takes the turn or refuses it, as it refuses another
+    /// agent's message while fx waits to restart for an upgrade. An
+    /// upgrade's restart waits for it, so the start reaches the worker and a
+    /// refusal reaches the parent with its cause, not as the quit's
+    /// (`tests/tla/recovery/RestartWait.tla` NoStartLostAtExit).
+    pub fn startInFlight(self: *Owner) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.slots.items) |slot| {
+            if (slot.completion == .running and !slot.ended and !slot.turn_begun) return true;
+        }
+        return false;
     }
 
     /// The host has no next work for the child's slot, which is about to
@@ -655,7 +701,8 @@ pub const Owner = struct {
     /// slot, and every message to the child meets `state_unavailable`.
     /// `owes_report` says whether its end may owe the parent a report: a
     /// work whose own call fails with the cause owes none, while a message
-    /// the parent was told was queued owes one under the child's rule.
+    /// the parent was told was queued owes one under the child's rule, and
+    /// that report counts the work's `messages`, after a restart too.
     /// `expected_work_id`, when given, must be the active work. Null when
     /// the work could not be ended, and the trace names the stage and the
     /// work. At `state_load`, `work_id`, `state_finish` and `state_save` the
@@ -673,6 +720,7 @@ pub const Owner = struct {
         expected_work_id: ?[]const u8,
         err: anyerror,
         owes_report: bool,
+        messages: usize,
     ) ?UnstartedEnd {
         var lock = self.state_store.acquireLock();
         defer lock.release();
@@ -698,8 +746,8 @@ pub const Owner = struct {
             return null;
         };
         const owed = owes_report and !self.tree_closed and reports.reportable(child.report_rule, active.started_by, .failed, false);
-        const end: child_state.EndFacts = if (owed) .{ .started_by = active.started_by } else .{};
-        registry.finishWithReport(self.alloc, child_id, work_id, .failed, execution.failureDiagnosticValue("start_failed", @errorName(err)), owed, end) catch |finish_err| {
+        const end: child_state.EndFacts = if (owed) .{ .started_by = active.started_by, .unrun_messages = messages } else .{};
+        registry.finishWithReport(self.alloc, child_id, work_id, .failed, execution.failureDiagnosticValue(start_failed_code, @errorName(err)), owed, end) catch |finish_err| {
             unstartedFailure(child_id, work_id, "state_finish", finish_err);
             self.alloc.free(work_id);
             return null;
@@ -1316,9 +1364,38 @@ test "a work whose turn has not begun answers starting until its worker processe
     try std.testing.expect((try owner.steer("child", "work", "after-end", fingerprint, "text")) == .waiting);
 }
 
+test "a work's start is in flight from the host's choice until its turn begins or its end is saved" {
+    const alloc = std.testing.allocator;
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .unstarted = 1 };
+    try owner.slots.append(alloc, slot);
+    defer owner.deinit();
+
+    // The host started the work, whose turn has not begun.
+    try std.testing.expect(owner.startInFlight());
+    // The child's own agent begins the hosted turn.
+    try std.testing.expect(hostedTurnBegins(slot));
+    try std.testing.expect(!owner.startInFlight());
+
+    // The work ended, and the host chose the slot's next work.
+    slot.ended = true;
+    try std.testing.expect(!owner.startInFlight());
+    owner.markNext("child", 1);
+    try std.testing.expect(owner.startInFlight());
+    // A stop came first, so that turn does not begin: the start stays in
+    // flight until the work's end is saved.
+    slot.cancel.store(true, .seq_cst);
+    try std.testing.expect(!hostedTurnBegins(slot));
+    try std.testing.expect(owner.startInFlight());
+    slot.ended = true;
+    try std.testing.expect(!owner.startInFlight());
+}
+
 test "a steer into a child whose restart was asked is refused and never queued" {
     const alloc = std.testing.allocator;
-    var worker = worker_runtime.WorkerRuntime{};
+    var phase: worker_runtime.RestartPhase = .{};
+    var worker = worker_runtime.WorkerRuntime{ .restart_phase = &phase };
     var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
     const slot = try alloc.create(Slot);
     slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .worker = &worker, .work_id = "work" };
@@ -1331,13 +1408,15 @@ test "a steer into a child whose restart was asked is refused and never queued" 
     const fingerprint: [32]u8 = @splat(1);
     try std.testing.expect(worker.beginDirectProcessing(1));
 
-    worker.requestYield();
+    phase.ask();
+    worker.noteRestartAsked();
     try std.testing.expect((try owner.steer("child", "work", "during-restart", fingerprint, "steer text")) == .restarting);
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
     try std.testing.expectEqual(@as(usize, 0), owner.feedback.items.len);
 
     // Once the restart is cancelled, the same child takes the message again.
-    worker.cancelYield();
+    _ = phase.takeBack();
+    worker.noteRestartCancelled();
     try std.testing.expectEqual(types.SteeringDelivery.queued, (try owner.steer("child", "work", "after-cancel", fingerprint, "steer text")).receipt);
 }
 
@@ -1447,6 +1526,7 @@ fn slotMain(slot: *Slot) void {
         slot.continues_yielded = false;
         const end: child_state.EndFacts = .{
             .started_by = outcome.started_by,
+            .unrun_messages = outcome.unrun_messages,
             .cause = if (slot.closed_by_user and (outcome.outcome == .cancelled or outcome.outcome == .completed))
                 .user_close
             else
@@ -1510,6 +1590,10 @@ const OneOutcome = struct {
     started_by: reports.StartedBy = .parent,
     outcome: child_state.Outcome,
     failure: ?types.ModelFailureDiagnostic = null,
+    /// How many of the parent's messages a work whose turn never began
+    /// carried (`child_state.EndFacts.unrun_messages`); null for one that
+    /// began.
+    unrun_messages: ?usize = null,
 
     fn deinit(self: OneOutcome, alloc: Allocator) void {
         alloc.free(self.work_id);
@@ -1591,7 +1675,11 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     slot.hosted = turn.hosted_worker != null;
     // A hosted turn begins later, on the child's own agent, which asks
     // `hostedTurnBegins` then: until it does, the count stays for a stop.
-    if (!slot.hosted) slot.unstarted = 0;
+    if (!slot.hosted) {
+        slot.unstarted = 0;
+        slot.turn_begun = true;
+    }
+    slot.begun_messages = 0;
     slot.work_id = turn.active_work_id;
     if (slot.cancel.load(.seq_cst)) stopTurn(slot, .shutdown);
     owner.mutex.unlock(io_mod.getIo());
@@ -1635,6 +1723,10 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         admission,
         &slot.cancel,
     ) catch |err| {
+        // The child's worker refused the turn, so it never began: that is
+        // the work's end, also when fx's quit set the cancel since, as the
+        // restart's exit does once every turn has stopped.
+        if (err == error.ReceiverRestarting) return refusedStart(slot, work_id, err);
         const outcome: child_state.Outcome = if (interruptedByTeardown(slot))
             .interrupted
         else if (slot.cancel.load(.seq_cst) or err == error.Cancelled)
@@ -1876,8 +1968,10 @@ fn leftoverWork(alloc: Allocator, active: *const child_state.ActiveWork, item: w
 /// Drops the leftovers a stop, quit, or close ended, tracing each. Call
 /// with the owner's lock held.
 fn dropLeftovers(alloc: Allocator, slot: *Slot, reason: []const u8) void {
-    for (slot.leftovers.items) |work| {
-        debug_trace.eventf("mailbox", "dropped", .{}, "child={s} work_id={s} reason={s}", .{ slot.child_id, work.id, reason });
+    if (debug_trace.isScopeEnabled("mailbox")) {
+        for (slot.leftovers.items) |work| {
+            debug_trace.eventf("mailbox", "dropped", .{}, "child={s} work_id={s} reason={s}", .{ slot.child_id, work.id, reason });
+        }
     }
     freeLeftovers(alloc, slot);
 }
@@ -1940,7 +2034,9 @@ fn hostedTurnBegins(raw: *anyopaque) bool {
     owner.mutex.lockUncancelable(io_mod.getIo());
     defer owner.mutex.unlock(io_mod.getIo());
     if (slot.cancel.load(.seq_cst)) return false;
+    slot.begun_messages = slot.unstarted;
     slot.unstarted = 0;
+    slot.turn_begun = true;
     return true;
 }
 
@@ -2030,6 +2126,24 @@ test "resumed child turn preferences preserve explicit ultrafast disable" {
     });
     try std.testing.expect(enabled.ultrafast_mode);
     try std.testing.expect(!disabled.ultrafast_mode);
+}
+
+/// A work whose turn the child's worker refused to begin, as it refuses
+/// another agent's message while fx waits to restart for an upgrade: it ends
+/// failed, and its report names `err` and says its messages never ran.
+fn refusedStart(slot: *Slot, work_id: []u8, err: anyerror) OneOutcome {
+    const messages = blk: {
+        slot.owner.mutex.lockUncancelable(io_mod.getIo());
+        defer slot.owner.mutex.unlock(io_mod.getIo());
+        break :blk slot.begun_messages;
+    };
+    debug_trace.eventf("mailbox", "start_refused", .{}, "child={s} work_id={s} messages={d} error={s}", .{ slot.child_id, work_id, messages, @errorName(err) });
+    return .{
+        .work_id = work_id,
+        .outcome = .failed,
+        .failure = execution.failureDiagnosticValue(start_failed_code, @errorName(err)),
+        .unrun_messages = messages,
+    };
 }
 
 fn fallbackOutcome(alloc: Allocator, work_id: []const u8, outcome: child_state.Outcome) OneOutcome {

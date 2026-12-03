@@ -13,10 +13,11 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
-import { artifacts, binary, targetHelpers, testEnvironment } from "../lib/context";
+import { artifacts, binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { TLA_ROOT, runTlc } from "../lib/tlc";
 
 const { startDynamicFakeGateway, FAKE_GATEWAY_MODEL } = await targetHelpers();
+const { parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
 const TIMEOUT_MS = 60_000;
 const PYTHON = Bun.which("python3");
@@ -141,7 +142,9 @@ function hasOpenTurnRecovery(home: string): boolean {
   const logPath = join(store, ids[0]!, "log.jsonl");
   if (!existsSync(logPath)) return false;
   const text = readFileSync(logPath, "utf8");
-  const lines = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  // Read only after fx exited on its own (the driver throws first when it had
+  // to kill fx), so a torn last line is a bug.
+  const lines = parseEndedJsonlLines(text);
   let start = -1;
   for (const [at, line] of lines.entries()) {
     if (line.kind === "turn_started") start = at;

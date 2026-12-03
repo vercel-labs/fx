@@ -10,11 +10,12 @@ import { expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, binary, shellQuote, targetHelpers, testEnvironment } from "../lib/context";
+import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { inspectRuntime, requireAccepted, type Model, type RuntimeEvidence } from "./bridge";
 
 const { TmuxSession, startDynamicFakeGateway, fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, FAKE_GATEWAY_MODEL, tmuxAvailable } =
   await targetHelpers();
+const { endedJsonlLineTexts, firstCompleteJsonlLine, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 const TIMEOUT = 20_000;
 
 type Reply = (body: string) => Response | Promise<Response>;
@@ -67,8 +68,12 @@ function fixture(label: string) {
       if (!existsSync(sessionsRoot)) return [];
       return readdirSync(sessionsRoot).filter(id => !id.startsWith(".") && existsSync(join(sessionsRoot, id, "log.jsonl"))).sort();
     },
+    /// Session `id`'s records. Read only after `quit`: fx ended on its own, so a torn last line is a bug.
     log(id: string): any[] {
-      return readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+      return parseEndedJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
+    },
+    firstLine(id: string): any {
+      return firstCompleteJsonlLine(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
     },
     /// TLC's verdict on the run: `ids` (default every saved session) under
     /// `models`, against this run's sessions and wiring trace.
@@ -245,7 +250,7 @@ scenario("/fork while a subagent works asks about it, stops its work, and passes
   await app.session.sendText("Answer now.");
   await app.session.waitForText("STEERED", TIMEOUT);
   await app.session.waitForStableComposer(TIMEOUT);
-  const [source] = f.sessions().filter(id => f.log(id)[0].role === "root");
+  const [source] = f.sessions().filter(id => f.firstLine(id)?.role === "root");
   await fork(app, 0, false);
   await app.session.waitForText("stopped 1 running subagent task", TIMEOUT);
   await f.quit(app);
@@ -428,7 +433,8 @@ test.skipIf(!tmuxAvailable())("planted: a fork moved inside a turn is rejected",
 test.skipIf(!tmuxAvailable())("planted: a fork whose copied line differs from its source is rejected", async () => {
   const verdict = await plantedVerdict(["fork"], copy => {
     const path = join(copy.sessions, kept!.fork, "log.jsonl");
-    const lines = readFileSync(path, "utf8").trimEnd().split("\n");
+    // fx quit before this, so the kept fork's log is read strictly.
+    const lines: string[] = endedJsonlLineTexts(readFileSync(path, "utf8"));
     const at = lines.findIndex(line => line.includes("Fork prompt one."));
     assert(at > 0, "the kept fork copied the first prompt");
     lines[at] = resealed(lines[at]!, "Fork prompt one.", "Fork prompt ONE.");

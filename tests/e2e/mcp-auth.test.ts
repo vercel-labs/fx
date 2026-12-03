@@ -50,7 +50,7 @@ const inheritedKeychainDisable = process.env.FX_DISABLE_KEYCHAIN;
 
 type AuthFixture = ReturnType<typeof startAuthFixture>;
 
-let cleanupRoot: string | null = null;
+const cleanupRoots: string[] = [];
 let upstream: ReturnType<typeof startModernMcpHttpFixture> | null = null;
 let legacyStreamable:
   | ReturnType<typeof startLegacyStreamableHttpFixture>
@@ -179,14 +179,13 @@ afterEach(async () => {
   const activeUpstream = upstream;
   const activeLegacyStreamable = legacyStreamable;
   const activeTokenProxy = tokenProxy;
-  const activeCleanupRoot = cleanupRoot;
+  const activeCleanupRoots = cleanupRoots.splice(0);
   tui = null;
   gateway = null;
   auth = null;
   upstream = null;
   legacyStreamable = null;
   tokenProxy = null;
-  cleanupRoot = null;
 
   if (activeTui) await activeTui.kill();
   activeGateway?.stop();
@@ -194,8 +193,8 @@ afterEach(async () => {
   activeAuth?.stop();
   activeUpstream?.stop();
   activeLegacyStreamable?.stop();
-  if (activeCleanupRoot) {
-    rmSync(activeCleanupRoot, { recursive: true, force: true });
+  for (const dir of activeCleanupRoots) {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -627,8 +626,9 @@ function createRoot(
   clientId = "fx-mcp-auth-test",
   startupMs = 5_000,
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mcp-auth-")));
-  cleanupRoot = root;
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-auth-")));
+  cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const bin = join(root, "bin");
@@ -1167,6 +1167,27 @@ describe("MCP login", () => {
     expect(await statusOf(root)).toBe("not_started");
   }, 60_000);
 
+  test("a saved login whose server name, address or credential is a list of bytes is never read, and the store stays", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const path = seedV2Credential(root, auth);
+    expect(await statusOf(root)).toBe("saved_login");
+    const saved = readFileSync(path, "utf8");
+    const store = JSON.parse(saved);
+    // Each as an array of its bytes, which fx never writes.
+    for (const key of ["name", "url", "credential"]) {
+      const server = store.servers[0];
+      const damaged = JSON.stringify({ ...store, servers: [{ ...server, [key]: [...Buffer.from(server[key])] }] });
+      writeFileSync(path, damaged, { mode: 0o600 });
+      // fx reads no login there, and never writes over a store it can't read.
+      expect(await statusOf(root)).toBe("not_started");
+      expect(readFileSync(path, "utf8")).toBe(damaged);
+    }
+    writeFileSync(path, saved, { mode: 0o600 });
+    expect(await statusOf(root)).toBe("saved_login");
+  }, 60_000);
+
   // A revocation the server refused, or didn't answer before fx stopped
   // waiting, may have left the tokens working there. Before, fx forgot them
   // and never tried again; now it keeps them to revoke later.
@@ -1513,6 +1534,115 @@ describe("MCP login", () => {
     const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
     expect(login.code).toBe(1);
     expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+  }, 60_000);
+
+  test("fx mcp login shows the error code alone when its description is a tab", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"\\t"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+  }, 60_000);
+
+  test("fx mcp login shows the error code alone when its description is a CRLF", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"\\r\\n"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+  }, 60_000);
+
+  test("fx mcp login shows the error code alone when its description is a vertical tab", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"\\u000b"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+  }, 60_000);
+
+  test("fx mcp login shows the error code alone when its description is a dot", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"."}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+  }, 60_000);
+
+  test("fx mcp login drops a vertical tab before the final dot of the description", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"expired\\u000b."}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: expired).\n");
+    for (const raw of ["\u000b", "\u000c"]) expect(login.stderr).not.toContain(raw);
+  }, 60_000);
+
+  test("fx mcp login drops a form feed before the final dot of the description", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant","error_description":"expired\\u000c."}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: expired).\n");
+    for (const raw of ["\u000b", "\u000c"]) expect(login.stderr).not.toContain(raw);
+  }, 60_000);
+
+  // The 300-byte cut covers the words with their error code, `invalid_grant: ` being 15 of them, so 284 letters
+  // put the cut on the space after them.
+  test("fx mcp login cuts a token description at a space within its 300 bytes, counting the error code", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const kept = "a".repeat(284);
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: { error: "invalid_grant", error_description: `${kept} ${"more ".repeat(20)}` } } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe(`Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: ${kept}).\n`);
+    for (const raw of ["\u000b", "\u000c"]) expect(login.stderr).not.toContain(raw);
+  }, 60_000);
+
+  test("fx mcp login shows an error code with a leading space as its words, without the space", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":" invalid_grant"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
+    for (const raw of ["\u000b", "\u000c"]) expect(login.stderr).not.toContain(raw);
+  }, 60_000);
+
+  test("fx mcp login names no error code that is only spaces, and says the HTTP status when a description follows", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"   ","error_description":"expired"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (its token endpoint answered HTTP 400).\n");
+    expect(login.stderr).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
+  }, 60_000);
+
+  test("fx mcp login drops the spaces after an error code and joins its description with no space before the colon", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"invalid_grant  ","error_description":"expired"}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: expired).\n");
+    expect(login.stderr).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
+  }, 60_000);
+
+  test("fx mcp login names no error code that is only spaces with no description, and says the HTTP status", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { codeExchangeAnswer: { status: 400, body: '{"error":"   "}' } });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).toBe(1);
+    expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (its token endpoint answered HTTP 400).\n");
+    expect(login.stderr).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
   }, 60_000);
 
   // The description is the server's own text and is not checked for control bytes where it is read; the sign-in's
@@ -2805,11 +2935,18 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(0);
   }, 40_000);
 
-  test("fx mcp login names the sign-in page's error when its description is empty or blank", async () => {
+  test("fx mcp login names the sign-in page's error, and its description only when it has words", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
-    for (const description of ["", "  "]) {
+    for (const [description, shown] of [
+      ["", "access_denied"],
+      ["  ", "access_denied"],
+      ["\t", "access_denied"],
+      ["\x0b", "access_denied"],
+      [".", "access_denied"],
+      ["User denied access", "User denied access"],
+    ] as const) {
       const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
         cwd: root.workspace,
         env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
@@ -2831,7 +2968,45 @@ describe("MCP login", () => {
         if (done) break;
       }
       expect(await child.exited).toBe(1);
-      expect(await new Response(child.stderr).text()).toBe("Couldn't sign in to fixture: the sign-in page returned an error (access_denied).\n");
+      expect(await new Response(child.stderr).text()).toBe(`Couldn't sign in to fixture: the sign-in page returned an error (${shown}).\n`);
+      expect(auth.tokenExchanges).toBe(0);
+    }
+  }, 60_000);
+
+  test("fx mcp login names the sign-in page's error alone, or with its description cut at a space within 300 bytes", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth, true, "http", auth.url, false);
+    const kept = "a".repeat(299);
+    for (const [error, description, reason] of [
+      ["\x0b", undefined, "the sign-in page returned an error."],
+      ["\x0baccess_denied", undefined, "the sign-in page returned an error (access_denied)."],
+      ["access_denied", `${kept} more words`, `the sign-in page returned an error (${kept}).`],
+    ] as const) {
+      const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+        cwd: root.workspace,
+        env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const reader = child.stdout.getReader();
+      const { address } = await readLoginAddress(child, reader, root.trace);
+      const approved = await fetch(address, { redirect: "manual" });
+      const back = new URL(approved.headers.get("location")!);
+      back.searchParams.delete("code");
+      back.searchParams.set("error", error);
+      if (description !== undefined) back.searchParams.set("error_description", description);
+      child.stdin.write(`${back}\n`);
+      child.stdin.flush();
+      while (true) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+      expect(await child.exited).toBe(1);
+      const stderr = await new Response(child.stderr).text();
+      expect(stderr).toBe(`Couldn't sign in to fixture: ${reason}\n`);
+      for (const raw of ["\u000b", "\u000c"]) expect(stderr).not.toContain(raw);
       expect(auth.tokenExchanges).toBe(0);
     }
   }, 60_000);

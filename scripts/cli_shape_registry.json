@@ -177,6 +177,14 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_CLOSER_FINISH_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_CLOSER_FINISH_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT": {
       "job": "test",
       "stability": "internal"
@@ -262,6 +270,10 @@
       "stability": "internal"
     },
     "FX_TEST_MCP_CALL_FOLLOW_WAIT_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_MCP_CALL_ROOM_WAIT_MS": {
       "job": "test",
       "stability": "internal"
     },

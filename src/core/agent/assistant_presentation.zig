@@ -325,12 +325,24 @@ pub const MarkdownProcessor = struct {
         if (!preview.in_code_block) {
             const held_bytes = preview.line_buf.items.len;
             dropIncompleteUtf8(&preview.line_buf);
-            result.open_end_applied = preview.line_buf.items.len != held_bytes;
-            if (preview.line_buf.items.len > 0 and opensWithBlockMarkersOnly(preview.line_buf.items)) {
-                preview.line_buf.clearRetainingCapacity();
-                result.open_end_applied = true;
+            // Held pipe rows decide from the whole open line whether a
+            // delimiter row may still follow them, so they look before the cut.
+            const held_pipe_rows = preview.in_pipe_block;
+            if (held_pipe_rows) {
+                hideBlockMarkersOnlyLine(&preview, &result);
+                try completeOpenTableHeader(alloc, &preview, &result);
             }
-            try completeOpenTableHeader(alloc, &preview, &result);
+            // The open line shows only what later bytes cannot change, so no
+            // shown word changes its style or kind (FXC-2779). Table rows keep
+            // their own preview.
+            if (!opensTableRow(&preview)) {
+                preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
+                // What is left is decided, so it renders as committed text does.
+                preview.open_line_mode = .committed;
+            }
+            if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
+            hideBlockMarkersOnlyLine(&preview, &result);
+            if (!held_pipe_rows) try completeOpenTableHeader(alloc, &preview, &result);
         }
         var collector = EventCollector{ .alloc = alloc, .events = tail };
         const completions = collector.completions();
@@ -343,6 +355,18 @@ pub const MarkdownProcessor = struct {
     }
 
     /// The mode for a line: a finished line commits as it is, and the open line of the preview is open text.
+    /// True when a held pipe block takes `line` as one more row: a pipe line
+    /// that fits under the pipe buffer cap. Any other line ends the block first.
+    fn pipeBlockTakes(self: *const MarkdownProcessor, line: []const u8) bool {
+        return bp.isPipeLine(line) and self.pipe_buf.items.len + line.len + 1 <= ansi.max_pipe_buffer_bytes;
+    }
+
+    /// True when `line` goes on the footnote body being read, which the line
+    /// handler checks before any pipe line or other block.
+    fn continuesFootnote(self: *const MarkdownProcessor, line: []const u8) bool {
+        return self.active_footnote != null and bp.footnoteContinuationBody(line) != null;
+    }
+
     fn inlineMode(self: *const MarkdownProcessor, line_has_lf: bool) inline_render.Mode {
         return if (line_has_lf) .committed else self.open_line_mode;
     }
@@ -494,7 +518,7 @@ pub const MarkdownProcessor = struct {
 
         if (self.in_pipe_block) {
             self.active_definition = false;
-            if (bp.isPipeLine(line) and self.pipe_buf.items.len + line.len + 1 <= ansi.max_pipe_buffer_bytes) {
+            if (self.pipeBlockTakes(line)) {
                 try self.pipe_buf.appendSlice(alloc, line);
                 try self.pipe_buf.append(alloc, '\n');
                 self.pipe_last_line_has_lf = line_has_lf;
@@ -851,20 +875,41 @@ const max_utf8_sequence_bytes = 4;
 
 const block_marker_bytes = "-=*#>|`_+~";
 
-/// A line made only of block markers and spaces, or of one number and a dot or
-/// a parenthesis, shows nothing until it has text. Such a line would otherwise
-/// reach the block parser, which reads `** **` as a thematic break.
+/// A line made only of block markers and spaces shows nothing until it has
+/// text, since the text after the markers decides what block they open, or
+/// whether they open one at all. Such a line would otherwise reach the block
+/// parser, which reads `** **` as a thematic break.
 fn opensWithBlockMarkersOnly(text: []const u8) bool {
-    const trimmed = std.mem.trim(u8, text, " \t");
-    const digits = digitPrefixLength(trimmed);
-    if (digits > 0 and digits < trimmed.len and (trimmed[digits] == '.' or trimmed[digits] == ')')) {
-        return std.mem.trim(u8, trimmed[digits + 1 ..], " \t").len == 0;
-    }
-    for (trimmed) |byte| {
-        if (byte == ' ' or byte == '\t') continue;
-        if (std.mem.findScalar(u8, block_marker_bytes, byte) == null) return false;
+    var rest = std.mem.trim(u8, text, " \t");
+    while (rest.len > 0) {
+        const marker_len = leadingBlockMarkerLength(rest);
+        if (marker_len == 0) return false;
+        rest = std.mem.trimStart(u8, rest[marker_len..], " \t");
     }
     return true;
+}
+
+/// Length of the block marker that starts `text`, or 0: one byte of
+/// `block_marker_bytes`, a list number with its `.` or `)`, a literal bullet,
+/// a footnote label with its `:`, or a definition's `:` (block_parse.zig).
+fn leadingBlockMarkerLength(text: []const u8) usize {
+    if (std.mem.findScalar(u8, block_marker_bytes, text[0]) != null or text[0] == ':') return 1;
+    if (std.mem.startsWith(u8, text, bp.literal_bullet)) return bp.literal_bullet.len;
+    const digits = digitPrefixLength(text);
+    if (digits > 0 and digits < text.len and (text[digits] == '.' or text[digits] == ')')) {
+        if (digits + 1 == text.len or text[digits + 1] == ' ' or text[digits + 1] == '\t') return digits + 1;
+    }
+    if (std.mem.startsWith(u8, text, "[^")) {
+        const close = std.mem.findScalarPos(u8, text, 2, ']') orelse return 0;
+        if (close > 2 and close + 1 < text.len and text[close + 1] == ':') return close + 2;
+    }
+    return 0;
+}
+
+fn hideBlockMarkersOnlyLine(preview: *MarkdownProcessor, result: *ProvisionalResult) void {
+    if (preview.line_buf.items.len == 0 or !opensWithBlockMarkersOnly(preview.line_buf.items)) return;
+    preview.line_buf.clearRetainingCapacity();
+    result.open_end_applied = true;
 }
 
 fn digitPrefixLength(text: []const u8) usize {
@@ -1011,6 +1056,22 @@ fn wouldFormTable(alloc: Allocator, preview: *const MarkdownProcessor, columns: 
 
 fn isSingleHeaderLine(pipe_buf: []const u8) bool {
     return pipe_buf.len > 0 and std.mem.findScalar(u8, pipe_buf, '\n') == pipe_buf.len - 1;
+}
+
+/// True when the open line is a table row, which keeps the table preview. It
+/// follows the order of `handleModelLine`. With no held pipe rows, a row that
+/// starts with a pipe may be a header, unless the footnote body being read
+/// takes it first. With held rows, it joins a table only when the block takes
+/// it (it fits under the pipe buffer cap) and the rows already form a table,
+/// or they are one header row and the open line can still be its delimiter
+/// row. Any other line ends as prose, as the commit renders it, so the
+/// open-line rules decide it, even when it holds a `|` (`finalizePipeBlock`).
+fn opensTableRow(p: *const MarkdownProcessor) bool {
+    const line = p.line_buf.items;
+    if (!p.in_pipe_block) return startsWithPipe(line) and !p.continuesFootnote(line);
+    if (!p.pipeBlockTakes(line)) return false;
+    if (bp.isValidTable(p.pipe_buf.items)) return true;
+    return isSingleHeaderLine(p.pipe_buf.items) and hasOnlyDelimiterBytes(line);
 }
 
 /// Only a row that starts with a pipe may be a guessed table header. A list
@@ -4847,7 +4908,7 @@ fn checkPreview(alloc: Allocator, processor: *const MarkdownProcessor, check: Pr
     }
     const shown = try plainOf(alloc, tail.items, true);
     defer alloc.free(shown);
-    tally.words_checked += try expectHeldWordsShown(processor, shown);
+    tally.words_checked += try expectHeldWordsShown(alloc, processor, shown);
 }
 
 /// Everything the processor holds, so a preview that changes any of it fails.
@@ -4927,10 +4988,15 @@ fn expectNoRawMarks(plain: []const u8) !void {
 
 /// Counts the held words and checks each is in the preview. A line that
 /// rule 4 hides, such as "1.", holds a digit but shows nothing.
-fn expectHeldWordsShown(p: *const MarkdownProcessor, plain: []const u8) !usize {
+fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []const u8) !usize {
     var checked: usize = 0;
-    const open_line_hidden = p.line_buf.items.len > 0 and opensWithBlockMarkersOnly(p.line_buf.items);
-    const parts = [_][]const u8{ p.pending_top_level_line.items, if (open_line_hidden) "" else p.line_buf.items, p.pipe_buf.items, p.code_buf.items };
+    // Only the decided words of the open line show; the rest waits for later bytes.
+    const decided = if (p.in_code_block or opensTableRow(p))
+        p.line_buf.items
+    else
+        p.line_buf.items[0..try inline_render.decidedOpenLength(alloc, withoutIncompleteUtf8(p.line_buf.items))];
+    const open_line_hidden = decided.len > 0 and opensWithBlockMarkersOnly(decided);
+    const parts = [_][]const u8{ p.pending_top_level_line.items, if (open_line_hidden) "" else decided, p.pipe_buf.items, p.code_buf.items };
     for (parts) |held| {
         var i: usize = 0;
         while (i < held.len) {
@@ -4998,6 +5064,241 @@ test "provisional text shows every received word" {
         var events = try runPreviewDocument(alloc, doc.source, .word, .words, &tally);
         deinitEvents(alloc, &events);
     }
+}
+
+/// Replies whose open line is prose, a list item, a heading, or a quote: the
+/// open-line rules decide everything a reader sees of them while they stream.
+const open_line_documents = [_]PreviewDoc{
+    .{ .name = "bullets", .source = "Here is the plan:\n\n- First item with a few words\n- Second item that is long enough to wrap onto a second row\n* Star bullet item\n+ Plus bullet item\n\nDone with bullets.\n" },
+    .{ .name = "ordered", .source = "Steps:\n\n1. Build the binary\n2. Run the tests\n10. Ship it with a longer line of text\n" },
+    .{ .name = "nested", .source = "- Outer one\n  - Inner one\n  - Inner two with `code` inside\n    1. Deep ordered\n- Outer two\n" },
+    .{ .name = "inline-code", .source = "Run `zig build test` and then `bun test tui-resize.test.ts` to check it.\n\nThe value `x` is set, and ``a `tick` inside`` works too.\n" },
+    .{ .name = "emphasis", .source = "This is **bold text** and *italic text* and ***both*** here.\n\nA __strong__ word and _em_ word, and a snake_case_name stays plain.\n" },
+    .{ .name = "links", .source = "See [the docs](https://fx.sh/docs) and https://example.com/page for more.\n" },
+    .{ .name = "lookalike", .source = "It was -5 degrees outside.\n* note this is a star line\n2024. was a year.\na - b - c is a dash list in prose\nPrice is $5 * 3 = $15.\n" },
+    .{ .name = "cjk", .source = "日本語のテキストです。**太字**と`コード`があります。\n\n- 項目一 rocket\n- 項目二 thumbs\n" },
+    .{ .name = "headings-quote", .source = "# Title here\n\n## Section two\n\n> quoted **line** with `code`\n" },
+    .{ .name = "tasks", .source = "- [ ] open task\n- [x] done task\n" },
+    .{ .name = "after-pipe-prose", .source = "Use `a | b` for OR.\nThis is **bold text** here.\n10. Ship it now\n" },
+    .{ .name = "footnote-pipe-body", .source = "A claim[^1] here.\n\n[^1]: first line\n  | note **bold** here\n" },
+    .{ .name = "consecutive-pipe-prose", .source = "Use `a | b` for OR.\nUse `c | d` and **bold text** here.\nThen `e | f` with *em* and 10. more\n" },
+    .{ .name = "quote-ordered", .source = "> 1. first item here\n> 2. second item\n" },
+    .{ .name = "literal-bullet", .source = "• first item here\n• second item\n" },
+    .{ .name = "footnote-definition", .source = "A claim[^1] here.\n\n[^1]: the body of the note\n" },
+    .{ .name = "definition-list", .source = "Term\n: the body here\n" },
+    .{ .name = "link-title", .source = "See [docs](https://fx.sh \"a) b\") now and [x](<https://fx.sh/a b>) too.\n" },
+    .{ .name = "footnote-reference", .source = "See [^a **b] text here.\n" },
+    .{ .name = "escaped-bracket", .source = "a \\[see https://fx.sh ](bad) end\n" },
+    .{ .name = "joined-graphemes", .source = "A \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} family, \u{1F44D}\u{1F3FD} ok, and \u{304B}\u{3099}\u{304D} kana.\n" },
+};
+
+/// One cell of shown text: a byte and the style it shows in.
+const StyledByte = struct { byte: u8, style: u64 };
+
+/// The bytes of `display` with ANSI removed, each with the SGR and link state it shows in.
+fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
+    var out: std.ArrayList(StyledByte) = .empty;
+    errdefer out.deinit(alloc);
+    var style: u64 = 0;
+    var i: usize = 0;
+    while (i < display.len) {
+        if (display[i] != 0x1b) {
+            try out.append(alloc, .{ .byte = display[i], .style = style });
+            i += 1;
+            continue;
+        }
+        if (i + 1 < display.len and display[i + 1] == ']') {
+            const end = std.mem.findAnyPos(u8, display, i + 2, "\x07\x1b") orelse display.len;
+            const osc = display[i + 2 .. end];
+            if (std.mem.startsWith(u8, osc, "8;")) {
+                const uri_start = (std.mem.findScalarPos(u8, osc, 2, ';') orelse osc.len - 1) + 1;
+                style = if (uri_start < osc.len) style | (1 << 63) else style & ~@as(u64, 1 << 63);
+            }
+            i = if (end < display.len and display[end] == 0x1b) end + 2 else end + 1;
+            continue;
+        }
+        if (i + 1 < display.len and display[i + 1] == '[') {
+            var end = i + 2;
+            while (end < display.len and (display[end] < 0x40 or display[end] > 0x7e)) end += 1;
+            if (end < display.len and display[end] == 'm') {
+                var hash = std.hash.Wyhash.init(style);
+                hash.update(display[i + 2 .. end]);
+                style = if (end == i + 2 or std.mem.eql(u8, display[i + 2 .. end], "0")) 0 else (hash.final() & ~@as(u64, 1 << 63)) | (style & (1 << 63));
+            }
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Checks that what a reader sees after a push, the committed text and then the
+/// tail, is a prefix of the final reply cell for cell, with the same style.
+/// SGR state is compared as the sequence of codes that led to it, so two
+/// renders that reach one style by different codes count as different.
+fn expectShownIsFinalPrefix(alloc: Allocator, shown_display: []const u8, final_display: []const u8) !void {
+    const shown = try styledBytes(alloc, shown_display);
+    defer alloc.free(shown);
+    const final = try styledBytes(alloc, final_display);
+    defer alloc.free(final);
+    // A tail line ends where the final line goes on, so trailing blanks are not shown cells.
+    var len = shown.len;
+    while (len > 0 and (shown[len - 1].byte == ' ' or shown[len - 1].byte == '\n')) len -= 1;
+    if (len > final.len) return error.ShownCellChanged;
+    for (shown[0..len], final[0..len]) |s, f| {
+        if (s.byte != f.byte) return error.ShownCellChanged;
+        if (s.byte != ' ' and s.byte != '\n' and s.style != f.style) return error.ShownStyleChanged;
+    }
+}
+
+test "a streamed open line never shows a cell that changes later" {
+    const alloc = std.testing.allocator;
+    var tally = PreviewTally{};
+    for (open_line_documents) |doc| {
+        var whole = try runPreviewDocument(alloc, doc.source, .whole, .none, &tally);
+        defer deinitEvents(alloc, &whole);
+        const final_display = try displayOf(alloc, whole.items);
+        defer alloc.free(final_display);
+        for ([_]Chunking{ .byte1, .byte3 }) |chunking| {
+            link_id_counter = 1;
+            var processor = MarkdownProcessor{};
+            defer processor.deinit(alloc);
+            var committed: std.ArrayList(Event) = .empty;
+            defer deinitEvents(alloc, &committed);
+            var pos: usize = 0;
+            while (pos < doc.source.len) {
+                const end = nextChunkEnd(doc.source, pos, chunking);
+                try commitCollect(alloc, &processor, doc.source[pos..end], &committed);
+                pos = end;
+                var shown: std.ArrayList(u8) = .empty;
+                defer shown.deinit(alloc);
+                for (committed.items) |event| try appendEventDisplay(alloc, event, &shown);
+                try renderPreviewDisplay(alloc, &processor, &shown);
+                expectShownIsFinalPrefix(alloc, shown.items, final_display) catch |err| {
+                    std.debug.print("doc {s} split {s} at byte {d}: shown {f}\n", .{ doc.name, @tagName(chunking), pos, std.zig.fmtString(shown.items) });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
+/// An open line and the source prefix whose committed render the tail shows.
+const DecidedCase = struct { open: []const u8, shows: []const u8 };
+
+const decided_cases = [_]DecidedCase{
+    .{ .open = "word", .shows = "" },
+    .{ .open = "two words", .shows = "two" },
+    .{ .open = "Run `zig build", .shows = "Run" },
+    .{ .open = "Run `zig build` and", .shows = "Run `zig build`" },
+    .{ .open = "a ``x ` y", .shows = "a" },
+    .{ .open = "This is **bold te", .shows = "This is" },
+    .{ .open = "This is **bold text*", .shows = "This is" },
+    .{ .open = "This is **bold text** and", .shows = "This is **bold text**" },
+    .{ .open = "and ***both***", .shows = "and" },
+    .{ .open = "and ***both*** here", .shows = "and ***both***" },
+    .{ .open = "an *open italic", .shows = "an" },
+    .{ .open = "x snake_case_name y", .shows = "x snake_case_name" },
+    .{ .open = "See [the docs", .shows = "See" },
+    .{ .open = "See [the docs]", .shows = "See" },
+    .{ .open = "See [the docs](https://fx.sh/do", .shows = "See" },
+    .{ .open = "See [the docs](https://fx.sh/docs) and", .shows = "See [the docs](https://fx.sh/docs)" },
+    .{ .open = "go <https://exa", .shows = "go" },
+    .{ .open = "a b\\", .shows = "a" },
+    .{ .open = "- First ite", .shows = "- First" },
+    .{ .open = "- ", .shows = "" },
+    .{ .open = "1", .shows = "" },
+    .{ .open = "10", .shows = "" },
+    .{ .open = "10.", .shows = "" },
+    .{ .open = "10. Ship it", .shows = "10. Ship" },
+    .{ .open = "2024", .shows = "" },
+    .{ .open = "* note th", .shows = "* note" },
+    .{ .open = "-5 degr", .shows = "-5" },
+    .{ .open = "# Tit", .shows = "" },
+    .{ .open = "# Title he", .shows = "# Title" },
+    .{ .open = "- [ ] do", .shows = "- [ ]" },
+    .{ .open = "日本語です", .shows = "日本語で" },
+    .{ .open = "日本語です`コー", .shows = "日本語です" },
+    .{ .open = "Use `a | b` for OR.\nThis is **bo", .shows = "Use `a | b` for OR.\nThis is" },
+    .{ .open = "Use `a | b` for OR.\n1", .shows = "Use `a | b` for OR.\n" },
+    .{ .open = "Use `a | b` for OR.\nUse `c | d` and **bo", .shows = "Use `a | b` for OR.\nUse `c | d` and" },
+    .{ .open = "| A | B |\nUse `c | d` and **bo", .shows = "| A | B |\nUse `c | d` and" },
+    .{ .open = "| A | B |\n| 1 **bo", .shows = "| A | B |\n| 1" },
+    .{ .open = "| A | B |\n| x |\nUse `c | d` and **bo", .shows = "| A | B |\n| x |\nUse `c | d` and" },
+    .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is **bo", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is" },
+    .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\n1", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\n" },
+    .{ .open = "> 1. ", .shows = "" },
+    .{ .open = "\u{2022} ", .shows = "" },
+    .{ .open = "[^1]: ", .shows = "" },
+    .{ .open = "Term\n: ", .shows = "Term" },
+    .{ .open = "See [docs](https://fx.sh \"a) ", .shows = "See" },
+    .{ .open = "See [docs](<https://fx.sh/a) ", .shows = "See" },
+    .{ .open = "See [docs](https://fx.sh \"a\") and", .shows = "See [docs](https://fx.sh \"a\")" },
+    .{ .open = "a \\[see https://fx.sh ", .shows = "a" },
+    .{ .open = "a \\[see](x) then", .shows = "a \\[see](x)" },
+    .{ .open = "[see https://fx.sh more](x y z) and", .shows = "[see https://fx.sh more](x y z)" },
+    .{ .open = "[see https://fx.sh more](x y z", .shows = "" },
+    .{ .open = "A \u{1F468}\u{200D}", .shows = "A" },
+    .{ .open = "A \u{1F468}\u{200D}\u{1F469}", .shows = "A" },
+    .{ .open = "A \u{304B}\u{3099}", .shows = "A" },
+    .{ .open = "A \u{304B}\u{3099}\u{304D}", .shows = "A \u{304B}\u{3099}" },
+};
+
+test "an open line shows only the words whose final form is known" {
+    for (decided_cases) |case| {
+        expectPreviewShows(std.testing.allocator, case) catch |err| {
+            std.debug.print("open line {f}\n", .{std.zig.fmtString(case.open)});
+            return err;
+        };
+    }
+}
+
+/// Checks that the tail of `case.open` shows what committing `case.shows` shows.
+fn expectPreviewShows(alloc: Allocator, case: DecidedCase) !void {
+    link_id_counter = 1;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var pushed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &pushed);
+    try commitCollect(alloc, &processor, case.open, &pushed);
+    var preview: std.ArrayList(u8) = .empty;
+    defer preview.deinit(alloc);
+    try renderPreviewDisplay(alloc, &processor, &preview);
+
+    link_id_counter = 1;
+    var reference = MarkdownProcessor{};
+    defer reference.deinit(alloc);
+    var expected_events: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &expected_events);
+    try commitCollect(alloc, &reference, case.shows, &expected_events);
+    try commitCollect(alloc, &reference, null, &expected_events);
+    const expected = try displayOf(alloc, expected_events.items);
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), std.mem.trimEnd(u8, preview.items, "\n"));
+}
+
+test "a pipe line that the held table cannot take shows only its decided words" {
+    const alloc = std.testing.allocator;
+    const open_line = "Use `c | d` and **bo";
+    const decided_line = "Use `c | d` and";
+    var table: std.ArrayList(u8) = .empty;
+    defer table.deinit(alloc);
+    try table.appendSlice(alloc, "| A | B |\n| --- | --- |\n");
+    // Leave less room than even the decided line needs, so the commit ends
+    // the table before that line, as it does for the whole open line.
+    const held_bytes = ansi.max_pipe_buffer_bytes - decided_line.len;
+    while (table.items.len + 32 < held_bytes) try table.appendSlice(alloc, "| x | y |\n");
+    try table.appendSlice(alloc, "| ");
+    try table.appendNTimes(alloc, 'p', held_bytes - table.items.len - 3);
+    try table.appendSlice(alloc, " |\n");
+    try std.testing.expectEqual(held_bytes, table.items.len);
+
+    const open = try std.mem.concat(alloc, u8, &.{ table.items, open_line });
+    defer alloc.free(open);
+    const shows = try std.mem.concat(alloc, u8, &.{ table.items, decided_line });
+    defer alloc.free(shows);
+    try expectPreviewShows(alloc, .{ .open = open, .shows = shows });
 }
 
 /// Counts what the cut-point check compared and skipped.
@@ -5300,67 +5601,71 @@ const OpenCase = struct {
     source: []const u8,
 };
 
+// What an open line shows while the stream still sends it: only the whole
+// words before the first mark that has no partner yet (FXC-2779). An opening
+// `**`, backtick, `[`, or `~~` waits for its partner or for the end of the
+// line, so it never shows first as one style and then as another.
 const open_cases = [_]OpenCase{
-    .{ .input = "Text with **bold", .visible = "Text with bold", .styled = ansi.bold_open ++ "bold", .source = "remend bold L6" },
-    .{ .input = "**incomplete", .visible = "incomplete", .styled = ansi.bold_open ++ "incomplete", .source = "remend bold L7" },
-    .{ .input = "Text with **bold text**", .visible = "Text with bold text", .styled = ansi.bold_open ++ "bold text", .source = "remend bold L12" },
-    .{ .input = "**bold1** and **bold2**", .visible = "bold1 and bold2", .styled = ansi.bold_open ++ "bold1", .source = "remend bold L17" },
-    .{ .input = "**first** and **second", .visible = "first and second", .styled = ansi.bold_open ++ "second", .source = "remend bold L21" },
-    .{ .input = "Here is some **bold tex", .visible = "Here is some bold tex", .styled = ansi.bold_open ++ "bold tex", .source = "remend bold L25" },
-    .{ .input = "**xxx*", .visible = "xxx", .styled = ansi.italic_open ++ "xxx", .source = "remend bold L31: the single closer is italic" },
-    .{ .input = "**bold text*", .visible = "bold text", .styled = ansi.italic_open ++ "bold text", .source = "remend bold L32" },
-    .{ .input = "Text with **bold*", .visible = "Text with bold", .styled = ansi.italic_open ++ "bold", .source = "remend bold L33" },
-    .{ .input = "This is **bold text*", .visible = "This is bold text", .styled = ansi.italic_open ++ "bold text", .source = "remend bold L34" },
-    .{ .input = "Text with `code", .visible = "Text with code", .code = "code", .source = "remend inline-code L6" },
-    .{ .input = "`incomplete", .visible = "incomplete", .code = "incomplete", .source = "remend inline-code L7" },
-    .{ .input = "Text with `inline code`", .visible = "Text with inline code", .code = "inline code", .source = "remend inline-code L12" },
-    .{ .input = "`code1` and `code2`", .visible = "code1 and code2", .code = "code2", .source = "remend inline-code L17" },
-    .{ .input = "```code```", .visible = "", .source = "remend inline-code L42: a fence line is structure" },
-    .{ .input = "Text with __italic", .visible = "Text with italic", .styled = ansi.bold_open ++ "italic", .source = "remend italic L6: a double underscore is strong" },
-    .{ .input = "__incomplete", .visible = "incomplete", .styled = ansi.bold_open ++ "incomplete", .source = "remend italic L7" },
-    .{ .input = "__first__ and __second", .visible = "first and second", .styled = ansi.bold_open ++ "second", .source = "remend italic L16" },
-    .{ .input = "__xxx_", .visible = "xxx", .styled = ansi.italic_open ++ "xxx", .source = "remend italic L22" },
-    .{ .input = "__bold text_", .visible = "bold text", .styled = ansi.italic_open ++ "bold text", .source = "remend italic L23" },
-    .{ .input = "Text with *italic", .visible = "Text with italic", .styled = ansi.italic_open ++ "italic", .source = "remend italic L31" },
-    .{ .input = "*incomplete", .visible = "incomplete", .styled = ansi.italic_open ++ "incomplete", .source = "remend italic L32" },
-    .{ .input = "~~strikethrough~~", .visible = "strikethrough", .styled = ansi.strike_open ++ "strikethrough", .source = "remend single-tilde L18" },
-    .{ .input = "~hello", .visible = "~hello", .source = "remend single-tilde L22: one tilde is text" },
-    .{ .input = "hello ~ world", .visible = "hello ~ world", .source = "remend single-tilde L27" },
-    .{ .input = "Text with ~~strike", .visible = "Text with strike", .styled = ansi.strike_open ++ "strike", .source = "remend strikethrough L6" },
-    .{ .input = "~~incomplete", .visible = "incomplete", .styled = ansi.strike_open ++ "incomplete", .source = "remend strikethrough L7" },
-    .{ .input = "~~first~~ and ~~second", .visible = "first and second", .styled = ansi.strike_open ++ "second", .source = "remend strikethrough L21" },
-    .{ .input = "~~xxx~", .visible = "xxx", .styled = ansi.strike_open ++ "xxx", .source = "remend strikethrough L27" },
-    .{ .input = "~~strike text~", .visible = "strike text", .styled = ansi.strike_open ++ "strike text", .source = "remend strikethrough L28" },
-    .{ .input = "***first*** and ***second", .visible = "first and second", .styled = ansi.bold_open ++ "first", .source = "remend bold-italic L23" },
-    .{ .input = "***incomplete", .visible = "incomplete", .styled = ansi.bold_open ++ "incomplete", .source = "remend bold-italic L9" },
-    .{ .input = "*italic* **bold** ***both", .visible = "italic bold both", .styled = ansi.bold_open ++ "both", .source = "remend bold-italic L29" },
-    .{ .input = "Check out [this lin", .visible = "Check out this lin", .source = "remend links L45: link text only" },
-    .{ .input = "Text [partial", .visible = "Text partial", .source = "remend links L9: link text only" },
-    .{ .input = "[link with [brackets] inside](https://example.com)", .visible = "[link with [brackets] inside](https://example.com)", .source = "remend links L41: complete, unchanged" },
-    .{ .input = "[link1](url1) and [link2](url2)", .visible = "link1 and link2", .source = "remend links L21: complete links" },
-    .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar", .visible = "w", .source = "the destination stays open until its parenthesis closes" },
-    .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar))", .visible = "w", .source = "complete link is unchanged" },
-    .{ .input = "snake_case_name", .visible = "snake_case_name", .source = "remend emphasis-delimiters: intraword underscore" },
-    .{ .input = "* Single item", .visible = "• Single item", .source = "remend lists L12" },
-    .{ .input = "* Item with *italic* text", .visible = "• Item with italic text", .styled = ansi.italic_open ++ "italic", .source = "remend lists L22" },
+    .{ .input = "Text with **bold", .visible = "Text with", .source = "an unclosed bold waits" },
+    .{ .input = "**incomplete", .visible = "", .source = "an unclosed bold waits" },
+    .{ .input = "Text with **bold text**", .visible = "Text with", .source = "the last word waits, and the bold pair it closes waits with it" },
+    .{ .input = "**bold1** and **bold2**", .visible = "bold1 and", .styled = ansi.bold_open ++ "bold1", .source = "a closed bold shows bold" },
+    .{ .input = "**first** and **second", .visible = "first and", .styled = ansi.bold_open ++ "first", .source = "a closed bold shows bold" },
+    .{ .input = "Here is some **bold tex", .visible = "Here is some", .source = "an unclosed bold waits" },
+    .{ .input = "**xxx*", .visible = "", .source = "a half-closed bold waits: the next star may close it" },
+    .{ .input = "**bold text*", .visible = "", .source = "a half-closed bold waits" },
+    .{ .input = "Text with **bold*", .visible = "Text with", .source = "a half-closed bold waits" },
+    .{ .input = "This is **bold text*", .visible = "This is", .source = "a half-closed bold waits" },
+    .{ .input = "Text with `code", .visible = "Text with", .source = "an unclosed code span waits" },
+    .{ .input = "`incomplete", .visible = "", .source = "an unclosed code span waits" },
+    .{ .input = "Text with `inline code`", .visible = "Text with", .source = "the last word waits, and the code span it ends waits with it" },
+    .{ .input = "`code1` and `code2`", .visible = "code1 and", .code = "code1", .source = "a closed code span shows as code" },
+    .{ .input = "```code```", .visible = "", .source = "a fence line is structure" },
+    .{ .input = "Text with __italic", .visible = "Text with", .source = "an unclosed strong waits" },
+    .{ .input = "__incomplete", .visible = "", .source = "an unclosed strong waits" },
+    .{ .input = "__first__ and __second", .visible = "first and", .styled = ansi.bold_open ++ "first", .source = "a closed strong shows bold" },
+    .{ .input = "__xxx_", .visible = "", .source = "a half-closed strong waits" },
+    .{ .input = "__bold text_", .visible = "", .source = "a half-closed strong waits" },
+    .{ .input = "Text with *italic", .visible = "Text with", .source = "an unclosed italic waits" },
+    .{ .input = "*incomplete", .visible = "", .source = "an unclosed italic waits" },
+    .{ .input = "~~strikethrough~~", .visible = "", .source = "the only word is the last word, which waits" },
+    .{ .input = "~hello", .visible = "", .source = "the only word is the last word, which waits" },
+    .{ .input = "hello ~ world", .visible = "hello ~", .source = "one tilde is text" },
+    .{ .input = "Text with ~~strike", .visible = "Text with", .source = "an unclosed strike waits" },
+    .{ .input = "~~incomplete", .visible = "", .source = "an unclosed strike waits" },
+    .{ .input = "~~first~~ and ~~second", .visible = "first and", .styled = ansi.strike_open ++ "first", .source = "a closed strike shows struck" },
+    .{ .input = "~~xxx~", .visible = "", .source = "a half-closed strike waits" },
+    .{ .input = "~~strike text~", .visible = "", .source = "a half-closed strike waits" },
+    .{ .input = "***first*** and ***second", .visible = "first and", .styled = ansi.bold_open ++ "first", .source = "a closed bold italic shows" },
+    .{ .input = "***incomplete", .visible = "", .source = "an unclosed bold italic waits" },
+    .{ .input = "*italic* **bold** ***both", .visible = "italic bold", .styled = ansi.bold_open ++ "bold", .source = "closed spans show, the open one waits" },
+    .{ .input = "Check out [this lin", .visible = "Check out", .source = "an unfinished link waits" },
+    .{ .input = "Text [partial", .visible = "Text", .source = "an unfinished link waits" },
+    .{ .input = "[link with [brackets] inside](https://example.com)", .visible = "[link with [brackets]", .source = "a bracket that a blank follows is text" },
+    .{ .input = "[link1](url1) and [link2](url2)", .visible = "link1 and", .source = "a complete link shows" },
+    .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar", .visible = "", .source = "the destination stays open until its parenthesis closes" },
+    .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar))", .visible = "", .source = "the only word is the last word, which waits" },
+    .{ .input = "snake_case_name", .visible = "", .source = "the only word is the last word, which waits" },
+    .{ .input = "* Single item", .visible = "\u{2022} Single", .source = "a bullet shows once its first word is whole" },
+    .{ .input = "* Item with *italic* text", .visible = "\u{2022} Item with italic", .styled = ansi.italic_open ++ "italic", .source = "a closed italic in a list item shows" },
     .{ .input = "-", .visible = "", .source = "block markers only show nothing" },
     .{ .input = "1.", .visible = "", .source = "a number and a dot show nothing" },
     .{ .input = "|", .visible = "", .source = "block markers only show nothing" },
     .{ .input = "``````", .visible = "", .source = "backticks only show nothing" },
-    .{ .input = "hello~", .visible = "hello", .source = "a lone end mark is hidden" },
-    .{ .input = "trailing mark *", .visible = "trailing mark ", .source = "a lone end mark is hidden" },
-    .{ .input = "Price is 5 _", .visible = "Price is 5 ", .source = "a lone end mark is hidden" },
-    .{ .input = "Text with **", .visible = "Text with ", .source = "an open mark with no content is hidden" },
+    .{ .input = "hello~", .visible = "", .source = "the only word is the last word, which waits" },
+    .{ .input = "trailing mark *", .visible = "trailing mark", .source = "a lone end mark waits" },
+    .{ .input = "Price is 5 _", .visible = "Price is 5", .source = "a lone end mark waits" },
+    .{ .input = "Text with **", .visible = "Text with", .source = "an open mark with no content waits" },
     .{ .input = "```sh", .visible = "", .source = "a fence line is structure" },
-    .{ .input = "`a``", .visible = "a``", .code = "a``", .source = "fuzz: a closer must not merge with a backtick in the content" },
-    .{ .input = "**bold\t", .visible = "bold\t", .styled = ansi.bold_open ++ "bold", .source = "fuzz: a closer must follow a non-space byte" },
-    .{ .input = "a](`b) c", .visible = "a](b) c", .code = "b) c", .source = "fuzz: a backtick inside a destination is an unpartnered run" },
-    .{ .input = "e_case *snake_case *a* _", .visible = "e_case snake_case a ", .styled = ansi.italic_open ++ "a", .source = "fuzz: two closers of one mark must not join" },
-    .{ .input = "*one *two*", .visible = "one two", .styled = ansi.italic_open ++ "two", .source = "fuzz: adjacent single-star closers" },
-    .{ .input = "_one _two_", .visible = "one two", .styled = ansi.italic_open ++ "two", .source = "fuzz: adjacent single-underscore closers" },
-    .{ .input = "~~one ~~two~~", .visible = "one two", .styled = ansi.strike_open ++ "two", .source = "fuzz: adjacent double-tilde closers" },
-    .{ .input = "word** end", .visible = "word** end", .source = "fuzz: a closer with no opener stays literal, as in committed text" },
-    .{ .input = "**bold \\", .visible = "bold ", .styled = ansi.bold_open ++ "bold", .source = "fuzz: a lone trailing backslash shows nothing" },
+    .{ .input = "`a``", .visible = "", .source = "fuzz: an unpartnered run waits" },
+    .{ .input = "**bold\t", .visible = "", .source = "fuzz: an unclosed bold waits even after a tab" },
+    .{ .input = "a](`b) c", .visible = "", .source = "fuzz: an unpartnered backtick holds the word it starts in" },
+    .{ .input = "e_case *snake_case *a* _", .visible = "e_case", .source = "fuzz: an opener left over after matching waits" },
+    .{ .input = "*one *two*", .visible = "", .source = "fuzz: an opener left over after matching waits" },
+    .{ .input = "_one _two_", .visible = "", .source = "fuzz: an opener left over after matching waits" },
+    .{ .input = "~~one ~~two~~", .visible = "", .source = "fuzz: an opener left over after matching waits" },
+    .{ .input = "word** end", .visible = "word**", .source = "fuzz: a closer with no opener stays literal, as in committed text" },
+    .{ .input = "**bold \\", .visible = "", .source = "fuzz: a lone trailing backslash waits" },
 };
 
 fn expectPreviewHas(bytes: []const u8, needle: []const u8) !void {
@@ -5474,7 +5779,9 @@ test "an open marker line that gains text previews as text, not as a rule" {
     }
     const shown = try displayOf(alloc, tail.items);
     defer alloc.free(shown);
-    try std.testing.expect(std.mem.find(u8, shown, "w5") != null);
+    // "****w5" opens emphasis with no partner yet, so it waits (FXC-2779).
+    try std.testing.expect(std.mem.find(u8, shown, "w5") == null);
+    try std.testing.expectEqualStrings("w1\n", shown);
 }
 
 test "open table row shows its open marks as styled text" {

@@ -76,7 +76,7 @@ const allowlist: AllowRule[] = [
   rule("src/core/auth/chatgpt_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Codex CLI login output"),
   rule("src/core/auth/grok_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Grok CLI login output"),
   rule("src/core/auth/google_oauth.zig", "writeStdout", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Google CLI login output"),
-  rule("src/core/auth/login_flow.zig", "realTerminalHungUp", /fixed_descriptor/, "terminal_probe", "login wait hang-up probe of stdin and stdout"),
+  rule("src/core/auth/login_flow.zig", "(?:realTerminalHungUp|runLogin)", /fixed_descriptor/, "terminal_probe", "gateway login hang-up probe of stdin and stdout, at the start of the sign-in and in its wait"),
   rule("src/core/auth/login_flow.zig", "selectTeam", /fixed_descriptor/, "terminal_probe", "team choice hang-up probe of stdin and stdout"),
   rule("src/core/auth/chatgpt_oauth.zig", "runLogin", /fixed_descriptor/, "terminal_probe", "Codex login hang-up probe of stdin and stdout"),
   rule("src/core/auth/google_oauth.zig", "runLoginWithOptions", /fixed_descriptor/, "terminal_probe", "Google login hang-up probe of stdout, and of stdin once it reached end of file"),
@@ -84,7 +84,7 @@ const allowlist: AllowRule[] = [
   rule("src/core/auth/google_oauth.zig", "(?:point|restore)", /fixed_descriptor/, "tests", "test helper that points stdout at a pipe or closed PTY"),
   rule("src/core/slack/install.zig", "writeProgress", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "Slack CLI installation authorization prompt on stderr, and its hang-up and closed-reader classification"),
   rule("src/core/slack/install.zig", "failIfTerminalsHungUp", /fixed_descriptor/, "terminal_probe", "Slack install hang-up probe of stdin, stdout, and stderr"),
-  rule("src/core/mcp_host/verbs.zig", "waitForLogin", /fixed_descriptor/, "terminal_probe", "fx mcp login hang-up probe of stdin and stdout"),
+  rule("src/core/mcp_host/verbs.zig", "(?:waitForLogin|login|signInAfterAdd)", /fixed_descriptor/, "terminal_probe", "fx mcp login and add hang-up probe of stdin and stdout"),
   rule("src/core/shared/debug_trace.zig", "(?:writeLine|writeNoninteractiveStderr)", /debug_print/, "noninteractive_output", "opt-in tracing"),
   rule("src/main.zig", "(?:writeStdoutFast|writeStderrFast)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write)/, "noninteractive_output", "top-level help and CLI validation output"),
   rule("src/core/shared/terminal_env.zig", "(?:stdoutIsTerminal|stdoutColumns|stderrColumns|terminalColumns)", /fixed_descriptor/, "terminal_probe", "stdout and stderr terminal probes for top-level help, session lists, and doctor progress"),
@@ -107,7 +107,8 @@ const allowlist: AllowRule[] = [
   rule("src/core/subagent/tool_host.zig", "(?:waitForRuns|startBlocked|finish|waitInSettleGap|expectEndedWithoutReport)", /debug_print/, "tests", "test diagnostics"),
   rule("src/protocol/spec/schemas.zig", "(?:parseSpecFile|checkRefs|expectMetaObjectKeys|printTableFailure|tableValues|requireField|requireStringField|checkBacktickedNames)", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/transcript/tool_group_projection.zig", "expectNoRawMcpEscapesForTest", /debug_print/, "tests", "test diagnostics"),
-  rule("src/fuzz_seed.zig", "expectSavedSlices", /debug_print/, "tests", "test diagnostics: names the saved fuzz input that has no length in front"),
+  rule("src/fuzz_seed.zig", "(?:expectSavedSlices|expectEqualEscaped)", /debug_print/, "tests", "test diagnostics: names the saved fuzz input that has no length in front, or prints both sides of a mismatch escaped"),
+  rule("src/core/session_manager/testing_corpus.zig", "expectSavedSlices", /debug_print/, "tests", "test diagnostics: names the session manager's saved fuzz input that has no length in front"),
 ];
 
 function rule(

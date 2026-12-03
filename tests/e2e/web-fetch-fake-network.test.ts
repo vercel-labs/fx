@@ -23,7 +23,7 @@ const OUTER_MODEL = "openai/gpt-5";
 const PROVIDER_MODELS = [
   "anthropic/claude-sonnet-4.6",
   "openai/gpt-5",
-  "google/gemini-3-pro",
+  "google/gemini-3-flash",
   "xai/grok-4",
 ] as const;
 

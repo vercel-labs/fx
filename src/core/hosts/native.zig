@@ -7,6 +7,7 @@ const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 pub const clipboard = host.Clipboard{
     .copy_fn = copyToClipboard,
@@ -528,7 +529,7 @@ test "native clipboard copy kills a command that outlives its deadline" {
 
     const pid_text = try tmp.dir.readFileAlloc(io, "child.pid", alloc, .limited(32));
     defer alloc.free(pid_text);
-    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n"), 10);
+    const pid = try testing_pid.parse(pid_text);
     var status: c_int = undefined;
     try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
 }
@@ -559,7 +560,7 @@ test "native clipboard copy bounds a write that the helper never reads" {
 
     const pid_text = try tmp.dir.readFileAlloc(io, "child.pid", alloc, .limited(32));
     defer alloc.free(pid_text);
-    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_text, " \r\n"), 10);
+    const pid = try testing_pid.parse(pid_text);
     var status: c_int = undefined;
     try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
 }

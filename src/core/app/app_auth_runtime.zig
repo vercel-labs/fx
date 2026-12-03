@@ -300,7 +300,7 @@ pub fn Runtime(comptime App: type) type {
                     .tone = .warning,
                     .body = switch (err) {
                         error.DisconnectNeedsGoogle => "/logout: --disconnect works only with google",
-                        else => "usage: /logout [vercel|codex|grok|google] [--disconnect]",
+                        else => "usage: /" ++ builtin_commands.logout_usage,
                     },
                 });
                 return;
@@ -2700,16 +2700,6 @@ pub fn Runtime(comptime App: type) type {
         pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !void {
             const source = app.auth.credentialSource() orelse return;
             debug_trace.logf("auth", "request waits for sign-in source={t}", .{source});
-            switch (source) {
-                .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => {},
-                .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => return,
-            }
-            // The sign-in picker takes the footer and Enter, so the menus that
-            // search with the composer close first, the session picker and
-            // its open too. A sign-in the person opened stays.
-            if (comptime @hasDecl(App, "closeQueryMenus")) {
-                app.closeQueryMenus(if (app.agent_on_screen) |child| &child.agent else &app.main_agent, "recovery_sign_in");
-            }
             switch (source) {
                 .fx_login => try beginSignIn(app, agent, false),
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),

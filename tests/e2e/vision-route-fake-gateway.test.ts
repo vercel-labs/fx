@@ -3974,7 +3974,8 @@ describe("request size budget", () => {
       cap = SIZE_CAP_BYTES,
       answer = "read",
       count = SIZE_IMAGE_COUNT,
-    }: { cap?: number; answer?: "read" | "describe"; count?: number } = {},
+      model = GEMINI_MODEL,
+    }: { cap?: number; answer?: "read" | "describe"; count?: number; model?: string } = {},
   ) {
     const byData = new Map([...images].map(([name, data]) => [data, name]));
     const requests: SizeRequest[] = [];
@@ -3985,7 +3986,7 @@ describe("request size budget", () => {
       async fetch(req) {
         const url = new URL(req.url);
         if (url.pathname === "/coding-agent/v1/models") {
-          return Response.json({ data: [{ id: GEMINI_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] }] });
+          return Response.json({ data: [{ id: model, type: "language", tags: ["vision", "file-input", "tool-use"] }] });
         }
         if (req.method !== "POST") return new Response("not found", { status: 404 });
         const body = await req.text();
@@ -4015,7 +4016,7 @@ describe("request size budget", () => {
         VERCEL_OIDC_TOKEN: undefined,
         FX_GATEWAY_BASE_URL: `http://127.0.0.1:${server.port}`,
         FX_GATEWAY_CHAT_URL: `http://127.0.0.1:${server.port}/v4/ai/language-model`,
-        FX_MODEL: GEMINI_MODEL,
+        FX_MODEL: model,
       }),
       stop() {
         server.stop(true);
@@ -4074,6 +4075,51 @@ describe("request size budget", () => {
         expect(after[0]!.images).toContain(rejected[0]!.images.at(-1));
         expect(after[0]!.body).toContain(SIZE_NOTICE);
         expect(after[0]!.body).toContain("read_tool_result with handle");
+        expect(after.at(-1)!.images).toContain("img06.png");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 3);
+  }
+
+  // The HTTP 413 case above, run with a model ID of `bytes` bytes. The learned
+  // limit must survive that ID's length, so the retry after the 413 fits it.
+  function modelIdOfBytes(bytes: number) {
+    return `acme/${"m".repeat(bytes - "acme/".length)}`;
+  }
+
+  for (const bytes of [300, 1024]) {
+    test(`an HTTP 413 for a ${bytes}-byte model ID leaves out the oldest images instead of compacting`, async () => {
+      const model = modelIdOfBytes(bytes);
+      expect(Buffer.byteLength(model)).toBe(bytes);
+      const root = createIsolatedRoot();
+      const images = writeSizeImages(root.workspace);
+      const gateway = startSizeCappedGateway({ status: 413, body: payloadTooLargeBody }, images, { model });
+      try {
+        const result = await runFx(["ask", "--json", "--auto", "--no-color", SIZE_PROMPT], {
+          cwd: root.workspace,
+          env: gateway.env(root),
+          timeoutMs: TIMEOUT * 2,
+        });
+        const json = parseFxJson(result);
+        expect(json.output).toContain(`done: read ${SIZE_IMAGE_COUNT} images`);
+
+        const rejected = gateway.requests.filter((request) => request.status !== 200);
+        expect(rejected).toHaveLength(1);
+        expect(gateway.requests.every((request) => request.tools)).toBe(true);
+
+        const rejectedIndex = gateway.requests.indexOf(rejected[0]!);
+        const learnedLimit = Math.floor(rejected[0]!.body.length / 4) * 3;
+        const after = gateway.requests.slice(rejectedIndex + 1);
+        expect(after.length).toBeGreaterThan(0);
+        for (const request of after) {
+          expect(request.body.length).toBeLessThanOrEqual(learnedLimit);
+          expect(request.body).toContain(model);
+        }
+        expect(after[0]!.images).not.toContain("img01.png");
+        expect(after[0]!.images).toContain(rejected[0]!.images.at(-1));
+        expect(after[0]!.body).toContain(SIZE_NOTICE);
         expect(after.at(-1)!.images).toContain("img06.png");
       } finally {
         gateway.stop();

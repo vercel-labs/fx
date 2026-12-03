@@ -258,7 +258,7 @@ test("with GPT-5.6 or later, rules delivered mid-session ride on the tool result
 }, TIMEOUT);
 
 test("with fx's default model, which gets no cache markers, rules delivered mid-session ride on the tool result", async () => {
-  await expectCarriedDesign("spacexai/grok-4.7", "current", ["deliver"]);
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["deliver"]);
 }, TIMEOUT);
 
 test("with an Anthropic model, a resumed turn carries the stale-shell note on its own message and keeps the cached conversation", async () => {
@@ -270,7 +270,7 @@ test("with GPT-5.6 or later, a resumed turn carries the stale-shell note on its 
 }, TIMEOUT);
 
 test("with fx's default model, a resumed turn carries the stale-shell note on its own message", async () => {
-  await expectCarriedDesign("spacexai/grok-4.7", "current", ["resume"]);
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["resume"]);
 }, TIMEOUT);
 
 test("with an Anthropic model, an agent branch switch rides on the step's tool result and keeps the cached conversation", async () => {
@@ -282,7 +282,7 @@ test("with GPT-5.6 or later, an agent branch switch rides on the step's tool res
 }, TIMEOUT);
 
 test("with fx's default model, an agent branch switch rides on the step's tool result", async () => {
-  await expectCarriedDesign("spacexai/grok-4.7", "current", ["switch"]);
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["switch"]);
 }, TIMEOUT);
 
 test("with an Anthropic model, a permission mode changed between turns rides on the next turn's message and keeps the cached conversation", async () => {
@@ -294,7 +294,7 @@ test("with GPT-5.6 or later, a permission mode changed between turns rides on th
 }, TIMEOUT);
 
 test("with fx's default model, a permission mode changed between turns rides on the next turn's message", async () => {
-  await expectCarriedDesign("spacexai/grok-4.7", "current", ["outside"]);
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["outside"]);
 }, TIMEOUT);
 
 test("with GPT-6, a reasoning effort changed between turns rides as an update before the turn's message and keeps the cached conversation", async () => {
@@ -310,7 +310,7 @@ test("with GPT-5.6 or later, a named skill's text rides on its turn's message an
 }, TIMEOUT);
 
 test("with fx's default model, a named skill's text rides on its turn's message", async () => {
-  await expectCarriedDesign("spacexai/grok-4.7", "current", ["skill"]);
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["skill"]);
 }, TIMEOUT);
 
 test("with an Anthropic model, every mid-session change keeps the cached conversation", async () => {

@@ -83,7 +83,8 @@ pub const CallOptions = struct {
     input_responder: ?InputResponder = null,
     continuation: ?Continuation = null,
     access: Access = .unrestricted,
-    view: ResultView = .as_sent,
+    /// The model, unless the caller is `fx mcp call`'s bridge, which names `.as_sent`.
+    view: ResultView = .model,
 };
 
 pub const InputRequired = struct {

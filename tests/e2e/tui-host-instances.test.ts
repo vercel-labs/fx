@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { parseCompleteJsonlLines } from "./saved-sessions";
+import { endedJsonlLineTexts, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   composerContains,
@@ -2091,6 +2091,43 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "an in-app /resume after an Esc on the startup picker into a conversation that saves no session brings back one session",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-picker-esc-")));
+      const sessions = join(home, ".fx", "sessions");
+      const aside = join(home, ".fx", "sessions-aside");
+      try {
+        await saveGroup(home, workspace);
+        await withHost(answerByLetter, { args: "-r", reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForPane((pane) => pane.includes("Sessions 3"), 30_000);
+          // With the store unusable, the Esc leaves a conversation that
+          // saves no session.
+          renameSync(sessions, aside);
+          writeFileSync(sessions, "not a folder\n");
+          await session.sendKeys("Escape");
+          await session.waitForText("continuing non-durably", 15_000);
+          rmSync(sessions);
+          renameSync(aside, sessions);
+          await session.sendText("/resume");
+          await session.waitForPane((pane) => /Sessions \d+/.test(pane), 15_000);
+          await session.sendLiteralText("HOST_C");
+          await session.waitForPane((pane) => pane.includes("Sessions 1"), 15_000);
+          await session.sendKeys("Enter");
+          const pane = await session.waitForPane((value) => value.includes("HOST_ANSWER_C"), 30_000);
+          expect(pane).not.toMatch(/fx \d+\/\d+/);
+          await Bun.sleep(500);
+          expect(await session.capturePane()).not.toMatch(/fx \d+\/\d+/);
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "/exit ends every instance, and each kept its own saved session",
     async () => {
       await withHost(answerByLetter, { instances: 3 }, async ({ home, session }) => {
@@ -2194,12 +2231,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForComposer(15_000);
           await Bun.sleep(500);
           await session.sendText("/exit");
-          await session.waitForSessionEnd(15_000);
+          expect(await session.waitForSessionEnd(15_000)).toBe(true);
         });
         expect(reportTurns).toBe(0);
         // slowpoke's work ended cancelled, and owes the closed tree nothing.
         const log = readFileSync(join(home, ".fx", "sessions", "v2", closedId, "log.jsonl"), "utf8");
-        const finishes = log.split("\n").filter((line) => line.includes("child_finished"));
+        const finishes = endedJsonlLineTexts(log).filter((line) => line.includes("child_finished"));
         expect(finishes.length).toBe(1);
         expect(finishes[0]).toContain("cancelled");
         expect(finishes[0]).not.toMatch(/report\\?"\s*:\s*true/);
@@ -2270,7 +2307,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForSessionEnd(15_000);
         });
         // slowpoke's work ended cancelled, and slowpoke stays in the old session.
-        const log = readFileSync(join(home, ".fx", "sessions", "v2", oldId, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+        const log = parseEndedJsonlLines<any>(readFileSync(join(home, ".fx", "sessions", "v2", oldId, "log.jsonl"), "utf8"));
         const finishes = log.filter((line) => line.kind === "child_finished");
         expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
         expect(JSON.stringify(finishes[0].data ?? "")).not.toContain('\\"closed\\":true');

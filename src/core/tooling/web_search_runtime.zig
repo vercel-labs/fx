@@ -3,6 +3,7 @@ const js_host_auth = @import("../auth/js_host_auth.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const io_mod = @import("../shared/io.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
@@ -54,7 +55,7 @@ pub const Inputs = web_search_provider.Inputs;
 pub const Caps = struct {
     pub const api_key = js_host_auth.max_session_bytes;
     pub const gateway_team: usize = 128;
-    pub const worker_model: usize = 128;
+    pub const worker_model: usize = durable_model.max_bytes;
     pub const gateway_chat_url: usize = 512;
 };
 const max_api_key_bytes = Caps.api_key;
@@ -1098,6 +1099,42 @@ test "a value exactly at the cap is kept, for the key and the model" {
     try std.testing.expectEqual(max_worker_model_bytes, live.worker_model.len);
     try std.testing.expectEqual(key_at_cap[0], live.api_key[0]);
     try std.testing.expectEqual(model_at_cap[0], live.worker_model[0]);
+}
+
+test "web search keeps a worker model of 300 and 1024 bytes" {
+    const alloc = std.testing.allocator;
+    inline for (.{ 300, 1024 }) |len| {
+        var runtime = Runtime.init(.{});
+        defer runtime.deinit();
+        const model = try alloc.alloc(u8, len);
+        defer alloc.free(model);
+        @memset(model, 'm');
+        runtime.configure(.{
+            .api_key = "key",
+            .worker_model = model,
+            .gateway_retry_count = 3,
+            .gateway_chat_url = "https://gateway.test/chat",
+        });
+        var live = try runtime.inputsSnapshot(alloc);
+        defer live.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, len), live.worker_model.len);
+    }
+}
+
+test "web search refuses a worker model of 1025 bytes" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(.{});
+    defer runtime.deinit();
+    const model = try alloc.alloc(u8, 1025);
+    defer alloc.free(model);
+    @memset(model, 'm');
+    runtime.configure(.{
+        .api_key = "key",
+        .worker_model = model,
+        .gateway_retry_count = 3,
+        .gateway_chat_url = "https://gateway.test/chat",
+    });
+    try std.testing.expectError(error.WebSearchModelTooLong, runtime.inputsSnapshot(alloc));
 }
 
 test "a team and a chat URL exactly at their caps are kept" {

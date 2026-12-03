@@ -34,6 +34,7 @@ pub const TraceContext = struct {
 
 var state_mutex: std.Io.Mutex = .init;
 var state: State = .{};
+var enabled_atomic = std.atomic.Value(bool).init(false);
 var next_turn_id = std.atomic.Value(u64).init(1);
 var next_step_id = std.atomic.Value(u64).init(1);
 var next_subagent_id = std.atomic.Value(u64).init(1);
@@ -55,6 +56,7 @@ pub fn shutdown() void {
 
     if (state.scope_filter) |filter| std.heap.c_allocator.free(filter);
     if (state.file_path) |path| std.heap.c_allocator.free(path);
+    enabled_atomic.store(false, .release);
     state = .{};
 }
 
@@ -81,7 +83,462 @@ pub fn nextSubagentId() u64 {
     return next_subagent_id.fetchAdd(1, .seq_cst);
 }
 
-pub fn logf(scope: []const u8, comptime fmt: []const u8, args: anytype) void {
+const op_str: u8 = 0x01;
+const op_u64: u8 = 0x02;
+const op_i64: u8 = 0x03;
+const op_hex: u8 = 0x04;
+const op_bool: u8 = 0x05;
+const op_scope_sep: u8 = 0x06;
+const op_event_sep: u8 = 0x07;
+const scope_inline_marker: u8 = 0x7f;
+
+const scope_blob: []const u8 =
+    "session\x00auth\x00mcp\x00input\x00core\x00hooks\x00" ++
+    "host\x00mailbox\x00agent\x00permission\x00gateway\x00subagent\x00" ++
+    "worker\x00acp\x00workspace\x00tool\x00mcp-owner\x00convert\x00" ++
+    "clipboard\x00scroll\x00recovery\x00monitor\x00theme\x00full_transcript_cache\x00" ++
+    "terminal_host\x00token_pass\x00config\x00ui_activity\x00resize\x00mcp-call\x00" ++
+    "upgrade\x00render\x00frame_plan\x00shell\x00images\x00keychain\x00" ++
+    "cache_warming\x00catalog\x00remote run\x00pacer\x00doctor\x00context\x00" ++
+    "notifications\x00full_transcript\x00profile\x00indexer\x00stream\x00skills\x00" ++
+    "terminal\x00terminal_client\x00interrupt\x00toolbox\x00native_clear\x00transcript_window\x00" ++
+    "terminal_store\x00mods\x00frame_schedule\x00frame_commit\x00transcript\x00credits\x00" ++
+    "provider\x00prompt_history\x00sse\x00gemini_api_key\x00stored_key\x00remote setup\x00" ++
+    "rex_rule\x00command_auth\x00ask\x00cli_ask\x00ui_observer\x00history\x00" ++
+    "command_output\x00usage\x00herdr\x00context_compaction\x00compaction\x00program_status\x00" ++
+    "program_resume\x00shortcuts\x00transcript.replaceable_flip\x00paint\x00host_config\x00app\x00" ++
+    "frame_diff\x00shutdown\x00frame_layout\x00managed-execution\x00proxy\x00frozen_prefix\x00" ++
+    "transcript_cap\x00replace\x00rex_rename\x00record\x00command_helper\x00sandbox\x00" ++
+    "net\x00process_group\x00self_exe\x00web_search\x00reconstructive\x00bootstrap\x00" ++
+    "shortcut\x00approval\x00trace\x00cli\x00process_tree\x00review_record\x00" ++
+    "wiring\x00process\x00network\x00tools\x00undo\x00prompt\x00" ++
+    "event_loop\x00frame_owner_violation\x00question\x00transcript.block_gap\x00transcript.sgr_drop_partial_tail\x00paint.rows\x00" ++
+    "transcript_retention\x00transcript.visual_epoch_reset\x00transcript.raw_class\x00transcript.stream_new_turn\x00";
+
+const scope_count: usize = 124;
+
+const scope_offsets: [scope_count + 1]u16 = blk: {
+    @setEvalBranchQuota(20_000);
+    var offsets: [scope_count + 1]u16 = undefined;
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < scope_blob.len) {
+        offsets[count] = @intCast(i);
+        count += 1;
+        while (i < scope_blob.len and scope_blob[i] != 0) : (i += 1) {}
+        i += 1;
+    }
+    if (count != scope_count) @compileError("scope_blob entry count mismatch");
+    offsets[count] = @intCast(scope_blob.len);
+    break :blk offsets;
+};
+
+fn findScopeId(comptime scope: []const u8) ?u8 {
+    if (scope.len == 0) return null;
+    for (0..scope_count) |idx| {
+        const start = scope_offsets[idx];
+        const end = scope_offsets[idx + 1] - 1;
+        if (end - start == scope.len and scope_blob[start] == scope[0]) {
+            if (std.mem.eql(u8, scope_blob[start..end], scope)) return @intCast(idx + 1);
+        }
+    }
+    return null;
+}
+
+fn lookupScope(id: u8) []const u8 {
+    if (id == 0 or id > scope_count) return "";
+    const idx: usize = id - 1;
+    return scope_blob[scope_offsets[idx] .. scope_offsets[idx + 1] - 1];
+}
+
+fn decodeScope(tmpl: [*:0]const u8) struct { scope: []const u8, rest: [*:0]const u8 } {
+    if (tmpl[0] == scope_inline_marker) {
+        var i: usize = 1;
+        while (tmpl[i] != 0 and tmpl[i] != op_scope_sep) : (i += 1) {}
+        return .{ .scope = tmpl[1..i], .rest = if (tmpl[i] == op_scope_sep) tmpl + i + 1 else tmpl + i };
+    }
+    return .{ .scope = lookupScope(tmpl[0]), .rest = tmpl + 1 };
+}
+
+const phrase_blob: []const u8 =
+    " re s: =\x01 =\x02 =\x01=\x02CP_reable ationablailansabacada" ++
+    "galamanaparasatavbytes=\x02 bytes=\x02bytesbobycommcal" ++
+    "capcomconchcodropped drod event=err=\x01evente=\x01 ed" ++
+    " ed_endenter errerve e=e_ecedelemeneperesetevewe" ++
+    "xfailed err=\x01failed failfilhoid=\x01 ing indingioni" ++
+    "digilinisitkindk l_lelilomodmonot noourcorkourou" ++
+    "tonoroupped proplpppuquestquequreason=reasonreas" ++
+    "red redresrowrerosession=\x01 sessionsourcs=\x02 sions" ++
+    "tarsesstos s_stted the tionturntertestooturt t_t" ++
+    "htitotrtuulunupusvalworkwny y_";
+
+const phrase_offsets: [153]u16 = .{
+    0,   3,   5,   7,   10,  13,  15,  17,  19,  22,  27,  32,
+    35,  38,  41,  43,  45,  47,  49,  51,  53,  55,  57,  59,
+    61,  63,  65,  73,  80,  85,  87,  89,  93,  96,  99,  102,
+    105, 107, 109, 117, 120, 122, 128, 133, 138, 142, 145, 148,
+    151, 154, 157, 160, 163, 165, 167, 169, 171, 173, 175, 177,
+    179, 181, 183, 185, 187, 189, 191, 193, 205, 212, 216, 219,
+    221, 226, 230, 233, 236, 239, 241, 243, 245, 247, 249, 251,
+    255, 257, 259, 261, 263, 265, 268, 270, 274, 276, 280, 283,
+    286, 289, 291, 293, 295, 300, 303, 305, 307, 309, 314, 317,
+    319, 326, 332, 336, 340, 343, 346, 349, 351, 353, 363, 370,
+    375, 379, 383, 387, 390, 393, 395, 397, 399, 403, 407, 411,
+    415, 418, 421, 424, 427, 429, 431, 433, 435, 437, 439, 441,
+    443, 445, 447, 449, 452, 456, 458, 460, 462,
+};
+
+const phrase_buckets: [128][2]u8 = blk: {
+    @setEvalBranchQuota(10_000);
+    var buckets: [128][2]u8 = @splat(.{ 0, 0 });
+    var idx: usize = 0;
+    while (idx < 152) {
+        const b = phrase_blob[phrase_offsets[idx]];
+        const start: u8 = @intCast(idx);
+        while (idx < 152 and phrase_blob[phrase_offsets[idx]] == b) : (idx += 1) {}
+        buckets[b] = .{ start, @intCast(idx) };
+    }
+    break :blk buckets;
+};
+
+inline fn phraseCodeForIdx(idx: usize) u8 {
+    return if (idx < 24) @intCast(0x08 + idx) else @intCast(0x80 + (idx - 24));
+}
+
+inline fn phraseIdxForCode(c: u8) ?u8 {
+    if (c >= 0x80) return @intCast((c - 0x80) + 24);
+    if (c >= 0x08 and c <= 0x1f) return @intCast(c - 0x08);
+    return null;
+}
+
+const max_packed_args: usize = 24;
+
+const ArgKind = enum { str, enum_tag, error_name, u64_val, i64_val, bool_val };
+
+const CompiledTemplate = struct {
+    tmpl: [*:0]const u8,
+    word_count: usize,
+    arg_count: usize,
+    kinds: [max_packed_args]ArgKind,
+};
+
+fn isSliceOrPtrToByteArray(comptime T: type) bool {
+    const ti = @typeInfo(T);
+    if (ti != .pointer) return false;
+    const ptr = ti.pointer;
+    if (ptr.size == .slice and ptr.child == u8) return true;
+    if (ptr.size == .one) {
+        const ci = @typeInfo(ptr.child);
+        if (ci == .array and ci.array.child == u8) return true;
+    }
+    return false;
+}
+
+const PackedSpec = struct {
+    op: u8,
+    kind: ArgKind,
+    words: usize,
+};
+
+fn isPrintableAscii(comptime text: []const u8) bool {
+    for (text) |c| {
+        if (c < 0x20 or c > 0x7e) return false;
+    }
+    return true;
+}
+
+fn classifyIntArg(comptime FT: type) ?PackedSpec {
+    const ti = @typeInfo(FT);
+    if (ti != .int or ti.int.bits == 0 or ti.int.bits > 64) return null;
+    if (ti.int.signedness == .signed) {
+        return .{ .op = op_i64, .kind = .i64_val, .words = 1 };
+    }
+    return .{ .op = op_u64, .kind = .u64_val, .words = 1 };
+}
+
+fn classifySpec(comptime spec: []const u8, comptime FT: type) ?PackedSpec {
+    if (spec.len == 0) {
+        if (FT == bool) return .{ .op = op_bool, .kind = .bool_val, .words = 1 };
+        return classifyIntArg(FT);
+    }
+    if (spec.len != 1) return null;
+    return switch (spec[0]) {
+        's' => if (isSliceOrPtrToByteArray(FT)) .{ .op = op_str, .kind = .str, .words = 2 } else null,
+        't' => switch (@typeInfo(FT)) {
+            .@"enum" => .{ .op = op_str, .kind = .enum_tag, .words = 2 },
+            .@"union" => |u| if (u.tag_type != null) .{ .op = op_str, .kind = .enum_tag, .words = 2 } else null,
+            .error_set => .{ .op = op_str, .kind = .error_name, .words = 2 },
+            else => null,
+        },
+        'd' => classifyIntArg(FT),
+        'x' => blk: {
+            const ti = @typeInfo(FT);
+            if (ti != .int or ti.int.signedness != .unsigned or ti.int.bits == 0 or ti.int.bits > 64) break :blk null;
+            break :blk .{ .op = op_hex, .kind = .u64_val, .words = 1 };
+        },
+        else => null,
+    };
+}
+
+fn ParsedFormatBody(comptime max_len: usize) type {
+    return struct {
+        raw: [max_len]u8,
+        raw_len: usize,
+        kinds: [max_packed_args]ArgKind,
+        arg_count: usize,
+        word_count: usize,
+    };
+}
+
+fn parseFormatBody(comptime fmt: []const u8, comptime field_types: []const type) ?ParsedFormatBody(fmt.len) {
+    var res: ParsedFormatBody(fmt.len) = .{
+        .raw = undefined,
+        .raw_len = 0,
+        .kinds = undefined,
+        .arg_count = 0,
+        .word_count = 0,
+    };
+    var i: usize = 0;
+    while (i < fmt.len) {
+        const c = fmt[i];
+        if (c == '{') {
+            if (i + 1 < fmt.len and fmt[i + 1] == '{') {
+                res.raw[res.raw_len] = '{';
+                res.raw_len += 1;
+                i += 2;
+                continue;
+            }
+            const close = std.mem.findScalarPos(u8, fmt, i + 1, '}') orelse return null;
+            if (res.arg_count >= field_types.len) return null;
+            const packed_spec = classifySpec(fmt[i + 1 .. close], field_types[res.arg_count]) orelse return null;
+            res.raw[res.raw_len] = packed_spec.op;
+            res.raw_len += 1;
+            res.kinds[res.arg_count] = packed_spec.kind;
+            res.word_count += packed_spec.words;
+            res.arg_count += 1;
+            i = close + 1;
+            continue;
+        }
+        if (c == '}') {
+            if (i + 1 >= fmt.len or fmt[i + 1] != '}') return null;
+            res.raw[res.raw_len] = '}';
+            res.raw_len += 1;
+            i += 2;
+            continue;
+        }
+        if (c < 0x20 or c > 0x7e) return null;
+        res.raw[res.raw_len] = c;
+        res.raw_len += 1;
+        i += 1;
+    }
+    if (res.arg_count != field_types.len) return null;
+    return res;
+}
+
+fn writeScopeHeader(out: []u8, comptime scope: []const u8, comptime scope_id: ?u8) usize {
+    if (scope_id) |id| {
+        out[0] = id;
+        return 1;
+    }
+    out[0] = scope_inline_marker;
+    @memcpy(out[1 .. 1 + scope.len], scope);
+    out[1 + scope.len] = op_scope_sep;
+    return 1 + scope.len + 1;
+}
+
+fn matchPhraseAt(comptime raw: []const u8, pos: usize) ?struct { code: u8, len: usize } {
+    if (pos + 1 >= raw.len) return null;
+    const second = raw[pos + 1];
+    const bucket = phrase_buckets[raw[pos]];
+    for (bucket[0]..bucket[1]) |idx| {
+        const start = phrase_offsets[idx];
+        const plen = phrase_offsets[idx + 1] - start;
+        if (pos + plen > raw.len or phrase_blob[start + 1] != second) continue;
+        if (std.mem.eql(u8, raw[pos + 2 .. pos + plen], phrase_blob[start + 2 .. start + plen])) {
+            return .{ .code = phraseCodeForIdx(idx), .len = plen };
+        }
+    }
+    return null;
+}
+
+fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8, comptime fmt: []const u8, comptime Args: type) ?CompiledTemplate {
+    @setEvalBranchQuota(500_000);
+    const info = @typeInfo(Args).@"struct";
+    if (!info.is_tuple or info.field_types.len > max_packed_args) return null;
+    if (!isPrintableAscii(scope)) return null;
+    if (event) |ev| {
+        if (!isPrintableAscii(ev)) return null;
+    }
+
+    const parsed = parseFormatBody(fmt, info.field_types) orelse return null;
+    const raw_slice = parsed.raw[0..parsed.raw_len];
+    const scope_id = findScopeId(scope);
+    const scope_hdr_len: usize = if (scope_id != null) 1 else 1 + scope.len + 1;
+    const ev_hdr_len: usize = if (event) |ev| ev.len + 1 else 0;
+
+    var out: [scope_hdr_len + ev_hdr_len + parsed.raw_len]u8 = undefined;
+    var out_len: usize = writeScopeHeader(&out, scope, scope_id);
+    if (event) |ev| {
+        @memcpy(out[out_len .. out_len + ev.len], ev);
+        out_len += ev.len;
+        out[out_len] = op_event_sep;
+        out_len += 1;
+    }
+
+    var pos: usize = 0;
+    while (pos < parsed.raw_len) {
+        if (matchPhraseAt(raw_slice, pos)) |m| {
+            out[out_len] = m.code;
+            out_len += 1;
+            pos += m.len;
+        } else {
+            out[out_len] = raw_slice[pos];
+            out_len += 1;
+            pos += 1;
+        }
+    }
+
+    const final_len = out_len;
+    const final_const: [final_len:0]u8 = blk: {
+        var arr: [final_len:0]u8 = undefined;
+        @memcpy(arr[0..final_len], out[0..final_len]);
+        arr[final_len] = 0;
+        break :blk arr;
+    };
+    verifyPackedTemplate(final_const[0..final_len], scope, event, raw_slice);
+    const static = struct {
+        const bytes: [final_len:0]u8 = final_const;
+    };
+    return .{
+        .tmpl = &static.bytes,
+        .word_count = parsed.word_count,
+        .arg_count = parsed.arg_count,
+        .kinds = parsed.kinds,
+    };
+}
+
+fn verifyPackedTemplate(
+    comptime tmpl: []const u8,
+    comptime expected_scope: []const u8,
+    comptime expected_event: ?[]const u8,
+    comptime expected_raw: []const u8,
+) void {
+    for (tmpl) |b| {
+        if (b == 0) @compileError("debug_trace: packed template contains interior NUL byte");
+    }
+
+    var offset: usize = 0;
+    const got_scope: []const u8 = if (tmpl[0] == scope_inline_marker) blk: {
+        var sep: usize = 1;
+        while (sep < tmpl.len and tmpl[sep] != op_scope_sep) : (sep += 1) {}
+        if (sep >= tmpl.len) @compileError("debug_trace: missing inline scope separator");
+        offset = sep + 1;
+        break :blk tmpl[1..sep];
+    } else blk: {
+        offset = 1;
+        break :blk lookupScope(tmpl[0]);
+    };
+    if (!std.mem.eql(u8, got_scope, expected_scope)) {
+        @compileError("debug_trace: scope round-trip mismatch");
+    }
+
+    if (expected_event) |ev| {
+        var sep: usize = offset;
+        while (sep < tmpl.len and tmpl[sep] != op_event_sep) : (sep += 1) {}
+        if (sep >= tmpl.len) @compileError("debug_trace: missing event separator");
+        if (!std.mem.eql(u8, tmpl[offset..sep], ev)) {
+            @compileError("debug_trace: event round-trip mismatch");
+        }
+        offset = sep + 1;
+    }
+
+    var raw_pos: usize = 0;
+    for (tmpl[offset..]) |c| {
+        if (phraseIdxForCode(c)) |idx| {
+            const phrase = phrase_blob[phrase_offsets[idx]..phrase_offsets[idx + 1]];
+            if (raw_pos + phrase.len > expected_raw.len) {
+                @compileError("debug_trace: compressed phrase round-trip mismatch");
+            }
+            for (phrase, 0..) |pb, k| {
+                if (expected_raw[raw_pos + k] != pb) {
+                    @compileError("debug_trace: compressed phrase round-trip mismatch");
+                }
+            }
+            raw_pos += phrase.len;
+        } else {
+            if (raw_pos >= expected_raw.len or expected_raw[raw_pos] != c) {
+                @compileError("debug_trace: literal/opcode round-trip mismatch");
+            }
+            raw_pos += 1;
+        }
+    }
+    if (raw_pos != expected_raw.len) {
+        @compileError("debug_trace: decoded template length mismatch");
+    }
+}
+
+inline fn packWords(comptime t: CompiledTemplate, args: anytype) [t.word_count]u64 {
+    var words: [t.word_count]u64 = undefined;
+    comptime var wi: usize = 0;
+    inline for (0..t.arg_count) |i| {
+        const val = args[i];
+        switch (t.kinds[i]) {
+            .str => {
+                const s: []const u8 = val;
+                words[wi] = @intFromPtr(s.ptr);
+                words[wi + 1] = s.len;
+                wi += 2;
+            },
+            .enum_tag => {
+                const s: []const u8 = @tagName(val);
+                words[wi] = @intFromPtr(s.ptr);
+                words[wi + 1] = s.len;
+                wi += 2;
+            },
+            .error_name => {
+                const s: []const u8 = @errorName(val);
+                words[wi] = @intFromPtr(s.ptr);
+                words[wi + 1] = s.len;
+                wi += 2;
+            },
+            .u64_val => {
+                words[wi] = @intCast(val);
+                wi += 1;
+            },
+            .i64_val => {
+                words[wi] = @bitCast(@as(i64, @intCast(val)));
+                wi += 1;
+            },
+            .bool_val => {
+                words[wi] = @intFromBool(val);
+                wi += 1;
+            },
+        }
+    }
+    return words;
+}
+
+pub fn logf(comptime scope: []const u8, comptime fmt: []const u8, args: anytype) void {
+    if (comptime !trace_compiled_in) return;
+    if (comptime compilePackedTemplate(scope, null, fmt, @TypeOf(args))) |t| {
+        const words = packWords(t, args);
+        switch (t.word_count) {
+            0 => emitPackedLog0(t.tmpl),
+            1 => emitPackedLog1(t.tmpl, words[0]),
+            2 => emitPackedLog2(t.tmpl, words[0], words[1]),
+            3 => emitPackedLog3(t.tmpl, words[0], words[1], words[2]),
+            4 => emitPackedLog4(t.tmpl, words[0], words[1], words[2], words[3]),
+            5 => emitPackedLog5(t.tmpl, words[0], words[1], words[2], words[3], words[4]),
+            6 => emitPackedLog6(t.tmpl, words[0], words[1], words[2], words[3], words[4], words[5]),
+            7 => emitPackedLog7(t.tmpl, words[0], words[1], words[2], words[3], words[4], words[5], words[6]),
+            else => emitPackedLogN(t.tmpl, &words),
+        }
+        return;
+    }
+    logfDynamic(scope, fmt, args);
+}
+
+pub fn logfDynamic(scope: []const u8, comptime fmt: []const u8, args: anytype) void {
     if (comptime !trace_compiled_in) return;
     var line: TraceLine = undefined;
     if (!line.begin(scope)) return;
@@ -89,12 +546,206 @@ pub fn logf(scope: []const u8, comptime fmt: []const u8, args: anytype) void {
     line.end();
 }
 
-pub fn eventf(scope: []const u8, event: []const u8, ctx: TraceContext, comptime fmt: []const u8, args: anytype) void {
+pub fn eventf(comptime scope: []const u8, comptime event: []const u8, ctx: TraceContext, comptime fmt: []const u8, args: anytype) void {
+    if (comptime !trace_compiled_in) return;
+    if (comptime compilePackedTemplate(scope, event, fmt, @TypeOf(args))) |t| {
+        const words = packWords(t, args);
+        switch (t.word_count) {
+            0 => emitPackedEvent0(&ctx, t.tmpl),
+            1 => emitPackedEvent1(&ctx, t.tmpl, words[0]),
+            2 => emitPackedEvent2(&ctx, t.tmpl, words[0], words[1]),
+            3 => emitPackedEvent3(&ctx, t.tmpl, words[0], words[1], words[2]),
+            4 => emitPackedEvent4(&ctx, t.tmpl, words[0], words[1], words[2], words[3]),
+            5 => emitPackedEvent5(&ctx, t.tmpl, words[0], words[1], words[2], words[3], words[4]),
+            6 => emitPackedEvent6(&ctx, t.tmpl, words[0], words[1], words[2], words[3], words[4], words[5]),
+            else => emitPackedEventN(&ctx, t.tmpl, &words),
+        }
+        return;
+    }
+    eventfDynamic(scope, event, ctx, fmt, args);
+}
+
+pub fn eventfDynamic(scope: []const u8, event: []const u8, ctx: TraceContext, comptime fmt: []const u8, args: anytype) void {
     if (comptime !trace_compiled_in) return;
     var line: TraceLine = undefined;
     if (!line.beginEvent(scope, event, ctx, fmt.len != 0)) return;
     if (fmt.len != 0) line.print(fmt, args);
     line.end();
+}
+
+noinline fn emitPackedLog0(tmpl: [*:0]const u8) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const empty: [0]u64 = .{};
+    emitPackedLogWords(tmpl, &empty);
+}
+
+noinline fn emitPackedLog1(tmpl: [*:0]const u8, w0: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [1]u64{w0};
+    emitPackedLogWords(tmpl, &w);
+}
+
+noinline fn emitPackedLog2(tmpl: [*:0]const u8, w0: u64, w1: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [2]u64{ w0, w1 };
+    emitPackedLogWords(tmpl, &w);
+}
+
+noinline fn emitPackedLog3(tmpl: [*:0]const u8, w0: u64, w1: u64, w2: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [3]u64{ w0, w1, w2 };
+    emitPackedLogWords(tmpl, &w);
+}
+
+noinline fn emitPackedLog4(tmpl: [*:0]const u8, w0: u64, w1: u64, w2: u64, w3: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [4]u64{ w0, w1, w2, w3 };
+    emitPackedLogWords(tmpl, &w);
+}
+
+noinline fn emitPackedLog5(tmpl: [*:0]const u8, w0: u64, w1: u64, w2: u64, w3: u64, w4: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [5]u64{ w0, w1, w2, w3, w4 };
+    emitPackedLogWords(tmpl, &w);
+}
+
+noinline fn emitPackedLog6(tmpl: [*:0]const u8, w0: u64, w1: u64, w2: u64, w3: u64, w4: u64, w5: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [6]u64{ w0, w1, w2, w3, w4, w5 };
+    emitPackedLogWords(tmpl, &w);
+}
+
+noinline fn emitPackedLog7(tmpl: [*:0]const u8, w0: u64, w1: u64, w2: u64, w3: u64, w4: u64, w5: u64, w6: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [7]u64{ w0, w1, w2, w3, w4, w5, w6 };
+    emitPackedLogWords(tmpl, &w);
+}
+
+noinline fn emitPackedLogN(tmpl: [*:0]const u8, words: [*]const u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    emitPackedLogWords(tmpl, words);
+}
+
+noinline fn emitPackedLogWords(tmpl: [*:0]const u8, words: [*]const u64) void {
+    const decoded = decodeScope(tmpl);
+    var line: TraceLine = undefined;
+    if (!line.begin(decoded.scope)) return;
+    if (!line.failed) {
+        writePackedTemplate(&line.out.writer, decoded.rest, words) catch {
+            line.failed = true;
+        };
+    }
+    line.end();
+}
+
+noinline fn emitPackedEvent0(ctx: *const TraceContext, tmpl: [*:0]const u8) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const empty: [0]u64 = .{};
+    emitPackedEventWords(ctx.*, tmpl, &empty);
+}
+
+noinline fn emitPackedEvent1(ctx: *const TraceContext, tmpl: [*:0]const u8, w0: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [1]u64{w0};
+    emitPackedEventWords(ctx.*, tmpl, &w);
+}
+
+noinline fn emitPackedEvent2(ctx: *const TraceContext, tmpl: [*:0]const u8, w0: u64, w1: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [2]u64{ w0, w1 };
+    emitPackedEventWords(ctx.*, tmpl, &w);
+}
+
+noinline fn emitPackedEvent3(ctx: *const TraceContext, tmpl: [*:0]const u8, w0: u64, w1: u64, w2: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [3]u64{ w0, w1, w2 };
+    emitPackedEventWords(ctx.*, tmpl, &w);
+}
+
+noinline fn emitPackedEvent4(ctx: *const TraceContext, tmpl: [*:0]const u8, w0: u64, w1: u64, w2: u64, w3: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [4]u64{ w0, w1, w2, w3 };
+    emitPackedEventWords(ctx.*, tmpl, &w);
+}
+
+noinline fn emitPackedEvent5(ctx: *const TraceContext, tmpl: [*:0]const u8, w0: u64, w1: u64, w2: u64, w3: u64, w4: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [5]u64{ w0, w1, w2, w3, w4 };
+    emitPackedEventWords(ctx.*, tmpl, &w);
+}
+
+noinline fn emitPackedEvent6(ctx: *const TraceContext, tmpl: [*:0]const u8, w0: u64, w1: u64, w2: u64, w3: u64, w4: u64, w5: u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    const w = [6]u64{ w0, w1, w2, w3, w4, w5 };
+    emitPackedEventWords(ctx.*, tmpl, &w);
+}
+
+noinline fn emitPackedEventN(ctx: *const TraceContext, tmpl: [*:0]const u8, words: [*]const u64) void {
+    if (!enabled_atomic.load(.acquire)) return;
+    emitPackedEventWords(ctx.*, tmpl, words);
+}
+
+noinline fn emitPackedEventWords(ctx: TraceContext, tmpl: [*:0]const u8, words: [*]const u64) void {
+    const decoded = decodeScope(tmpl);
+    var sep: usize = 0;
+    while (decoded.rest[sep] != 0 and decoded.rest[sep] != op_event_sep) : (sep += 1) {}
+    const event = decoded.rest[0..sep];
+    const fmt_tmpl = if (decoded.rest[sep] == op_event_sep) decoded.rest + sep + 1 else decoded.rest + sep;
+    const has_message = fmt_tmpl[0] != 0;
+    var line: TraceLine = undefined;
+    if (!line.beginEvent(decoded.scope, event, ctx, has_message)) return;
+    if (has_message and !line.failed) {
+        writePackedTemplate(&line.out.writer, fmt_tmpl, words) catch {
+            line.failed = true;
+        };
+    }
+    line.end();
+}
+
+fn writeTemplateAtom(writer: *std.Io.Writer, c: u8, words: [*]const u64, wi: *usize) !void {
+    switch (c) {
+        op_str => {
+            const raw_ptr: usize = @intCast(words[wi.*]);
+            const len: usize = @intCast(words[wi.* + 1]);
+            wi.* += 2;
+            if (len != 0) {
+                const ptr: [*]const u8 = @ptrFromInt(raw_ptr);
+                try writer.writeAll(ptr[0..len]);
+            }
+        },
+        op_u64 => {
+            try writer.print("{d}", .{words[wi.*]});
+            wi.* += 1;
+        },
+        op_i64 => {
+            const v: i64 = @bitCast(words[wi.*]);
+            try writer.print("{d}", .{v});
+            wi.* += 1;
+        },
+        op_hex => {
+            try writer.print("{x}", .{words[wi.*]});
+            wi.* += 1;
+        },
+        op_bool => {
+            try writer.writeAll(if (words[wi.*] != 0) "true" else "false");
+            wi.* += 1;
+        },
+        else => try writer.writeByte(c),
+    }
+}
+
+fn writePackedTemplate(writer: *std.Io.Writer, tmpl: [*:0]const u8, words: [*]const u64) !void {
+    var wi: usize = 0;
+    var i: usize = 0;
+    while (tmpl[i] != 0) : (i += 1) {
+        const c = tmpl[i];
+        if (phraseIdxForCode(c)) |idx| {
+            const phrase = phrase_blob[phrase_offsets[idx]..phrase_offsets[idx + 1]];
+            for (phrase) |p| try writeTemplateAtom(writer, p, words, &wi);
+        } else {
+            try writeTemplateAtom(writer, c, words, &wi);
+        }
+    }
 }
 
 // Keep generic trace wrappers small by centralizing line assembly here.
@@ -220,21 +871,9 @@ fn skipTerminalEscape(text: []const u8, start: usize) usize {
         return text.len;
     }
 
-    return start + 2;
-}
-
-pub fn redactedJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
-    if (text.len == 0) return alloc.dupe(u8, "<empty>");
-
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, text, .{}) catch {
-        return alloc.print("<invalid-json bytes={d}>", .{text.len});
-    };
-    defer parsed.deinit();
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    try writeRedactedJsonValuePreview(&out.writer, parsed.value, 0, .preserve);
-    return out.toOwnedSlice();
+    // An ESC before a multi-byte character drops only the ESC, so the character's lead byte stays with the rest of it
+    // (the same rule as `display_width.ansiSequenceEnd`).
+    return if (introducer < 0x80) start + 2 else start + 1;
 }
 
 pub fn keylessJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
@@ -252,20 +891,14 @@ pub fn keylessJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
 pub fn keylessJsonValuePreview(alloc: Allocator, value: std.json.Value) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try writeRedactedJsonValuePreview(&out.writer, value, 0, .omit);
+    try writeRedactedJsonValuePreview(&out.writer, value, 0);
     return out.toOwnedSlice();
 }
-
-const JsonKeyPolicy = enum {
-    preserve,
-    omit,
-};
 
 fn writeRedactedJsonValuePreview(
     writer: anytype,
     value: std.json.Value,
     depth: usize,
-    key_policy: JsonKeyPolicy,
 ) !void {
     switch (value) {
         .object => |object| {
@@ -274,44 +907,23 @@ fn writeRedactedJsonValuePreview(
                 return;
             }
 
-            switch (key_policy) {
-                .preserve => {
-                    try writer.writeByte('{');
-                    var it = object.iterator();
-                    var written: usize = 0;
-                    while (it.next()) |entry| {
-                        if (written > 0) try writer.writeByte(',');
-                        if (written >= 6) {
-                            try writer.writeAll("...");
-                            break;
-                        }
-                        try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
-                        try writer.writeByte(':');
-                        try writeRedactedJsonValuePreview(writer, entry.value_ptr.*, depth + 1, key_policy);
-                        written += 1;
+            try writer.print("<object_fields={d}", .{object.count()});
+            if (object.count() > 0) {
+                try writer.writeAll(" values=[");
+                var it = object.iterator();
+                var written: usize = 0;
+                while (it.next()) |entry| {
+                    if (written > 0) try writer.writeByte(',');
+                    if (written >= 6) {
+                        try writer.writeAll("...");
+                        break;
                     }
-                    try writer.writeByte('}');
-                },
-                .omit => {
-                    try writer.print("<object_fields={d}", .{object.count()});
-                    if (object.count() > 0) {
-                        try writer.writeAll(" values=[");
-                        var it = object.iterator();
-                        var written: usize = 0;
-                        while (it.next()) |entry| {
-                            if (written > 0) try writer.writeByte(',');
-                            if (written >= 6) {
-                                try writer.writeAll("...");
-                                break;
-                            }
-                            try writeRedactedJsonValuePreview(writer, entry.value_ptr.*, depth + 1, key_policy);
-                            written += 1;
-                        }
-                        try writer.writeByte(']');
-                    }
-                    try writer.writeByte('>');
-                },
+                    try writeRedactedJsonValuePreview(writer, entry.value_ptr.*, depth + 1);
+                    written += 1;
+                }
+                try writer.writeByte(']');
             }
+            try writer.writeByte('>');
         },
         .array => |array| try writer.print("<array_len={d}>", .{array.items.len}),
         .string => |string| try writer.print("<string_bytes={d}>", .{string.len}),
@@ -366,6 +978,7 @@ pub fn configure(options: Options) !void {
         }
 
         state.enabled = state.stderr_enabled or state.file_path != null;
+        enabled_atomic.store(state.enabled, .release);
     }
     // logf takes state_mutex itself, so it runs after the lock is released. It
     // writes only when tracing is on, so a refusal with tracing off stays silent.
@@ -390,16 +1003,14 @@ fn rotateIfTooLargeFile(zio: std.Io, file: std.Io.File, max_bytes: u64) void {
     file.setLength(zio, 0) catch {};
 }
 
-pub fn isEnabled() bool {
+fn isEnabled() bool {
     if (comptime !trace_compiled_in) return false;
-    const zio = io_mod.getIo();
-    state_mutex.lockUncancelable(zio);
-    defer state_mutex.unlock(zio);
-    return state.enabled;
+    return enabled_atomic.load(.acquire);
 }
 
 pub fn isScopeEnabled(scope: []const u8) bool {
     if (comptime !trace_compiled_in) return false;
+    if (!enabled_atomic.load(.acquire)) return false;
     const zio = io_mod.getIo();
     state_mutex.lockUncancelable(zio);
     defer state_mutex.unlock(zio);
@@ -606,30 +1217,62 @@ test "trace id generators reset for tests" {
     try std.testing.expectEqual(@as(u64, 1), nextTurnId());
 }
 
-test "redactedJsonPreview reports shape without values" {
-    const alloc = std.testing.allocator;
-    const preview_text = try redactedJsonPreview(alloc, "{\"path\":\"secret.txt\",\"content\":\"very secret\",\"nested\":{\"token\":\"abc\"}}");
-    defer alloc.free(preview_text);
-
-    try std.testing.expect(std.mem.find(u8, preview_text, "\"path\":<string_bytes=") != null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "\"content\":<string_bytes=") != null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "secret.txt") == null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "very secret") == null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "abc") == null);
-}
-
 test "keylessJsonPreview reports shape without keys or values" {
     const alloc = std.testing.allocator;
     const preview_text = try keylessJsonPreview(alloc, "{\"FX_DYNAMIC_PATH\":\"secret.txt\",\"FX_DYNAMIC_CONTENT\":\"very secret\",\"nested\":{\"FX_DYNAMIC_TOKEN\":\"abc\"}}");
     defer alloc.free(preview_text);
 
-    try std.testing.expect(std.mem.find(u8, preview_text, "<object_fields=3 values=[") != null);
+    try std.testing.expectEqualStrings(
+        "<object_fields=3 values=[<string_bytes=10>,<string_bytes=11>,<object_fields=1 values=[<string_bytes=3>]>]>",
+        preview_text,
+    );
     try std.testing.expect(std.mem.find(u8, preview_text, "FX_DYNAMIC_PATH") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "FX_DYNAMIC_CONTENT") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "FX_DYNAMIC_TOKEN") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "secret.txt") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "very secret") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "abc") == null);
+}
+
+test "keylessJsonPreview and keylessJsonValuePreview cover nested objects arrays depth limit and secrets" {
+    const alloc = std.testing.allocator;
+
+    const empty_preview = try keylessJsonPreview(alloc, "");
+    defer alloc.free(empty_preview);
+    try std.testing.expectEqualStrings("<empty>", empty_preview);
+
+    const invalid_preview = try keylessJsonPreview(alloc, "{not-json");
+    defer alloc.free(invalid_preview);
+    try std.testing.expectEqualStrings("<invalid-json bytes=9>", invalid_preview);
+
+    const empty_obj = try keylessJsonPreview(alloc, "{}");
+    defer alloc.free(empty_obj);
+    try std.testing.expectEqualStrings("<object_fields=0>", empty_obj);
+
+    const nested_json =
+        "{\"api_key\":\"sk-live-secret\",\"items\":[1,\"tok\",true],\"nested\":{\"secret_box\":{\"deep_token\":\"xyz\",\"n\":2}},\"count\":42,\"ok\":false,\"none\":null}";
+    const nested_preview = try keylessJsonPreview(alloc, nested_json);
+    defer alloc.free(nested_preview);
+    try std.testing.expectEqualStrings(
+        "<object_fields=6 values=[<string_bytes=14>,<array_len=3>,<object_fields=1 values=[<object_fields=2>]>,<number>,<bool>,<null>]>",
+        nested_preview,
+    );
+    try std.testing.expect(std.mem.find(u8, nested_preview, "sk-live-secret") == null);
+    try std.testing.expect(std.mem.find(u8, nested_preview, "deep_token") == null);
+    try std.testing.expect(std.mem.find(u8, nested_preview, "xyz") == null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, nested_json, .{});
+    defer parsed.deinit();
+    const value_preview = try keylessJsonValuePreview(alloc, parsed.value);
+    defer alloc.free(value_preview);
+    try std.testing.expectEqualStrings(nested_preview, value_preview);
+
+    const wide_preview = try keylessJsonPreview(alloc, "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7}");
+    defer alloc.free(wide_preview);
+    try std.testing.expectEqualStrings(
+        "<object_fields=7 values=[<number>,<number>,<number>,<number>,<number>,<number>,...]>",
+        wide_preview,
+    );
 }
 
 test "preview trims and keeps first line" {
@@ -658,6 +1301,61 @@ test "terminalPreview strips common terminal controls" {
     var buf: [64]u8 = undefined;
     const result = terminalPreview(buf[0..], "hi \x1b[31mred\x1b[0m \x1b]8;;https://example.com\x07link\x1b]8;;\x07\nnext");
     try std.testing.expectEqualStrings("hi red link", result);
+}
+
+test "terminalPreview drops only the ESC before a multi-byte character, so the line stays valid UTF-8" {
+    var buf: [64]u8 = undefined;
+    const result = terminalPreview(buf[0..], "a\x1b\xd0\xafb \x1b\xe2\x82\xac");
+    try std.testing.expectEqualStrings("a\xd0\xafb \xe2\x82\xac", result);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(result));
+}
+
+test "terminalPreview keeps each ESC row's bytes and drops only the escape" {
+    const rows = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "\x1b\xf0\x9f\x98\x80", .expected = "\xf0\x9f\x98\x80" },
+        .{ .input = "\x1bA\xd0\xaf", .expected = "\xd0\xaf" },
+        .{ .input = "\x1b\x7f", .expected = "" },
+        .{ .input = "\x1b\x80", .expected = "\x80" },
+        .{ .input = "\x1b", .expected = "" },
+        .{ .input = "a\x7fb", .expected = "a?b" },
+        .{ .input = "a\x01b", .expected = "a?b" },
+        .{ .input = "a\tb", .expected = "a b" },
+    };
+    for (rows) |row| {
+        var buf: [64]u8 = undefined;
+        const result = terminalPreview(buf[0..], row.input);
+        try std.testing.expectEqualStrings(row.expected, result);
+        for (result) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+        if (std.unicode.utf8ValidateSlice(row.input)) {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(result));
+        }
+    }
+}
+
+test "terminalPreview on fuzzed bytes shows no control byte and keeps valid text valid" {
+    try std.testing.fuzz({}, fuzzTerminalPreview, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x1b",
+        }) ++ @import("fuzz_corpus").terminal_preview.*),
+    });
+}
+
+test "every saved input of the terminal_preview fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").terminal_preview);
+}
+
+fn fuzzTerminalPreview(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [600]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input_buffer));
+    const text = input_buffer[0..len];
+
+    var out_buffer: [512]u8 = undefined;
+    const result = terminalPreview(out_buffer[0..], text);
+    for (result) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    if (std.unicode.utf8ValidateSlice(preview(text, 512))) {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(result));
+    }
 }
 
 test "trace lines encode every non-ASCII and control byte" {
@@ -969,6 +1667,8 @@ test "a cancel that arrives while a task writes trace lines reaches the task" {
 
     for (0..cancel_rounds) |_| {
         var task = try io.concurrent(logUntilCanceled, .{io});
+        // A test that fails before the cancel leaves nothing logging.
+        errdefer _ = task.cancel(io) catch {};
         try io.sleep(.fromMilliseconds(cancel_after_ms), .awake);
         try std.testing.expectError(error.Canceled, task.cancel(io));
     }
@@ -1027,5 +1727,249 @@ test "ensureParentDir: threads that create one deep trace folder at once all suc
         try ensureParentDirRace(log_path);
         var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), std.Io.Dir.path.dirname(log_path).?, .{});
         dir.close(io_mod.getIo());
+    }
+}
+
+fn formatExpectedTraceTail(
+    alloc: Allocator,
+    scope: []const u8,
+    event: ?[]const u8,
+    ctx: TraceContext,
+    comptime fmt: []const u8,
+    args: anytype,
+) ![]u8 {
+    var raw: std.Io.Writer.Allocating = .init(alloc);
+    defer raw.deinit();
+    try raw.writer.print("[{s}] ", .{scope});
+    if (event) |ev| {
+        try raw.writer.print("event={s}", .{ev});
+        if (ctx.turn_id != 0) try raw.writer.print(" turn_id={d}", .{ctx.turn_id});
+        if (ctx.step_id != 0) try raw.writer.print(" step_id={d}", .{ctx.step_id});
+        if (ctx.subagent_id != 0) try raw.writer.print(" subagent_id={d}", .{ctx.subagent_id});
+        if (fmt.len != 0) try raw.writer.writeByte(' ');
+    }
+    if (fmt.len != 0) try raw.writer.print(fmt, args);
+
+    var safe: std.Io.Writer.Allocating = .init(alloc);
+    errdefer safe.deinit();
+    try writeTerminalSafeTraceLine(&safe.writer, raw.written());
+    return safe.toOwnedSlice();
+}
+
+fn lastTraceLineTail(trace_contents: []const u8) ![]const u8 {
+    const trimmed = std.mem.trimEnd(u8, trace_contents, "\n");
+    const start = if (std.mem.findScalarLast(u8, trimmed, '\n')) |nl| nl + 1 else 0;
+    const line = trimmed[start..];
+    const space = std.mem.findScalar(u8, line, ' ') orelse return error.MissingTimestamp;
+    return line[space + 1 ..];
+}
+
+fn expectLogMatchesStdPrint(
+    alloc: Allocator,
+    path: []const u8,
+    comptime expect_packed: bool,
+    comptime scope: []const u8,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    const is_packed = comptime (compilePackedTemplate(scope, null, fmt, @TypeOf(args)) != null);
+    try std.testing.expectEqual(expect_packed, is_packed);
+
+    logf(scope, fmt, args);
+    const trace = try readFileForTest(alloc, path);
+    defer alloc.free(trace);
+    const actual = try lastTraceLineTail(trace);
+    const expected = try formatExpectedTraceTail(alloc, scope, null, .{}, fmt, args);
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+fn expectEventMatchesStdPrint(
+    alloc: Allocator,
+    path: []const u8,
+    comptime expect_packed: bool,
+    comptime scope: []const u8,
+    comptime event: []const u8,
+    ctx: TraceContext,
+    comptime fmt: []const u8,
+    args: anytype,
+) !void {
+    const is_packed = comptime (compilePackedTemplate(scope, event, fmt, @TypeOf(args)) != null);
+    try std.testing.expectEqual(expect_packed, is_packed);
+
+    eventf(scope, event, ctx, fmt, args);
+    const trace = try readFileForTest(alloc, path);
+    defer alloc.free(trace);
+    const actual = try lastTraceLineTail(trace);
+    const expected = try formatExpectedTraceTail(alloc, scope, event, ctx, fmt, args);
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "packed trace templates match std.Io.Writer.print across every supported specifier and arity" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "diff-packed.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+
+    const Mode = enum { ask, auto, full_access };
+    const Tagged = union(enum) { alpha: u8, beta: []const u8 };
+    const NarrowErr = error{ Boom, Denied };
+
+    // Known first/last scopes and unknown inline scope (0x7f marker).
+    try expectLogMatchesStdPrint(alloc, path, true, "session", "zero args steady state", .{});
+    try expectLogMatchesStdPrint(alloc, path, true, "transcript.stream_new_turn", "last table scope", .{});
+    try expectLogMatchesStdPrint(alloc, path, true, "custom_inline_scope", "inline scope header", .{});
+
+    // {s}: slice, mutable slice, sentinel slice, array pointer, empty slice, control bytes.
+    var mut_buf = "mutable".*;
+    const mut_slice: []u8 = &mut_buf;
+    const z_slice: [:0]const u8 = "sentinel";
+    const empty_slice: []const u8 = "";
+    const ctrl_slice: []const u8 = "a\nb\x1bc\xff";
+    try expectLogMatchesStdPrint(alloc, path, true, "agent", "s={s} m={s} z={s} a={s} e={s} c={s}", .{
+        @as([]const u8, "slice"), mut_slice, z_slice, "lit", empty_slice, ctrl_slice,
+    });
+
+    // {d} unsigned widths and boundaries.
+    try expectLogMatchesStdPrint(alloc, path, true, "core", "u1={d} u8={d} u16={d} u32={d} u64={d} usize={d}", .{
+        @as(u1, 1),
+        @as(u8, std.math.maxInt(u8)),
+        @as(u16, std.math.maxInt(u16)),
+        @as(u32, std.math.maxInt(u32)),
+        @as(u64, std.math.maxInt(u64)),
+        @as(usize, 0),
+    });
+
+    // {d} signed widths and min/max boundaries.
+    try expectLogMatchesStdPrint(alloc, path, true, "core", "i8={d} i16={d} i32={d} i64min={d} i64max={d} isize={d}", .{
+        @as(i8, std.math.minInt(i8)),
+        @as(i16, std.math.minInt(i16)),
+        @as(i32, -1),
+        @as(i64, std.math.minInt(i64)),
+        @as(i64, std.math.maxInt(i64)),
+        @as(isize, -42),
+    });
+
+    // {x}, {}, {t}, and escaped braces.
+    const narrow_err: NarrowErr = error.Denied;
+    const any_err: anyerror = error.OutOfMemory;
+    const tagged_val: Tagged = .{ .beta = "ignored" };
+    try expectLogMatchesStdPrint(alloc, path, true, "auth", "hex={x}/{x} bool={}/{} ints={}/{} tags={t}/{t}/{t}/{t} {{last={s}}}", .{
+        @as(u8, 0),
+        @as(u64, 0xdeadbeefcafebabe),
+        true,
+        false,
+        @as(u32, 7),
+        @as(i32, -9),
+        Mode.full_access,
+        tagged_val,
+        narrow_err,
+        any_err,
+        "ok",
+    });
+
+    // Word-count dispatch coverage: 1, 2, 3, 4, 5, 6, 7, and 8+ words.
+    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w1={d}", .{@as(u64, 1)});
+    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w2={s}", .{@as([]const u8, "two")});
+    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w3={s} {d}", .{ @as([]const u8, "three"), @as(u64, 3) });
+    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w4={s} {s}", .{ @as([]const u8, "a"), @as([]const u8, "b") });
+    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w5={s} {s} {d}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as(u64, 5) });
+    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w6={s} {s} {s}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c") });
+    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w7={s} {s} {s} {d}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c"), @as(u64, 7) });
+    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w8={s} {s} {s} {s}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c"), @as([]const u8, "d") });
+
+    // Phrase-heavy real patterns and eventf across 0..6 and 8 words + empty fmt.
+    const ctx: TraceContext = .{ .turn_id = 7, .step_id = 11, .subagent_id = 3 };
+    try expectLogMatchesStdPrint(alloc, path, true, "session", "session={s} bytes={d} dropped reason={s} failed err={s}", .{
+        @as([]const u8, "s-1"), @as(usize, 512), @as([]const u8, "cap"), @errorName(any_err),
+    });
+    try expectEventMatchesStdPrint(alloc, path, true, "tool", "empty_body", .{}, "", .{});
+    try expectEventMatchesStdPrint(alloc, path, true, "tool", "ev0", ctx, "static message", .{});
+    try expectEventMatchesStdPrint(alloc, path, true, "tool", "ev1", ctx, "n={d}", .{@as(u64, 1)});
+    try expectEventMatchesStdPrint(alloc, path, true, "tool", "ev2", ctx, "s={s}", .{@as([]const u8, "v")});
+    try expectEventMatchesStdPrint(alloc, path, true, "tool", "ev3", ctx, "s={s} n={d}", .{ @as([]const u8, "v"), @as(u64, 3) });
+    try expectEventMatchesStdPrint(alloc, path, true, "tool", "ev4", ctx, "a={s} b={s}", .{ @as([]const u8, "x"), @as([]const u8, "y") });
+    try expectEventMatchesStdPrint(alloc, path, true, "tool", "ev5", ctx, "a={s} b={s} n={d}", .{ @as([]const u8, "x"), @as([]const u8, "y"), @as(u64, 5) });
+    try expectEventMatchesStdPrint(alloc, path, true, "tool", "ev6", ctx, "a={s} b={s} c={s}", .{ @as([]const u8, "x"), @as([]const u8, "y"), @as([]const u8, "z") });
+    try expectEventMatchesStdPrint(alloc, path, true, "custom_ev_scope", "ev8", ctx, "a={s} b={s} c={s} d={s}", .{ @as([]const u8, "w"), @as([]const u8, "x"), @as([]const u8, "y"), @as([]const u8, "z") });
+}
+
+test "rare trace specifiers and dynamic callers fall back cleanly and match std.Io.Writer.print" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "diff-fallback.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try configureForTest(alloc, path);
+
+    const Source = enum { env, profile };
+    const opt_int_none: ?u64 = null;
+    const opt_int_some: ?u64 = 99;
+    const opt_str_none: ?[]const u8 = null;
+    const opt_str_some: ?[]const u8 = "key";
+    const opt_enum_none: ?Source = null;
+    const opt_enum_some: ?Source = .profile;
+
+    try expectLogMatchesStdPrint(alloc, path, false, "core", "opt_d={?d}/{?d} opt_s={?s}/{?s} opt_t={?t}/{?t}", .{
+        opt_int_none, opt_int_some, opt_str_none, opt_str_some, opt_enum_none, opt_enum_some,
+    });
+    try expectLogMatchesStdPrint(alloc, path, false, "core", "float={d:.3} pad={x:0>2} any={any} fmt=\"{f}\"", .{
+        @as(f64, 12.345),
+        @as(u8, 0x0a),
+        [_]u8{ 1, 2 },
+        std.zig.fmtString("a\"b"),
+    });
+    const by_val_arr: [4]u8 = "abcd".*;
+    try expectLogMatchesStdPrint(alloc, path, false, "core", "comptime={d} u128={d} arr={s}", .{
+        42,
+        @as(u128, 123_456_789_012_345_678_901_234),
+        by_val_arr,
+    });
+    try expectLogMatchesStdPrint(alloc, path, false, "core", "newline\nliteral", .{});
+    try expectEventMatchesStdPrint(alloc, path, false, "tool", "rare_ev", .{ .turn_id = 2 }, "ms={d:.3}", .{@as(f64, 1.5)});
+
+    // Non-tuple (named) structs fall back cleanly and match std.Io.Writer.print.
+    try expectLogMatchesStdPrint(alloc, path, false, "core", "n={d}", .{ .n = @as(u64, 7) });
+    try expectLogMatchesStdPrint(alloc, path, false, "core", "label={[label]s} count={[count]d}", .{
+        .label = @as([]const u8, "named"),
+        .count = @as(u64, 42),
+    });
+    try expectEventMatchesStdPrint(alloc, path, false, "tool", "named_ev", .{ .turn_id = 3 }, "n={d}", .{ .n = @as(u64, 9) });
+
+    // Dynamic scope and event entry points.
+    var dyn_scope_buf = "dynamic_scope".*;
+    const dyn_scope: []const u8 = &dyn_scope_buf;
+    var dyn_event_buf = "dynamic_event".*;
+    const dyn_event: []const u8 = &dyn_event_buf;
+    logfDynamic(dyn_scope, "v={d}", .{@as(u64, 7)});
+    {
+        const trace = try readFileForTest(alloc, path);
+        defer alloc.free(trace);
+        const actual = try lastTraceLineTail(trace);
+        const expected = try formatExpectedTraceTail(alloc, dyn_scope, null, .{}, "v={d}", .{@as(u64, 7)});
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    eventfDynamic(dyn_scope, dyn_event, .{ .step_id = 4 }, "s={s}", .{@as([]const u8, "ok")});
+    {
+        const trace = try readFileForTest(alloc, path);
+        defer alloc.free(trace);
+        const actual = try lastTraceLineTail(trace);
+        const expected = try formatExpectedTraceTail(alloc, dyn_scope, dyn_event, .{ .step_id = 4 }, "s={s}", .{@as([]const u8, "ok")});
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
     }
 }

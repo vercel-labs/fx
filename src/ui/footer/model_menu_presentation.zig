@@ -1101,10 +1101,10 @@ test "model menu labels -fast models Fast and models that offer Fast mode as Fas
             ),
         },
         .{
-            .id = @constCast("xai/grok-4.7-fast"),
-            .provider = "xai",
+            .id = @constCast("openai/gpt-6-luna-fast"),
+            .provider = "openai",
             .capabilities = model_capabilities.resolveCapabilities(
-                "xai/grok-4.7-fast",
+                "openai/gpt-6-luna-fast",
                 .{ .supports_fast_mode = true, .context_window = 1_000_000 },
             ),
         },
@@ -1128,7 +1128,7 @@ test "model menu labels -fast models Fast and models that offer Fast mode as Fas
 
     var fast_with_option = try composeModelMenuRow(alloc, projection, 4, 100, rows);
     defer fast_with_option.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, fast_with_option.items, "xai/grok-4.7-fast") != null);
+    try std.testing.expect(std.mem.find(u8, fast_with_option.items, "openai/gpt-6-luna-fast") != null);
     try std.testing.expect(std.mem.find(u8, fast_with_option.items, "1M context   Fast, Fast mode") != null);
 }
 

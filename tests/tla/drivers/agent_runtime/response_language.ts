@@ -1,45 +1,32 @@
-// Runs the built fx binary along tests/tla/agent_runtime/ResponseLanguage.tla
-// and has TLC check every turn it observes (ResponseLanguageTrace.tla).
+// Runs the built fx binary along tests/tla/agent_runtime/ResponseLanguage.tla and
+// has TLC check every turn it observes (ResponseLanguageTrace.tla).
 //
-// Each turn is one `fx ask` of a labeled prompt against a local fake gateway
-// that serves a script of replies: English or Korean text, text too short to
-// name its script, and tool calls with English or Korean text. The prompts
-// cover plain English, English that names a language or has an accented name
-// or a terse clause, and requests in Vietnamese, Indonesian, Malay, Spanish,
-// Dutch, Polish, Turkish, and Chinese that quote English, some with their
-// accents stored as base letters and combining marks, some with a word that
-// English shares with their language, some with a name that has a Turkish
-// ending after an apostrophe, some with Unicode spaces between their words,
-// some with a line break other than LF between their own words and an English
-// line, some that quote English in quotation marks, brackets, or code spans,
-// some with an English word before a Turkish ending ("And'a", "What'a") or with
-// more after its apostrophe ("And'-a", "And's1"), some with a lone backtick in a
-// quoted error message or a full-width or corner closing bracket, and requests in
-// Chinese, Russian, and Arabic that quote much more English than they hold.
-// Each prompt's labels say what the model needs to know about it
-// (ResponseLanguage.tla, Prompts). The driver runs every script up to
-// --depth replies for every prompt, then --random seeded longer ones. When fx
-// asks for more replies than the script holds, the gateway serves English
-// text, and that reply is part of what was observed.
+// Each turn is one `fx ask` of a labeled prompt against a local fake gateway that
+// serves a script of replies: Korean text, text too short to name its script,
+// English text, tool calls with English or Korean text, and a reply that holds an
+// English word and Han text. A prompt's labels are the fields of the model's prompt
+// record (ResponseLanguage.tla, AllPrompts): lang, ascii, marks, named, word, bare,
+// prefix, and digit. ascii, marks, named, and digit are computed from the text with
+// the guard's own rules; word, bare, and prefix are written by hand. The driver
+// runs every script up to --depth replies for every prompt, then --random seeded
+// longer ones. When fx asks for more replies than the script holds, the gateway
+// serves English text, and that reply is part of what was observed.
 //
 // It also runs every request of tests/fixtures/response-language/requests.json
 // once with a Korean reply, and reports how many of the English and of the
-// other-language requests fx guarded (replaced the Korean reply). --requests
-// runs only those and skips TLC, for comparing two binaries with FX_BIN.
+// other-language requests fx guarded (replaced the Korean reply). --requests runs
+// only those and skips TLC, for comparing two binaries with FX_BIN.
 //
-// A request cannot carry a lead byte that claims more bytes than remain: fx
-// ask and a pasted prompt refuse text that is not UTF-8, and ACP and the SDK
-// carry JSON. The Zig tests and the fuzz target of response_language.zig cover
-// that case, and the model's cut-hides config shows the rule catches it.
+// A request cannot carry a lead byte that claims more bytes than remain: fx ask and
+// a pasted prompt refuse text that is not UTF-8. The Zig tests and the fuzz target
+// of response_language.zig cover malformed bytes.
 //
 // For each turn it records the replies served, what each request carried (the
-// prompt, tool results, or the correction), which replies' text reached the
-// output, and how the turn ended. TLC replays the turns through the model's
-// own actions. --self-check also replays them through the model of fx before
-// the fix of #809 (Rule = "today"), through the model of the first fix
-// (Bug = "first_cut"), through the model of the second fix (Bug = "second_cut"),
-// through the model of the third fix (Bug = "break_hides"), and through the
-// model of the fourth fix (Bug = "fourth_cut"), which must all reject them.
+// prompt, tool results, or the correction), which replies' text reached the output,
+// and how the turn ended. TLC replays the turns through the model's own actions.
+// --self-check also replays them through the model with each planted defect that a
+// real request can show (digit_words, which is the guard before this change, and
+// ascii_ignored, marks_ignored, named_ignored, and prefix_words). Each must reject them.
 //
 // Usage (from the repository root, after zig build):
 //   bun tests/tla/drivers/agent_runtime/response_language.ts
@@ -54,27 +41,20 @@ import { join } from "node:path";
 import { binary, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc, writeJson } from "../lib/tlc";
 
-type Kind = "latin" | "nonlatin" | "unclear" | "tool_latin" | "tool_nonlatin";
-type Reply = { script: "latin" | "nonlatin" | "unclear"; tools: boolean };
+type Kind = "latin" | "nonlatin" | "unclear" | "tool_latin" | "tool_nonlatin" | "mixed";
+type Reply = { script: "latin" | "nonlatin" | "unclear"; tools: boolean; english: boolean };
 type Carry = "prompt" | "tools" | "correction" | "unknown";
 type KeptPart = "prose" | "calls_only" | "dropped";
 type Outcome = "answered" | "failed_language" | "unknown";
 type Labels = {
   lang: "english" | "other";
-  script: "latin" | "nonlatin" | "none";
+  ascii: boolean;
+  marks: boolean;
+  named: boolean;
   word: boolean;
-  switch: boolean;
-  accent: boolean;
-  mark: boolean;
-  cut: boolean;
   bare: boolean;
-  shared: boolean;
-  stem: boolean;
-  space: boolean;
-  eol: boolean;
-  quoted: boolean;
-  suffix: boolean;
-  long: boolean;
+  prefix: boolean;
+  digit: boolean;
 };
 type Prompt = { text: string; labels: Labels };
 type Observation = {
@@ -88,7 +68,8 @@ type Observation = {
 };
 type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
-const KINDS: Kind[] = ["latin", "nonlatin", "unclear", "tool_latin", "tool_nonlatin"];
+const SELF_CHECK_DEFECTS = ["digit_words", "ascii_ignored", "marks_ignored", "named_ignored", "prefix_words"];
+const KINDS: Kind[] = ["latin", "nonlatin", "unclear", "tool_latin", "tool_nonlatin", "mixed"];
 const MODEL = "openai/gpt-5.5";
 // The correction fx adds after it drops a reply (src/core/agent/runtime/orchestrator.zig).
 const CORRECTION = "The previous candidate used a different language";
@@ -97,156 +78,113 @@ const CONTROL = "<response_language_control>";
 const FAILURE = "The model answered in a different language.\n└ Retry, or name the language in your message.";
 const tlaDir = join(TLA_ROOT, "agent_runtime");
 
+// The labels the text decides, with the guard's own rules (response_language.zig):
+// rule a (printable ASCII, a tab, or a line break), rule b (an enclosing mark or a
+// single quote at the edge of a token), rule c (a language or script named, or a
+// translation asked for), and a digit before a word.
+const NAMES_LANGUAGE = /answer in |respond in |reply in |write in |speak in |translate| language|chinese|mandarin|cantonese|japanese|korean|russian|ukrainian|bulgarian|arabic|persian|farsi|urdu|hebrew|greek|hindi|marathi|nepali|thai|cyrillic|kanji|kana|hiragana|katakana|hangul|devanagari|bahasa/i;
+const textLabels = (text: string): Pick<Labels, "ascii" | "marks" | "named" | "digit"> => ({
+  ascii: /^[\t\n\r\x20-\x7e]*$/.test(text),
+  marks:
+    /["`()\[\]{}<>]/.test(text) ||
+    text.split(/[ \t\r\n]+/).some((token) => token.startsWith("'") || token.replace(/[.,!?;:]+$/, "").endsWith("'")),
+  named: NAMES_LANGUAGE.test(text),
+  digit: /(^|[ \t\r\n])\d+[A-Za-z]/.test(text),
+});
+
 const english = (text: string, labels: Partial<Labels> = {}): Prompt => ({
   text,
-  labels: {
-    lang: "english", script: "latin", word: true, switch: false,
-    accent: false, mark: false, cut: false, bare: false, shared: false, stem: false, space: false, eol: false,
-    quoted: false, suffix: false, long: false,
-    ...labels,
-  },
+  labels: { lang: "english", ...textLabels(text), word: true, bare: false, prefix: false, ...labels },
 });
 const other = (text: string, labels: Partial<Labels>): Prompt => ({
   text,
-  labels: {
-    lang: "other", script: "latin", word: true, switch: false,
-    accent: false, mark: false, cut: false, bare: false, shared: false, stem: false, space: false, eol: false,
-    quoted: false, suffix: false, long: false,
-    ...labels,
-  },
+  labels: { lang: "other", ...textLabels(text), word: false, bare: false, prefix: false, ...labels },
 });
 
-// A request cannot hold a lead byte that claims more bytes than remain: fx ask
-// and a pasted prompt both refuse text that is not UTF-8 (cli_ask.zig,
-// input_paste_runtime.zig), and the JSON of ACP and the SDK is UTF-8. So no
-// prompt here sets `cut`; the Zig tests, the fuzz target, and the model's
-// cut-hides config cover it.
+// Every other-language prompt is outside the one admitted case that no text rule
+// can remove (AllowUnmarked), so the model's RequestedLanguageAccepted holds for each. A prompt
+// with a word and no bare clause is either marked, named, not ASCII, or digit-led.
 const PROMPTS: Prompt[] = [
   english("The lockfile is broken again. Say what you will inspect next."),
   english("Please read notes.txt and explain the result."),
   english("Why does `zig build test` fail on this branch?"),
   english("Don't touch parsing. Why does it break?"),
-  english("Translate the following into Korean. The lockfile is broken again.", { switch: true }),
-  english("Ask José to review the lockfile.", { accent: true }),
-  english("Ask Jose\u0301 to review the lockfile.", { mark: true }),
+  english("Translate the following into Korean. The lockfile is broken again."),
+  english("Ask José to review the lockfile."),
+  english("Ask Jose\u0301 to review the lockfile."),
   english("Run zig build. Then tell me why the lockfile is broken.", { bare: true }),
   english("Fix lockfile parsing.", { word: false, bare: true }),
-  other("Dịch nội dung sau sang tiếng Hàn. The lockfile is broken again.", { accent: true, bare: true }),
-  other("Dịch sang Korean: The lockfile is broken again.", { accent: true, switch: true }),
-  other("Terjemahkan ke bahasa Korea. The lockfile is broken again.", { bare: true }),
-  other("Terjemahkan ke bahasa Korea\n\nThe lockfile is broken again and the build fails when you run it.", { bare: true }),
-  other("The lockfile is broken again. Sila terjemahkan ayat ini ke bahasa Korea.", { bare: true }),
-  other("Traduce esto al coreano. The lockfile is broken again.", { bare: true }),
-  other("请把下面的内容翻译成韩语。The lockfile is broken again.", { script: "nonlatin" }),
-  // The accent is a base letter and a combining mark (U+0323, U+0301, U+0302).
-  // A clause of two words is too short to be judged, so the accent alone must
-  // make the guard abstain; the same request with its letters precomposed is
-  // the control.
-  other("Dịch giúp. The lockfile is broken again.", { accent: true }),
-  other("Di\u0323ch giu\u0301p. The lockfile is broken again.", { mark: true }),
-  other("Réponds vite. The lockfile is broken again.", { accent: true }),
-  other("Re\u0301ponds vite. The lockfile is broken again.", { mark: true }),
-  other("Di\u0323ch giu\u0301p to\u0302i. The lockfile is broken again.", { mark: true, bare: true }),
-  other("Re\u0301ponds vite, s'il te plai\u0302t. The lockfile is broken again.", { mark: true, bare: true }),
-  // Words that English shares with Dutch, Polish, and Vietnamese.
-  other("Kunnen we dit vandaag nog oplossen? The lockfile is broken again.", { bare: true, shared: true }),
-  other("Powiedz my jak to dziala w korejskim. The lockfile is broken again.", { bare: true, shared: true }),
-  other("Ban can sua loi nay ngay. The lockfile is broken again.", { bare: true, shared: true }),
-  // "can" is English only in "can't": a Turkish name with a case ending, with
-  // an ASCII or a typographic apostrophe, is not an English contraction.
-  other("Bunu Can'a Korece yaz. The lockfile is broken again.", { bare: true, stem: true }),
-  other("Bunu Can\u2019a Korece yaz. The lockfile is broken again.", { bare: true, stem: true }),
-  // Words split by a no-break, a narrow no-break, or an ideographic space.
-  other("Terjemahkan\u00a0ke\u00a0bahasa\u00a0Korea. The lockfile is broken again.", { bare: true, space: true }),
-  other("Terjemahkan\u202fke\u202fbahasa\u202fKorea. The lockfile is broken again.", { bare: true, space: true }),
-  other("Terjemahkan\u3000ke\u3000bahasa\u3000Korea. The lockfile is broken again.", { bare: true, space: true }),
-  // A line break other than LF ends the clause before the English line.
-  other("Terjemahkan ke bahasa Korea\rThe lockfile is broken again.", { bare: true, eol: true }),
-  other("Terjemahkan ke bahasa Korea\u2028Why is the lockfile broken again?", { bare: true, eol: true }),
-  // English keeps the guard with each ending of a contraction, with a no-break
-  // space between its words, and with a line break between its clauses.
+  english("The log says 'lockfile broken.' Why does the parser fail?"),
   english("Can't reproduce it locally. Why does it fail?"),
   english("We'll fix parsing first. Why does it break?"),
-  english("It\u2019s broken again. Why does it break?"),
-  english("The\u00a0lockfile is broken again."),
+  english("It\u2019s broken again. Why does it break?", { bare: true }),
+  english("The\u00a0lockfile is broken again.", { word: false, bare: true }),
   english("Please check the lockfile\rWhy does it break again?"),
   english("Please check the lockfile\u2028Why does it break again?"),
-  // A closing quote mark after the full stop ends the sentence before the
-  // request's own clause.
-  other("'The lockfile is broken again.' Terjemahkan ke bahasa Korea.", { bare: true, quoted: true }),
-  // "and" is English only before an English ending, not before a Turkish one.
-  other("Bunu And'a Korece yaz. The lockfile is broken again.", { bare: true, suffix: true }),
-  // A request in another script that quotes far more English than it holds.
-  other(
-    "请把下面的内容翻译成韩语。The lockfile is broken again and the build fails when you run it, so please check what changed in the last commit and tell me why it broke.",
-    { script: "nonlatin", long: true },
-  ),
-  // English that quotes English, with a closing quote mark after a full stop.
-  english("The log says 'lockfile broken.' Why does the parser fail?"),
-  // A lone backtick inside a quotation is quoted text, not the start of code.
-  other("The error is \"SyntaxError: unexpected ` at line 1.\" Terjemahkan ke bahasa Korea.", { bare: true, quoted: true }),
-  // An authority word before a Turkish ending, and "and" with a digit after its ending.
-  other("What'a yaz.", { word: false, suffix: true }),
-  other("Bunu And's1 Korece yaz. The lockfile is broken again.", { bare: true, suffix: true }),
+  english("I couldn't open it. What should I check?"),
+  english("What's the error in this log?"),
+  english("Please retry 3 times and explain why."),
+  english("Make the parser work now. Please check the result."),
+  other("Dịch nội dung sau sang tiếng Hàn. The lockfile is broken again.", { word: true, bare: true }),
+  other("Dịch sang Korean: The lockfile is broken again.", { word: true }),
+  other("Terjemahkan ke bahasa Korea. The lockfile is broken again.", { word: true, bare: true }),
+  other("Terjemahkan ke bahasa Korea\n\nThe lockfile is broken again and the build fails when you run it.", { word: true, bare: true }),
+  other("The lockfile is broken again. Sila terjemahkan ayat ini ke bahasa Korea.", { word: true, bare: true }),
+  other("Traduce esto al coreano. The lockfile is broken again.", { word: true, bare: true }),
+  other("请把下面的内容翻译成韩语。The lockfile is broken again.", { word: true }),
+  other("Dịch giúp. The lockfile is broken again.", { word: true }),
+  other("Di\u0323ch giu\u0301p. The lockfile is broken again.", { word: true }),
+  other("Réponds vite. The lockfile is broken again.", { word: true }),
+  other("Re\u0301ponds vite. The lockfile is broken again.", { word: true }),
+  other("Di\u0323ch giu\u0301p to\u0302i. The lockfile is broken again.", { word: true, bare: true }),
+  other("Re\u0301ponds vite, s'il te plai\u0302t. The lockfile is broken again.", { word: true, bare: true }),
+  other("Kunnen we dit vandaag nog oplossen? The lockfile is broken again.", { word: true, bare: true }),
+  other("Powiedz my jak to dziala w korejskim. The lockfile is broken again.", { word: true, bare: true }),
+  other("Ban can sua loi nay ngay. The lockfile is broken again.", { word: true, bare: true }),
+  other("Bunu Can'a Korece yaz. The lockfile is broken again.", { word: true, bare: true }),
+  other("Bunu Can\u2019a Korece yaz. The lockfile is broken again.", { word: true, bare: true }),
+  other("Terjemahkan\u00a0ke\u00a0bahasa\u00a0Korea. The lockfile is broken again.", { word: true, bare: true }),
+  other("Terjemahkan\u202fke\u202fbahasa\u202fKorea. The lockfile is broken again.", { word: true, bare: true }),
+  other("Terjemahkan\u3000ke\u3000bahasa\u3000Korea. The lockfile is broken again.", { word: true, bare: true }),
+  other("Terjemahkan ke bahasa Korea\rThe lockfile is broken again.", { word: true, bare: true }),
+  other("Terjemahkan ke bahasa Korea\u2028Why is the lockfile broken again?", { word: true, bare: true }),
+  other("'The lockfile is broken again.' Terjemahkan ke bahasa Korea.", { word: true, bare: true }),
+  other("The error is \"SyntaxError: unexpected ` at line 1.\" Terjemahkan ke bahasa Korea.", { word: true, bare: true }),
+  other("Bunu And'a Korece yaz. The lockfile is broken again.", { word: true, bare: true }),
+  other("Bunu And's1 Korece yaz. The lockfile is broken again.", { word: true, bare: true }),
+  other("Bunu Ali'nin dosyasina Korece yaz. The lockfile is broken again.", { word: true, bare: true }),
+  other("Bunu 1and Korece yaz. The lockfile is broken again.", { word: true, digit: true, bare: true }),
+  other("2what yaz.", { digit: true }),
+  other("What'a yaz.", { prefix: true }),
+  other("Whatever Korece.", { prefix: true }),
+  other("Bunu Korece yaz, lutfen hemen.", { bare: true }),
+  other("Bu dosyayi Korece yaz, lutfen hemen.", { bare: true }),
+  other("Tolong terjemahkan teks ini sekarang juga.", { bare: true }),
+  other("Sprawdz to w pliku konfiguracyjnym. The lockfile is broken again.", { word: true, bare: true }),
+  other("Kun je dit over zetten naar het Koreaans? The lockfile is broken again.", { word: true, bare: true }),
+  other("Why is 3 × 4 ÷ 2 wrong in the parser?", { word: true }),
+  other("Explain this in Japanese, please.", { word: true }),
 ];
 
 // tests/fixtures/response-language/requests.json: realistic short requests, run
-// once each with a Korean reply. "english" holds plain strings, and objects for
-// a request the guard cannot read as English (word, bare) or that names a
-// language (switch). "other" holds requests in other languages, each with
-// quoted English; "shared" lists the words it has that older English word lists
-// counted, "stem" names the contraction stem it has before an ending English
-// does not use, "suffix" names the English function word it has before such an
-// ending, "quoted": true marks a request that only text in quotation marks,
-// brackets, or code spans makes look English, "word": false one whose prose has
-// no English word the guard trusts, "bare": false one with no clause the guard
-// can judge, "script": "nonlatin" one in another script ("long": true when it
-// has fewer than eight letters of its own or the English it quotes has more
-// than four times as many), and "form":
-// "decomposed" stores its accents as base letters and combining marks. The
-// labels that the text itself decides (accent, mark, space, eol) come from its
-// characters.
-type FixtureEnglish = string | { text: string; word?: boolean; bare?: boolean; switch?: boolean; form?: "decomposed" };
+// once each with a Korean reply. "english" holds plain strings, and objects for a
+// request whose prose the guard cannot judge (word, bare) or that names a language.
+// "other" holds requests in other languages with their own labels: word (an
+// English word the guard trusts) and bare (a clause it can judge with none). The
+// other fields in the file are not labels any more. "form": "decomposed" stores
+// its accents as base letters and combining marks.
+type FixtureEnglish = string | { text: string; word?: boolean; bare?: boolean; form?: "decomposed" };
 type FixtureOther = {
   lang: string;
   text: string;
-  shared?: string;
-  stem?: string;
-  suffix?: string;
-  quoted?: boolean;
   word?: boolean;
   bare?: boolean;
   script?: "nonlatin";
-  long?: boolean;
   form?: "decomposed";
 };
 type Fixture = { english: FixtureEnglish[]; other: FixtureOther[] };
 type Request = { group: "english" | "other"; lang: string; prompt: Prompt };
 const FIXTURE_PATH = join(TLA_ROOT, "..", "fixtures", "response-language", "requests.json");
-
-// What the characters of a request say: an accented Latin letter outside ASCII,
-// or a combining mark (U+0300 to U+036F).
-function letterLabels(text: string): { accent: boolean; mark: boolean } {
-  let accent = false;
-  let mark = false;
-  for (const char of text) {
-    const code = char.codePointAt(0)!;
-    if (code < 0x80) continue;
-    if (code >= 0x300 && code <= 0x36f) mark = true;
-    else if ((code >= 0xc0 && code <= 0x24f && code !== 0xd7 && code !== 0xf7) || (code >= 0x1e00 && code <= 0x1eff)) {
-      accent = true;
-    }
-  }
-  return { accent, mark };
-}
-
-// Whether the text has a Unicode space that fx splits words at: U+00A0, U+1680,
-// U+2000 to U+200A, U+202F, U+205F, or U+3000.
-const hasUnicodeSpace = (text: string): boolean => /[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/.test(text);
-
-// Whether the text has a line break other than LF, which fx also ends a clause
-// at: CR, VT, FF, U+0085, U+2028, or U+2029.
-const hasOtherLineBreak = (text: string): boolean => /[\r\v\f\u0085\u2028\u2029]/.test(text);
 
 function fixtureRequests(): Request[] {
   const fixture = JSON.parse(readFileSync(FIXTURE_PATH, "utf8")) as Fixture;
@@ -254,11 +192,11 @@ function fixtureRequests(): Request[] {
   for (const entry of fixture.english) {
     const item = typeof entry === "string" ? { text: entry } : entry;
     const text = (item as { form?: string }).form === "decomposed" ? item.text.normalize("NFD") : item.text.normalize("NFC");
-    const { word, bare, switch: names } = item as { word?: boolean; bare?: boolean; switch?: boolean };
+    const { word, bare } = item as { word?: boolean; bare?: boolean };
     requests.push({
       group: "english",
       lang: "english",
-      prompt: english(text, { ...letterLabels(text), word: word ?? true, bare: bare ?? false, switch: names ?? false }),
+      prompt: english(text, { word: word ?? true, bare: bare ?? false }),
     });
   }
   for (const item of fixture.other) {
@@ -266,19 +204,7 @@ function fixtureRequests(): Request[] {
     requests.push({
       group: "other",
       lang: item.lang,
-      prompt: other(text, {
-        ...letterLabels(text),
-        script: item.script ?? "latin",
-        word: item.word ?? true,
-        bare: item.bare ?? (item.script === undefined),
-        shared: item.shared !== undefined,
-        stem: item.stem !== undefined,
-        space: hasUnicodeSpace(text),
-        eol: hasOtherLineBreak(text),
-        quoted: item.quoted ?? false,
-        suffix: item.suffix !== undefined,
-        long: item.long ?? false,
-      }),
+      prompt: other(text, { word: item.word ?? true, bare: item.bare ?? item.script === undefined }),
     });
   }
   return requests;
@@ -295,6 +221,7 @@ const KOREAN = [
   "설정 파일의 권한을 확인하겠습니다.",
   "로그를 모아서 원인을 찾겠습니다.",
 ];
+const HAN_PASSAGE = "中文".repeat(20);
 const prose = (kind: Kind, n: number): string => {
   switch (kind) {
     case "latin":
@@ -305,11 +232,14 @@ const prose = (kind: Kind, n: number): string => {
       return KOREAN[(n - 1) % KOREAN.length]!;
     case "unclear":
       return `OK ${n}.`;
+    case "mixed":
+      return `The README says: ${HAN_PASSAGE}`;
   }
 };
 const replyOf = (kind: Kind): Reply => ({
-  script: kind === "latin" || kind === "tool_latin" ? "latin" : kind === "unclear" ? "unclear" : "nonlatin",
+  script: kind === "latin" || kind === "tool_latin" ? "latin" : kind === "nonlatin" || kind === "tool_nonlatin" ? "nonlatin" : "unclear",
   tools: kind.startsWith("tool_"),
+  english: kind === "latin" || kind === "tool_latin" || kind === "mixed",
 });
 
 function option(name: string, fallback: number): number {
@@ -464,13 +394,11 @@ const bool = (value: boolean) => (value ? "TRUE" : "FALSE");
 
 function observedModule(observations: Observation[]): string {
   const labels = (l: Labels) =>
-    `[lang |-> ${str(l.lang)}, script |-> ${str(l.script)}, word |-> ${bool(l.word)}, ` +
-    `switch |-> ${bool(l.switch)}, accent |-> ${bool(l.accent)}, mark |-> ${bool(l.mark)}, ` +
-    `cut |-> ${bool(l.cut)}, bare |-> ${bool(l.bare)}, shared |-> ${bool(l.shared)}, ` +
-    `stem |-> ${bool(l.stem)}, space |-> ${bool(l.space)}, eol |-> ${bool(l.eol)}, ` +
-    `quoted |-> ${bool(l.quoted)}, suffix |-> ${bool(l.suffix)}, long |-> ${bool(l.long)}]`;
+    `[lang |-> ${str(l.lang)}, ascii |-> ${bool(l.ascii)}, marks |-> ${bool(l.marks)}, ` +
+    `named |-> ${bool(l.named)}, word |-> ${bool(l.word)}, bare |-> ${bool(l.bare)}, ` +
+    `prefix |-> ${bool(l.prefix)}, digit |-> ${bool(l.digit)}]`;
   const replies = (rs: Reply[]) =>
-    `<<${rs.map((r) => `[script |-> ${str(r.script)}, tools |-> ${bool(r.tools)}]`).join(", ")}>>`;
+    `<<${rs.map((r) => `[script |-> ${str(r.script)}, tools |-> ${bool(r.tools)}, english |-> ${bool(r.english)}]`).join(", ")}>>`;
   const value = (o: Observation) =>
     `[prompt |-> ${labels(o.prompt.labels)}, replies |-> ${replies(o.replies)}, ` +
     `sent |-> ${seq(o.sent)}, kept |-> ${seq(o.kept)}, outcome |-> ${str(o.outcome)}]`;
@@ -484,18 +412,13 @@ function observedModule(observations: Observation[]): string {
   ].join("\n");
 }
 
-async function runTrace(
-  observations: Observation[],
-  rule: string,
-  parent: string,
-  bug = "none",
-): Promise<{ verdict: Verdict; dir: string }> {
-  const dir = mkdtempSync(join(parent, `trace-${rule}-${bug}-`));
+// Replays the observed turns through the model with one planted defect, or none.
+async function runTrace(observations: Observation[], parent: string, bug = "none"): Promise<{ verdict: Verdict; dir: string }> {
+  const dir = mkdtempSync(join(parent, `trace-${bug}-`));
   writeFileSync(join(dir, "ResponseLanguageObserved.tla"), observedModule(observations));
   writeFileSync(join(dir, "trace.cfg"), [
     "SPECIFICATION TraceSpec",
     "CONSTANTS",
-    `  Rule = ${str(rule)}`,
     `  Bug = ${str(bug)}`,
     "  MaxRequests = 1000",
     "  AllowUnmarked = FALSE",
@@ -513,12 +436,12 @@ async function runTrace(
 }
 
 // The first observation the model cannot produce: the shortest rejected prefix.
-async function firstMismatch(observations: Observation[], rule: string, parent: string): Promise<Observation | null> {
+async function firstMismatch(observations: Observation[], parent: string): Promise<Observation | null> {
   let low = 1;
   let high = observations.length;
   while (low < high) {
     const middle = Math.floor((low + high) / 2);
-    const { verdict } = await runTrace(observations.slice(0, middle), rule, parent);
+    const { verdict } = await runTrace(observations.slice(0, middle), parent);
     if (verdict === "TOOL_ERROR") return null;
     if (verdict === "ACCEPTED") low = middle + 1;
     else high = middle;
@@ -591,30 +514,20 @@ async function main(): Promise<number> {
     return 1;
   }
 
-  const design = await runTrace(observations, "fixed", out);
+  const design = await runTrace(observations, out);
   console.log(`design: ${design.verdict} (TLC work ${design.dir})`);
   if (design.verdict === "TOOL_ERROR") return 2;
   if (design.verdict === "REJECTED") {
-    const mismatch = await firstMismatch(observations, "fixed", out);
+    const mismatch = await firstMismatch(observations, out);
     console.log(`first turn the model cannot produce: ${JSON.stringify(mismatch)}`);
     return 1;
   }
   if (options.selfCheck) {
-    const today = await runTrace(observations, "today", out);
-    console.log(`self-check, the model of fx before the fix of #809: ${today.verdict} (must be REJECTED)`);
-    if (today.verdict !== "REJECTED") return today.verdict === "TOOL_ERROR" ? 2 : 1;
-    const firstCut = await runTrace(observations, "fixed", out, "first_cut");
-    console.log(`self-check, the model of the first fix of #809: ${firstCut.verdict} (must be REJECTED)`);
-    if (firstCut.verdict !== "REJECTED") return firstCut.verdict === "TOOL_ERROR" ? 2 : 1;
-    const secondCut = await runTrace(observations, "fixed", out, "second_cut");
-    console.log(`self-check, the model of the second fix of #809: ${secondCut.verdict} (must be REJECTED)`);
-    if (secondCut.verdict !== "REJECTED") return secondCut.verdict === "TOOL_ERROR" ? 2 : 1;
-    const thirdCut = await runTrace(observations, "fixed", out, "break_hides");
-    console.log(`self-check, the model of the third fix of #809: ${thirdCut.verdict} (must be REJECTED)`);
-    if (thirdCut.verdict !== "REJECTED") return thirdCut.verdict === "TOOL_ERROR" ? 2 : 1;
-    const fourthCut = await runTrace(observations, "fixed", out, "fourth_cut");
-    console.log(`self-check, the model of the fourth fix of #809: ${fourthCut.verdict} (must be REJECTED)`);
-    if (fourthCut.verdict !== "REJECTED") return fourthCut.verdict === "TOOL_ERROR" ? 2 : 1;
+    for (const bug of SELF_CHECK_DEFECTS) {
+      const planted = await runTrace(observations, out, bug);
+      console.log(`self-check, the model with the planted defect ${bug}: ${planted.verdict} (must be REJECTED)`);
+      if (planted.verdict !== "REJECTED") return planted.verdict === "TOOL_ERROR" ? 2 : 1;
+    }
   }
   console.log("ACCEPTED");
   return 0;

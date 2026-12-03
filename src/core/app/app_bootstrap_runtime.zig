@@ -590,7 +590,13 @@ pub fn Runtime(comptime App: type) type {
             app_permission_runtime.Runtime(App).initMode(app, agent, permission_mode);
             app.permission_engine.replaceRules(app.alloc, startup.takePermissionRules());
             app.agent_step_limit = startup.agent_step_limit;
-            if (comptime @hasField(App, "personal_shortcuts")) app.personal_shortcuts.map = startup.personal_shortcuts;
+            if (comptime @hasField(App, "personal_shortcuts")) {
+                if (startup.personal_shortcuts) |map| {
+                    app.personal_shortcuts.map = map.*;
+                } else {
+                    app.personal_shortcuts.map.clear();
+                }
+            }
             agent.worker.agent_turn_settings.max_tool_result_bytes = startup.max_tool_result_bytes;
             agent.worker.agent_turn_settings.auto_compact_percent = startup.auto_compact_percent;
             if (comptime @hasField(App, "context_limits")) app.context_limits = startup.context_limits;
@@ -683,20 +689,22 @@ pub fn Runtime(comptime App: type) type {
             if (app.requested_resume == null) {
                 const welcome_message = try deps.welcome_message(app.alloc);
                 defer app.alloc.free(welcome_message);
-                var welcome_preview_buf: [96]u8 = undefined;
-                const welcome_preview = debug_trace.terminalPreview(welcome_preview_buf[0..], welcome_message);
-                debug_trace.logf(
-                    "paint",
-                    "welcome_write bytes={d} reserved_rows={d} has_version={s} has_help={s} has_feedback={s} preview=\"{s}\"",
-                    .{
-                        welcome_message.len,
-                        ui_render.welcome_message_reserved_rows,
-                        if (std.mem.find(u8, welcome_message, " v") != null) "true" else "false",
-                        if (std.mem.find(u8, welcome_message, "Run /help") != null) "true" else "false",
-                        if (std.mem.find(u8, welcome_message, "Feedback?") != null) "true" else "false",
-                        welcome_preview,
-                    },
-                );
+                if (debug_trace.isScopeEnabled("paint")) {
+                    var welcome_preview_buf: [96]u8 = undefined;
+                    const welcome_preview = debug_trace.terminalPreview(welcome_preview_buf[0..], welcome_message);
+                    debug_trace.logf(
+                        "paint",
+                        "welcome_write bytes={d} reserved_rows={d} has_version={s} has_help={s} has_feedback={s} preview=\"{s}\"",
+                        .{
+                            welcome_message.len,
+                            ui_render.welcome_message_reserved_rows,
+                            if (std.mem.find(u8, welcome_message, " v") != null) "true" else "false",
+                            if (std.mem.find(u8, welcome_message, "Run /help") != null) "true" else "false",
+                            if (std.mem.find(u8, welcome_message, "Feedback?") != null) "true" else "false",
+                            welcome_preview,
+                        },
+                    );
+                }
                 try app.writeTranscriptClassified(welcome_message, true, .welcome);
                 // Fresh sessions only: on resume the transcript must stay
                 // empty until the deferred session load replays history.
@@ -748,7 +756,11 @@ pub fn Runtime(comptime App: type) type {
                 }
                 for (startup.config_diagnostics) |diagnostic| {
                     const text = diagnostic.note() orelse continue;
-                    try app.writeDomainNotice(.{ .topic = "note", .tone = .information, .body = text }, true);
+                    try app.writeDomainNotice(.{
+                        .topic = "note",
+                        .tone = if (diagnostic.isWarning()) .warning else .information,
+                        .body = text,
+                    }, true);
                 }
             }
             if (comptime @hasField(App, "prompt_history")) {

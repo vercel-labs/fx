@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
 const configured_provider = @import("configured_provider.zig");
@@ -189,7 +190,7 @@ test "configured provider identity serializes its binding and rejects rebinding"
     try std.testing.expect(!unbound.same_authority(bound));
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
-    try std.json.Stringify.value(bound, .{}, &output.writer);
+    try text_utils.writeJsonCompact(bound, &output.writer);
     var decoded = try std.json.parseFromSlice(ProviderId, alloc, output.written(), .{});
     defer decoded.deinit();
     try std.testing.expectEqualStrings("local", decoded.value.label());

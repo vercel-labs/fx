@@ -11,9 +11,9 @@ const managed_execution = @import("../../core/execution/managed_execution.zig");
 const managed_contract = @import("../../core/execution/managed_execution_contract.zig");
 const quiet_notice = @import("../../core/execution/quiet_notice.zig");
 const mcp_call_bridge = @import("../../core/mcp_host/mcp_call_bridge.zig");
-const mcp_call_capability = @import("../../core/tooling/mcp_call_capability.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
+const testing_pid = @import("../../core/shared/testing_pid.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
@@ -1075,7 +1075,7 @@ fn withJsonStringField(
     errdefer out.deinit();
     out.writer.writeAll(body[0 .. body.len - 1]) catch return error.OutOfMemory;
     out.writer.writeAll(",\"" ++ name ++ "\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('}') catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -2438,7 +2438,7 @@ fn cloneTerminalFailure(
     if (result == .success) return runtimeFailure(ctx, error.InvalidTerminalResult);
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer out.deinit();
-    std.json.Stringify.value(result, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(result, &out.writer) catch
         return error.OutOfMemory;
     return .{ .failure = try out.toOwnedSlice() };
 }
@@ -3689,6 +3689,74 @@ test "FXC-2113: a shell placement refusal gives the plain provider reason as dis
     try std.testing.expectEqualStrings(tool_admission.refusal_prefix ++ "the sandbox provider cannot be used: fx-test \"reason", plain);
 }
 
+test "FXC-2621: a settings read refusal fills the display sink with the plain settings path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home_name = "bad\x1b[31m\x07\n\"home";
+    try tmp.dir.createDirPath(io_mod.getIo(), home_name ++ "/sandbox");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/sandbox/config.json", .data = remote_rule_config });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/settings.json", .data = "not json" });
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, home_name);
+    const policy = try sandbox_runner.load(std.testing.allocator, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer policy.destroy();
+    policy.remote_host.env = .{ .vercel_token = remote_test_token, .home = "/Users/example" };
+    try primeRemoteLoginUser(policy);
+    var display: ?[]u8 = null;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = "/Users/example/work",
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .display_output_sink = &display,
+    };
+    const text = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, text, "could not read settings ") != null);
+    try std.testing.expect(std.mem.find(u8, text, "bad\\x1b[31m\\x07\\x0a&quot;home/settings.json") != null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    const plain = display orelse return error.TestExpectedDisplay;
+    try std.testing.expect(std.mem.find(u8, plain, "could not read settings ") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "bad\\x1b[31m\\x07\\x0a\"home/settings.json") != null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
+}
+
+test "FXC-2621: an ensureRemote refusal fills the display sink with the plain workspace folder" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const missing_root = try arena.print("{s}/bad\x1b[31m\x07\n\"ws", .{root});
+    var display: ?[]u8 = null;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = missing_root,
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .display_output_sink = &display,
+    };
+    const text = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, text, "the workspace folder ") != null);
+    try std.testing.expect(std.mem.find(u8, text, "bad\\x1b[31m\\x07\\x0a&quot;ws could not be resolved") != null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    const plain = display orelse return error.TestExpectedDisplay;
+    try std.testing.expect(std.mem.find(u8, plain, "bad\\x1b[31m\\x07\\x0a\"ws could not be resolved") != null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
+}
+
 test "a run whose provider failed to prepare is refused, and starts nothing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4049,7 +4117,7 @@ test "shell request correction suggests only unambiguous repairs without executi
         try std.testing.expectEqualStrings("invalid_shell_request", detail.get("code").?.string);
         try std.testing.expect(!detail.get("executed").?.bool);
         try std.testing.expect(detail.get("problems").?.array.items.len > 0);
-        try std.testing.expect((try tool_result_errors.inspectTerminalActionFieldCorrection(alloc, failure)) != null);
+        try std.testing.expect((try tool_result_errors.inspectTerminalActionFieldCorrection(failure)) != null);
         if (case.retry) |expected| {
             const json = try std.json.Stringify.valueAlloc(alloc, detail.get("retry_with").?, .{});
             defer alloc.free(json);
@@ -6505,7 +6573,7 @@ fn recordedShell(t: *TtySteeringCancelTest, session_id: []const u8) !RecordedShe
     const pid_text = (record.get("pid") orelse return error.TestMissingPid).string;
     const lifecycle = (record.get("lifecycle") orelse return error.TestUnexpectedResult).string;
     return .{
-        .pid = try std.fmt.parseInt(std.posix.pid_t, pid_text, 10),
+        .pid = try testing_pid.parse(pid_text),
         .closed = std.mem.eql(u8, lifecycle, "closed"),
     };
 }
@@ -6697,6 +6765,9 @@ test "a turn cancel stops a steered tty command while the terminal client is ful
         t.release(fillers[0..filled], 0);
         return error.SkipZigTest;
     };
+    // The release task borrows `t` and its fillers: a test that fails before
+    // the await leaves nothing running against them.
+    errdefer _ = releaser.await(io) catch {};
     try stopSteeringDetached(t.context(), 5);
     // The stops run in the background; a close's shutdown awaits them.
     t.runtime.shutdown();

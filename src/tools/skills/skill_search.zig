@@ -177,11 +177,11 @@ fn renderRawSearch(
             description_limit,
         );
         try out.writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(skill.name, .{}, &out.writer);
+        try text_utils.writeJsonCompact(skill.name, &out.writer);
         try out.writer.writeAll(",\"description\":");
-        try std.json.Stringify.value(skill.description[0..description_end], .{}, &out.writer);
+        try text_utils.writeJsonCompact(skill.description[0..description_end], &out.writer);
         try out.writer.writeAll(",\"location\":");
-        try std.json.Stringify.value(skill.path, .{}, &out.writer);
+        try text_utils.writeJsonCompact(skill.path, &out.writer);
         try out.writer.writeByte('}');
     }
     const items_end = out.written().len;
@@ -190,7 +190,7 @@ fn renderRawSearch(
         total_matches,
         if (next_cursor != null) "true" else "false",
     });
-    try std.json.Stringify.value(next_cursor, .{}, &out.writer);
+    try text_utils.writeJsonCompact(next_cursor, &out.writer);
     try out.writer.writeByte('}');
     return .{
         .bytes = try out.toOwnedSlice(),

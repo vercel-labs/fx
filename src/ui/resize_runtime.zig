@@ -186,6 +186,15 @@ fn reanchorTopForFrame(shell: *TranscriptRuntime, metrics: *Metrics) !void {
     );
 }
 
+fn terminalInputWaiting(terminal: anytype) bool {
+    const Terminal = switch (@typeInfo(@TypeOf(terminal))) {
+        .pointer => |pointer| pointer.child,
+        else => @TypeOf(terminal),
+    };
+    if (comptime !@hasDecl(Terminal, "inputWaiting")) return false;
+    return terminal.inputWaiting();
+}
+
 pub fn collectResizeFacts(
     terminal: anytype,
     shell: *TranscriptRuntime,
@@ -200,7 +209,10 @@ pub fn collectResizeFacts(
 
     if (supports_resize_signal) {
         if (cursor_probe_allowed) resumeResizeCursorProbeAfterPaste(probe, now);
-        switch (probe.poll(now)) {
+        // A reply that waits unread was only read late, so a due deadline
+        // waits while terminal bytes wait.
+        const probe_result: cursor_probe.PollResult = if (probe.due(now) and terminalInputWaiting(terminal)) .none else probe.poll(now);
+        switch (probe_result) {
             .none => {},
             .probe_timed_out => {
                 debug_trace.logf("resize", "cursor_measure_failed err=Timeout", .{});
@@ -790,6 +802,47 @@ fn launchTestLayout() Layout {
         .divider_bottom_row = 24,
         .hint_row = 22,
     };
+}
+
+const InputWaitingTerminal = struct {
+    waiting: bool,
+
+    pub fn inputWaiting(self: InputWaitingTerminal) bool {
+        return self.waiting;
+    }
+
+    fn queryLayout(_: InputWaitingTerminal, _: u16) !Layout {
+        return error.TestUnexpectedLayoutQuery;
+    }
+
+    fn requestResizeCursorPosition(_: InputWaitingTerminal, _: cursor_probe.Protocol) !void {
+        return error.TestUnexpectedCursorProbe;
+    }
+};
+
+test "a resize cursor probe whose reply waits unread does not time out" {
+    if (!supports_resize_signal) return error.SkipZigTest;
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    shell.layout = launchTestLayout();
+    shell.pending_resize_observation = .{
+        .layout = launchTestLayout(),
+        .apply_after_ms = 0,
+        .expected_row = 13,
+        .result = .awaiting,
+        .phase = .live,
+    };
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    try probe.begin(.ansi_tagged, 1);
+    var resize_interlock = ResizeApprovalInterlock{};
+
+    try collectResizeFacts(InputWaitingTerminal{ .waiting = true }, &shell, &metrics, &probe, &resize_interlock, 2, 0, true);
+    try std.testing.expect(probe.mode == .waiting);
+    try std.testing.expect(resizeObservationAwaiting(shell.pending_resize_observation));
+
+    try collectResizeFacts(InputWaitingTerminal{ .waiting = false }, &shell, &metrics, &probe, &resize_interlock, 2, 0, true);
+    try std.testing.expect(probe.mode != .waiting);
 }
 
 const InvalidLayoutTerminal = struct {

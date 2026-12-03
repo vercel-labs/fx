@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shlex
 import tempfile
 import types
+import time
 import unittest
 from unittest import mock
 
@@ -37,7 +39,10 @@ CONTROL_SECTIONS = "  [ 1] .rodata PROGBITS\n  [ 2] .text PROGBITS\n"
 
 class LinuxPlatformTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-linux-")
+        # Zig's --verbose-link prints link paths without quotes, so a link input
+        # under a path with whitespace cannot be read back; keep the root free of it.
+        parent = "/tmp" if any(c.isspace() for c in tempfile.gettempdir()) else None
+        self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-linux-", dir=parent)
         self.root = pathlib.Path(self.temporary_directory.name)
         self.paths = PipelinePaths.create(self.root / "run")
 
@@ -129,6 +134,19 @@ class LinuxPlatformTests(unittest.TestCase):
         argv = linux._zig_cc_argv(toolchain, (self.root / "a.o",), self.root / "out")
         self.assertEqual("x86_64-linux", argv[argv.index("-target") + 1])
 
+    def test_elf_layout_fields_stay_on_their_line(self) -> None:
+        headers = CONTROL_HEADERS.replace("  Type:                              EXEC (Executable file)\n", "  Type:\n")
+        self.assertIsNone(linux.parse_elf_layout(headers, "", CONTROL_SECTIONS)["type"])
+
+    def test_elf_layout_reading_is_linear_on_blank_lines(self) -> None:
+        # An indent that may cross lines retries every later blank line from
+        # each line start, which is quadratic: seconds at this size.
+        start = time.perf_counter()
+        layout = linux.parse_elf_layout(" \n" * 40_000 + CONTROL_HEADERS, "", CONTROL_SECTIONS)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+        self.assertEqual("AArch64", layout["machine"])
+
     def test_elf_layout_reads_the_static_control_contract(self) -> None:
         layout = linux.parse_elf_layout(CONTROL_HEADERS, "", CONTROL_SECTIONS)
 
@@ -146,6 +164,46 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertTrue(layout["has_tls"])
         self.assertFalse(layout["has_notes"])
         self.assertEqual([], layout["profile_sections"])
+
+    def link_instrumented_with_sections(self, sections: str) -> None:
+        paths = types.SimpleNamespace(
+            selector="seed", root=pathlib.Path("/tmp"), logs=pathlib.Path("/tmp"),
+            instrumented_object=pathlib.Path("/tmp/fx.o"), instrumented_binary=pathlib.Path("/tmp/fx"),
+        )
+        toolchain = types.SimpleNamespace(profile_runtime=pathlib.Path("/tmp/rt.a"))
+        with mock.patch.object(linux, "_zig_cc_argv", return_value=("cc",)), \
+                mock.patch.object(linux, "run_checked"), \
+                mock.patch.object(linux, "_require_nonempty_file"), \
+                mock.patch.object(linux, "_readelf", return_value=sections):
+            linux.link_instrumented(toolchain, paths, {})
+
+    def test_instrumented_profile_sections_match_whole_names(self) -> None:
+        table = (
+            "Section Headers:\n"
+            "  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al\n"
+            "  [ 0]                   NULL            0000000000000000 000000 000000 00      0   0  0\n"
+            "  [ 1] .text             PROGBITS        0000000000001000 001000 000100 00  AX  0   0 16\n"
+            "  [ 2] {cnts}   PROGBITS        0000000000002000 002000 000010 00  WA  0   0  8\n"
+            "  [ 3] {data}   PROGBITS        0000000000002010 002010 000010 00  WA  0   0  8\n"
+        )
+        self.link_instrumented_with_sections(table.format(cnts="__llvm_prf_cnts", data="__llvm_prf_data"))
+        for cnts, data in (
+            ("__llvm_prf_cnts_x", "__llvm_prf_data_x"),
+            ("__llvm_prf_cnts", ".rodata.__llvm_prf_data"),
+        ):
+            with self.subTest(cnts=cnts, data=data), self.assertRaisesRegex(PgsoError, "lacks profile sections"):
+                self.link_instrumented_with_sections(table.format(cnts=cnts, data=data))
+        # A row with no name gives its type, which is no profile section.
+        with self.assertRaisesRegex(PgsoError, "lacks profile sections"):
+            self.link_instrumented_with_sections(table.format(cnts="               ", data="__llvm_prf_data"))
+        # A name that only mentions a section, outside the table, does not count.
+        with self.assertRaisesRegex(PgsoError, "lacks profile sections"):
+            self.link_instrumented_with_sections(
+                table.format(cnts=".text.1", data=".text.2") + "Key: __llvm_prf_cnts __llvm_prf_data\n"
+            )
+        # The layout lists the profile sections by their whole names.
+        layout = linux.parse_elf_layout(CONTROL_HEADERS, "", table.format(cnts="__llvm_prf_cnts_x", data=".data"))
+        self.assertEqual(["__llvm_prf_cnts_x"], layout["profile_sections"])
 
     def test_candidate_must_match_the_control_layout_without_profile_sections(self) -> None:
         control = {"elf_layout": linux.parse_elf_layout(CONTROL_HEADERS, "", CONTROL_SECTIONS)}
@@ -297,10 +355,26 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual({"main": 0x10FE670, "fx.foo bar": 0x10FE680}, found)
 
         self.assertEqual(["dead"], linux.check_applied_order(["main", "dead", "fx.foo bar"], found, removed))
+        folded = {**found, "fx.folded": 0x10FE670}
+        self.assertEqual(
+            ["dead"],
+            linux.check_applied_order(["main", "dead", "fx.foo bar", "fx.folded"], folded, removed),
+        )
+        with self.assertRaisesRegex(PgsoError, "did not apply the profile function order"):
+            linux.check_applied_order(["fx.foo bar", "main", "fx.folded"], folded, removed)
         with self.assertRaisesRegex(PgsoError, "not removed"):
             linux.check_applied_order(["main", "gone"], found, removed)
         with self.assertRaisesRegex(PgsoError, "did not apply the profile function order"):
             linux.check_applied_order(["fx.foo bar", "main"], found, removed)
+
+    def test_candidate_link_stderr_allows_only_crt1_addrsig_warning(self) -> None:
+        linux.check_candidate_link_stderr("")
+        linux.check_candidate_link_stderr(
+            "ld.lld: warning: /cache/crt1.o: --icf=safe conservatively ignores "
+            "SHT_LLVM_ADDRSIG [index 6] with sh_link=0 (likely created using objcopy or ld -r)\n"
+        )
+        with self.assertRaisesRegex(PgsoError, "unexpected candidate linker stderr"):
+            linux.check_candidate_link_stderr("ld.lld: warning: other.o: something else\n")
 
     def test_public_api_keeps_every_symbol_the_seed_defines(self) -> None:
         with mock.patch.object(
@@ -373,6 +447,7 @@ class LinuxPlatformTests(unittest.TestCase):
                 elif "--symbols" in argv:
                     stdout = "     1: 0000000000000000    16 FUNC    LOCAL  DEFAULT    3 fx.main\n"
                 else:
+                    self.assertIn("--icf=safe", argv)
                     map_path = next(item for item in argv if item.startswith("-Map="))
                     pathlib.Path(map_path.removeprefix("-Map=")).write_text(link_map)
                     pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"candidate")
@@ -388,25 +463,28 @@ class LinuxPlatformTests(unittest.TestCase):
             link(unnamed)
 
     def test_only_fx_objects_get_function_sections(self) -> None:
-        self.assertEqual(("-function-sections",), linux.candidate_object_flags(self.paths))
+        self.assertEqual(("-function-sections", "-data-sections", "--addrsig"), linux.candidate_object_flags(self.paths))
         benchmark = PipelinePaths.create(self.root / "bench", selector="ui_activity")
         self.assertEqual((), linux.candidate_object_flags(benchmark))
 
     def test_only_x86_64_asks_for_the_cold_code_machine_outliner(self) -> None:
         # AArch64 runs the machine outliner by default; x86_64 has to ask.
         outliner = "-enable-machine-outliner=conservative-pgo"
+        fx_flags = ("-function-sections", "-data-sections", "--addrsig")
         benchmark = PipelinePaths.create(self.root / "bench", selector="ui_activity")
         self.assertEqual(
-            (outliner, "-function-sections"), linux.X86_64.candidate_object_flags(self.paths)
+            (outliner, *fx_flags), linux.X86_64.candidate_object_flags(self.paths)
         )
         self.assertEqual((outliner,), linux.X86_64.candidate_object_flags(benchmark))
-        self.assertEqual(("-function-sections",), linux.ARM64.candidate_object_flags(self.paths))
+        self.assertEqual(fx_flags, linux.ARM64.candidate_object_flags(self.paths))
         self.assertEqual((), linux.ARM64.candidate_object_flags(benchmark))
 
     def test_discover_tools_reads_lld_readelf_and_the_profile_runtime_from_one_root(self) -> None:
-        root = self.root / "llvm" / "bin"
+        # Tool discovery reads clang's own output, so spaces in the LLVM folder must survive.
+        llvm = self.root / "llvm  22 release"
+        root = llvm / "bin"
         root.mkdir(parents=True)
-        resource = self.root / "llvm" / "lib" / "clang" / "22"
+        resource = llvm / "lib" / "clang" / "22"
         runtime = resource / "lib" / linux.ARM64.PROFILE_RUNTIME_TRIPLE / "libclang_rt.profile.a"
         runtime.parent.mkdir(parents=True)
         runtime.write_bytes(b"archive")
@@ -417,7 +495,7 @@ class LinuxPlatformTests(unittest.TestCase):
         (root / "llvm-readelf").write_text("#!/bin/sh\n")
         (root / "llvm-readelf").chmod(0o755)
         clang = root / "clang"
-        clang.write_text(f"#!/bin/sh\necho {resource}\n")
+        clang.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(str(resource))}\n")
         clang.chmod(0o755)
 
         tools, found = linux.ARM64.discover_tools(self.root / "zig", clang)
