@@ -615,6 +615,35 @@ test("two servers prompting one session run its turns one at a time, in one hist
   await two.close();
 });
 
+// A queue with leases: a prompt runs in its request, and the queue keeps a
+// backstop the request's read is handed over with (`handoffEntries`).
+const { queueWorldAt, closeQueueWorlds } = await import("./queue-world.mjs");
+const queuedDurability = async () => {
+  const dir = await mkdtemp(join(tmpdir(), "libfx-queue-leases-"));
+  dirs.push(dir);
+  return (await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000 })).durability;
+};
+
+test("a queued prompt's worker takes the sender's read of the log, and each turn sees its own prompt once", async () => {
+  const agent = createFxAgent(agentOptions(await queuedDurability()));
+  const session = agent.session();
+  const before = requests.length;
+  const first = await collect(session.prompt("first"));
+  assert.equal(first.text, "echo: first");
+  const second = await collect(session.prompt("second"));
+  assert.equal(second.text, "echo: second");
+  assert.equal(requests.length - before, 2, "each prompt sent one model request");
+  const userTexts = chats.at(-1).prompt
+    .filter((message) => message.role === "user")
+    .map((message) => (typeof message.content === "string" ? message.content : message.content.map((part) => part.text ?? "").join("")));
+  assert.deepEqual(userTexts.filter((text) => text === "first" || text === "second"), ["first", "second"]);
+  // The log holds each prompt once: one turn starts for each, with its input.
+  const lines = await readLines(agent.session(session.id).stream(0), 200);
+  assert.deepEqual(lines.filter((line) => line.type === "turn_start").map((line) => line.input), ["first", "second"]);
+  await agent.close();
+  await closeQueueWorlds();
+});
+
 test("a prompt's model request goes out before its claim lands, and nothing shows until it does", async () => {
   const [durability, writes] = holdWrites(await durabilityFor(), (entry) => entry.k === "lease");
   const agent = createFxAgent(agentOptions(durability));
