@@ -2428,9 +2428,20 @@ pub const UrlAuthority = struct {
     end: usize,
 };
 
-/// Null for text with no "://".
+/// RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+pub fn isUriScheme(text: []const u8) bool {
+    if (text.len == 0 or !std.ascii.isAlphabetic(text[0])) return false;
+    for (text[1..]) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '+' and byte != '-' and byte != '.') return false;
+    }
+    return true;
+}
+
+/// Null for text with no "://", or whose text before its first "://" is not a
+/// scheme, so a `://` later in a password or a query does not make one.
 pub fn urlAuthority(url: []const u8) ?UrlAuthority {
     const scheme_end = std.mem.find(u8, url, "://") orelse return null;
+    if (!isUriScheme(url[0..scheme_end])) return null;
     const start = scheme_end + "://".len;
     const end = firstDelimiter(url, start, "/?#");
     return .{ .start = start, .host_start = urlUserInfoEnd(url, start, end), .end = end };
@@ -2457,13 +2468,15 @@ pub fn redactUrlWithNoHost(alloc: std.mem.Allocator, raw_url: []const u8) error{
     return std.mem.concat(alloc, u8, &.{ redacted[0..start], redacted_marker ++ "@", redacted[user_info_end..] });
 }
 
+/// Without a scheme, everything up to the last '@' before the first '?' or '#'
+/// is hidden, so a `://` in a later query cannot move the cut past a secret.
+/// Caller owns the result.
 pub fn redactUrlForDisplay(alloc: std.mem.Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
 
-    const authority = urlAuthority(raw_url);
     var query_search_start: usize = 0;
-    if (authority) |parts| {
+    if (urlAuthority(raw_url)) |parts| {
         if (parts.host_start > parts.start) {
             out.writer.writeAll(raw_url[0..parts.start]) catch return error.OutOfMemory;
             out.writer.writeAll(redacted_marker ++ "@") catch return error.OutOfMemory;
@@ -2472,21 +2485,19 @@ pub fn redactUrlForDisplay(alloc: std.mem.Allocator, raw_url: []const u8) error{
             out.writer.writeAll(raw_url[0..parts.end]) catch return error.OutOfMemory;
         }
         query_search_start = parts.end;
+    } else {
+        const before_query = std.mem.findAny(u8, raw_url, "?#") orelse raw_url.len;
+        if (std.mem.findScalarLast(u8, raw_url[0..before_query], '@')) |at| {
+            out.writer.writeAll(redacted_marker ++ "@") catch return error.OutOfMemory;
+            query_search_start = at + 1;
+        }
     }
 
     const query_marker = std.mem.findScalarPos(u8, raw_url, query_search_start, '?') orelse {
-        if (authority == null) {
-            out.writer.writeAll(raw_url) catch return error.OutOfMemory;
-        } else {
-            out.writer.writeAll(raw_url[query_search_start..]) catch return error.OutOfMemory;
-        }
+        out.writer.writeAll(raw_url[query_search_start..]) catch return error.OutOfMemory;
         return out.toOwnedSlice() catch return error.OutOfMemory;
     };
-    if (authority == null) {
-        out.writer.writeAll(raw_url[0 .. query_marker + 1]) catch return error.OutOfMemory;
-    } else {
-        out.writer.writeAll(raw_url[query_search_start .. query_marker + 1]) catch return error.OutOfMemory;
-    }
+    out.writer.writeAll(raw_url[query_search_start .. query_marker + 1]) catch return error.OutOfMemory;
 
     const query_end = std.mem.findScalarPos(u8, raw_url, query_marker + 1, '#') orelse raw_url.len;
     var segment_start = query_marker + 1;
@@ -4190,6 +4201,42 @@ test "redactUrlForDisplay hides a password that holds an unescaped @" {
     const path = try redactUrlForDisplay(alloc, "https://example.com/@user/post");
     defer alloc.free(path);
     try std.testing.expectEqualStrings("https://example.com/@user/post", path);
+}
+
+test "redactUrlForDisplay hides a user name before a later :// in a query" {
+    const alloc = std.testing.allocator;
+    const url = "user:SECRET@example.com/v1?cb=https://other.com";
+    const display = try redactUrlForDisplay(alloc, url);
+    defer alloc.free(display);
+    try std.testing.expectEqualStrings("[redacted]@example.com/v1?cb=https://other.com", display);
+
+    const no_host = try redactUrlWithNoHost(alloc, url);
+    defer alloc.free(no_host);
+    try std.testing.expectEqualStrings("[redacted]@example.com/v1?cb=https://other.com", no_host);
+}
+
+test "redactUrlForDisplay redacts the query of a URL whose scheme has one slash" {
+    const alloc = std.testing.allocator;
+    const url = "https:/example.com/v1?token=SECRET&next=https://other.com";
+    const display = try redactUrlForDisplay(alloc, url);
+    defer alloc.free(display);
+    try std.testing.expectEqualStrings("https:/example.com/v1?token=[redacted]&next=https://other.com", display);
+
+    const no_host = try redactUrlWithNoHost(alloc, url);
+    defer alloc.free(no_host);
+    try std.testing.expectEqualStrings("https:/example.com/v1?token=[redacted]&next=https://other.com", no_host);
+}
+
+test "redactUrlForDisplay hides credentials before a :// that is not a scheme" {
+    const alloc = std.testing.allocator;
+    const url = "user:SECRET://ss@example.com/v1";
+    const display = try redactUrlForDisplay(alloc, url);
+    defer alloc.free(display);
+    try std.testing.expectEqualStrings("[redacted]@example.com/v1", display);
+
+    const no_host = try redactUrlWithNoHost(alloc, url);
+    defer alloc.free(no_host);
+    try std.testing.expectEqualStrings("[redacted]@example.com/v1", no_host);
 }
 
 test "redactUrlWithNoHost hides a user name and password that hold a '/', '?', or '#'" {
