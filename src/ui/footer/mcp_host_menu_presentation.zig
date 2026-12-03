@@ -569,8 +569,11 @@ fn confirmLines(p: Projection, r: menu.Row, width: u16, out: *Confirm) []const C
             while (rest.len > 0 and n < out.lines.len) {
                 var end = @min(rest.len, limit);
                 if (end < rest.len) {
-                    if (std.mem.findScalarLast(u8, rest[0..end], ' ')) |space| {
-                        if (space > 0) end = space;
+                    // A wrap right before a space keeps the whole word before it.
+                    if (rest[end] != ' ') {
+                        if (std.mem.findScalarLast(u8, rest[0..end], ' ')) |space| {
+                            if (space > 0) end = space;
+                        }
                     }
                     // Never inside a character.
                     while (end > 1 and end < rest.len and rest[end] & 0xC0 == 0x80) end -= 1;
@@ -1043,6 +1046,29 @@ test "a confirmation names its target, and an approval shows everything it trust
         \\
     , text);
     try testing.expectEqualStrings("enter confirm     esc cancel", hintVariants(p)[0]);
+}
+
+test "an approval target that wraps right on a space keeps the whole word on its line" {
+    var docs = testStatus("docs", .waiting_for_approval);
+    docs.source = .workspace;
+    docs.transport = .stdio;
+    // The wrap at 44 bytes falls on the space after "./docs1".
+    const rows = [_]menu.Row{.{ .status = docs, .target = "node ./scripts/docs-server.js --root ./docs1 --watch" }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+    const text = try render(p, 48);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\  docs  waiting for approval
+        \\
+        \\  Approve docs for this project? It runs:
+        \\    node ./scripts/docs-server.js --root ./docs1
+        \\    --watch
+        \\
+    , text);
 }
 
 test "Remove asks on its own row, at the same size" {
