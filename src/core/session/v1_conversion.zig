@@ -363,6 +363,8 @@ pub fn listRoots(
     var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id, cancel);
     errdefer catalog.deinit(alloc);
     for (catalog.invalid_ids.items) |id| {
+        // Reading each one costs I/O, so a closed menu ends this loop too.
+        if (cancel) |stop| if (stop.load(.acquire)) return error.Cancelled;
         const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {

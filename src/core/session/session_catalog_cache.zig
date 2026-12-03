@@ -584,14 +584,16 @@ const CatalogRead = struct {
     reused: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     skipped_invalid: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
-    fn stopped(self: *const CatalogRead) bool {
-        if (self.cancelled.load(.acquire)) return true;
-        const external = self.external orelse return false;
-        return external.load(.acquire);
+    /// The flag a read is given, which it polls for as long as it runs. When
+    /// the caller has one, that is the flag itself: the caller sets it while
+    /// the read is inside a large file, and no copy made before the read could
+    /// see that. Without one, the pass's own flag answers.
+    fn readCancel(self: *CatalogRead) *const std.atomic.Value(bool) {
+        if (self.external) |external| return external;
+        return self.cancelled;
     }
 
-    /// Makes the internal flag say what both flags say, so every read below,
-    /// including one inside `readOnlyCandidate`, sees the caller's stop too.
+    /// Whether the pass should stop now, from either flag.
     fn syncCancel(self: *CatalogRead) bool {
         if (self.cancelled.load(.acquire)) return true;
         const external = self.external orelse return false;
@@ -604,7 +606,7 @@ const CatalogRead = struct {
         self.iterator_mutex.lockUncancelable(io_mod.getIo());
         defer self.iterator_mutex.unlock(io_mod.getIo());
         if (self.syncCancel()) return error.Cancelled;
-        return self.candidates.nextId(alloc, self.cancelled);
+        return self.candidates.nextId(alloc, self.readCancel());
     }
 };
 
@@ -644,13 +646,13 @@ const CatalogWorker = struct {
             // A fenced session is listed from its stable snapshot, which its
             // own name says may be behind; it is never written back.
             var fenced = false;
-            var candidate = self.read.store.readOnlyCandidate(self.alloc, id, self.read.cancelled) catch |err| switch (err) {
+            var candidate = self.read.store.readOnlyCandidate(self.alloc, id, self.read.readCancel()) catch |err| switch (err) {
                 error.OutOfMemory, error.Cancelled => return err,
                 else => fallback: {
                     // A legacy upgrade interrupted mid-rename stays listed from
                     // its stable snapshot; opening it refuses it and keeps it
                     // for `fx session recover` (D70).
-                    if (self.read.store.readOnlyFencedLegacyCandidate(self.alloc, id, self.read.cancelled)) |value| {
+                    if (self.read.store.readOnlyFencedLegacyCandidate(self.alloc, id, self.read.readCancel())) |value| {
                         fenced = true;
                         break :fallback value;
                     } else |fallback_err| switch (fallback_err) {
@@ -1116,6 +1118,57 @@ test "a cancelled pass drops the row of a session it visited but could not verif
     defer after.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), after.parsed.?.len);
     try std.testing.expectEqualStrings("benchmark-unvisited", after.parsed.?[0].id);
+}
+
+test "a read polls the caller's own flag, so a stop inside a file is seen" {
+    var internal = std.atomic.Value(bool).init(false);
+    var external = std.atomic.Value(bool).init(false);
+    var read = CatalogRead{
+        .store = undefined,
+        .candidates = undefined,
+        .active_id = null,
+        .cancelled = &internal,
+        .external = &external,
+        .cache = undefined,
+    };
+    // The pointer the read holds for its whole run is the caller's, not a copy
+    // taken before it, so a stop that arrives mid-file is seen.
+    try std.testing.expect(read.readCancel() == &external);
+    external.store(true, .release);
+    try std.testing.expect(read.readCancel().load(.acquire));
+    // Without a caller's flag the pass's own answers.
+    read.external = null;
+    try std.testing.expect(read.readCancel() == &internal);
+}
+
+test "a cancelled pass drops the only row it could not verify" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
+    defer dir.close();
+
+    var kept: Entry = .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-only") }, .fingerprint = @as(Fingerprint, @splat(2)) };
+    defer kept.deinit(alloc);
+    const bytes = try encode(alloc, &.{kept});
+    defer alloc.free(bytes);
+    try io_mod.durableReplaceVerified(alloc, &dir, file_name, bytes);
+    var cached = try Loaded.load(alloc, dir);
+    defer cached.deinit(alloc);
+
+    var workers: [1]CatalogWorker = .{.{ .read = undefined, .alloc = alloc }};
+    defer {
+        for (workers[0].entries.items) |*entry| entry.deinit(alloc);
+        workers[0].entries.deinit(alloc);
+    }
+    try workers[0].entries.append(alloc, .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-only") } });
+
+    saveCancelled(alloc, dir, &cached, &workers);
+
+    // The session was read and could not be verified, so nothing is left.
+    var after = try Loaded.load(alloc, dir);
+    defer after.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), after.parsed.?.len);
 }
 
 test "the caller's stop reaches the reads this pass makes" {

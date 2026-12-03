@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -16,7 +17,7 @@ import {
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { copyV1Fixture, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -693,28 +694,25 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "closing the resume menu ends the v1 scan before it reads every session",
+  "closing the resume menu ends the v1 scan and keeps the rows it read",
   async () => {
     const paths = makePaths("cancel-partial");
     mkdirSync(paths.home, { recursive: true });
     mkdirSync(paths.workspace, { recursive: true });
-    // Many v1 sessions, so the scan cannot finish before the menu closes.
-    const fixture = spawnSync(
-      "python3",
-      [
-        join(import.meta.dirname, "..", "..", "benchmarks", "session_list_fixture.py"),
-        "--home",
-        paths.home,
-        "--workspace",
-        realpathSync(paths.workspace),
-        "--sessions",
-        "20000",
-        "--log-size",
-        "64",
-      ],
-      { encoding: "utf8" },
-    );
-    expect(fixture.status).toBe(0);
+    // Many real v1 sessions, so the rows a closed menu read can be kept and
+    // the scan cannot finish before it closes.
+    const [seed] = copyV1Fixture(paths.home, "plain", 1);
+    const sessions = join(paths.home, ".fx", "sessions");
+    const seedDir = join(sessions, seed!);
+    const metadata = JSON.parse(readFileSync(join(seedDir, "session.json"), "utf8"));
+    const replicas = 5_000;
+    for (let i = 0; i < replicas; i++) {
+      const id = `replica-${String(i).padStart(6, "0")}`;
+      const dir = join(sessions, id);
+      cpSync(seedDir, dir, { recursive: true });
+      writeFileSync(join(dir, "session.json"), JSON.stringify({ ...metadata, id }));
+    }
+    const cachePath = join(sessions, ".resume-catalog");
     const gateway = startFakeGateway([]);
     let session: TmuxSession | null = null;
     const traceUntil = async (marker: string, timeoutMs: number): Promise<string | null> => {
@@ -723,7 +721,7 @@ test.skipIf(!tmuxAvailable())(
         const text = existsSync(paths.trace) ? readFileSync(paths.trace, "utf8") : "";
         const line = text.split("\n").find((entry) => entry.includes(marker));
         if (line) return line;
-        await new Promise((resolve) => setTimeout(resolve, 25));
+        await new Promise((resolve) => setTimeout(resolve, 10));
       }
       return null;
     };
@@ -745,18 +743,23 @@ test.skipIf(!tmuxAvailable())(
       const cancelled = await traceUntil("session catalog cache cancelled", TIMEOUT * 2);
       expect(cancelled).not.toBeNull();
       const read = Number(/read=(\d+)/.exec(cancelled!)![1]);
-      // The scan ended before it read the whole catalog.
       expect(read).toBeGreaterThan(0);
-      expect(read).toBeLessThan(20000);
+      expect(read).toBeLessThan(replicas + 1);
       await session.kill();
       session = null;
     } finally {
       if (session) await session.kill();
       gateway.stop();
-      rmSync(paths.root, { recursive: true, force: true });
     }
+    // The rows read before the stop were written, so a later listing starts
+    // ahead; the ones it never reached are simply absent.
+    expect(existsSync(cachePath)).toBe(true);
+    const rows = readFileSync(cachePath).readUInt32LE("fx-resume-catalog-v6\n".length + 32);
+    expect(rows).toBeGreaterThan(0);
+    expect(rows).toBeLessThan(replicas + 1);
+    rmSync(paths.root, { recursive: true, force: true });
   },
-  180_000,
+  240_000,
 );
 
 test.skipIf(!tmuxAvailable() || process.env.FX_RESUME_BRUTAL !== "1")(
