@@ -102,6 +102,14 @@
       "breaks": "The engine keeps a call's authority from the host past the call, and a later call is asked about or runs on it without asking the host.",
       "change": "Released keeps the ended call in holds, and HasAuthority accepts another call's authority (only when Bug is authority_kept)",
       "expect": "LiveAuthorityPerCall"
+    },
+    {
+      "id": "engine_hooks",
+      "config": "sockets-mutation-engine-hooks.cfg",
+      "others": "sockets-mutation-engine-hooks-others.cfg",
+      "breaks": "With the hooks socket empty, the engine runs a user's PreToolUse hook for a ready call itself, as if it read the hook files on its own.",
+      "change": "EngineRunsHook is enabled and records the call in ownHooks (only when Bug is engine_hooks)",
+      "expect": "HooksThroughSocket"
     }
   ]
 }

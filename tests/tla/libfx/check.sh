@@ -27,12 +27,14 @@
 #   drop-on-failure        a failed write's lease is no longer tracked  LeaseGivenBack
 #   own-credential         the engine reads the credential store       HostProviderOnly
 #   authority-kept         a call's authority outlives the call        LiveAuthorityPerCall
+#   engine-hooks           the engine runs a hook with no hooks socket HooksThroughSocket
 #
 # sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
 # every other rule, which must hold: the defect breaks only HookOrder.
 # sockets-mutation-drop-on-failure-others.cfg does the same for LeaseGivenBack,
-# sockets-mutation-own-credential-others.cfg for HostProviderOnly, and
-# sockets-mutation-authority-kept-others.cfg for LiveAuthorityPerCall.
+# sockets-mutation-own-credential-others.cfg for HostProviderOnly,
+# sockets-mutation-authority-kept-others.cfg for LiveAuthorityPerCall, and
+# sockets-mutation-engine-hooks-others.cfg for HooksThroughSocket.
 #
 # sockets-lease.cfg and the drop-on-failure configs run the lease part of the
 # model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
@@ -99,6 +101,8 @@ MCSockets sockets-mutation-power-off-runs PowerOffStops
 MCSockets sockets-mutation-answer-reused AskWithoutPolicy
 MCSockets sockets-mutation-post-tool-early HookOrder
 MCSockets sockets-mutation-post-tool-early-others -
+MCSockets sockets-mutation-engine-hooks HooksThroughSocket
+MCSockets sockets-mutation-engine-hooks-others -
 MCSocketsLease sockets-lease -
 MCSocketsLease sockets-mutation-drop-on-failure LeaseGivenBack
 MCSocketsLease sockets-mutation-drop-on-failure-others -
