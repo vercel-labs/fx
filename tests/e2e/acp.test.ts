@@ -7658,6 +7658,63 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // Two models that both offer Fast and Ultrafast, so a switch between them keeps every lane in the catalog.
+  function twoSpeedModels() {
+    const [model] = changeModels().models;
+    return { models: [model, { ...model, id: "openai/gpt-5-mini" }] };
+  }
+
+  // A real model change turns the lane off, as the TUI's typed /model does.
+  async function modelChangeTurnsLaneOff(lane: "fast" | "ultrafast") {
+    const root = createIsolatedRoot(`fx-acp-model-${lane}-`);
+    const gateway = startFakeGateway([finalText("plain after switch")], twoSpeedModels());
+    try {
+      client = await AcpClient.create({
+        cwd: root.workspace,
+        env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+        args: ["acp"],
+      });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+      const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+      expect(created.error).toBeUndefined();
+      const sessionId = created.result.sessionId;
+      const setOption = async (id: number, configId: string, value: string) =>
+        (await client!.request("session/set_config_option", { sessionId, configId, value }, id)) as any;
+      const valueOf = (response: any, optionId: string) =>
+        response.result.configOptions.find((option: any) => option.id === optionId).currentValue;
+      expect(valueOf(await setOption(3, lane, "true"), lane)).toBe("true");
+      // Choosing the model it already has keeps the lane.
+      expect(valueOf(await setOption(4, "model", FAKE_GATEWAY_MODEL), lane)).toBe("true");
+      const switched = await setOption(5, "model", "openai/gpt-5-mini");
+      expect(switched.error).toBeUndefined();
+      expect(valueOf(switched, lane)).toBe("false");
+      const prompted = (await client.request(
+        "session/prompt",
+        { sessionId, prompt: [{ type: "text", text: "Run on the new model." }] },
+        6,
+      )) as any;
+      expect(prompted.error).toBeUndefined();
+      const request = JSON.parse(gateway.requests[0]!.body);
+      expect(request.providerOptions?.gateway?.speed).toBeUndefined();
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test(
+    "a model change turns fast mode off over ACP, as the TUI's typed /model does",
+    () => modelChangeTurnsLaneOff("fast"),
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a model change turns ultrafast mode off over ACP, as the TUI's typed /model does",
+    () => modelChangeTurnsLaneOff("ultrafast"),
+    LIVE_TIMEOUT,
+  );
+
   test(
     "a ConfigChange hook refuses ultrafast mode over ACP, and the session keeps it off",
     async () => {
