@@ -86,6 +86,14 @@
       "breaks": "The turn stops tracking a terminal session when its write call fails, so a lease the call took and could not give back, as when the turn was cancelled under it, outlives the turn.",
       "change": "WriteFails sets tracked to FALSE in place of keeping it (only when Bug is drop_on_failure)",
       "expect": "LeaseGivenBack"
+    },
+    {
+      "id": "own_credential",
+      "config": "sockets-mutation-own-credential.cfg",
+      "others": "sockets-mutation-own-credential-others.cfg",
+      "breaks": "After the provider refuses a turn's credential, the engine reads the credential store itself instead of asking the host through the socket.",
+      "change": "Renew reads the store as \"engine\" instead of \"host\" for a refused turn (only when Bug is own_credential)",
+      "expect": "HostProviderOnly"
     }
   ]
 }

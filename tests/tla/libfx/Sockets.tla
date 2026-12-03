@@ -76,6 +76,29 @@
 \* and a busy terminal client takes the release within its retries. The lease
 \* part runs only when LeasesOn is TRUE (MCSocketsLease.tla), so the other
 \* configs keep their size; LeaseWrites bounds the writes of the turn.
+\*
+\* The provider socket (Socket.agent_stream_provider, which the host fills)
+\* carries every model request, and the host owns every credential. The
+\* provider part follows a turn's requests and the cache warmer's pings, as
+\* the code runs them today:
+\*   src/core/agent/runtime/gateway_step.zig, streamModelCompletion
+\*     every model request goes through the provider it is given; the turn,
+\*     the compactor, image and vision requests are given the socket's
+\*   src/core/agent/runtime/orchestrator.zig, armCacheWarming
+\*     the warmer is armed with the socket's provider, and each ping is the
+\*     last request again, sent through it (cache_warmer.zig sendPing)
+\*   src/core/agent/runtime/credential_renewal.zig, loadCheckingSignIn
+\*     after the provider refuses a turn's credential, the engine asks the
+\*     host for a new one through Socket.refresh_gateway_credential
+\*   src/core/agent/runtime/cache_warmer.zig, adoptStoredCredential
+\*     after the provider refuses a ping's credential, the warmer reads the
+\*     credential store itself (auth_runtime.storedReplacement); that is the
+\*     direct read sockets-creds-today.cfg shows (WarmerReadsStore)
+\* Modelling choices: the requests that the model part already has stand
+\* for the turn's requests; a ping comes only after one; the provider
+\* refuses one credential at a time. The provider part runs only when
+\* CredsOn is TRUE (MCSocketsCreds.tla), so the other configs keep their
+\* size.
 EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
@@ -89,7 +112,7 @@ CONSTANTS
 Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "sdk_answers_no", "no_unknown_error", "offer_all", "own_effect",
          "run_after_off", "unoffered_runs", "answer_reused", "post_tool_early",
-         "drop_on_failure"}
+         "drop_on_failure", "own_credential"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -121,18 +144,27 @@ VARIABLES
     tracked,        \* the turn tracks the session's lease for its end
     write,          \* the write call: "idle", "tracked", "held", or "written"
     writes,         \* write calls the turn has made
-    turn            \* "running", "cancelled", or "ended"
+    turn,           \* "running", "cancelled", or "ended"
+    via,            \* history: who sent a model request, "host" (the socket's provider) or "engine"
+    refused,        \* whose credential the provider refused: "none", "turn", or "ping"
+    reads           \* history: who read the credential store, "host" or "engine"
 
 hostVars == <<registry, policy, isSdk, providerOn, turnedOn>>
 modelVars == <<seenProviders, callName, nextId, pending, unknownCall>>
 resultVars == <<asked, everAsked, answer, ran, errored, effects>>
 hookVars == <<hooksOn, hookLog, req, stepCalls>>
 leaseVars == <<lease, tracked, write, writes, turn>>
-vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars>>
+providerVars == <<via, refused, reads>>
+vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars>>
 
 \* The lease part runs only when a config overrides these (MCSocketsLease.tla).
 LeasesOn == FALSE
 LeaseWrites == 0
+\* The provider part runs only when a config overrides CredsOn
+\* (MCSocketsCreds.tla). WarmerReadsStore is the cache warmer's direct read
+\* of the store, as the code does it today (sockets-creds-today.cfg).
+CredsOn == FALSE
+WarmerReadsStore == FALSE
 
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
@@ -194,6 +226,9 @@ TypeOK ==
     /\ write \in {"idle", "tracked", "held", "written"}
     /\ writes \in 0..LeaseWrites
     /\ turn \in {"running", "cancelled", "ended"}
+    /\ via \subseteq {"host", "engine"}
+    /\ refused \in {"none", "turn", "ping"}
+    /\ reads \subseteq {"host", "engine"}
 
 Init ==
     /\ registry = InitRegistry
@@ -224,24 +259,27 @@ Init ==
     /\ write = "idle"
     /\ writes = 0
     /\ turn = "running"
+    /\ via = {}
+    /\ refused = "none"
+    /\ reads = {}
 
 HostRegister(t) ==
     /\ t \in Names
     /\ t \notin registry
     /\ registry' = registry \cup {t}
-    /\ UNCHANGED <<policy, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars>>
+    /\ UNCHANGED <<policy, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars>>
 
 HostSetPolicy ==
     /\ policy = "none"
     /\ policy' = "some"
-    /\ UNCHANGED <<registry, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars>>
+    /\ UNCHANGED <<registry, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars>>
 
 HostEnableProviderTool(p) ==
     /\ p \in Providers
     /\ p \notin providerOn
     /\ providerOn' = providerOn \cup {p}
     /\ turnedOn' = turnedOn \cup {p}
-    /\ UNCHANGED <<registry, policy, isSdk, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars>>
+    /\ UNCHANGED <<registry, policy, isSdk, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars>>
 
 \* PreModelRequest runs before a model request goes out. A request ends with at
 \* least one call, so nextId bounds the requests.
@@ -251,7 +289,7 @@ PreModelRequest ==
     /\ nextId < MaxCalls
     /\ req' = "open"
     /\ hookLog' = Log(<<Ev("PreModelRequest", 0)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls, leaseVars>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls, leaseVars, providerVars>>
 
 \* The model sees every tool that is available, and no other. The planted
 \* defect offer_all also offers every provider tool, on or off. With hooks,
@@ -269,7 +307,8 @@ ModelCalls(name) ==
         /\ seenProviders' = seenProviders \cup (IF Bug = "offer_all" THEN Providers ELSE providerOn)
         /\ stepCalls' = IF HooksRun THEN stepCalls \cup {id} ELSE stepCalls
         /\ hookLog' = Log(<<Ev("Call", id)>>)
-    /\ UNCHANGED <<hostVars, asked, everAsked, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, leaseVars>>
+        /\ via' = via \cup {"host"}
+    /\ UNCHANGED <<hostVars, asked, everAsked, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, leaseVars, refused, reads>>
 
 \* PostModelRequest runs once the request returned, and the step's calls start.
 PostModelRequest ==
@@ -278,7 +317,7 @@ PostModelRequest ==
     /\ stepCalls # {}
     /\ req' = "step"
     /\ hookLog' = Log(<<Ev("PostModelRequest", 0)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls, leaseVars>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls, leaseVars, providerVars>>
 
 \* PreToolUse runs once for each ready call of the step.
 PreToolUse(c) ==
@@ -288,7 +327,7 @@ PreToolUse(c) ==
     /\ Ready(c)
     /\ ~Logged("PreToolUse", c)
     /\ hookLog' = Log(<<Ev("PreToolUse", c)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars>>
 
 \* When libfx would ask the host about c (decision 4).
 WouldAsk(c) ==
@@ -309,7 +348,7 @@ PermissionRequest(c) ==
     /\ WouldAsk(c)
     /\ ~Logged("PermissionRequest", c)
     /\ hookLog' = Log(<<Ev("PermissionRequest", c)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars>>
 
 \* Decision 4: with no policy, libfx asks the host on every tool call it runs.
 \* A turned-on provider tool is not libfx's to ask about: it runs at the provider.
@@ -320,7 +359,7 @@ AskHost(c) ==
     /\ asked' = asked \cup {c}
     /\ everAsked' = everAsked \cup {c}
     /\ hookLog' = Log(<<Ev("Ask", c)>>)
-    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars>>
+    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars>>
 
 \* Decision 24: with no policy, the SDK answers yes. The planted defect
 \* sdk_answers_no lets it answer no.
@@ -330,7 +369,7 @@ HostAnswers(c, a) ==
     /\ (Bug # "sdk_answers_no") => ((isSdk /\ policy = "none") => (a = SdkAnswer))
     /\ asked' = asked \ {c}
     /\ answer' = [answer EXCEPT ![c] = IF (a = Unoffered) /\ (Bug # "unoffered_runs") THEN "cancelled" ELSE a]
-    /\ UNCHANGED <<hostVars, modelVars, everAsked, ran, errored, effects, power, ranAtOff, startSnap, hookVars, leaseVars>>
+    /\ UNCHANGED <<hostVars, modelVars, everAsked, ran, errored, effects, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars>>
 
 \* A call runs only when the host answered yes, or a policy decides, or today's
 \* auto mode routes it to review, or it is a provider tool the host turned on
@@ -370,7 +409,7 @@ RunTool(c) ==
     /\ ran' = ran \cup {c}
     /\ effects' = effects \cup {[kind |-> KindOf(callName[c]), by |-> CallBy(callName[c])]}
     /\ hookLog' = Log(RanSteps(c))
-    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, errored, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars>>
+    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, errored, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars>>
 
 \* A call to a name the host did not make available ends with a tool error.
 \* The planted defect no_unknown_error never gives that error. The planted
@@ -384,7 +423,7 @@ ToolError(c) ==
     /\ errored' = errored \cup {c}
     /\ effects' = effects \cup (IF Bug = "own_effect" THEN {[kind |-> "file", by |-> "libfx"]} ELSE {})
     /\ hookLog' = Log(<<Ev("Error", c)>>)
-    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars>>
+    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap, hooksOn, req, stepCalls, leaseVars, providerVars>>
 
 \* PostToolBatch runs once every call of the step has its outcome, and the
 \* next model request may start.
@@ -395,10 +434,10 @@ PostToolBatch ==
     /\ req' = "idle"
     /\ stepCalls' = {}
     /\ hookLog' = Log(<<Ev("PostToolBatch", 0)>>)
-    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, leaseVars>>
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, leaseVars, providerVars>>
 
 \* The lease part. NotLease is every variable the lease part leaves alone.
-NotLease == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars>>
+NotLease == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, providerVars>>
 
 \* The turn tracks the session before a write call runs; a second write keeps
 \* the one entry.
@@ -486,12 +525,47 @@ TurnEnds ==
     /\ tracked' = FALSE
     /\ UNCHANGED <<NotLease, write, writes>>
 
+\* The provider part. NotProvider is every variable it leaves alone.
+NotProvider == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars>>
+
+\* The warmer pings through the provider it was armed with, the socket's,
+\* once a request has gone out.
+WarmerPing ==
+    /\ CredsOn
+    /\ power = "on"
+    /\ nextId > 0
+    /\ via' = via \cup {"host"}
+    /\ UNCHANGED <<NotProvider, refused, reads>>
+
+\* The provider refuses the credential of a turn's request or of a ping.
+ProviderRefuses(who) ==
+    /\ CredsOn
+    /\ power = "on"
+    /\ refused = "none"
+    /\ (who = "ping") => nextId > 0
+    /\ refused' = who
+    /\ UNCHANGED <<NotProvider, via, reads>>
+
+\* A refused turn asks the host for a new credential through the socket, and
+\* the host reads its store. The planted defect own_credential makes the
+\* engine read the store itself. A refused ping does the same through the
+\* socket, except that today the warmer reads the store itself
+\* (WarmerReadsStore).
+Renew ==
+    /\ CredsOn
+    /\ refused # "none"
+    /\ reads' = reads \cup {IF (refused = "turn" /\ Bug = "own_credential")
+                                \/ (refused = "ping" /\ WarmerReadsStore)
+                             THEN "engine" ELSE "host"}
+    /\ refused' = "none"
+    /\ UNCHANGED <<NotProvider, via>>
+
 PowerOff ==
     /\ power = "on"
     /\ power' = "off"
     /\ asked' = {}
     /\ ranAtOff' = ran
-    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, everAsked, startSnap, hookVars, leaseVars>>
+    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, everAsked, startSnap, hookVars, leaseVars, providerVars>>
 
 Next ==
     \/ \E t \in Names : HostRegister(t)
@@ -517,6 +591,9 @@ Next ==
     \/ PersonGivesBack
     \/ TurnCancel
     \/ TurnEnds
+    \/ WarmerPing
+    \/ \E who \in {"turn", "ping"} : ProviderRefuses(who)
+    \/ Renew
 
 \* ToolError is weakly fair, so an unknown call is eventually answered. With
 \* hooks, the hooks before a step's calls are weakly fair too, so that call's
@@ -610,5 +687,11 @@ HookOrder ==
 \* tracked, and the turn's end releases it through the terminals socket.
 \* The planted defect drop_on_failure breaks it and no other rule.
 LeaseGivenBack == (turn = "ended") => (lease # "agent")
+
+\* 11. Every model request goes through the host's provider, and the engine
+\* never reads a credential: only the host reads the credential store, when
+\* the engine asks it through the socket. The planted defect own_credential
+\* breaks it and no other rule.
+HostProviderOnly == via \subseteq {"host"} /\ reads \subseteq {"host"}
 
 ====

@@ -25,14 +25,22 @@
 #   power-off-runs         a call runs after power is off              PowerOffStops
 #   post-tool-early        PostToolUse runs before its tool            HookOrder
 #   drop-on-failure        a failed write's lease is no longer tracked  LeaseGivenBack
+#   own-credential         the engine reads the credential store       HostProviderOnly
 #
 # sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
 # every other rule, which must hold: the defect breaks only HookOrder.
-# sockets-mutation-drop-on-failure-others.cfg does the same for LeaseGivenBack.
+# sockets-mutation-drop-on-failure-others.cfg does the same for LeaseGivenBack,
+# and sockets-mutation-own-credential-others.cfg for HostProviderOnly.
 #
 # sockets-lease.cfg and the drop-on-failure configs run the lease part of the
 # model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
 # takes the session over. The other configs leave the lease part off.
+#
+# sockets-creds.cfg, sockets-creds-today.cfg and the own-credential configs run
+# the provider part (MCSocketsCreds.tla): the turn's requests, the cache
+# warmer's pings, and a refused credential. sockets-creds-today.cfg is the code
+# today: the cache warmer reads the credential store itself after a refused
+# ping, so HostProviderOnly must fail there.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal
@@ -88,6 +96,10 @@ MCSockets sockets-mutation-post-tool-early-others -
 MCSocketsLease sockets-lease -
 MCSocketsLease sockets-mutation-drop-on-failure LeaseGivenBack
 MCSocketsLease sockets-mutation-drop-on-failure-others -
+MCSocketsCreds sockets-creds -
+MCSocketsCreds sockets-creds-today HostProviderOnly
+MCSocketsCreds sockets-mutation-own-credential HostProviderOnly
+MCSocketsCreds sockets-mutation-own-credential-others -
 HostSteer host-steer -
 HostSteer host-steer-today NoLoss
 HostSteer host-steer-stuck HeldJoins
