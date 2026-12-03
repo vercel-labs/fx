@@ -18,6 +18,43 @@ const answer = hooks.answer;
 const limits = hooks.limits;
 const testing = std.testing;
 
+test "a hook command's named files stay absolute, sorted, unique, and bounded for fuzzed commands" {
+    try testing.fuzz({}, fuzzNamedFiles, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "sh ./a.sh",
+            "echo <&\"\" | ./a.sh",
+            "echo x > ./a.sh; sh <&0 ./a.sh",
+            "sh <> ./a.sh",
+            "python3 ./1 2>&1",
+            "cat &>/dev/null ./state",
+            "a \\<&./b",
+            "sh <&0 \"./a.sh",
+            "bash ${CLAUDE_PROJECT_DIR}/x.sh && ~/bin/y $HOME/z",
+        }) ++ @import("fuzz_corpus").hook_named_files.*),
+    });
+}
+
+test "every saved input of the hook_named_files fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_named_files);
+}
+
+/// A hook file's command comes from the repository, so its words can be anything. The workspace folder does not
+/// exist, so no bare word is named, and every named file is a path the words spell out.
+fn fuzzNamedFiles(_: void, smith: *testing.Smith) !void {
+    const alloc = testing.allocator;
+    var buffer: [1024]u8 = undefined;
+    const text = buffer[0..@intCast(smith.slice(&buffer))];
+    var named = try trust.namedFiles(alloc, .{ .shell = text }, "/fx-fuzz-workspace", "/fx-fuzz-home");
+    defer named.deinit(alloc);
+
+    try testing.expect(named.files.len <= trust.max_named_files);
+    for (named.files, 0..) |file, index| {
+        try testing.expect(std.Io.Dir.path.isAbsolute(file));
+        if (index > 0) try testing.expect(std.mem.lessThan(u8, named.files[index - 1], file));
+    }
+}
+
 test "a hook file parses into owned hooks and diagnostics for fuzzed bytes" {
     try testing.fuzz({}, fuzzParseHookFile, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_file_parse.*),

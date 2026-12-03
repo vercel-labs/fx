@@ -475,7 +475,8 @@ pub const max_named_files = 64;
 /// The files a hook's command names, resolved and sorted. The caller owns them.
 /// A word that is only the target of an output redirect (`>`, `>>`, `2>`, `&>`, `>|`, `>&`) is not named: the
 /// command writes that file and does not run it. An input redirect target is named, since `sh < script.sh` runs
-/// the file. A path the command writes is left out everywhere in that command, even where it also appears as a
+/// the file, and so is the target of `<>`, which opens it to read and write. The file descriptor after `<&` or
+/// `>&`, such as the `1` of `2>&1`, names no file. A path the command writes is left out everywhere in that command, even where it also appears as a
 /// plain word, such as the `[ -s state ]` of a hook that counts its runs, unless the command runs it: it is the
 /// program of a simple command, or the first operand of sh, bash, zsh, dash, ksh, source, or `.`. A word with no
 /// `/` is named when the hook's working directory, the workspace root, holds it as a regular file, so `sh check.sh`
@@ -600,7 +601,8 @@ const WordRole = enum {
     output_target,
     /// The first word of a simple command: the program it runs.
     program,
-    /// The file descriptor after `<&`, such as `0` or `-`. It names no file and is no operand of a runner.
+    /// The file descriptor after `<&` or `>&`, such as `0`, `1`, or `-`. It names no file and is no operand of a
+    /// runner.
     descriptor,
 };
 
@@ -623,6 +625,8 @@ const NextWord = enum {
     output_target,
     /// `<&` waits for a file descriptor, such as `0` or `-`.
     descriptor,
+    /// `>&` waits for a file descriptor, such as the `1` of `2>&1`, or, in bash, a file it writes.
+    output_or_descriptor,
 };
 
 const SplitState = struct {
@@ -691,7 +695,9 @@ fn splitShellWords(
             },
             '>' => {
                 try finishShellWord(alloc, words, roles, owned, &current, &state);
-                state.next = .output_target;
+                // `<>` opens its word to read and write, and `sh <> ./a.sh` runs it, so the word is read as an
+                // input redirect's is.
+                state.next = if (previous == '<') .any else .output_target;
             },
             '<' => {
                 try finishShellWord(alloc, words, roles, owned, &current, &state);
@@ -703,6 +709,8 @@ fn splitShellWords(
             '|', '&' => {
                 if (c == '&' and previous == '<') {
                     state.next = .descriptor;
+                } else if (c == '&' and previous == '>') {
+                    state.next = .output_or_descriptor;
                 } else if (previous != '>') {
                     try finishShellWord(alloc, words, roles, owned, &current, &state);
                     state.next = .any;
@@ -735,6 +743,7 @@ fn finishShellWord(
     const role: WordRole = switch (state.next) {
         .output_target => .output_target,
         .descriptor => .descriptor,
+        .output_or_descriptor => if (isDescriptorWord(current.items)) .descriptor else .output_target,
         .any => if (state.command_start and !isKeywordOrAssignment(current.items)) .program else .argument,
     };
     if (role == .program) state.command_start = false;
@@ -742,6 +751,15 @@ fn finishShellWord(
     try roles.append(alloc, role);
     state.next = .any;
     current.clearRetainingCapacity();
+}
+
+/// Whether `word` names a file descriptor after `>&`: digits, or the `-` that closes one.
+fn isDescriptorWord(word: []const u8) bool {
+    if (std.mem.eql(u8, word, "-")) return true;
+    for (word) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return word.len > 0;
 }
 
 /// Keywords that come before a command without being one, and `NAME=value` assignments.
@@ -1372,7 +1390,7 @@ test "the word after <& is a file descriptor, and &> still ends the command" {
     for ([_]Case{
         .{ .text = "sh <&0 ./hook.sh", .roles = &.{ .program, .descriptor, .argument } },
         .{ .text = "cat <& - ./x", .roles = &.{ .program, .descriptor, .argument } },
-        .{ .text = "sh <&0 >&2 ./hook.sh", .roles = &.{ .program, .descriptor, .output_target, .argument } },
+        .{ .text = "sh <&0 >&2 ./hook.sh", .roles = &.{ .program, .descriptor, .descriptor, .argument } },
         // An escaped `<` is a word of its own text, so the `&` after it is a background job.
         .{ .text = "a \\<&./b", .roles = &.{ .program, .argument, .program } },
         // `&>` ends the command: dash, a common `/bin/sh`, reads it as `&` and then `>`, so `./state` runs.
@@ -1451,6 +1469,60 @@ test "a script that runs after an empty <& target and an operator stays named" {
             return err;
         };
         try std.testing.expectEqualStrings("/w/a.sh", named.files[0]);
+    }
+}
+
+test "the word after <> is read, and a file descriptor after >& names no file" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, roles: []const WordRole };
+    for ([_]Case{
+        // sh, dash, bash, and zsh open `./a.sh` to read and write, and `sh` runs it.
+        .{ .text = "sh <> ./a.sh", .roles = &.{ .program, .argument } },
+        .{ .text = "sh <>./a.sh", .roles = &.{ .program, .argument } },
+        // `2>&1` copies a file descriptor, and `>&-` closes one: neither writes a file.
+        .{ .text = "python3 ./1 2>&1", .roles = &.{ .program, .argument, .argument, .descriptor } },
+        .{ .text = "cmd >&- ./x", .roles = &.{ .program, .descriptor, .argument } },
+        .{ .text = "cmd >&\"2\" ./x", .roles = &.{ .program, .descriptor, .argument } },
+        // In bash and zsh, `>&` before a word that is no number writes that file.
+        .{ .text = "cmd >&out ./x", .roles = &.{ .program, .output_target, .argument } },
+        .{ .text = "cmd >& 1x ./x", .roles = &.{ .program, .output_target, .argument } },
+        // An escaped or quoted `<` is a word of its own text, so `>` after it writes.
+        .{ .text = "a \\<>out", .roles = &.{ .program, .argument, .output_target } },
+        .{ .text = "a '<'>out", .roles = &.{ .program, .argument, .output_target } },
+    }) |case| {
+        var owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (owned.items) |text| alloc.free(text);
+            owned.deinit(alloc);
+        }
+        var words: std.ArrayList([]const u8) = .empty;
+        defer words.deinit(alloc);
+        var roles: std.ArrayList(WordRole) = .empty;
+        defer roles.deinit(alloc);
+        try splitShellWords(alloc, &words, &roles, &owned, case.text);
+        std.testing.expectEqualSlices(WordRole, case.roles, roles.items) catch |err| {
+            std.debug.print("command: {s}\n", .{case.text});
+            return err;
+        };
+    }
+}
+
+test "a script that <> opens or that a >& descriptor shares a name with stays named" {
+    const alloc = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "sh <> /w/a.sh", "/w/a.sh" },
+        .{ "echo x > /w/a.sh; sh <> /w/a.sh", "/w/a.sh" },
+        // The `1` of `2>&1` is a file descriptor, so `/w/1` is not written state.
+        .{ "python3 /w/1 2>&1", "/w/1" },
+        .{ "python3 /w/1 2>&1 >&-", "/w/1" },
+    }) |case| {
+        var named = try namedFiles(alloc, shellCommand(case[0]), "/w", null);
+        defer named.deinit(alloc);
+        std.testing.expectEqual(@as(usize, 1), named.files.len) catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+        try std.testing.expectEqualStrings(case[1], named.files[0]);
     }
 }
 
