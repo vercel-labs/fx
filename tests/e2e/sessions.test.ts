@@ -1015,6 +1015,33 @@ test("a listing of v1 sessions writes the rows it verified, and the next listing
   }
 }, TIMEOUT * 3);
 
+test("a session whose subagent role cannot be checked is listed and never cached (D107)", async () => {
+  const fixture = createFixture("fx-v1-cache-child-");
+  const gateway = startFakeGateway([]);
+  try {
+    const [id] = copyV1Fixture(fixture.home, "plain", 1);
+    const sessions = join(fixture.home, ".fx", "sessions");
+    const cachePath = join(sessions, ".resume-catalog");
+    // A control marker that cannot be read: whether this session is a child's
+    // cannot be told, so its row must not be written back.
+    mkdirSync(join(sessions, id!, "subagent"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(sessions, id!, "subagent", "control.json"), "{ not json");
+
+    const listing = async () => JSON.parse((await command(fixture, gateway, ["sessions", "--all", "--json"])).stdout);
+    const first = await listing();
+    expect(first.sessions.map((session: any) => session.id)).toContain(id);
+    expect(existsSync(cachePath)).toBe(false);
+
+    // Read again, not remembered: a second listing sees the same thing.
+    const second = await listing();
+    expect(second.sessions.map((session: any) => session.id)).toContain(id);
+    expect(existsSync(cachePath)).toBe(false);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 test("a listing with a held index lock answers within one wait (D107, R2.3)", async () => {
   const fixture = createFixture("fx-v2-index-lock-");
   const gateway = startFakeGateway([
