@@ -7061,6 +7061,138 @@ fn testServerConfig() server.Config {
     };
 }
 
+/// A process host whose profile names one custom provider, `local`, for
+/// connections that `initialize` from it, with a Gateway catalog that answers
+/// at once and is due again at each refresh. Its custom provider factory keeps
+/// the id of the definition it is handed last.
+const ProviderProfileFixture = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    workspace: []u8,
+    host: server.Host,
+    seen_id: [64]u8 = undefined,
+    seen_len: usize = 0,
+
+    const settings =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}}}
+    ;
+
+    fn init(self: *ProviderProfileFixture, alloc: Allocator) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try self.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try self.tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        try self.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data = settings });
+        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "home");
+        errdefer alloc.free(self.home);
+        self.workspace = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "workspace");
+        errdefer alloc.free(self.workspace);
+        self.seen_len = 0;
+        self.host = server.testHost(alloc);
+        self.host.cfg = testServerConfig();
+        self.host.cfg.minimal_kernel = false;
+        self.host.cfg.auth_mode = .host_managed;
+        self.host.cfg.home_override = self.home;
+        self.host.cfg.workspace_root_override = self.workspace;
+        var gateway = test_builtin_gateway.provider_bundle;
+        gateway.model_catalog = .{ .fetch_fn = answerCatalog, .reports_connection = true, .refresh_interval_ms = 0 };
+        var set = provider_set.gateway_only(gateway);
+        set.configured_fn = noteDefinition;
+        set.configured_context = self;
+        self.host.cfg.provider_set = set;
+    }
+
+    fn deinit(self: *ProviderProfileFixture, alloc: Allocator) void {
+        self.host.deinit();
+        alloc.free(self.workspace);
+        alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+
+    /// Initializes `state` as a new connection of the host.
+    fn connect(self: *ProviderProfileFixture, alloc: Allocator, state: *server.ServerState) !void {
+        state.* = .{ .alloc = alloc, .host = &self.host, .writer = frame_writer.Writer.initCallback(null, discardFrameForTest) };
+        var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "initialize", .params_raw = "{\"protocolVersion\":1}" };
+        try server.dispatch(state, alloc, &msg);
+        try std.testing.expect(state.initialized);
+    }
+
+    /// Opens a session of `state` on its custom provider `local`.
+    fn openLocalSession(_: *ProviderProfileFixture, alloc: Allocator, state: *server.ServerState) !*server.ActiveSessionState {
+        const provider = try model_provider.parse("local").?.bind(state.configured_providers);
+        const session_id = try alloc.dupe(u8, "session_local");
+        errdefer alloc.free(session_id);
+        const model = try alloc.dupe(u8, "test-model");
+        errdefer alloc.free(model);
+        return server.openSession(state, .{
+            .session_id = session_id,
+            .model = model,
+            .provider = provider,
+            .mode = "normal",
+            .workspace_root = &.{},
+            .api_key = &.{},
+            .agent_step_limit = 4,
+            .max_tool_result_bytes = 1024 * 1024,
+            .fast_mode = false,
+            .ultrafast_mode = true,
+            .effort = .auto,
+            .first_call_tool_choice = .auto,
+            .permission_mode = .ask,
+            .permission_rules = .{},
+            .session_rt = .{ .max_history_turns = 8 },
+        }, null);
+    }
+
+    /// Selects `session`'s provider as a prompt's ultrafast check does, under the
+    /// session's settings lock, and returns the id of the definition it used.
+    fn selectSessionProvider(self: *ProviderProfileFixture, session: *server.ActiveSessionState) []const u8 {
+        session.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer session.settings_mutex.unlock(io_mod.getIo());
+        self.seen_len = 0;
+        _ = ultrafastPromptAllowed(&self.host, session);
+        return self.seen_id[0..self.seen_len];
+    }
+
+    fn noteDefinition(raw: ?*anyopaque, definition: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+        const self: *ProviderProfileFixture = @ptrCast(@alignCast(raw.?));
+        const len = @min(definition.id.len, self.seen_id.len);
+        @memcpy(self.seen_id[0..len], definition.id[0..len]);
+        self.seen_len = len;
+        return .{};
+    }
+
+    fn answerCatalog(_: ?*anyopaque, alloc: Allocator, input: gateway_model_catalog.FetchInput) Allocator.Error!gateway_model_catalog.ProviderResult {
+        if (input.connected) |connected| connected.store(true, .release);
+        var entries: std.ArrayList(gateway_model_catalog.ModelCatalogEntry) = .empty;
+        errdefer gateway_model_catalog.freeModelCatalog(alloc, &entries);
+        const id = try alloc.dupe(u8, "test-model");
+        errdefer alloc.free(id);
+        const model_type = try alloc.dupe(u8, "language");
+        errdefer alloc.free(model_type);
+        try entries.append(alloc, .{ .id = id, .model_type = model_type });
+        return .{ .catalog = entries };
+    }
+};
+
+test "a session keeps the custom providers it opened with after another client's connection ends" {
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    const session = try fixture.openLocalSession(alloc, &first);
+    try std.testing.expectEqualStrings("local", fixture.selectSessionProvider(session));
+
+    // A second client initializes on the same host and leaves.
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    second.deinit();
+
+    try std.testing.expectEqualStrings("local", fixture.selectSessionProvider(session));
+}
+
 test "a tool context sends its turn's own copy of the sign-in" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
