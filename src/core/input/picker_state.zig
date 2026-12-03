@@ -658,6 +658,30 @@ pub fn filterAnnotatedLabels(
     return kept;
 }
 
+/// `filterAnnotatedLabels` for a list whose rows say what each label is: a kept
+/// label takes its annotation and its row along, so the two never drift apart.
+pub fn filterAnnotatedLabelRows(
+    comptime Row: type,
+    query: []const u8,
+    labels: [][]const u8,
+    annotations: [][]const u8,
+    rows: []Row,
+    count: usize,
+) usize {
+    // Same walk as `filterAnnotatedLabels`: `init` reads every label before
+    // any moves, and the loop only writes at or below the label it reads next.
+    const keep: fuzzy_match.Filter(fuzzy_match.LabelMatches) = .init(.{ .labels = labels[0..count], .query = query }, count);
+    var kept: usize = 0;
+    for (0..count) |i| {
+        if (!keep.keeps(i)) continue;
+        labels[kept] = labels[i];
+        annotations[kept] = annotations[i];
+        rows[kept] = rows[i];
+        kept += 1;
+    }
+    return kept;
+}
+
 pub fn isFilePickerTerminator(byte: u8) bool {
     return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
 }
