@@ -1016,6 +1016,9 @@ fn directGitPushBranch(
         return null;
     }
     for (argv.tokens) |token| {
+        // A word that starts with an unquoted `#` starts a comment, so the
+        // words after it are not the branch that git pushes.
+        if (token.raw.len > 0 and token.raw[0] == '#') return null;
         if (!token.quoted and (command_lex.redirection_kind(token.value) != null or
             std.mem.eql(u8, token.value, "|") or
             std.mem.eql(u8, token.value, "||") or
@@ -1120,9 +1123,19 @@ test "direct git push branch proof accepts only explicit literal operands" {
         "git push origin $(current-branch)",
         "git push origin feature/*",
         "git push origin feature/media-ui && printf done",
+        // The `#` starts a comment, so the last word is not the pushed branch.
+        "git push origin feature/media-ui # other-branch",
+        "git push origin #feature/media-ui",
+        "git push origin other # feature/media-ui",
     }) |command| {
         try std.testing.expect(try directGitPushBranch(arena, command) == null);
     }
+    // The shell pushes `feature/media-ui\r`, so the proof keeps the `\r` and
+    // no longer matches the current branch.
+    try std.testing.expectEqualStrings(
+        "feature/media-ui\r",
+        (try directGitPushBranch(arena, "git push origin feature/media-ui\r")).?,
+    );
 }
 
 /// What `/trace` keeps of one review's result.
@@ -2397,9 +2410,9 @@ fn canonicalVisionPathCall(
     var arguments: std.Io.Writer.Allocating = .init(arena);
     defer arguments.deinit();
     try arguments.writer.writeAll("{\"paths\":");
-    try std.json.Stringify.value(canonical_paths, .{}, &arguments.writer);
+    try text_utils.writeJsonCompact(canonical_paths, &arguments.writer);
     try arguments.writer.writeAll(",\"focus\":");
-    try std.json.Stringify.value(request.focus, .{}, &arguments.writer);
+    try text_utils.writeJsonCompact(request.focus, &arguments.writer);
     try arguments.writer.writeByte('}');
     return .{
         .id = call.id,
@@ -2538,6 +2551,12 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                         .decision = .deny,
                         .denial_reason = .user_denied,
                         .feedback = try arena.print("Request stopped: {s}", .{reason}),
+                    },
+                    // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
+                    .cancelled => .{
+                        .decision = .deny,
+                        .denial_reason = .user_denied,
+                        .human_approval = humanApprovalProvenance(.deny, shell_epoch),
                     },
                 };
                 break :blk hooked;
@@ -2850,6 +2869,11 @@ fn promptPermissionOutcome(
                     try arena.print("Request stopped: {s}", .{reason}),
                 );
                 break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
+            },
+            // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
+            .cancelled => blk: {
+                const cancelled_response = permission_request.OwnedPermissionResponse.init(arena, .deny, null);
+                break :blk try permissionOutcomeForResponse(input, arena, call, &cancelled_response, .interactive_once, shell_epoch);
             },
         };
         // A reload call starts its own startup files, so no earlier epoch binds it.
@@ -9285,6 +9309,96 @@ test "a permission request hook with no answer shows the prompt" {
     try std.testing.expectEqual(@as(usize, 1), hook.calls);
     try std.testing.expectEqual(@as(usize, 1), recording.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+}
+
+test "a cancelled PermissionRequest hook ends a shell prompt as a person's cancelled prompt does" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call = ToolCall{
+        .id = "prompt-hook-cancelled",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompted.txt\"}",
+    };
+
+    var hooked_worker: WorkerRuntime = .{};
+    defer hooked_worker.deinit(std.testing.allocator);
+    var hooked_prompt = RecordingPrompter{ .decision = .deny };
+    var hooked_input = testInputWithClassifier(&hooked_worker, permission_auto_classifier.Classifier.disabled());
+    hooked_input.permission_prompter = hooked_prompt.prompter();
+    var hook = FakePermissionRequestHook{ .verdict = .cancelled };
+    hooked_input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const hooked = try requestPermissionOutcome(hooked_input, arena, call, .ask, &.{});
+
+    var person_worker: WorkerRuntime = .{};
+    defer person_worker.deinit(std.testing.allocator);
+    var person_prompt = RecordingPrompter{ .decision = .deny };
+    var person_input = testInputWithClassifier(&person_worker, permission_auto_classifier.Classifier.disabled());
+    person_input.permission_prompter = person_prompt.prompter();
+    const person = try requestPermissionOutcome(person_input, arena, call, .ask, &.{});
+
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(@as(usize, 0), hooked_prompt.calls);
+    try std.testing.expectEqual(@as(usize, 1), person_prompt.calls);
+    try std.testing.expectEqual(person.decision, hooked.decision);
+    try std.testing.expectEqual(person.denial_reason, hooked.denial_reason);
+    try std.testing.expect(hooked.feedback == null);
+    try std.testing.expect(hooked.execution_authority == null);
+    try std.testing.expectEqual(person.human_approval.kind, hooked.human_approval.kind);
+}
+
+test "a cancelled PermissionRequest hook ends a file change prompt as a person's cancelled prompt does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    var editable = try tmp.dir.createFile(
+        io_mod.getIo(),
+        "workspace/editable.txt",
+        .{ .truncate = true },
+    );
+    defer editable.close(io_mod.getIo());
+    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, "editable.txt" });
+    const arguments_json = try arena.print(
+        "{{\"path\":\"{s}\",\"old_string\":\"before\",\"new_string\":\"after\"}}",
+        .{edit_target},
+    );
+    const call = ToolCall{ .id = "prompt-hook-file-cancelled", .name = "edit_file", .arguments_json = arguments_json };
+
+    var hooked_worker: WorkerRuntime = .{};
+    defer hooked_worker.deinit(alloc);
+    var hooked_prompt = RecordingPrompter{ .decision = .deny };
+    var hooked_input = testInputWithClassifier(&hooked_worker, permission_auto_classifier.Classifier.disabled());
+    hooked_input.workspace_root = workspace;
+    hooked_input.permission_prompter = hooked_prompt.prompter();
+    var hook = FakePermissionRequestHook{ .verdict = .cancelled };
+    hooked_input.permission_review_turn.?.permission_request_hook = hook.asHook();
+    const hooked = try requestPermissionOutcome(hooked_input, arena, call, .ask, &.{});
+
+    var person_worker: WorkerRuntime = .{};
+    defer person_worker.deinit(alloc);
+    var person_prompt = RecordingPrompter{ .decision = .deny };
+    var person_input = testInputWithClassifier(&person_worker, permission_auto_classifier.Classifier.disabled());
+    person_input.workspace_root = workspace;
+    person_input.permission_prompter = person_prompt.prompter();
+    const person = try requestPermissionOutcome(person_input, arena, call, .ask, &.{});
+
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(@as(usize, 0), hooked_prompt.calls);
+    try std.testing.expectEqual(@as(usize, 1), person_prompt.calls);
+    try std.testing.expectEqual(person.decision, hooked.decision);
+    try std.testing.expectEqual(person.denial_reason, hooked.denial_reason);
+    try std.testing.expect(hooked.feedback == null);
+    try std.testing.expect(hooked.execution_authority == null);
+    try std.testing.expectEqual(person.human_approval.kind, hooked.human_approval.kind);
+    try std.testing.expectEqual(person.human_approval.shell_epoch, hooked.human_approval.shell_epoch);
 }
 
 test "a permission request hook approves a file change prompt" {

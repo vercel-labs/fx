@@ -44,6 +44,7 @@ test {
     _ = @import("core/agent/runtime/cache_warmer.zig");
     _ = @import("core/agent/runtime/cache_warming.zig");
     _ = @import("core/agent/runtime/checkpoint.zig");
+    _ = @import("core/agent/runtime/compaction_note.zig");
     _ = @import("core/agent/runtime/deps.zig");
     _ = @import("core/agent/runtime/effort_anchor.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");

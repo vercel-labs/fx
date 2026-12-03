@@ -4,9 +4,13 @@
 //! and the signature noise all come in as arguments.
 
 const std = @import("std");
+const base64_decode = @import("../shared/base64_decode.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 
-const b64 = std.base64.url_safe_no_pad;
+const b64 = struct {
+    const Encoder = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null);
+    const Decoder = base64_decode.url_safe_no_pad;
+};
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const Scheme = std.crypto.sign.ecdsa.EcdsaP256Sha256;

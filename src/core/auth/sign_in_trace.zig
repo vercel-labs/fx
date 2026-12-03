@@ -247,12 +247,19 @@ test "sign-in events from several threads at once are all counted, in order" {
     };
     var done: std.atomic.Value(bool) = .init(false);
     var ordered: std.atomic.Value(bool) = .init(true);
-    const reader = try std.Thread.spawn(.{}, Worker.read, .{ &done, &ordered });
-    var threads: [writers]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.write, .{index});
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    {
+        // Joins every thread on each exit, a failed spawn included, before the
+        // stack values they point at go away.
+        const reader = try std.Thread.spawn(.{}, Worker.read, .{ &done, &ordered });
+        defer reader.join();
+        defer done.store(true, .release);
+        var threads: [writers]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |thread| thread.join();
+        while (spawned < writers) : (spawned += 1) {
+            threads[spawned] = try std.Thread.spawn(.{}, Worker.write, .{spawned});
+        }
+    }
 
     try std.testing.expect(ordered.load(.acquire));
     // The ring is the process's own, and a refresh thread that an earlier test

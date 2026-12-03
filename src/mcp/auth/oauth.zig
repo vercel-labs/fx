@@ -11,7 +11,7 @@ const discovery = @import("discovery.zig");
 const core = @import("../core/auth.zig");
 
 const Allocator = std.mem.Allocator;
-const b64 = std.base64.url_safe_no_pad.Encoder;
+const b64 = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null);
 
 /// PKCE with S256 (RFC 7636): the verifier is 32 random bytes in base64url,
 /// and the challenge the base64url SHA-256 of it.
@@ -261,9 +261,9 @@ pub fn basicAuthorization(a: Allocator, client: Client) Allocator.Error!?[]const
     pair.writer.writeByte(':') catch return error.OutOfMemory;
     writeEscaped(&pair.writer, client.secret orelse "") catch return error.OutOfMemory;
     const plain = pair.written();
-    const out = try a.alloc(u8, 6 + std.base64.standard.Encoder.calcSize(plain.len));
+    const out = try a.alloc(u8, 6 + std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(plain.len));
     @memcpy(out[0..6], "Basic ");
-    _ = std.base64.standard.Encoder.encode(out[6..], plain);
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(out[6..], plain);
     return out;
 }
 
@@ -314,10 +314,15 @@ pub fn tokenFailure(a: Allocator, status: u16, raw: []const u8) Allocator.Error!
     var f: [4]?[]const u8 = .{ null, null, null, null };
     const json = if (wire.objectFields(raw, &.{ "error", "error_description", "token_type", "access_token" }, &f)) true else |_| false;
     if (!json) f = .{ null, null, null, null };
-    if (f[0]) |raw_code| if (try wire.decodeString(a, raw_code)) |code| if (code.len != 0 and printable(code)) {
-        const text = if (f[1]) |v| try wire.decodeString(a, v) else null;
-        if (text) |t| if (std.mem.trim(u8, t, " \t\r\n").len != 0) return a.print("{s}: {s}", .{ code, t });
-        return a.dupe(u8, code);
+    // The code is read without the ASCII whitespace around it, as `descriptionText` reads the description, so a
+    // blank code falls through to the status and a padded one joins its description cleanly.
+    if (f[0]) |raw_code| if (try wire.decodeString(a, raw_code)) |decoded| {
+        const code = std.mem.trim(u8, decoded, &std.ascii.whitespace);
+        if (code.len != 0 and printable(code)) {
+            const text = if (f[1]) |v| try wire.decodeString(a, v) else null;
+            if (text) |t| if (descriptionText(t)) |shown| return a.print("{s}: {s}", .{ code, shown });
+            return a.dupe(u8, code);
+        }
     };
     if (status != 200) return a.print("its token endpoint answered HTTP {d}", .{status});
     if (!json) return a.dupe(u8, "its token endpoint's answer isn't a JSON object");
@@ -329,6 +334,15 @@ pub fn tokenFailure(a: Allocator, status: u16, raw: []const u8) Allocator.Error!
         if (access.len != 0 and !validToken(access)) return a.dupe(u8, "its token has characters OAuth doesn't allow");
     }
     return a.dupe(u8, "its token response has no access_token");
+}
+
+/// An OAuth `error_description` with its surrounding ASCII whitespace
+/// removed, or null when nothing but whitespace and dots is left: the words
+/// fx shows drop both, so such a description would show as nothing.
+pub fn descriptionText(description: []const u8) ?[]const u8 {
+    const text = std.mem.trim(u8, description, &std.ascii.whitespace);
+    if (std.mem.trim(u8, text, "." ++ std.ascii.whitespace).len == 0) return null;
+    return text;
 }
 
 /// Whether a decoded error code is safe to show: an escape can spell a control byte, which a plain string never holds.
@@ -823,7 +837,24 @@ test "an empty error description is no description to show, at any status" {
         try testing.expectEqualStrings("invalid_grant", try tokenFailure(a, status, "{\"error\":\"invalid_grant\",\"error_description\":\"\"}"));
         try testing.expectEqualStrings("invalid_grant", try tokenFailure(a, status, "{\"error\":\"invalid_grant\",\"error_description\":\"  \"}"));
         try testing.expectEqualStrings("invalid_grant: expired", try tokenFailure(a, status, "{\"error\":\"invalid_grant\",\"error_description\":\"expired\"}"));
+        for ([_][]const u8{ "\\t", "\\r\\n", "\\u000b", "\\u000c", ".", " . ", ". . ." }) |raw| {
+            const body = try a.print("{{\"error\":\"invalid_grant\",\"error_description\":\"{s}\"}}", .{raw});
+            try testing.expectEqualStrings("invalid_grant", try tokenFailure(a, status, body));
+        }
+        try testing.expectEqualStrings("invalid_grant: expired", try tokenFailure(a, status, "{\"error\":\"invalid_grant\",\"error_description\":\"  expired  \"}"));
+        const pad: [320]u8 = @splat(' ');
+        const padded = try std.mem.concat(a, u8, &.{ "{\"error\":\"invalid_grant\",\"error_description\":\"", &pad, "expired\"}" });
+        try testing.expectEqualStrings("invalid_grant: expired", try tokenFailure(a, status, padded));
     }
+}
+
+test "descriptionText drops surrounding whitespace and is null when no word is left" {
+    try testing.expectEqualStrings("expired", descriptionText("  expired\r\n").?);
+    try testing.expectEqualStrings("a . b", descriptionText(" a . b ").?);
+    try testing.expect(descriptionText("") == null);
+    try testing.expect(descriptionText(" \t\x0b\x0c\r\n") == null);
+    try testing.expect(descriptionText(" . . . ") == null);
+    try testing.expect(descriptionText("..") == null);
 }
 
 test "scope sets as bits, with offline_access added once" {
@@ -841,6 +872,19 @@ test "scope sets as bits, with offline_access added once" {
     try testing.expectEqualStrings("offline_access", (try s.list(a, 0, true)).?);
     const offline = try s.ofList(a, "offline_access");
     try testing.expectEqualStrings("mcp:read offline_access", (try s.list(a, 1 | offline, true)).?);
+}
+
+test "a token endpoint's error code is read without the ASCII whitespace around it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A blank code is no code: the status says why.
+    try std.testing.expectEqualStrings("its token endpoint answered HTTP 400", try tokenFailure(a, 400, "{\"error\":\"   \",\"error_description\":\"expired\"}"));
+    try std.testing.expectEqualStrings("its token endpoint answered HTTP 400", try tokenFailure(a, 400, "{\"error\":\" \\t \"}"));
+    try std.testing.expectEqualStrings("its token response has no token_type", try tokenFailure(a, 200, "{\"error\":\"\\u000b\"}"));
+    // A padded code joins its description with no space before the colon.
+    try std.testing.expectEqualStrings("invalid_grant: expired", try tokenFailure(a, 400, "{\"error\":\"invalid_grant  \",\"error_description\":\"expired\"}"));
+    try std.testing.expectEqualStrings("invalid_grant", try tokenFailure(a, 400, "{\"error\":\"\\u000binvalid_grant\\u000c\"}"));
 }
 
 test "a token endpoint's refusal is said in its own words, and a token never" {

@@ -144,6 +144,9 @@ jobs:
       - name: Audit public surface
         run: ./scripts/check-public-surface.sh
 
+      - name: Test the public surface audit
+        run: python3 -m unittest scripts.tests.test_check_public_surface
+
       - name: Check compactor boundary
         run: ./scripts/check-compactor-boundary.sh
 
@@ -171,6 +174,12 @@ jobs:
       - name: Check mod store boundary
         run: ./scripts/check-mods-store-boundary.sh
 
+      - name: Check for unused imports
+        run: ./scripts/check-unused-imports.sh
+
+      - name: Test the unused import check
+        run: python3 -m unittest scripts.tests.test_check_unused_imports
+
       - name: Model-check request recovery
         run: |
           set -euo pipefail
@@ -194,7 +203,7 @@ jobs:
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
       - name: Model-check ACP EOF outbound requests
-        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b design-a-libfx
       - name: Model-check web_fetch DNS cancellation
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/web_fetch_dns/check.sh design-b design-a
       - name: Model-check terminal hang-up
@@ -232,7 +241,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_e2e_apt_install
 
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
@@ -1435,7 +1444,9 @@ jobs:
           bun-version: "1.3.14"
 
       - name: Install E2E system dependencies
-        timeout-minutes: 20
+        # Covers the worst case of the mirror fallback: every apt call with its
+        # retries and kill delay, one after another.
+        timeout-minutes: 24
         run: |
           missing=()
           command -v tmux >/dev/null 2>&1 || missing+=(tmux)
@@ -1463,28 +1474,38 @@ jobs:
                 -o Acquire::https::Timeout=30 \
                 update
             }
-            # The Azure mirror can stall after APT has already fetched release
-            # metadata from the direct Ubuntu fallback, so the first update
-            # uses only that fallback when the runner's mirror list provides
-            # it. When the direct mirror is down too, the update runs again
-            # with the runner's own list, which still has the Azure mirror.
+            apt_install() {
+              sudo timeout --kill-after=15s 3m apt-get \
+                -o Dpkg::Use-Pty=0 \
+                install -y "${missing[@]}"
+            }
+            use_runner_mirrors() {
+              printf 'The direct Ubuntu mirror failed; updating with the runner mirror list\n' >&2
+              sudo cp "$RUNNER_TEMP/apt-mirrors.txt" "$mirrors"
+              retry apt_update
+            }
+            # Installs the missing packages. When the runner's mirror list has a
+            # direct Ubuntu mirror, the update and the first install use only that
+            # mirror, because the Azure mirror can stall after APT fetched its
+            # metadata from the direct one. If either fails, the full runner list
+            # is restored, the update runs again with retries, and the install is
+            # retried. Without that list, the update and the install use retries.
             mirrors=/etc/apt/apt-mirrors.txt
             if [ -f "$mirrors" ] &&
               grep -Eq '^https?://(archive|ports)\.ubuntu\.com/' "$mirrors"
             then
               cp "$mirrors" "$RUNNER_TEMP/apt-mirrors.txt"
               sudo sed -i '/:\/\/azure\..*ubuntu\.com\//d' "$mirrors"
-              if ! apt_update; then
-                printf 'The direct Ubuntu mirror failed; updating with the runner mirror list\n' >&2
-                sudo cp "$RUNNER_TEMP/apt-mirrors.txt" "$mirrors"
-                retry apt_update
+              if apt_update; then
+                apt_install || { use_runner_mirrors; retry apt_install; }
+              else
+                use_runner_mirrors
+                retry apt_install
               fi
             else
               retry apt_update
+              retry apt_install
             fi
-            retry sudo timeout --kill-after=15s 3m apt-get \
-              -o Dpkg::Use-Pty=0 \
-              install -y "${missing[@]}"
           fi
           printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
           tmux -V
@@ -1625,6 +1646,7 @@ jobs:
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/check-unused-imports.sh
             scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh

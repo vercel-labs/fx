@@ -841,8 +841,9 @@ pub const Call = struct {
 };
 
 /// `earlier` with the skills and MCP tools that `calls` used added, each
-/// counted, in the order first used. `arena` owns the result.
-pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []const Call) Allocator.Error![]const checkpoint.Used {
+/// counted, in the order first used. `toolbox_name` names a call to fx's
+/// toolbox tool, or is null where there is none. `arena` owns the result.
+pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []const Call, toolbox_name: ?[]const u8) Allocator.Error![]const checkpoint.Used {
     var list: std.ArrayList(checkpoint.Used) = .empty;
     for (earlier) |entry| {
         var copy = entry;
@@ -850,7 +851,7 @@ pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []cons
         try list.append(arena, copy);
     }
     for (calls) |call| {
-        const found = try usedBy(arena, call) orelse continue;
+        const found = try usedBy(arena, call, toolbox_name) orelse continue;
         const entry = for (list.items) |*existing| {
             if (existing.kind == found.kind and std.mem.eql(u8, existing.name, found.name)) break existing;
         } else {
@@ -867,9 +868,10 @@ const Found = struct { kind: checkpoint.Used.Kind, name: []const u8 };
 
 /// The skill or MCP tool a call used: a `skill` call's location (and
 /// resource), an MCP tool by its name, an `mcp_features` call by its server
-/// and action, or what a `toolbox` call opened or ran.
-fn usedBy(arena: Allocator, call: Call) Allocator.Error!?Found {
-    if (std.mem.eql(u8, call.name, "toolbox")) {
+/// and action, or what a call to fx's toolbox tool, named `toolbox_name`,
+/// opened or ran.
+fn usedBy(arena: Allocator, call: Call, toolbox_name: ?[]const u8) Allocator.Error!?Found {
+    if (toolbox_name != null and std.mem.eql(u8, call.name, toolbox_name.?)) {
         if (try stringArgument(arena, call.arguments, "run")) |tool| {
             return if (types.isMcpToolName(tool)) .{ .kind = .mcp, .name = tool } else null;
         }
@@ -919,14 +921,28 @@ test "a toolbox call is used as the skill it opened or the MCP tool it ran" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const opened = (try usedBy(arena, .{ .number = 1, .name = "toolbox", .arguments = "{\"open\":\"fx-commit\",\"resource\":\"ship.md\"}" })).?;
+    const opened = (try usedBy(arena, .{ .number = 1, .name = "toolbox", .arguments = "{\"open\":\"fx-commit\",\"resource\":\"ship.md\"}" }, "toolbox")).?;
     try std.testing.expectEqual(checkpoint.Used.Kind.skill, opened.kind);
     try std.testing.expectEqualStrings("fx-commit ship.md", opened.name);
-    const ran = (try usedBy(arena, .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_linear_get_issue\",\"arguments\":{}}" })).?;
+    const ran = (try usedBy(arena, .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_linear_get_issue\",\"arguments\":{}}" }, "toolbox")).?;
     try std.testing.expectEqual(checkpoint.Used.Kind.mcp, ran.kind);
     try std.testing.expectEqualStrings("mcp_linear_get_issue", ran.name);
-    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 3, .name = "toolbox", .arguments = "{\"open\":\"mcp_linear_get_issue\"}" }));
-    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 4, .name = "toolbox", .arguments = "{\"run\":\"install_skill\",\"arguments\":{}}" }));
+    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 3, .name = "toolbox", .arguments = "{\"open\":\"mcp_linear_get_issue\"}" }, "toolbox"));
+    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 4, .name = "toolbox", .arguments = "{\"run\":\"install_skill\",\"arguments\":{}}" }, "toolbox"));
+}
+
+test "where fx has no toolbox, a host's own tool named toolbox opens and runs nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A libfx host's tool may be named toolbox and take the same arguments;
+    // its calls are that tool's, not a skill or an MCP tool of fx's.
+    const calls = [_]Call{
+        .{ .number = 1, .name = "toolbox", .arguments = "{\"open\":\"my-host-item\"}" },
+        .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_host_echo\",\"arguments\":{}}" },
+    };
+    try std.testing.expectEqual(@as(usize, 0), (try addUsed(arena, &.{}, &calls, null)).len);
+    try std.testing.expectEqual(@as(usize, 2), (try addUsed(arena, &.{}, &calls, "toolbox")).len);
 }
 
 test "a saved entry with an empty ID is skipped when new IDs are numbered" {
@@ -1095,7 +1111,7 @@ test "skills and MCP tools are listed from their calls, counted in the order fir
         .{ .number = 13, .name = "skill", .arguments = "{\"location\":\"skill:ab:4/zig\",\"resource\":\"references/io.md\"}" },
         .{ .number = 14, .name = "skill", .arguments = "not json" },
     };
-    const used = try addUsed(arena, &earlier, &calls);
+    const used = try addUsed(arena, &earlier, &calls, "toolbox");
     try testing.expectEqual(@as(usize, 4), used.len);
     try testing.expectEqual(@as(usize, 2), used[0].calls);
     try testing.expectEqual(@as(usize, 9), used[0].last_tool);

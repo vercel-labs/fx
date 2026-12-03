@@ -8,8 +8,8 @@ const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 
 const Bundle = std.crypto.Certificate.Bundle;
+const base64_decode = @import("base64_decode.zig");
 const cert_der_check = @import("cert_der_check.zig");
-const base64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
 
 /// Names a PEM file of extra trusted certificates.
 pub const cert_file_env = "SSL_CERT_FILE";
@@ -132,13 +132,17 @@ fn addPemCertificates(gpa: std.mem.Allocator, bundle: *Bundle, file_reader: *std
     const size = try file_reader.getSize();
 
     // The base64 text is read into the spare capacity, after room for the
-    // decoded bytes, as std does.
-    const decoded_size_upper_bound = size / 4 * 3;
+    // decoded bytes, as std does. The read stops at `size`: the capacity can be
+    // larger, and a file that grew after `getSize` would otherwise give more
+    // text than the room reserved for its decoded bytes.
+    const size_u32 = std.math.cast(u32, size) orelse
+        return error.CertificateAuthorityBundleTooBig;
+    const decoded_size_upper_bound: u64 = base64_decode.calcSizeUpperBoundIgnoringWs(size_u32);
     const needed_capacity = std.math.cast(u32, decoded_size_upper_bound + size) orelse
         return error.CertificateAuthorityBundleTooBig;
     try bundle.bytes.ensureUnusedCapacity(gpa, needed_capacity);
     const end_reserved: u32 = @intCast(bundle.bytes.items.len + decoded_size_upper_bound);
-    const buffer = bundle.bytes.allocatedSlice()[end_reserved..];
+    const buffer = bundle.bytes.allocatedSlice()[end_reserved..][0..@intCast(size)];
     const end_index = file_reader.interface.readSliceShort(buffer) catch |err| switch (err) {
         error.ReadFailed => return file_reader.err.?,
     };
@@ -156,7 +160,7 @@ fn addPemCertificates(gpa: std.mem.Allocator, bundle: *Bundle, file_reader: *std
         const encoded_cert = std.mem.trim(u8, encoded_bytes[cert_start..cert_end], " \t\r\n");
         const decoded_start: u32 = @intCast(bundle.bytes.items.len);
         const dest_buf = bundle.bytes.allocatedSlice()[decoded_start..];
-        bundle.bytes.items.len += try base64.decode(dest_buf, encoded_cert);
+        bundle.bytes.items.len += try base64_decode.decodeIgnoringWs(dest_buf, encoded_cert);
         if (!cert_der_check.certificateFits(bundle.bytes.items[decoded_start..])) return error.SslCertFileUnusable;
         try bundle.parseCert(gpa, decoded_start, now_sec);
     }
@@ -481,6 +485,25 @@ test "SSL_CERT_FILE is read once, so a change during the system scan changes no 
         try std.testing.expect(RewritingScan.rewrote);
         try std.testing.expectEqual(@as(usize, 1), bundle.map.count());
     }
+}
+
+test "an SSL_CERT_FILE that grows after fx reads its size is read only up to that size" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca.pem", .data = test_ca_pem });
+    var file = try tmp.dir.openFile(io, "ca.pem", .{});
+    defer file.close(io);
+    var file_reader = file.reader(io, &.{});
+    // The reader keeps the size it read first, so the file grows between the size and the read.
+    try std.testing.expectEqual(@as(u64, test_ca_pem.len), try file_reader.getSize());
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca.pem", .data = test_ca_pem ++ test_ca2_pem });
+
+    var bundle: Bundle = .empty;
+    defer bundle.deinit(gpa);
+    try addPemCertificates(gpa, &bundle, &file_reader, 0);
+    try std.testing.expectEqual(@as(usize, 1), bundle.map.count());
 }
 
 test "a cancelled read of SSL_CERT_FILE ends as a cancel, not as an unusable file" {

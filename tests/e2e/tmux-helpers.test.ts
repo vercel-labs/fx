@@ -26,8 +26,8 @@ import {
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
-import { parseCompleteJsonlLines } from "./saved-sessions";
-import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
+import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
   FAKE_GATEWAY_MODEL,
@@ -1311,6 +1311,72 @@ test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL li
     { seq: 1, kind: "meta" },
     { seq: 2, kind: "item" },
   ]);
+});
+
+test("firstCompleteJsonlLine reads line 1 only once it is complete", () => {
+  expect(firstCompleteJsonlLine("")).toBeNull();
+  expect(firstCompleteJsonlLine('{"seq":1')).toBeNull();
+  // A blank CRLF line 1 yields null even when a record follows: the helper reads
+  // only line 1, and parseCompleteJsonlLines skips blank lines (today's rule).
+  expect(firstCompleteJsonlLine<{ seq: number }>("\r\n{\"seq\":2}\n")).toBeNull();
+  expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq":2}\n')).toEqual({ seq: 1 });
+  expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq')).toEqual({ seq: 1 });
+  expect(() => firstCompleteJsonlLine('{"seq":\n')).toThrow();
+});
+
+test("parseEndedJsonlLines reads 3 complete lines as 3, and an empty text as none", () => {
+  expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\n{"seq":2}\n{"seq":3}\n').map((line) => line.seq)).toEqual([1, 2, 3]);
+  expect(parseEndedJsonlLines("")).toEqual([]);
+});
+
+test("parseEndedJsonlLines throws on a torn last line and names its text", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n{"seq":2}\n{"seq":3}\n{"seq":4,"ki')).toThrow(JSON.stringify('{"seq":4,"ki'));
+});
+
+test("parseEndedJsonlLines throws on a damaged complete line", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n{"seq":\n')).toThrow();
+});
+
+test("parseEndedJsonlLines throws on a blank line inside the log", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\r\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n   \n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  // The first and the last line before the final newline are checked too.
+  expect(() => parseEndedJsonlLines('\n{"seq":1}\n')).toThrow(/^blank line in a log fx ended: line 1$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines("\n")).toThrow(/^blank line in a log fx ended: line 1$/);
+  expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
+});
+
+test("endedJsonlLineTexts gives each line of an ended log as text without its newline, and throws as parseEndedJsonlLines does", () => {
+  expect(endedJsonlLineTexts('{"seq":1}\n{"seq":2}\n')).toEqual(['{"seq":1}', '{"seq":2}']);
+  expect(endedJsonlLineTexts("")).toEqual([]);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n{"se')).toThrow(/^torn last line in a log fx ended: /);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+});
+
+test("endedLogLines reads a session's ended log strictly, and refuses a superseded turn as logLines does", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-ended-log-lines-"));
+  try {
+    const logs: Record<string, string> = {
+      "s-ended": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"set","key":"title"}\n',
+      "s-torn": '{"seq":1,"kind":"session_created"}\n{"seq":2,"ki',
+      "s-blank": '{"seq":1,"kind":"session_created"}\n\n{"seq":2,"kind":"set"}\n',
+      "s-superseded": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"item","type":"superseded"}\n',
+    };
+    for (const [id, text] of Object.entries(logs)) {
+      mkdirSync(sessionDir(home, id), { recursive: true });
+      writeFileSync(join(sessionDir(home, id), "log.jsonl"), text);
+    }
+    expect(endedLogLines(home, "s-ended").map((line) => line.seq)).toEqual([1, 2]);
+    expect(() => endedLogLines(home, "s-torn")).toThrow(/^torn last line in a log fx ended: /);
+    expect(logLines(home, "s-torn").map((line) => line.seq)).toEqual([1]);
+    expect(() => endedLogLines(home, "s-blank")).toThrow(/^blank line in a log fx ended: line 2$/);
+    expect(() => endedLogLines(home, "s-superseded")).toThrow();
+    expect(() => logLines(home, "s-superseded")).toThrow();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {

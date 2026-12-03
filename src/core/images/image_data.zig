@@ -126,10 +126,11 @@ pub fn supportedMediaType(mime_type: []const u8) bool {
 
 pub fn validateImage(alloc: Allocator, encoded: []const u8, mime_type: []const u8) Error!void {
     if (encoded.len == 0 or encoded.len > max_encoded_image_bytes) return error.ImageLimitExceeded;
-    const size = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return error.InvalidImage;
+    const decoder = @import("../shared/base64_decode.zig").standard;
+    const size = decoder.calcSizeForSlice(encoded) catch return error.InvalidImage;
     const bytes = try alloc.alloc(u8, size);
     defer alloc.free(bytes);
-    std.base64.standard.Decoder.decode(bytes, encoded) catch return error.InvalidImage;
+    decoder.decode(bytes, encoded) catch return error.InvalidImage;
     const detected = detectMediaTypeFromBytes(bytes) orelse return error.UnsupportedImageType;
     if (!std.mem.eql(u8, detected, mime_type)) return error.InvalidImage;
 }
@@ -161,7 +162,7 @@ pub const strict_image_count: usize = 20;
 
 pub fn writeHostImageRecoveryNotice(writer: *std.Io.Writer, source_ref: []const u8, max_dimension: u32) std.Io.Writer.Error!void {
     try writer.writeAll("Host source reference: ");
-    try std.json.Stringify.value(source_ref, .{}, writer);
+    try text_utils.writeJsonCompact(source_ref, writer);
     try writer.print(". Use an available host-provided tool that accepts this reference to make a new copy at most {d} pixels per side and 5 MiB encoded, then return the copy as image data. If no suitable host tool or source is available, ask the user for a smaller image.]\n", .{max_dimension});
 }
 
@@ -257,8 +258,9 @@ fn readBase64(encoded: []const u8, offset: usize, buffer: []u8) []const u8 {
         if (start >= encoded.len or encoded.len - start < 4) break;
         const quad = encoded[start..][0..4];
         var decoded: [3]u8 = undefined;
-        const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(quad) catch break;
-        std.base64.standard.Decoder.decode(decoded[0..decoded_len], quad) catch break;
+        const decoder = @import("../shared/base64_decode.zig").standard;
+        const decoded_len = decoder.calcSizeForSlice(quad) catch break;
+        decoder.decode(decoded[0..decoded_len], quad) catch break;
         if (skip < decoded_len) {
             const count = @min(decoded_len - skip, buffer.len - written);
             @memcpy(buffer[written..][0..count], decoded[skip..][0..count]);
@@ -521,9 +523,9 @@ test "image dimensions reject malformed and truncated headers" {
 }
 
 fn expectEncodedAgreesWithRaw(bytes: []const u8) !void {
-    var encoded_buffer: [std.base64.standard.Encoder.calcSize(1024)]u8 = undefined;
+    var encoded_buffer: [std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(1024)]u8 = undefined;
     std.debug.assert(bytes.len <= 1024);
-    const encoded = std.base64.standard.Encoder.encode(&encoded_buffer, bytes);
+    const encoded = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&encoded_buffer, bytes);
     try std.testing.expectEqual(imageDimensions(bytes), encodedImageDimensions(encoded));
 }
 
@@ -558,6 +560,10 @@ test "image dimension parsing stays bounded on arbitrary bytes" {
             "RIFF\x00\x00\x00\x00WEBP",
         }) ++ @import("fuzz_corpus").image_dimensions.*),
     });
+}
+
+test "every saved input of the image_dimensions fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").image_dimensions);
 }
 
 fn readTestBytesAt(context: *const anyopaque, offset: u64, buffer: []u8) []const u8 {

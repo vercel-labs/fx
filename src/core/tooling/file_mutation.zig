@@ -2066,9 +2066,9 @@ fn writeArgumentsJson(
     defer out.deinit();
 
     try out.writer.writeAll("{\"path\":");
-    try std.json.Stringify.value(path, .{}, &out.writer);
+    try text_utils.writeJsonCompact(path, &out.writer);
     try out.writer.writeAll(",\"content\":");
-    try std.json.Stringify.value(content, .{}, &out.writer);
+    try text_utils.writeJsonCompact(content, &out.writer);
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
 }
@@ -2083,11 +2083,11 @@ fn editArgumentsJson(
     defer out.deinit();
 
     try out.writer.writeAll("{\"path\":");
-    try std.json.Stringify.value(path, .{}, &out.writer);
+    try text_utils.writeJsonCompact(path, &out.writer);
     try out.writer.writeAll(",\"old_string\":");
-    try std.json.Stringify.value(old_string, .{}, &out.writer);
+    try text_utils.writeJsonCompact(old_string, &out.writer);
     try out.writer.writeAll(",\"new_string\":");
-    try std.json.Stringify.value(new_string, .{}, &out.writer);
+    try text_utils.writeJsonCompact(new_string, &out.writer);
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
 }
@@ -2662,6 +2662,10 @@ test "edit failure hints stay within their bounds for any file and old_string" {
             "\xff\x00\xe2\x82\n\xe2\x82\n",
         }) ++ @import("fuzz_corpus").edit_failure_hints.*),
     });
+}
+
+test "every saved input of the edit_failure_hints fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").edit_failure_hints);
 }
 
 /// Edits a copy of a random part of the file, as a model's remembered

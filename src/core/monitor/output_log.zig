@@ -10,6 +10,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -74,11 +75,9 @@ fn openForAppend(path: []const u8) !Opened {
     return .{ .file = file, .size = (try file.stat(io)).size };
 }
 
+/// A FIFO or another non-regular file fails with `error.DurablePathUnsafe` at once; the open never waits on it.
 fn createForAppend(path: []const u8) !std.Io.File {
-    return std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{
-        .truncate = false,
-        .permissions = .fromMode(0o600),
-    });
+    return io_mod.openRegularFileForAppendAbsolute(path, .follow);
 }
 
 /// Removes a session's folder and every file in it. Nothing to remove is fine.
@@ -151,4 +150,46 @@ test "a name that is not plain names no file, and a folder goes with its session
     const path = try filePath(alloc, home, "sess1", "shell-1");
     defer alloc.free(path);
     try std.testing.expectError(error.FileNotFound, readAll(alloc, path, 16));
+}
+
+test "FXC-2664: a regular monitor log is created with mode 0600 and appended to" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try append(alloc, home, "sess1", "shell-1", "one\n");
+    try append(alloc, home, "sess1", "shell-1", "two\n");
+    const path = try filePath(alloc, home, "sess1", "shell-1");
+    defer alloc.free(path);
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    const bytes = try readAll(alloc, path, 1024);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("one\ntwo\n", bytes);
+}
+
+test "FXC-2664: a FIFO monitor log fails the append at once and the open never waits for a reader" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const folder = try folderPath(alloc, home, "sess1");
+    defer alloc.free(folder);
+    try io_mod.makeDirRecursive(folder);
+    const path = try filePath(alloc, home, "sess1", "shell-1");
+    defer alloc.free(path);
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    try testing_fifo.makeFifo(path_z.ptr);
+
+    var guard: testing_fifo.ReaderGuard = .{};
+    try guard.start(path_z.ptr);
+    defer guard.finish();
+
+    const appended = append(alloc, home, "sess1", "shell-1", "one\n");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, appended);
 }

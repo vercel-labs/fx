@@ -1,7 +1,10 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const server_json_depth = @import("server_json_depth.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const json_number = @import("json_number.zig");
 const json_schema_pattern = @import("json_schema_pattern.zig");
 const url_authority = @import("../shared/url_authority.zig");
@@ -363,6 +366,7 @@ fn projectToAcpCreateParamsFallible(
     limits: Limits,
 ) (Error || std.Io.Writer.Error)![]u8 {
     if (request.wire != .modern_mcp and !request.wire.isLegacy()) return error.InvalidRequest;
+    if (json_depth.exceedsDepth(request.raw_params_json, server_json_depth.max_server_json_depth)) return error.InvalidRequest;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, request.raw_params_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -381,13 +385,13 @@ fn projectToAcpCreateParamsFallible(
                 return error.InvalidRequest;
             }
             try out.writer.writeAll("\"sessionId\":");
-            try std.json.Stringify.value(value.session_id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(value.session_id, &out.writer);
             if (value.tool_call_id) |tool_call_id| {
                 if (tool_call_id.len == 0 or tool_call_id.len > limits.max_name_bytes) {
                     return error.InvalidRequest;
                 }
                 try out.writer.writeAll(",\"toolCallId\":");
-                try std.json.Stringify.value(tool_call_id, .{}, &out.writer);
+                try text_utils.writeJsonCompact(tool_call_id, &out.writer);
             }
         },
         .request => |request_id| {
@@ -398,15 +402,15 @@ fn projectToAcpCreateParamsFallible(
                     if (value.len == 0 or value.len > limits.max_name_bytes) {
                         return error.InvalidRequest;
                     }
-                    try std.json.Stringify.value(value, .{}, &out.writer);
+                    try text_utils.writeJsonCompact(value, &out.writer);
                 },
             }
         },
     }
     try out.writer.writeAll(",\"mode\":");
-    try std.json.Stringify.value(@tagName(request.mode), .{}, &out.writer);
+    try text_utils.writeJsonCompact(@tagName(request.mode), &out.writer);
     try out.writer.writeAll(",\"message\":");
-    try std.json.Stringify.value(display_message orelse request.message, .{}, &out.writer);
+    try text_utils.writeJsonCompact(display_message orelse request.message, &out.writer);
     switch (request.mode) {
         .form => {
             const schema = parsed.value.object.get("requestedSchema") orelse return error.InvalidRequest;
@@ -418,16 +422,16 @@ fn projectToAcpCreateParamsFallible(
             const id = url_elicitation_id orelse return error.InvalidRequest;
             if (id.len == 0 or id.len > limits.max_name_bytes) return error.InvalidRequest;
             try out.writer.writeAll(",\"url\":");
-            try std.json.Stringify.value(request.url orelse return error.InvalidRequest, .{}, &out.writer);
+            try text_utils.writeJsonCompact(request.url orelse return error.InvalidRequest, &out.writer);
             try out.writer.writeAll(",\"elicitationId\":");
-            try std.json.Stringify.value(id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(id, &out.writer);
         },
         .unknown => return error.UnsupportedMode,
     }
     if (parsed.value.object.get("_meta")) |metadata| {
         if (metadata != .object) return error.InvalidRequest;
         try out.writer.writeAll(",\"_meta\":");
-        try std.json.Stringify.value(metadata, .{}, &out.writer);
+        try text_utils.writeJsonCompact(metadata, &out.writer);
     }
     try out.writer.writeByte('}');
     if (out.written().len > limits.max_request_bytes) return error.LimitExceeded;
@@ -456,7 +460,7 @@ fn writeAcpSchemaValue(
                     std.mem.eql(u8, entry.key_ptr.*, "enumNames")) continue;
                 if (wrote) try writer.writeByte(',');
                 wrote = true;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 try writeAcpSchemaValue(writer, entry.value_ptr.*, remaining);
             }
@@ -470,7 +474,7 @@ fn writeAcpSchemaValue(
             }
             try writer.writeByte(']');
         },
-        else => try std.json.Stringify.value(schema, .{}, writer),
+        else => try text_utils.writeJsonCompact(schema, writer),
     }
 }
 
@@ -505,6 +509,10 @@ pub fn parseRequest(
     limits: Limits,
 ) Error!Request {
     if (params_json.len > limits.max_request_bytes) return error.LimitExceeded;
+    if (json_depth.exceedsDepth(params_json, server_json_depth.max_server_json_depth)) {
+        server_json_depth.traceRefused(.form);
+        return error.LimitExceeded;
+    }
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, params_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -513,7 +521,6 @@ pub fn parseRequest(
     };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidRequest;
-    server_json_depth.require(parsed.value, .form) catch return error.LimitExceeded;
 
     const mode_value = parsed.value.object.get("mode");
     const mode = parseMode(wire, mode_value);
@@ -679,6 +686,7 @@ pub fn parseFormSchema(
     limits: Limits,
 ) Error!FormSchema {
     if (schema_json.len > limits.max_schema_bytes) return error.LimitExceeded;
+    if (json_depth.exceedsDepth(schema_json, server_json_depth.max_server_json_depth)) return error.InvalidSchema;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -719,7 +727,7 @@ fn parseFormSchemaValue(
         return error.LimitExceeded;
     }
 
-    var required_names: std.StringHashMapUnmanaged(void) = .empty;
+    var required_names: collections.StringArrayMap(void) = .empty;
     defer required_names.deinit(alloc);
     if (schema.object.get("required")) |required| {
         if (required != .array or required.array.items.len > limits.max_fields) {
@@ -1029,6 +1037,7 @@ pub fn validateResponse(
     limits: Limits,
 ) Error!Action {
     if (response_json.len > limits.max_response_bytes) return error.LimitExceeded;
+    if (json_depth.exceedsDepth(response_json, server_json_depth.max_server_json_depth)) return error.InvalidResponse;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, response_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -1065,6 +1074,7 @@ pub fn canonicalResponse(
     response_json: []const u8,
     limits: Limits,
 ) Error![]u8 {
+    // validateResponse already refused a response nested past the server limit.
     const action = try validateResponse(alloc, request, response_json, limits);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, response_json, .{
         .parse_numbers = false,
@@ -1077,11 +1087,11 @@ pub fn canonicalResponse(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     out.writer.writeAll("{\"action\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(@tagName(action), .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(@tagName(action), &out.writer) catch return error.OutOfMemory;
     if (action == .accept and request.mode == .form) {
         const content = parsed.value.object.get("content") orelse return error.InvalidResponse;
         out.writer.writeAll(",\"content\":") catch return error.OutOfMemory;
-        std.json.Stringify.value(content, .{}, &out.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(content, &out.writer) catch return error.OutOfMemory;
     }
     out.writer.writeByte('}') catch return error.OutOfMemory;
     if (out.written().len > limits.max_response_bytes) return error.LimitExceeded;
@@ -1126,6 +1136,7 @@ pub fn validateFieldJson(
     limits: Limits,
 ) Error!void {
     if (value_json.len > limits.max_response_bytes) return error.LimitExceeded;
+    if (json_depth.exceedsDepth(value_json, server_json_depth.max_server_json_depth)) return error.InvalidResponse;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, value_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -1356,15 +1367,18 @@ fn validFormat(format: Format, value: []const u8) bool {
 
 /// A URI that `std.Uri` reads, whatever its scheme, and whose authority, when it has one, is not a bracketed host that
 /// the parser reads wrongly (`url_authority.bracketedAuthorityIsBad`). A scheme without `//` after it has no authority,
-/// so a `://` further on, in a `mailto:` query for one, is no authority.
+/// so a `://` further on, in a `mailto:` query for one, is no authority. A space or a control character, which `std.Uri`
+/// keeps, is refused, as the other MCP URL checks refuse it (`url_authority.hasSpaceOrControl`).
 fn validUri(value: []const u8) bool {
+    if (url_authority.hasSpaceOrControl(value)) return false;
     _ = std.Uri.parse(value) catch return false;
     const colon = std.mem.findScalar(u8, value, ':') orelse return true;
     if (!std.mem.startsWith(u8, value[colon + 1 ..], "//")) return true;
-    return !url_authority.bracketedAuthorityIsBad(value);
+    return !url_authority.bracketedAuthorityIsBad(value) and !url_authority.authorityPortIsBad(value);
 }
 
 fn simpleEmail(value: []const u8) bool {
+    if (url_authority.hasSpaceOrControl(value)) return false;
     const at = std.mem.findScalar(u8, value, '@') orelse return false;
     if (at == 0 or at + 1 >= value.len) return false;
     if (std.mem.findScalar(u8, value[at + 1 ..], '@') != null) return false;
@@ -1460,7 +1474,7 @@ fn copyString(
 fn stringifyBounded(alloc: Allocator, value: std.json.Value, max_bytes: usize) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     if (out.written().len > max_bytes) return error.LimitExceeded;
     return out.toOwnedSlice();
 }
@@ -1727,6 +1741,16 @@ test "known formats use bounded structural validation" {
     try std.testing.expect(!validFormat(.date_time, "2026-08-02T99:34:56Z"));
 }
 
+test "an email field refuses a space or a control character, as an answer and as a default" {
+    for ([_][]const u8{ "a b@example.test", "user@example.test\r\n", "user@exa\tmple.test", "user@example.test\x7f", "\x00user@example.test" }) |value| {
+        try std.testing.expect(!validFormat(.email, value));
+    }
+    try std.testing.expect(validFormat(.email, "user@example.test"));
+    const alloc = std.testing.allocator;
+    const with_default = "{\"type\":\"object\",\"properties\":{\"e\":{\"type\":\"string\",\"format\":\"email\",\"default\":\"user@example.test\\r\\n\"}}}";
+    try std.testing.expectError(error.InvalidResponse, parseFormSchema(alloc, .modern_mcp, with_default, .{}));
+}
+
 test "a uri field takes a URI of any scheme and refuses a bracketed authority that std.Uri reads wrongly" {
     for (url_authority.bad_forms) |url| {
         std.testing.expect(!validFormat(.uri, url)) catch |err| {
@@ -1764,6 +1788,33 @@ test "a uri field takes a URI of any scheme and refuses a bracketed authority th
             return err;
         };
     }
+}
+
+test "a uri field refuses a space or a control character, as an answer and as a default" {
+    const refused = [_][]const u8{
+        "https://example.test/my path", "https://example.test/x\r\n", "mailto:user@example.test\r\n",
+        "https://example.test/x\x7f",   "urn:isbn:0451450523\tnext",  "https://example.test/\x00x",
+        "https://exa mple.test/x",      "tel:+15555550100\x1b[2J",
+    };
+    for (refused) |url| {
+        std.testing.expect(!validFormat(.uri, url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    // A percent escape is not a space.
+    try std.testing.expect(validFormat(.uri, "https://example.test/my%20path"));
+
+    const alloc = std.testing.allocator;
+    const params = "{\"message\":\"Where?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"string\",\"format\":\"uri\"}},\"required\":[\"u\"]}}";
+    var request = try parseRequest(alloc, .modern_mcp, params, .{});
+    defer request.deinit(alloc);
+    const with_crlf = "{\"action\":\"accept\",\"content\":{\"u\":\"https://example.test/x\\r\\n\"}}";
+    try std.testing.expectError(error.InvalidResponse, validateResponse(alloc, request, with_crlf, .{}));
+    const with_space = "{\"action\":\"accept\",\"content\":{\"u\":\"https://example.test/my path\"}}";
+    try std.testing.expectError(error.InvalidResponse, validateResponse(alloc, request, with_space, .{}));
+    const with_default = "{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"string\",\"format\":\"uri\",\"default\":\"mailto:user@example.test\\r\\n\"}}}";
+    try std.testing.expectError(error.InvalidResponse, parseFormSchema(alloc, .modern_mcp, with_default, .{}));
 }
 
 test "a uri value with a broken bracketed host is refused as a typed answer, as a form's answer and as a default" {
@@ -2088,6 +2139,10 @@ test "elicitation request and response parsers stay bounded under fuzzed bytes" 
     });
 }
 
+test "every saved input of the mcp_elicitation fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation);
+}
+
 // A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so a
 // form nested past 128 levels is refused (`src/core/mcp/server_json_depth.zig`).
 
@@ -2190,4 +2245,66 @@ test "a form refused past the limit leaves one trace line with the code, the lim
     const trace = try capture.read();
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "Profile") == null);
+}
+
+const uri_params = "{\"message\":\"Where?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"string\",\"format\":\"uri\"}},\"required\":[\"u\"]}}";
+
+test "an elicitation text past the server depth limit is refused before it parses, and one at the limit reaches the parse" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.LimitExceeded, parseRequest(failing.allocator(), .modern_mcp, past, .{}));
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseRequest(reached.allocator(), .modern_mcp, at, .{}));
+}
+
+test "a form schema past the server depth limit is refused before it parses" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidSchema, parseFormSchema(failing.allocator(), .modern_mcp, past, .{}));
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseFormSchema(reached.allocator(), .modern_mcp, at, .{}));
+}
+
+test "a response past the server depth limit is refused before it parses" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    var request = try parseRequest(std.testing.allocator, .modern_mcp, uri_params, .{});
+    defer request.deinit(std.testing.allocator);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidResponse, validateResponse(failing.allocator(), request, past, .{}));
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, validateResponse(reached.allocator(), request, at, .{}));
+}
+
+test "a field value past the server depth limit is refused before it parses" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    var request = try parseRequest(std.testing.allocator, .modern_mcp, uri_params, .{});
+    defer request.deinit(std.testing.allocator);
+    var form = try parseFormSchema(std.testing.allocator, .modern_mcp, request.requested_schema_json.?, .{});
+    defer form.deinit(std.testing.allocator);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidResponse, validateFieldJson(failing.allocator(), form.fields[0], past, .{}));
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, validateFieldJson(reached.allocator(), form.fields[0], at, .{}));
+}
+
+test "an ACP projection's raw params past the server depth limit are refused before they parse" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    var request = try parseRequest(std.testing.allocator, .modern_mcp, uri_params, .{});
+    defer request.deinit(std.testing.allocator);
+    const original = request.raw_params_json;
+    const deep = try std.testing.allocator.dupe(u8, past);
+    defer std.testing.allocator.free(deep);
+    request.raw_params_json = deep;
+    defer request.raw_params_json = original;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidRequest, projectToAcpCreateParams(failing.allocator(), request, .{ .session = .{ .session_id = "s" } }, null, null, .{}));
 }

@@ -40,6 +40,7 @@ const UNSUPPORTED_BYTES_NOTICE = "Pasted text contains unsupported bytes and was
 const CLIPBOARD_CHECK_TRACE = "composer paste empty action=clipboard_image";
 const MENU_BORROW_TRACE = "composer paste empty action=none reason=menu_borrows_composer";
 const CONTROL_ONLY_PASTE_TRACE = "composer paste dropped bytes=2 reason=unsupported_bytes";
+const STALLED_PASTE_NOTICE = "The paste stopped before it finished, so fx dropped it. Paste again.";
 const MANAGED_REVIEW_BODY = "GROUP_C_MANAGED_REVIEW_BODY";
 const WORKSPACE_REVIEW_BODY = "GROUP_C_WORKSPACE_REVIEW_BODY";
 
@@ -428,6 +429,60 @@ tmuxTest(
     const pane = await active.waitForPane((pane) => pane.includes("esc close"), TIMEOUT);
     expect(pane).toContain("Models");
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a composer paste whose end never comes ends after a second and keeps the draft",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    await active.sendLiteralText("keep");
+    await active.waitForPane((pane) => composerContains(pane, "keep"), TIMEOUT);
+
+    await active.sendHexBytes([...PASTE_START, ...textHex("hello")]);
+    const pane = await active.waitForText(STALLED_PASTE_NOTICE, TIMEOUT);
+    expect(pane).not.toContain("keephello");
+    await waitForTraceOrExit(active, "composer paste dropped bytes=5 reason=stalled");
+
+    // The keys after the stall are the person's again, and a new paste lands whole.
+    await active.sendLiteralText("x");
+    await active.waitForPane((pane) => composerContains(pane, "keepx"), TIMEOUT);
+    await active.sendHexBytes([...PASTE_START, ...textHex(" world"), ...PASTE_END]);
+    await active.waitForPane((pane) => composerContains(pane, "keepx world"), TIMEOUT);
+    expect(gateway!.requests).toHaveLength(0);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "a paste whose rest waits unread while fx is stopped lands whole and sends nothing",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    await active.sendLiteralText("pre ");
+    await active.waitForPane((pane) => composerContains(pane, "pre"), TIMEOUT);
+
+    await active.sendHexBytes([...PASTE_START, ...textHex("alpha")]);
+    await waitForTraceOrExit(active, "paste begin owner=composer");
+    // fx stops for longer than the stall time while the rest of the paste,
+    // with a newline in it, waits in the terminal.
+    const pid = active.processPid();
+    process.kill(pid, "SIGSTOP");
+    try {
+      await active.sendHexBytes([...textHex("beta\ngamma"), ...PASTE_END]);
+      await Bun.sleep(1_500);
+    } finally {
+      process.kill(pid, "SIGCONT");
+    }
+
+    await waitForTraceOrExit(active, "paste end owner=composer");
+    await active.sendLiteralText("!");
+    const pane = await active.waitForPane((pane) => pane.includes("gamma!"), TIMEOUT);
+    expect(pane).not.toContain(STALLED_PASTE_NOTICE);
+    expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain("reason=stalled");
+    expect(gateway!.requests).toHaveLength(0);
     expectCleanRuntime(active);
   },
   TIMEOUT,

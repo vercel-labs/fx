@@ -715,3 +715,7 @@ test "fuzz command output content" {
         }) ++ @import("fuzz_corpus").command_output_content.*),
     });
 }
+
+test "every saved input of the command_output_content fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_output_content);
+}

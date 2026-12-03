@@ -46,7 +46,7 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "read_tool_result" };
+    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_tool_result" };
     var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     defer parsed.deinit();
     // The row reads the request the same way (read_tool_result_presentation.zig).
@@ -320,6 +320,18 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 /// Labels each call by what it reads. See `read_tool_result_presentation.zig`.
 pub const presentation = read_result_presentation.presentation;
 
+test "read_tool_result decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments = "{\"handle\":\"result-1\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("result-1", input.handle);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 test "read_tool_result decodes range and query inputs" {
     const alloc = std.testing.allocator;
     const decoded_range = try decode(.{ .allocator = alloc }, "{\"handle\":\"h.txt\",\"start_byte\":2,\"byte_count\":9}");
@@ -566,6 +578,10 @@ test "read_tool_result requests sent as JSON text decode and label alike" {
             "T9 toolbox: web_fetch\nCall ID: c\n\nArguments:\n{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://example.com\"}}\n\nResult:\n",
         }) ++ @import("fuzz_corpus").read_tool_result_request_text.*),
     });
+}
+
+test "every saved input of the read_tool_result_request_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").read_tool_result_request_text);
 }
 
 /// The same bytes read as the head of a saved record a call reopens

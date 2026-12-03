@@ -9,7 +9,7 @@ import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, create
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { makePrivateCa } from "./fixtures/private-ca";
-import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
+import { endedLogLines, holdChildAnswer, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
@@ -347,6 +347,26 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
+  // Gemini on Google's and Vertex's OpenAI-compatible endpoints counts its
+  // thinking in total_tokens but not in completion_tokens: the reply stands,
+  // and the uncounted tokens are output.
+  test("a usage total above prompt and completion keeps the reply and counts the rest as output", async () => {
+    const f = fixture(body => chatStream([
+      { id: "chat-local", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "thought reply" }, finish_reason: null }] },
+      { id: "chat-local", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "chat-local", model: body.model, choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 5 } },
+    ]));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(result.stderr).toBe("");
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.final_output).toBe("thought reply");
+      expect(parsed.usage).toMatchObject({ input_tokens: 3, output_tokens: 2 });
+      expect(f.requests).toHaveLength(1);
+    } finally { f.close(); }
+  }, 25000);
+
   // The relaxed shapes keep their strict neighbors: a cut-off stream, a legacy
   // call that says something, and late content in a trailer still fail the turn.
   const brokenStreams: Record<string, { failure: string; respond(model: string): Response }> = {
@@ -427,13 +447,13 @@ describe("configured providers", () => {
       expect(selection.code).toBe(2);
       expect(selection.stdout).toBe("");
       expect(selection.stderr).toBe(
-        'fx provider: unknown provider remte; expected gateway, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
+        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
       // fx ask --provider names it the same way.
       const ask = await runFx(["ask", "--provider", "remte", "hi"], { cwd: f.workspace, env: f.env });
       expect(ask.code).toBe(2);
       expect(ask.stderr).toBe(
-        'fx ask: unknown provider remte; expected gateway, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
+        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
       expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
       expect(f.requests).toHaveLength(0);
@@ -874,7 +894,7 @@ describe("configured providers", () => {
 
       const blank = await runFx(["status"], { cwd: f.workspace, env: { ...f.env, FX_MODEL: "   " } });
       expect(blank.code).toBe(1);
-      expect(blank.stderr).toBe("fx: no model is selected for this connection; save one under \"models\" in ~/.fx/settings.json, or set a model for this run with --model or FX_MODEL\n");
+      expect(blank.stderr).toBe("fx: no model is selected for this connection; save one under \"models\" in ~/.fx/settings.json, choose one with /model in a session, or set a model for this run with --model or FX_MODEL\n");
       expect(chatModels()).toHaveLength(2);
       expect(JSON.parse(readFileSync(f.settingsPath, "utf8")).models.local).toBeUndefined();
     } finally { f.close(); }
@@ -1070,7 +1090,7 @@ describe("custom connection options", () => {
     } finally { f.close(); }
   }, 45000);
 
-  test("effort: a configured level the model does not declare is not sent, and one line says so", async () => {
+  test("effort: a configured level the model does not declare runs at the declared level it fits to, and no line says so", async () => {
     let calls = 0;
     const f = fixture(body => ++calls === 1 ? toolCompletion(body.model, "read_file", { path: "note.txt" }) : completion(body.model, "read complete"));
     try {
@@ -1079,19 +1099,21 @@ describe("custom connection options", () => {
       f.save();
       const undeclared = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (undeclared.code !== 0) throw new Error(undeclared.stdout + undeclared.stderr);
-      // Two requests in one session, one notice.
+      // A model that declares no level gets none, on every request, and no
+      // line says so.
       expect(f.requests).toHaveLength(2);
       expect(f.requests.every(request => request.body.reasoning_effort === undefined)).toBe(true);
-      expect(occurrences(undeclared.stderr, "high is not available for local-model")).toBe(1);
-      expect(undeclared.stderr).toContain("Effort high is not available for local-model, so it is not sent. To offer it, add it to the model's reasoning_efforts in settings.json.");
+      expect(undeclared.stderr).not.toContain("is not available for");
 
+      // With low declared, a saved high runs at low: the highest declared
+      // level at or below it.
       metadata(f).reasoning_efforts = { low: { reasoning_effort: "low" } };
       f.save();
       calls = 1;
       const other = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (other.code !== 0) throw new Error(other.stdout + other.stderr);
-      expect(f.requests[2].body.reasoning_effort).toBeUndefined();
-      expect(occurrences(other.stderr, "high is not available for local-model")).toBe(1);
+      expect(f.requests[2].body.reasoning_effort).toBe("low");
+      expect(other.stderr).not.toContain("is not available for");
 
       (f.settings as any).effort = "low";
       f.save();
@@ -1254,7 +1276,7 @@ describe("custom connection options", () => {
       expect(titleCalls[0].path).toBe("/v1/chat/completions");
       expect(titleCalls[0].authorization).toBeNull();
       expect(JSON.stringify(titleCalls[0].body.messages)).toContain("refactor the renderer loop");
-      const titles = rootSessionIds(f.home).map(id => (logLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
+      const titles = rootSessionIds(f.home).map(id => (endedLogLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
       expect(titles).toEqual(["Renderer Loop Refactor"]);
     } finally { f.close(); }
   }, 40000);
@@ -1348,7 +1370,7 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
     } finally { f.close(); }
   }, 45000);
 
-  test("effort: a declared level sends its fields over the model's own, and one the model does not declare is left out with one line", async () => {
+  test("effort: a declared level sends its fields over the model's own, and one the model does not declare sends the level it fits to", async () => {
     const f = protocolFixture();
     try {
       Object.assign(metadata(f), { request: { temperature: 0.2 }, reasoning_efforts: { high: { ...effort, temperature: 0.7 } } });
@@ -1368,8 +1390,11 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       f.save();
       const undeclared = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (undeclared.code !== 0) throw new Error(undeclared.stdout + undeclared.stderr);
-      expect(sent(f)[2].body[effortKey]).toBeUndefined();
-      expect(occurrences(undeclared.stderr, "low is not available for local-model")).toBe(1);
+      // No declared level is at or below low, so the lowest declared one,
+      // high, is sent with its own fields.
+      expect(sent(f)[2].body[effortKey]).toEqual((effort as any)[effortKey]);
+      expect(sent(f)[2].body.temperature).toBe(0.7);
+      expect(undeclared.stderr).not.toContain("is not available for");
     } finally { f.close(); }
   }, 60000);
 
@@ -1445,7 +1470,7 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       expect(sent(f).filter(request => request.body.model === "title-model")).toHaveLength(1);
-      const titles = rootSessionIds(f.home).map(id => (logLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
+      const titles = rootSessionIds(f.home).map(id => (endedLogLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
       expect(titles).toEqual(["Renderer Loop Refactor"]);
     } finally { f.close(); }
   }, 45000);
@@ -2506,8 +2531,8 @@ describe("custom connection command auth", () => {
       const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 
       expect(await waitForHelperPids(pids, 5000)).toBe(true);
-      // Nothing in `fx ask` handles SIGHUP, so it reaches fx at its default,
-      // which a run in flight passes on to the helper's group.
+      // `fx ask` closes on SIGHUP: the closer stops the helper's group, and
+      // only the closer ends fx, by the signal.
       child.kill("SIGHUP");
       const exitedInTime = await Promise.race([child.exited.then(() => true), Bun.sleep(10000).then(() => false)]);
       if (!exitedInTime) {
@@ -2814,9 +2839,9 @@ describe("outbound proxy", () => {
       expect(proxy.heads).toEqual([]);
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).toContain("variable=HTTPS_PROXY reason=unsupported_scheme scheme=socks5");
-      // The user sees it once, not only in the trace.
-      const note = "fx ask: note: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly.";
-      expect(result.stderr.split(note).length - 1).toBe(1);
+      // The user sees it once, as a warning, not only in the trace.
+      const warning = "fx ask: warning: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly.";
+      expect(result.stderr.split(warning).length - 1).toBe(1);
       expect(trace.includes(password) || trace.includes(user) || result.stderr.includes(password)).toBe(false);
     } finally { proxy.close(); f.close(); }
   }, 60000);
@@ -3095,6 +3120,47 @@ describe("served model on openai-chat-completions", () => {
       expect(result.stderr).not.toContain("but the server answered with");
     } finally { f.close(); }
   });
+
+  // A saved run writes its call record with the model ID, up to the 1024-byte model ID bound.
+  test.each([300, 1024])("a saved run with a %d-byte model ID saves its session and resumes it", async length => {
+    const longModel = `local-${"m".repeat(length - "local-".length)}`;
+    const f = fixture(body => completion(body.model, "local reply"));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(longModel).toHaveLength(length);
+      const session = JSON.parse(first.stdout).session_id;
+      expect(session.length).toBeGreaterThan(0);
+      const second = await runFx(["ask", "--json", "--resume", session, "continue"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1].body.model).toBe(longModel);
+    } finally { f.close(); }
+  }, 60000);
+
+  // A reply with reasoning saves its replay with the model ID, under the same bound.
+  test.each([300, 1024])("a saved run with a %d-byte model ID whose reply carries reasoning saves its session and resumes it", async length => {
+    const longModel = `local-${"m".repeat(length - "local-".length)}`;
+    const f = fixture(body => withReasoning(completion(body.model, "local reply"), { reasoning_content: "Thinking about the greeting." }));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(longModel).toHaveLength(length);
+      const session = JSON.parse(first.stdout).session_id;
+      expect(session.length).toBeGreaterThan(0);
+      const second = await runFx(["ask", "--json", "--resume", session, "continue"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1].body.model).toBe(longModel);
+      expect(f.requests[1].body.messages.at(-2)?.reasoning_content).toBe("Thinking about the greeting.");
+    } finally { f.close(); }
+  }, 60000);
 
   // The JSON names the model of the run's last model call only.
   test.each([

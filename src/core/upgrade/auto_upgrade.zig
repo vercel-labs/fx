@@ -188,7 +188,7 @@ pub const AutoUpgrade = struct {
         self.should_stop.store(true, .release);
         // Wake a thread blocked in a transfer read so it can observe the
         // cancel flag instead of stalling on the socket.
-        self.transfer_interrupt.interrupt();
+        _ = self.transfer_interrupt.interrupt();
     }
 
     /// Stops the upgrade thread without joining it. Only an install already

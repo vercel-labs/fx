@@ -2,6 +2,7 @@
 //! it gives a shell command. The caller reads the file and passes its text and
 //! the home folder. Parsing and deciding are pure: no I/O and no clock.
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const pathing = @import("../workspace/pathing.zig");
@@ -114,7 +115,7 @@ pub fn parse(
     var keys = object.iterator();
     while (keys.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!contains(&known_keys, key)) return failFmt(arena, diagnostic, "{s}: unknown key", .{key});
+        if (!contains(&known_keys, key)) return failLabel(arena, diagnostic, key, ": unknown key");
     }
 
     // Profiles come first, because a target must name a profile that is defined.
@@ -224,7 +225,7 @@ fn writeCanonical(out: *std.Io.Writer, value: std.json.Value, arena: std.mem.All
             try out.writeByte('{');
             for (keys, 0..) |key, index| {
                 if (index > 0) try out.writeByte(',');
-                try std.json.Stringify.value(key, .{}, out);
+                try text_utils.writeJsonCompact(key, out);
                 try out.writeByte(':');
                 try writeCanonical(out, object.get(key).?, arena);
             }
@@ -238,7 +239,7 @@ fn writeCanonical(out: *std.Io.Writer, value: std.json.Value, arena: std.mem.All
             }
             try out.writeByte(']');
         },
-        else => try std.json.Stringify.value(value, .{}, out),
+        else => try text_utils.writeJsonCompact(value, out),
     }
 }
 
@@ -284,9 +285,9 @@ fn parseProfiles(arena: std.mem.Allocator, diagnostic: *Diagnostic, value: std.j
     var index: usize = 0;
     while (keys.next()) |entry| : (index += 1) {
         const name = entry.key_ptr.*;
-        const label = try arena.print("profiles[\"{s}\"]", .{name});
+        const label = try concat3(arena, "profiles[\"", name, "\"]");
         if (!command_environment.isProfileName(name)) {
-            return failFmt(arena, diagnostic, "{s}: name must be 1 to {d} characters of a-z, 0-9, _, or -", .{ label, command_environment.max_profile_name_len });
+            return failLabel(arena, diagnostic, label, comptime std.fmt.comptimePrint(": name must be 1 to {d} characters of a-z, 0-9, _, or -", .{command_environment.max_profile_name_len}));
         }
         const args = try stringArray(arena, diagnostic, entry.value_ptr.*, label);
         profiles[index] = .{ .name = name, .args = args };
@@ -303,7 +304,7 @@ fn parseProvider(
     const argv = try stringArray(arena, diagnostic, value, "provider");
     if (argv.len == 0) return fail(diagnostic, "provider: must name a program");
     for (argv, 0..) |arg, index| {
-        if (arg.len == 0) return failFmt(arena, diagnostic, "provider[{d}]: must not be empty", .{index});
+        if (arg.len == 0) return failIndex(arena, diagnostic, "provider", index, ": must not be empty");
     }
     argv[0] = try parseProgram(arena, diagnostic, home, argv[0]);
     return argv;
@@ -348,7 +349,7 @@ fn parseRules(
     };
     const rules = try arena.alloc(Rule, items.len);
     for (items, 0..) |item, index| {
-        const label = try arena.print("rules[{d}]", .{index});
+        const label = try indexLabel(arena, "rules", index);
         rules[index] = try parseRule(arena, diagnostic, profiles, item, label);
     }
     return rules;
@@ -363,20 +364,20 @@ fn parseRule(
 ) ParseError!Rule {
     const fields = switch (value) {
         .object => |map| map,
-        else => return failFmt(arena, diagnostic, "{s}: must be an object", .{label}),
+        else => return failLabel(arena, diagnostic, label, ": must be an object"),
     };
     var keys = fields.iterator();
     while (keys.next()) |entry| {
         const key = entry.key_ptr.*;
         if (!std.mem.eql(u8, key, "command") and !std.mem.eql(u8, key, "runner")) {
-            return failFmt(arena, diagnostic, "{s}.{s}: unknown key", .{ label, key });
+            return failDotKey(arena, diagnostic, label, key, ": unknown key");
         }
     }
     const command = try requiredString(arena, diagnostic, fields, label, "command");
     const pattern = std.mem.trim(u8, command, &std.ascii.whitespace);
-    if (pattern.len == 0) return failFmt(arena, diagnostic, "{s}.command: must not be empty", .{label});
+    if (pattern.len == 0) return failLabel(arena, diagnostic, label, ".command: must not be empty");
     const runner_text = try requiredString(arena, diagnostic, fields, label, "runner");
-    const runner_label = try arena.print("{s}.runner", .{label});
+    const runner_label = try concat3(arena, label, ".runner", "");
     return .{
         .pattern = pattern,
         .target = try parseTarget(arena, diagnostic, profiles, runner_text, runner_label),
@@ -400,13 +401,13 @@ fn parseWorkspaces(
     var index: usize = 0;
     while (keys.next()) |entry| : (index += 1) {
         const raw = entry.key_ptr.*;
-        const label = try arena.print("workspaces[\"{s}\"]", .{raw});
+        const label = try concat3(arena, "workspaces[\"", raw, "\"]");
         const folder = try normalizeFolder(arena, diagnostic, home, raw, label);
         const slot = try folders.getOrPut(arena, folder);
-        if (slot.found_existing) return failFmt(arena, diagnostic, "{s}: duplicate folder", .{label});
+        if (slot.found_existing) return failLabel(arena, diagnostic, label, ": duplicate folder");
         const text = switch (entry.value_ptr.*) {
             .string => |string| string,
-            else => return failFmt(arena, diagnostic, "{s}: must be a runner string", .{label}),
+            else => return failLabel(arena, diagnostic, label, ": must be a runner string"),
         };
         workspaces[index] = .{
             .folder = folder,
@@ -427,14 +428,14 @@ fn normalizeFolder(
 ) ParseError![]const u8 {
     const expanded = try expandHome(arena, diagnostic, home, raw, label);
     if (!std.mem.startsWith(u8, expanded, "/")) {
-        return failFmt(arena, diagnostic, "{s}: folder must be absolute or start with ~/", .{label});
+        return failLabel(arena, diagnostic, label, ": folder must be absolute or start with ~/");
     }
     var folder: std.ArrayList(u8) = .empty;
     var parts = std.mem.splitScalar(u8, expanded, '/');
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
         if (std.mem.eql(u8, part, "..")) {
-            return failFmt(arena, diagnostic, "{s}: folder must not contain .. segments", .{label});
+            return failLabel(arena, diagnostic, label, ": folder must not contain .. segments");
         }
         try folder.append(arena, '/');
         try folder.appendSlice(arena, part);
@@ -457,15 +458,15 @@ fn parseTarget(
     if (std.mem.eql(u8, text, "isolated")) return .{ .placement = .isolated };
     const isolated_prefix = "isolated:";
     if (!std.mem.startsWith(u8, text, isolated_prefix)) {
-        return failFmt(arena, diagnostic, "{s}: unknown runner \"{s}\"", .{ label, text });
+        return failParts(arena, diagnostic, &.{ label, ": unknown runner \"", text, "\"" });
     }
     const name = text[isolated_prefix.len..];
     if (!command_environment.isProfileName(name)) {
-        return failFmt(arena, diagnostic, "{s}: profile name \"{s}\" must be 1 to {d} characters of a-z, 0-9, _, or -", .{ label, name, command_environment.max_profile_name_len });
+        return failParts(arena, diagnostic, &.{ label, ": profile name \"", name, comptime std.fmt.comptimePrint("\" must be 1 to {d} characters of a-z, 0-9, _, or -", .{command_environment.max_profile_name_len}) });
     }
     if (std.mem.eql(u8, name, command_environment.default_profile_name)) return .{ .placement = .isolated };
     if (!hasProfile(profiles, name)) {
-        return failFmt(arena, diagnostic, "{s}: profile \"{s}\" is not in profiles", .{ label, name });
+        return failParts(arena, diagnostic, &.{ label, ": profile \"", name, "\" is not in profiles" });
     }
     return .{ .placement = .isolated, .profile = name };
 }
@@ -482,16 +483,16 @@ fn parseEnv(arena: std.mem.Allocator, diagnostic: *Diagnostic, value: std.json.V
     var seen: std.array_hash_map.String(void) = .empty;
     for (names, 0..) |name, index| {
         if (name.len > max_env_name_len) {
-            return failFmt(arena, diagnostic, "env[{d}]: longer than 64 characters", .{index});
+            return failIndex(arena, diagnostic, "env", index, ": longer than 64 characters");
         }
         if (!isEnvName(name)) {
-            return failFmt(arena, diagnostic, "env[{d}]: \"{s}\" is not an environment variable name", .{ index, name });
+            return failIndexQuoted(arena, diagnostic, "env", index, ": \"", name, "\" is not an environment variable name");
         }
         if (contains(&vercel_token_names, name)) {
-            return failFmt(arena, diagnostic, "env[{d}]: \"{s}\" is a Vercel token name, and env refuses it", .{ index, name });
+            return failIndexQuoted(arena, diagnostic, "env", index, ": \"", name, "\" is a Vercel token name, and env refuses it");
         }
         const slot = try seen.getOrPut(arena, name);
-        if (slot.found_existing) return failFmt(arena, diagnostic, "env[{d}]: duplicate \"{s}\"", .{ index, name });
+        if (slot.found_existing) return failIndexQuoted(arena, diagnostic, "env", index, ": duplicate \"", name, "\"");
     }
     return names;
 }
@@ -505,7 +506,7 @@ fn parseRemote(arena: std.mem.Allocator, diagnostic: *Diagnostic, value: std.jso
     var keys = fields.iterator();
     while (keys.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!contains(&remote_keys, key)) return failFmt(arena, diagnostic, "remote.{s}: unknown key", .{key});
+        if (!contains(&remote_keys, key)) return failDotKey(arena, diagnostic, "remote", key, ": unknown key");
     }
     const backend = try requiredString(arena, diagnostic, fields, "remote", "backend");
     if (!std.mem.eql(u8, backend, "vercel")) return fail(diagnostic, "remote.backend: must be \"vercel\"");
@@ -530,7 +531,7 @@ fn parseFolderPaths(
 ) ParseError![]const FolderPaths {
     const fields = switch (value) {
         .object => |map| map,
-        else => return failFmt(arena, diagnostic, "{s}: must be an object", .{field}),
+        else => return failLabel(arena, diagnostic, field, ": must be an object"),
     };
     const lists = try arena.alloc(FolderPaths, fields.count());
     var folders: std.array_hash_map.String(void) = .empty;
@@ -538,10 +539,10 @@ fn parseFolderPaths(
     var index: usize = 0;
     while (keys.next()) |entry| : (index += 1) {
         const raw = entry.key_ptr.*;
-        const label = try arena.print("{s}[\"{s}\"]", .{ field, raw });
+        const label = try concatParts(arena, &.{ field, "[\"", raw, "\"]" });
         const folder = try normalizeFolder(arena, diagnostic, home, raw, label);
         const slot = try folders.getOrPut(arena, folder);
-        if (slot.found_existing) return failFmt(arena, diagnostic, "{s}: duplicate folder", .{label});
+        if (slot.found_existing) return failLabel(arena, diagnostic, label, ": duplicate folder");
         const paths = try parsePaths(arena, diagnostic, entry.value_ptr.*, label);
         lists[index] = .{ .folder = folder, .paths = paths };
     }
@@ -557,10 +558,10 @@ fn parsePaths(
 ) ParseError![]const []const u8 {
     const paths = try stringArray(arena, diagnostic, value, label);
     if (paths.len > max_path_entries) {
-        return failFmt(arena, diagnostic, "{s}: must have at most {d} entries", .{ label, max_path_entries });
+        return failLabel(arena, diagnostic, label, comptime std.fmt.comptimePrint(": must have at most {d} entries", .{max_path_entries}));
     }
     for (paths, 0..) |path, index| {
-        const item_label = try arena.print("{s}[{d}]", .{ label, index });
+        const item_label = try indexLabel(arena, label, index);
         try validatePath(arena, diagnostic, path, item_label);
     }
     return paths;
@@ -570,19 +571,19 @@ fn parsePaths(
 /// 1,024 bytes, relative, and made of plain names. It has no `.` or `..`
 /// segment, no empty segment, no trailing `/`, and no `.git` component in any case.
 pub fn validatePath(arena: std.mem.Allocator, diagnostic: *Diagnostic, text: []const u8, label: []const u8) ParseError!void {
-    if (text.len == 0) return failFmt(arena, diagnostic, "{s}: must not be empty", .{label});
+    if (text.len == 0) return failLabel(arena, diagnostic, label, ": must not be empty");
     if (text.len > max_path_bytes) {
-        return failFmt(arena, diagnostic, "{s}: longer than {d} bytes", .{ label, max_path_bytes });
+        return failLabel(arena, diagnostic, label, comptime std.fmt.comptimePrint(": longer than {d} bytes", .{max_path_bytes}));
     }
-    if (std.mem.startsWith(u8, text, "/")) return failFmt(arena, diagnostic, "{s}: must be a relative path", .{label});
-    if (std.mem.endsWith(u8, text, "/")) return failFmt(arena, diagnostic, "{s}: must not end with /", .{label});
+    if (std.mem.startsWith(u8, text, "/")) return failLabel(arena, diagnostic, label, ": must be a relative path");
+    if (std.mem.endsWith(u8, text, "/")) return failLabel(arena, diagnostic, label, ": must not end with /");
     var parts = std.mem.splitScalar(u8, text, '/');
     while (parts.next()) |part| {
-        if (part.len == 0) return failFmt(arena, diagnostic, "{s}: must not contain empty segments", .{label});
-        if (std.mem.eql(u8, part, ".")) return failFmt(arena, diagnostic, "{s}: must not contain . segments", .{label});
-        if (std.mem.eql(u8, part, "..")) return failFmt(arena, diagnostic, "{s}: must not contain .. segments", .{label});
+        if (part.len == 0) return failLabel(arena, diagnostic, label, ": must not contain empty segments");
+        if (std.mem.eql(u8, part, ".")) return failLabel(arena, diagnostic, label, ": must not contain . segments");
+        if (std.mem.eql(u8, part, "..")) return failLabel(arena, diagnostic, label, ": must not contain .. segments");
         if (std.ascii.eqlIgnoreCase(part, ".git")) {
-            return failFmt(arena, diagnostic, "{s}: must not contain a .git component", .{label});
+            return failLabel(arena, diagnostic, label, ": must not contain a .git component");
         }
     }
 }
@@ -608,13 +609,13 @@ fn stringArray(
 ) ParseError![][]const u8 {
     const items = switch (value) {
         .array => |array| array.items,
-        else => return failFmt(arena, diagnostic, "{s}: must be an array of strings", .{label}),
+        else => return failLabel(arena, diagnostic, label, ": must be an array of strings"),
     };
     const out = try arena.alloc([]const u8, items.len);
     for (items, 0..) |item, index| {
         out[index] = switch (item) {
             .string => |text| text,
-            else => return failFmt(arena, diagnostic, "{s}[{d}]: must be a string", .{ label, index }),
+            else => return failIndex(arena, diagnostic, label, index, ": must be a string"),
         };
     }
     return out;
@@ -628,10 +629,10 @@ fn requiredString(
     label: []const u8,
     key: []const u8,
 ) ParseError![]const u8 {
-    const value = fields.get(key) orelse return failFmt(arena, diagnostic, "{s}.{s}: required", .{ label, key });
+    const value = fields.get(key) orelse return failDotKey(arena, diagnostic, label, key, ": required");
     return switch (value) {
         .string => |text| text,
-        else => return failFmt(arena, diagnostic, "{s}.{s}: must be a string", .{ label, key }),
+        else => return failDotKey(arena, diagnostic, label, key, ": must be a string"),
     };
 }
 
@@ -644,8 +645,8 @@ fn expandHome(
     label: []const u8,
 ) ParseError![]const u8 {
     if (!std.mem.startsWith(u8, text, "~/")) return text;
-    if (home.len == 0) return failFmt(arena, diagnostic, "{s}: ~/ needs a home folder", .{label});
-    return arena.print("{s}/{s}", .{ std.mem.trimEnd(u8, home, "/"), text[2..] });
+    if (home.len == 0) return failLabel(arena, diagnostic, label, ": ~/ needs a home folder");
+    return concat3(arena, std.mem.trimEnd(u8, home, "/"), "/", text[2..]);
 }
 
 fn isEnvName(name: []const u8) bool {
@@ -673,14 +674,47 @@ fn fail(diagnostic: *Diagnostic, message: []const u8) ParseError {
     return error.InvalidSandboxConfig;
 }
 
-fn failFmt(
+noinline fn concatParts(arena: std.mem.Allocator, parts: []const []const u8) std.mem.Allocator.Error![]u8 {
+    return std.mem.concat(arena, u8, parts);
+}
+
+noinline fn concat3(arena: std.mem.Allocator, a: []const u8, b: []const u8, c: []const u8) std.mem.Allocator.Error![]u8 {
+    return concatParts(arena, &.{ a, b, c });
+}
+
+noinline fn indexLabel(arena: std.mem.Allocator, prefix: []const u8, index: usize) std.mem.Allocator.Error![]u8 {
+    return arena.print("{s}[{d}]", .{ prefix, index });
+}
+
+noinline fn failParts(arena: std.mem.Allocator, diagnostic: *Diagnostic, parts: []const []const u8) ParseError {
+    diagnostic.message = concatParts(arena, parts) catch return error.OutOfMemory;
+    return error.InvalidSandboxConfig;
+}
+
+noinline fn failLabel(arena: std.mem.Allocator, diagnostic: *Diagnostic, label: []const u8, suffix: []const u8) ParseError {
+    return failParts(arena, diagnostic, &.{ label, suffix });
+}
+
+noinline fn failDotKey(arena: std.mem.Allocator, diagnostic: *Diagnostic, label: []const u8, key: []const u8, suffix: []const u8) ParseError {
+    return failParts(arena, diagnostic, &.{ label, ".", key, suffix });
+}
+
+noinline fn failIndex(arena: std.mem.Allocator, diagnostic: *Diagnostic, prefix: []const u8, index: usize, suffix: []const u8) ParseError {
+    const label = indexLabel(arena, prefix, index) catch return error.OutOfMemory;
+    return failLabel(arena, diagnostic, label, suffix);
+}
+
+noinline fn failIndexQuoted(
     arena: std.mem.Allocator,
     diagnostic: *Diagnostic,
-    comptime format: []const u8,
-    args: anytype,
+    prefix: []const u8,
+    index: usize,
+    mid: []const u8,
+    word: []const u8,
+    suffix: []const u8,
 ) ParseError {
-    diagnostic.message = arena.print(format, args) catch return error.OutOfMemory;
-    return error.InvalidSandboxConfig;
+    const label = indexLabel(arena, prefix, index) catch return error.OutOfMemory;
+    return failParts(arena, diagnostic, &.{ label, mid, word, suffix });
 }
 
 const home_folder = "/Users/example";

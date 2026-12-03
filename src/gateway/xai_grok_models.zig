@@ -5,6 +5,7 @@ const grok_session = @import("../core/auth/grok_session.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const secret = @import("../core/auth/secret.zig");
 const types = @import("../core/shared/types.zig");
@@ -14,7 +15,7 @@ const catalog_fetch_failure = @import("catalog_fetch_failure.zig");
 
 const max_catalog_models: usize = 128;
 pub const title_model = "grok-4.5";
-const max_model_id_bytes: usize = 256;
+const max_model_id_bytes: usize = durable_model.max_bytes;
 pub const max_catalog_bytes: usize = 1024 * 1024;
 const fetch_timeout_ms: i64 = 30_000;
 const default_models_endpoint = "https://cli-chat-proxy.grok.com/v1/models";

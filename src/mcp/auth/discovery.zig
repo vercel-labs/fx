@@ -126,15 +126,6 @@ pub const Url = struct {
     rest: []const u8,
 };
 
-/// Whether `text` is one or more ASCII digits: a port here never carries a
-/// sign or a separator. The MCP engine imports only std and its own files, so
-/// this mirrors `net_proxy.allDigits` rather than sharing it.
-fn portDigits(text: []const u8) bool {
-    if (text.len == 0) return false;
-    for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
-    return true;
-}
-
 /// Splits an absolute http or https URL. Null for anything else, and for one
 /// with a space or control character in it, which a server's metadata may
 /// hold and a request line must not.
@@ -160,12 +151,12 @@ pub fn parseUrl(url: []const u8) ?Url {
         const tail = authority[close + 1 ..];
         if (tail.len > 0) {
             if (tail[0] != ':') return null;
-            if (!portDigits(tail[1..])) return null;
+            if (!elicitation_url.portDigits(tail[1..])) return null;
             port = std.fmt.parseInt(u16, tail[1..], 10) catch return null;
         }
     } else if (std.mem.findScalarLast(u8, authority, ':')) |colon| {
         host = authority[0..colon];
-        if (!portDigits(authority[colon + 1 ..])) return null;
+        if (!elicitation_url.portDigits(authority[colon + 1 ..])) return null;
         port = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return null;
     }
     if (host.len == 0) return null;

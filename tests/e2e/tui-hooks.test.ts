@@ -413,7 +413,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // A trusted hook that writes its pid, then sleeps: `/hook test` runs it and waits, so the TUI can be tried while it runs.
-function sleepingHookFixture(): { fixture: Fixture; pidFile: string; fifo: string } {
+function sleepingHookFixture(onFailure?: "block"): { fixture: Fixture; pidFile: string; fifo: string } {
   const fixture = makeFixture();
   const pidFile = join(fixture.workspace, "hook.pid");
   const fifo = join(fixture.workspace, "hook.fifo");
@@ -423,7 +423,7 @@ function sleepingHookFixture(): { fixture: Fixture; pidFile: string; fifo: strin
       PreToolUse: [
         {
           matcher: "shell",
-          hooks: [{ type: "command", id: "sleepy", command: `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`, timeout: 60 }],
+          hooks: [{ type: "command", id: "sleepy", command: `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`, timeout: 60, ...(onFailure ? { on_failure: onFailure } : {}) }],
         },
       ],
     },
@@ -481,6 +481,51 @@ test.skipIf(!tmuxAvailable())(
     // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
     expect(await hookGone).toBe(true);
     await session.waitForText("/hook test was cancelled", 5_000);
+    expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
+  },
+  TEST_TIMEOUT,
+);
+
+// Whether the run log holds a whole line: fx writes each line with its newline in one append.
+function runLogWritten(path: string): boolean {
+  return existsSync(path) && readFileSync(path, "utf8").endsWith("\n");
+}
+
+test.skipIf(!tmuxAvailable())(
+  "Esc twice stops a /hook test of a block-on-failure hook: the transcript says only that it was cancelled, and the run log says cancelled",
+  async () => {
+    const { fixture, pidFile, fifo } = sleepingHookFixture("block");
+    await trust(fixture, "sleepy");
+    const { session } = await launch(fixture, [fakeGatewayFinalText("unused")]);
+
+    // The reader must be open before the hook opens the FIFO's write end.
+    const hookGone = untilWritersGone(fifo);
+    await session.sendText("/hook test PreToolUse --match shell");
+    await untilChange(fixture.workspace, () => pidWritten(pidFile));
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(processGroupAlive(pid)).toBe(true);
+
+    await session.sendKeys("Escape");
+    await session.waitForText("esc again to interrupt", 5_000);
+    await session.sendKeys("Escape");
+    // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
+    expect(await hookGone).toBe(true);
+    await session.waitForText("/hook test was cancelled. Its hooks were stopped.", 5_000);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).toContain("/hook test was cancelled. Its hooks were stopped.");
+    expect(scrollback).not.toContain("decision: deny");
+    expect(scrollback).not.toContain("set to block on failure");
+    expect(scrollback).not.toContain("Ran 1 hook");
+
+    // The run log is written before the job ends, so it is on disk once the notice shows; the watch still waits for it.
+    const logs = join(fixture.home, ".fx", "logs");
+    const logPath = join(logs, "hooks.jsonl");
+    await untilChange(logs, () => runLogWritten(logPath));
+    const lines = readFileSync(logPath, "utf8").trimEnd().split("\n");
+    const last = JSON.parse(lines[lines.length - 1]);
+    expect(last.decision).toBe("cancelled");
+    expect(last.decided_by).toBeNull();
+    expect(last.reason).toBeNull();
   },
   TEST_TIMEOUT,
 );
@@ -554,6 +599,7 @@ test.skipIf(!tmuxAvailable())(
     // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
     expect(await hookGone).toBe(true);
     await session.waitForText("The permission mode change was cancelled", 5_000);
+    expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
     expect(await session.capturePane()).toContain("full access ·");
   },
   TEST_TIMEOUT,
@@ -714,6 +760,7 @@ test.skipIf(!tmuxAvailable())(
     // Each process the hook started holds the FIFO open, so end of file means all have exited (a group check races the exit).
     expect(await hookGone).toBe(true);
     await session.waitForText("The model change was cancelled. Its hooks were stopped.", 5_000);
+    expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
     expect(await session.capturePane()).not.toContain(`Switched to ${SWITCH_MODEL}`);
   },
   TEST_TIMEOUT,
@@ -987,6 +1034,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("esc again to interrupt", TIMEOUT);
     await session.sendKeys("Escape");
     await session.waitForText("The setting change was cancelled. Its hooks were stopped.", TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
     await session.waitForText("held answer", TIMEOUT);
     expect(gateway.requestCount()).toBe(1);
     expect(requestSpeed(gateway.requests[0]!.body)).not.toBe("fast");
@@ -1462,6 +1510,8 @@ test.skipIf(!tmuxAvailable())(
       expect(scrollback).not.toContain("A hook blocked this compaction");
       expect(scrollback).not.toContain("Context compacted (");
       expect(scrollback).toContain("Cancelled");
+      // Esc cancelled the hook; the hook did not fail. \s+ also catches a line that wraps.
+      expect(scrollback).not.toMatch(/failed:\s+was\s+cancelled/);
       expect(summaryRequests).toBe(0);
       expect(turnRequests).toBe(requestsAtHook);
       expect(existsSync(postMarks)).toBe(false);
@@ -1487,38 +1537,42 @@ const STEP1_HOOK_CMD = 'if [ ! -f "$REV_ONCE" ]; then touch "$REV_ONCE"; exec 3>
 
 // The turn resumes a saved session whose reply is over the threshold, so its first request, step 1, compacts. Steering
 // sent during that PreCompact hook joins the turn: it is not a cancel of the compaction.
+// Seeds a saved session whose reply is over the automatic-compaction threshold, so its next turn compacts at step 1.
+async function seedLongReplySession(fixture: Fixture): Promise<string> {
+  writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
+    experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
+  }));
+  const seedReply = "a b c d e f g h i j k l m n o p q r s t\n".repeat(1200);
+  const seedGateway = startDynamicFakeGateway(() => fakeGatewaySse([
+    { type: "text-delta", id: "seed_reply", delta: seedReply },
+    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+  ]), { models: () => autoCatalog });
+  try {
+    const seed = await runFx(["ask", "--json", "--auto", "Seed a long reply."], {
+      cwd: fixture.workspace,
+      env: {
+        HOME: fixture.home,
+        AI_GATEWAY_API_KEY: "tui-hooks-key",
+        FX_MODEL: MODEL,
+        FX_GATEWAY_BASE_URL: seedGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: seedGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: seedGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${seedGateway.baseUrl}/coding-agent/v1/models`,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(seed.code).toBe(0);
+    return JSON.parse(seed.stdout).session_id;
+  } finally {
+    seedGateway.stop();
+  }
+}
+
 async function steerDuringStep1PreCompact(extraEnv: Record<string, string>): Promise<void> {
     const fixture = makeFixture();
-    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
-      experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
-    }));
-    const seedReply = "a b c d e f g h i j k l m n o p q r s t\n".repeat(1200);
-    const seedGateway = startDynamicFakeGateway(() => fakeGatewaySse([
-      { type: "text-delta", id: "seed_reply", delta: seedReply },
-      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
-    ]), { models: () => autoCatalog });
-    let sessionId = "";
-    try {
-      const seed = await runFx(["ask", "--json", "--auto", "Seed a long reply."], {
-        cwd: fixture.workspace,
-        env: {
-          HOME: fixture.home,
-          AI_GATEWAY_API_KEY: "tui-hooks-key",
-          FX_MODEL: MODEL,
-          FX_GATEWAY_BASE_URL: seedGateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: seedGateway.chatUrl,
-          FX_TEST_GATEWAY_CHAT_URL: seedGateway.chatUrl,
-          FX_TEST_GATEWAY_MODELS_URL: `${seedGateway.baseUrl}/coding-agent/v1/models`,
-          FX_DISABLE_KEYCHAIN: "1",
-          FX_AUTO_UPGRADE: "0",
-        },
-        timeoutMs: TIMEOUT,
-      });
-      expect(seed.code).toBe(0);
-      sessionId = JSON.parse(seed.stdout).session_id;
-    } finally {
-      seedGateway.stop();
-    }
+    const sessionId = await seedLongReplySession(fixture);
 
     const pidFile = join(fixture.workspace, "auto-pre-steer.pid");
     const fifo = join(fixture.workspace, "auto-pre-steer.fifo");
@@ -1550,13 +1604,7 @@ async function steerDuringStep1PreCompact(extraEnv: Record<string, string>): Pro
       expect(processGroupAlive(hookPid)).toBe(true);
 
       await session.sendText("STEER_FOCUS_NOW");
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const bounded = new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), COMPACT_HOOK_STOP_MS);
-      });
-      const stopped = await Promise.race([hookGone, bounded]);
-      clearTimeout(timer);
-      expect(stopped).toBe(true);
+      expect(await hookStoppedWithin(hookGone, COMPACT_HOOK_STOP_MS)).toBe(true);
 
       await session.waitForReplyAndTurnEnd("STEERED_TURN_DONE", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
@@ -1566,6 +1614,8 @@ async function steerDuringStep1PreCompact(extraEnv: Record<string, string>): Pro
       expect(scrollback).not.toContain("changed since you trusted it");
       expect(scrollback).not.toContain("Compaction stopped");
       expect(scrollback).not.toContain("Agent step limit reached");
+      // fx cancelled the hook to let the steer in; the hook did not fail. \s+ also catches a line that wraps.
+      expect(scrollback).not.toMatch(/failed:\s+was\s+cancelled/);
       expect(steerInTurnRequest).toBe(true);
 
       const dir = sessionDir(fixture.home, onlySessionId(fixture.home));
@@ -1608,6 +1658,229 @@ test.skipIf(!tmuxAvailable())(
 test.skipIf(!tmuxAvailable())(
   "steering during PreCompact at FX_MAX_AGENT_STEPS=1 still answers",
   () => steerDuringStep1PreCompact({ FX_MAX_AGENT_STEPS: "1" }),
+  TEST_TIMEOUT,
+);
+
+const STEER_SKILL = "steer-skill";
+const SKILL_BODY = "SKILL_STEER_BODY";
+const SKILL_STEER_TEXT = "SKILL_STEER_NOW";
+const IMAGE_STEER_TEXT = "IMAGE_STEER_NOW";
+// A 1x1 PNG, sent by path. Its base64 is in the model request when the image is attached.
+const STEER_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const visionCatalog = [{ id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"], context_window: 86_192, max_tokens: 8192 }];
+// The hook's first two runs wait for a steer each, and its third run returns at once. The run count lives in the file
+// REV_COUNT names, so the command text names no path.
+const COUNTED_HOOK_CMD = 'N=$(cat "$REV_COUNT" 2>/dev/null || echo 0); N=$((N+1)); echo $N > "$REV_COUNT"; if [ "$N" -le 2 ]; then exec 3> "$REV_FIFO"; echo $$ >> "$REV_PID"; exec sleep 30; fi';
+const TWO_STEERS_FIRST = "TWO_STEERS_FIRST_NOW";
+const TWO_STEERS_SECOND = "TWO_STEERS_SECOND_NOW";
+
+type SavedLine = { kind?: string; type?: string; turn?: number; data?: { reason?: string; cancellation_origin?: string } };
+
+// The saved log of the profile's one session, read again on each call.
+function savedLog(home: string): { dir: string; lines: () => SavedLine[] } {
+  const dir = sessionDir(home, onlySessionId(home));
+  const log = join(dir, "log.jsonl");
+  return { dir, lines: () => (existsSync(log) ? parseCompleteJsonlLines<SavedLine>(readFileSync(log, "utf8")) : []) };
+}
+
+// Whether a model request is a compaction's summary request, which the fake gateways answer with the summary.
+function isSummaryRequest(raw: string): boolean {
+  const request = JSON.parse(raw);
+  return (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+    raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+}
+
+type HandoffSteer = {
+  id: string;
+  prompt: string;
+  steerText: string;
+  reply: string;
+  sentinel: string;
+  catalog: typeof autoCatalog;
+  setup: (fixture: Fixture) => void;
+  steer: (session: TmuxSession) => Promise<void>;
+};
+
+// A `$skill` or image steer is a handoff: its cancel ends the turn as a cancelled compaction, and the steer's own prompt
+// runs as the next turn. `sentinel` is text only the steer's request carries.
+async function handoffSteerDuringStep1PreCompact(handoff: HandoffSteer): Promise<void> {
+  const fixture = makeFixture();
+  handoff.setup(fixture);
+  const sessionId = await seedLongReplySession(fixture);
+  const pidFile = join(fixture.workspace, `${handoff.id}.pid`);
+  const fifo = join(fixture.workspace, `${handoff.id}.fifo`);
+  const onceFile = join(fixture.workspace, `${handoff.id}.once`);
+  makeFifo(fifo);
+  writeProjectHooks(fixture, {
+    hooks: {
+      PreCompact: [{ hooks: [{ type: "command", id: handoff.id, command: STEP1_HOOK_CMD, timeout: 60, on_failure: "block" }] }],
+    },
+  });
+  await trust(fixture, handoff.id);
+  let sentinelRequests = 0;
+  const gateway = startDynamicFakeGateway((raw) => {
+    if (isSummaryRequest(raw)) return fakeGatewayFinalText(COMPACT_SUMMARY);
+    if (raw.includes(handoff.sentinel)) sentinelRequests++;
+    return fakeGatewayFinalText(handoff.reply);
+  }, { models: () => handoff.catalog });
+  const { session } = await launchGateway(fixture, gateway, { REV_ONCE: onceFile, REV_FIFO: fifo, REV_PID: pidFile }, sessionId);
+  let hookPid: number | undefined;
+  try {
+    await session.waitForStableComposer(20_000);
+    const hookGone = untilWritersGone(fifo);
+    await session.sendText(handoff.prompt);
+    await untilChange(fixture.workspace, () => pidWritten(pidFile));
+    hookPid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(processGroupAlive(hookPid)).toBe(true);
+
+    await handoff.steer(session);
+    expect(await hookStoppedWithin(hookGone, COMPACT_HOOK_STOP_MS)).toBe(true);
+    await session.waitForReplyAndTurnEnd(handoff.reply, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("A hook blocked this compaction");
+    expect(scrollback).not.toContain("changed since you trusted it");
+    expect(sentinelRequests).toBeGreaterThanOrEqual(1);
+
+    const { dir, lines } = savedLog(fixture.home);
+    const promptTurn = lines().find((line) =>
+      line.kind === "item" && line.type === "user" && JSON.stringify(line).includes(handoff.prompt))?.turn;
+    const steerTurn = () => lines().find((line) =>
+      line.kind === "item" && line.type === "user" && JSON.stringify(line).includes(handoff.steerText))?.turn;
+    await untilChange(dir, () => steerTurn() !== undefined && lines().some((line) => line.kind === "turn_committed" && line.turn === steerTurn()));
+    const interruptions = lines().filter((line) => line.kind === "item" && line.type === "interruption");
+    expect(interruptions).toHaveLength(1);
+    expect(interruptions[0]!.turn).toBe(promptTurn);
+    expect(interruptions[0]!.data?.reason).toBe("cancelled");
+    expect(interruptions[0]!.data?.cancellation_origin).toBe("compaction");
+    expect(promptTurn).toBeDefined();
+    expect(steerTurn()).toBeGreaterThan(promptTurn!);
+    expect(lines().some((line) =>
+      line.kind === "item" && line.type === "assistant" && line.turn === steerTurn() && JSON.stringify(line).includes(handoff.reply))).toBe(true);
+  } finally {
+    if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+  }
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a `$skill` steer during PreCompact ends the turn as a cancelled compaction and runs as its own turn",
+  () => handoffSteerDuringStep1PreCompact({
+    id: "auto-pre-skill",
+    prompt: "Start skill steer prompt.",
+    steerText: SKILL_STEER_TEXT,
+    reply: "SKILL_STEER_DONE",
+    sentinel: SKILL_BODY,
+    catalog: autoCatalog,
+    setup: (fixture) => {
+      const skillDir = join(fixture.home, ".fx", "skills", STEER_SKILL);
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(join(skillDir, "SKILL.md"), `---\nname: ${STEER_SKILL}\ndescription: Steer skill fixture\n---\n${SKILL_BODY}\n`);
+    },
+    steer: async (session) => {
+      // Typing `$` opens the skill list: Enter takes the highlighted skill, and the rest of the text follows it.
+      await session.sendLiteralText(`$${STEER_SKILL}`);
+      await session.waitForPane((pane) => pane.includes(STEER_SKILL) && pane.includes("enter use"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.sendLiteralText(` ${SKILL_STEER_TEXT}`);
+      await session.sendKeys("Enter");
+    },
+  }),
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an image steer during PreCompact ends the turn as a cancelled compaction and runs as its own turn",
+  () => handoffSteerDuringStep1PreCompact({
+    id: "auto-pre-image",
+    prompt: "Start image steer prompt.",
+    steerText: IMAGE_STEER_TEXT,
+    reply: "IMAGE_STEER_DONE",
+    sentinel: STEER_PNG_BASE64,
+    catalog: visionCatalog,
+    setup: (fixture) => writeFileSync(join(fixture.workspace, "shot.png"), Buffer.from(STEER_PNG_BASE64, "base64")),
+    steer: async (session) => {
+      // The composer turns a typed image path into an attachment when the text is sent.
+      await session.sendLiteralText(`${IMAGE_STEER_TEXT} shot.png`);
+      await session.sendKeys("Enter");
+    },
+  }),
+  TEST_TIMEOUT,
+);
+
+// Two plain steers, each sent while the hook waits, both join one turn: neither cancels the compaction, so the turn ends
+// with its reply and no interruption. The hook runs three times: a wait for each steer, then a run that returns at once.
+test.skipIf(!tmuxAvailable())(
+  "two steers in a row during PreCompact both join the turn",
+  async () => {
+    const fixture = makeFixture();
+    const sessionId = await seedLongReplySession(fixture);
+    const pidFile = join(fixture.workspace, "auto-pre-two.pid");
+    const countFile = join(fixture.workspace, "auto-pre-two.count");
+    const fifo = join(fixture.workspace, "auto-pre-two.fifo");
+    makeFifo(fifo);
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreCompact: [{ hooks: [{ type: "command", id: "auto-pre-two", command: COUNTED_HOOK_CMD, timeout: 60, on_failure: "block" }] }],
+      },
+    });
+    await trust(fixture, "auto-pre-two");
+    let bothInRequest = false;
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (isSummaryRequest(raw)) return fakeGatewayFinalText(COMPACT_SUMMARY);
+      const first = raw.indexOf(TWO_STEERS_FIRST);
+      if (first !== -1 && raw.indexOf(TWO_STEERS_SECOND) > first) bothInRequest = true;
+      return fakeGatewayFinalText("TWO_STEERS_DONE");
+    }, { models: () => autoCatalog });
+    const { session } = await launchGateway(fixture, gateway, { REV_COUNT: countFile, REV_FIFO: fifo, REV_PID: pidFile }, sessionId);
+    const hookPids = (): number[] => (existsSync(pidFile) ? readFileSync(pidFile, "utf8").split("\n").filter((line) => line !== "").map(Number) : []);
+    let hookPid: number | undefined;
+    try {
+      await session.waitForStableComposer(20_000);
+      let hookGone = untilWritersGone(fifo);
+      await session.sendText("Start two steer prompt.");
+      await untilChange(fixture.workspace, () => hookPids().length === 1);
+      hookPid = hookPids()[0]!;
+      expect(processGroupAlive(hookPid)).toBe(true);
+
+      await session.sendText(TWO_STEERS_FIRST);
+      expect(await hookStoppedWithin(hookGone, COMPACT_HOOK_STOP_MS)).toBe(true);
+      // The next run opens the pipe for writing, and that open waits for a reader, so the reader comes first.
+      hookGone = untilWritersGone(fifo);
+      await untilChange(fixture.workspace, () => hookPids().length === 2);
+      hookPid = hookPids()[1]!;
+      expect(processGroupAlive(hookPid)).toBe(true);
+
+      await session.sendText(TWO_STEERS_SECOND);
+      expect(await hookStoppedWithin(hookGone, COMPACT_HOOK_STOP_MS)).toBe(true);
+      await session.waitForReplyAndTurnEnd("TWO_STEERS_DONE", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("A hook blocked this compaction");
+      expect(scrollback).not.toContain("changed since you trusted it");
+      expect(scrollback).not.toContain("Cancelled");
+      expect(bothInRequest).toBe(true);
+      expect(readFileSync(countFile, "utf8").trim()).toBe("3");
+
+      const { dir, lines } = savedLog(fixture.home);
+      const promptTurn = lines().find((line) =>
+        line.kind === "item" && line.type === "user" && JSON.stringify(line).includes("Start two steer prompt."))?.turn;
+      expect(promptTurn).toBeDefined();
+      await untilChange(dir, () => lines().some((line) => line.kind === "turn_committed" && line.turn === promptTurn));
+      const steered = lines().filter((line) =>
+        line.kind === "item" && line.type === "steering" &&
+        (JSON.stringify(line).includes(TWO_STEERS_FIRST) || JSON.stringify(line).includes(TWO_STEERS_SECOND)));
+      expect(steered).toHaveLength(2);
+      expect(JSON.stringify(steered[0])).toContain(TWO_STEERS_FIRST);
+      expect(JSON.stringify(steered[1])).toContain(TWO_STEERS_SECOND);
+      expect(steered.map((line) => line.turn)).toEqual([promptTurn, promptTurn]);
+      expect(lines().filter((line) => line.kind === "item" && line.type === "interruption")).toEqual([]);
+      expect(lines().filter((line) => line.kind === "turn_interrupted")).toEqual([]);
+      expect(lines().some((line) =>
+        line.kind === "item" && line.type === "assistant" && line.turn === promptTurn && JSON.stringify(line).includes("TWO_STEERS_DONE"))).toBe(true);
+    } finally {
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
   TEST_TIMEOUT,
 );
 

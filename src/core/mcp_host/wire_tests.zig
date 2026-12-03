@@ -81,6 +81,8 @@ fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
     // The engine's rules for a bracketed authority and for a space or control character are core's.
     try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
     try testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url));
+    // And so is the rule for the port of a host that is not bracketed.
+    try testing.expectEqual(mcp.elicitation_url.authorityPortIsBad(url), url_authority.authorityPortIsBad(url));
     if (mcp.elicitation_url.classify(url) != .ok) return;
     try testing.expect(mcp.auth.discovery.parseUrl(url) != null);
     try testing.expect(mcp.auth.discovery.secureOrLoopback(url));
@@ -129,6 +131,10 @@ test "the engine reads an object's field names as std.json decodes them" {
     });
 }
 
+test "every saved input of the mcp_object_fields fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_object_fields);
+}
+
 test "a round the engine read gets the answer the text form gets, with its keys and state as written" {
     try testing.fuzz({}, fuzzInputRound, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -137,6 +143,10 @@ test "a round the engine read gets the answer the text form gets, with its keys 
             "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"x\":{\"a\":0,\"a\":1}}}}}",
         }) ++ @import("fuzz_corpus").mcp_input_round.*),
     });
+}
+
+test "every saved input of the mcp_input_round fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_input_round);
 }
 
 /// More than the round's own limit (128 KiB) and a key, so a saved input at that edge fits.
@@ -971,6 +981,10 @@ test "the engine's equality and length limits of a form's strings and an answer'
     });
 }
 
+test "every saved input of the mcp_elicitation_escapes fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation_escapes);
+}
+
 // ---- the grace for a refused line that names no request ----
 //
 // `src/mcp/core/request.zig` holds the rules, and `tests/tla/mcp/Request.tla` states them.
@@ -979,6 +993,10 @@ test "a fuzzed run of requests, lines that name no request, replies, progress an
     try testing.fuzz({}, fuzzGrace, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_request_grace.*),
     });
+}
+
+test "every saved input of the mcp_request_grace fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_request_grace);
 }
 
 /// Each byte is one step: its last decimal digit picks the step and the rest picks a request, so a
@@ -1093,7 +1111,7 @@ test "every saved input of the OAuth answers target holds the length of the body
     // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
     for (@import("fuzz_corpus").mcp_oauth_answers) |input| {
         testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < 7) catch |err| {
-            std.debug.print("saved input {s}\n", .{input});
+            std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
             return err;
         };
     }
@@ -1136,13 +1154,20 @@ fn expectedTokenFailure(a: std.mem.Allocator, status: u16, body: []const u8) ![]
     var fields: [4]?[]const u8 = .{ null, null, null, null };
     const json = if (wire.objectFields(body, &.{ "error", "error_description", "token_type", "access_token" }, &fields)) true else |_| false;
     if (!json) fields = .{ null, null, null, null };
-    const code: []const u8 = if (fields[0]) |raw| (try wire.decodeString(a, raw)) orelse "" else "";
+    const decoded: []const u8 = if (fields[0]) |raw| (try wire.decodeString(a, raw)) orelse "" else "";
+    const code = std.mem.trim(u8, decoded, &std.ascii.whitespace);
     const shown = code.len != 0 and for (code) |byte| {
         if (byte < 0x20 or byte == 0x7f) break false;
     } else true;
     if (shown) {
         const description = if (fields[1]) |raw| try wire.decodeString(a, raw) else null;
-        if (description) |text| if (std.mem.trim(u8, text, " \t\r\n").len != 0) return try std.mem.concat(a, u8, &.{ code, ": ", text });
+        if (description) |text| {
+            const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+            const has_words = for (trimmed) |byte| {
+                if (byte != '.' and !std.ascii.isWhitespace(byte)) break true;
+            } else false;
+            if (has_words) return try std.mem.concat(a, u8, &.{ code, ": ", trimmed });
+        }
         return code;
     }
     if (status != 200) return a.print("its token endpoint answered HTTP {d}", .{status});
@@ -1169,6 +1194,10 @@ test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {
             "Bearer error=, error_description=\"unterminated",
         }) ++ @import("fuzz_corpus").mcp_challenge.*),
     });
+}
+
+test "every saved input of the mcp_challenge fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_challenge);
 }
 
 /// What a server's challenge can make the engine keep, whatever its bytes:

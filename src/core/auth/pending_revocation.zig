@@ -26,6 +26,7 @@
 //! process is gone, killed during the request, no longer holds it back.
 
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
@@ -347,12 +348,12 @@ fn stringify(alloc: Allocator, list: List) ![]u8 {
     for (list.entries.items, 0..) |entry, index| {
         if (index != 0) try out.writer.writeByte(',');
         try out.writer.print("{{\"saved_at_ms\":{d},\"refresh_token\":", .{entry.saved_at_ms});
-        try std.json.Stringify.value(entry.refresh_token, .{}, &out.writer);
+        try text_utils.writeJsonCompact(entry.refresh_token, &out.writer);
         inline for (optional_field_names) |name| {
             const value = @field(entry, name);
             if (value.len != 0) {
                 try out.writer.writeAll(",\"" ++ name ++ "\":");
-                try std.json.Stringify.value(value, .{}, &out.writer);
+                try text_utils.writeJsonCompact(value, &out.writer);
             }
         }
         if (entry.lease) |lease| {
@@ -1465,4 +1466,8 @@ test "a kept sign-out record parses or is refused on fuzzed bytes, and what pars
             "[1,2,3]",
         }) ++ @import("fuzz_corpus").kept_sign_outs.*),
     });
+}
+
+test "every saved input of the kept_sign_outs fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_sign_outs);
 }

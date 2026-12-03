@@ -9,7 +9,7 @@
 const std = @import("std");
 const schema = @import("schema.zig");
 
-pub const Interruption = struct { turn: u64, reason: schema.Reason };
+const Interruption = struct { turn: u64, reason: schema.Reason };
 
 /// One child spawned in this session (D22). Owns its slices.
 pub const Child = struct {
@@ -120,12 +120,6 @@ pub const State = struct {
         return copy;
     }
 
-    pub fn setting(state: *const State, key: schema.SetKey) ?[]const u8 {
-        return switch (key) {
-            inline else => |k| @field(state, @tagName(k)),
-        };
-    }
-
     fn settingPtr(state: *State, key: schema.SetKey) *?[]u8 {
         return switch (key) {
             inline else => |k| &@field(state, @tagName(k)),
@@ -212,7 +206,7 @@ fn dupeOptional(gpa: std.mem.Allocator, value: ?[]const u8) error{OutOfMemory}!?
 // ---------------------------------------------------------------------------
 // Folding written lines
 
-pub const Line = struct {
+const Line = struct {
     seq: u64,
     /// Byte offset of the line in the log.
     offset: u64,
@@ -282,7 +276,7 @@ pub const Piece = struct {
     blobs: []const []const u8 = &.{},
 };
 
-pub const TransitionError = error{InvalidTransition};
+const TransitionError = error{InvalidTransition};
 
 /// Pure: checks every event of a batch in order, as if the earlier ones
 /// were already written, and fills `out` with the bodies to write. Nothing

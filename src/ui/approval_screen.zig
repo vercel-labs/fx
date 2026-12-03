@@ -2198,6 +2198,39 @@ test "file approval screen says why the safety review gave no decision" {
     }
 }
 
+test "file approval reason row shows control bytes in an explanation as text" {
+    const alloc = std.testing.allocator;
+    var review = try diff_mod.FileReview.init(alloc, "", "planted-reason-line\n");
+    defer review.deinit(alloc);
+    var request = testFileRequest();
+    request.explanation = "Safety review unavailable: \x1b]0;PLANTED\x07\x1b[5i(HTTP 400).";
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try std.testing.expect(try approval.syncRequest(alloc, request));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+
+    var screen_state = interaction_state.ApprovalScreenState{};
+    var screen = try paintTest(alloc, approval.projection().?, &screen_state, &.{}, .{}, testLayout(24, 120), false);
+    defer screen.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, screen.bytes, "\x1b]0;") == null);
+    try std.testing.expect(std.mem.find(u8, screen.bytes, "\x07") == null);
+    try std.testing.expect(std.mem.find(u8, screen.bytes, "\x1b[5i") == null);
+
+    var grid = try vt_emulator.Grid.init(alloc, 120, 24);
+    defer grid.deinit();
+    try grid.feed(screen.bytes);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var shown = false;
+    var row: u16 = 1;
+    while (row <= 24) : (row += 1) {
+        text.clearRetainingCapacity();
+        try grid.rowTextTrimmed(row, &text);
+        if (std.mem.find(u8, text.items, "PLANTED") != null and std.mem.find(u8, text.items, "(HTTP 400).") != null) shown = true;
+    }
+    try std.testing.expect(shown);
+}
+
 test "file approval transcript uses the current rail presentation" {
     const alloc = std.testing.allocator;
     var screen_state = interaction_state.ApprovalScreenState{};

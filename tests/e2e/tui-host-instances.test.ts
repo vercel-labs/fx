@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { parseCompleteJsonlLines } from "./saved-sessions";
+import { endedJsonlLineTexts, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   composerContains,
@@ -2231,12 +2231,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForComposer(15_000);
           await Bun.sleep(500);
           await session.sendText("/exit");
-          await session.waitForSessionEnd(15_000);
+          expect(await session.waitForSessionEnd(15_000)).toBe(true);
         });
         expect(reportTurns).toBe(0);
         // slowpoke's work ended cancelled, and owes the closed tree nothing.
         const log = readFileSync(join(home, ".fx", "sessions", "v2", closedId, "log.jsonl"), "utf8");
-        const finishes = log.split("\n").filter((line) => line.includes("child_finished"));
+        const finishes = endedJsonlLineTexts(log).filter((line) => line.includes("child_finished"));
         expect(finishes.length).toBe(1);
         expect(finishes[0]).toContain("cancelled");
         expect(finishes[0]).not.toMatch(/report\\?"\s*:\s*true/);
@@ -2307,7 +2307,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForSessionEnd(15_000);
         });
         // slowpoke's work ended cancelled, and slowpoke stays in the old session.
-        const log = readFileSync(join(home, ".fx", "sessions", "v2", oldId, "log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+        const log = parseEndedJsonlLines<any>(readFileSync(join(home, ".fx", "sessions", "v2", oldId, "log.jsonl"), "utf8"));
         const finishes = log.filter((line) => line.kind === "child_finished");
         expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
         expect(JSON.stringify(finishes[0].data ?? "")).not.toContain('\\"closed\\":true');

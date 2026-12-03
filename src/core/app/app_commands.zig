@@ -6,6 +6,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
+const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -20,6 +21,8 @@ const update_target = @import("../upgrade/update_target.zig");
 const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
+const copy_targets = @import("copy_targets.zig");
+const picker_state = @import("../input/picker_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const runner = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
@@ -41,7 +44,8 @@ const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
-// The on/off helpers the settings menu, the statusline, and the typed commands share (app_agent_runtime.zig).
+// The on/off helpers the settings menu, the statusline, and the typed commands share
+// (setting_change.zig, and app_agent_runtime.zig for holding a setting).
 const onOffText = setting_change.onOffText;
 const previousOnOff = setting_change.previousOnOff;
 const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
@@ -442,7 +446,8 @@ pub fn Handlers(comptime App: type) type {
             if (comptime !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
             defer app.hook_job.finish();
-            try writeHookNotices(app, output.out, .neutral);
+            // A cancelled run has no result, so its output is not shown. Its errors and the cancel notice still are.
+            if (!output.cancelled) try writeHookNotices(app, output.out, .neutral);
             try writeHookNotices(app, output.err, .warning);
             if (output.cancelled) {
                 try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = "/hook test was cancelled. Its hooks were stopped." }, true);
@@ -612,6 +617,7 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
+            closeFooterMenus(app);
             try app_session_runtime.Runtime(App).openSessionPicker(app, agents.screenAgentOf(app));
         }
 
@@ -625,6 +631,7 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
+            closeFooterMenus(app);
             try app_session_runtime.Runtime(App).openForkMenu(app, agents.screenAgentOf(app));
         }
 
@@ -697,6 +704,15 @@ pub fn Handlers(comptime App: type) type {
             closeFooterMenus(app);
             app.input_runtime.info_panel.open(snapshot);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Finishes a typed `/model <name>` that waited for the catalog, once
+        /// no load runs: the list loaded, failed, or could not start.
+        pub fn collectHeldModelQueryFacts(app: *App, agent: *AppAgent) !void {
+            if (!app.model_cache.holdsModelQuery() or app.isModelCacheLoading()) return;
+            const query = app.model_cache.takeHeldModelQuery() orelse return;
+            defer app.alloc.free(query);
+            try session_commands.Commands(App).applyHeldModelQuery(app, agent, query);
         }
 
         /// Rebuilds the open `/status` or `/permissions` panel when a running
@@ -1466,20 +1482,28 @@ pub fn Handlers(comptime App: type) type {
             closeInlineCommandMenusIfPresent(app);
         }
 
-        /// Gives back the draft that a Ctrl+P model picker flow set aside,
-        /// because another surface takes the composer. What the composer
-        /// still holds is the flow's query, or its effort or fast stage once
-        /// the catalog closed, so it is dropped, with a trace when there is
-        /// any. False when no Ctrl+P flow holds a draft.
-        pub fn giveBackShortcutModelPickerDraft(app: *App, reason: []const u8) bool {
+        /// Closes the model picker that set the person's draft aside, because
+        /// another surface takes the composer (`closeQueryMenus`), and gives
+        /// the draft back. What the composer still holds is the picker's
+        /// query, or a Ctrl+P stage once its catalog closed, so it is dropped,
+        /// with a trace when there is any. A picker opened for an agent's
+        /// model lets go of that agent, so its card comes back. False when no
+        /// picker holds a draft.
+        fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
-            if (app.input_runtime.model_picker_draft == null) return false;
+            const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             const query_bytes = app.input_runtime.edit_state.input.items.len;
             if (query_bytes > 0) {
-                debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, query_bytes });
+                debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
             }
-            return app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+            // Cleared before the draft comes back: a draft that itself reads
+            // `/model ...` would keep the picker's target, so the card would
+            // never return.
+            if (comptime @hasField(App, "model_choice_target")) {
+                if (picker == .agent_choice) app.model_choice_target = null;
+            }
+            return app.input_runtime.giveBackModelPickerDraft(app.alloc);
         }
 
         /// The menus `closeQueryMenus` closes, in its order; a trace names
@@ -1492,7 +1516,10 @@ pub fn Handlers(comptime App: type) type {
         /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
         /// `agent`'s session picker, whose row's open is dropped too
         /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
-        /// skill list is not one: its query is part of the draft. Every path
+        /// skill list is not one: its query is part of the draft. A model
+        /// picker that set the person's draft aside, Ctrl+P or the picker
+        /// opened for an agent's model, gives it back, so no menu closed here
+        /// leaves state behind. Every path
         /// that replaces such a menu closes it here. True when one closed.
         /// `agent` is the agent whose session picker counts, of any runtime's
         /// agent type; an app without session pickers passes `{}`.
@@ -1538,21 +1565,29 @@ pub fn Handlers(comptime App: type) type {
                     closed_count += 1;
                 }
             }
-            if (closed_count == 0) return false;
-            // Sized for all five names and their commas, so it always fits.
-            var names: [query_menu_names_max_len]u8 = undefined;
-            var len: usize = 0;
-            for (closed[0..closed_count], 0..) |menu, index| {
-                const name = @tagName(menu);
-                if (index > 0) {
-                    names[len] = ',';
-                    len += 1;
+            if (closed_count > 0) {
+                // Sized for all five names and their commas, so it always fits.
+                var names: [query_menu_names_max_len]u8 = undefined;
+                var len: usize = 0;
+                for (closed[0..closed_count], 0..) |menu, index| {
+                    const name = @tagName(menu);
+                    if (index > 0) {
+                        names[len] = ',';
+                        len += 1;
+                    }
+                    @memcpy(names[len..][0..name.len], name);
+                    len += name.len;
                 }
-                @memcpy(names[len..][0..name.len], name);
-                len += name.len;
+                clearClosedMenuQuery(app, reason, names[0..len]);
             }
-            clearClosedMenuQuery(app, reason, names[0..len]);
-            return true;
+            // A model picker that set the person's draft aside (Ctrl+P, in its
+            // catalog or its inline stages, or the picker opened for an
+            // agent's model) closes here too, and the draft comes back once.
+            // Left set aside, the next key or paste would be dropped to bring
+            // it back (`settleModelPickerDraft`), and Ctrl+C would back out of
+            // a picker that is no longer open.
+            const gave_back = giveBackModelPickerDraft(app, reason);
+            return closed_count > 0 or gave_back;
         }
 
         const query_menu_names_max_len = blk: {
@@ -1583,17 +1618,35 @@ pub fn Handlers(comptime App: type) type {
             if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "command_menu_opened");
         }
 
-        fn commandCopyLast(ctx: *anyopaque) !void {
+        fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            const last_reply = agents.screenAgentOf(app).session.lastAssistantReply() orelse {
+            var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
+            const replies = agents.screenAgentOf(app).session.copyReplies(&buffer);
+            if (replies.len == 0) {
                 try app.writeDomainNotice(.{
                     .topic = "clipboard",
                     .tone = .neutral,
                     .body = "No assistant reply to copy.",
                 }, true);
                 return;
+            }
+            const copied = if (target.len == 0 or std.mem.eql(u8, target, "all"))
+                app.clipboard().copy(replies[0]) catch false
+            else blk: {
+                const targets = try copy_targets.collect(app.alloc, replies);
+                defer copy_targets.free(app.alloc, targets);
+                for (targets) |candidate| {
+                    if (std.mem.eql(u8, candidate.name, target)) {
+                        break :blk app.clipboard().copy(candidate.text) catch false;
+                    }
+                }
+                try app.writeDomainNotice(.{
+                    .topic = "clipboard",
+                    .tone = .@"error",
+                    .body = "Copy target not found. Type /copy followed by a space to see targets.",
+                }, true);
+                return;
             };
-            const copied = app.clipboard().copy(last_reply) catch false;
             if (!copied) {
                 try app.writeDomainNotice(.{
                     .topic = "clipboard",
@@ -1912,6 +1965,7 @@ test "workspace mutation admission rejects queue-zero processing gap" {
     defer app.agent().worker.deinit(alloc);
 
     try app.agent().worker.enqueuePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "active turn"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -1964,6 +2018,7 @@ test "workspace list refresh waits for an idle turn" {
 
     app.agent().stream.active = false;
     try app.agent().worker.enqueuePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "active turn"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -2322,7 +2377,7 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     var snapshot: settings_catalog.Snapshot = .{};
     if (comptime provider_runtime.supported(App)) snapshot.model = provider_runtime.model(app);
     if (comptime agents.hasAgentField(App, "effort")) snapshot.effort = agents.screenAgentOf(app).effort.displayLabel();
-    if (comptime @hasField(App, "fast_mode")) snapshot.fast_mode = app.fast_mode;
+    if (comptime @hasField(App, "fast_mode")) snapshot.fast_mode = session_commands.Commands(App).fastModeOf(app, agents.screenAgentOf(app));
     if (comptime agents.hasAgentField(App, "worker") and
         @hasField(@TypeOf(agents.screenAgentOf(app).worker), "agent_turn_settings"))
     {
@@ -2523,7 +2578,7 @@ fn applySessionTitlesNow(app: anytype, enabled: bool) !void {
 }
 
 fn applyFastSettingNow(app: anytype, enabled: bool) !void {
-    if (enabled != app.fast_mode) try session_commands.Commands(@TypeOf(app.*)).applyFastChange(app, agents.screenAgentOf(app), enabled);
+    if (enabled != session_commands.Commands(@TypeOf(app.*)).fastModeOf(app, agents.screenAgentOf(app))) try session_commands.Commands(@TypeOf(app.*)).applyFastChange(app, agents.screenAgentOf(app), enabled);
 }
 
 fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
@@ -2532,31 +2587,32 @@ fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
     }
 }
 
-/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the screen and its
-/// session are the ones it was made for and no hook refused it. A model pick's effort, once allowed, changes its model too.
+/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the change still
+/// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
+/// effort, once allowed, changes its model too.
 pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
     const Notices = app_permission_runtime.Runtime(@TypeOf(app.*));
-    if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-        debug_trace.logf("hooks", "dropped the setting change: the screen or the session changed while its hook check ran", .{});
-        Notices.writeChangeNotice(app, "The setting change was dropped: the session changed while its hooks ran.");
-        if (taken.change.setting.picked != null) session_commands.Commands(@TypeOf(app.*)).finishAbortedModelPick(app);
-        return;
-    }
+    const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
+        .agent => |agent| agent,
+        .dropped => |reach| {
+            debug_trace.logf("hooks", "dropped the setting change: reason={t}", .{reach});
+            Notices.writeChangeNotice(app, reach.droppedNotice("setting change"));
+            return;
+        },
+    };
     switch (taken.result.outcome) {
         .allowed => {},
         .refused => Notices.writeChangeNotice(app, taken.result.refusal orelse "A hook refused this setting change."),
         .cancelled => Notices.writeChangeNotice(app, "The setting change was cancelled. Its hooks were stopped."),
     }
     app_agent_runtime.showHookNotices(app, taken.result.notices, "ConfigChange");
-    if (taken.result.outcome != .allowed) {
-        if (taken.change.setting.picked != null) session_commands.Commands(@TypeOf(app.*)).finishAbortedModelPick(app);
-        return;
-    }
+    // A refused or stopped pick changes nothing: its picker ended when it was submitted.
+    if (taken.result.outcome != .allowed) return;
     const change = taken.change.setting;
     if (change.picked) |pick| {
         // An effort check continues the pick to its speed check and then the model. A speed check goes straight to the model.
         const effort = change.effort orelse return error.MissingPickedEffort;
-        const target = session_commands.Commands(@TypeOf(app.*)).modelChoiceTarget(app) orelse agents.screenAgentOf(app);
+        // The pick carries its own target, the agent its check started for.
         if (change.setting == .effort) {
             return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
         }
@@ -2710,6 +2766,51 @@ test "quit command requests resume handoff before exit" {
     );
 }
 
+/// The parts of the App that `collectHookVerbFacts` reads and writes. `shown` joins every notice body with a newline.
+const HookJobFakeApp = struct {
+    alloc: std.mem.Allocator,
+    hook_job: app_hook_job_runtime.State = .{},
+    shell: struct { render_requests: RenderRequestsFake = .{} } = .{},
+    shown: std.ArrayList(u8) = .empty,
+
+    const RenderRequestsFake = struct {
+        fn request(_: *RenderRequestsFake, _: anytype) void {}
+    };
+
+    noinline fn writeDomainNotice(self: *HookJobFakeApp, notice: types.SemanticNotice, _: bool) !void {
+        try self.shown.appendSlice(self.alloc, notice.body);
+        try self.shown.append(self.alloc, '\n');
+    }
+
+    fn deinit(self: *HookJobFakeApp) void {
+        self.hook_job.deinit();
+        self.shown.deinit(self.alloc);
+    }
+};
+
+test "a /hook test whose cancel flag lands after its last check shows the cancel notice, not its result" {
+    const alloc = std.testing.allocator;
+    const waitFor = @import("../shared/testing_listener.zig").waitFor;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var app = HookJobFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    try app.hook_job.start(home, home, true, &test_words);
+    const job = app.hook_job.job.?;
+    if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
+    // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.
+    job.cancel.store(true, .seq_cst);
+    try std.testing.expect(std.mem.find(u8, app.hook_job.finished().?.out, "No hook matched") != null);
+
+    try Handlers(HookJobFakeApp).collectHookVerbFacts(&app);
+    try std.testing.expect(std.mem.find(u8, app.shown.items, "No hook matched") == null);
+    try std.testing.expect(std.mem.find(u8, app.shown.items, "/hook test was cancelled. Its hooks were stopped.") != null);
+}
+
 const ClipboardCommandFakeApp = struct {
     const CopyOutcome = enum {
         copied,
@@ -2718,19 +2819,28 @@ const ClipboardCommandFakeApp = struct {
     };
 
     const Session = struct {
-        reply: ?[]const u8 = null,
+        replies: []const []const u8 = &.{},
 
-        fn lastAssistantReply(self: *const Session) ?[]const u8 {
-            return self.reply;
+        fn copyReplies(self: *const Session, buffer: [][]const u8) []const []const u8 {
+            var count: usize = 0;
+            var i = self.replies.len;
+            while (i > 0 and count < buffer.len) {
+                i -= 1;
+                if (self.replies[i].len == 0) continue;
+                buffer[count] = self.replies[i];
+                count += 1;
+            }
+            return buffer[0..count];
         }
     };
 
+    alloc: std.mem.Allocator = std.testing.allocator,
     main_agent: struct {
         session: Session = .{},
     } = .{},
     copy_outcome: CopyOutcome = .copied,
     copy_calls: usize = 0,
-    copied_text: ?[]const u8 = null,
+    copied_text: ?[]u8 = null,
     last_topic: ?[]const u8 = null,
     last_tone: ?types.NoticeTone = null,
     last_body: ?[]const u8 = null,
@@ -2745,12 +2855,20 @@ const ClipboardCommandFakeApp = struct {
     fn copy(raw_context: ?*anyopaque, text: []const u8) host.ClipboardError!bool {
         const self: *ClipboardCommandFakeApp = @ptrCast(@alignCast(raw_context.?));
         self.copy_calls += 1;
-        self.copied_text = text;
-        return switch (self.copy_outcome) {
-            .copied => true,
-            .unavailable => false,
-            .failed => error.CopyFailed,
-        };
+        switch (self.copy_outcome) {
+            .copied => {
+                const copied = self.alloc.dupe(u8, text) catch return error.CopyFailed;
+                if (self.copied_text) |previous| self.alloc.free(previous);
+                self.copied_text = copied;
+                return true;
+            },
+            .unavailable => return false,
+            .failed => return error.CopyFailed,
+        }
+    }
+
+    fn deinit(self: *ClipboardCommandFakeApp) void {
+        if (self.copied_text) |text| self.alloc.free(text);
     }
 
     noinline fn writeDomainNotice(
@@ -3030,33 +3148,76 @@ test "app_commands routes clear through carry-forward session reset" {
 
 test "copy command routes exact reply bytes through the host clipboard" {
     var app = ClipboardCommandFakeApp{
-        .main_agent = .{ .session = .{ .reply = "reply\nwith exact bytes" } },
+        .main_agent = .{ .session = .{ .replies = &.{ "older", "reply\nwith exact bytes", "" } } },
     };
+    defer app.deinit();
 
-    try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app));
+    for ([_][]const u8{ "", "all" }) |target| {
+        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
+        try std.testing.expectEqualStrings("reply\nwith exact bytes", app.copied_text.?);
+        try std.testing.expectEqualStrings("clipboard", app.last_topic.?);
+        try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
+        try std.testing.expectEqualStrings("Copied to clipboard.", app.last_body.?);
+    }
+    try std.testing.expectEqual(@as(usize, 2), app.copy_calls);
+}
 
+test "copy command selects scanner targets from the three latest nonempty replies" {
+    var app = ClipboardCommandFakeApp{
+        .main_agent = .{ .session = .{ .replies = &.{
+            "```\nexcluded\n```\n",
+            "```\nrepeated\nthird\n```\n",
+            "```\nrepeated\nsecond\n```\n",
+            "",
+            "```\nrepeated\nfirst\n```\n",
+        } } },
+    };
+    defer app.deinit();
+    for ([_][]const u8{ "code_repeated", "code_repeated_2", "code_repeated_3" }, [_][]const u8{ "repeated\nfirst\n", "repeated\nsecond\n", "repeated\nthird\n" }) |target, expected| {
+        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
+        try std.testing.expectEqualStrings(expected, app.copied_text.?);
+    }
+    try std.testing.expectEqual(@as(usize, 3), app.copy_calls);
+    for ([_][]const u8{ "code_excluded", "missing" }) |target| {
+        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
+        try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
+        try std.testing.expectEqualStrings("Copy target not found. Type /copy followed by a space to see targets.", app.last_body.?);
+    }
+    try std.testing.expectEqual(@as(usize, 3), app.copy_calls);
+}
+
+test "copy command copies deindented nested python" {
+    var app = ClipboardCommandFakeApp{
+        .main_agent = .{ .session = .{ .replies = &.{
+            "- Parent\n  - nested\n    > ```python\n    > if True:\n    >     print(2)\n    > ```\n",
+        } } },
+    };
+    defer app.deinit();
+
+    try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), "code_if_true");
     try std.testing.expectEqual(@as(usize, 1), app.copy_calls);
-    try std.testing.expectEqualStrings("reply\nwith exact bytes", app.copied_text.?);
-    try std.testing.expectEqualStrings("clipboard", app.last_topic.?);
+    try std.testing.expectEqualStrings("if True:\n    print(2)\n", app.copied_text.?);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
-    try std.testing.expectEqualStrings("Copied to clipboard.", app.last_body.?);
 }
 
 test "copy command reports missing replies and host failures" {
     var app = ClipboardCommandFakeApp{};
+    defer app.deinit();
 
-    try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app));
-    try std.testing.expectEqual(@as(usize, 0), app.copy_calls);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
-    try std.testing.expectEqualStrings("No assistant reply to copy.", app.last_body.?);
+    for ([_][]const u8{ "", "all", "missing" }) |target| {
+        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
+        try std.testing.expectEqual(@as(usize, 0), app.copy_calls);
+        try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
+        try std.testing.expectEqualStrings("No assistant reply to copy.", app.last_body.?);
+    }
 
-    app.agent().session.reply = "reply";
+    app.agent().session.replies = &.{"reply"};
     for ([_]ClipboardCommandFakeApp.CopyOutcome{ .unavailable, .failed }) |outcome| {
         app.copy_outcome = outcome;
         app.last_tone = null;
         app.last_body = null;
 
-        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app));
+        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), "");
 
         try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
         try std.testing.expectEqualStrings("Failed to copy to clipboard.", app.last_body.?);

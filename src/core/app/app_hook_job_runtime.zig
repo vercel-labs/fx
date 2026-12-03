@@ -175,16 +175,19 @@ pub const State = struct {
     }
 
     /// Whether a running job is one Esc can stop. Only such a job counts as an active operation, so Esc and Ctrl-C keep
-    /// their normal meaning during `/hook list` and `/hook trust`.
+    /// their normal meaning during `/hook list` and `/hook trust`. A job that has finished is not, as for `cancel`.
     pub fn cancelable(self: *const State) bool {
         const job = self.job orelse return false;
+        if (job.done.load(.acquire)) return false;
         return job.cancelable;
     }
 
-    /// Esc or Ctrl-C: sets the cancel flag of a running `test`. Returns false when no cancelable job runs.
+    /// Esc or Ctrl-C: sets the cancel flag of a running `test`. Returns false, and sets nothing, when no cancelable job
+    /// runs or the job has already finished: its result then keeps its meaning, and the key does what it does otherwise.
     pub fn cancel(self: *State) bool {
         const job = self.job orelse return false;
         if (!job.cancelable) return false;
+        if (job.done.load(.acquire)) return false;
         job.cancel.store(true, .seq_cst);
         return true;
     }
@@ -289,6 +292,63 @@ test "a second /hook job is refused while one runs, and Esc twice stops only a t
     try testing.expect(state.cancel());
     const output = try waitFinished(&state);
     try testing.expect(output.cancelled);
+    state.finish();
+}
+
+test "a cancelled /hook test prints no result, even for a hook set to block on failure" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    // The hook writes its pid and sleeps, so only the cancel can end it, and its stop would read as a
+    // block-on-failure deny. The cancel waits for that line, so the hook is running when it is stopped.
+    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, home, "hook.pid");
+    defer pid_signal.deinit(alloc);
+    const command = try std.mem.concat(alloc, u8, &.{ "echo $$ > '", pid_signal.path, "'; exec sleep 30" });
+    defer alloc.free(command);
+    const text = try std.mem.concat(alloc, u8, &.{
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"slow-block\",\"command\":\"",
+        command,
+        "\",\"on_failure\":\"block\"}]}]}}",
+    });
+    defer alloc.free(text);
+    try writeProfileHook(alloc, tmp.dir, home, text);
+
+    var state: State = .{};
+    defer state.deinit();
+    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    try state.start(home, home, false, &test_words);
+    var line: [64]u8 = undefined;
+    const started = pid_signal.waitLine(&line, 5000);
+    try testing.expect(state.cancel());
+    _ = try started;
+    const output = try waitFinished(&state);
+    try testing.expect(output.cancelled);
+    try testing.expectEqualStrings("", output.out);
+    try testing.expect(std.mem.find(u8, output.err, "set to block on failure") == null);
+    state.finish();
+}
+
+test "Esc does not cancel a /hook test that already finished, so its result keeps its meaning" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try writeProfileHook(alloc, tmp.dir, home, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"quick-hook\",\"command\":\"exit 0\"}]}]}}");
+
+    var state: State = .{};
+    defer state.deinit();
+    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    try state.start(home, home, false, &test_words);
+    const output = try waitFinished(&state);
+    try testing.expect(!output.cancelled);
+    // Esc does not count the finished job as active work, so it arms no "esc again to interrupt".
+    try testing.expect(!state.cancelable());
+    try testing.expect(!state.cancel());
+    try testing.expect(!state.finished().?.cancelled);
+    try testing.expect(std.mem.find(u8, state.finished().?.out, "Ran 1 hook") != null);
     state.finish();
 }
 

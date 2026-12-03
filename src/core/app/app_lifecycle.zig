@@ -8,7 +8,7 @@ const host = @import("../hosts/host.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
-const request_recovery = @import("../agent/runtime/request_recovery.zig");
+const closer = @import("../agent/runtime/closer.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -66,7 +66,7 @@ fn restoreFoundTty(fd: std.posix.fd_t) void {
 
 /// Kills the process groups of fx's runs in flight, restores terminal state,
 /// stops the hook groups, installs the default disposition, and re-raises.
-/// `closerMain` reaches this too, so the TUI's close path stops hook groups
+/// The closer reaches this too, so the TUI's close path stops hook groups
 /// as well (R3.9). Must remain async-signal-safe: only `kill(2)` (directly
 /// and through `killLiveGroups`), `tcsetattr(3)`, `write(2)`, `sigaction(2)`,
 /// and `raise(3)`.
@@ -101,51 +101,9 @@ fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
     abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
 }
 
-/// SIGINT, SIGTERM, and SIGHUP close fx: an outside interrupt, a closed window,
-/// a logout, or a reboot. The handler only wakes `closerMain`, which saves
-/// the model request in flight outside signal context, marked as a clean
-/// close, so the next launch
-/// resumes it without counting a crash (`RequestRecovery.closeActive`,
-/// `tests/tla/recovery/Resume.tla` NoFalseCrashQuestion). It then restores
-/// the terminal and re-raises as the handler did before. Without that
-/// thread, the handler restores and re-raises itself. A terminal that hangs
-/// up closes fx the same way (`closeOnHangup`).
-var close_pipe: [2]std.posix.fd_t = .{ -1, -1 };
-var close_signal: std.atomic.Value(i32) = .init(0);
-var closer_tmux = false;
-var closer_started = false;
-
-/// Must remain async-signal-safe: one atomic exchange and one `write(2)`.
-fn closeSignalHandler(sig: std.posix.SIG) callconv(.c) void {
-    if (close_signal.cmpxchgStrong(0, @intCast(@backingInt(sig)), .seq_cst, .seq_cst) != null) return;
-    const byte = [1]u8{1};
-    _ = std.c.write(close_pipe[1], &byte, 1);
-}
-
-fn closerMain() void {
-    var byte: [1]u8 = undefined;
-    while (true) {
-        const read = std.c.read(close_pipe[0], &byte, 1);
-        if (read == 1) break;
-        if (read < 0 and std.posix.errno(read) == .INTR) continue;
-        return;
-    }
-    const sig: std.posix.SIG = @fromBackingInt(@intCast(close_signal.load(.seq_cst)));
-    const saved = request_recovery.RequestRecovery.closeActive();
-    debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ close_signal.load(.seq_cst), saved });
-    // After the save, so a helper killed here cannot change the saved
-    // request (`tests/tla/process_group/ProcessGroup.tla` `OwnerStop`).
-    process_group.stopAll();
-    if (closer_tmux) {
-        abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
-    } else {
-        abnormalExitHandlerWithRestore(abnormal_exit_restore, sig);
-    }
-}
-
 /// A terminal that hangs up is a closed window too, and fx often sees the
 /// hang-up before SIGHUP. With any agent's turn running, main's, another
-/// instance's, or a subagent's, fx closes here as `closerMain` does: it saves
+/// instance's, or a subagent's, fx closes here as the closer does: it saves
 /// every request in flight marked clean and ends by SIGHUP. Each turn stays
 /// open, and the next launch resumes main's and each instance's turn
 /// (`tests/tla/recovery/Resume.tla` Close, `tests/tla/tui_close/HangupClose.tla`
@@ -162,9 +120,11 @@ pub fn closeOnHangup(turn_running: bool) void {
         process_group.stopAll();
         return;
     }
-    const saved = request_recovery.RequestRecovery.closeActive();
+    // The window's SIGHUP often comes with the hang-up. Only one of the two
+    // closes: when the signal came first, its closer ends fx.
+    closer.claimClose(std.posix.SIG.HUP);
+    const saved = closer.saveAndStop();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
-    process_group.stopAll();
     if (io_mod.getenv("TMUX") != null) {
         abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, std.posix.SIG.HUP);
     } else {
@@ -173,24 +133,6 @@ pub fn closeOnHangup(turn_running: bool) void {
     // SIGHUP is blocked in this thread: end at once, with the status it
     // gives, as a death by SIGHUP would.
     std.c._exit(128 + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
-}
-
-/// Starts the closer once per process. False when it cannot run.
-fn startCloser(tmux: bool) bool {
-    if (closer_started) return true;
-    // Close-on-exec, so the commands and servers fx starts do not inherit it.
-    close_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return false;
-    closer_tmux = tmux;
-    const thread = std.Thread.spawn(.{}, closerMain, .{}) catch |err| {
-        debug_trace.logf("app", "closer unavailable err={s}", .{@errorName(err)});
-        _ = std.c.close(close_pipe[0]);
-        _ = std.c.close(close_pipe[1]);
-        close_pipe = .{ -1, -1 };
-        return false;
-    };
-    thread.detach();
-    closer_started = true;
-    return true;
 }
 
 /// Installs handlers for SIGINT, SIGTERM, and SIGHUP, so an externally ended
@@ -202,12 +144,11 @@ pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) 
     if (!shell_runtime.supports_resize_signal) return;
     found_termios = found;
 
-    const handler: std.posix.Sigaction.handler_fn = if (startCloser(tmux != null))
-        closeSignalHandler
-    else if (tmux == null)
-        abnormalExitHandler
-    else
-        tmuxAbnormalExitHandler;
+    // SIGINT, SIGTERM, and SIGHUP close fx through the closer: it saves
+    // every request in flight marked clean, then this restore re-raises
+    // (`closer.zig`). Without the closer, the restore runs as the handler.
+    const finish: closer.Finish = if (tmux == null) abnormalExitHandler else tmuxAbnormalExitHandler;
+    const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = handler },
         .mask = std.posix.sigemptyset(),
@@ -231,6 +172,10 @@ pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) 
 /// (`tests/tla/tui_close/TuiClose.tla` `ShutdownNotCut`).
 pub fn uninstallAbnormalExitHandlers() void {
     if (!shell_runtime.supports_resize_signal) return;
+    if (old_sigterm_action == null and old_sighup_action == null) return;
+    // fx ends next. A close signal that came first ends it instead, after its
+    // save, and this waits for that (`closer.claimExit`).
+    closer.claimExit();
 
     if (old_sigterm_action) |old| {
         std.posix.sigaction(std.posix.SIG.TERM, &old, null);
@@ -1589,7 +1534,7 @@ test "installed close handlers cover SIGINT as they cover SIGTERM" {
 
     var int_action: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.INT, null, &int_action);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closeSignalHandler), int_action.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_action.handler.handler);
 }
 
 test "uninstalling the close handlers keeps SIGINT's close handler" {
@@ -1603,7 +1548,39 @@ test "uninstalling the close handlers keeps SIGINT's close handler" {
 
     var int_action: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.INT, null, &int_action);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closeSignalHandler), int_action.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_action.handler.handler);
+}
+
+test "uninstalling the close handlers waits for the closer once fx took a close signal, even before its save" {
+    if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    var saved_int: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.INT, null, &saved_int);
+    defer std.posix.sigaction(std.posix.SIG.INT, &saved_int, null);
+    closer.resetForTest();
+    defer closer.resetForTest();
+    // The handler takes SIGTERM before any closer thread can wake, so the
+    // save has not begun: the moment between the handler and the closer.
+    closer.handler(.TERM);
+    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    const Uninstaller = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            uninstallAbnormalExitHandlers();
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var uninstaller = Uninstaller{};
+    const thread = try std.Thread.spawn(.{}, Uninstaller.run, .{&uninstaller});
+    while (closer.heldClaimsForTest() == 0 and !uninstaller.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const held = closer.heldClaimsForTest() == 1 and !uninstaller.returned.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the uninstall ends.
+    closer.resetForTest();
+    thread.join();
+    // The shutdown neither ended fx nor gave SIGTERM and SIGHUP back.
+    try std.testing.expect(held);
 }
 
 test "the close path puts back the tty mode fx found at startup" {
@@ -1684,8 +1661,8 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
             var act_hup: std.posix.Sigaction = undefined;
             std.posix.sigaction(std.posix.SIG.TERM, null, &act_term);
             std.posix.sigaction(std.posix.SIG.HUP, null, &act_hup);
-            saw_term_during_raw = act_term.handler.handler == closeSignalHandler;
-            saw_hup_during_raw = act_hup.handler.handler == closeSignalHandler;
+            saw_term_during_raw = act_term.handler.handler == closer.handler;
+            saw_hup_during_raw = act_hup.handler.handler == closer.handler;
         }
     };
     Probe.saw_term_during_raw = false;
@@ -1712,7 +1689,7 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
     std.posix.sigaction(std.posix.SIG.INT, null, &int_after);
     try std.testing.expectEqual(saved_term.handler.handler, term_after.handler.handler);
     try std.testing.expectEqual(saved_hup.handler.handler, hup_after.handler.handler);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closeSignalHandler), int_after.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), int_after.handler.handler);
 }
 
 test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers until uninstall" {
@@ -1757,8 +1734,8 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
     var hup_mid: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TERM, null, &term_mid);
     std.posix.sigaction(std.posix.SIG.HUP, null, &hup_mid);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closeSignalHandler), term_mid.handler.handler);
-    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closeSignalHandler), hup_mid.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), term_mid.handler.handler);
+    try std.testing.expectEqual(@as(?std.posix.Sigaction.handler_fn, closer.handler), hup_mid.handler.handler);
 
     uninstallAbnormalExitHandlers();
     var term_end: std.posix.Sigaction = undefined;

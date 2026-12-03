@@ -120,7 +120,7 @@ pub fn buildAndFlushFrame(
 
     try paintFrameSurface(&surface, &movement, &options);
     if (options.presentation == .neutral) surface.neutralizeFxOwnedPresentation();
-    traceRetainedTranscriptChanges(&surface, &movement, &options);
+    _ = traceRetainedTranscriptChanges(&surface, &movement, &options);
 
     try surface.validate();
     const result = try terminal_diff.flushFrame(.{
@@ -270,9 +270,10 @@ fn traceRetainedTranscriptChanges(
     surface: *const frame_surface.FrameSurface,
     movement: *const terminal_diff.PreparedTerminalMovement,
     options: *const BuildFrameOptions,
-) void {
+) ?usize {
+    if (options.trace_counters == null and !debug_trace.isScopeEnabled("frame_diff")) return null;
     switch (options.transcript_body) {
-        .paint => return,
+        .paint => return null,
         .retain => |retained| {
             const changed = frame_retention.countSurfaceChanges(
                 movement.post_movement,
@@ -292,6 +293,7 @@ fn traceRetainedTranscriptChanges(
                     changed,
                 },
             );
+            return changed;
         },
     }
 }
@@ -1313,4 +1315,84 @@ test "buildAndFlushFrame clears the committed footer before alignment scroll" {
         "\x1b[4;1H\n",
     ) orelse return error.TestExpectedAlignmentScroll;
     try std.testing.expect(footer_clear < alignment_scroll);
+}
+
+test "traceRetainedTranscriptChanges skips scan without counters when frame_diff is off and updates counters when set" {
+    const io_mod = @import("../../core/shared/io.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    try shadow.feed("\x1b[2;1Hold");
+
+    const plan = testPlan();
+    var movement = try terminal_diff.prepareTerminalMovementForFrame(
+        alloc,
+        &shadow,
+        .{},
+        0,
+        0,
+        plan.layout.cols,
+        plan.layout.rows,
+        0,
+        .none,
+        .none,
+    );
+    defer movement.deinit(alloc);
+
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, movement.post_movement);
+    defer surface.deinit();
+    _ = try surface.writeAnsiBand(2, 1, "new", .transcript, .same_owner);
+
+    const retained: TranscriptBodyDisposition = .{ .retain = .{
+        .source_area = .{ .top = 2, .bottom = 2 },
+        .occupied_last_row = 2,
+    } };
+    const no_counters_opts: BuildFrameOptions = .{
+        .plan = plan,
+        .transcript_body = retained,
+        .scroll_plan = testScrollPlan(0),
+        .trace_counters = null,
+    };
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    // Tracing off and no counters: scan is skipped.
+    try std.testing.expectEqual(@as(?usize, null), traceRetainedTranscriptChanges(&surface, &movement, &no_counters_opts));
+
+    // Unrelated scope and no counters: scan is skipped and nothing written.
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    try std.testing.expectEqual(@as(?usize, null), traceRetainedTranscriptChanges(&surface, &movement, &no_counters_opts));
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    // Matching frame_diff scope and no counters: scan runs and emits trace line.
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "frame_diff");
+    try std.testing.expectEqual(@as(?usize, 3), traceRetainedTranscriptChanges(&surface, &movement, &no_counters_opts));
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[frame_diff] retained_transcript source=2..2 occupied_last_row=2 changed_cells=3") != null);
+
+    // Tracing off with trace_counters set: scan still runs to populate counters.
+    debug_trace.resetForTest();
+    var counters: TraceCounters = .{};
+    const with_counters_opts: BuildFrameOptions = .{
+        .plan = plan,
+        .transcript_body = retained,
+        .scroll_plan = testScrollPlan(0),
+        .trace_counters = &counters,
+    };
+    try std.testing.expectEqual(@as(?usize, 3), traceRetainedTranscriptChanges(&surface, &movement, &with_counters_opts));
+    try std.testing.expectEqual(@as(usize, 3), counters.retained_transcript_changed_cells);
 }

@@ -1,7 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
+const durable_model = @import("durable_model.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
@@ -51,6 +51,16 @@ pub const SemanticNotice = struct {
     detail: []const u8 = "",
     /// Where the detail row shows; `.full_only` keeps it to the full transcript.
     detail_visibility: NoticeVisibility = .compact_and_full,
+    /// When what the notice reports happened, in Unix milliseconds, for a
+    /// notice that shows after it, such as a model call's line, which waits
+    /// until fx knows what came of the call. Null for now.
+    at_ms: ?i64 = null,
+    /// Whether the notice tells of the turn the person stopped with Esc,
+    /// after fx wrote that turn's `Cancelled` line, as the line of a call
+    /// that settled as the turn stopped does. A notice that shows only in
+    /// the full transcript goes just above that line, where a resume shows
+    /// it; any other one, such as a later command's, goes after it.
+    of_stopped_turn: bool = false,
 };
 
 /// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
@@ -80,6 +90,8 @@ pub fn dupeSemanticNotice(alloc: std.mem.Allocator, notice: SemanticNotice) std.
         .visibility = notice.visibility,
         .detail = try alloc.dupe(u8, notice.detail),
         .detail_visibility = notice.detail_visibility,
+        .at_ms = notice.at_ms,
+        .of_stopped_turn = notice.of_stopped_turn,
     };
 }
 
@@ -323,7 +335,16 @@ pub const ToolLifecycleEvent = union(enum) {
         reconciles_provisional_call_id: ?[]const u8,
         tool_name: []const u8,
         activity_kind: ToolActivityKind,
+        /// The call's arguments with secrets masked
+        /// (`execution_memory.redactToolArgumentsJson`): what a host sends
+        /// or shows.
         arguments_json: ?[]const u8 = null,
+        /// The call's own arguments when the masked copy differs from them,
+        /// else null. Only the terminal's transcript reads it, and keeps it
+        /// as the call's arguments, as its provisional row and a resumed
+        /// session do, so its rows name the command core's status line
+        /// names. Hosts never send it out of fx.
+        own_arguments_json: ?[]const u8 = null,
         place_after_current_transcript: bool = false,
         /// The call's `ToolCall.resolved_display_target`, for hosts that
         /// title a call when it starts. Borrowed for this push only; copies
@@ -682,19 +703,19 @@ pub const RouteRecoveryStatus = struct {
 
         pub fn writeJson(self: Report, writer: *std.Io.Writer) !void {
             try writer.writeAll("{\"state\":");
-            try std.json.Stringify.value(@tagName(self.state), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(self.state), writer);
             try writer.print(",\"attempt\":{d}", .{self.attempt});
             if (self.cause) |cause| {
                 try writer.writeAll(",\"cause\":");
-                try std.json.Stringify.value(@tagName(cause), .{}, writer);
+                try text_utils.writeJsonCompact(@tagName(cause), writer);
             }
             if (self.need) |need| {
                 try writer.writeAll(",\"need\":");
-                try std.json.Stringify.value(@tagName(need), .{}, writer);
+                try text_utils.writeJsonCompact(@tagName(need), writer);
             }
             if (self.message) |message| {
                 try writer.writeAll(",\"message\":");
-                try std.json.Stringify.value(message, .{}, writer);
+                try text_utils.writeJsonCompact(message, writer);
             }
             try writer.writeByte('}');
         }
@@ -1708,8 +1729,9 @@ pub const RequestEstimate = struct {
 /// notes do: the calls made for step `after_tool_step_count`, which a
 /// replay places with that step: failed attempts before its text, the call
 /// that wrote it after (`tests/tla/full_detail/FullDetailOrder.tla`
-/// ReplayMatchesSaved). Strings come from the provider and are checked
-/// before they are saved or shown (`validModelCallText`).
+/// ReplayMatchesSaved). Provider strings are checked before they are saved
+/// or shown (`validModelCallText`); the requested model is checked with
+/// `validModelCallModel`.
 pub const ModelCallRecord = struct {
     /// When the call settled, in Unix milliseconds.
     at_ms: i64,
@@ -1717,6 +1739,8 @@ pub const ModelCallRecord = struct {
     purpose: ModelCallPurpose = .turn,
     outcome: ModelCallOutcome = .completed,
     provider: []const u8,
+    /// The model the request asked for: a model ID of up to
+    /// `durable_model.max_bytes` (`validModelCallModel`).
     model: []const u8,
     served_by: ?[]const u8 = null,
     /// The model that answered in place of the requested one, when a custom
@@ -1733,7 +1757,9 @@ pub const ModelCallRecord = struct {
     /// on its own. Null when fx does not send it again by itself, so the
     /// failure is final or waits for the user. fx learns it after the record
     /// is saved, and the session log never rewrites a record, so a saved one
-    /// leaves it null (`full_transcript_metadata.savedNextTry`).
+    /// leaves it null; a resume sets it from the write before that send
+    /// (`own_resend` items) or reads it from the call after
+    /// (`full_transcript_metadata.savedNextTry`).
     next_try: ?u32 = null,
     /// For a call that answered on a later try than its request's first: the
     /// try that worked, counted as the status line counts it.
@@ -1744,6 +1770,12 @@ pub const ModelCallRecord = struct {
     /// compaction. A replay reads from it that the failed call before it was
     /// retried (`full_transcript_metadata.savedNextTry`).
     resent_as_try: ?u32 = null,
+    /// The call's reply showed text before the call settled. Ctrl+O shows
+    /// its line under that text, live and in a replay, which places the
+    /// step's text above the last call that showed some
+    /// (`full_transcript_metadata.stepModelCalls`). False in records an
+    /// older fx saved.
+    showed_text: bool = false,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,
@@ -1759,11 +1791,22 @@ pub const ModelCallRecord = struct {
 
 pub const model_call_text_max_bytes = 256;
 
-/// Whether `text` may be saved and shown in a call record: short, valid
-/// UTF-8, and free of control characters, so provider text cannot move the
-/// cursor or forge a line.
+/// Whether `text` may be saved and shown as a call record's provider text:
+/// at most `model_call_text_max_bytes`, valid UTF-8, and free of control
+/// characters, so provider text cannot move the cursor or forge a line.
 pub fn validModelCallText(text: []const u8) bool {
-    if (text.len == 0 or text.len > model_call_text_max_bytes) return false;
+    return validCallRecordText(text, model_call_text_max_bytes);
+}
+
+/// Whether `text` may be saved as a call record's requested model: a model ID
+/// up to `durable_model.max_bytes`, under the same rule as provider text. Edge
+/// spaces stay readable, because sessions saved before this rule hold them.
+pub fn validModelCallModel(text: []const u8) bool {
+    return validCallRecordText(text, durable_model.max_bytes);
+}
+
+fn validCallRecordText(text: []const u8, max_bytes: usize) bool {
+    if (text.len == 0 or text.len > max_bytes) return false;
     if (!std.unicode.utf8ValidateSlice(text)) return false;
     for (text) |byte| if (byte < 0x20 or byte == 0x7f) return false;
     return true;
@@ -2238,6 +2281,12 @@ pub const UserTurn = struct {
 /// Borrows both strings; use dupeProviderReplay/freeProviderReplay for ownership.
 pub const ProviderReplay = struct {
     pub const max_bytes: usize = 4 * 1024 * 1024;
+    /// The longest model ID a replay keeps. A replay keeps the model fx sent,
+    /// which settings and custom connections allow up to
+    /// `durable_model.max_bytes`. The rule stays `ConversationIdentity`'s,
+    /// because a subagent override may hold control bytes and older sessions
+    /// must still load.
+    pub const max_source_model_bytes: usize = durable_model.max_bytes;
     /// Joins distinct provider messages in assistant content. Replayed text
     /// spans exclude it, so each message returns to its provider unchanged.
     pub const message_separator = "\n\n";
@@ -2338,9 +2387,11 @@ pub const user_question_tool_name = "ask_user_question";
 /// The answered questions in a question tool's result, in its order. Null for
 /// any other text, such as fx's note that the user cancelled the question or
 /// that no one could answer it. Only the answers must be there; a missing
-/// question reads as empty. The strings borrow `output` or `arena`.
+/// question reads as empty. fx writes each question and answer as a JSON
+/// string (`question_answer.encodeJson`), so a list with one as an array of
+/// numbers is no answer list. The strings borrow `output` or `arena`.
 pub fn answeredQuestions(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!?[]const QuestionAnswer {
-    return json_decode.parseFromSliceLeaky([]const QuestionAnswer, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    return json_decode.text_only.parseFromSliceLeaky([]const QuestionAnswer, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -2394,6 +2445,41 @@ test "only a question's listed answers are the user's answer" {
     }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .success, note));
 }
 
+fn fuzzAnsweredQuestions(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [2048]u8 = undefined;
+    const output = buffer[0..@intCast(smith.slice(&buffer))];
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const pairs = try answeredQuestions(arena_state.allocator(), output);
+    // A result is the user's answer exactly when it lists answers.
+    try std.testing.expectEqual(pairs != null, try isUserAnswer(std.testing.allocator, user_question_tool_name, .success, output));
+    // What lists answers holds text, as fx writes it.
+    for (pairs orelse &.{}) |pair| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(pair.question));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(pair.answer));
+    }
+}
+
+test "a question's saved result lists answers that are text, or none, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzAnsweredQuestions, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]",
+            "[{\"answer\":\"Run tests\"}]",
+            "[]",
+            "(user cancelled the question)",
+            // Text as an array of numbers, which fx never writes, and an
+            // escape of half a surrogate pair.
+            "[{\"question\":\"Ship?\",\"answer\":[121,101,115]}]",
+            "[{\"answer\":[255]}]",
+            "[{\"answer\":\"\\ud800\"}]",
+        }) ++ @import("fuzz_corpus").question_answers_saved.*),
+    });
+}
+
+test "every saved input of the question_answers_saved fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").question_answers_saved);
+}
+
 test "a question's result gives each question with its answer, in order" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2409,6 +2495,17 @@ test "a question's result gives each question with its answer, in order" {
     try std.testing.expect(try answeredQuestions(arena, "(user cancelled the question)") == null);
     // A question that is not a string makes the text no answer list.
     try std.testing.expect(try answeredQuestions(arena, "[{\"question\":5,\"answer\":\"Run tests\"}]") == null);
+    // So does a question or an answer as an array of numbers, which fx never
+    // writes: "yes", a byte that is not UTF-8, and "Ship?".
+    for ([_][]const u8{
+        "[{\"question\":\"Ship?\",\"answer\":[121,101,115]}]",
+        "[{\"answer\":[255]}]",
+        "[{\"question\":[83,104,105,112,63],\"answer\":\"yes\"}]",
+    }) |text| {
+        try std.testing.expect(try answeredQuestions(arena, text) == null);
+        try std.testing.expect(try questionAnswers(arena, text) == null);
+        try std.testing.expect(!try isUserAnswer(std.testing.allocator, "ask_user_question", .success, text));
+    }
     // An empty list is a list of no answers.
     try std.testing.expectEqual(@as(usize, 0), (try answeredQuestions(arena, "[]")).?.len);
     // A full batch of 20 reads whole, in order.
@@ -2654,6 +2751,10 @@ test "fuzz provider finish raw" {
     });
 }
 
+test "every saved input of the provider_finish_raw fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_finish_raw);
+}
+
 pub const ProviderFailureCause = enum {
     gateway_stream_timeout,
     non_retryable,
@@ -2797,6 +2898,10 @@ test "fuzzed team slugs and ids show only a valid team name" {
             "\xe2\x80\xaeslug",
         }) ++ @import("fuzz_corpus").gateway_team_display.*),
     });
+}
+
+test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_team_display);
 }
 
 pub fn validCredentialAccountId(account_id: []const u8) bool {
@@ -2955,8 +3060,14 @@ pub const ConversationIdentity = struct {
     pub const Failure = enum { empty, too_long, invalid_utf8 };
 
     pub fn invalidReason(value: []const u8) ?Failure {
+        return invalidReasonWithin(value, max_bytes);
+    }
+
+    /// `invalidReason` with the caller's byte bound. Only the length changes
+    /// with `max`: the empty and UTF-8 checks stay the same.
+    pub fn invalidReasonWithin(value: []const u8, max: usize) ?Failure {
         if (value.len == 0) return .empty;
-        if (value.len > max_bytes) return .too_long;
+        if (value.len > max) return .too_long;
         if (!std.unicode.utf8ValidateSlice(value)) return .invalid_utf8;
         return null;
     }
@@ -2966,6 +3077,17 @@ pub const ConversationIdentity = struct {
         return std.mem.trim(u8, value, " \t\r\n").len == 0;
     }
 };
+
+test "ConversationIdentity's bounded form keeps its three checks at every bound" {
+    const oversized: [257]u8 = @splat('m');
+    for ([_][]const u8{ "", "\xff", "a", "a\nb", "\x00", " leading" }) |value| {
+        try std.testing.expectEqual(ConversationIdentity.invalidReason(value), ConversationIdentity.invalidReasonWithin(value, ConversationIdentity.max_bytes));
+    }
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .too_long), ConversationIdentity.invalidReasonWithin(&oversized, ConversationIdentity.max_bytes));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, null), ConversationIdentity.invalidReasonWithin(&oversized, 1024));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .empty), ConversationIdentity.invalidReasonWithin("", 1024));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .invalid_utf8), ConversationIdentity.invalidReasonWithin("\xff", 1024));
+}
 
 pub const AuthoritativeToolAdmission = union(enum) {
     admitted,
@@ -3221,24 +3343,36 @@ pub const AssistantHistoryTurn = struct {
     saved_execution: ?ExecutionMemory = null,
 };
 
-/// What a turn write does with the recovery module's record for the model
-/// request in flight (`src/core/recovery/recovery.zig` `Record`): leave it,
-/// save these bytes, or clear it because the request's response is complete.
 /// A model request a previous fx process left unfinished, which a turn
-/// resumes: the record its turn saved last, if any, and whether it was
-/// interrupted more than a day ago.
+/// resumes: the record its turn saved last, if any, and the turn's abrupt
+/// deaths that the host counted.
 pub const RecoveryResume = struct {
     record: ?[32]u8 = null,
-    stale: bool = false,
+    /// The turn's abrupt deaths that the host counted (`recovery.zig`
+    /// `Start.crashes`).
+    crashes: u8 = 0,
     /// The request continues a turn that stopped between steps for the
     /// host's restart (`recovery.zig` `Start.continues`).
     continues: bool = false,
 };
 
+/// What a turn write does with the recovery module's record for the model
+/// request in flight (`src/core/recovery/recovery.zig` `Record`): leave it,
+/// save it, or clear it because the request's response is complete.
 pub const RecoveryRecordWrite = union(enum) {
     keep,
-    save: [32]u8,
+    save: SavedRecoveryRecord,
     clear,
+};
+
+pub const SavedRecoveryRecord = struct {
+    record: [32]u8,
+    /// When the write goes before a send the recovery module made on its own
+    /// after a failure: that send's try. The session keeps it beside the
+    /// record, so a resume after fx died with the send on the wire names
+    /// the failed call before it `retrying (try N)`, as Ctrl+O did live
+    /// (`tests/tla/full_detail/RetryRows.tla` CrashKeepsLive).
+    own_resend_try: ?u16 = null,
 };
 
 pub const InterruptedTerminalReason = enum {
@@ -4608,6 +4742,10 @@ test "fuzz tool argument diagnostic" {
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").tool_argument_diagnostic.*),
     });
+}
+
+test "every saved input of the tool_argument_diagnostic fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_argument_diagnostic);
 }
 
 pub fn freeUserTurn(alloc: std.mem.Allocator, user: UserTurn) void {

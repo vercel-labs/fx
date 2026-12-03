@@ -1,9 +1,9 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
-const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse = @import("sse.zig");
@@ -15,6 +15,7 @@ const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const secret_wipe = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -168,8 +169,10 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, credential: []cons
         return alloc.dupe(u8, "Provider error details exceeded the local limit");
     }
     errdefer alloc.free(detail);
-    const encoded = try std.json.Stringify.valueAlloc(alloc, credential, .{});
-    defer alloc.free(encoded);
+    // Built through Wiping: the growing writer gives back blocks that hold the credential.
+    var wiping: secret_wipe.Wiping = .init(alloc);
+    const encoded = try std.json.Stringify.valueAlloc(wiping.allocator(), credential, .{});
+    defer secret_wipe.zeroAndFree(alloc, encoded);
     text_utils.maskLiteral(detail, encoded[1 .. encoded.len - 1]);
     text_utils.maskLiteral(detail, credential);
     return detail;
@@ -200,6 +203,13 @@ test "chat completions error masking survives JSON and recovery decoding" {
     try std.testing.expectEqualStrings("Provider error details exceeded the nesting limit", bounded);
 }
 
+test "redact_error_detail wipes its JSON-quoted credential copy before it is freed" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const detail = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"bad key\"}}", "SECRET_MARK");
+    scan.allocator().free(detail);
+    try scan.expectWiped();
+}
+
 test "chat completions error masking releases partial allocations" {
     const Probe = struct {
         fn run(alloc: Allocator) !void {
@@ -220,7 +230,7 @@ fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
 }
 
 fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
-    var pending: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var pending: collections.StringArrayMap([]const u8) = .empty;
     defer pending.deinit(alloc);
     for (messages) |message| {
         if (message.role == .tool) {
@@ -312,9 +322,9 @@ fn write_replay(writer: *std.Io.Writer, alloc: Allocator, message: types.ChatMes
     while (fields.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, association_field)) continue;
         try writer.writeByte(',');
-        try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+        try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
         try writer.writeByte(':');
-        try std.json.Stringify.value(entry.value_ptr.*, .{}, writer);
+        try text_utils.writeJsonCompact(entry.value_ptr.*, writer);
     }
 }
 
@@ -369,7 +379,7 @@ fn write_image_url_part_raw(writer: *std.Io.Writer, media_type: []const u8, byte
     var offset: usize = 0;
     while (offset < bytes.len) {
         const end = @min(offset + 3 * 1024, bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, bytes[offset..end]);
         offset = end;
     }
     try writer.writeAll("\"}}");
@@ -389,7 +399,7 @@ fn write_user_content_parts(
     if (message.content) |content| {
         if (content.len > 0) {
             try writer.writeAll("{\"type\":\"text\",\"text\":");
-            try std.json.Stringify.value(content, .{}, writer);
+            try text_utils.writeJsonCompact(content, writer);
             try writer.writeByte('}');
             wrote_part = true;
         }
@@ -420,7 +430,7 @@ fn write_tool_image_follow_up(writer: *std.Io.Writer, alloc: Allocator, tool_nam
         try alloc.print("Tool results returned {d} image(s).", .{images.len});
     defer alloc.free(label);
     try writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.Stringify.value(label, .{}, writer);
+    try text_utils.writeJsonCompact(label, writer);
     try writer.writeByte('}');
     for (images) |image| {
         try writer.writeByte(',');
@@ -446,7 +456,7 @@ fn flush_tool_image_follow_up(
 
 fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provider.RequestData, options: Options, functions: []const function_tools.Function, projection: *const tool_call_ids.Projection) !void {
     try writer.writeAll("{\"model\":");
-    try std.json.Stringify.value(request.model, .{}, writer);
+    try text_utils.writeJsonCompact(request.model, writer);
     try writer.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[");
     var count: usize = 0;
     // Images from tool results buffer across each contiguous tool-message run
@@ -468,28 +478,28 @@ fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provi
             if (count != 0) try writer.writeByte(',');
             count += 1;
             try writer.writeAll("{\"role\":");
-            try std.json.Stringify.value(@tagName(message.role), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(message.role), writer);
             try writer.writeAll(",\"content\":");
             if (message.role == .user and (message.images.len != 0 or carries_verified)) {
                 try write_user_content_parts(writer, alloc, message, if (carries_verified) verified else &.{});
             } else {
-                try std.json.Stringify.value(message.content, .{}, writer);
+                try text_utils.writeJsonCompact(message.content, writer);
             }
             try write_replay(writer, alloc, message);
             if (message.role == .tool) {
                 try writer.writeAll(",\"tool_call_id\":");
-                try std.json.Stringify.value(projection.resolve(message.tool_call_id.?), .{}, writer);
+                try text_utils.writeJsonCompact(projection.resolve(message.tool_call_id.?), writer);
             }
             if (message.tool_calls.len != 0) {
                 try writer.writeAll(",\"tool_calls\":[");
                 for (message.tool_calls, 0..) |call, index| {
                     if (index != 0) try writer.writeByte(',');
                     try writer.writeAll("{\"id\":");
-                    try std.json.Stringify.value(projection.resolve(call.id), .{}, writer);
+                    try text_utils.writeJsonCompact(projection.resolve(call.id), writer);
                     try writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
-                    try std.json.Stringify.value(call.name, .{}, writer);
+                    try text_utils.writeJsonCompact(call.name, writer);
                     try writer.writeAll(",\"arguments\":");
-                    try std.json.Stringify.value(call.arguments_json, .{}, writer);
+                    try text_utils.writeJsonCompact(call.arguments_json, writer);
                     try writer.writeAll("}}");
                 }
                 try writer.writeByte(']');
@@ -512,13 +522,13 @@ fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provi
         for (functions, 0..) |function, index| {
             if (index != 0) try writer.writeByte(',');
             try writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-            try std.json.Stringify.value(function.name, .{}, writer);
+            try text_utils.writeJsonCompact(function.name, writer);
             try writer.writeAll(",\"description\":");
             try model_tool_schema.writeCappedDescriptionJsonString(alloc, writer, function.description);
             try writer.writeAll(",\"parameters\":");
             switch (function.schema) {
                 .builtin => |schema| try model_tool_schema.writeObjectSchema(alloc, writer, schema),
-                .dynamic => |schema| try std.json.Stringify.value(schema, .{}, writer),
+                .dynamic => |schema| try text_utils.writeJsonCompact(schema, writer),
             }
             try writer.writeAll("}}");
         }
@@ -528,23 +538,23 @@ fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provi
         if (options.tool_choice_mode == .send) {
             const choice: types.ToolChoice = if (request.vision_mode == .required) .required else request.tool_choice;
             try writer.writeAll(",\"tool_choice\":");
-            try std.json.Stringify.value(@tagName(choice), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(choice), writer);
         }
         if (request.provider_options.parallel_tool_calls) |parallel| {
             try writer.writeAll(",\"parallel_tool_calls\":");
-            try std.json.Stringify.value(parallel, .{}, writer);
+            try text_utils.writeJsonCompact(parallel, writer);
         }
     }
     if (request.max_output_tokens) |limit| try writer.print(",\"{s}\":{d}", .{ @tagName(options.output_limit_field), limit });
     if (request.response_format) |format| {
         try writer.writeAll(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":");
-        try std.json.Stringify.value(format.name, .{}, writer);
+        try text_utils.writeJsonCompact(format.name, writer);
         if (format.description.len != 0) {
             try writer.writeAll(",\"description\":");
-            try std.json.Stringify.value(format.description, .{}, writer);
+            try text_utils.writeJsonCompact(format.description, writer);
         }
         try writer.writeAll(",\"schema\":");
-        try std.json.Stringify.value(format.schema, .{}, writer);
+        try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeAll("}}");
     }
     // Last, so every field above is fx's own: the settings cannot name one.
@@ -778,9 +788,9 @@ pub const Reducer = struct {
         try out.writer.writeByte('{');
         for (reasoning_fields, self.reasoning) |key, part| {
             if (part.presence == .absent) continue;
-            try std.json.Stringify.value(key, .{}, &out.writer);
+            try text_utils.writeJsonCompact(key, &out.writer);
             try out.writer.writeByte(':');
-            try std.json.Stringify.value(if (part.presence == .value) part.bytes.items else @as(?[]const u8, null), .{}, &out.writer);
+            try text_utils.writeJsonCompact(if (part.presence == .value) part.bytes.items else @as(?[]const u8, null), &out.writer);
             try out.writer.writeByte(',');
         }
         const details = self.reasoning_details;
@@ -798,7 +808,7 @@ pub const Reducer = struct {
         try out.writer.writeAll("\"" ++ association_field ++ "\":[");
         for (self.tools.items, 0..) |tool, index| {
             if (index != 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(tool.id.?, .{}, &out.writer);
+            try text_utils.writeJsonCompact(tool.id.?, &out.writer);
         }
         try out.writer.writeAll("]}");
         if (out.written().len > @min(self.limits.reasoning_bytes, types.ProviderReplay.max_bytes)) return error.ReplayTooLarge;
@@ -864,11 +874,25 @@ pub const Reducer = struct {
 
     fn accept_usage(self: *Reducer, value: std.json.Value, final: bool) Error!void {
         const fields = try object(value);
-        const incoming = types.Usage{
+        var incoming = types.Usage{
             .input_tokens = try token_count(fields, "prompt_tokens"),
             .output_tokens = try token_count(fields, "completion_tokens"),
         };
         const incoming_total = try token_count(fields, "total_tokens");
+        // A model that thinks before it answers, such as Gemini on Google's and
+        // Vertex's OpenAI-compatible endpoints, counts its thinking in
+        // total_tokens but not in completion_tokens. Those tokens are output
+        // the server left out, so a chunk whose total is more than its prompt
+        // and completion makes the rest output, and reasoning unless it counts
+        // reasoning itself. A total below them is still refused below.
+        var uncounted_reasoning: ?u64 = null;
+        if (incoming.input_tokens) |input| if (incoming.output_tokens) |output| if (incoming_total) |tokens| {
+            const counted = std.math.add(u64, input, output) catch return error.InvalidChunk;
+            if (tokens > counted) {
+                incoming.output_tokens = tokens - input;
+                uncounted_reasoning = tokens - counted;
+            }
+        };
         var usage = types.Usage{
             .input_tokens = incoming.input_tokens orelse self.usage.input_tokens,
             .output_tokens = incoming.output_tokens orelse self.usage.output_tokens,
@@ -877,7 +901,7 @@ pub const Reducer = struct {
         // more tokens, so one that is malformed or larger than its count is
         // left out and the reply stands.
         usage.cache_read_tokens = detail_count(fields, "prompt_tokens_details", "cached_tokens", usage.input_tokens) orelse self.usage.cache_read_tokens;
-        usage.reasoning_tokens = detail_count(fields, "completion_tokens_details", "reasoning_tokens", usage.output_tokens) orelse self.usage.reasoning_tokens;
+        usage.reasoning_tokens = detail_count(fields, "completion_tokens_details", "reasoning_tokens", usage.output_tokens) orelse uncounted_reasoning orelse self.usage.reasoning_tokens;
         const total = incoming_total orelse self.usage_total;
         var final_fields = self.usage_final_fields;
         if (final) {
@@ -1759,12 +1783,65 @@ test "chat completions progress totals constrain current assertions rather than 
     try std.testing.expectEqual(@as(?u64, 2), result.completed.completion.usage.output_tokens);
 }
 
+// A model that thinks before it answers, such as Gemini on Google's and
+// Vertex's OpenAI-compatible endpoints, counts its thinking in total_tokens
+// but not in completion_tokens.
+test "chat completions usage counts the total's tokens beyond prompt and completion as output and reasoning" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { usage: []const u8, output: u64, reasoning: ?u64 }{
+        // Google's form: one thought token is only in the total.
+        .{ .usage = "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}", .output = 2, .reasoning = 1 },
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":14}", .output = 4, .reasoning = 1 },
+        // A chunk that counts its reasoning keeps that count.
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":5},\"total_tokens\":20}", .output = 10, .reasoning = 5 },
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":20}", .output = 10, .reasoning = 0 },
+        // A reasoning count above the new output is left out, so the rest counts.
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":11},\"total_tokens\":20}", .output = 10, .reasoning = 7 },
+        // A reply that is all thinking.
+        .{ .usage = "{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":5}", .output = 5, .reasoning = 5 },
+        // A total that matches its parts is unchanged.
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .output = 3, .reasoning = null },
+    };
+    for (cases) |case| {
+        var reducer = try Reducer.init(alloc, test_request(), .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, test_text);
+        const terminal = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{s}}}", .{case.usage});
+        defer alloc.free(terminal);
+        var result = try test_finish(&reducer, terminal);
+        defer result.deinit(alloc);
+        const usage = result.completed.completion.usage;
+        try std.testing.expectEqualStrings("hello", result.completed.completion.content.?);
+        try std.testing.expect(usage.input_tokens != null);
+        try std.testing.expectEqual(@as(?u64, case.output), usage.output_tokens);
+        try std.testing.expectEqual(case.reasoning, usage.reasoning_tokens);
+    }
+
+    // The same usage again in a trailer agrees with itself.
+    var repeated = try Reducer.init(alloc, test_request(), .{});
+    defer repeated.deinit();
+    try test_accept(&repeated, test_text);
+    try test_usage_snapshot(&repeated, "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}");
+    try test_accept(&repeated, test_stop);
+    try test_usage_snapshot(&repeated, "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}");
+    try test_accept(&repeated, "[DONE]");
+    var result = try repeated.finish(false);
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 2), result.completed.completion.usage.output_tokens);
+    try std.testing.expectEqual(@as(?u64, 1), result.completed.completion.usage.reasoning_tokens);
+
+    // A total below its prompt and completion is still refused.
+    var below = try Reducer.init(alloc, test_request(), .{});
+    defer below.deinit();
+    try test_accept(&below, test_text);
+    try std.testing.expectError(error.InvalidChunk, test_usage_snapshot(&below, "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":12}"));
+}
+
 test "chat completions partial usage rejects conflicts against merged observations" {
     const alloc = std.testing.allocator;
     for ([_]struct { first: []const u8, next: []const u8, final: bool = false, failure: Error }{
         .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":12}", .failure = error.InvalidChunk },
         .{ .first = "{\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":2}", .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":14}", .failure = error.InvalidChunk },
         .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":14}", .final = true, .failure = error.InvalidChunk },
         .{ .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":2}", .final = true, .failure = error.InvalidChunk },
         .{ .first = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
@@ -2316,7 +2393,8 @@ test "chat completions repeated terminal choices reject invalid or conflicting u
     const cases = [_]struct { usage: []const u8, seed_usage: bool = false, expected: Error = error.InvalidChunk }{
         .{ .usage = "{\"prompt_tokens\":-1}" },
         .{ .usage = "{\"prompt_tokens\":1.5}" },
-        .{ .usage = "{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":3}" },
+        // A total below its prompt and completion.
+        .{ .usage = "{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":1}" },
         .{ .usage = "{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}", .seed_usage = true, .expected = error.ConflictingIdentity },
     };
     for (cases) |case| {
@@ -2374,9 +2452,9 @@ test "chat completions returns unadvertised names and invalid arguments as sent"
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.writeAll("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":");
-        try std.json.Stringify.value(case.name, .{}, &out.writer);
+        try text_utils.writeJsonCompact(case.name, &out.writer);
         try out.writer.writeAll(",\"arguments\":");
-        try std.json.Stringify.value(case.arguments, .{}, &out.writer);
+        try text_utils.writeJsonCompact(case.arguments, &out.writer);
         try out.writer.writeAll("}}]}}]}");
         try test_accept(&reducer, out.written());
         var result = try test_finish(&reducer, test_tools_finish);
@@ -2499,7 +2577,7 @@ test "chat completions usage trailers preserve observations" {
     for ([_][]const u8{
         "{\"choices\":[],\"usage\":{\"prompt_tokens\":-1}}",
         "{\"choices\":[],\"usage\":{\"completion_tokens\":1.5}}",
-        "{\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":8}}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":4}}",
     }) |invalid| {
         var bad = try Reducer.init(alloc, test_request(), .{});
         defer bad.deinit();
@@ -2597,6 +2675,14 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     const empty_model = smith.boolWeighted(1, 1);
     const with_placeholder = smith.boolWeighted(1, 1);
     const trailer = smith.valueRangeAtMost(u8, 0, 2);
+    // The trailer's usage: a total that may count thinking the completion
+    // leaves out, and a reasoning count that may be listed, and may be larger
+    // than the output.
+    const prompt_tokens = smith.valueRangeAtMost(u16, 0, 1000);
+    const completion_tokens = smith.valueRangeAtMost(u16, 0, 1000);
+    const with_total = smith.boolWeighted(1, 1);
+    const uncounted: u16 = if (with_total) smith.valueRangeAtMost(u16, 0, 1000) else 0;
+    const listed_reasoning: ?u16 = if (smith.boolWeighted(1, 1)) smith.valueRangeAtMost(u16, 0, 2000) else null;
     const without_done = smith.boolWeighted(1, 1);
 
     var wire_buffer: std.Io.Writer.Allocating = .init(arena);
@@ -2627,10 +2713,12 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     const reason = if (with_tool) "tool_calls" else "stop";
     const placeholder = if (with_placeholder) "\"function_call\":{\"name\":\"\",\"arguments\":\"\"}" else "";
     try wire.print("data: {{\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{{s}}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{ if (empty_model) "" else "resolved-model", placeholder, reason });
-    switch (trailer) {
-        0 => {},
-        1 => try wire.writeAll("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n"),
-        else => try wire.writeAll("data: {\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n"),
+    if (trailer != 0) {
+        const choices = if (trailer == 1) "[]" else "[{\"index\":0,\"delta\":{}}]";
+        try wire.print("data: {{\"choices\":{s},\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d}", .{ choices, prompt_tokens, completion_tokens });
+        if (with_total) try wire.print(",\"total_tokens\":{d}", .{@as(u32, prompt_tokens) + completion_tokens + uncounted});
+        if (listed_reasoning) |count| try wire.print(",\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}", .{count});
+        try wire.writeAll("}}\n\n");
     }
     if (!without_done) try wire.writeAll("data: [DONE]\n\n");
 
@@ -2647,7 +2735,21 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqualStrings(content.text.items, completion.content orelse "");
     try deltas.expectEqual(content.text.items, reasoning.text.items);
     try stream_fuzz.expectToolCall(completion.tool_calls, with_tool, "call-1", arguments.text.items);
-    try std.testing.expectEqual(@as(?u64, if (trailer == 0) null else 7), completion.usage.input_tokens);
+    const usage = completion.usage;
+    if (trailer == 0) {
+        try std.testing.expectEqual(@as(?u64, null), usage.input_tokens);
+        try std.testing.expectEqual(@as(?u64, null), usage.output_tokens);
+        try std.testing.expectEqual(@as(?u64, null), usage.reasoning_tokens);
+        return;
+    }
+    // Tokens only the total counts are output, and reasoning unless the
+    // trailer lists a reasoning count that fits in the output.
+    const output: u64 = @as(u64, completion_tokens) + uncounted;
+    const kept_listed: ?u64 = if (listed_reasoning) |count| (if (count <= output) count else null) else null;
+    const reasoning_tokens: ?u64 = kept_listed orelse (if (uncounted > 0) @as(u64, uncounted) else null);
+    try std.testing.expectEqual(@as(?u64, prompt_tokens), usage.input_tokens);
+    try std.testing.expectEqual(@as(?u64, output), usage.output_tokens);
+    try std.testing.expectEqual(reasoning_tokens, usage.reasoning_tokens);
 }
 
 test "chat completions streams give the same result however they are cut into events and reads" {

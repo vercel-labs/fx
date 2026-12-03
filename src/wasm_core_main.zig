@@ -98,7 +98,7 @@ const google_context = host_google_gemini.Context{ .transport = js_host_stream_p
 
 const js_host_provider_set = set: {
     var providers = provider_set.gateway_only(.{
-        .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true, .declares_effort_levels = true },
+        .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true },
         .presentation = provider_catalog.find(.gateway),
         .auth_strategy = .vercel,
         .fallback_model_capabilities_fn = vercel_model_policy.capabilitiesForModel,
@@ -129,7 +129,7 @@ const js_host_provider_set = set: {
     break :set providers;
 };
 
-/// libfx engines run Gateway, Codex, Grok, Google, or the configured provider, bound to
+/// libfx engines run Gateway, Google, Codex, Grok, or the configured provider, bound to
 /// its definition so saved sessions record it. Null keeps the startup provider.
 fn providerOverrideFromEnv(value: ?[]const u8, configured: ?*const host_chat_completions.Context) error{InvalidProvider}!?model_provider.ProviderId {
     const raw = value orelse return null;

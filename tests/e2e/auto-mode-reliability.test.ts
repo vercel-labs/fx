@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { readPermissionsPanel } from "./info-panel";
-import { logLines, rootSessionIds } from "./saved-sessions";
+import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
 import { type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
 import {
   fakeGatewayFinalText,
@@ -290,6 +290,86 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
+    "FXC-2672: a sequential review hold on a saved session keeps its bounded preview out of later review evidence",
+    async () => {
+      const root = createIsolatedRoot();
+      writeFileSync(
+        join(root.workspace, ".fx.json"),
+        JSON.stringify({ max_tool_result_bytes: 1024 }),
+      );
+      const heldMarker = join(root.workspace, "fxc2672-held-must-not-run");
+      const laterMarker = join(root.workspace, "fxc2672-later-ran");
+      // The reviewer keeps at most 240 bytes of its rationale. Each ESC byte
+      // is six characters once the JSON escapes it, so the held result passes
+      // 1024 bytes and is stored behind a handle.
+      const rationale = "\x1b".repeat(240);
+      let laterReview = "";
+      const gateway = startGateway(
+        [
+          commandCall(`touch ${JSON.stringify(heldMarker)}`, "fxc2672_held"),
+          (body) => {
+            const parts = (JSON.parse(body).prompt ?? []).flatMap(
+              (message: { content?: unknown[] }) => message.content ?? [],
+            );
+            const heldPart = parts.find(
+              (part: { type?: string; toolCallId?: string }) =>
+                part.type === "tool-result" && part.toolCallId === "fxc2672_held",
+            ) as { output: { value?: string; reason?: string } };
+            const heldText = heldPart.output.value ?? heldPart.output.reason ?? "";
+            expect(heldText).toContain("<tool_result_preview");
+            expect(heldText).not.toContain("\x1b");
+            return commandCall(`touch ${JSON.stringify(laterMarker)}`, "fxc2672_later");
+          },
+          () => fakeGatewayFinalText("Held result recorded."),
+        ],
+        [
+          fakeGatewayHeldDecision("fxc2672_hold", rationale),
+          (body) => {
+            laterReview = body;
+            return fakeGatewayPermissionDecision("clear", "fxc2672_later_review");
+          },
+        ],
+      );
+      const result = await runFx(
+        ["ask", "--auto", "--quiet", "--json", "Try the held command, then run the second command."],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+      expect(result.code).toBe(0);
+      expect(result.stdout).not.toContain("\x1b");
+      expect(result.stderr).not.toContain("\x1b");
+      expect(existsSync(heldMarker)).toBe(false);
+      expect(existsSync(laterMarker)).toBe(true);
+      expect(gateway.classifierRequests).toHaveLength(2);
+      expect(laterReview).not.toContain("<tool_result_preview");
+
+      const sessionId = JSON.parse(result.stdout).session_id;
+      const held = (logLines(root.home, sessionId) as any[]).find(
+        (line) =>
+          line.kind === "item" &&
+          line.type === "tool_result" &&
+          line.data?.call_id === "fxc2672_held",
+      ).data;
+      expect(held).toMatchObject({ completeness: "partial", review_feedback: true });
+      const view = await savedSession(root.home, sessionId);
+      const heldView = view.history
+        .flatMap((turn: any) => turn.execution?.tool_steps ?? [])
+        .flatMap((step: any) => step.tool_results ?? [])
+        .find((result: any) => result.tool_call_id === "fxc2672_held");
+      expect(heldView.output).toContain("<tool_result_preview");
+      const savedStrings = (value: unknown): string[] =>
+        typeof value === "string"
+          ? [value]
+          : Array.isArray(value)
+            ? value.flatMap(savedStrings)
+            : value && typeof value === "object"
+              ? Object.values(value).flatMap(savedStrings)
+              : [];
+      expect(savedStrings([held, heldView]).some((text) => text.includes("\x1b"))).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "shell input review includes the user request and owned receiving process",
     async () => {
       const root = createIsolatedRoot();
@@ -418,6 +498,36 @@ describe("lean auto mode reliability", () => {
       expect(json.tool_calls).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a review-free command whose last word ends in an escaped blank runs without review",
+    async () => {
+      const root = createIsolatedRoot();
+      // sh runs `which 'node '`: the `\` keeps the blank in the last word.
+      const gateway = startGateway(
+        [commandCall("which node\\ ", "escaped_blank"), fakeGatewayFinalText("lookup complete")],
+        [fakeGatewayHeldDecision("unused_review")],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Look up node."],
+        {
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway),
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(result.stdout).toContain("lookup complete");
+      const json = JSON.parse(result.stdout.trim()) as {
+        tool_calls: Array<{ name: string; status: string }>;
+      };
+      expect(json.tool_calls.map((call) => call.name)).toEqual(["shell"]);
     },
     TIMEOUT,
   );

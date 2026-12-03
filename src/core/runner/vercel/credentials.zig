@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const io_mod = @import("../../shared/io.zig");
+const testing_fifo = @import("../../shared/testing_fifo.zig");
 
 /// The largest auth.json read (R3.7). The Vercel CLI writes a few hundred bytes.
 pub const max_auth_file_bytes: usize = 64 * 1024;
@@ -90,7 +91,8 @@ fn readDisk(context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) st
     _ = context;
     if (!std.Io.Dir.path.isAbsolute(path)) return .unreadable;
     const io = io_mod.getIo();
-    var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+    // A FIFO or other non-regular file is refused without a wait, and reads as unreadable (R3.1).
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| switch (err) {
         error.FileNotFound => return .absent,
         else => return .unreadable,
     };
@@ -510,6 +512,40 @@ test "disk reads an absolute auth file and refuses a relative path" {
     const read = try disk.read(null, arena, path);
     try std.testing.expectEqualStrings("{\"token\":\"vca_disk\"}", read.bytes);
     try std.testing.expect((try disk.read(null, arena, "relative/auth.json")) == .unreadable);
+}
+
+test "FXC-2736: disk reads a regular auth file through the regular-file helper" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "auth.json", .data = "{\"token\":\"vca_regular\"}" });
+    const dir_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const path = try std.Io.Dir.path.join(arena, &.{ dir_path, "auth.json" });
+    const read = try disk.read(null, arena, path);
+    try std.testing.expect(read == .bytes);
+    try std.testing.expectEqualStrings("{\"token\":\"vca_regular\"}", read.bytes);
+}
+
+test "FXC-2736: disk refuses a FIFO auth file at once, as an unreadable file, and never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const path = try std.Io.Dir.path.join(arena, &.{ dir_path, "auth.json" });
+    const path_z = try arena.dupeSentinel(u8, path, 0);
+    try testing_fifo.makeFifo(path_z.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(path_z.ptr);
+    defer guard.finish();
+    const read = try disk.read(null, arena, path);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(read == .unreadable);
 }
 
 const probe_team = "team_fake_probe_7Q2";
