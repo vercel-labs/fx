@@ -9182,15 +9182,18 @@ const ShortTextScan = struct {
     /// and a quoted `(` or `)`, as in `$(printf ")")`, opens or closes nothing.
     /// In a `$( )` inside it the words are a command's: a `#` that starts a
     /// word starts a comment, as in `$(( 1 + $(echo 2 # don't) ))`, and a
-    /// quote in the comment opens nothing. In the arithmetic itself a `#` is
-    /// part of a number, as in `16#ff`.
+    /// quote in the comment opens nothing. A `#` right after a part that
+    /// closes inside a word, as in `$(echo 1)#2` or `"$(echo 1)"#2`, is part
+    /// of the word; after a subshell's `)`, as in `(echo 2)#note`, it starts
+    /// a comment. In the arithmetic itself a `#` is part of a number, as in
+    /// `16#ff`.
     fn arithmetic(self: *ShortTextScan, keep: bool) Error!void {
         const command = self.command;
         // Each part open at the scan, innermost last: one entry for each `(`
-        // of arithmetic, one for each `(` of a command, and one for each pair
-        // of double quotes, so quotes inside a `$( )` in double quotes are
-        // their own.
-        const Part = enum { arithmetic, command, double };
+        // of arithmetic, one for each `$(` of a command and each `(` of a
+        // subshell in it, and one for each pair of double quotes, so quotes
+        // inside a `$( )` in double quotes are their own.
+        const Part = enum { arithmetic, command, subshell, double };
         var parts: std.ArrayList(Part) = .empty;
         // The scan is at the `$` of `$((`.
         self.index = arithmeticOpener(command, self.index) orelse self.index + 1;
@@ -9221,29 +9224,37 @@ const ShortTextScan = struct {
                 }
             }
             self.index += 1;
-            switch (parts.items[parts.items.len - 1]) {
-                .double => if (byte == '"') {
-                    _ = parts.pop();
-                },
+            const part = parts.items[parts.items.len - 1];
+            const closes = switch (part) {
+                .double => byte == '"',
+                .arithmetic, .command, .subshell => byte == ')',
+            };
+            if (closes) {
+                _ = parts.pop();
+                // The word goes on after a `$( )`, quotes, or arithmetic
+                // that closes in it, and a new one starts after a subshell.
+                word_start = part == .subshell;
+                continue;
+            }
+            switch (part) {
+                .double => {},
                 .arithmetic => switch (byte) {
                     '(' => try parts.append(self.scratch, .arithmetic),
-                    ')' => _ = parts.pop(),
                     '"' => try parts.append(self.scratch, .double),
                     '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
                     else => {},
                 },
-                .command => {
+                .command, .subshell => {
                     switch (byte) {
                         '#' => if (word_start) {
                             self.index = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
                         },
-                        '(' => try parts.append(self.scratch, .command),
-                        ')' => _ = parts.pop(),
+                        '(' => try parts.append(self.scratch, .subshell),
                         '"' => try parts.append(self.scratch, .double),
                         '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
                         else => {},
                     }
-                    word_start = std.mem.findScalar(u8, " \t\n;&|<>()", byte) != null;
+                    word_start = std.mem.findScalar(u8, word_delimiters, byte) != null;
                 },
             }
         }
@@ -17143,6 +17154,28 @@ test "a comment in a $( ) inside arithmetic runs to its newline, and its quotes 
         "echo $(( 1 + $( # don't\necho 2\n) ))\nls -la",
         "echo $(( 16#ff + 1 ))\nls -la",
         "echo $(( 1 + $(echo 2#1) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a part that closes in a word is part of the word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // dash, bash, and zsh read `$(echo 1)#2`, `"$(echo 1)"#2`, and
+    // `$(( 1 + $(echo 2) ))#2` as one word each, so the `#` starts no
+    // comment, and each command runs echo, then ls. After a subshell's `)`,
+    // a `#` starts a comment, whose `'` opens nothing.
+    for ([_][]const u8{
+        "echo $(( 1 + $(printf %s $(echo 1)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s \"$(echo 1)\"#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s $(( 1 + $(echo 2) ))#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s 'a'#2 | wc -c) ))\nls -la",
+        "echo $(( $( (echo 2)# don't\n) ))\nls -la",
     }) |command| {
         std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
             std.debug.print("command: {s}\n", .{command});
