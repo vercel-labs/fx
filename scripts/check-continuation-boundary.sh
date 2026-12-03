@@ -17,32 +17,33 @@ source scripts/zig-imports.sh
 
 folder="src/core/continuation"
 
-outside_imports="$(zig_imports --untracked -- src ":(exclude)$folder")"
-reaching_in="$({
-  saved_imports "$outside_imports" | grep -E '@import\("[^"]*continuation/[a-z_]+\.zig"\)' || true
-} | grep -v 'continuation/continuation\.zig")' || true)"
+zig_imports --untracked -- src ":(exclude)$folder" > "$zig_imports_dir/outside"
+reaching_in=""
+while read_import; do
+  if [[ "$import_target" =~ continuation/[a-z_]+\.zig$ && ! "$import_target" =~ continuation/continuation\.zig$ ]]; then
+    reaching_in+="$import_shown"$'\n'
+  fi
+done < "$zig_imports_dir/outside"
 if [[ -n "$reaching_in" ]]; then
-  printf 'Only %s/continuation.zig may be imported from outside the continuation module:\n%s\n' "$folder" "$reaching_in" >&2
+  printf 'Only %s/continuation.zig may be imported from outside the continuation module:\n%s' "$folder" "$reaching_in" >&2
   exit 1
 fi
 
 allowed='^(std|[a-z_]+\.zig)$'
 reaching_out=""
-inside_imports="$(zig_imports --untracked -- "$folder")"
-while IFS= read -r line; do
-  target="${line#*@import(\"}"
-  target="${target%\")}"
-  if [[ ! "$target" =~ $allowed ]]; then
-    reaching_out+="$line"$'\n'
+zig_imports --untracked -- "$folder" > "$zig_imports_dir/inside"
+while read_import; do
+  if [[ ! "$import_target" =~ $allowed ]]; then
+    reaching_out+="$import_shown"$'\n'
   fi
-done < <(saved_imports "$inside_imports")
+done < "$zig_imports_dir/inside"
 if [[ -n "$reaching_out" ]]; then
   printf 'The continuation module may import only std and its own files:\n%s' "$reaching_out" >&2
   exit 1
 fi
 
 acting=""
-while IFS= read -r file; do
+while IFS= read -r -d '' file; do
   found="$(awk '
     /^test "/ { exit }
     /^[[:space:]]*\/\// { next }
@@ -53,7 +54,7 @@ while IFS= read -r file; do
   if [[ -n "$found" ]]; then
     acting+="$found"$'\n'
   fi
-done < <(git ls-files --cached --others --exclude-standard -- "$folder/*.zig")
+done < <(git ls-files -z --cached --others --exclude-standard -- "$folder/*.zig")
 if [[ -n "$acting" ]]; then
   printf 'The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:\n%s' "$acting" >&2
   exit 1

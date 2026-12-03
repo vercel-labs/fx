@@ -4,8 +4,13 @@
 # scripts/zig_imports.py, which reads the source as Zig does: an @import
 # inside a comment or a string never counts, space or a line comment may sit
 # between @import and its bracket, and a path's escapes are decoded. Both
-# print each import on one line as path:line:@import("target"), where line is
-# the line of its @import.
+# print each import as the reader's four fields, each ended by a NUL byte,
+# which a check reads back with read_import, so no check splits text.
+
+# A folder for the lists of imports a check saves, removed when it exits. A
+# list holds NUL bytes, which a shell variable cannot.
+zig_imports_dir="$(mktemp -d)"
+trap 'rm -rf "$zig_imports_dir"' EXIT
 
 # Prints the imports in the given files. The reader takes each name only as a
 # path, never as an option or a command, and a file it cannot read stops it
@@ -18,9 +23,9 @@ zig_imports_in() {
 # pathspecs, such as --untracked -- src. It fails when git grep fails, other
 # than by finding no file, or when a file cannot be read. git grep exits 1,
 # as for no match, when it cannot read a file, so an error it prints counts
-# as a failure too. A caller saves the output in an assignment, such as
-# found="$(zig_imports -- src)", where set -e stops on that failure, and
-# reads it back with saved_imports.
+# as a failure too. A caller saves the output in a file in zig_imports_dir,
+# such as zig_imports -- src > "$zig_imports_dir/src", where set -e stops on
+# that failure, and reads it back with read_import.
 zig_imports() {
   local -a files=()
   local file list errors status=0
@@ -42,10 +47,14 @@ zig_imports() {
   fi
 }
 
-# Prints imports saved from zig_imports or zig_imports_in, one per line, and
-# nothing when there are none.
-saved_imports() {
-  if [[ -n "$1" ]]; then
-    printf '%s\n' "$1"
-  fi
+# Reads the next import that zig_imports or zig_imports_in printed, from
+# stdin, into four variables: import_file, the name of the file that imports;
+# import_line, the line of its @import; import_target, the decoded path; and
+# import_shown, the import as one line safe to print. Fails after the last.
+# shellcheck disable=SC2034
+read_import() {
+  IFS= read -r -d '' import_file &&
+    IFS= read -r -d '' import_line &&
+    IFS= read -r -d '' import_target &&
+    IFS= read -r -d '' import_shown
 }

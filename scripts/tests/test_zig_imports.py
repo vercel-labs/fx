@@ -27,6 +27,16 @@ def git(cwd: pathlib.Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
+def records(output: str) -> list[tuple[str, str, str, str]]:
+    """The reader's imports: (file, line, target, shown) for each, from its
+    four NUL-ended fields per import."""
+    fields = output.split("\0")
+    assert fields[-1] == "", f"output does not end with a NUL: {output!r}"
+    fields = fields[:-1]
+    assert len(fields) % 4 == 0, f"not four fields per import: {fields!r}"
+    return [tuple(fields[i : i + 4]) for i in range(0, len(fields), 4)]
+
+
 class ZigImportsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -57,7 +67,7 @@ class ZigImportsTests(unittest.TestCase):
         result = self.imports("--untracked", "--", "src", function="zig_imports")
         self.assertFalse((self.repo / "pwned_marker").exists(), result.stderr)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(f'{HOSTILE}:1:@import("std")\n', result.stdout)
+        self.assertEqual([(HOSTILE, "1", "std", f'{HOSTILE}:1:@import("std")')], records(result.stdout))
 
     def test_names_that_two_argument_open_reads_another_way(self) -> None:
         for name in ("src/-", "src/ <x.zig", "src/>x.zig", "src/x.zig ", "src/|echo hi"):
@@ -65,7 +75,7 @@ class ZigImportsTests(unittest.TestCase):
                 self.write(name, 'const a = @import("a.zig");\n')
                 result = self.imports(name)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertEqual(f'{name}:1:@import("a.zig")\n', result.stdout)
+                self.assertEqual([(name, "1", "a.zig", f'{name}:1:@import("a.zig")')], records(result.stdout))
 
     def test_a_file_it_cannot_read_fails(self) -> None:
         result = self.imports("src/missing.zig")
@@ -98,18 +108,18 @@ class ZigImportsTests(unittest.TestCase):
         self.write("src/empty.zig", "")
         result = self.imports("src/forms.zig", "src/empty.zig")
         self.assertEqual(0, result.returncode, result.stderr)
-        found = [line.split(":", 2)[1:] for line in result.stdout.splitlines()]
+        found = [(line, target) for _, line, target, _ in records(result.stdout)]
         self.assertEqual(
             [
-                ["1", '@import("a.zig")'],
-                ["2", '@import("b.zig")'],
-                ["3", '@import("c.zig")'],
-                ["5", '@import("d.zig")'],
-                ["7", '@import("e.zig")'],
-                ["10", '@import("f.zig")'],
-                ["14", '@import("h.zig")'],
-                ["14", '@import("i.zig")'],
-                ["15", '@import("j.zig")'],
+                ("1", "a.zig"),
+                ("2", "b.zig"),
+                ("3", "c.zig"),
+                ("5", "d.zig"),
+                ("7", "e.zig"),
+                ("10", "f.zig"),
+                ("14", "h.zig"),
+                ("14", "i.zig"),
+                ("15", "j.zig"),
             ],
             found,
         )
@@ -134,13 +144,32 @@ class ZigImportsTests(unittest.TestCase):
         )
         result = self.imports("src/hidden.zig")
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual('src/hidden.zig:6:@import("../ui/escaped.zig")' + "\n", result.stdout)
+        self.assertEqual(
+            [("src/hidden.zig", "6", "../ui/escaped.zig", 'src/hidden.zig:6:@import("../ui/escaped.zig")')],
+            records(result.stdout),
+        )
 
-    def test_a_decoded_quote_backslash_or_line_break_stays_on_its_line(self) -> None:
-        self.write("src/odd.zig", r'const a = @import("a\"b\\c\nd.zig");' + "\n")
+    def test_a_decoded_quote_backslash_or_line_break_is_whole_in_its_field_and_safe_where_shown(self) -> None:
+        self.write("src/odd.zig", r'const a = @import("a\"b\\c\nd\x07.zig");' + "\n")
         result = self.imports("src/odd.zig")
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(r'src/odd.zig:1:@import("a\x22b\x5cc\x0ad.zig")' + "\n", result.stdout)
+        [(file, line, target, shown)] = records(result.stdout)
+        self.assertEqual(("src/odd.zig", "1", 'a"b\\c\nd\x07.zig'), (file, line, target))
+        self.assertEqual(r'src/odd.zig:1:@import("a"b\c\x0ad\x07.zig")', shown)
+
+    def test_a_file_name_with_a_colon_a_line_break_or_import_text_is_whole_in_its_field(self) -> None:
+        name = 'src/x:1:@import("a\nb.zig'
+        self.write(name, 'const a = @import("a.zig");\n')
+        result = self.imports(name)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual([(name, "1", "a.zig", 'src/x:1:@import("a\\x0ab.zig:1:@import("a.zig")')], records(result.stdout))
+
+    def test_an_import_path_with_a_nul_byte_fails(self) -> None:
+        # No field could hold it whole, and no file has such a name.
+        self.write("src/nul.zig", r'const a = @import("a\x00b.zig");' + "\n")
+        result = self.imports("src/nul.zig")
+        self.assertEqual(2, result.returncode)
+        self.assertIn("zig-imports: src/nul.zig:1: an import path holds a NUL byte", result.stderr)
 
     def test_a_file_name_it_cannot_read_is_printed_safely(self) -> None:
         result = self.imports("src/a\x07\x1b[2J.zig")
@@ -200,7 +229,10 @@ class ZigImportsTests(unittest.TestCase):
         git(self.repo, "add", "-A")
         result = subprocess.run(["bash", "scripts/check-agents-boundary.sh"], cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn("src/core/agents/sub:x/a.zig imports src/helper.zig, which imports src/ui or main.zig", result.stderr)
+        self.assertIn(
+            'src/core/agents/sub:x/a.zig:1:@import("../../../helper.zig") leads to src/helper.zig:1:@import("ui/screen.zig")',
+            result.stderr,
+        )
 
     def test_the_agents_check_reads_a_target_that_holds_the_text_an_import_line_has(self) -> None:
         # The target holds ":1:@import(", which the line's own split is made
@@ -215,7 +247,10 @@ class ZigImportsTests(unittest.TestCase):
         git(self.repo, "add", "-A")
         result = subprocess.run(["bash", "scripts/check-agents-boundary.sh"], cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn("src/core/agents/a.zig imports src/helper.zig, which imports src/ui or main.zig", result.stderr)
+        self.assertIn(
+            'src/core/agents/a.zig:1:@import("../../x:1:@import(/../helper.zig") leads to src/helper.zig:1:@import("ui/screen.zig")',
+            result.stderr,
+        )
 
     def test_a_boundary_check_fails_when_git_grep_cannot_read_a_file(self) -> None:
         self.write("src/locked.zig", 'const a = @import("a.zig");\n')
@@ -246,6 +281,113 @@ class ZigImportsTests(unittest.TestCase):
         result = self.compactor_check({**os.environ, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}"})
         self.assertNotEqual(0, result.returncode, result.stdout)
         self.assertIn("cannot read", result.stderr)
+
+
+# Each module boundary check that reads the reader's fields: its folder and
+# the front door that code outside may import.
+BOUNDARY_CHECKS = {
+    "agents": ("src/core/agents", "agents.zig"),
+    "compactor": ("src/core/compactor", "compactor.zig"),
+    "continuation": ("src/core/continuation", "continuation.zig"),
+    "hooks": ("src/hooks", "hooks.zig"),
+    "indexer": ("src/core/indexer", "indexer.zig"),
+    "recovery": ("src/core/recovery", "recovery.zig"),
+}
+# The files whose listing the indexer check reads too.
+INDEXER_FEATURES = (
+    "src/core/workspace/file_index.zig",
+    "src/core/workspace/tool_files.zig",
+    "src/core/workspace/grep_search.zig",
+    "src/tools/filesystem/glob_files.zig",
+    "src/tools/filesystem/grep_files.zig",
+)
+
+
+class EveryBoundaryCheckReadsFieldsTests(unittest.TestCase):
+    """Every module boundary check reads the reader's fields and splits no
+    text, so a file name that holds a colon, a line break, or the text of an
+    import line, and a target that holds such text, never mislead it
+    (FXC-2862, the #3878 deep review)."""
+
+    def run_check(self, name: str, files: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        repo = pathlib.Path(temp.name)
+        git(repo, "init", "-q")
+        (repo / "scripts").mkdir()
+        for script in (HELPER, READER, ROOT / "scripts" / f"check-{name}-boundary.sh"):
+            shutil.copy(script, repo / "scripts" / script.name)
+        everything = {path: "" for path in INDEXER_FEATURES} if name == "indexer" else {}
+        if name in BOUNDARY_CHECKS:
+            folder, front_door = BOUNDARY_CHECKS[name]
+            everything[f"{folder}/{front_door}"] = ""
+            everything[f"{folder}/inner.zig"] = ""
+        everything.update(files)
+        for path, text in everything.items():
+            target = repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(text.encode())
+        git(repo, "add", "-A")
+        return subprocess.run(["bash", f"scripts/check-{name}-boundary.sh"], cwd=repo, capture_output=True, text=True)
+
+    @staticmethod
+    def inner(name: str) -> str:
+        """The inner file as a file one folder under src/ imports it."""
+        folder, _ = BOUNDARY_CHECKS[name]
+        return f"../{folder.removeprefix('src/')}/inner.zig"
+
+    def test_a_file_outside_whose_folder_name_holds_an_import_of_an_inner_file_is_no_crossing(self) -> None:
+        for name, (folder, _) in BOUNDARY_CHECKS.items():
+            with self.subTest(name):
+                last = folder.rsplit("/", 1)[1]
+                path = f'src/x:1:@import("{last}/inner.zig")/clean.zig'
+                result = self.run_check(name, {path: 'const std = @import("std");\n'})
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_file_inside_whose_name_holds_import_text_may_import_std(self) -> None:
+        for name, (folder, _) in BOUNDARY_CHECKS.items():
+            with self.subTest(name):
+                result = self.run_check(name, {f'{folder}/odd:1:@import("x/a.zig': 'const std = @import("std");\n'})
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_crossing_from_a_folder_whose_name_has_a_colon_or_import_text_is_found(self) -> None:
+        for name in BOUNDARY_CHECKS:
+            for source in ("src/sub:x/bad.zig", 'src/odd:1:@import("std")/bad.zig'):
+                with self.subTest(name, source=source):
+                    result = self.run_check(name, {source: f'const inner = @import("{self.inner(name)}");\n'})
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f'{source}:1:@import("{self.inner(name)}")', result.stderr)
+
+    def test_a_crossing_from_a_file_whose_name_has_a_line_break_is_found(self) -> None:
+        for name in BOUNDARY_CHECKS:
+            with self.subTest(name):
+                result = self.run_check(name, {"src/sub\nx/bad.zig": f'const inner = @import("{self.inner(name)}");\n'})
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'src/sub\\x0ax/bad.zig:1:@import("{self.inner(name)}")', result.stderr)
+
+    def test_the_mod_store_check_reads_each_target_whole(self) -> None:
+        store = {"src/core/mods/pins.zig": "", "src/core/mods/manifest.zig": ""}
+        result = self.run_check("mods-store", {**store, "src/core/mods/store.zig": 'const p = @import("pins.zig");\n'})
+        self.assertEqual(0, result.returncode, result.stderr)
+        held = r'const p = @import("std:1:@import(\"pins.zig");' + "\n"
+        result = self.run_check("mods-store", {**store, "src/core/mods/store.zig": held})
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn('src/core/mods/store.zig:1:@import("std:1:@import("pins.zig")', result.stderr)
+
+    def test_the_agents_one_step_check_finds_a_target_named_with_a_quote_or_a_backslash(self) -> None:
+        # The check looked the target up by the name the reader printed, in
+        # which a quote or a backslash was escaped, so it found no file and
+        # passed the crossing.
+        for target, literal in (('src/util"z".zig', r'../../util\"z\".zig'), ("src/util\\z.zig", r"../../util\\z.zig")):
+            with self.subTest(target):
+                files = {
+                    "src/core/agents/a.zig": f'const util = @import("{literal}");\n',
+                    target: 'const screen = @import("ui/screen.zig");\n',
+                    "src/ui/screen.zig": "",
+                }
+                result = self.run_check("agents", files)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'leads to {target}:1:@import("ui/screen.zig")', result.stderr)
 
 
 class ReaderTests(unittest.TestCase):
@@ -323,11 +465,11 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual([(1, "a.zig")], zig_imports.import_paths('@import\r\n\t ("a.zig" ,\r\n);\n'))
         self.assertEqual([(1, "a.zig")], zig_imports.import_paths('@import\r("a.zig"\r);\n'))
 
-    def test_a_control_character_in_a_path_is_listed_as_its_zig_escape(self) -> None:
-        self.assertEqual("a\\x07b", zig_imports.listed("a\x07b"))
-        self.assertEqual("a\\x7fb", zig_imports.listed("a\x7fb"))
-        self.assertEqual("a\\u{85}b", zig_imports.listed("a\u0085b"))
-        self.assertEqual("caf\u00e9.zig", zig_imports.listed("caf\u00e9.zig"))
+    def test_a_control_character_in_a_path_is_shown_as_an_escape(self) -> None:
+        self.assertEqual("a\\x07b", zig_imports.display("a\x07b"))
+        self.assertEqual("a\\x7fb", zig_imports.display("a\x7fb"))
+        self.assertEqual("a\\x85b", zig_imports.display("a\u0085b"))
+        self.assertEqual("caf\u00e9.zig", zig_imports.display("caf\u00e9.zig"))
 
     def test_a_gap_and_a_trailing_comma_still_close_an_import(self) -> None:
         text = 'const a = @import( // a\n    "a.zig" // b\n    ,\n    // c\n);\nconst b = @import("b.zig" , );\n'
