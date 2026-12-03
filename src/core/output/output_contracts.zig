@@ -1788,7 +1788,7 @@ pub const ModShowSnapshot = struct {
         try out.writer.print("{s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.name, 128)).bytes});
         try out.writer.print("  status       {s}\n", .{self.status});
         if (self.version) |v| try out.writer.print("  version      {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, v, 128)).bytes});
-        if (self.description.len > 0) try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
+        if (std.mem.trim(u8, self.description, &std.ascii.whitespace).len > 0) try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
         if (self.source) |s| try out.writer.print("  source       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, s, 1024)).bytes});
         if (self.ref) |r| try out.writer.print("  ref          {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, r, 256)).bytes});
         if (self.commit) |c| try out.writer.print("  commit       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, c, 64)).bytes});
@@ -1866,7 +1866,7 @@ pub const ModInstallPreviewSnapshot = struct {
         if (self.commit) |c| {
             try out.writer.print("  commit       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, c, 64)).bytes});
         }
-        if (self.description.len > 0) {
+        if (std.mem.trim(u8, self.description, &std.ascii.whitespace).len > 0) {
             try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
         }
         try writeModProvidersText(&out.writer, arena, self.providers);
@@ -6890,6 +6890,20 @@ test "ModListSnapshot, ModShowSnapshot, and ModInstallPreviewSnapshot render ter
     try std.testing.expect(std.mem.find(u8, bounded_preview, "and 2 more\n") != null);
     try std.testing.expect(std.mem.find(u8, bounded_preview, "helper  (fx ignores its permission_mode)\n") != null);
     try std.testing.expect(std.mem.find(u8, bounded_preview, "themes       1\n") != null);
+}
+
+test "a mod description of only spaces gets no description row in show or the install preview" {
+    const alloc = std.testing.allocator;
+    const preview = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .description = "   ", .source = "/tmp/glm" }).renderText(alloc);
+    defer alloc.free(preview);
+    try std.testing.expect(std.mem.find(u8, preview, "description") == null);
+    const show = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = "   ", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
+    defer alloc.free(show);
+    try std.testing.expect(std.mem.find(u8, show, "description") == null);
+    // A description with words keeps its row.
+    const worded = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = " Coding plan", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
+    defer alloc.free(worded);
+    try std.testing.expect(std.mem.find(u8, worded, "  description  Coding plan\n") != null);
 }
 
 test "ModAssetsView counts the entries past the listed ones in text and json" {

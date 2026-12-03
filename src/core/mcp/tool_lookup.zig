@@ -301,8 +301,11 @@ fn writeSafe(arena: Allocator, out: *Writer, text: []const u8, max_bytes: usize)
 /// Writes a tool's description line by line, each as `writeSafe` does, at
 /// most `max_help_description_bytes` in all.
 fn writeDescription(arena: Allocator, out: *Writer, text: []const u8) WriteError!void {
+    const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+    // A blank description writes nothing, as a missing one does.
+    if (trimmed.len == 0) return;
     var budget: usize = max_help_description_bytes;
-    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, text, &std.ascii.whitespace), '\n');
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
     while (lines.next()) |line| {
         const safe = try text_utils.encodeTerminalSafeInline(arena, line, budget);
         try out.writeAll(safe.bytes);
@@ -569,4 +572,20 @@ test "help pads an argument only for a description with words, so a blank one en
         \\  text?: string  The text
         \\
     , out.written());
+}
+
+test "help writes no line for a blank description, as for none" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schemas = [_][]const u8{
+        "{\"name\":\"read\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"   \\n\\u000b\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    for (schemas) |schema| {
+        var out: Writer.Allocating = .init(arena);
+        try writeHelp(arena, &out.writer, schema);
+        try testing.expectEqualStrings("read\n\nArguments: none; pass {} or nothing.\n", out.written());
+    }
 }
