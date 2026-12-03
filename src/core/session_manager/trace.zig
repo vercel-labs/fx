@@ -61,13 +61,13 @@ pub const Trace = struct {
 
     /// Opens an existing trace to continue it, as the driver does after a
     /// worker process was killed.
-    fn append(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
+    pub fn append(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
         const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
         return .{ .gpa = gpa, .io = io, .file = file, .offset = try file.length(io) };
     }
 
     /// Creates or replaces a trace at an explicit path.
-    fn createAt(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
+    pub fn createAt(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
         const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
         return .{ .gpa = gpa, .io = io, .file = file };
     }
@@ -107,7 +107,7 @@ pub const SessionLogTracer = struct {
     /// crashes, like the callers who were told.
     acked: u64 = 0,
 
-    const Status = enum { open, writing, down };
+    pub const Status = enum { open, writing, down };
 
     pub fn step(t: *SessionLogTracer, event: []const u8, durable: u64, status: Status) void {
         const disk = readDisk(t.trace.gpa, t.trace.io, t.dir, t.name) catch |err| {
@@ -235,13 +235,13 @@ pub const TurnTraces = struct {
     }
 
     /// The trace path for a session (caller frees).
-    fn pathFor(gpa: std.mem.Allocator, dir: []const u8, case: []const u8, id: []const u8) ![]u8 {
+    pub fn pathFor(gpa: std.mem.Allocator, dir: []const u8, case: []const u8, id: []const u8) ![]u8 {
         return gpa.print("{s}/TurnLifecycle--{s}-{s}.ndjson", .{ dir, case, id });
     }
 
     /// Continues a trace written by a process that was killed: restores
     /// the tracer's state from its last line, then records the crash.
-    fn adoptAfterKill(t: *TurnTraces, id: []const u8) !void {
+    pub fn adoptAfterKill(t: *TurnTraces, id: []const u8) !void {
         const path = try pathFor(t.gpa, t.dir, t.case, id);
         errdefer t.gpa.free(path);
         const bytes = Io.Dir.cwd().readFileAlloc(t.io, path, t.gpa, .limited(16 << 20)) catch |err| switch (err) {
