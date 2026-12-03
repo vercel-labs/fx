@@ -1059,11 +1059,11 @@ describe("fx ask presentation", () => {
 
   for (const scenario of [
     {
-      name: "a theme fx ask cannot load is named on stderr, and the reply shows in fx's own colors",
+      name: "a theme fx ask cannot load is named in a notice, and the reply shows in fx's own colors",
       theme: "nope",
-      stderr: "fx: theme: FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists\n",
+      notice: "theme: FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
     },
-    { name: "theme off draws fx ask in the terminal's own colors", theme: "off", stderr: "" },
+    { name: "theme off draws fx ask in the terminal's own colors", theme: "off", notice: "" },
   ]) {
     test.skipIf(!tmuxAvailable())(
       scenario.name,
@@ -1089,13 +1089,17 @@ describe("fx ask presentation", () => {
         await session.waitForText("__FX_EXIT_0__", TIMEOUT);
         const escaped = await session.captureFullScrollbackEscapes();
         expect(escaped).toContain("answer");
+        // Wrapping can break a line with no space to keep.
+        const flat = escaped.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, "");
         if (scenario.theme === "off") {
           expect(escaped).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+          expect(flat).not.toContain("theme:");
         } else {
           // fx's own keyword color, dark or light by the terminal.
           expect(escaped).toMatch(/\x1b\[38;5;(252|238)mconst\x1b\[39m/);
+          expect(flat.split(scenario.notice.replace(/\s+/g, "")).length - 1).toBe(1);
         }
-        expect(readFileSync(stderrPath, "utf8")).toBe(scenario.stderr);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
       },
       TIMEOUT,
     );

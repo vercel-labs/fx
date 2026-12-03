@@ -2100,6 +2100,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .ultrafast_mode = ctx.ultrafast_mode,
         }, options.output_mode == .terminal_no_color);
         ctx.presenter = &presenter.?;
+        if (presenter.?.themeNotice()) |text| {
+            try presenter.?.pushNotice(.{ .topic = "theme", .tone = .warning, .body = text });
+        }
     }
 
     var routed_credential: ?credentials.Credential = null;

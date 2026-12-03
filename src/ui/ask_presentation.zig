@@ -41,6 +41,9 @@ pub const Runtime = struct {
     /// for calls that started before the prompt have no row here; see `pushToolLifecycle`.
     restarted_below_prompt: bool = false,
     pending_error: ?anyerror = null,
+    /// Why the startup probe showed fx's own colors in place of the
+    /// configured theme, for the caller's first notice.
+    theme_notice: ThemeNotice = .{},
     /// Taken by every push, so only one thread writes the live area at a time.
     /// `beginOutsidePrompt` takes it too and keeps it until `endOutsidePrompt`,
     /// so pushes from other threads wait while a prompt owns the screen.
@@ -54,8 +57,9 @@ pub const Runtime = struct {
         const raw_layout = try ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0);
         const layout = zeroFooterLayout(raw_layout);
         var terminal = shell_runtime.TerminalState{};
-        const cursor = probeTerminal(&terminal, layout, no_color, .startup);
-        return initConfigured(
+        var theme_notice: ThemeNotice = .{};
+        const cursor = probeTerminal(&terminal, layout, no_color, .startup, &theme_notice);
+        var runtime = try initConfigured(
             alloc,
             header,
             no_color,
@@ -64,6 +68,14 @@ pub const Runtime = struct {
             cursor,
             shell_runtime.detectSyncUpdatesEnabled(alloc),
         );
+        runtime.theme_notice = theme_notice;
+        return runtime;
+    }
+
+    /// Why `fx ask` shows fx's own colors in place of the configured theme,
+    /// or null when the theme shows.
+    pub fn themeNotice(self: *const Runtime) ?[]const u8 {
+        return self.theme_notice.text();
     }
 
     /// For tests in other modules: a presentation on `stdout_file` with a fixed layout, with no terminal probe.
@@ -491,7 +503,7 @@ pub const Runtime = struct {
         // last drew with: a resize during the prompt is applied at the next draw.
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
-        const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt);
+        const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
         debug_trace.logf("ask", "presentation restarts below an outside prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
         self.restartBelow(layout, cursor) catch |err| self.rememberFailure(err);
     }
@@ -621,6 +633,7 @@ fn probeTerminal(
     layout: types.Layout,
     no_color: bool,
     probe: TerminalProbe,
+    theme_notice: ?*ThemeNotice,
 ) shell_runtime.CursorPosition {
     const fallback = shell_runtime.CursorPosition{ .row = layout.rows, .col = 1 };
     const sets_theme = probe == .startup;
@@ -648,7 +661,7 @@ fn probeTerminal(
             } else {
                 ui_render.initTheme(theme.light, theme.rgb);
             }
-            if (resolved) |*result| writeThemeFallback(name, result);
+            if (resolved) |*result| if (theme_notice) |out| out.write(name, result);
         } else {
             ui_render.initTheme(theme.light, theme.rgb);
         }
@@ -656,25 +669,28 @@ fn probeTerminal(
     return terminal.queryCursorPosition() catch fallback;
 }
 
-/// Tells the person on stderr why `fx ask` shows fx's own colors in place
-/// of the configured theme, as a session's first notice does.
-fn writeThemeFallback(name: []const u8, resolved: *const themes.Resolved) void {
-    const env_theme = io_mod.getenv("FX_THEME");
-    const origin: themes.Origin = if (env_theme != null and env_theme.?.len > 0) .env else .settings;
-    var buf: [512]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buf);
-    writer.writeAll("fx: theme: ") catch return;
-    const wrote = themes.writeFallbackNotice(&writer, origin, name, resolved, null) catch |err| {
-        // The notice only explains the colors; the reply still prints.
-        debug_trace.logf("theme", "ask_theme_notice_dropped err={s}", .{@errorName(err)});
-        return;
-    };
-    if (!wrote) return;
-    writer.writeAll("\n") catch return;
-    std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), writer.buffered()) catch |err| {
-        debug_trace.logf("theme", "ask_theme_notice_dropped err={s}", .{@errorName(err)});
-    };
-}
+/// The notice that says why `fx ask` shows fx's own colors in place of the
+/// configured theme, held by value so the probe needs no allocator.
+pub const ThemeNotice = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn write(self: *ThemeNotice, name: []const u8, resolved: *const themes.Resolved) void {
+        const env_theme = io_mod.getenv("FX_THEME");
+        const origin: themes.Origin = if (env_theme != null and env_theme.?.len > 0) .env else .settings;
+        var writer: std.Io.Writer = .fixed(&self.buf);
+        const wrote = themes.writeFallbackNotice(&writer, origin, name, resolved, null) catch |err| {
+            // The notice only explains the colors; the reply still prints.
+            debug_trace.logf("theme", "ask_theme_notice_dropped err={s}", .{@errorName(err)});
+            return;
+        };
+        self.len = if (wrote) writer.buffered().len else 0;
+    }
+
+    fn text(self: *const ThemeNotice) ?[]const u8 {
+        return if (self.len == 0) null else self.buf[0..self.len];
+    }
+};
 
 fn zeroFooterLayout(layout: types.Layout) types.Layout {
     return .{
