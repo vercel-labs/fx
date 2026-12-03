@@ -3,6 +3,7 @@
 //! `mcp.engine.Config`, or is held back with the reason, which fx shows.
 
 const std = @import("std");
+const command_lex = @import("../shell_command/command_lex.zig");
 const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
@@ -115,7 +116,7 @@ fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) 
     for (0..args.len + 1) |k| {
         const word = if (k == 0) command else args[k - 1];
         if (k > 0) try out.append(arena, ' ');
-        const plain = word.len > 0 and std.mem.findAny(u8, word, " \t\n'\"$`\\") == null;
+        const plain = word.len > 0 and std.mem.findAny(u8, word, command_lex.whitespace ++ "'\"$`\\") == null;
         if (plain) {
             try out.appendSlice(arena, word);
             continue;

@@ -14,7 +14,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type AddressInfo } from "node:net";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -2036,6 +2036,96 @@ test("Vercel CLI keeps an issuer authorization denial distinct from persistence 
   expect(result.stderr).not.toContain("Credential could not be saved");
   expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
   expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(0);
+}, TIMEOUT);
+
+/**
+ * A raw TCP listener for a test that must see the bytes fx writes. It counts
+ * each connection and keeps what it reads, so a request line that fx built
+ * from a CR, LF, space, or DEL shows up exactly as written.
+ */
+async function startRawTcpListener() {
+  let connections = 0;
+  let received = "";
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    connections += 1;
+    sockets.add(socket);
+    socket.on("data", (chunk) => {
+      received += chunk.toString("latin1");
+      socket.end("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    });
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address() as AddressInfo;
+  return {
+    port: address.port,
+    connections: () => connections,
+    received: () => received,
+    stop: () => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    },
+  };
+}
+
+test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or DEL and sends it no request", async () => {
+  const rows = [
+    { label: "CR LF", path: "/oauth/device\r\nX-Injected: 1" },
+    { label: "space", path: "/oauth/de vice" },
+    { label: "DEL", path: "/oauth/de\x7fvice" },
+  ];
+  const outcomes: Array<{ row: string; refused: boolean; requests: number; injectedHeader: boolean; discoveryRequests: number }> = [];
+  for (const row of rows) {
+    const testHome = mkdtempSync(join(tmpdir(), "fx-vercel-device-endpoint-"));
+    const listener = await startRawTcpListener();
+    let discoveryRequests = 0;
+    const discovery = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname !== "/.well-known/openid-configuration") return new Response("not found", { status: 404 });
+        discoveryRequests += 1;
+        return Response.json({
+          issuer: url.origin,
+          device_authorization_endpoint: `http://127.0.0.1:${listener.port}${row.path}`,
+          token_endpoint: `http://127.0.0.1:${listener.port}/oauth/token`,
+        });
+      },
+    });
+    try {
+      const result = await runFx(["login", "vercel"], {
+        env: {
+          HOME: testHome,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${discovery.port}`,
+        },
+        timeoutMs: TIMEOUT,
+      });
+      outcomes.push({
+        row: row.label,
+        refused: result.code !== 0 && !result.timedOut,
+        requests: listener.connections(),
+        injectedHeader: listener.received().includes("X-Injected"),
+        discoveryRequests,
+      });
+    } finally {
+      discovery.stop(true);
+      listener.stop();
+      rmSync(testHome, { recursive: true, force: true });
+    }
+  }
+  expect(outcomes).toEqual(rows.map((row) => ({ row: row.label, refused: true, requests: 0, injectedHeader: false, discoveryRequests: 1 })));
 }, TIMEOUT);
 
 test("Vercel CLI reports a post-authorization save failure without claiming authorization was denied", async () => {
@@ -4224,7 +4314,7 @@ for (const [provider, previousProvider] of [
           }
           await session.sendText("/model");
           const catalog = await session.waitForPane(
-            (pane) => pane.includes("Models") && pane.includes(model) && pane.includes(otherModel),
+            (pane) => /^models\s/m.test(pane) && pane.includes(model) && pane.includes(otherModel),
             10_000,
           );
           if (provider !== "gateway") expect(catalog).not.toContain(FAKE_GATEWAY_MODEL);
@@ -4417,7 +4507,7 @@ tmuxTest(
     await session.sendText("/model");
     const codexCatalog = await session.waitForPane(
       (pane) =>
-        pane.includes("Models") &&
+        /^models\s/m.test(pane) &&
         pane.includes("gpt-5.6-sol") &&
         pane.includes("gpt-5.4-mini") &&
         !pane
@@ -4426,7 +4516,7 @@ tmuxTest(
           .some((line) => line.includes("openai/gpt-5.6-sol")),
       TIMEOUT,
     );
-    expect(codexCatalog).toContain("[All]");
+    expect(codexCatalog).toContain("< All >");
     for (const vendor of ["Anthropic", "OpenAI", "xAI", "Z.AI", "Others"]) {
       expect(codexCatalog).not.toContain(vendor);
     }
@@ -4672,7 +4762,7 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     await session.sendKeys("C-p");
-    await session.waitForPane((pane) => !pane.includes("keep my draft") && pane.includes("Models"), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^models\s/m.test(pane), TIMEOUT);
     await session.sendLiteral("gpt");
     await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ gpt"), TIMEOUT);
     releaseRefresh();
@@ -5110,6 +5200,69 @@ tmuxTest(
     expect(scrollback).not.toContain("beta was cancelled");
     expect(scrollback).not.toContain("alpha was cancelled");
     expect(readFileSync(tracePath, "utf8")).not.toContain("choice=cancel");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "closing a subagent from the agent list while a hook checks its card pick ends the check and lends the next card",
+  async () => {
+    const { card, workspace } = await startRefusedCards(
+      (ws) => ({
+        PreModelSwitch: [{ hooks: [{ type: "command", id: "model-holder", command: `echo $$ > '${join(ws, "hook.pid")}'; exec sleep 30` }] }],
+      }),
+      ["model-holder"],
+      ["alpha", "beta"],
+    );
+    await pickModelFromCard(card);
+    const pidFile = join(workspace, "hook.pid");
+    const started = Date.now() + TIMEOUT;
+    while (!existsSync(pidFile) || readFileSync(pidFile, "utf8").trim() === "") {
+      if (Date.now() > started) throw new Error("the PreModelSwitch hook never started");
+      await Bun.sleep(25);
+    }
+    const hookPid = Number(readFileSync(pidFile, "utf8").trim());
+    const alive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    expect(alive(hookPid)).toBe(true);
+    // Beta's card waits beside the held pick, so the composer has the keys.
+    await session!.waitForText("keep my draft", TIMEOUT);
+    expect(await session!.capturePane()).not.toContain(cardOf("beta"));
+
+    // Close alpha in the agent list. The list puts a subagent that waits for
+    // the person first, so beta's row comes before alpha's: Down opens the
+    // list on main's row, two more select alpha, and Delete twice closes it.
+    await session!.sendKeys("C-u");
+    await session!.waitForPane((pane) => !pane.includes("keep my draft"), TIMEOUT);
+    await session!.sendKeys("Down");
+    const rowAt = (pane: string, name: string): number => pane.split("\n").findIndex((line) => new RegExp(`[├└] ${name} `).test(line));
+    await session!.waitForPane((pane) => pane.includes("esc back") && rowAt(pane, "beta") >= 0 && rowAt(pane, "beta") < rowAt(pane, "alpha"), TIMEOUT);
+    await session!.sendKeys("Down");
+    await session!.sendKeys("Down");
+    await session!.waitForText("enter switch     delete close     esc back", TIMEOUT);
+    await session!.sendKeys("DC");
+    await session!.waitForText("press delete again to close this subagent", TIMEOUT);
+    await session!.sendKeys("DC");
+    await session!.waitForPane((pane) => rowAt(pane, "alpha") < 0 && rowAt(pane, "beta") >= 0, TIMEOUT);
+
+    // The close ends alpha's check: its hook stops, and the drop names the close.
+    await session!.waitForText("The model change was dropped: its agent closed while its hooks ran.", TIMEOUT);
+    const stopBy = Date.now() + 5_000;
+    while (alive(hookPid) && Date.now() < stopBy) await Bun.sleep(25);
+    expect(alive(hookPid)).toBe(false);
+    await session!.sendKeys("Escape");
+    // Nothing holds the view now, so beta's card is lent, and beta still waits.
+    await session!.waitForText(cardOf("beta"), TIMEOUT);
+    const scrollback = await session!.captureFullScrollback();
+    expect(scrollback).not.toContain("beta was cancelled");
+    expect(scrollback).not.toContain("the session changed while its hooks ran");
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
   },
   60_000,
@@ -7377,6 +7530,49 @@ test("Codex logout revokes the saved login at OpenAI", async () => {
   }
 });
 
+test("fx logout codex refuses a loopback revocation override with a CR LF, space, or DEL and sends it no request", async () => {
+  const rows = [
+    { label: "CR LF", path: "/oauth/revoke\r\nX-Injected: 1" },
+    { label: "space", path: "/oauth/re voke" },
+    { label: "DEL", path: "/oauth/re\x7fvoke" },
+  ];
+  const outcomes: Array<{
+    row: string;
+    timedOut: boolean;
+    revocationNotConfirmed: boolean;
+    requests: number;
+    injectedHeader: boolean;
+  }> = [];
+  for (const row of rows) {
+    const testHome = mkdtempSync(join(tmpdir(), "fx-codex-logout-revoke-endpoint-"));
+    const listener = await startRawTcpListener();
+    try {
+      writeSeededChatGptLogin(testHome);
+      const result = await runFx(["logout", "codex"], {
+        env: codexLogoutEnv(testHome, `http://127.0.0.1:${listener.port}${row.path}`),
+        timeoutMs: TIMEOUT,
+      });
+      outcomes.push({
+        row: row.label,
+        timedOut: result.timedOut,
+        revocationNotConfirmed: result.stderr.includes(CODEX_REVOCATION_WARNING),
+        requests: listener.connections(),
+        injectedHeader: listener.received().includes("X-Injected"),
+      });
+    } finally {
+      listener.stop();
+      rmSync(testHome, { recursive: true, force: true });
+    }
+  }
+  expect(outcomes).toEqual(rows.map((row) => ({
+    row: row.label,
+    timedOut: false,
+    revocationNotConfirmed: true,
+    requests: 0,
+    injectedHeader: false,
+  })));
+}, TIMEOUT);
+
 test("Codex logout keeps a sign-out OpenAI refuses and finishes it at the next logout", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-logout-retry-"));
   const refusing = startFakeChatGptOAuth({ revokeStatus: 503 });
@@ -7847,10 +8043,10 @@ tmuxTest(
       await waitForNewScrollbackText(session, "Switched to Grok subscription with grok-4.20.", grokSwitches);
       await session.sendText("/model");
       const grokCatalog = await session.waitForPane(
-        (pane) => pane.includes("Models") && pane.includes("grok-4.20"),
+        (pane) => /^models\s/m.test(pane) && pane.includes("grok-4.20"),
         TIMEOUT,
       );
-      expect(grokCatalog).toContain("[All]");
+      expect(grokCatalog).toContain("< All >");
       for (const vendor of ["Anthropic", "OpenAI", "xAI", "Z.AI", "Others"]) {
         expect(grokCatalog).not.toContain(vendor);
       }
@@ -10579,7 +10775,7 @@ tmuxTest(
 
     await session.sendKeys("Escape");
     await session.waitForPane(
-      (pane) => !pane.includes("Models ") && !pane.includes("esc close"),
+      (pane) => !/^models\s/m.test(pane) && !pane.includes("esc close"),
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
@@ -10903,6 +11099,68 @@ tmuxTest(
 );
 
 tmuxTest(
+  "keys in /login while its team list loads act on no row and fx keeps running",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-provider-team-list-keys-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      teamsDelayMs: 15_000,
+      teams: [{ id: "team_123", slug: "example-internal-team", name: "Example Internal Team" }],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane(
+      (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForPane(
+      (pane) => pane.includes("oauth") && pane.includes("api-key"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForText("loading teams...", TIMEOUT);
+
+    // Back in the provider column while the teams still load, the status line
+    // is not a row: Space and the arrows open nothing, even with its text typed
+    // by hand, and Tab writes nothing. fx reads keys in order, so a marker
+    // typed after them shows only once they were all handled.
+    const crashed = () => readFileSync(stderrPath, "utf8").includes("panic");
+    await session.sendKeys("Left");
+    await session.sendLiteral("loading teams...");
+    await session.waitForText("login loading teams...", TIMEOUT);
+    await session.sendKeys("Space");
+    await session.sendKeys("Down");
+    await session.sendKeys("Up");
+    await session.sendLiteral("Z");
+    await session.waitForPane((pane) => pane.includes("login loading teams... Z") || crashed(), TIMEOUT);
+    expect(readFileSync(stderrPath, "utf8")).not.toContain("panic");
+
+    // Remove the typed text but keep the picker open on the loading teams.
+    for (let i = 0; i < "loading teams... Z".length; i += 1) await session.sendKeys("BSpace");
+    await session.waitForPane(
+      (pane) => !pane.includes("login loading teams") && pane.includes("loading teams..."),
+      TIMEOUT,
+    );
+    await session.sendKeys("Tab");
+    await session.sendLiteral("Z");
+    await session.waitForPane((pane) => /\/login (loading teams\.\.\.)?Z/.test(pane), TIMEOUT);
+    expect(await session.capturePane()).toContain("/login Z");
+
+    await session.sendKeys("Escape");
+    await session.sendKeys("C-u");
+    await session.waitForComposer(TIMEOUT);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "/credits with a login that needs a new sign-in says so",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-credits-renewal-rejected-"));
@@ -11110,10 +11368,10 @@ for (const scenario of [
 
       await session.sendText("/model");
       const pane = await session.waitForPane(
-        (text) => text.includes("No models available.") && text.includes(scenario.status),
+        (text) => text.includes("no models.") && text.includes(scenario.status),
         TIMEOUT,
       );
-      expect(pane).toContain("No models available.");
+      expect(pane).toContain("no models.");
       expect(pane).toContain(scenario.status);
 
       expect(gateway.modelRequests).toHaveLength(scenario.authenticated ? 2 : 1);
@@ -12024,7 +12282,7 @@ tmuxTest(
     await session.waitForPane(
       (pane) =>
         pane.includes("Gemini API key saved.") &&
-        pane.includes("Switched to Google with gemini-4-hydrogen."),
+        pane.includes("Switched to Google with gemini-4-neon."),
       TIMEOUT,
     );
 
@@ -12053,6 +12311,9 @@ tmuxTest(
       TIMEOUT,
     );
     expect(modelPicker).toContain("Google catalog: authenticated with Gemini API key.");
+    // Neon leads, then Carbon and Hydrogen, whatever order Google lists them in.
+    const order = ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini 3.5 Flash-Lite"].map((name) => modelPicker.indexOf(name));
+    expect(order).toEqual([...order].sort((a, b) => a - b));
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("esc close"), TIMEOUT);
 

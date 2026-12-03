@@ -14,6 +14,8 @@ const permission_auto_classifier = @import("../../core/permissions/auto_classifi
 const types = @import("../../core/shared/types.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const testing_listener = @import("../../core/shared/testing_listener.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const secret = @import("../../core/auth/secret.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const net_proxy = @import("../../core/shared/net_proxy.zig");
 const gateway_client = @import("../../gateway/client.zig");
@@ -357,8 +359,8 @@ fn sendReview(
     if (cancel_flag.load(.seq_cst)) return .cancelled;
     if (config.api_key.len == 0 or config.endpoint.len == 0) return .{ .failed = .{ .kind = .sign_in, .error_name = "missing_reviewer_credential" } };
 
-    const auth_header = alloc.print("Bearer {s}", .{config.api_key}) catch |err| return err;
-    defer alloc.free(auth_header);
+    const auth_header = secret.allocPrint(alloc, "Bearer {s}", .{config.api_key}) catch |err| return err;
+    defer secret.zeroAndFree(alloc, auth_header);
 
     var extra_buf: [3]std.http.Header = undefined;
     var extra_len: usize = 0;
@@ -373,7 +375,9 @@ fn sendReview(
         }
     }
 
-    var client = net_proxy.newClient(alloc);
+    // The client's connection holds the Authorization head, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var client = net_proxy.newClient(wiping.allocator());
     defer client.deinit();
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -565,6 +569,23 @@ test "a request that fails on a proxy's 407 is not sent again; network failures 
     // while its own paths spell it `Cancelled`. Both are a cancel.
     try std.testing.expect(fetchErrorOutcome(error.Canceled, false) == .cancelled);
     try std.testing.expect(fetchErrorOutcome(error.Cancelled, false) == .cancelled);
+}
+
+test "the permission reviewer's request wipes its Authorization copy and its client's blocks" {
+    var server = try FakeJevServer.init(.ok);
+    defer server.deinit();
+    try server.start();
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var cancel = std.atomic.Value(bool).init(false);
+    var config = Config{ .api_key = "SECRET_MARK", .endpoint = server.url };
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+    const outcome = try sendReview(@ptrCast(&config), scan.allocator(), "jev-latest", "{}", deadline, &cancel);
+    var completed = switch (outcome) {
+        .completion => |owned| owned,
+        else => return error.TestUnexpectedResult,
+    };
+    completed.deinit(scan.allocator());
+    try scan.expectWiped();
 }
 
 test "the fake jev server stops when no client connects" {

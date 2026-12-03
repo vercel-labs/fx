@@ -185,6 +185,12 @@ class PgsoPipelineTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
                 validate_temporal_link_map(invalid, obj, ("_alpha",))
         self.assertEqual("26.0", macos._parse_minos("      minos 26.0\n"))
+        # minos and its version fill one whole line, so a path or a longer
+        # value that holds them does not count.
+        self.assertEqual("15.0", macos._parse_minos("  name /tmp/minos 1.2/libfoo.dylib (offset 24)\n      minos 15.0\n"))
+        for invalid in ("      minos 13.0_bad\n", "      minos 13.0 x\n", "  name /tmp/minos 1.2/lib.dylib\n"):
+            with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
+                macos._parse_minos(invalid)
         with self.assertRaises(PgsoError):
             macos._parse_minos("      minos\n 26.0\n")
 
@@ -1927,6 +1933,20 @@ else:
 
         with self.assertRaisesRegex(PgsoError, "profile section alignment"):
             validate_profile_section_alignment(good.replace("2^14", "2^3", 1))
+        # otool -l indents each field under its "Section" line.
+        validate_profile_section_alignment("\n".join(
+            f"Section\n  sectname {name}\n   segname __DATA\n     align 2^14 (16384)\n    reloff 0"
+            for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_bits")
+        ))
+        # A field and its value stay on one line, and a name matches whole.
+        for invalid in (
+            good.replace("sectname __llvm_prf_cnts", "sectname\n__llvm_prf_cnts"),
+            good.replace("align 2^14 (16384)", "align\n2^14 (16384)", 1),
+            good.replace("align 2^14 (16384)", "align 2^14\n(16384)", 1),
+            good.replace("sectname __llvm_prf_cnts", "sectname __llvm_prf_cnts_x"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "profile section alignment"):
+                validate_profile_section_alignment(invalid)
 
     def good_candidate_metadata(self) -> CandidateMetadata:
         return CandidateMetadata(
@@ -2040,6 +2060,67 @@ else:
                 expected_contract=self.good_link_contract(),
             )
 
+    def test_architecture_is_read_from_the_mach_header_row(self) -> None:
+        def header(path: str, cputype: str) -> str:
+            return (
+                f"{path}:\nMach header\n"
+                "      magic  cputype cpusubtype  caps    filetype ncmds sizeofcmds      flags\n"
+                f"MH_MAGIC_64   {cputype}        ALL  0x00     EXECUTE    15        728   NOUNDEFS DYLDLINK TWOLEVEL PIE\n"
+            )
+        self.assertEqual("arm64", macos._parse_architecture(header("/tmp/fx", "ARM64")))
+        # The binary's own path on the first line does not count.
+        self.assertEqual("x86_64", macos._parse_architecture(header("/tmp/macos-arm64/candidate", "X86_64")))
+        for invalid in (
+            header("/tmp/fx", "ARM64_32"),
+            # The candidate is 64-bit, so a 32-bit header row does not count.
+            header("/tmp/fx", "ARM64").replace("MH_MAGIC_64", "MH_MAGIC   "),
+            "/tmp/arm64/fx:\nMach header\n",
+            # A universal binary has a header row for each architecture.
+            header("/tmp/fx (architecture x86_64)", "X86_64") + header("/tmp/fx (architecture arm64)", "ARM64"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "architecture"):
+                macos._parse_architecture(invalid)
+
+    def test_a_profile_section_is_found_by_its_sectname_line(self) -> None:
+        metadata = self.good_candidate_metadata()
+        # A path that holds __llvm_prf_ is not a section.
+        validate_candidate_metadata(
+            dataclasses.replace(metadata, load_commands=metadata.load_commands + "Load command 3\ncmd LC_RPATH\npath /tmp/__llvm_prf_x (offset 12)\n"),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
+        for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_names", "__llvm_prf_bits"):
+            section = f"Load command 3\ncmd LC_SEGMENT_64\nsegname __DATA\nSection\n  sectname {name}\n   segname __DATA\n"
+            with self.subTest(name=name), self.assertRaisesRegex(PgsoError, "retains an LLVM profile section"):
+                validate_candidate_metadata(
+                    dataclasses.replace(metadata, load_commands=metadata.load_commands + section),
+                    expected_minos="13.0", expected_contract=self.good_link_contract(),
+                )
+
+    def test_a_profile_runtime_is_found_by_its_dependency_row(self) -> None:
+        metadata = self.good_candidate_metadata()
+        # The binary's own path on the first line is no dependency.
+        rows = metadata.dependencies.split("\n", 1)[1]
+        validate_candidate_metadata(
+            dataclasses.replace(metadata, dependencies="/tmp/libclang_rt.profile_dir/fx:\n" + rows),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
+        with self.assertRaisesRegex(PgsoError, "profile runtime dependency"):
+            validate_candidate_metadata(
+                dataclasses.replace(
+                    metadata,
+                    dependencies=metadata.dependencies + "\n\t/usr/local/lib/libclang_rt.profile_osx.dylib (compatibility version 1.0.0, current version 1.0.0)",
+                ),
+                expected_minos="13.0", expected_contract=self.good_link_contract(),
+            )
+        # Only a library's file name counts, not a folder above it.
+        validate_candidate_metadata(
+            dataclasses.replace(
+                metadata,
+                dependencies=metadata.dependencies + "\n\t/opt/libclang_rt.profile_dir/libfoo.dylib (compatibility version 1.0.0, current version 1.0.0)",
+            ),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
+
     def test_candidate_metadata_rejects_wrong_architecture_or_minos(self) -> None:
         cases = (
             ("architecture", "x86_64", "architecture"),
@@ -2061,7 +2142,7 @@ else:
         cases = (
             (
                 "dependencies",
-                "/tmp/libclang_rt.profile_osx.dylib",
+                "fx:\n\t@rpath/libclang_rt.profile_osx.dylib (compatibility version 1.0.0, current version 1.0.0)\n",
                 "profile runtime dependency",
             ),
             (

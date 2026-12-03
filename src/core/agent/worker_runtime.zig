@@ -662,6 +662,35 @@ pub const ContinueSelection = struct {
     }
 };
 
+/// Whether an upgrade's restart waits for the turns to stop (Ctrl+G): one
+/// fact for the whole app, which every agent's worker reads
+/// (`WorkerRuntime.restart_phase`). A worker that comes to exist while the
+/// restart waits, such as a subagent the app lists after the ask or an
+/// instance launched then, reads the ask too, so no turn starts unasked
+/// (`tests/tla/recovery/RestartWait.tla` EveryWorkerAsked). The main loop
+/// asks and takes the ask back, and then wakes each worker it lists, so a
+/// held turn or a waiting queue reads it again.
+pub const RestartPhase = struct {
+    asked: std.atomic.Value(bool) = .init(false),
+
+    pub fn waits(self: *const RestartPhase) bool {
+        return self.asked.load(.seq_cst);
+    }
+
+    /// Asks the turns to stop. Each worker that exists then is told next
+    /// (`WorkerRuntime.noteRestartAsked`), after the ask, so a worker that
+    /// reads the phase between the two refuses already.
+    pub fn ask(self: *RestartPhase) void {
+        self.asked.store(true, .seq_cst);
+    }
+
+    /// Takes the ask back, as the restart was cancelled. False when the
+    /// phase did not ask, so there is nothing to tell the workers.
+    pub fn takeBack(self: *RestartPhase) bool {
+        return self.asked.swap(false, .seq_cst);
+    }
+};
+
 pub const WorkerRuntime = struct {
     worker_mutex: std.Io.Mutex = .init,
     worker_cond: std.Io.Condition = .init,
@@ -787,17 +816,19 @@ pub const WorkerRuntime = struct {
     /// work until a fresh-session scrollback handoff succeeds or is cancelled.
     session_transition_held: bool = false,
     accepted_input_hooks: ?AcceptedInputHooks = null,
-    /// Set on the main loop when an upgrade's restart waits for this agent
-    /// (Ctrl+G). The running turn reads it at each step boundary and stops
-    /// there (`Config.yield_flag`), and no other work starts while it is set:
-    /// fx exits once every turn has stopped, unless a second Ctrl+G cancels
-    /// the restart and clears it (`cancelYield`).
-    yield_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// The app's restart phase, the one stop request every agent's worker
+    /// reads (`RestartPhase`). The running turn reads it at each step
+    /// boundary and stops there (`Config.yield_flag`), the worker reads it
+    /// under its lock before it admits another agent's message, and no other
+    /// work starts while it asks. The app sets it when the agent comes to
+    /// exist. Null in a host that never restarts for an upgrade, such as
+    /// fx ask, ACP, and libfx.
+    restart_phase: ?*RestartPhase = null,
     /// The main loop let a turn held for the restart return. Guarded by `worker_mutex`.
     yield_released: bool = false,
     /// The running turn holds at its step boundary for the restart. Guarded by `worker_mutex`.
     yield_held: bool = false,
-    /// `requestYield` set `mail_nudged` and no wait took it yet. Guarded by `worker_mutex`.
+    /// `noteRestartAsked` set `mail_nudged` and no wait took it yet. Guarded by `worker_mutex`.
     yield_nudged: bool = false,
     next_permission_request_id: u64 = 1,
     pending_permission_response: ?permission_request.OwnedPermissionResponse = null,
@@ -1497,7 +1528,7 @@ pub const WorkerRuntime = struct {
     pub const PostWake = enum {
         posted,
         nudged,
-        /// The nudge came from `requestYield`: an upgrade's restart ended the
+        /// The nudge came from `noteRestartAsked`: an upgrade's restart ended the
         /// wait. Read under `worker_mutex` with the nudge, since a prompt
         /// or a second Ctrl+G can cancel the restart right after.
         nudged_for_restart,
@@ -1868,6 +1899,7 @@ pub const WorkerRuntime = struct {
         }
         queued.agent_settings = self.agent_turn_settings;
         var interrupt_after_admission = false;
+        var yields_running_tool = false;
         const explicitly_cancelled = self.worker_cancel_requested.load(.seq_cst) and
             self.steering_cancel_turn_id != self.active_turn_id;
         const older_waits = self.olderMailWaitsLocked();
@@ -1876,7 +1908,7 @@ pub const WorkerRuntime = struct {
         {
             queued.delivery = .{ .active_turn = self.active_turn_id };
             interrupt_after_admission = !self.hasSteeringWaitBoundaryLocked();
-            if (!interrupt_after_admission) self.requestToolYieldForLocked(queued);
+            yields_running_tool = !interrupt_after_admission;
         } else if (steer_if_active and older_waits and sameTurnSteeringEligible(queued)) {
             queued.delivery = .continuation;
             debug_trace.eventf("worker", "steering_behind_waiting", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} queue_depth={d}", .{ queued.turn_id, self.queuedWorkCountLocked() });
@@ -1887,6 +1919,10 @@ pub const WorkerRuntime = struct {
             withdrawUnadmittedInput(accepted_hooks, queued.input_id);
             return err;
         };
+        // Only a prompt the worker took asks its running tool to yield, so a
+        // refused one, such as a message the restart turns away, leaves the
+        // tool as it was.
+        if (yields_running_tool) self.requestToolYieldForLocked(queued);
         if (steer_if_active and self.worker_processing) {
             debug_trace.eventf("worker", "steering_admission", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} targeted={} plain={} tool_boundary={} compaction_active={} interrupt_model={}", .{ queued.turn_id, queued.delivery.activeTurnId() == self.active_turn_id, sameTurnSteeringEligible(queued), self.hasActiveToolBoundaryLocked(), self.compactionInFlightLocked(), interrupt_after_admission });
         }
@@ -1954,11 +1990,14 @@ pub const WorkerRuntime = struct {
         // An agent that stops its turn for fx's restart takes no message from
         // another agent: nothing saves one across the restart, and fx would
         // exit without it, so its sender hears now. Every admission passes
-        // here under this lock, and Ctrl+G asks under it too, so each message
-        // is either in the queue Ctrl+G reads after it asks, or refused
-        // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit). A report
-        // stays owed in its child's log, so it still queues.
-        if (self.yield_requested.load(.seq_cst) and fromAnotherAgent(queued_value)) {
+        // here under this lock and reads the app's one restart phase, which
+        // Ctrl+G asks before it reads the queues under their locks, so each
+        // message is either in a queue Ctrl+G reads after it asks, or
+        // refused, in a worker that came to exist after the ask too
+        // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit,
+        // EveryWorkerAsked). A report stays owed in its child's log, so it
+        // still queues.
+        if (self.stopsForRestart() and fromAnotherAgent(queued_value)) {
             debug_trace.eventf("worker", "message_refused", .{ .turn_id = self.active_turn_id }, "reason=upgrade_restart author={s} mail={s}", .{ @tagName(queued_value.author), @tagName(queued_value.mail) });
             return error.ReceiverRestarting;
         }
@@ -2084,10 +2123,11 @@ pub const WorkerRuntime = struct {
         }
     }
 
-    /// Whether the user typed `prompt` on this agent's screen. Main's
-    /// messages to a subagent are queued as the user's too, but carry the
-    /// work id of main's request; another agent's report or steering has its
-    /// own author.
+    /// Whether the user typed `prompt` on this agent's screen. Another
+    /// agent's message, report, or steering has its own author. A turn an
+    /// older fx saved for main's message has the user as its author, but it
+    /// carries the work id of main's request, so its continuation does not
+    /// count.
     fn typedByUser(prompt: QueuedPrompt) bool {
         return prompt.author == .user and prompt.work_id == null;
     }
@@ -2435,14 +2475,17 @@ pub const WorkerRuntime = struct {
     /// What a worker's turn does now, for the restart's wait.
     const TurnActivity = enum { idle, running, held_for_restart };
 
-    /// Asks the running turn to stop at its next step boundary and holds
-    /// every queued work, for an upgrade's restart. The turn then holds there
-    /// (`holdForRestart`) until the main loop lets it return (`releaseYield`)
-    /// or the restart is cancelled (`cancelYield`).
-    pub fn requestYield(self: *WorkerRuntime) void {
+    /// The app's restart phase now asks the turns to stop for an upgrade's
+    /// restart (`RestartPhase`): the running turn stops at its next step
+    /// boundary and holds there (`holdForRestart`) until the main loop lets
+    /// it return (`releaseYield`) or the restart is cancelled
+    /// (`noteRestartCancelled`), and queued work waits. This wakes the worker,
+    /// so a turn blocked in the subagent `wait` tool returns and reaches its
+    /// boundary. A worker that comes to exist after the ask reads it from the
+    /// phase, and has no wait to end.
+    pub fn noteRestartAsked(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        self.yield_requested.store(true, .seq_cst);
         self.yield_released = false;
         // A turn blocked in the subagent `wait` tool returns, so it reaches
         // its step boundary without waiting for the subagent's report.
@@ -2454,32 +2497,40 @@ pub const WorkerRuntime = struct {
         debug_trace.logf("worker", "event=yield_requested processing={} queued={d}", .{ self.worker_processing, self.queuedWorkCountLocked() });
     }
 
-    /// Whether this agent's turn is asked to stop for an upgrade's restart
-    /// (`requestYield`). A wasm host never restarts itself, so its turns
-    /// never are.
+    /// Whether this agent's turn is asked to stop for an upgrade's restart:
+    /// what the app's restart phase says. A wasm host never restarts itself,
+    /// so its turns never are.
     pub fn stopsForRestart(self: *const WorkerRuntime) bool {
         if (comptime host_target.is_wasm) return false;
-        return self.yield_requested.load(.seq_cst);
+        const phase = self.restart_phase orelse return false;
+        return phase.waits();
+    }
+
+    /// The stop request the running turn reads at each step boundary
+    /// (`Config.yield_flag`): the app's restart phase, or null where the
+    /// host never restarts for an upgrade.
+    pub fn restartFlag(self: *const WorkerRuntime) ?*const std.atomic.Value(bool) {
+        const phase = self.restart_phase orelse return null;
+        return &phase.asked;
     }
 
     /// Lets a turn held for the restart return, so fx can exit for it.
     pub fn releaseYield(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.yield_requested.load(.seq_cst)) return;
+        if (!self.stopsForRestart()) return;
         self.yield_released = true;
         self.worker_cond.broadcast(io_mod.getIo());
         debug_trace.logf("worker", "event=yield_released held={}", .{self.yield_held});
     }
 
-    /// Takes back `requestYield` when the restart is cancelled: a held turn
-    /// goes on, queued work flows again, and a nudge the request made that no
-    /// wait took is dropped, so it cannot end a later `wait`.
-    pub fn cancelYield(self: *WorkerRuntime) void {
+    /// The app's restart phase took its ask back, as the restart was
+    /// cancelled: a held turn goes on, queued work flows again, and a nudge
+    /// the ask made that no wait took is dropped, so it cannot end a later
+    /// `wait`.
+    pub fn noteRestartCancelled(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.yield_requested.load(.seq_cst)) return;
-        self.yield_requested.store(false, .seq_cst);
         self.yield_released = false;
         if (self.yield_nudged) {
             self.mail_nudged = false;
@@ -2505,7 +2556,7 @@ pub const WorkerRuntime = struct {
         debug_trace.logf("worker", "event=turn_held_for_restart turn_id={d}", .{self.active_turn_id});
         while (true) {
             if (self.worker_cancel_requested.load(.seq_cst)) return .cancelled;
-            if (!self.yield_requested.load(.seq_cst)) return .go_on;
+            if (!self.stopsForRestart()) return .go_on;
             if (self.yield_released or self.worker_stop_requested) return .stop;
             self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch return .stop;
         }
@@ -2787,7 +2838,7 @@ pub const WorkerRuntime = struct {
             if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
             const gate_ms = self.commitGateRemainingMsLocked();
             if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.session_transition_held or
-                gate_ms != null or self.yield_requested.load(.seq_cst)) and
+                gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
@@ -2811,7 +2862,7 @@ pub const WorkerRuntime = struct {
             const gate_ms = self.commitGateRemainingMsLocked();
             if (!(((self.queued_prompts.items.len == 0 and
                 self.queued_context_compaction == null) or self.turn_start_held or
-                self.session_transition_held or gate_ms != null or self.yield_requested.load(.seq_cst)) and
+                self.session_transition_held or gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
@@ -2869,7 +2920,7 @@ pub const WorkerRuntime = struct {
         if (self.queued_prompts.items.len == 0 or
             self.turn_start_held or self.session_transition_held or
             self.worker_stop_requested or self.commitGateRemainingMsLocked() != null or
-            self.yield_requested.load(.seq_cst))
+            self.stopsForRestart())
         {
             return null;
         }
@@ -2883,7 +2934,7 @@ pub const WorkerRuntime = struct {
         if ((self.queued_prompts.items.len == 0 and
             self.queued_context_compaction == null) or self.turn_start_held or
             self.session_transition_held or self.worker_stop_requested or
-            self.commitGateRemainingMsLocked() != null or self.yield_requested.load(.seq_cst))
+            self.commitGateRemainingMsLocked() != null or self.stopsForRestart())
         {
             return null;
         }
@@ -6274,6 +6325,20 @@ fn makeGrant(alloc: std.mem.Allocator, tool_name: []const u8, target_path: []con
     return .{ .tool_name = try alloc.dupe(u8, tool_name), .target_path = try alloc.dupe(u8, target_path), .shell_epoch = shell_epoch };
 }
 
+/// Asks `phase` for `runtime`'s agent, as Ctrl+G does for each agent the app
+/// lists (`AgentsAppRuntime.requestYields`).
+pub fn askRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
+    runtime.restart_phase = phase;
+    phase.ask();
+    runtime.noteRestartAsked();
+}
+
+/// Takes back `askRestartForTest`, as a second Ctrl+G does
+/// (`AgentsAppRuntime.cancelYields`).
+pub fn cancelRestartForTest(runtime: *WorkerRuntime, phase: *RestartPhase) void {
+    if (phase.takeBack()) runtime.noteRestartCancelled();
+}
+
 /// Fails unless the admission refused `prompt` as fx's restart does. A refused
 /// prompt stays the caller's; one the worker took is its own.
 fn expectRestartRefusal(alloc: std.mem.Allocator, prompt: QueuedPrompt, admitted: anyerror!void) !void {
@@ -6287,10 +6352,11 @@ fn expectRestartRefusal(alloc: std.mem.Allocator, prompt: QueuedPrompt, admitted
 test "a turn that stops for fx's restart refuses another agent's message under its lock and still takes a report and the user's text" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(alloc);
     try std.testing.expect(runtime.beginDirectProcessing(41));
     // Ctrl+G asks the turn to stop.
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
 
     // The parent's steering into the running turn, as `managed_owner.steer`
     // sends it after it found the worker processing.
@@ -6320,12 +6386,39 @@ test "a turn that stops for fx's restart refuses another agent's message under i
     try std.testing.expectEqual(@as(usize, 2), runtime.queuedPromptCount());
 }
 
+test "a prompt the restart refuses changes nothing in the worker, not even its running tool's yield" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 41, .call_id = "call_shell" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } } });
+    askRestartForTest(&runtime, &phase);
+
+    // Main's message for the subagent's work would ask the running shell
+    // command to yield, so the turn takes it at once. The restart refuses
+    // it, so nothing waits for that yield.
+    var work = try makePrompt(alloc, "main's task", "model");
+    work.work_id = try alloc.dupe(u8, "fxop:main-work");
+    try expectRestartRefusal(alloc, work, runtime.admitInteractivePrompt(alloc, work));
+    try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst));
+    try std.testing.expect(!runtime.isCancelRequested());
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+}
+
 test "a subagent's continuation of a turn a restart stopped still queues while the next restart waits" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(alloc);
     // The next Ctrl+G asks the turns to stop before the continuation queues.
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     // fx continues the subagent's stopped turn, which carries main's work id.
     var continued = try makePrompt(alloc, "work", "model");
     continued.work_id = try alloc.dupe(u8, "fxop:main-work");
@@ -8087,11 +8180,12 @@ test "another agent's messages past the cap are refused, and reports never are" 
 test "a message to an agent that stops for fx's restart is refused, and a report still waits" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(alloc);
     runtime.worker_processing = true;
     runtime.active_turn_id = 9;
 
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     // The message's place was held before the yield.
     try std.testing.expect(runtime.reserveAgentMessage());
     var message = try makePrompt(alloc, "a message", "model");
@@ -10868,10 +10962,11 @@ test "session transition hold keeps an existing queued prompt until released" {
 test "a yield request holds queued work and stays held" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(alloc);
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued", "test/model"));
-    runtime.requestYield();
-    try std.testing.expect(runtime.yield_requested.load(.seq_cst));
+    askRestartForTest(&runtime, &phase);
+    try std.testing.expect(runtime.stopsForRestart());
     try std.testing.expect((try runtime.tryTakeNextPrompt(alloc)) == null);
     try std.testing.expect((try runtime.tryTakeNextWork(alloc)) == null);
     // The held prompt stays queued for the process to drop when it exits.
@@ -10880,20 +10975,22 @@ test "a yield request holds queued work and stays held" {
 
 test "a yield request ends a wait for subagent mail" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(WorkerRuntime.PostWake.nudged_for_restart, runtime.waitForPostOrNudge());
 }
 
 test "a wait names the restart's nudge by what it took, not by the restart flag read later" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, .nudged_for_restart), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
     // The restart is put off after the wait took its nudge.
-    runtime.cancelYield();
+    cancelRestartForTest(&runtime, &phase);
     // A subagent's own nudge is a plain one, even while a restart waits.
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     runtime.nudgeWaiter();
     try std.testing.expectEqual(WorkerRuntime.PostWake.nudged, runtime.waitForPostOrNudge());
 }
@@ -10901,11 +10998,12 @@ test "a wait names the restart's nudge by what it took, not by the restart flag 
 test "a cancelled restart lets the work it held go" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(alloc);
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "held", "test/model"));
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     try std.testing.expect((try runtime.tryTakeNextWork(alloc)) == null);
-    runtime.cancelYield();
+    cancelRestartForTest(&runtime, &phase);
     const work = (try runtime.tryTakeNextWork(alloc)).?;
     defer freeWorkItem(alloc, work);
     try std.testing.expectEqualStrings("held", work.prompt.prompt);
@@ -10913,24 +11011,27 @@ test "a cancelled restart lets the work it held go" {
 
 test "a turn held for the restart goes on once the restart is cancelled" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
-    runtime.cancelYield();
+    askRestartForTest(&runtime, &phase);
+    cancelRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.go_on, runtime.holdForRestart());
 }
 
 test "a turn held for the restart stops once it is released" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     runtime.releaseYield();
     try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.stop, runtime.holdForRestart());
 }
 
 test "a held turn that is cancelled ends cancelled even after the release" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     runtime.releaseYield();
     runtime.requestInteractiveCancel();
     try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.cancelled, runtime.holdForRestart());
@@ -10944,9 +11045,10 @@ test "a held turn wakes when the restart is cancelled" {
     };
     const io = io_mod.getIo();
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
     var result: WorkerRuntime.RestartHoldEnd = .stop;
-    runtime.requestYield();
+    askRestartForTest(&runtime, &phase);
     runtime.worker_processing = true;
     const thread = try std.Thread.spawn(.{}, Holder.run, .{ &runtime, &result });
 
@@ -10955,7 +11057,7 @@ test "a held turn wakes when the restart is cancelled" {
     while (!runtime.yield_held) try runtime.worker_cond.wait(io, &runtime.worker_mutex);
     runtime.worker_mutex.unlock(io);
     const held_while_waiting = runtime.turnActivity();
-    runtime.cancelYield();
+    cancelRestartForTest(&runtime, &phase);
     thread.join();
     const activity_after = runtime.turnActivity();
     runtime.worker_processing = false;
@@ -10967,18 +11069,20 @@ test "a held turn wakes when the restart is cancelled" {
 
 test "a cancelled restart takes back the nudge it made" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
-    runtime.requestYield();
-    runtime.cancelYield();
+    askRestartForTest(&runtime, &phase);
+    cancelRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
 }
 
 test "a cancelled restart keeps a nudge a subagent made" {
     var runtime = WorkerRuntime{};
+    var phase: RestartPhase = .{};
     defer runtime.deinit(std.testing.allocator);
     runtime.nudgeWaiter();
-    runtime.requestYield();
-    runtime.cancelYield();
+    askRestartForTest(&runtime, &phase);
+    cancelRestartForTest(&runtime, &phase);
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, .nudged), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
 }
 

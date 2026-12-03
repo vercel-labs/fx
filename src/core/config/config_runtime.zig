@@ -293,7 +293,10 @@ pub const ConfigDiagnostic = struct {
 
     /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
     pub fn isWarning(self: ConfigDiagnostic) bool {
-        return self.cause == .refused_gateway_base_url;
+        return switch (self.cause) {
+            .refused_gateway_base_url, .unsupported_proxy => true,
+            else => false,
+        };
     }
 
     /// A one-line note for the user instead of a configuration issue.
@@ -442,7 +445,7 @@ pub fn modelNotSelectedMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.CodexModelNotSelected => "no Codex model is selected; run `fx provider codex` to choose one, " ++ for_this_run,
         error.GrokModelNotSelected => "no Grok model is selected; run `fx provider grok` to choose one, " ++ for_this_run,
-        error.ConfiguredModelNotSelected => profile_paths.displayText("no model is selected for this connection; save one under \"models\" in ~/.fx/settings.json, " ++ for_this_run),
+        error.ConfiguredModelNotSelected => profile_paths.displayText("no model is selected for this connection; save one under \"models\" in ~/.fx/settings.json, choose one with /model in a session, " ++ for_this_run),
         else => null,
     };
 }
@@ -5681,7 +5684,7 @@ test "selectProviderModel picks the Google default model when none is saved" {
     const missing_google = Settings{ .provider = .google };
     const selection = try selectProviderModel("default/model", &missing_google, null, null);
     try std.testing.expectEqual(model_provider.ProviderId.google, selection.provider);
-    try std.testing.expectEqualStrings("gemini-4-hydrogen", selection.model);
+    try std.testing.expectEqualStrings("gemini-4-neon", selection.model);
 }
 
 test "modelNotSelectedMessage names the provider and both ways to recover" {
@@ -6093,11 +6096,13 @@ fn installFixtureMod(
     try std.testing.expectEqual(mods.Outcome.ok, outcome);
 }
 
-test "only a refused gateway base URL is a warning diagnostic" {
+test "a refused gateway base URL and an ignored proxy are warning diagnostics" {
     const warning: ConfigDiagnostic = .{ .layer = .user, .cause = .refused_gateway_base_url };
     const proxy: ConfigDiagnostic = .{ .layer = .user, .cause = .unsupported_proxy };
+    const tightened: ConfigDiagnostic = .{ .layer = .user, .cause = .private_state_permissions_tightened };
     try std.testing.expect(warning.isWarning());
-    try std.testing.expect(!proxy.isWarning());
+    try std.testing.expect(proxy.isWarning());
+    try std.testing.expect(!tightened.isWarning());
 }
 
 fn hasDiagnosticContaining(diagnostics: []const ConfigDiagnostic, needle: []const u8) bool {

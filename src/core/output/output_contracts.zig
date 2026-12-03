@@ -1788,7 +1788,7 @@ pub const ModShowSnapshot = struct {
         try out.writer.print("{s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.name, 128)).bytes});
         try out.writer.print("  status       {s}\n", .{self.status});
         if (self.version) |v| try out.writer.print("  version      {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, v, 128)).bytes});
-        if (self.description.len > 0) try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
+        if (std.mem.trim(u8, self.description, &std.ascii.whitespace).len > 0) try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
         if (self.source) |s| try out.writer.print("  source       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, s, 1024)).bytes});
         if (self.ref) |r| try out.writer.print("  ref          {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, r, 256)).bytes});
         if (self.commit) |c| try out.writer.print("  commit       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, c, 64)).bytes});
@@ -1866,7 +1866,7 @@ pub const ModInstallPreviewSnapshot = struct {
         if (self.commit) |c| {
             try out.writer.print("  commit       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, c, 64)).bytes});
         }
-        if (self.description.len > 0) {
+        if (std.mem.trim(u8, self.description, &std.ascii.whitespace).len > 0) {
             try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
         }
         try writeModProvidersText(&out.writer, arena, self.providers);
@@ -2552,6 +2552,14 @@ pub const ModelDetail = struct {
     ultrafast: bool = false,
 };
 
+/// Another connection and the models it declares. fx sends no request to it.
+pub const ConnectionModels = struct {
+    name: []const u8,
+    /// The mod that declared the connection; null for settings.json.
+    mod_name: ?[]const u8,
+    ids: []const []const u8,
+};
+
 pub const ModelListSnapshot = struct {
     ids: []const []const u8,
     /// One per id when the provider's catalog describes its models; empty otherwise.
@@ -2560,6 +2568,8 @@ pub const ModelListSnapshot = struct {
     limit: ?usize = null,
     private_models_hidden: bool = false,
     public_only_reason: ?credentials.CatalogPublicOnlyReason = null,
+    /// Every connection except the active one, in definition order.
+    connections: []const ConnectionModels = &.{},
 
     pub fn render(self: ModelListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -2569,6 +2579,33 @@ pub const ModelListSnapshot = struct {
     }
 
     pub fn renderText(self: ModelListSnapshot, alloc: Allocator) ![]u8 {
+        if (self.connections.len == 0) return self.renderActiveText(alloc);
+
+        const active = try self.renderActiveText(alloc);
+        defer alloc.free(active);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll(active);
+        for (self.connections) |connection| try writeConnectionText(&out.writer, connection);
+        try out.writer.writeAll("[models] use one with fx provider <name> or /provider\n");
+        return try out.toOwnedSlice();
+    }
+
+    fn writeConnectionText(w: *std.Io.Writer, connection: ConnectionModels) !void {
+        if (connection.mod_name) |mod| {
+            try w.print("[models] {s} (mod {s}): ", .{ connection.name, mod });
+        } else {
+            try w.print("[models] {s} (settings): ", .{connection.name});
+        }
+        if (connection.ids.len == 0) {
+            try w.writeAll("no models declared\n");
+        } else {
+            try w.print("{d} declared\n", .{connection.ids.len});
+        }
+        for (connection.ids) |id| try w.print(" - {s}\n", .{id});
+    }
+
+    fn renderActiveText(self: ModelListSnapshot, alloc: Allocator) ![]u8 {
         if (self.ids.len == 0) {
             const provider_name = self.emptyCatalogProviderName();
             if (self.catalogExplanation()) |explanation| {
@@ -2651,8 +2688,34 @@ pub const ModelListSnapshot = struct {
                 try out.writer.writeByte('}');
             }
         }
-        try out.writer.writeAll("]}");
+        try out.writer.writeAll("]");
+        if (self.connections.len > 0) try writeConnectionsJson(&out.writer, self.connections);
+        try out.writer.writeByte('}');
         return try out.toOwnedSlice();
+    }
+
+    fn writeConnectionsJson(w: *std.Io.Writer, connections: []const ConnectionModels) !void {
+        try w.writeAll(",\"connections\":[");
+        for (connections, 0..) |connection, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.writeAll("{\"name\":");
+            try std.json.Stringify.value(connection.name, .{}, w);
+            try w.writeAll(",\"source\":\"");
+            try w.writeAll(if (connection.mod_name == null) "settings" else "mod");
+            try w.writeAll("\",\"mod\":");
+            if (connection.mod_name) |mod| {
+                try std.json.Stringify.value(mod, .{}, w);
+            } else {
+                try w.writeAll("null");
+            }
+            try w.writeAll(",\"ids\":[");
+            for (connection.ids, 0..) |id, j| {
+                if (j > 0) try w.writeByte(',');
+                try std.json.Stringify.value(id, .{}, w);
+            }
+            try w.writeAll("]}");
+        }
+        try w.writeByte(']');
     }
 
     fn writeModelDetailJson(w: *std.Io.Writer, detail: *const ModelDetail) !void {
@@ -4923,6 +4986,52 @@ test "core model list snapshot handles limits and empty lists" {
     );
 }
 
+test "model list adds one section per other connection in text and json" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{"local-model"};
+    const demo_ids = [_][]const u8{"openai/gpt-4.1-mini"};
+    const remote_ids = [_][]const u8{ "remote-a", "remote-b" };
+    const connections = [_]ConnectionModels{
+        .{ .name = "gw-demo", .mod_name = "demo-kit", .ids = &demo_ids },
+        .{ .name = "remote", .mod_name = null, .ids = &remote_ids },
+        .{ .name = "quiet", .mod_name = "quiet-kit", .ids = &.{} },
+    };
+    const snapshot = ModelListSnapshot{ .ids = &ids, .connections = &connections };
+
+    const text = try snapshot.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "[models] 1 available\n - local-model\n" ++
+            "[models] gw-demo (mod demo-kit): 1 declared\n - openai/gpt-4.1-mini\n" ++
+            "[models] remote (settings): 2 declared\n - remote-a\n - remote-b\n" ++
+            "[models] quiet (mod quiet-kit): no models declared\n" ++
+            "[models] use one with fx provider <name> or /provider\n",
+        text,
+    );
+
+    const json = try snapshot.renderJson(alloc);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"models\",\"count\":1,\"shown_count\":1,\"more_count\":0,\"private_models_hidden\":false,\"ids\":[\"local-model\"]," ++
+            "\"connections\":[" ++
+            "{\"name\":\"gw-demo\",\"source\":\"mod\",\"mod\":\"demo-kit\",\"ids\":[\"openai/gpt-4.1-mini\"]}," ++
+            "{\"name\":\"remote\",\"source\":\"settings\",\"mod\":null,\"ids\":[\"remote-a\",\"remote-b\"]}," ++
+            "{\"name\":\"quiet\",\"source\":\"mod\",\"mod\":\"quiet-kit\",\"ids\":[]}]}",
+        json,
+    );
+
+    const plain = ModelListSnapshot{ .ids = &ids };
+    const plain_text = try plain.renderText(alloc);
+    defer alloc.free(plain_text);
+    try std.testing.expectEqualStrings("[models] 1 available\n - local-model\n", plain_text);
+    const plain_json = try plain.renderJson(alloc);
+    defer alloc.free(plain_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"models\",\"count\":1,\"shown_count\":1,\"more_count\":0,\"private_models_hidden\":false,\"ids\":[\"local-model\"]}",
+        plain_json,
+    );
+}
+
 test "core session list snapshot text and json stay stable" {
     const sessions = [_]session_store.SessionSummary{
         .{
@@ -6890,6 +6999,25 @@ test "ModListSnapshot, ModShowSnapshot, and ModInstallPreviewSnapshot render ter
     try std.testing.expect(std.mem.find(u8, bounded_preview, "and 2 more\n") != null);
     try std.testing.expect(std.mem.find(u8, bounded_preview, "helper  (fx ignores its permission_mode)\n") != null);
     try std.testing.expect(std.mem.find(u8, bounded_preview, "themes       1\n") != null);
+}
+
+test "a mod description of only spaces gets no description row in show or the install preview" {
+    const alloc = std.testing.allocator;
+    const preview = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .description = "   ", .source = "/tmp/glm" }).renderText(alloc);
+    defer alloc.free(preview);
+    try std.testing.expect(std.mem.find(u8, preview, "Mod: glm (1.0.0)\n") != null);
+    try std.testing.expect(std.mem.find(u8, preview, "description") == null);
+    const show = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = "   ", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
+    defer alloc.free(show);
+    try std.testing.expect(std.mem.find(u8, show, "glm\n  status       on\n") != null);
+    try std.testing.expect(std.mem.find(u8, show, "description") == null);
+    // A description with words keeps its row, in the install preview and in show.
+    const worded_preview = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .description = " Coding plan", .source = "/tmp/glm" }).renderText(alloc);
+    defer alloc.free(worded_preview);
+    try std.testing.expect(std.mem.find(u8, worded_preview, "  description  Coding plan\n") != null);
+    const worded = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = " Coding plan", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
+    defer alloc.free(worded);
+    try std.testing.expect(std.mem.find(u8, worded, "  description  Coding plan\n") != null);
 }
 
 test "ModAssetsView counts the entries past the listed ones in text and json" {

@@ -442,7 +442,38 @@ pub fn Commands(comptime App: type) type {
                 return;
             }
 
-            const resolved = try resolveModelQuery(app, query);
+            const resolved = (try resolveModelQuery(app, query)) orelse {
+                // No catalog is loaded yet: the query waits for the load off
+                // the input loop, and `applyHeldModelQuery` finishes it. When
+                // no load can start, it resolves now against what fx has.
+                if (comptime @hasDecl(App, "holdModelQueryForCatalog")) {
+                    if (!try app.holdModelQueryForCatalog(query)) return applyHeldModelQuery(app, agent, query);
+                    const message = try app.alloc.print("Loading the model list to find {f}.", .{text_utils.terminalSafe(query)});
+                    defer app.alloc.free(message);
+                    try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = message }, true);
+                }
+                return;
+            };
+            defer app.alloc.free(resolved);
+            try setResolvedModel(app, agent, resolved, true);
+        }
+
+        /// Tells the person a `/model <name>` that waited for the catalog was
+        /// dropped: the chat, provider, or sign-in changed, so the list it
+        /// waited for would name another chat's or provider's models.
+        pub fn dropStaleHeldModelQuery(app: *App, query: []const u8) !void {
+            debug_trace.logf("catalog", "held model query dropped reason=stale bytes={d}", .{query.len});
+            const message = try app.alloc.print("Model not changed: the chat, provider, or sign-in changed before the model list loaded. Run /model {f} again.", .{text_utils.terminalSafe(query)});
+            defer app.alloc.free(message);
+            try app.writeDomainNotice(.{ .topic = "model", .tone = .warning, .body = message }, true);
+        }
+
+        /// Finishes a `/model <name>` that waited for the catalog, once the
+        /// load has ended, or that could not wait: the name resolves against
+        /// the loaded list, or goes as typed when there is none, as a typed
+        /// name no model matches does.
+        pub fn applyHeldModelQuery(app: *App, agent: *AppAgent, query: []const u8) !void {
+            const resolved = (try resolveModelQueryFromCache(app, query)) orelse try app.alloc.dupe(u8, query);
             defer app.alloc.free(resolved);
             try setResolvedModel(app, agent, resolved, true);
         }
@@ -1256,10 +1287,13 @@ pub fn Commands(comptime App: type) type {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
+            // Before a hook check can hold the choice: the newer choice wins
+            // even while the check runs.
+            dropHeldModelQueryFor(app, target);
             // Submitting the choice ends the picker: it lets go of its agent
             // and gives back the draft it borrowed the composer for. The pick
             // now owns its target, and a hook check that holds it carries the
-            // target itself (`app_agent_runtime.gatedAgent`), so closing menus
+            // target itself (`app_agent_runtime.gatedTarget`), so closing menus
             // never drops it and its end never touches a newer picker.
             endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
@@ -1507,7 +1541,20 @@ pub fn Commands(comptime App: type) type {
             return app.fetchModelIds();
         }
 
-        fn resolveModelQuery(app: *App, query: []const u8) ![]u8 {
+        /// The model `query` names in the loaded catalog, the query as typed
+        /// when the catalog matches nothing, or null when no catalog is loaded.
+        /// Caller owns the returned text.
+        fn resolveModelQueryFromCache(app: *App, query: []const u8) !?[]u8 {
+            var ids = (try app.snapshotCachedModelIds(app.alloc)) orelse return null;
+            defer freeStringList(app.alloc, &ids);
+            return (try resolveModelQueryFromIds(app.alloc, ids.items, query)) orelse try app.alloc.dupe(u8, query);
+        }
+
+        /// The model `query` names, or null when it must wait for the catalog
+        /// to load. An app that can hold the query never fetches the list here,
+        /// on the input loop (RULES.md R2.1). Caller owns the returned text.
+        fn resolveModelQuery(app: *App, query: []const u8) !?[]u8 {
+            if (comptime @hasDecl(App, "holdModelQueryForCatalog")) return resolveModelQueryFromCache(app, query);
             if (try app.snapshotCachedModelIds(app.alloc)) |snapshot| {
                 var ids = snapshot;
                 defer freeStringList(app.alloc, &ids);
@@ -1517,7 +1564,7 @@ pub fn Commands(comptime App: type) type {
             }
 
             var ids = fetchModelIds(app) catch {
-                return app.alloc.dupe(u8, query);
+                return try app.alloc.dupe(u8, query);
             };
             defer freeStringList(app.alloc, &ids);
 
@@ -1525,10 +1572,11 @@ pub fn Commands(comptime App: type) type {
                 return resolved;
             }
 
-            return app.alloc.dupe(u8, query);
+            return try app.alloc.dupe(u8, query);
         }
 
         fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool) !void {
+            dropHeldModelQueryFor(app, agent);
             try startModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = resolved,
@@ -1616,6 +1664,16 @@ pub fn Commands(comptime App: type) type {
             }
         }
 
+        /// Drops the `/model <name>` still waiting for the catalog when a model
+        /// choice starts for the agent on screen, which typed it: the newer
+        /// choice wins. A choice for another agent, such as a subagent's from
+        /// its wait card, leaves it. A held name being applied is taken first.
+        fn dropHeldModelQueryFor(app: *App, target: *AppAgent) void {
+            if (comptime !@hasDecl(App, "dropHeldModelQuery")) return;
+            if (target != agents.screenAgentOf(app)) return;
+            app.dropHeldModelQuery("model_chosen");
+        }
+
         /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
         /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
         /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
@@ -1649,7 +1707,7 @@ pub fn Commands(comptime App: type) type {
             const model_changed = !std.mem.eql(u8, provider_runtime.modelOf(app, agent), change.to);
             try applyResolvedModel(app, agent, change.to);
             if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
-            settleStartModel(app);
+            settleStartModel(app, agent);
             if (change.picker) |choice| return finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
             if (model_changed and fastModeOf(app, agent)) {
                 try applyFastMode(app, agent, false, false, false);
@@ -1717,14 +1775,17 @@ pub fn Commands(comptime App: type) type {
             }
         }
 
-        /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the screen and its session
-        /// are the ones it was made for, and no hook refused it.
+        /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the change still reaches
+        /// the agent it was made for (`gatedTarget`), and no hook refused it; a drop names its cause.
         pub fn finishGatedModelChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
-            if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-                debug_trace.logf("hooks", "dropped the model change: the screen or the session changed while its hook check ran", .{});
-                app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was dropped: the session changed while its hooks ran.");
-                return;
-            }
+            const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
+                .agent => |agent| agent,
+                .dropped => |reach| {
+                    debug_trace.logf("hooks", "dropped the model change: reason={t}", .{reach});
+                    app_permission_runtime.Runtime(App).writeChangeNotice(app, reach.droppedNotice("model change"));
+                    return;
+                },
+            };
             switch (taken.result.outcome) {
                 .allowed => {},
                 .refused => app_permission_runtime.Runtime(App).writeChangeNotice(app, taken.result.refusal orelse "A hook refused the model change."),
@@ -1735,30 +1796,28 @@ pub fn Commands(comptime App: type) type {
             // it was submitted.
             if (taken.result.outcome != .allowed) return;
             switch (taken.change) {
-                .model => |change| {
-                    const target = app_agent_runtime.gatedAgent(app, taken) orelse return;
-                    try applyModelChange(app, target, change, null);
-                },
+                .model => |change| try applyModelChange(app, target, change, null),
                 .permission_mode, .setting, .model_switched => unreachable,
             }
         }
 
         /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the next turn of the session
         /// that switched, wherever the screen is. An agent that closed or changed session meanwhile drops it, with a
-        /// trace. A cancelled check keeps no context.
+        /// trace that names the cause. A cancelled check keeps no context.
         pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
-            if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-                debug_trace.logf("hooks", "dropped the PostModelSwitch result: the agent that switched closed or changed session while its hooks ran", .{});
-                return;
-            }
+            const switched = switch (app_agent_runtime.gatedTarget(app, taken)) {
+                .agent => |agent| agent,
+                .dropped => |reach| {
+                    debug_trace.logf("hooks", "dropped the PostModelSwitch result: reason={t}", .{reach});
+                    return;
+                },
+            };
             if (taken.result.outcome == .cancelled) {
                 app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model switch hooks were stopped.");
                 return;
             }
             app_agent_runtime.showHookNotices(app, taken.result.notices, "PostModelSwitch");
             const framed = taken.result.context orelse return;
-            // The agent that switched, wherever the screen is: `gatedTargetIsCurrent` found it above.
-            const switched = app_agent_runtime.gatedAgent(app, taken) orelse return;
             const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, switched).user_hooks orelse return;
             runtime_user_hooks.queueObservedContext(hooks_runtime, taken.session_id, framed);
         }
@@ -1775,10 +1834,16 @@ pub fn Commands(comptime App: type) type {
             app_session_runtime.Runtime(App).syncTerminalTitle(app, agent);
         }
 
-        /// A model the user chose keeps its place: the Token Pass check no
-        /// longer picks the start model (`src/core/gateway/token_pass_check.zig`).
-        fn settleStartModel(app: *App) void {
-            if (comptime @hasField(App, "token_pass_check")) app.token_pass_check.settle("model_choice");
+        /// A model the user chose for the first instance keeps its place: the
+        /// Token Pass check no longer picks its start model
+        /// (`src/core/gateway/token_pass_check.zig`). A choice for another
+        /// instance or a subagent leaves that start model to the check.
+        fn settleStartModel(app: *App, agent: *const AppAgent) void {
+            if (comptime !@hasField(App, "token_pass_check")) return;
+            if (comptime @hasField(App, "main_agent")) {
+                if (agent != &app.main_agent) return;
+            }
+            app.token_pass_check.settle("model_choice");
         }
 
         /// Puts `agent` on `model` at `fast_mode` for this run, without a
@@ -1801,17 +1866,20 @@ pub fn Commands(comptime App: type) type {
                 "fast"
             else
                 "normal";
+            // The level the new model runs at: a saved effort it does not
+            // list shows the level it fits to (`model_capabilities.effectiveEffort`).
+            const runs_at = model_capabilities.effectiveEffort(capabilities, agent.effort);
             if (agent != agents.screenAgentOf(app)) {
                 return app.alloc.print("{s} continues with {s} (effort: {s}, speed: {s})", .{
                     subagentNameOf(app, agent),
                     selected,
-                    agent.effort.displayLabel(),
+                    runs_at.displayLabel(),
                     speed,
                 });
             }
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
-            return app.alloc.print("{s}{s} (effort: {s}, speed: {s})", .{ prefix, selected, agent.effort.displayLabel(), speed });
+            return app.alloc.print("{s}{s} (effort: {s}, speed: {s})", .{ prefix, selected, runs_at.displayLabel(), speed });
         }
 
         /// The view's name for `agent`, when the app names its subagents.
@@ -2848,8 +2916,8 @@ test "session_commands handleModel picks the model the Models menu lists first" 
 
     // Every word must match, so a query no model matches is used as typed.
     app.fail_fetch = true;
-    try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/gpt-9");
-    try std.testing.expectEqualStrings("openai/gpt-9", app.selected_model.items);
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/test-unknown-model");
+    try std.testing.expectEqualStrings("openai/test-unknown-model", app.selected_model.items);
 }
 
 test "session_commands handleModel falls back to raw query when model fetch fails" {
@@ -4432,6 +4500,31 @@ test "session_commands startsWithWord matches word boundary" {
     try std.testing.expect(startsWithWord("Add bash", "add"));
 }
 
+/// Just what dropping a waiting `/model <name>` reads: the agent on screen.
+const HeldQueryFakeApp = struct {
+    main_agent: agents.Agent = .{},
+    drops: usize = 0,
+
+    pub fn agent(self: *HeldQueryFakeApp) *agents.Agent {
+        return &self.main_agent;
+    }
+
+    pub fn dropHeldModelQuery(self: *HeldQueryFakeApp, reason: []const u8) void {
+        std.debug.assert(std.mem.eql(u8, reason, "model_chosen"));
+        self.drops += 1;
+    }
+};
+
+test "a model choice drops the waiting /model <name> only for the agent on screen" {
+    var app = HeldQueryFakeApp{};
+    var child: agents.Agent = .{};
+    // A subagent's pick from its wait card leaves the screen's waiting name.
+    Commands(HeldQueryFakeApp).dropHeldModelQueryFor(&app, &child);
+    try std.testing.expectEqual(@as(usize, 0), app.drops);
+    Commands(HeldQueryFakeApp).dropHeldModelQueryFor(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.drops);
+}
+
 /// Just what the picker's target needs: the screen's agent and the agent a
 /// view opened the picker for.
 const ModelTargetFakeApp = struct {
@@ -4490,4 +4583,19 @@ test "wait card: a model change for a subagent is told in its name and its own s
     const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+}
+
+test "a model choice for another instance or a subagent leaves the first instance's start model to the Token Pass check" {
+    const SettleFakeApp = struct {
+        main_agent: agents.Agent = .{},
+        token_pass_check: @import("../gateway/token_pass_check.zig").State = .{},
+    };
+    var app: SettleFakeApp = .{};
+    defer app.token_pass_check.deinit();
+    var other: agents.Agent = .{};
+
+    Commands(SettleFakeApp).settleStartModel(&app, &other);
+    try std.testing.expect(!app.token_pass_check.start_settled);
+    Commands(SettleFakeApp).settleStartModel(&app, &app.main_agent);
+    try std.testing.expect(app.token_pass_check.start_settled);
 }

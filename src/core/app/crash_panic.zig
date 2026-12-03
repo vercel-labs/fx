@@ -88,7 +88,10 @@ pub fn prepare(home: []const u8) void {
         std.c.getpid(),
     }) orelse return;
     tmp_name_offset = dir.len + 1;
-    if (computeImageBase()) |base| cached_image_base.store(base, .release);
+    if (computeImageRange()) |range| {
+        cached_image_base.store(range.base, .monotonic);
+        cached_image_extent.store(range.extent, .release);
+    }
     path_len = file_len;
 }
 
@@ -112,48 +115,119 @@ fn claimSave() bool {
     return !handling.swap(true, .seq_cst);
 }
 
+const ImageRange = struct {
+    base: usize,
+    extent: usize,
+};
+
 extern const __ehdr_start: u8;
 
 var cached_image_base: std.atomic.Value(usize) = .init(0);
+var cached_image_extent: std.atomic.Value(usize) = .init(0);
 
-/// Load address of the main executable image, computed at startup so crash
-/// handlers never call into dyld while panicking or handling a signal.
-fn computeImageBase() ?usize {
+/// Load address and executable extent of the main executable image, computed at
+/// startup so crash handlers never call into dyld or walk headers while
+/// panicking or handling a signal.
+fn computeImageRange() ?ImageRange {
     if (comptime builtin.output_mode != .Exe) return null;
     return switch (comptime builtin.target.ofmt) {
-        .macho => blk: {
-            // Zig's std.c exports a weak dummy `_mh_execute_header` in __DATA,
-            // which sits above __TEXT when linked into an executable. Ask dyld
-            // once at startup for image 0's real Mach-O header instead.
-            const header = std.c._dyld_get_image_header(0) orelse break :blk null;
-            break :blk @intFromPtr(header);
-        },
-        .elf => @intFromPtr(&__ehdr_start),
+        .macho => computeMachoImageRange(),
+        .elf => computeElfImageRange(),
         else => null,
     };
 }
 
-/// Async-signal-safe load address of the main executable image, so crash PCs
-/// can be saved as ASLR-independent offsets (`pc - base`). Null outside native
-/// executables or before `prepare` on Mach-O.
-fn imageBase() ?usize {
-    if (comptime builtin.output_mode != .Exe) return null;
-    return switch (comptime builtin.target.ofmt) {
-        .macho => blk: {
-            const base = cached_image_base.load(.acquire);
-            break :blk if (base != 0) base else null;
-        },
-        .elf => @intFromPtr(&__ehdr_start),
-        else => null,
-    };
+fn computeMachoImageRange() ?ImageRange {
+    // Zig's std.c exports a weak dummy `_mh_execute_header` in __DATA,
+    // which sits above __TEXT when linked into an executable. Ask dyld
+    // once at startup for image 0's real Mach-O header and walk its load
+    // commands for `__TEXT`'s `vmsize`.
+    const header = std.c._dyld_get_image_header(0) orelse return null;
+    if (header.magic != std.macho.MH_MAGIC_64) return null;
+    const base = @intFromPtr(header);
+    const cmds_ptr: [*]const u8 = @ptrFromInt(base + @sizeOf(std.macho.mach_header_64));
+    const total: usize = header.sizeofcmds;
+    var offset: usize = 0;
+    for (0..header.ncmds) |_| {
+        if (offset + @sizeOf(std.macho.load_command) > total) break;
+        const lc = std.mem.bytesToValue(
+            std.macho.load_command,
+            cmds_ptr[offset..][0..@sizeOf(std.macho.load_command)],
+        );
+        if (lc.cmdsize < @sizeOf(std.macho.load_command) or offset + lc.cmdsize > total) break;
+        if (lc.cmd == .SEGMENT_64 and lc.cmdsize >= @sizeOf(std.macho.segment_command_64)) {
+            const seg = std.mem.bytesToValue(
+                std.macho.segment_command_64,
+                cmds_ptr[offset..][0..@sizeOf(std.macho.segment_command_64)],
+            );
+            if (std.mem.eql(u8, std.mem.sliceTo(&seg.segname, 0), "__TEXT")) {
+                const extent = std.math.cast(usize, seg.vmsize) orelse return null;
+                if (extent == 0) return null;
+                return .{ .base = base, .extent = extent };
+            }
+        }
+        offset += lc.cmdsize;
+    }
+    return null;
 }
 
-/// Offset of `pc` from `base`, or null when `pc` is missing or below `base`.
-pub fn pcOffsetFromBase(pc: ?usize, base: ?usize) ?usize {
+fn computeElfImageRange() ?ImageRange {
+    const base = @intFromPtr(&__ehdr_start);
+    const base_bytes: [*]const u8 = @ptrFromInt(base);
+    const ehdr = std.mem.bytesToValue(std.elf.ElfN.Ehdr, base_bytes[0..@sizeOf(std.elf.ElfN.Ehdr)]);
+    if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC)) return null;
+    if (ehdr.phentsize < @sizeOf(std.elf.ElfN.Phdr) or ehdr.phnum == 0 or ehdr.phoff == 0) return null;
+    const phoff = std.math.cast(usize, ehdr.phoff) orelse return null;
+    const phentsize: usize = ehdr.phentsize;
+    const phnum: usize = ehdr.phnum;
+
+    var base_vaddr: ?std.elf.ElfN.Addr = null;
+    for (0..phnum) |i| {
+        const entry_off = std.math.add(usize, phoff, std.math.mul(usize, i, phentsize) catch return null) catch return null;
+        const phdr = std.mem.bytesToValue(std.elf.ElfN.Phdr, base_bytes[entry_off..][0..@sizeOf(std.elf.ElfN.Phdr)]);
+        if (phdr.type == .LOAD and phdr.offset == 0) {
+            base_vaddr = phdr.vaddr;
+            break;
+        }
+    }
+    const load_vaddr = base_vaddr orelse return null;
+
+    var max_exec_end: usize = 0;
+    for (0..phnum) |i| {
+        const entry_off = std.math.add(usize, phoff, std.math.mul(usize, i, phentsize) catch return null) catch return null;
+        const phdr = std.mem.bytesToValue(std.elf.ElfN.Phdr, base_bytes[entry_off..][0..@sizeOf(std.elf.ElfN.Phdr)]);
+        if (phdr.type != .LOAD or !phdr.flags.X) continue;
+        if (phdr.vaddr < load_vaddr) continue;
+        const rel_start = std.math.cast(usize, phdr.vaddr - load_vaddr) orelse return null;
+        const memsz = std.math.cast(usize, phdr.memsz) orelse return null;
+        const seg_end = std.math.add(usize, rel_start, memsz) catch return null;
+        if (seg_end > max_exec_end) max_exec_end = seg_end;
+    }
+    if (max_exec_end == 0) return null;
+    return .{ .base = base, .extent = max_exec_end };
+}
+
+/// Async-signal-safe load address and executable extent of the main executable
+/// image, so crash PCs inside fx can be saved as ASLR-independent offsets
+/// (`pc - base`) and PCs in external libraries return null.
+fn imageRange() ?ImageRange {
+    if (comptime builtin.output_mode != .Exe) return null;
+    const extent = cached_image_extent.load(.acquire);
+    if (extent == 0) return null;
+    const base = cached_image_base.load(.monotonic);
+    if (base == 0) return null;
+    return .{ .base = base, .extent = extent };
+}
+
+/// Offset of `pc` from `range.base`, or null when `pc` or `range` is missing or
+/// `pc` falls outside `[range.base, range.base + range.extent)`.
+fn pcOffsetFromBase(pc: ?usize, range: ?ImageRange) ?usize {
     const addr = pc orelse return null;
-    const load_base = base orelse return null;
-    if (addr < load_base) return null;
-    return addr - load_base;
+    const image = range orelse return null;
+    if (addr < image.base) return null;
+    const offset = addr - image.base;
+    if (offset >= image.extent) return null;
+    return offset;
 }
 
 /// The root panic handler. The first panic saves its record, and every panic
@@ -172,7 +246,7 @@ fn saveOnceWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usi
 
 pub fn handle(msg: []const u8, first_trace_addr: ?usize) noreturn {
     const pc = first_trace_addr orelse @returnAddress();
-    saveOnceWithPcOffset("panic", msg, pcOffsetFromBase(pc, imageBase()));
+    saveOnceWithPcOffset("panic", msg, pcOffsetFromBase(pc, imageRange()));
     std.debug.defaultPanic(msg, first_trace_addr);
 }
 
@@ -310,7 +384,7 @@ pub fn SimplePanic(comptime panicFn: fn ([]const u8, ?usize) noreturn) type {
 /// address, then a stack trace only in builds with debug info, and aborts.
 pub fn handleSegfault(addr: ?usize, name: []const u8, opt_ctx: ?std.debug.CpuContextPtr) noreturn {
     const pc = contextPc(opt_ctx);
-    saveOnceWithPcOffset("signal", segfaultMessageForPc(&segfault_msg_buf, addr, name, pc), pcOffsetFromBase(pc, imageBase()));
+    saveOnceWithPcOffset("signal", segfaultMessageForPc(&segfault_msg_buf, addr, name, pc), pcOffsetFromBase(pc, imageRange()));
     std.debug.defaultHandleSegfault(addr, name, opt_ctx);
 }
 
@@ -1054,22 +1128,35 @@ test "crash panic record writes pc_offset as lowercase hex when known and omits 
 }
 
 test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range addresses" {
-    try std.testing.expectEqual(@as(?usize, 0x200), pcOffsetFromBase(0x1000_0200, 0x1000_0000));
-    try std.testing.expectEqual(@as(?usize, 0), pcOffsetFromBase(0x1000_0000, 0x1000_0000));
-    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x0fff_ffff, 0x1000_0000));
-    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(null, 0x1000_0000));
+    const sample: ImageRange = .{ .base = 0x1000_0000, .extent = 0x1000 };
+    try std.testing.expectEqual(@as(?usize, 0x200), pcOffsetFromBase(0x1000_0200, sample));
+    try std.testing.expectEqual(@as(?usize, 0), pcOffsetFromBase(0x1000_0000, sample));
+    try std.testing.expectEqual(@as(?usize, 0xfff), pcOffsetFromBase(0x1000_0fff, sample));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x1000_1000, sample));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x1000_2000, sample));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x0fff_ffff, sample));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x1000_0000, .{ .base = 0x1000_0000, .extent = 0 }));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(null, sample));
     try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x1000_0200, null));
 
-    if (computeImageBase()) |base| {
+    if (computeImageRange()) |range| {
         if (comptime builtin.target.ofmt == .elf) {
-            try std.testing.expectEqual(std.process.getBaseAddress(), base);
+            try std.testing.expectEqual(std.process.getBaseAddress(), range.base);
         }
-        const fn_offset = pcOffsetFromBase(@intFromPtr(&handle), base).?;
+        try std.testing.expect(range.extent > 0);
+        try std.testing.expect(range.extent < 512 * 1024 * 1024);
+
+        const fn_offset = pcOffsetFromBase(@intFromPtr(&handle), range).?;
         try std.testing.expect(fn_offset > 0);
-        try std.testing.expect(fn_offset < 128 * 1024 * 1024);
+        try std.testing.expect(fn_offset < range.extent);
+        try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + range.extent, range));
+        try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + range.extent + 0x1000, range));
 
         defer path_len = 0;
         prepare("/tmp/fake-home");
-        try std.testing.expectEqual(@as(?usize, base), imageBase());
+        try std.testing.expectEqual(@as(?ImageRange, range), imageRange());
+        try std.testing.expectEqual(@as(?usize, fn_offset), pcOffsetFromBase(@intFromPtr(&handle), imageRange()));
+        try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + range.extent, imageRange()));
+        try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + 0x4000_0000, imageRange()));
     }
 }

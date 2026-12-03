@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -9,6 +9,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -515,8 +516,7 @@ async function runStress(config: Config): Promise<Paths> {
   let passed = false;
   let cacheBuildMs = 0;
   try {
-    // v1's listing cache: without it the listing reads every v1 session,
-    // and fx lists them without writing it back.
+    // v1's listing cache: without it the listing reads every v1 session.
     const cachePath = join(paths.home, ".fx", "sessions", ".resume-catalog");
     rmSync(cachePath, { force: true });
     const buildStarted = performance.now();
@@ -530,7 +530,14 @@ async function runStress(config: Config): Promise<Paths> {
     await session.sendText("/resume");
     await waitForMenu(session, REAL_TITLE, "Current workspace");
     cacheBuildMs = performance.now() - buildStarted;
-    expect(existsSync(cachePath)).toBe(false);
+    // The listing writes the rows it verified, so this cold one builds the
+    // cache the next listing answers from. It lands while the menu is open.
+    const cacheDeadline = performance.now() + TIMEOUT * 4;
+    while (!existsSync(cachePath) && performance.now() < cacheDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(existsSync(cachePath)).toBe(true);
+    expect(statSync(cachePath).size).toBeGreaterThan(0);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => {
       const plain = stripAnsi(pane);

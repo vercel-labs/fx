@@ -977,8 +977,10 @@ fn refreshFxLoginCredentialLocked(
     const started = io_mod.awakeMilliTimestamp();
     var step: FxLoginRefreshStep = .storage;
     return refreshFxLoginCredentialSteps(alloc, transport, mode, started, &step) catch |err| {
-        sign_in_trace.record(.refresh, true, "mode={t} outcome=failed step={t} err={s} ms={d}", .{
+        const cancelled = err == error.Cancelled;
+        sign_in_trace.record(.refresh, !cancelled, "mode={t} outcome={s} step={t} err={s} ms={d}", .{
             mode,
+            if (cancelled) "cancelled" else "failed",
             step,
             @errorName(err),
             io_mod.awakeMilliTimestamp() - started,
@@ -1052,7 +1054,9 @@ pub fn refreshFxSession(
     const started = io_mod.awakeMilliTimestamp();
     var progress: IssuerProgress = .{};
     refreshFxSessionSteps(alloc, transport, mutation, session, &progress) catch |err| {
-        sign_in_trace.record(.issuer, true, "outcome=failed step={t} err={s} ms={d} login_deleted={}", .{
+        const cancelled = err == error.Cancelled;
+        sign_in_trace.record(.issuer, !cancelled, "outcome={s} step={t} err={s} ms={d} login_deleted={}", .{
+            if (cancelled) "cancelled" else "failed",
             progress.step,
             @errorName(err),
             io_mod.awakeMilliTimestamp() - started,
@@ -2409,6 +2413,39 @@ test "a cancel before the fx login refresh sends ends resolution without reading
     const after = try fixture.readSaved();
     defer alloc.free(after);
     try std.testing.expectEqualStrings(before, after);
+}
+
+test "a cancel before the fx login issuer sends records outcome=cancelled at both levels, not a failure" {
+    const alloc = std.testing.allocator;
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    var cancel = std.atomic.Value(bool).init(false);
+    var issuer: CancelBeforeFxLoginSend = .{ .cancel = &cancel };
+    var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
+    try std.testing.expectError(error.Cancelled, refreshFxLoginCredential(alloc, cancellable.provider(), null));
+
+    var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
+    const count = sign_in_trace.snapshot(&events);
+    var issuer_events: usize = 0;
+    var refresh_events: usize = 0;
+    for (events[0..count]) |event| {
+        switch (event.kind) {
+            .issuer => {
+                issuer_events += 1;
+                try std.testing.expectEqual(true, std.mem.startsWith(u8, event.detail(), "outcome=cancelled "));
+            },
+            .refresh => {
+                refresh_events += 1;
+                try std.testing.expectEqual(true, std.mem.find(u8, event.detail(), " outcome=cancelled ") != null);
+            },
+            else => continue,
+        }
+        try std.testing.expectEqual(false, event.failed);
+    }
+    try std.testing.expectEqual(@as(usize, 1), issuer_events);
+    try std.testing.expectEqual(@as(usize, 1), refresh_events);
 }
 
 test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolated from gateway" {

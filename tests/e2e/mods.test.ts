@@ -7,7 +7,7 @@ import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture as fixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
-import { shellQuote, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT_MS = 30_000;
 const MODEL = "glm-model";
@@ -629,6 +629,43 @@ describe("fx mod list, show, ls and rm", () => {
     } finally { f.close(); }
   }, 60000);
 
+  test("a description of only spaces gets no description row on the install screen or in show, and --json keeps it", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const blank = makeModFolder(f, "blank", { ...glmManifest("http://127.0.0.1:1/v1", null, "1.0.0", "   "), name: "blank", providers: undefined });
+      const worded = makeModFolder(f, "worded", { ...glmManifest("http://127.0.0.1:1/v1", null), name: "worded", providers: undefined });
+      const descriptionRow = /^ {2}description/m;
+
+      const refused = await fxMod(f, ["add", blank]);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("Mod: blank (1.0.0)");
+      expect(refused.stderr).not.toMatch(descriptionRow);
+      expect(refused.stderr).not.toMatch(/[ \t]\n/);
+      const added = await fxMod(f, ["add", "--yes", blank]);
+      expect(added.code, added.stderr).toBe(0);
+      expect(added.stderr).toContain("Mod: blank (1.0.0)");
+      expect(added.stderr).not.toMatch(descriptionRow);
+      expect(added.stderr).not.toMatch(/[ \t]\n/);
+
+      const shown = await fxMod(f, ["show", "blank"]);
+      expect(shown.code).toBe(0);
+      expect(shown.stdout).toContain("blank\n  status       on\n");
+      expect(shown.stdout).not.toMatch(descriptionRow);
+      expect(shown.stdout).not.toMatch(/[ \t]\n/);
+      const json = await fxMod(f, ["show", "blank", "--json"]);
+      expect(json.code).toBe(0);
+      expect(JSON.parse(json.stdout).description).toBe("   ");
+
+      // A description with words keeps its row, on the install screen and in show.
+      const wordedAdded = await fxMod(f, ["add", "--yes", worded]);
+      expect(wordedAdded.code, wordedAdded.stderr).toBe(0);
+      expect(wordedAdded.stderr).toContain("  description  Coding plan\n");
+      const wordedShown = await fxMod(f, ["show", "worded"]);
+      expect(wordedShown.code).toBe(0);
+      expect(wordedShown.stdout).toContain("  description  Coding plan\n");
+    } finally { f.close(); }
+  }, 60000);
+
   test("ls is an alias of list, mods is an alias of mod, and rm removes a mod", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
@@ -1023,7 +1060,7 @@ describe("mods as skill roots", () => {
       expect(removed.code, removed.stderr).toBe(0);
 
       session = await openSkills();
-      await session.waitForText("Workspace", TIMEOUT_MS);
+      await session.waitForText("no skills.", TIMEOUT_MS);
       expect(await session.capturePane()).not.toContain("alpha-review");
     } finally {
       if (session) await session.kill();
@@ -1546,8 +1583,8 @@ describe("mod threats in the installed store", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("a mod theme file that links outside the mod does not load", async () => {
-    // Defense: the theme loader lists a mod's `themes/` and skips any entry that is
-    // not a regular file (`item.kind != .file` in `theme.zig`), so a link is never read.
+    // Defense: the theme loader reads a mod's theme file only as itself, never
+    // through a link (`readThemeFile` in `src/core/themes/source.zig`).
     const f = fixture(body => completion(body.model, "themed `reply`"));
     try {
       const folder = makeModFolder(f, "theme-link", { name: "theme-link", version: "1.0.0", description: "Themes" }, {
@@ -2193,6 +2230,417 @@ async function holdExclusiveLocks(files: string[]): Promise<{ release: () => voi
   if (!new TextDecoder().decode(value).includes("locked")) throw new Error(`lock holder failed: ${await new Response(proc.stderr).text()}`);
   return { release: () => proc.kill("SIGKILL") };
 }
+
+describe("mod connections in fx models and fx provider", () => {
+  const DEMO_MODEL = "openai/gpt-4.1-mini";
+
+  /** A mod with connection `gw-demo` that declares one model and sends no request by itself. */
+  function demoKitManifest(base: string): Record<string, unknown> {
+    return {
+      name: "demo-kit",
+      version: "1.0.0",
+      description: "Demo connection",
+      providers: {
+        "gw-demo": {
+          protocol: "openai-chat-completions",
+          base_url: base,
+          auth: { type: "none" },
+          model_metadata: { [DEMO_MODEL]: { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+        },
+      },
+    };
+  }
+
+  test("fx models ls shows a mod connection's declared models under its own heading, and JSON lists it in connections", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "demo-kit", demoKitManifest(f.settings.providers.local.base_url));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      const text = await runFx(["models", "ls"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(text.code, text.stdout + text.stderr).toBe(0);
+      expect(text.stdout).toContain("[models] gw-demo (mod demo-kit): 1 declared\n - openai/gpt-4.1-mini\n");
+      expect(text.stdout).toContain("[models] use one with fx provider <name> or /provider\n");
+
+      const json = await runFx(["models", "ls", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(json.code, json.stdout + json.stderr).toBe(0);
+      const parsed = JSON.parse(json.stdout);
+      expect(parsed.kind).toBe("models");
+      expect(parsed.connections).toContainEqual({ name: "gw-demo", source: "mod", mod: "demo-kit", ids: [DEMO_MODEL] });
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 60000);
+
+  test("fx models ls labels a settings.json connection (settings) and leaves out the active one", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    try {
+      const text = await runFx(["models", "ls"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(text.code, text.stdout + text.stderr).toBe(0);
+      expect(text.stdout).toContain("[models] remote (settings): 1 declared\n - remote-model\n");
+      expect(text.stdout).not.toContain("[models] local (");
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 60000);
+
+  test("fx provider names a mod connection with no saved model by its first declared model", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "demo-kit", demoKitManifest(f.settings.providers.local.base_url));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      const selected = await runFx(["provider", "gw-demo"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(selected.code, selected.stdout + selected.stderr).toBe(0);
+      expect(selected.stdout).toContain("Provider set to gw-demo.");
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("gw-demo");
+      expect(saved.models["gw-demo"]).toBe(DEMO_MODEL);
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("/provider lists a mod connection, switches to it at once, saves it, and sends the next prompt there", async () => {
+    const modRequests: Array<{ path: string; body: any }> = [];
+    const modServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        const body = request.method === "POST" ? await request.json() : null;
+        modRequests.push({ path, body });
+        if (path !== "/v1/chat/completions") return new Response("unexpected endpoint", { status: 500 });
+        return completion(body.model, "DEMO_MOD_REPLY");
+      },
+    });
+    const f = fixture(() => completion("local-model", "unused"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      f.save();
+      const folder = makeModFolder(f, "demo-kit", demoKitManifest(`http://127.0.0.1:${modServer.port}/v1`));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+
+      await session.sendLiteral("/provider ");
+      const pane = await session.waitForPane(
+        (text) =>
+          text.includes("gw-demo") &&
+          text.includes("mod demo-kit") &&
+          text.includes("local") &&
+          text.includes("settings · current"),
+        10_000,
+      );
+      expect(pane).toContain("gw-demo");
+      expect(pane).toContain("mod demo-kit");
+
+      for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to gw-demo with openai/gpt-4.1-mini.", TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("gw-demo");
+      expect(saved.models["gw-demo"]).toBe(DEMO_MODEL);
+
+      await session.sendLiteral("/provider ");
+      const currentPane = await session.waitForPane(
+        (text) =>
+          text.includes("gw-demo") &&
+          text.includes("mod demo-kit · current") &&
+          !text.includes("settings · current"),
+        10_000,
+      );
+      expect(currentPane).toContain("mod demo-kit · current");
+      await session.sendKeys("Escape");
+      await session.sendKeys("C-u");
+      await session.waitForComposer(TIMEOUT_MS);
+
+      await session.sendText("hello from mod connection");
+      await session.waitForReplyAndTurnEnd("DEMO_MOD_REPLY", TIMEOUT_MS);
+
+      expect(modRequests).toHaveLength(1);
+      expect(modRequests[0]?.path).toBe("/v1/chat/completions");
+      expect(modRequests[0]?.body.model).toBe(DEMO_MODEL);
+      expect(f.requests).toHaveLength(0);
+    } finally {
+      if (session) await session.kill();
+      modServer.stop(true);
+      f.close();
+    }
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("/provider keeps the active provider and names settings.json when a connection declares no models", async () => {
+    const f = fixture(() => completion("local-model", "LOCAL_STILL_ACTIVE"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      f.save();
+      const folder = makeModFolder(f, "quiet-kit", {
+        name: "quiet-kit",
+        version: "1.0.0",
+        description: "No declared models",
+        providers: {
+          "gw-quiet": {
+            protocol: "openai-chat-completions",
+            base_url: f.settings.providers.local.base_url,
+            auth: { type: "none" },
+          },
+        },
+      });
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+
+      await session.sendLiteral("/provider ");
+      await session.waitForPane(
+        (text) => text.includes("gw-quiet") && text.includes("mod quiet-kit"),
+        10_000,
+      );
+
+      for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("gw-quiet declares no models", TIMEOUT_MS);
+      await session.waitForText("settings.json", TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("local");
+
+      await session.sendText("still on local");
+      await session.waitForReplyAndTurnEnd("LOCAL_STILL_ACTIVE", TIMEOUT_MS);
+      expect(f.requests).toHaveLength(1);
+      expect(f.requests[0]?.body.model).toBe("local-model");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
+  const CONNECTION_MODEL = "connection-model";
+
+  /** Adds a settings.json connection `name` that points at the fixture server and saves one model for it. */
+  function addSettingsConnection(f: Fixture, name: string): void {
+    (f.settings.providers as Record<string, unknown>)[name] = {
+      protocol: "openai-chat-completions",
+      base_url: f.settings.providers.local.base_url,
+      auth: { type: "none" },
+      model_metadata: { [CONNECTION_MODEL]: { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+    };
+    (f.settings.models as Record<string, unknown>)[name] = CONNECTION_MODEL;
+    f.save();
+  }
+
+  for (const name of ["ai-gateway", "vercel"]) {
+    test.skipIf(!tmuxAvailable())(`/provider switches to a settings connection named ${name}, saves it, and sends the next prompt there`, async () => {
+      const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+      let session: TmuxSession | null = null;
+      try {
+        delete (f.settings.providers as Record<string, unknown>).remote;
+        delete (f.settings.models as Record<string, unknown>).remote;
+        addSettingsConnection(f, name);
+
+        session = await openTui(f);
+        await session.waitForComposer(TIMEOUT_MS);
+        await session.sendLiteral("/provider ");
+        await waitForPane(session, (text) => text.includes(name) && text.includes("settings"), 10_000);
+
+        for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
+        await session.sendKeys("Enter");
+        await session.waitForText(`Switched to ${name} with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
+
+        const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+        expect(saved.provider).toBe(name);
+
+        await session.waitForComposer(TIMEOUT_MS);
+        await session.sendText("hello connection");
+        await session.waitForReplyAndTurnEnd("CONNECTION_REPLY", TIMEOUT_MS);
+        expect(f.requests.at(-1)?.path).toBe("/v1/chat/completions");
+        expect(f.requests.at(-1)?.body.model).toBe(CONNECTION_MODEL);
+      } finally {
+        if (session) await session.kill();
+        f.close();
+      }
+    }, 60000);
+  }
+
+  test.skipIf(!tmuxAvailable())("/provider vercel then Down picks the vercel connection, not the built-in Vercel methods", async () => {
+    const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      addSettingsConnection(f, "vercel");
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider vercel");
+      await waitForPane(session, (text) => text.includes("settings"), 10_000);
+      await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText(`Switched to vercel with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("vercel");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("/status after a switch from the gateway to an auth-free connection names the configured provider, not AI_GATEWAY_API_KEY", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      f.settings.provider = "gateway";
+      f.save();
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider ");
+      await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
+      for (let i = 0; i < 4; i += 1) await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to local with local-model.", TIMEOUT_MS);
+
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/status");
+      await session.sendKeys("Enter");
+      const pane = await waitForPane(session, (text) => /\bAuth {2,}/.test(text));
+      const authLine = pane.split("\n").find((line) => /\bAuth {2,}/.test(line)) ?? "";
+      expect(authLine).toContain("configured provider");
+      expect(authLine).not.toContain("AI_GATEWAY_API_KEY");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("with no gateway credential, /provider to an auth-free connection then /status shows no missing credential, and a prompt reaches the connection", async () => {
+    const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      f.settings.provider = "gateway";
+      f.save();
+
+      session = await TmuxSession.create({
+        cwd: f.workspace,
+        env: { ...f.env, AI_GATEWAY_API_KEY: undefined },
+        width: 120,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider ");
+      await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
+      for (let i = 0; i < 4; i += 1) await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to local with local-model.", TIMEOUT_MS);
+
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/status");
+      await session.sendKeys("Enter");
+      const pane = await waitForPane(session, (text) => /\bAuth {2,}/.test(text));
+      expect(pane).toMatch(/Auth {2,}configured provider/);
+      expect(pane).not.toMatch(/Auth {2,}missing/);
+      expect(pane).not.toContain("configured provider credential is unavailable");
+      await session.sendKeys("Escape");
+
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendText("hello without a gateway key");
+      await session.waitForReplyAndTurnEnd("CONNECTION_REPLY", TIMEOUT_MS);
+      expect(f.requests.at(-1)?.body.model).toBe("local-model");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("/provider to a connection whose bearer variable is unset shows the unavailable notice and changes neither the provider nor settings.json", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    let session: TmuxSession | null = null;
+    try {
+      const before = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+
+      session = await TmuxSession.create({
+        cwd: f.workspace,
+        env: { ...f.env, FX_TEST_PROVIDER_TOKEN: undefined },
+        width: 120,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider ");
+      await waitForPane(session, (text) => text.includes("remote") && text.includes("settings"), 10_000);
+      for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("Configured provider authentication is unavailable.", TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("local");
+      expect(saved.models).toEqual(before.models);
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("/provider refuses a configured switch while a built-in provider preparation is pending, and changes nothing", async () => {
+    let catalogArrived!: () => void;
+    const catalogRequested = new Promise<void>((resolve) => { catalogArrived = resolve; });
+    let releaseCatalog!: () => void;
+    const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+    // The gateway switch's preparation asks for the catalog; the fake holds that
+    // answer until the test releases it, so the preparation stays pending.
+    const gateway = startFakeGateway([], {
+      models: async () => {
+        catalogArrived();
+        await catalogReleased;
+        return [{ id: "openai/gpt-5-mini", type: "language" }];
+      },
+    });
+    const f = fixture(() => completion("local-model", "unused"));
+    let session: TmuxSession | null = null;
+    try {
+      const env = {
+        ...f.env,
+        AI_GATEWAY_API_KEY: "gateway-test-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      };
+      session = await TmuxSession.create({ cwd: f.workspace, env, width: 120, height: 40 });
+      await session.waitForComposer(TIMEOUT_MS);
+
+      await session.sendLiteral("/provider vercel ");
+      await waitForPane(session, (text) => text.includes("api-key"), 10_000);
+      await session.sendLiteral("api-key ");
+      await waitForPane(session, (text) => text.includes("env"), 10_000);
+      await session.sendLiteral("env");
+      await session.sendKeys("Enter");
+      await catalogRequested;
+
+      await session.sendLiteral("/provider ");
+      await waitForPane(session, (text) => text.includes("remote") && text.includes("settings"), 10_000);
+      for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("Provider preparation is still in progress. ctrl+c cancels.", TIMEOUT_MS);
+
+      expect(await session.capturePane()).not.toContain("Switched to remote with remote-model.");
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("local");
+    } finally {
+      releaseCatalog();
+      if (session) await session.kill();
+      gateway.stop();
+      f.close();
+    }
+  }, 90000);
+});
 
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {

@@ -55,7 +55,6 @@ const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const context_contract = @import("../workspace/context_contract.zig");
-const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const test_builtin_gateway = if (@import("builtin").is_test)
     @import("../../builtins/gateway.zig")
@@ -148,33 +147,40 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
     };
 }
 
-/// The agent a finished hook check is for (`Change.owner`). A screen change is the screen agent's. A pick and the
-/// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
-/// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`), and null once that agent or
-/// its instance closed: the close forgot it (`forgetAgent`), so its answer is dropped. One exception: main's model
-/// choice is the screen's selection, so main's pick applies only while main is on screen, and is dropped otherwise. A
-/// subagent keeps its own choice in its session, and a switch's notices and context need no screen, so those reach
-/// their agent wherever the screen is.
-pub fn gatedAgent(app: anytype, taken: *const app_hook_gate_runtime.Taken) ?@TypeOf(agents.screenAgentOf(app)) {
-    const App = @TypeOf(app.*);
-    const owner = taken.change.owner();
-    const screen = agents.screenAgentOf(app);
-    if (owner == .screen) return screen;
-    // The agent the check started for, while it is open: an agent or an instance that closed took its check with it.
-    const agent = if (comptime @hasDecl(App, "openAgentAt"))
-        app.openAgentAt(taken.agent_key) orelse return null
-    else if (@intFromPtr(screen) == taken.agent_key) screen else return null;
-    if (comptime @hasField(App, "main_agent")) {
-        if (owner == .pick and agent == &app.main_agent and agent != screen) return null;
-    }
-    return agent;
+/// What a finished hook check reaches: the agent it is for, or why it reaches none (`Reach`).
+pub fn GatedTarget(comptime Agent: type) type {
+    return union(enum) {
+        agent: Agent,
+        dropped: app_hook_gate_runtime.Reach,
+    };
 }
 
-/// Whether a finished hook check still targets the agent it was made for (`gatedAgent`) and that agent's session.
-pub fn gatedTargetIsCurrent(app: anytype, taken: *const app_hook_gate_runtime.Taken) bool {
+/// The one decision of where a finished hook check lands (R2.1), so every finish applies it to the right agent or
+/// names why it was dropped. A screen change is the screen agent's, in the session it was made in. A pick and the
+/// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
+/// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`); an agent or instance that
+/// closed took its check with it (`forgetAgent`). One exception: main's model choice is the screen's selection, so
+/// main's pick applies only while main is on screen. A subagent keeps its own choice in its session, and a switch's
+/// notices and context need no screen, so those reach their agent wherever the screen is.
+pub fn gatedTarget(app: anytype, taken: *const app_hook_gate_runtime.Taken) GatedTarget(@TypeOf(agents.screenAgentOf(app))) {
     const App = @TypeOf(app.*);
-    const agent = gatedAgent(app, taken) orelse return false;
-    return app_hook_gate_runtime.isCurrentTarget(taken, @intFromPtr(agent), app_session_runtime.Runtime(App).activeSessionId(agent));
+    const owner = taken.change.owner();
+    const key = taken.agent_key orelse return .{ .dropped = .agent_closed };
+    const screen = agents.screenAgentOf(app);
+    const agent = switch (owner) {
+        .screen => screen,
+        .pick, .switched => (if (comptime @hasDecl(App, "openAgentAt"))
+            app.openAgentAt(key)
+        else if (@intFromPtr(screen) == key) screen else null) orelse return .{ .dropped = .agent_closed },
+    };
+    if (@intFromPtr(agent) != key) return .{ .dropped = .screen_changed };
+    if (comptime @hasField(App, "main_agent")) {
+        if (owner == .pick and agent == &app.main_agent and agent != screen) return .{ .dropped = .screen_changed };
+    }
+    if (!app_hook_gate_runtime.sameSession(taken, app_session_runtime.Runtime(App).activeSessionId(agent))) {
+        return .{ .dropped = .session_changed };
+    }
+    return .{ .agent = agent };
 }
 
 /// The instruction filter state for a context gather on this agent: the lifecycle that the user's
@@ -1267,6 +1273,12 @@ pub fn Runtime(comptime App: type) type {
             // prompt when the turn started, so the turn context names what its
             // requests use. Null between turns.
             const turn_selection = agent.worker.activeTurnSelection();
+            // The level those requests run at for the turn's effort, read as
+            // the request reads the model's levels (`model_capabilities.effectiveEffort`).
+            var runs_at: types.ReasoningEffort = .auto;
+            if (turn_selection) |selection| {
+                runs_at = model_capabilities.effectiveEffort(app_callbacks.Bindings(App).agentAvailableModelCapabilities(@ptrCast(agent), model), selection.effort);
+            }
             try app.contextRegistry().appendDefaultTransient(.{
                 .workspace_root = workspace.root,
                 .host_workspace = if (host_workspace) |info| .{
@@ -1281,7 +1293,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagents = subagents,
                 .turn_selection = if (turn_selection) |*selection| .{
                     .provider = selection.provider.label(),
-                    .effort = selection.effort.label(),
+                    .effort = runs_at.label(),
                     .fast_mode = selection.fast_mode,
                     .ultrafast_mode = selection.ultrafast_mode,
                 } else null,
@@ -1350,23 +1362,6 @@ pub fn Runtime(comptime App: type) type {
                 app.writeDomainNotice(.{ .topic = "context", .tone = .neutral, .body = body }, true) catch |write_err|
                     debug_trace.logf("context", "event=missing_instructions_notice_failed err={s}", .{@errorName(write_err)});
             };
-        }
-
-        pub fn fetchModelIds(
-            app: *App,
-            provider: model_catalog.Provider,
-            catalog_endpoint: []const u8,
-        ) !std.ArrayList([]u8) {
-            const result = model_catalog.fetchWithPublicFallback(provider, app.alloc, .{
-                .access = app.auth.modelCatalogAccess(),
-                .endpoint = catalog_endpoint,
-            });
-            var catalog = switch (result) {
-                .loaded => |loaded| loaded.catalog,
-                .failed => |failed| return failed.failure.asError(),
-            };
-            defer model_catalog.freeModelCatalog(app.alloc, &catalog);
-            return model_catalog.projectModelIds(app.alloc, catalog.items);
         }
 
         pub fn processQueuedPrompt(
@@ -1511,6 +1506,32 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// A compaction that runs at once shows its note once the compactor
+        /// has found turns to compact, before any request: one that finds
+        /// none drops nothing, so it shows none.
+        const ManualCompactionNote = struct {
+            arena: std.mem.Allocator,
+            deps: *const runtime_deps.AgentRuntimeDeps,
+            model: []const u8,
+
+            fn show(context: *anyopaque) anyerror!void {
+                const self: *const ManualCompactionNote = @ptrCast(@alignCast(context));
+                showManualCompactionNote(self.arena, self.deps, self.model);
+            }
+        };
+
+        /// Shows before the compaction sends anything, so the Esc it names
+        /// still cancels it with nothing lost. The note is display only.
+        fn showManualCompactionNote(arena: std.mem.Allocator, deps: *const runtime_deps.AgentRuntimeDeps, model: []const u8) void {
+            const note = agent_runtime.manualCompactionNote(arena, deps.agent_stream_provider, model, .escape_key) catch |err| {
+                debug_trace.logf("context_compaction", "manual compaction note not built: {s}", .{@errorName(err)});
+                return;
+            } orelse return;
+            deps.pushContextInformation(note) catch |err| {
+                debug_trace.logf("context_compaction", "manual compaction note not shown: bytes={d} err={s}", .{ note.len, @errorName(err) });
+            };
+        }
+
         fn compactWithActivity(
             app: *App,
             agent: *AppAgent,
@@ -1532,7 +1553,9 @@ pub fn Runtime(comptime App: type) type {
             // right before the next message is sent: only that request can
             // go to the provider exactly as the conversation went before.
             if (job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null) {
-                agent.session.agent.compaction_requested = true;
+                // A /compact that repeats the one waiting on the same model adds no compaction, so no second note.
+                if (!agent.session.agent.compactionRequestedFor(job.model)) showManualCompactionNote(arena, &deps, job.model);
+                agent.session.agent.requestCompaction(job.model);
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
             }
@@ -1587,11 +1610,13 @@ pub fn Runtime(comptime App: type) type {
             // go into a new summary with every other turn, however small, as
             // the next turn would compact them.
             const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
             // The summary works in the allocator under the arena, which
             // frees as the summary goes (`compactor.compact`).
             const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
                 .operation_id = operation_id,
                 .activity_origin = .manual,
+                .before_summary = .{ .context = &note, .run_fn = ManualCompactionNote.show },
                 .instructions = pre_compact.instructions,
                 .compactor = .{
                     .history = job.history,
@@ -1602,6 +1627,7 @@ pub fn Runtime(comptime App: type) type {
                     .cancel_flag = &agent.worker.worker_cancel_requested,
                     .trace_ctx = .{ .turn_id = job.turn_id },
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
+                    .toolbox_name = toolbox.call_name,
                     .fold_every_turn = refold != null,
                 },
             }) catch |err| {
@@ -1613,8 +1639,8 @@ pub fn Runtime(comptime App: type) type {
                 // This `/compact` is the newest request and found nothing to
                 // compact, so it also answers an earlier `/compact` that
                 // waited for the next turn.
-                if (agent.session.agent.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
-                agent.session.agent.compaction_requested = false;
+                if (agent.session.agent.requested_compaction != null) debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
+                agent.session.agent.requested_compaction = null;
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
             }
         }
@@ -1673,6 +1699,7 @@ pub fn Runtime(comptime App: type) type {
                 error.OutOfMemory => error.OutOfMemory,
                 error.Cancelled => error.Cancelled,
                 error.Failed => error.ProviderFailed,
+                error.ReceiverRestarting => error.ReceiverRestarting,
             };
         }
 
@@ -1708,6 +1735,7 @@ pub fn Runtime(comptime App: type) type {
                 error.OutOfMemory => error.OutOfMemory,
                 error.Cancelled => error.Cancelled,
                 error.Failed => error.ProviderFailed,
+                error.ReceiverRestarting => error.ReceiverRestarting,
             };
             return switch (app_agents_runtime.waitForCompletion(&completion, cancel, turn.workerRuntime())) {
                 .completed => .completed,
@@ -1917,6 +1945,22 @@ pub fn Runtime(comptime App: type) type {
             try writer.writeAll(body);
         }
 
+        /// The parent's run that `job` is a turn of, or null. Work the parent
+        /// started runs as a subagent turn, as it does without a child agent:
+        /// the parent's steering is labeled as its feedback, and the reviewer
+        /// judges it against the root user's requests. Its turns carry the
+        /// run's work id: the parent's message, and the continuation of a
+        /// turn it stopped. A turn that carries none is not the parent's, even
+        /// while the run is still installed: the user's prompt that runs after
+        /// the parent's turn, such as an image or `$skill` it handed off to,
+        /// or a report from the subagent's own child.
+        fn parentRunOf(child_run: ?*agents.ChildRun, job: worker_runtime.QueuedPrompt) ?*agents.ChildRun {
+            const run = child_run orelse return null;
+            if (!run.startedByParent()) return null;
+            const work_id = job.work_id orelse return null;
+            return if (std.mem.eql(u8, work_id, run.work_id)) run else null;
+        }
+
         fn buildQueuedPromptConfig(
             app: *App,
             agent: *AppAgent,
@@ -1931,11 +1975,7 @@ pub fn Runtime(comptime App: type) type {
             const prompt_policy = app.promptPolicy(agent);
             const workspace = turnWorkspace(app);
             const child_run = childRun(agent);
-            // Work the parent started runs as a subagent turn, as it does
-            // without a child agent: the parent's steering is labeled as
-            // its feedback, and the reviewer judges it against the root
-            // user's requests.
-            const parent_run: ?*agents.ChildRun = if (child_run) |run| (if (run.startedByParent()) run else null) else null;
+            const parent_run = parentRunOf(child_run, job);
             return .{
                 .system_prompt = if (child_run) |run|
                     if (run.system_prompt.len > 0) run.system_prompt else prompt_policy.system_prompt
@@ -1961,7 +2001,7 @@ pub fn Runtime(comptime App: type) type {
                 .cancel_flag = &agent.worker.worker_cancel_requested,
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
-                .yield_flag = &agent.worker.yield_requested,
+                .yield_flag = agent.worker.restartFlag(),
                 .review_enabled = false,
                 .fast_mode = job.agent_settings.fast_mode,
                 .ultrafast_mode = job.agent_settings.ultrafast_mode,
@@ -2663,68 +2703,6 @@ fn testAgentStreamProvider(stream_fn: agent_stream_provider.StreamFn) agent_stre
     var provider = test_builtin_gateway.agent_stream_provider;
     provider.stream_fn = stream_fn;
     return provider;
-}
-
-const TestCatalogProvider = struct {
-    saw_expected_input: bool = false,
-
-    fn appendEntry(
-        alloc: Allocator,
-        catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
-        id_text: []const u8,
-    ) !void {
-        const id = try alloc.dupe(u8, id_text);
-        errdefer alloc.free(id);
-        const model_type = try alloc.dupe(u8, "language");
-        errdefer alloc.free(model_type);
-        try catalog.append(alloc, .{ .id = id, .model_type = model_type });
-    }
-
-    fn fetch(
-        raw_context: ?*anyopaque,
-        alloc: Allocator,
-        input: model_catalog.FetchInput,
-    ) Allocator.Error!model_catalog.ProviderResult {
-        const self: *TestCatalogProvider = @ptrCast(@alignCast(raw_context.?));
-        self.saw_expected_input =
-            std.mem.eql(u8, input.access.authorizationCredential() orelse "", "api-key") and
-            input.access.teamContext() == null and
-            input.access.credentialSource() == .ai_gateway_api_key and
-            std.mem.eql(u8, input.endpoint, "/catalog") and
-            input.cancel_flag == null and
-            input.view == .full;
-
-        var catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
-        errdefer model_catalog.freeModelCatalog(alloc, &catalog);
-        try appendEntry(alloc, &catalog, "provider/first");
-        try appendEntry(alloc, &catalog, "provider/second");
-        return .{ .catalog = catalog };
-    }
-};
-
-test "app model id loading uses the injected catalog provider" {
-    const alloc = std.testing.allocator;
-    var app = try FakeApp.init(alloc);
-    defer app.deinit();
-    var test_provider = TestCatalogProvider{};
-
-    var ids = try Runtime(FakeApp).fetchModelIds(
-        &app,
-        .{
-            .context = @ptrCast(&test_provider),
-            .fetch_fn = TestCatalogProvider.fetch,
-        },
-        "/catalog",
-    );
-    defer {
-        for (ids.items) |id| alloc.free(id);
-        ids.deinit(alloc);
-    }
-
-    try std.testing.expect(test_provider.saw_expected_input);
-    try std.testing.expectEqual(@as(usize, 2), ids.items.len);
-    try std.testing.expectEqualStrings("provider/first", ids.items[0]);
-    try std.testing.expectEqualStrings("provider/second", ids.items[1]);
 }
 
 test "a saved write or edit call names the path its arguments give" {
@@ -3816,7 +3794,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     for (job.history) |turn| try app.agent().session.appendHistoryEntry(alloc, turn);
     // An earlier `/compact` on a model whose provider compacts asked the next
     // turn to compact; this one, after a switch to this model, does it.
-    app.agent().session.agent.compaction_requested = true;
+    app.agent().session.agent.requestCompaction("fixture/model");
 
     const Worker = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -3869,14 +3847,14 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     const pending_activity = app.agent().worker.compactionActivitySnapshot();
     try std.testing.expectEqual(compaction_activity.Stage.publication, pending_activity.operation.?.phase.running);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
-    try std.testing.expect(app.agent().session.agent.compaction_requested);
+    try std.testing.expect(app.agent().session.agent.requested_compaction != null);
     app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;
     // The committed compaction did what was asked: the next turn does not
     // compact again.
-    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
     var tail_events = app.agent().worker.takeEvents();
     defer tail_events.deinit(std.heap.c_allocator);
@@ -3935,7 +3913,7 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     // oldest, so with one turn it finds nothing to compact: only the repair
     // compacts it.
     var job = worker_runtime.ContextCompactionTask{
-        .model = try alloc.dupe(u8, "google/gemini-3-pro"),
+        .model = try alloc.dupe(u8, "google/gemini-3-flash"),
         .api_key = try alloc.dupe(u8, "api-key"),
         .credential_source = .ai_gateway_api_key,
         .history = try alloc.alloc(types.HistoryTurn, 2),
@@ -4038,7 +4016,7 @@ test "a manual compaction that finds nothing to compact settles an earlier pendi
     // One short turn: a compaction keeps the newest turns, so it finds
     // nothing to compact.
     var job = worker_runtime.ContextCompactionTask{
-        .model = try alloc.dupe(u8, "google/gemini-3-pro"),
+        .model = try alloc.dupe(u8, "google/gemini-3-flash"),
         .api_key = try alloc.dupe(u8, "api-key"),
         .credential_source = .ai_gateway_api_key,
         .history = try alloc.alloc(types.HistoryTurn, 1),
@@ -4053,14 +4031,14 @@ test "a manual compaction that finds nothing to compact settles an earlier pendi
     // An earlier `/compact` on a model whose provider compacts asked the next
     // turn to compact. This `/compact`, after a switch to a model without
     // provider compaction, answers it, though it finds nothing to compact.
-    app.agent().session.agent.compaction_requested = true;
+    app.agent().session.agent.requestCompaction("fixture/model");
     try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
-    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
     try std.testing.expectEqual(compaction_activity.Outcome.no_op, app.agent().worker.compactionActivitySnapshot().operation.?.phase.terminal.outcome);
 
     // With no request pending, nothing is dropped and nothing is traced.
     try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
-    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expect(app.agent().session.agent.requested_compaction == null);
     try std.testing.expectEqual(@as(usize, 0), gateway.requests);
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
     var events = app.agent().worker.takeEvents();
@@ -4381,7 +4359,20 @@ test "a cancel during a child's expired Codex login refresh ends the child's run
         .provider = .codex,
     });
     defer admission.deinit(alloc);
-    var cancel = std.atomic.Value(bool).init(true);
+    var cancel = std.atomic.Value(bool).init(false);
+    const GatedRefresh = struct {
+        cancel: *std.atomic.Value(bool),
+
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            self.cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            return error.TestUnexpectedResult;
+        }
+    };
+    var refresh: GatedRefresh = .{ .cancel = &cancel };
+    app.auth.oauth_transport = .{ .context = &refresh, .execute_fn = GatedRefresh.execute };
 
     try std.testing.expectError(error.Cancelled, Runtime(FakeApp).prepareChildRunBase(
         &app,
@@ -4557,6 +4548,8 @@ test "a subagent's turn its parent started trusts the run's root request, never 
     var job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, job);
     job.author = .parent;
+    // The parent's message carries the run's work id (`startInContext`).
+    job.work_id = try alloc.dupe(u8, "work-1");
     var tool_projection = tool_projection_mod.EffectiveToolProjection{
         .advertised_names = try alloc.alloc([]const u8, 0),
         .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
@@ -4568,6 +4561,57 @@ test "a subagent's turn its parent started trusts the run's root request, never 
 
     try std.testing.expect(config.origin == .subagent);
     try std.testing.expectEqualStrings("current_request: ROOT_REQUEST\n", config.root_user_intent_context);
+}
+
+test "a turn on a subagent that carries no work id of its parent's run is a root turn, though the run stays installed" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .rules = .{},
+    });
+    // The parent's run ended, and the app installs no other run until the
+    // user's own turn needs one, so the parent's stays installed.
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child"),
+        .admission = admission,
+        .authority_resolver = undefined,
+        .root_user_intent_context = try alloc.dupe(u8, "current_request: ROOT_REQUEST\n"),
+        .work_id = try alloc.dupe(u8, "work-1"),
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    var tool_projection = tool_projection_mod.EffectiveToolProjection{
+        .advertised_names = try alloc.alloc([]const u8, 0),
+        .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
+        .custom_guidance = try alloc.dupe(u8, ""),
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
+    };
+    defer tool_projection.deinit(alloc);
+    // The user's prompt that the parent's turn handed off to, and a report
+    // from the subagent's own child, each start a turn of their own.
+    for ([_]types.MessageAuthor{ .user, .child }) |author| {
+        var job = try makeQueuedPrompt(alloc);
+        defer worker_runtime.freeQueuedPrompt(alloc, job);
+        job.author = author;
+        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+        try std.testing.expect(config.origin == .root);
+        try std.testing.expectEqualStrings("", config.root_user_intent_context);
+    }
+    // A turn of another work of the parent's is not this run's either.
+    var other = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, other);
+    other.author = .parent;
+    other.work_id = try alloc.dupe(u8, "work-0");
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    try std.testing.expect(config.origin == .root);
 }
 
 test "app agent runtime highlights shell command rows over the tool text base" {

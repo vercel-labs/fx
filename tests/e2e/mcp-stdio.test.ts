@@ -189,7 +189,8 @@ function createRoot(
   scriptPath: string,
   options: RootOptions = {},
 ): FixtureRoot {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-mcp-${label}-`)));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-mcp-${label}-`)));
   cleanupRoot = root;
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -6891,6 +6892,55 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       const helpFor = (name: string) =>
         `mcp_fixture_${name}\nReads a file.\n\n${after}Arguments, as one JSON object:\n  text: string\n`;
       expect(seen).toContain(`${helpFor("read_vt")}vt=0\n${helpFor("read_ff")}ff=0\n`);
+      expect(seen).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
+    }, 90_000);
+  }
+
+  for (const instructions of [true, false]) {
+    test(`help drops a description's leading line break and pads no blank argument description, ${instructions ? "with" : "without"} the server's instructions`, async () => {
+      const root = createRoot(`bridge-help-lead-break-${instructions ? "on" : "off"}`, MODERN_FIXTURE);
+      const profilePath = join(root.home, ".fx", "mcp.json");
+      const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+      if (!instructions) profile.mcp.fixture.environment.FX_MCP_NO_INSTRUCTIONS = "1";
+      profile.mcp.fixture.environment.FX_MCP_LIST_REPLY = listReply([
+        textTool("lead_break", "\nReads after a break."),
+        {
+          name: "arg_blank",
+          description: "Reads a file.",
+          inputSchema: { type: "object", properties: { text: { type: "string", description: "   \n\u000b" } }, required: ["text"] },
+        },
+      ]);
+      writeFileSync(profilePath, JSON.stringify(profile));
+      const seen = shellOutput(await runBridgeCommand(root, [
+        `"${FX_BIN}" mcp call help mcp_fixture_lead_break; echo "lead=$?"`,
+        `"${FX_BIN}" mcp call help mcp_fixture_arg_blank; echo "arg=$?"`,
+      ].join("\n")));
+      const after = instructions ? "Server instructions: Use the modern echo tool.\n\n" : "";
+      const helpFor = (name: string, description: string) =>
+        `mcp_fixture_${name}\n${description}\n\n${after}Arguments, as one JSON object:\n  text: string\n`;
+      expect(seen).toContain(`${helpFor("lead_break", "Reads after a break.")}lead=0\n${helpFor("arg_blank", "Reads a file.")}arg=0\n`);
+      expect(seen).not.toMatch(/[ \t]\n/);
+    }, 90_000);
+  }
+
+  for (const instructions of [true, false]) {
+    test(`help calls a tool whose description is only whitespace an MCP tool, as one with none, ${instructions ? "with" : "without"} the server's instructions`, async () => {
+      const root = createRoot(`bridge-help-blank-description-${instructions ? "on" : "off"}`, MODERN_FIXTURE);
+      const profilePath = join(root.home, ".fx", "mcp.json");
+      const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+      if (!instructions) profile.mcp.fixture.environment.FX_MCP_NO_INSTRUCTIONS = "1";
+      profile.mcp.fixture.environment.FX_MCP_LIST_REPLY = listReply([
+        textTool("blank_none", ""),
+        textTool("blank_breaks", "\n\u000b"),
+        textTool("blank_mixed", "\t\r\n\u000c "),
+      ]);
+      writeFileSync(profilePath, JSON.stringify(profile));
+      const names = ["blank_none", "blank_breaks", "blank_mixed"];
+      const seen = shellOutput(await runBridgeCommand(root, names.map((name) => `"${FX_BIN}" mcp call help mcp_fixture_${name}; echo "${name}=$?"`).join("\n")));
+      const after = instructions ? "Server instructions: Use the modern echo tool.\n\n" : "";
+      for (const name of names) {
+        expect(seen).toContain(`mcp_fixture_${name}\nMCP tool\n\n${after}Arguments, as one JSON object:\n  text: string\n${name}=0\n`);
+      }
       expect(seen).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/);
     }, 90_000);
   }

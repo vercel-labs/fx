@@ -9,7 +9,7 @@ import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, create
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { makePrivateCa } from "./fixtures/private-ca";
-import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
+import { endedLogLines, holdChildAnswer, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
@@ -894,7 +894,7 @@ describe("configured providers", () => {
 
       const blank = await runFx(["status"], { cwd: f.workspace, env: { ...f.env, FX_MODEL: "   " } });
       expect(blank.code).toBe(1);
-      expect(blank.stderr).toBe("fx: no model is selected for this connection; save one under \"models\" in ~/.fx/settings.json, or set a model for this run with --model or FX_MODEL\n");
+      expect(blank.stderr).toBe("fx: no model is selected for this connection; save one under \"models\" in ~/.fx/settings.json, choose one with /model in a session, or set a model for this run with --model or FX_MODEL\n");
       expect(chatModels()).toHaveLength(2);
       expect(JSON.parse(readFileSync(f.settingsPath, "utf8")).models.local).toBeUndefined();
     } finally { f.close(); }
@@ -1090,7 +1090,7 @@ describe("custom connection options", () => {
     } finally { f.close(); }
   }, 45000);
 
-  test("effort: a configured level the model does not declare is not sent, and one line says so", async () => {
+  test("effort: a configured level the model does not declare runs at the declared level it fits to, and no line says so", async () => {
     let calls = 0;
     const f = fixture(body => ++calls === 1 ? toolCompletion(body.model, "read_file", { path: "note.txt" }) : completion(body.model, "read complete"));
     try {
@@ -1099,19 +1099,21 @@ describe("custom connection options", () => {
       f.save();
       const undeclared = await runFx(["ask", "--json", "--no-save", "Read note.txt"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (undeclared.code !== 0) throw new Error(undeclared.stdout + undeclared.stderr);
-      // Two requests in one session, one notice.
+      // A model that declares no level gets none, on every request, and no
+      // line says so.
       expect(f.requests).toHaveLength(2);
       expect(f.requests.every(request => request.body.reasoning_effort === undefined)).toBe(true);
-      expect(occurrences(undeclared.stderr, "high is not available for local-model")).toBe(1);
-      expect(undeclared.stderr).toContain("Effort high is not available for local-model, so it is not sent. To offer it, add it to the model's reasoning_efforts in settings.json.");
+      expect(undeclared.stderr).not.toContain("is not available for");
 
+      // With low declared, a saved high runs at low: the highest declared
+      // level at or below it.
       metadata(f).reasoning_efforts = { low: { reasoning_effort: "low" } };
       f.save();
       calls = 1;
       const other = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (other.code !== 0) throw new Error(other.stdout + other.stderr);
-      expect(f.requests[2].body.reasoning_effort).toBeUndefined();
-      expect(occurrences(other.stderr, "high is not available for local-model")).toBe(1);
+      expect(f.requests[2].body.reasoning_effort).toBe("low");
+      expect(other.stderr).not.toContain("is not available for");
 
       (f.settings as any).effort = "low";
       f.save();
@@ -1274,7 +1276,7 @@ describe("custom connection options", () => {
       expect(titleCalls[0].path).toBe("/v1/chat/completions");
       expect(titleCalls[0].authorization).toBeNull();
       expect(JSON.stringify(titleCalls[0].body.messages)).toContain("refactor the renderer loop");
-      const titles = rootSessionIds(f.home).map(id => (logLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
+      const titles = rootSessionIds(f.home).map(id => (endedLogLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
       expect(titles).toEqual(["Renderer Loop Refactor"]);
     } finally { f.close(); }
   }, 40000);
@@ -1368,7 +1370,7 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
     } finally { f.close(); }
   }, 45000);
 
-  test("effort: a declared level sends its fields over the model's own, and one the model does not declare is left out with one line", async () => {
+  test("effort: a declared level sends its fields over the model's own, and one the model does not declare sends the level it fits to", async () => {
     const f = protocolFixture();
     try {
       Object.assign(metadata(f), { request: { temperature: 0.2 }, reasoning_efforts: { high: { ...effort, temperature: 0.7 } } });
@@ -1388,8 +1390,11 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       f.save();
       const undeclared = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       if (undeclared.code !== 0) throw new Error(undeclared.stdout + undeclared.stderr);
-      expect(sent(f)[2].body[effortKey]).toBeUndefined();
-      expect(occurrences(undeclared.stderr, "low is not available for local-model")).toBe(1);
+      // No declared level is at or below low, so the lowest declared one,
+      // high, is sent with its own fields.
+      expect(sent(f)[2].body[effortKey]).toEqual((effort as any)[effortKey]);
+      expect(sent(f)[2].body.temperature).toBe(0.7);
+      expect(undeclared.stderr).not.toContain("is not available for");
     } finally { f.close(); }
   }, 60000);
 
@@ -1465,7 +1470,7 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
       expect(sent(f).filter(request => request.body.model === "title-model")).toHaveLength(1);
-      const titles = rootSessionIds(f.home).map(id => (logLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
+      const titles = rootSessionIds(f.home).map(id => (endedLogLines(f.home, id) as any[]).filter(line => line.kind === "set" && line.key === "title").at(-1)?.value);
       expect(titles).toEqual(["Renderer Loop Refactor"]);
     } finally { f.close(); }
   }, 45000);
@@ -2834,9 +2839,9 @@ describe("outbound proxy", () => {
       expect(proxy.heads).toEqual([]);
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).toContain("variable=HTTPS_PROXY reason=unsupported_scheme scheme=socks5");
-      // The user sees it once, not only in the trace.
-      const note = "fx ask: note: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly.";
-      expect(result.stderr.split(note).length - 1).toBe(1);
+      // The user sees it once, as a warning, not only in the trace.
+      const warning = "fx ask: warning: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly.";
+      expect(result.stderr.split(warning).length - 1).toBe(1);
       expect(trace.includes(password) || trace.includes(user) || result.stderr.includes(password)).toBe(false);
     } finally { proxy.close(); f.close(); }
   }, 60000);

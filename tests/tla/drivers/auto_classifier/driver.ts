@@ -290,10 +290,10 @@ async function chatRun(helpers: any, scratch: string, c: ChatCase, timeoutMs: nu
           protocol: "openai-chat-completions",
           base_url: `http://127.0.0.1:${server.port}/v1`,
           auth: { type: "none" },
-          model_metadata: { "deepseek-thinking": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+          model_metadata: { "test-local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
         },
       },
-      models: { local: "deepseek-thinking" },
+      models: { local: "test-local-model" },
     }), { mode: 0o600 });
     const elsewhere = `http://127.0.0.1:${server.port}/unexpected-gateway`;
     const run = await runFx(home, workspace, {

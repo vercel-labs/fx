@@ -2387,9 +2387,11 @@ pub const user_question_tool_name = "ask_user_question";
 /// The answered questions in a question tool's result, in its order. Null for
 /// any other text, such as fx's note that the user cancelled the question or
 /// that no one could answer it. Only the answers must be there; a missing
-/// question reads as empty. The strings borrow `output` or `arena`.
+/// question reads as empty. fx writes each question and answer as a JSON
+/// string (`question_answer.encodeJson`), so a list with one as an array of
+/// numbers is no answer list. The strings borrow `output` or `arena`.
 pub fn answeredQuestions(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!?[]const QuestionAnswer {
-    return json_decode.parseFromSliceLeaky([]const QuestionAnswer, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    return json_decode.text_only.parseFromSliceLeaky([]const QuestionAnswer, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -2443,6 +2445,41 @@ test "only a question's listed answers are the user's answer" {
     }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .success, note));
 }
 
+fn fuzzAnsweredQuestions(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [2048]u8 = undefined;
+    const output = buffer[0..@intCast(smith.slice(&buffer))];
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const pairs = try answeredQuestions(arena_state.allocator(), output);
+    // A result is the user's answer exactly when it lists answers.
+    try std.testing.expectEqual(pairs != null, try isUserAnswer(std.testing.allocator, user_question_tool_name, .success, output));
+    // What lists answers holds text, as fx writes it.
+    for (pairs orelse &.{}) |pair| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(pair.question));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(pair.answer));
+    }
+}
+
+test "a question's saved result lists answers that are text, or none, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzAnsweredQuestions, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]",
+            "[{\"answer\":\"Run tests\"}]",
+            "[]",
+            "(user cancelled the question)",
+            // Text as an array of numbers, which fx never writes, and an
+            // escape of half a surrogate pair.
+            "[{\"question\":\"Ship?\",\"answer\":[121,101,115]}]",
+            "[{\"answer\":[255]}]",
+            "[{\"answer\":\"\\ud800\"}]",
+        }) ++ @import("fuzz_corpus").question_answers_saved.*),
+    });
+}
+
+test "every saved input of the question_answers_saved fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").question_answers_saved);
+}
+
 test "a question's result gives each question with its answer, in order" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2458,6 +2495,17 @@ test "a question's result gives each question with its answer, in order" {
     try std.testing.expect(try answeredQuestions(arena, "(user cancelled the question)") == null);
     // A question that is not a string makes the text no answer list.
     try std.testing.expect(try answeredQuestions(arena, "[{\"question\":5,\"answer\":\"Run tests\"}]") == null);
+    // So does a question or an answer as an array of numbers, which fx never
+    // writes: "yes", a byte that is not UTF-8, and "Ship?".
+    for ([_][]const u8{
+        "[{\"question\":\"Ship?\",\"answer\":[121,101,115]}]",
+        "[{\"answer\":[255]}]",
+        "[{\"question\":[83,104,105,112,63],\"answer\":\"yes\"}]",
+    }) |text| {
+        try std.testing.expect(try answeredQuestions(arena, text) == null);
+        try std.testing.expect(try questionAnswers(arena, text) == null);
+        try std.testing.expect(!try isUserAnswer(std.testing.allocator, "ask_user_question", .success, text));
+    }
     // An empty list is a list of no answers.
     try std.testing.expectEqual(@as(usize, 0), (try answeredQuestions(arena, "[]")).?.len);
     // A full batch of 20 reads whole, in order.
@@ -3296,11 +3344,13 @@ pub const AssistantHistoryTurn = struct {
 };
 
 /// A model request a previous fx process left unfinished, which a turn
-/// resumes: the record its turn saved last, if any, and whether it was
-/// interrupted more than a day ago.
+/// resumes: the record its turn saved last, if any, and the turn's abrupt
+/// deaths that the host counted.
 pub const RecoveryResume = struct {
     record: ?[32]u8 = null,
-    stale: bool = false,
+    /// The turn's abrupt deaths that the host counted (`recovery.zig`
+    /// `Start.crashes`).
+    crashes: u8 = 0,
     /// The request continues a turn that stopped between steps for the
     /// host's restart (`recovery.zig` `Start.continues`).
     continues: bool = false,

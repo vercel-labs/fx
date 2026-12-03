@@ -29,6 +29,19 @@ const Allocator = std.mem.Allocator;
 pub const socket_env = "FX_MCP_CALL_SOCKET";
 /// The token of the command that runs `fx mcp call`, valid until that command ends.
 pub const token_env = "FX_MCP_CALL_TOKEN";
+/// The file beside the socket that the bridge holds an exclusive lock on while
+/// it runs. The system lets the lock go when fx ends, even when it is killed,
+/// so a client that is refused can tell a dead fx from a full listen queue.
+pub const live_file = "live";
+
+/// The path of the live file beside the socket at `socket_path`, written in
+/// `buffer`, or null when the socket path has no directory or does not fit.
+pub fn livePath(buffer: []u8, socket_path: []const u8) ?[]const u8 {
+    const dir = std.Io.Dir.path.dirname(socket_path) orelse return null;
+    var writer: std.Io.Writer = .fixed(buffer);
+    writer.print("{s}/{s}", .{ dir, live_file }) catch return null;
+    return writer.buffered();
+}
 
 /// The longest request line the bridge reads.
 pub const max_request_bytes: usize = 1024 * 1024;

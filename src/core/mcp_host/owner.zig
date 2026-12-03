@@ -1533,6 +1533,7 @@ fn readExact(conn: *Connection, buffer: []u8) !void {
 }
 
 const testing = std.testing;
+const testing_pid = @import("../shared/testing_pid.zig");
 const fake_server = @import("fake_server.zig");
 
 const test_key: core.Key = "00112233445566778899aabbccddeeff".*;
@@ -1700,15 +1701,30 @@ fn pidFromAnswer(answer: []const u8) !std.posix.pid_t {
     const at = std.mem.find(u8, answer, "pid=") orelse return error.NoPid;
     const digits = answer[at + 4 ..];
     const end = std.mem.findNone(u8, digits, "0123456789") orelse digits.len;
-    return std.fmt.parseInt(std.posix.pid_t, digits[0..end], 10);
+    return testing_pid.parse(digits[0..end]);
 }
 
+/// Whether process `pid` still runs. A pid that does not name one process
+/// fails before the probe: signal 0 to 0 or -1 would probe a whole group.
 fn running(pid: std.posix.pid_t) !bool {
-    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+    std.posix.kill(try testing_pid.check(pid), @fromBackingInt(@intCast(0))) catch |err| switch (err) {
         error.ProcessNotFound => return false,
         else => return err,
     };
     return true;
+}
+
+test "a pid a fake server reports must name one process before a test probes it" {
+    try testing.expectEqual(@as(std.posix.pid_t, 4242), try pidFromAnswer("pid=4242 ok"));
+    try testing.expectError(error.NotOneProcess, pidFromAnswer("pid=1"));
+    try testing.expectError(error.NotOneProcess, pidFromAnswer("pid=0 ok"));
+    try testing.expectError(error.NotOneProcess, pidFromAnswer("pid="));
+}
+
+test "running refuses a pid that names no one process before it probes" {
+    try testing.expectError(error.NotOneProcess, running(1));
+    try testing.expectError(error.NotOneProcess, running(0));
+    try testing.expectError(error.NotOneProcess, running(-1));
 }
 
 fn registerFor(c: *TestClient, server: []const u8) !void {
@@ -1753,6 +1769,9 @@ test "cancelling a connection's reader ends it without closing the socket" {
     };
     var attempt: Attempt = .{};
     var task = try io.concurrent(Attempt.run, .{ stream, &attempt });
+    // The task borrows `attempt` and the stream: a test that fails before the
+    // cancel below leaves nothing running against them.
+    errdefer task.cancel(io);
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5_000;
     while (!attempt.in_read.load(.acquire)) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.ReaderNeverStarted;

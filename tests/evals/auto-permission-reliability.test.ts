@@ -10,7 +10,6 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HAS_API_KEY, runFx } from "./eval-helpers";
 
@@ -98,8 +97,9 @@ afterEach(() => {
 });
 
 function createRoot(): Root {
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(
-    mkdtempSync(join(tmpdir(), "fx-auto-permission-eval-")),
+    mkdtempSync(join("/tmp", "fx-auto-permission-eval-")),
   );
   const home = join(root, "home");
   const workspace = join(root, "workspace");

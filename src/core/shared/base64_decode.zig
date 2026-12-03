@@ -3,7 +3,7 @@
 //! and std.base64.standard.decoderWithIgnore(" \t\r\n") error and output semantics.
 const std = @import("std");
 
-pub const Error = std.base64.Error;
+const Error = std.base64.Error;
 
 const Variant = enum {
     standard,

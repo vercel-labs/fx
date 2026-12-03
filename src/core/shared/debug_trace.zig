@@ -1,5 +1,4 @@
 const std = @import("std");
-const text_utils = @import("text_utils.zig");
 const build_options = @import("build_options");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
@@ -212,13 +211,15 @@ inline fn phraseIdxForCode(c: u8) ?u8 {
     return null;
 }
 
+const max_packed_args: usize = 24;
+
 const ArgKind = enum { str, enum_tag, error_name, u64_val, i64_val, bool_val };
 
 const CompiledTemplate = struct {
     tmpl: [*:0]const u8,
     word_count: usize,
     arg_count: usize,
-    kinds: [24]ArgKind,
+    kinds: [max_packed_args]ArgKind,
 };
 
 fn isSliceOrPtrToByteArray(comptime T: type) bool {
@@ -283,7 +284,7 @@ fn ParsedFormatBody(comptime max_len: usize) type {
     return struct {
         raw: [max_len]u8,
         raw_len: usize,
-        kinds: [24]ArgKind,
+        kinds: [max_packed_args]ArgKind,
         arg_count: usize,
         word_count: usize,
     };
@@ -363,7 +364,7 @@ fn matchPhraseAt(comptime raw: []const u8, pos: usize) ?struct { code: u8, len: 
 fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8, comptime fmt: []const u8, comptime Args: type) ?CompiledTemplate {
     @setEvalBranchQuota(500_000);
     const info = @typeInfo(Args).@"struct";
-    if (!info.is_tuple or info.field_types.len > 24) return null;
+    if (!info.is_tuple or info.field_types.len > max_packed_args) return null;
     if (!isPrintableAscii(scope)) return null;
     if (event) |ev| {
         if (!isPrintableAscii(ev)) return null;
@@ -875,20 +876,6 @@ fn skipTerminalEscape(text: []const u8, start: usize) usize {
     return if (introducer < 0x80) start + 2 else start + 1;
 }
 
-pub fn redactedJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
-    if (text.len == 0) return alloc.dupe(u8, "<empty>");
-
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, text, .{}) catch {
-        return alloc.print("<invalid-json bytes={d}>", .{text.len});
-    };
-    defer parsed.deinit();
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    try writeRedactedJsonValuePreview(&out.writer, parsed.value, 0, .preserve);
-    return out.toOwnedSlice();
-}
-
 pub fn keylessJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
     if (text.len == 0) return alloc.dupe(u8, "<empty>");
 
@@ -904,20 +891,14 @@ pub fn keylessJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
 pub fn keylessJsonValuePreview(alloc: Allocator, value: std.json.Value) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try writeRedactedJsonValuePreview(&out.writer, value, 0, .omit);
+    try writeRedactedJsonValuePreview(&out.writer, value, 0);
     return out.toOwnedSlice();
 }
-
-const JsonKeyPolicy = enum {
-    preserve,
-    omit,
-};
 
 fn writeRedactedJsonValuePreview(
     writer: anytype,
     value: std.json.Value,
     depth: usize,
-    key_policy: JsonKeyPolicy,
 ) !void {
     switch (value) {
         .object => |object| {
@@ -926,44 +907,23 @@ fn writeRedactedJsonValuePreview(
                 return;
             }
 
-            switch (key_policy) {
-                .preserve => {
-                    try writer.writeByte('{');
-                    var it = object.iterator();
-                    var written: usize = 0;
-                    while (it.next()) |entry| {
-                        if (written > 0) try writer.writeByte(',');
-                        if (written >= 6) {
-                            try writer.writeAll("...");
-                            break;
-                        }
-                        try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
-                        try writer.writeByte(':');
-                        try writeRedactedJsonValuePreview(writer, entry.value_ptr.*, depth + 1, key_policy);
-                        written += 1;
+            try writer.print("<object_fields={d}", .{object.count()});
+            if (object.count() > 0) {
+                try writer.writeAll(" values=[");
+                var it = object.iterator();
+                var written: usize = 0;
+                while (it.next()) |entry| {
+                    if (written > 0) try writer.writeByte(',');
+                    if (written >= 6) {
+                        try writer.writeAll("...");
+                        break;
                     }
-                    try writer.writeByte('}');
-                },
-                .omit => {
-                    try writer.print("<object_fields={d}", .{object.count()});
-                    if (object.count() > 0) {
-                        try writer.writeAll(" values=[");
-                        var it = object.iterator();
-                        var written: usize = 0;
-                        while (it.next()) |entry| {
-                            if (written > 0) try writer.writeByte(',');
-                            if (written >= 6) {
-                                try writer.writeAll("...");
-                                break;
-                            }
-                            try writeRedactedJsonValuePreview(writer, entry.value_ptr.*, depth + 1, key_policy);
-                            written += 1;
-                        }
-                        try writer.writeByte(']');
-                    }
-                    try writer.writeByte('>');
-                },
+                    try writeRedactedJsonValuePreview(writer, entry.value_ptr.*, depth + 1);
+                    written += 1;
+                }
+                try writer.writeByte(']');
             }
+            try writer.writeByte('>');
         },
         .array => |array| try writer.print("<array_len={d}>", .{array.items.len}),
         .string => |string| try writer.print("<string_bytes={d}>", .{string.len}),
@@ -1043,7 +1003,7 @@ fn rotateIfTooLargeFile(zio: std.Io, file: std.Io.File, max_bytes: u64) void {
     file.setLength(zio, 0) catch {};
 }
 
-pub fn isEnabled() bool {
+fn isEnabled() bool {
     if (comptime !trace_compiled_in) return false;
     return enabled_atomic.load(.acquire);
 }
@@ -1257,30 +1217,62 @@ test "trace id generators reset for tests" {
     try std.testing.expectEqual(@as(u64, 1), nextTurnId());
 }
 
-test "redactedJsonPreview reports shape without values" {
-    const alloc = std.testing.allocator;
-    const preview_text = try redactedJsonPreview(alloc, "{\"path\":\"secret.txt\",\"content\":\"very secret\",\"nested\":{\"token\":\"abc\"}}");
-    defer alloc.free(preview_text);
-
-    try std.testing.expect(std.mem.find(u8, preview_text, "\"path\":<string_bytes=") != null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "\"content\":<string_bytes=") != null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "secret.txt") == null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "very secret") == null);
-    try std.testing.expect(std.mem.find(u8, preview_text, "abc") == null);
-}
-
 test "keylessJsonPreview reports shape without keys or values" {
     const alloc = std.testing.allocator;
     const preview_text = try keylessJsonPreview(alloc, "{\"FX_DYNAMIC_PATH\":\"secret.txt\",\"FX_DYNAMIC_CONTENT\":\"very secret\",\"nested\":{\"FX_DYNAMIC_TOKEN\":\"abc\"}}");
     defer alloc.free(preview_text);
 
-    try std.testing.expect(std.mem.find(u8, preview_text, "<object_fields=3 values=[") != null);
+    try std.testing.expectEqualStrings(
+        "<object_fields=3 values=[<string_bytes=10>,<string_bytes=11>,<object_fields=1 values=[<string_bytes=3>]>]>",
+        preview_text,
+    );
     try std.testing.expect(std.mem.find(u8, preview_text, "FX_DYNAMIC_PATH") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "FX_DYNAMIC_CONTENT") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "FX_DYNAMIC_TOKEN") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "secret.txt") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "very secret") == null);
     try std.testing.expect(std.mem.find(u8, preview_text, "abc") == null);
+}
+
+test "keylessJsonPreview and keylessJsonValuePreview cover nested objects arrays depth limit and secrets" {
+    const alloc = std.testing.allocator;
+
+    const empty_preview = try keylessJsonPreview(alloc, "");
+    defer alloc.free(empty_preview);
+    try std.testing.expectEqualStrings("<empty>", empty_preview);
+
+    const invalid_preview = try keylessJsonPreview(alloc, "{not-json");
+    defer alloc.free(invalid_preview);
+    try std.testing.expectEqualStrings("<invalid-json bytes=9>", invalid_preview);
+
+    const empty_obj = try keylessJsonPreview(alloc, "{}");
+    defer alloc.free(empty_obj);
+    try std.testing.expectEqualStrings("<object_fields=0>", empty_obj);
+
+    const nested_json =
+        "{\"api_key\":\"sk-live-secret\",\"items\":[1,\"tok\",true],\"nested\":{\"secret_box\":{\"deep_token\":\"xyz\",\"n\":2}},\"count\":42,\"ok\":false,\"none\":null}";
+    const nested_preview = try keylessJsonPreview(alloc, nested_json);
+    defer alloc.free(nested_preview);
+    try std.testing.expectEqualStrings(
+        "<object_fields=6 values=[<string_bytes=14>,<array_len=3>,<object_fields=1 values=[<object_fields=2>]>,<number>,<bool>,<null>]>",
+        nested_preview,
+    );
+    try std.testing.expect(std.mem.find(u8, nested_preview, "sk-live-secret") == null);
+    try std.testing.expect(std.mem.find(u8, nested_preview, "deep_token") == null);
+    try std.testing.expect(std.mem.find(u8, nested_preview, "xyz") == null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, nested_json, .{});
+    defer parsed.deinit();
+    const value_preview = try keylessJsonValuePreview(alloc, parsed.value);
+    defer alloc.free(value_preview);
+    try std.testing.expectEqualStrings(nested_preview, value_preview);
+
+    const wide_preview = try keylessJsonPreview(alloc, "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7}");
+    defer alloc.free(wide_preview);
+    try std.testing.expectEqualStrings(
+        "<object_fields=7 values=[<number>,<number>,<number>,<number>,<number>,<number>,...]>",
+        wide_preview,
+    );
 }
 
 test "preview trims and keeps first line" {
@@ -1675,6 +1667,8 @@ test "a cancel that arrives while a task writes trace lines reaches the task" {
 
     for (0..cancel_rounds) |_| {
         var task = try io.concurrent(logUntilCanceled, .{io});
+        // A test that fails before the cancel leaves nothing logging.
+        errdefer _ = task.cancel(io) catch {};
         try io.sleep(.fromMilliseconds(cancel_after_ms), .awake);
         try std.testing.expectError(error.Canceled, task.cancel(io));
     }

@@ -326,6 +326,194 @@ test "openDirAbsoluteNoFollow rejects unsafe path components" {
     try std.testing.expectError(error.NotDir, openDirAbsoluteNoFollow(wrong_kind, .{}));
 }
 
+test "openExistingRegularFileWithPolicy returns NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/plain", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "child" });
+    defer alloc.free(missing_path);
+    try std.testing.expectError(error.FileNotFound, openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), missing_path, .no_follow));
+    try std.testing.expectError(error.FileNotFound, openExistingRegularFile(std.Io.Dir.cwd(), missing_path, .read_only));
+    try std.testing.expectEqual(std.meta.Tag(FileRead).missing, std.meta.activeTag(readRegularFile(alloc, missing_path, 64)));
+
+    const present_path = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "plain" });
+    defer alloc.free(present_path);
+    {
+        var file = try openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), present_path, .no_follow);
+        defer file.close(io);
+        const bytes = try readFileToEnd(alloc, &file, 64);
+        defer alloc.free(bytes);
+        try std.testing.expectEqualStrings("ok", bytes);
+    }
+    switch (readRegularFile(alloc, present_path, 64)) {
+        .bytes => |bytes| {
+            defer alloc.free(bytes);
+            try std.testing.expectEqualStrings("ok", bytes);
+        },
+        else => return error.TestExpectedBytes,
+    }
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "child" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDir, openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), parent_blocked, .no_follow));
+    try std.testing.expectError(error.NotDir, openExistingRegularFile(std.Io.Dir.cwd(), parent_blocked, .read_only));
+    try std.testing.expectEqual(std.meta.Tag(FileRead).unreadable, std.meta.activeTag(readRegularFile(alloc, parent_blocked, 64)));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "child" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDir, openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), ancestor_blocked, .no_follow));
+    try std.testing.expectError(error.NotDir, openExistingRegularFile(std.Io.Dir.cwd(), ancestor_blocked, .read_only));
+    try std.testing.expectEqual(std.meta.Tag(FileRead).unreadable, std.meta.activeTag(readRegularFile(alloc, ancestor_blocked, 64)));
+}
+
+/// Stats `path` relative to `base`, returning `error.NotDir` on macOS and
+/// other POSIX targets when a parent or ancestor is not a directory. Zig
+/// 0.17's Linux `statFile` (`statx`) already returns `error.NotDir`, whereas
+/// its POSIX `fstatat` path maps `ENOTDIR` to `error.FileNotFound`. Calling
+/// `fstatat` directly on those targets avoids a second syscall on misses.
+pub fn statFile(
+    base: std.Io.Dir,
+    path: []const u8,
+    options: std.Io.Dir.StatFileOptions,
+) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    return statFileWithIo(getIo(), base, path, options);
+}
+
+/// Same as `statFile`, honoring cancellation on `io`.
+pub fn statFileWithIo(
+    io: std.Io,
+    base: std.Io.Dir,
+    path: []const u8,
+    options: std.Io.Dir.StatFileOptions,
+) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    if (comptime builtin.target.os.tag != .linux and
+        builtin.target.os.tag != .windows and
+        builtin.target.os.tag != .wasi and
+        builtin.target.os.tag != .freestanding and
+        builtin.link_libc)
+    {
+        return posixStatFile(io, base.handle, path, options.follow_symlinks);
+    }
+    return base.statFile(io, path, options);
+}
+
+fn posixStatFile(
+    io: std.Io,
+    dir_fd: std.posix.fd_t,
+    path: []const u8,
+    follow_symlinks: bool,
+) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    try io.checkCancel();
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const path_z = try std.Io.Threaded.pathToPosix(path, &buf);
+    const flags: u32 = if (!follow_symlinks) std.posix.AT.SYMLINK_NOFOLLOW else 0;
+    const fstatat_sym = if (std.posix.lfs64_abi) std.posix.system.fstatat64 else std.posix.system.fstatat;
+    while (true) {
+        var st: std.posix.Stat = std.mem.zeroes(std.posix.Stat);
+        switch (std.posix.errno(fstatat_sym(dir_fd, path_z, &st, flags))) {
+            .SUCCESS => return std.Io.Threaded.statFromPosix(&st),
+            .INTR => {
+                try io.checkCancel();
+                continue;
+            },
+            .NOMEM => return error.SystemResources,
+            .ACCES => return error.AccessDenied,
+            .PERM => return error.PermissionDenied,
+            .NAMETOOLONG => return error.NameTooLong,
+            .LOOP => return error.SymLinkLoop,
+            .NOENT => return error.FileNotFound,
+            .NOTDIR => return error.NotDir,
+            .ILSEQ => return error.BadPathName,
+            .INVAL, .BADF, .FAULT => return error.Unexpected,
+            else => |e| return std.posix.unexpectedErrno(e),
+        }
+    }
+}
+
+test "statFile returns NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    try tmp.dir.createDirPath(io, "dir");
+    var plain = try tmp.dir.createFile(io, "dir/plain", .{});
+    plain.close(io);
+    var blocker = try tmp.dir.createFile(io, "blocker", .{});
+    blocker.close(io);
+    try tmp.dir.symLink(io, "no-such-target", "dir/dangling", .{});
+
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "child" });
+    defer alloc.free(missing_path);
+    try std.testing.expectError(error.FileNotFound, statFile(std.Io.Dir.cwd(), missing_path, .{}));
+
+    const present_path = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "plain" });
+    defer alloc.free(present_path);
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try statFile(std.Io.Dir.cwd(), present_path, .{})).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "child" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDir, statFile(std.Io.Dir.cwd(), parent_blocked, .{}));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "child" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDir, statFile(std.Io.Dir.cwd(), ancestor_blocked, .{}));
+
+    const trailing_file = try alloc.print("{s}/", .{present_path});
+    defer alloc.free(trailing_file);
+    try std.testing.expectError(error.NotDir, statFile(std.Io.Dir.cwd(), trailing_file, .{ .follow_symlinks = false }));
+
+    const trailing_dir = try alloc.print("{s}/dir/", .{root});
+    defer alloc.free(trailing_dir);
+    try std.testing.expectEqual(std.Io.File.Kind.directory, (try statFile(std.Io.Dir.cwd(), trailing_dir, .{ .follow_symlinks = false })).kind);
+
+    const dangling_path = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "dangling" });
+    defer alloc.free(dangling_path);
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try statFile(std.Io.Dir.cwd(), dangling_path, .{ .follow_symlinks = false })).kind);
+    try std.testing.expectError(error.FileNotFound, statFile(std.Io.Dir.cwd(), dangling_path, .{ .follow_symlinks = true }));
+
+    // Execute-only (0111) parent directory still allows statFile without +r.
+    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        try tmp.dir.createDirPath(io, "exec_only");
+        var secret = try tmp.dir.createFile(io, "exec_only/secret", .{});
+        secret.close(io);
+        const exec_dir = try std.Io.Dir.path.join(alloc, &.{ root, "exec_only" });
+        defer alloc.free(exec_dir);
+        try std.Io.Dir.cwd().setFilePermissions(io, exec_dir, std.Io.File.Permissions.fromMode(0o111), .{});
+        // Restore write/read permissions for tmpDir cleanup; ignore if already gone.
+        defer std.Io.Dir.cwd().setFilePermissions(io, exec_dir, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+
+        const exec_file = try std.Io.Dir.path.join(alloc, &.{ exec_dir, "secret" });
+        defer alloc.free(exec_file);
+        try std.testing.expectEqual(std.Io.File.Kind.file, (try statFile(std.Io.Dir.cwd(), exec_file, .{})).kind);
+
+        const exec_missing = try std.Io.Dir.path.join(alloc, &.{ exec_dir, "missing" });
+        defer alloc.free(exec_missing);
+        try std.testing.expectError(error.FileNotFound, statFile(std.Io.Dir.cwd(), exec_missing, .{}));
+
+        const exec_trailing = try alloc.print("{s}/", .{exec_dir});
+        defer alloc.free(exec_trailing);
+        try std.testing.expectEqual(std.Io.File.Kind.directory, (try statFile(std.Io.Dir.cwd(), exec_trailing, .{ .follow_symlinks = false })).kind);
+
+        try std.testing.expectError(error.BadPathName, statFile(tmp.dir, "a\x00b", .{}));
+        try std.testing.expectError(error.FileNotFound, statFile(tmp.dir, "", .{}));
+        const overlong = try alloc.alloc(u8, std.posix.PATH_MAX + 1);
+        defer alloc.free(overlong);
+        @memset(overlong, 'a');
+        try std.testing.expectError(error.NameTooLong, statFile(tmp.dir, overlong, .{}));
+    }
+}
+
 /// Opens an existing regular file without following the final symlink and
 /// without waiting on a special file that races the initial metadata check.
 /// The caller owns the returned file.
@@ -385,7 +573,7 @@ fn openExistingRegularFileWithPolicy(
     sub_path: []const u8,
     policy: RegularFileOpenPolicy,
 ) !std.Io.File {
-    const initial = try dir.statFile(getIo(), sub_path, .{
+    const initial = try statFile(dir, sub_path, .{
         .follow_symlinks = policy.final_symlink == .follow,
     });
     // A lookup that races an atomic replacement can return the replaced file
@@ -1713,6 +1901,62 @@ fn existingFilePermissions(path: []const u8) ?std.Io.File.Permissions {
 
 pub fn sleep(ns: u64) void {
     getIo().sleep(.{ .nanoseconds = @intCast(ns) }, .real) catch {};
+}
+
+/// How long a closer waits for a lock before it skips what it holds, so fx's
+/// close path always reaches its exit (`session_adapter.closeOpenTurns`,
+/// `request_recovery.closeActive`).
+pub const close_wait_ms: u64 = 1_000;
+
+/// Tries `mutex` until `ms` milliseconds have passed on the awake clock, polling
+/// about every 5 ms, and reports whether it got the lock. The bound is that
+/// clock, not a count of polls: a sleep that runs long only makes the next
+/// check come later, and a sleep that fails only makes the next try come sooner.
+pub fn lockWithin(mutex: *std.Io.Mutex, ms: u64) bool {
+    const started_ms = awakeMilliTimestamp();
+    const budget_ms: i64 = @intCast(ms);
+    while (!mutex.tryLock()) {
+        if (awakeMilliTimestamp() - started_ms >= budget_ms) return false;
+        // Dropped on purpose: the clock check above ends the wait, so a failed
+        // sleep cannot stretch it (RULES R3.1).
+        getIo().sleep(.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
+    }
+    return true;
+}
+
+test "lockWithin takes a free mutex at once" {
+    var mutex: std.Io.Mutex = .init;
+    try std.testing.expect(lockWithin(&mutex, 1000));
+    mutex.unlock(getIo());
+}
+
+const HeldByOtherThread = struct {
+    mutex: *std.Io.Mutex,
+    locked_ready: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn hold(self: *@This()) void {
+        self.mutex.lockUncancelable(getIo());
+        self.locked_ready.set(getIo());
+        self.release.waitUncancelable(getIo());
+        self.mutex.unlock(getIo());
+    }
+};
+
+test "lockWithin gives up on a mutex another thread holds once ms has passed on the awake clock" {
+    var mutex: std.Io.Mutex = .init;
+    var holder = HeldByOtherThread{ .mutex = &mutex };
+    const thread = try std.Thread.spawn(.{}, HeldByOtherThread.hold, .{&holder});
+    holder.locked_ready.waitUncancelable(getIo());
+    const budget_ms: u64 = 100;
+    const started_ms = awakeMilliTimestamp();
+    const got = lockWithin(&mutex, budget_ms);
+    const elapsed_ms = awakeMilliTimestamp() - started_ms;
+    holder.release.set(getIo());
+    thread.join();
+    try std.testing.expect(!got);
+    try std.testing.expect(elapsed_ms >= budget_ms);
+    try std.testing.expect(elapsed_ms < budget_ms + 2000);
 }
 
 /// Reads terminal attributes. Every errno is an error, including the EBADF

@@ -17,6 +17,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
+import { endedJsonlLineTexts } from "./saved-sessions";
 import {
   expectRemoteLoginNeverSent,
   fakeApiToken,
@@ -1052,11 +1053,8 @@ function jsonText(text: string): string {
 // The lines of every saved session log under the fixture's home.
 function savedLogLines(home: string): string[] {
   const logs = (readdirSync(join(home, ".fx"), { recursive: true }) as string[]).filter((name) => basename(name) === "log.jsonl");
-  return logs.flatMap((name) =>
-    readFileSync(join(home, ".fx", name), "utf8")
-      .split("\n")
-      .filter((line) => line.length > 0),
-  );
+  // Each run has exited, so each log is read strictly.
+  return logs.flatMap((name) => endedJsonlLineTexts(readFileSync(join(home, ".fx", name), "utf8")));
 }
 
 // `session/load` in a new `fx acp` process: the session/update notifications it replays.

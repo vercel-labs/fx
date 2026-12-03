@@ -14,6 +14,7 @@ const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const io_mod = @import("../shared/io.zig");
 const pathing = @import("../workspace/pathing.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -257,7 +258,10 @@ pub fn parse(
         if (std.mem.eql(u8, key, "description")) {
             profile.description = try stringField(arena, failure, name, key, value);
         } else if (std.mem.eql(u8, key, "model")) {
-            profile.model = try stringField(arena, failure, name, key, value);
+            const raw = try stringField(arena, failure, name, key, value);
+            durable_model.validate(raw) catch
+                return fail(arena, failure, "profile '{s}': model must be 1 to {d} bytes of valid text with no control character and no space at either end", .{ name, durable_model.max_bytes });
+            profile.model = raw;
         } else if (std.mem.eql(u8, key, "effort")) {
             const raw = try stringField(arena, failure, name, key, value);
             profile.effort = types.ReasoningEffort.parse(raw) orelse
@@ -302,7 +306,7 @@ pub fn allowsTool(profile: *const Profile, tool: []const u8, behind: []const []c
     // toolbox reaches its skills and MCP tools now. One that lists a tool
     // the run keeps behind toolbox reaches it there. What toolbox runs is
     // still decided against the profile, call by call.
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) {
+    if (toolbox.isCall(tool)) {
         // Leaving toolbox out by name leaves it out, whatever else is kept.
         if (listDenies(tools, toolbox.tool_name)) return false;
         for (toolbox.replaced) |name| if (listAllows(tools, name, false)) return true;
@@ -1160,7 +1164,7 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
         if (!pathing.pathInside(root, target)) return error.OutsideRepository;
     }
     // Checked before opening: opening a pipe waits for a writer.
-    const stat = try std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false });
+    const stat = try statProfileFile(target);
     switch (stat.kind) {
         .file => {},
         .directory => return error.IsDir,
@@ -1171,6 +1175,10 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
     // The path may have changed since the check.
     if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
     return io_mod.readFileToEnd(arena, &file, max_bytes);
+}
+
+fn statProfileFile(target: []const u8) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    return io_mod.statFile(std.Io.Dir.cwd(), target, .{ .follow_symlinks = false });
 }
 
 /// Saves `target` at `sub_path` as a link, creating its folders.
@@ -1360,6 +1368,26 @@ test "a profile without a description, with bad JSON, or with a bad value is ref
     }
     var failure: ?[]const u8 = null;
     try testing.expectError(error.InvalidProfile, parse(arena, "Bad Name", .home, "{\"description\": \"x\"}", "", &failure));
+}
+
+test "a profile whose model has a control byte or only spaces is refused, and a model in the saved rule loads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refused = [_][]const u8{
+        "{\"description\": \"x\", \"model\": \"x\\r\\ny\"}",
+        "{\"description\": \"x\", \"model\": \"  \"}",
+    };
+    for (refused) |json| {
+        var failure: ?[]const u8 = null;
+        try testing.expectError(error.InvalidProfile, parse(arena, "reviewer", .home, json, "", &failure));
+        try testing.expectEqualStrings(
+            "profile 'reviewer': model must be 1 to 1024 bytes of valid text with no control character and no space at either end",
+            failure.?,
+        );
+    }
+    const loaded = try testParse(arena, .home, "{\"description\": \"x\", \"model\": \"openai/gpt-5\"}", "");
+    try testing.expectEqualStrings("openai/gpt-5", loaded.model.?);
 }
 
 test "fx's main and agent profiles decide nothing, so an agent in either copies its parent" {
@@ -1901,4 +1929,33 @@ test "list handles allocation failures across mod roots without leaks" {
         }
     };
     try testing.checkAllAllocationFailures(testing_allocator.no_resize, Run.run, .{roots});
+}
+
+test "profile statProfileFile returns NotDir when parent or ancestor is a regular file" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/profile.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "profile.json" });
+    defer alloc.free(missing);
+    try testing.expectError(error.FileNotFound, statProfileFile(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "profile.json" });
+    defer alloc.free(present);
+    try testing.expectEqual(std.Io.File.Kind.file, (try statProfileFile(present)).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "profile.json" });
+    defer alloc.free(parent_blocked);
+    try testing.expectError(error.NotDir, statProfileFile(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "profile.json" });
+    defer alloc.free(ancestor_blocked);
+    try testing.expectError(error.NotDir, statProfileFile(ancestor_blocked));
 }

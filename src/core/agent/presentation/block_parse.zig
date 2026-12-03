@@ -202,10 +202,11 @@ const ParsedUnorderedList = struct {
     content: []const u8,
 };
 
+pub const literal_bullet = "\xe2\x80\xa2";
+
 /// Accepts Markdown `-`, `*`, and `+` markers plus a literal bullet so model
 /// output that already uses `•` gets the same styling and wrap continuation.
 pub fn parseUnorderedList(line: []const u8) ?ParsedUnorderedList {
-    const literal_bullet = "\xe2\x80\xa2";
     var i: usize = 0;
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
     const rest = line[i..];
