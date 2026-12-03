@@ -83,30 +83,6 @@ fn joinsLines(input: []const u8, i: usize) bool {
     return i + 1 < input.len and input[i] == '\\' and input[i + 1] == '\n';
 }
 
-/// `text` without the blanks, newlines, and line continuations at its ends,
-/// which run no command. In a segment that `terminal_exit_segment` cut, a `\`
-/// and a newline at the end are a line continuation: after an escaped `\`,
-/// the newline would end the segment.
-fn trimCommandText(text: []const u8) []const u8 {
-    var start: usize = 0;
-    var end = text.len;
-    while (start < end) {
-        if (joinsLines(text[0..end], start)) {
-            start += 2;
-        } else if (is_whitespace(text[start])) {
-            start += 1;
-        } else break;
-    }
-    while (end > start) {
-        if (end - start >= 2 and joinsLines(text, end - 2)) {
-            end -= 2;
-        } else if (is_whitespace(text[end - 1])) {
-            end -= 1;
-        } else break;
-    }
-    return text[start..end];
-}
-
 pub const Token = struct {
     text: []const u8,
     start: usize,
@@ -297,7 +273,7 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
             },
             ';', '\n' => {
                 if (redirection != .none) return null;
-                const ended = trimCommandText(command[segment_start .. comment_start orelse i]);
+                const ended = lex.trimCommand(command[segment_start .. comment_start orelse i]);
                 if (ended.len > 0) last_segment = ended;
                 comment_start = null;
                 segment_start = i + 1;
@@ -323,7 +299,7 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     // A redirection at the very end has no target, as in `grep foo >`.
     if (redirection != .none) return null;
 
-    const segment = trimCommandText(command[segment_start .. comment_start orelse command.len]);
+    const segment = lex.trimCommand(command[segment_start .. comment_start orelse command.len]);
     return if (segment.len > 0) segment else last_segment;
 }
 
@@ -822,6 +798,22 @@ test "terminal segment refuses a command that ends in a backslash" {
     try std.testing.expect(terminal_exit_segment("grep foo bar\\") == null);
 }
 
+test "terminal segment keeps an escaped blank at its end in its last word" {
+    // sh runs `printf 'x '`: the `\` quotes the blank, so the segment keeps
+    // both and never ends in a `\` that escapes nothing.
+    for ([_][2][]const u8{
+        .{ "printf x\\ ", "printf x\\ " },
+        .{ "printf x\\ ; ", "printf x\\ " },
+        .{ "printf x\\\t", "printf x\\\t" },
+        .{ "printf x\\   ", "printf x\\ " },
+        .{ "ls; printf x\\\\\\ ", "printf x\\\\\\ " },
+        // An escaped `\` quotes no blank, so the blank after it goes.
+        .{ "printf x\\\\ ", "printf x\\\\" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case[1], terminal_exit_segment(case[0]).?);
+    }
+}
+
 test "terminal segment reads a line of only a line continuation as blank" {
     // The shell removes each `\` and newline pair before it reads the
     // command, so the pair runs no command and is not part of one.
@@ -1312,7 +1304,7 @@ fn fuzzClassification(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(@intFromPtr(command.ptr) + command.len, @intFromPtr(tail.ptr) + tail.len);
     if (terminal_exit_segment(command)) |segment| {
         try std.testing.expect(isWithin(command, segment) and segment.len > 0);
-        try std.testing.expectEqualStrings(trimCommandText(segment), segment);
+        try std.testing.expectEqualStrings(lex.trimCommand(segment), segment);
     }
 
     const base = base_command_token(command) orelse return;
