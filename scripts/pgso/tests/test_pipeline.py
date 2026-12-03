@@ -2112,6 +2112,14 @@ else:
                 ),
                 expected_minos="13.0", expected_contract=self.good_link_contract(),
             )
+        # Only a library's file name counts, not a folder above it.
+        validate_candidate_metadata(
+            dataclasses.replace(
+                metadata,
+                dependencies=metadata.dependencies + "\n\t/opt/libclang_rt.profile_dir/libfoo.dylib (compatibility version 1.0.0, current version 1.0.0)",
+            ),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
 
     def test_candidate_metadata_rejects_wrong_architecture_or_minos(self) -> None:
         cases = (
