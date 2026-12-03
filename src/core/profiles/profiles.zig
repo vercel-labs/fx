@@ -14,6 +14,7 @@ const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const io_mod = @import("../shared/io.zig");
 const pathing = @import("../workspace/pathing.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -257,7 +258,10 @@ pub fn parse(
         if (std.mem.eql(u8, key, "description")) {
             profile.description = try stringField(arena, failure, name, key, value);
         } else if (std.mem.eql(u8, key, "model")) {
-            profile.model = try stringField(arena, failure, name, key, value);
+            const raw = try stringField(arena, failure, name, key, value);
+            durable_model.validate(raw) catch
+                return fail(arena, failure, "profile '{s}': model must be 1 to {d} bytes of valid text with no control character and no space at either end", .{ name, durable_model.max_bytes });
+            profile.model = raw;
         } else if (std.mem.eql(u8, key, "effort")) {
             const raw = try stringField(arena, failure, name, key, value);
             profile.effort = types.ReasoningEffort.parse(raw) orelse
@@ -1360,6 +1364,26 @@ test "a profile without a description, with bad JSON, or with a bad value is ref
     }
     var failure: ?[]const u8 = null;
     try testing.expectError(error.InvalidProfile, parse(arena, "Bad Name", .home, "{\"description\": \"x\"}", "", &failure));
+}
+
+test "a profile whose model has a control byte or only spaces is refused, and a model in the saved rule loads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refused = [_][]const u8{
+        "{\"description\": \"x\", \"model\": \"x\\r\\ny\"}",
+        "{\"description\": \"x\", \"model\": \"  \"}",
+    };
+    for (refused) |json| {
+        var failure: ?[]const u8 = null;
+        try testing.expectError(error.InvalidProfile, parse(arena, "reviewer", .home, json, "", &failure));
+        try testing.expectEqualStrings(
+            "profile 'reviewer': model must be 1 to 1024 bytes of valid text with no control character and no space at either end",
+            failure.?,
+        );
+    }
+    const loaded = try testParse(arena, .home, "{\"description\": \"x\", \"model\": \"openai/gpt-5\"}", "");
+    try testing.expectEqualStrings("openai/gpt-5", loaded.model.?);
 }
 
 test "fx's main and agent profiles decide nothing, so an agent in either copies its parent" {
