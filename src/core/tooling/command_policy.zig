@@ -996,6 +996,33 @@ test "command notes skip a command after a redirection that a comment, the end, 
     }
 }
 
+test "command notes read nice's and stdbuf's arguments past their redirections" {
+    // sh, bash, and zsh pass `rm` or `grep` as the value of `-n` or as the
+    // mode of `-o`, so nice and stdbuf fail and run nothing.
+    for ([_][]const u8{
+        "nice -n > out rm -rf /tmp/x",
+        "nice -n < /dev/null rm -rf /tmp/x",
+        "nice -n 2> out rm -rf /tmp/x",
+        "nice -n 5> out rm -rf /tmp/x",
+        "nice -n 2>& 1 rm -rf /tmp/x",
+        "nice -n &> out rm -rf /tmp/x",
+        "stdbuf -o> out rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    for ([_][]const u8{ "nice -n > out grep foo", "nice -n 2> out grep foo", "nice -n 5> out grep foo", "nice -n 2>& 1 grep foo", "nice -n &> out grep foo", "stdbuf -o> out grep foo" }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    // After the wrapper's own arguments, the program runs.
+    for ([_][]const u8{ "nice -n > out 5 rm -rf /tmp/x", "nice -5> out rm -rf /tmp/x", "stdbuf -o L rm -rf /tmp/x" }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice -n > out 5 grep foo", 1, "").?);
+}
+
 test "command notes read the word after a redirection and its blanks as the target" {
     // sh, bash, and zsh run no command for these: the redirection has no target,
     // or, in the last one, `rm` is the target and `-rf` is the program.
