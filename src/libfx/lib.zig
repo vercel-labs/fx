@@ -101,7 +101,7 @@ pub const auth_runtime = @import("../core/auth/auth_runtime.zig");
 pub const agent_frame = @import("../core/shared/agent_frame.zig");
 pub const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
 pub const model_capabilities = @import("../core/config/model_capabilities.zig");
-pub const mode_registry = @import("../core/modes/mode_registry.zig");
+pub const mode_registry = @import("../core/modes/modes.zig").mode_registry;
 
 // The engine areas the host (src/main.zig, src/core/app/, src/core/cli/) reaches through
 // these names (plan row L16); scripts/check_libfx_boundary.py closes each area as it lands.
