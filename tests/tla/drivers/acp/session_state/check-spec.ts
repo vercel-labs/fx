@@ -1,8 +1,9 @@
 // Exhaustive TLC check of tests/tla/acp/AcpSessionState.tla plus its planted
 // bugs: each mutant must violate the property it names, checked alone, which
-// shows that property catches that mistake. The rules have not landed in
-// src/acp/ yet; the model's Today configs, in tests/tla/acp/check.sh, show fx
-// now, and driver.ts runs fx along them.
+// shows that property catches that mistake, and a mutant marked `others` must
+// pass every other property, so that only its own catches it. The model's
+// Today configs, in tests/tla/acp/check.sh, show fx before the rules landed,
+// and driver.ts runs fx along the rules.
 //
 //   bun tests/tla/drivers/acp/session_state/check-spec.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -12,7 +13,9 @@ import { SPEC_DIR, outDir, runTlc, sha256File, tlcToolchain, writeJson } from ".
 /// The two bases: two clients on one session, and one client with two
 /// sessions in two folders.
 type Base = "clients" | "folders";
-type Mutant = { id: string; note: string; from: string; to: string; expect: string; base: Base };
+/// `others`: the mutant must also pass every other property, on both bases,
+/// so it shows a mistake that only its own property catches.
+type Mutant = { id: string; note: string; from: string; to: string; expect: string; base: Base; others?: boolean };
 
 const MUTANTS: Mutant[] = [
   {
@@ -111,7 +114,27 @@ const MUTANTS: Mutant[] = [
     expect: "ListFresh",
     base: "folders",
   },
+  {
+    id: "hint-before-index-write",
+    note: "fx sends a turn's list-change hint before it writes the session index, so a session/list the hint starts can return the old list",
+    from: `    /\\ Bump(s) /\\ UNCHANGED due \\* the index write, in the step that sends the hint`,
+    to: `    /\\ UNCHANGED ver /\\ due' = [due EXCEPT ![FolderOf[s]] = "late"]`,
+    expect: "ListFresh",
+    base: "folders",
+    others: true,
+  },
+  {
+    id: "status-running-after-idle",
+    note: "the state session/status reads turns idle only after the turn's idle update went out, so status can say running for a turn that ended",
+    from: `    /\\ rep' = [rep EXCEPT ![s] = "idle"]`,
+    to: `    /\\ UNCHANGED rep`,
+    expect: "StatusTruthful",
+    base: "clients",
+    others: true,
+  },
 ];
+
+const PROPERTIES = ["TypeOK", "StateCurrent", "UpdatesWhileRunning", "IdleCarriesStop", "ListFresh", "ListAnswered", "StatusTruthful"];
 
 const SPEC_FILES = ["AcpSessionState.tla", "MCAcpSessionState.tla", "MCAcpSessionState.cfg", "MCAcpSessionStateLists.cfg"];
 
@@ -123,6 +146,10 @@ const BASES: Record<Base, { conns: string; sessions: string }> = {
 /// Checks a mutant against its target property alone, on the base that
 /// property needs, so a kill shows that property catches the mistake.
 function targetCfg(target: string, base: Base): string {
+  return cfgFor([target], base);
+}
+
+function cfgFor(invariants: string[], base: Base): string {
   return [
     "CONSTANTS",
     "    Rules = TRUE",
@@ -135,7 +162,7 @@ function targetCfg(target: string, base: Base): string {
     "INIT Init",
     "NEXT Next",
     "CONSTRAINT ChanBound",
-    `INVARIANT ${target}`,
+    ...invariants.map((name) => `INVARIANT ${name}`),
     "CHECK_DEADLOCK FALSE",
     "",
   ].join("\n");
@@ -165,7 +192,19 @@ async function main() {
     const run = await runTlc(dir, "MCAcpSessionState.tla", "Target.cfg", ["MCAcpSessionState.tla"]);
     const killed = run.exitCode !== 0 && run.violated === mutant.expect;
     console.log(`mutant ${mutant.id}: ${killed ? "KILLED" : "SURVIVED"} (exit ${run.exitCode}, violated ${run.violated ?? "none"}, expected ${mutant.expect})`);
-    mutants.push({ ...mutant, exitCode: run.exitCode, violated: run.violated, killed });
+    let othersPassed: boolean | null = null;
+    if (mutant.others) {
+      othersPassed = true;
+      for (const base of ["clients", "folders"] as Base[]) {
+        const name = `Others-${base}.cfg`;
+        writeFileSync(join(dir, name), cfgFor(PROPERTIES.filter((prop) => prop !== mutant.expect), base));
+        const others = await runTlc(dir, "MCAcpSessionState.tla", name, ["MCAcpSessionState.tla"]);
+        const passed = others.exitCode === 0 && /No error has been found/.test(others.output);
+        console.log(`mutant ${mutant.id}-others ${base}: ${passed ? "PASS" : "FAIL"} (exit ${others.exitCode}, violated ${others.violated ?? "none"})`);
+        othersPassed &&= passed;
+      }
+    }
+    mutants.push({ ...mutant, exitCode: run.exitCode, violated: run.violated, killed, othersPassed });
   }
 
   const summary = {
@@ -173,7 +212,7 @@ async function main() {
     spec_sha256: Object.fromEntries(SPEC_FILES.map((name) => [name, sha256File(join(SPEC_DIR, name))])),
     bases,
     mutants,
-    allKilled: mutants.every((mutant) => mutant.killed),
+    allKilled: mutants.every((mutant) => mutant.killed && mutant.othersPassed !== false),
   };
   writeJson(join(reportDir, "summary.json"), summary);
   console.log(`mutants killed: ${mutants.filter((mutant) => mutant.killed).length}/${mutants.length}`);
