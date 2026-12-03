@@ -23,7 +23,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
-import { holdChildAnswer, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, holdChildAnswer } from "./saved-sessions";
 
 const TIMEOUT = 20_000;
 const ULTRA_MODEL = "openai/gpt-6-astra";
@@ -1014,7 +1014,7 @@ describe("ultrafast fake Gateway", () => {
           expect(body).toContain("ULTRA_CHILD_1");
         }
         expect(childBodies[2]).toContain("ULTRA_CHILD_2");
-        const log = parseEndedJsonlLines<any>(readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId!, "log.jsonl"), "utf8"));
+        const log = endedLogLines(root.home, sessionId!) as any[];
         const spawned = log.filter((line) => line.kind === "child_spawned");
         expect(spawned).toHaveLength(3);
         expect(new Set(spawned.map((line) => line.child)).size).toBe(1);

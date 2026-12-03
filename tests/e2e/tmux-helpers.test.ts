@@ -27,7 +27,7 @@ import {
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
 import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
-import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
+import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
   FAKE_GATEWAY_MODEL,
@@ -1353,6 +1353,30 @@ test("endedJsonlLineTexts gives each line of an ended log as text without its ne
   expect(endedJsonlLineTexts("")).toEqual([]);
   expect(() => endedJsonlLineTexts('{"seq":1}\n{"se')).toThrow(/^torn last line in a log fx ended: /);
   expect(() => endedJsonlLineTexts('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+});
+
+test("endedLogLines reads a session's ended log strictly, and refuses a superseded turn as logLines does", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-ended-log-lines-"));
+  try {
+    const logs: Record<string, string> = {
+      "s-ended": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"set","key":"title"}\n',
+      "s-torn": '{"seq":1,"kind":"session_created"}\n{"seq":2,"ki',
+      "s-blank": '{"seq":1,"kind":"session_created"}\n\n{"seq":2,"kind":"set"}\n',
+      "s-superseded": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"item","type":"superseded"}\n',
+    };
+    for (const [id, text] of Object.entries(logs)) {
+      mkdirSync(sessionDir(home, id), { recursive: true });
+      writeFileSync(join(sessionDir(home, id), "log.jsonl"), text);
+    }
+    expect(endedLogLines(home, "s-ended").map((line) => line.seq)).toEqual([1, 2]);
+    expect(() => endedLogLines(home, "s-torn")).toThrow(/^torn last line in a log fx ended: /);
+    expect(logLines(home, "s-torn").map((line) => line.seq)).toEqual([1]);
+    expect(() => endedLogLines(home, "s-blank")).toThrow(/^blank line in a log fx ended: line 2$/);
+    expect(() => endedLogLines(home, "s-superseded")).toThrow();
+    expect(() => logLines(home, "s-superseded")).toThrow();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {

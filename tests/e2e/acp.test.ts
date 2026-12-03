@@ -37,7 +37,7 @@ import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
-import { childLines, childWork, copyV1Fixture, endedLogLines, logLines, logLinesWithCopies, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { childLines, childWork, copyV1Fixture, endedLogLines, logLines, logLinesWithCopies, parseCompleteJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
 import { processAlive } from "./process-alive";
@@ -8104,8 +8104,7 @@ describe("acp: model-independent", () => {
 
         // v2 keeps the prompt as one setting in the session's own log
         // (D46): nothing beside the log can go bad on its own.
-        const log = readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
-        const prompts = parseEndedJsonlLines<any>(log)
+        const prompts = (endedLogLines(root.home, sessionId) as any[])
           .filter((line) => line.kind === "set" && line.key === "client_prompt");
         expect(prompts).toHaveLength(1);
         expect(JSON.stringify(prompts[0].value)).toContain(marker);
@@ -21642,7 +21641,7 @@ test(
       const logPath = join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
       const logBytes = readFileSync(logPath, "utf8");
       // fx exited on its own, so the log is read strictly: a torn or blank line fails here.
-      const toolResults = parseEndedJsonlLines<any>(logBytes).filter((record) => record.type === "tool_result");
+      const toolResults = (endedLogLines(root.home, sessionId) as any[]).filter((record) => record.type === "tool_result");
       expect(toolResults.length).toBeGreaterThanOrEqual(1);
       for (const record of toolResults) {
         expect(JSON.stringify(record)).not.toContain('"display_output":');
@@ -21741,8 +21740,7 @@ test(
       expect(await client.waitForExit()).toBe(0);
       client = undefined;
 
-      const logBytes = readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
-      expect(parseEndedJsonlLines<any>(logBytes).filter((record) => record.type === "tool_display_output")).toHaveLength(2);
+      expect((endedLogLines(root.home, sessionId) as any[]).filter((record) => record.type === "tool_display_output")).toHaveLength(2);
 
       reloaded = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
       await reloaded.request("initialize", { protocolVersion: 1 }, 10);
