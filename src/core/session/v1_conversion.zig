@@ -344,16 +344,23 @@ pub fn readDetail(alloc: Allocator, home: []const u8, id: []const u8, problem: *
     return try store.loadReadOnlyDetail(alloc, id, .{ .allow_large_legacy = true });
 }
 
-/// Every v1 root as v1's own listing shows it, but `active_id`, without
-/// refreshing v1's listing cache. A root v1 cannot read is listed too
+/// Every v1 root as v1's own listing shows it, but `active_id`, refreshing
+/// v1's listing cache with the rows it verified so the next listing need not
+/// read them again, unless `cancel` ends the scan first. A root v1 cannot read
+/// is listed too
 /// (`tests/tla/session_manager/V1Conversion.tla` Listed), with its folder's time and nothing
 /// else, so opening it can say why it is refused; so is a folder whose
 /// kind cannot be told. Caller owns the result.
-pub fn listRoots(alloc: Allocator, home: []const u8, active_id: ?[]const u8) !session_catalog_cache.ActionableSessionCatalog {
+pub fn listRoots(
+    alloc: Allocator,
+    home: []const u8,
+    active_id: ?[]const u8,
+    cancel: ?*const std.atomic.Value(bool),
+) !session_catalog_cache.ActionableSessionCatalog {
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
     const sessions = &(store.canonical_root.sessions orelse return .{});
-    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id);
+    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id, cancel);
     errdefer catalog.deinit(alloc);
     for (catalog.invalid_ids.items) |id| {
         const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
@@ -388,7 +395,7 @@ pub fn listRoots(alloc: Allocator, home: []const u8, active_id: ?[]const u8) !se
 /// Whether v1's folder holds a session its listing could not read, which a
 /// latest resume reports as unreadable rather than absent, as v1 did (D76).
 pub fn hasUnreadable(alloc: Allocator, home: []const u8) !bool {
-    var catalog = try listRoots(alloc, home, null);
+    var catalog = try listRoots(alloc, home, null, null);
     defer catalog.deinit(alloc);
     return catalog.invalid_ids.items.len > 0;
 }

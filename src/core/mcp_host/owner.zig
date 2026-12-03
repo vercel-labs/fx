@@ -1769,6 +1769,9 @@ test "cancelling a connection's reader ends it without closing the socket" {
     };
     var attempt: Attempt = .{};
     var task = try io.concurrent(Attempt.run, .{ stream, &attempt });
+    // The task borrows `attempt` and the stream: a test that fails before the
+    // cancel below leaves nothing running against them.
+    errdefer task.cancel(io);
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5_000;
     while (!attempt.in_read.load(.acquire)) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.ReaderNeverStarted;

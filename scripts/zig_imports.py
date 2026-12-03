@@ -12,25 +12,29 @@ import it, and scripts/zig-imports.sh runs it for the module boundary checks:
 
     python3 scripts/zig_imports.py -- FILE...
 
-prints each import of each file on one line as path:line:@import("target"),
-where line is the line of its @import and target is the decoded path. A file
-it cannot read, or one that is not UTF-8, stops it with exit status 2.
+prints each import of each file as four fields, each ended by a NUL byte:
+the file's name as given, the line of its @import, the decoded path, and the
+import as one line safe to print, file:line:@import("path"). A NUL byte is
+in no file name, and in no path Zig can import, so a caller reads each field
+whole and never splits text. A file it cannot read, one that is not UTF-8,
+or an import path that holds a NUL byte stops it with exit status 2.
 """
 
 from __future__ import annotations
 
 import re
 import sys
-import unicodedata
 
-# What Zig allows between two tokens: space and line comments. A comment runs
-# to the end of its line, so the import below can't end one early and match
-# text inside it. Two gaps never sit side by side, as in `{GAP},?{GAP}`: a run
-# of space could then be split between them in every way, which is quadratic.
-# Only a space, a tab, a carriage return, or a line feed, as Zig's tokenizer
-# reads white space: Zig rejects any other, such as a form feed or a no-break
-# space.
-GAP = r"(?:[ \t\r\n]|//[^\n]*(?![^\n]))*"
+# The white space Zig's tokenizer reads: a space, a tab, a carriage return, or
+# a line feed. Zig rejects any other, such as a form feed or a no-break space.
+# Every repository script that reads Zig tokens takes it from here.
+WHITESPACE = r"[ \t\r\n]"
+# What Zig allows between two tokens: white space and line comments. A comment
+# runs to the end of its line, so the import below can't end one early and
+# match text inside it. Two gaps never sit side by side, as in
+# `{GAP},?{GAP}`: a run of space could then be split between them in every
+# way, which is quadratic.
+GAP = rf"(?:{WHITESPACE}|//[^\n]*(?![^\n]))*"
 STRING = r'"(?:[^"\\\n]|\\.)*"'
 # A string, char literal, or quoted name that is not closed on its line runs
 # to the line's end, where Zig reports it, so the next line is read as code. A
@@ -103,19 +107,21 @@ def import_paths(text: str) -> list[tuple[int, str]]:
     return found
 
 
-def listed(path: str) -> str:
-    """`path` as one line of the list prints it: a quote, a backslash, or a
-    control character, which no file name in the repository holds, is written
-    as a Zig escape, `\\xNN` below U+0080 and `\\u{NN}` from there, so the
-    line stays one line and its quotes close it."""
-
-    def shown(char: str) -> str:
-        if char not in '"\\' and unicodedata.category(char) != "Cc":
-            return char
-        code = ord(char)
-        return f"\\x{code:02x}" if code < 0x80 else f"\\u{{{code:x}}}"
-
-    return "".join(shown(char) for char in path)
+def display(text: str) -> str:
+    """`text` made safe to print to a terminal: a decoded import path and a
+    path from the repository are outside text, so their control bytes and the
+    bytes that are not UTF-8 are written as \\xNN and cannot drive it. This is
+    the rule of `display` in `.fx/skills/zig/scripts/zig_source.py`."""
+    out = []
+    for ch in text:
+        o = ord(ch)
+        if 0xDC80 <= o <= 0xDCFF:
+            out.append(f"\\x{o - 0xDC00:02x}")
+        elif o < 0x20 or 0x7F <= o < 0xA0:
+            out.append(f"\\x{o:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -130,14 +136,19 @@ def main(argv: list[str] | None = None) -> int:
             with open(path, encoding="utf-8", newline="") as file:
                 text = file.read()
         except UnicodeDecodeError:
-            print(f"zig-imports: cannot read {path}: it is not UTF-8", file=sys.stderr)
+            print(f"zig-imports: cannot read {display(path)}: it is not UTF-8", file=sys.stderr)
             return 2
         except OSError as error:
-            print(f"zig-imports: cannot read {path}: {error.strerror}", file=sys.stderr)
+            print(f"zig-imports: cannot read {display(path)}: {display(error.strerror or str(error))}", file=sys.stderr)
             return 2
         for line, target in import_paths(text):
+            if "\0" in target:
+                print(f"zig-imports: {display(path)}:{line}: an import path holds a NUL byte", file=sys.stderr)
+                return 2
+            shown = f'{display(path)}:{line}:@import("{display(target)}")'
             # A name or a decoded path that is not UTF-8 goes out as its bytes.
-            out.write(f'{path}:{line}:@import("{listed(target)}")\n'.encode("utf-8", "surrogateescape"))
+            for field in (path, str(line), target, shown):
+                out.write(field.encode("utf-8", "surrogateescape") + b"\0")
     out.flush()
     return 0
 

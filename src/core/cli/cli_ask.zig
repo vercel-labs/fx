@@ -207,10 +207,12 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
 
         fn restore(self: *Scope, redeliver: bool) void {
             if (!self.installed) return;
-            // A run that ends while fx closes, such as one whose sign-in
-            // helper the closer stopped, waits here for the closer to end fx
-            // by the signal (`tests/tla/recovery/HeadlessClose.tla` Exit).
-            closer.holdWhileClosing();
+            // Before the signals go back, so no close signal lands between.
+            // A run that ends after fx took a close signal, such as one whose
+            // sign-in helper the closer stopped, waits here for the closer to
+            // end fx by the signal (`tests/tla/recovery/HeadlessClose.tla`
+            // OneEnd).
+            closer.claimExit();
             coordinator_mutex.lockUncancelable(io_mod.getIo());
             defer coordinator_mutex.unlock(io_mod.getIo());
             std.debug.assert(coordinator_active);
@@ -7828,6 +7830,35 @@ test "headless ask redelivers consumed SIGINT after restoring the previous handl
     const later = try process_group.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" } });
     std.testing.allocator.free(later.stdout);
     std.testing.allocator.free(later.stderr);
+}
+
+test "a headless ask run that ends after fx took a close signal waits for the closer, even before its save" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    closer.resetForTest();
+    defer closer.resetForTest();
+    // The handler takes SIGTERM before any closer thread can wake, so the
+    // save has not begun: the moment between the handler and the closer.
+    closer.handler(.TERM);
+    var scope = try headless_interrupt.Scope.install(true);
+    const Restorer = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), run_scope: *headless_interrupt.Scope) void {
+            run_scope.deinit();
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var restorer = Restorer{};
+    const thread = try std.Thread.spawn(.{}, Restorer.run, .{ &restorer, &scope });
+    while (closer.heldClaimsForTest() == 0 and !restorer.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const held = closer.heldClaimsForTest() == 1 and !restorer.returned.load(.seq_cst);
+    // Gives the claim back, as only a test can, so the restore ends.
+    closer.resetForTest();
+    thread.join();
+    // The run neither ended fx nor gave the signals back.
+    try std.testing.expect(held);
 }
 
 test "headless ask returns nonzero when the restored SIGINT handler returns" {

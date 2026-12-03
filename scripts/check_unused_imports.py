@@ -41,7 +41,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import string_value
+from scripts.zig_imports import WHITESPACE, display, string_value
 
 ROOT_DIR = "src"
 
@@ -57,7 +57,9 @@ def _string_pattern(close: str) -> str:
 
 
 # One step of reading Zig source, tried in this order at each position. No
-# token runs past its line, except a run of space.
+# token runs past its line, except a run of space, which is the white space
+# Zig's tokenizer reads, as the import reader's is: any other character, such
+# as a form feed, is a token of its own, which Zig rejects.
 TOKEN = re.compile(
     rf"""
     (?P<comment>//[^\n]*)
@@ -68,7 +70,7 @@ TOKEN = re.compile(
     | (?P<builtin>@[A-Za-z_][A-Za-z0-9_]*)
     | (?P<number>[0-9][A-Za-z0-9_]*)
     | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
-    | (?P<space>\s+)
+    | (?P<space>{WHITESPACE}+)
     | (?P<punct>.)
     """,
     re.VERBOSE | re.MULTILINE,
@@ -257,23 +259,6 @@ def unused_imports(root: Path, files: list[str]) -> tuple[list[UnusedImport], li
             continue
         found.extend(unused_in(path, source))
     return found, unreadable
-
-
-def display(text: str) -> str:
-    """`text` made safe to print: a quoted name is decoded, and a path comes
-    from the repository, so their control bytes and the bytes that are not
-    UTF-8 are written as \\xNN and cannot drive the terminal. This is the rule
-    of `display` in `.fx/skills/zig/scripts/zig_source.py`."""
-    out = []
-    for ch in text:
-        o = ord(ch)
-        if 0xDC80 <= o <= 0xDCFF:
-            out.append(f"\\x{o - 0xDC00:02x}")
-        elif o < 0x20 or 0x7F <= o < 0xA0:
-            out.append(f"\\x{o:02x}")
-        else:
-            out.append(ch)
-    return "".join(out)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1699,3 +1699,38 @@ test "loadHost reuse when last mod server is removed clears pins so host stop co
     }
     try std.testing.expect(collected);
 }
+
+test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const diagnostics = [_]project_config.WorkspaceDiagnostic{.{
+        .cause = .approved_rejected_overlap,
+        .server_name = @constCast("overlap-srv"),
+    }};
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    traceChoiceDiagnostics(&diagnostics);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "paint");
+    traceChoiceDiagnostics(&diagnostics);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    traceChoiceDiagnostics(&diagnostics);
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] workspace MCP choice diagnostic cause=approved_rejected_overlap server=overlap-srv") != null);
+}

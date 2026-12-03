@@ -295,7 +295,7 @@ test "a report says its subagent is idle only when it is" {
 /// a turn starts with it, or a step boundary takes it. That is when it is
 /// delivered; reaching the agent's queue is not.
 pub fn traceTaken(alloc: Allocator, ctx: debug_trace.TraceContext, text: []const u8) void {
-    if (!debug_trace.isEnabled()) return;
+    if (!debug_trace.isScopeEnabled("mailbox")) return;
     const parsed = (agent_frame.reportSender(alloc, text) catch return) orelse return;
     defer parsed.deinit();
     debug_trace.eventf("mailbox", "deliver", ctx, "from={s} kind=report work={s}", .{ parsed.value.child_id, parsed.value.work_id });
@@ -324,6 +324,44 @@ test "a report's sender is read back from its frame, and other text has none" {
     try std.testing.expect(agent_frame.isFrame(note));
     try std.testing.expect((try agent_frame.reportSender(alloc, note)) == null);
     try std.testing.expect((try agent_frame.reportSender(alloc, "typed by the user")) == null);
+}
+
+test "traceTaken skips report frame parsing when mailbox scope is disabled or filtered out" {
+    const io_mod = @import("../shared/io.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const text = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "done" }, 4096);
+    defer alloc.free(text);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    var off_fa = std.testing.FailingAllocator.init(std.testing.failing_allocator, .{ .fail_index = 0 });
+    traceTaken(off_fa.allocator(), .{}, text);
+    try std.testing.expect(!off_fa.has_induced_failure);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core");
+    var filtered_fa = std.testing.FailingAllocator.init(std.testing.failing_allocator, .{ .fail_index = 0 });
+    traceTaken(filtered_fa.allocator(), .{}, text);
+    try std.testing.expect(!filtered_fa.has_induced_failure);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mailbox");
+    traceTaken(alloc, .{}, text);
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[mailbox] event=deliver from=c1 kind=report work=w1") != null);
 }
 
 /// How a screen shows a turn a subagent's report or message started, live

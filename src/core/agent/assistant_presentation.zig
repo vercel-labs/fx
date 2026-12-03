@@ -324,20 +324,24 @@ pub const MarkdownProcessor = struct {
         if (!preview.in_code_block) {
             const held_bytes = preview.line_buf.items.len;
             dropIncompleteUtf8(&preview.line_buf);
+            // Held pipe rows decide from the whole open line whether a
+            // delimiter row may still follow them, so they look before the cut.
+            const held_pipe_rows = preview.in_pipe_block;
+            if (held_pipe_rows) {
+                hideBlockMarkersOnlyLine(&preview, &result);
+                try completeOpenTableHeader(alloc, &preview, &result);
+            }
             // The open line shows only what later bytes cannot change, so no
             // shown word changes its style or kind (FXC-2779). Table rows keep
-            // their own preview below.
-            if (!preview.in_pipe_block and !startsWithPipe(preview.line_buf.items)) {
+            // their own preview.
+            if (!opensTableRow(&preview)) {
                 preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
                 // What is left is decided, so it renders as committed text does.
                 preview.open_line_mode = .committed;
             }
-            result.open_end_applied = preview.line_buf.items.len != held_bytes;
-            if (preview.line_buf.items.len > 0 and opensWithBlockMarkersOnly(preview.line_buf.items)) {
-                preview.line_buf.clearRetainingCapacity();
-                result.open_end_applied = true;
-            }
-            try completeOpenTableHeader(alloc, &preview, &result);
+            if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
+            hideBlockMarkersOnlyLine(&preview, &result);
+            if (!held_pipe_rows) try completeOpenTableHeader(alloc, &preview, &result);
         }
         var collector = EventCollector{ .alloc = alloc, .events = tail };
         const completions = collector.completions();
@@ -858,20 +862,41 @@ const max_utf8_sequence_bytes = 4;
 
 const block_marker_bytes = "-=*#>|`_+~";
 
-/// A line made only of block markers and spaces, or of one number and a dot or
-/// a parenthesis, shows nothing until it has text. Such a line would otherwise
-/// reach the block parser, which reads `** **` as a thematic break.
+/// A line made only of block markers and spaces shows nothing until it has
+/// text, since the text after the markers decides what block they open, or
+/// whether they open one at all. Such a line would otherwise reach the block
+/// parser, which reads `** **` as a thematic break.
 fn opensWithBlockMarkersOnly(text: []const u8) bool {
-    const trimmed = std.mem.trim(u8, text, " \t");
-    const digits = digitPrefixLength(trimmed);
-    if (digits > 0 and digits < trimmed.len and (trimmed[digits] == '.' or trimmed[digits] == ')')) {
-        return std.mem.trim(u8, trimmed[digits + 1 ..], " \t").len == 0;
-    }
-    for (trimmed) |byte| {
-        if (byte == ' ' or byte == '\t') continue;
-        if (std.mem.findScalar(u8, block_marker_bytes, byte) == null) return false;
+    var rest = std.mem.trim(u8, text, " \t");
+    while (rest.len > 0) {
+        const marker_len = leadingBlockMarkerLength(rest);
+        if (marker_len == 0) return false;
+        rest = std.mem.trimStart(u8, rest[marker_len..], " \t");
     }
     return true;
+}
+
+/// Length of the block marker that starts `text`, or 0: one byte of
+/// `block_marker_bytes`, a list number with its `.` or `)`, a literal bullet,
+/// a footnote label with its `:`, or a definition's `:` (block_parse.zig).
+fn leadingBlockMarkerLength(text: []const u8) usize {
+    if (std.mem.findScalar(u8, block_marker_bytes, text[0]) != null or text[0] == ':') return 1;
+    if (std.mem.startsWith(u8, text, bp.literal_bullet)) return bp.literal_bullet.len;
+    const digits = digitPrefixLength(text);
+    if (digits > 0 and digits < text.len and (text[digits] == '.' or text[digits] == ')')) {
+        if (digits + 1 == text.len or text[digits + 1] == ' ' or text[digits + 1] == '\t') return digits + 1;
+    }
+    if (std.mem.startsWith(u8, text, "[^")) {
+        const close = std.mem.findScalarPos(u8, text, 2, ']') orelse return 0;
+        if (close > 2 and close + 1 < text.len and text[close + 1] == ':') return close + 2;
+    }
+    return 0;
+}
+
+fn hideBlockMarkersOnlyLine(preview: *MarkdownProcessor, result: *ProvisionalResult) void {
+    if (preview.line_buf.items.len == 0 or !opensWithBlockMarkersOnly(preview.line_buf.items)) return;
+    preview.line_buf.clearRetainingCapacity();
+    result.open_end_applied = true;
 }
 
 fn digitPrefixLength(text: []const u8) usize {
@@ -1018,6 +1043,14 @@ fn wouldFormTable(alloc: Allocator, preview: *const MarkdownProcessor, columns: 
 
 fn isSingleHeaderLine(pipe_buf: []const u8) bool {
     return pipe_buf.len > 0 and std.mem.findScalar(u8, pipe_buf, '\n') == pipe_buf.len - 1;
+}
+
+/// True when the open line is a table row, which keeps the table preview: a
+/// row that starts with a pipe, or a pipe line that joins a held pipe block.
+/// Any other line ends the pipe block before it renders, as prose that the
+/// open-line rules decide, even right after a table or a line with a `|`.
+fn opensTableRow(p: *const MarkdownProcessor) bool {
+    return startsWithPipe(p.line_buf.items) or (p.in_pipe_block and bp.isPipeLine(p.line_buf.items));
 }
 
 /// Only a row that starts with a pipe may be a guessed table header. A list
@@ -4937,7 +4970,7 @@ fn expectNoRawMarks(plain: []const u8) !void {
 fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []const u8) !usize {
     var checked: usize = 0;
     // Only the decided words of the open line show; the rest waits for later bytes.
-    const decided = if (p.in_code_block or p.in_pipe_block or startsWithPipe(p.line_buf.items))
+    const decided = if (p.in_code_block or opensTableRow(p))
         p.line_buf.items
     else
         p.line_buf.items[0..try inline_render.decidedOpenLength(alloc, withoutIncompleteUtf8(p.line_buf.items))];
@@ -5025,6 +5058,15 @@ const open_line_documents = [_]PreviewDoc{
     .{ .name = "cjk", .source = "日本語のテキストです。**太字**と`コード`があります。\n\n- 項目一 rocket\n- 項目二 thumbs\n" },
     .{ .name = "headings-quote", .source = "# Title here\n\n## Section two\n\n> quoted **line** with `code`\n" },
     .{ .name = "tasks", .source = "- [ ] open task\n- [x] done task\n" },
+    .{ .name = "after-pipe-prose", .source = "Use `a | b` for OR.\nThis is **bold text** here.\n10. Ship it now\n" },
+    .{ .name = "quote-ordered", .source = "> 1. first item here\n> 2. second item\n" },
+    .{ .name = "literal-bullet", .source = "• first item here\n• second item\n" },
+    .{ .name = "footnote-definition", .source = "A claim[^1] here.\n\n[^1]: the body of the note\n" },
+    .{ .name = "definition-list", .source = "Term\n: the body here\n" },
+    .{ .name = "link-title", .source = "See [docs](https://fx.sh \"a) b\") now and [x](<https://fx.sh/a b>) too.\n" },
+    .{ .name = "footnote-reference", .source = "See [^a **b] text here.\n" },
+    .{ .name = "escaped-bracket", .source = "a \\[see https://fx.sh ](bad) end\n" },
+    .{ .name = "joined-graphemes", .source = "A \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} family, \u{1F44D}\u{1F3FD} ok, and \u{304B}\u{3099}\u{304D} kana.\n" },
 };
 
 /// One cell of shown text: a byte and the style it shows in.
@@ -5155,6 +5197,25 @@ const decided_cases = [_]DecidedCase{
     .{ .open = "- [ ] do", .shows = "- [ ]" },
     .{ .open = "日本語です", .shows = "日本語で" },
     .{ .open = "日本語です`コー", .shows = "日本語です" },
+    .{ .open = "Use `a | b` for OR.\nThis is **bo", .shows = "Use `a | b` for OR.\nThis is" },
+    .{ .open = "Use `a | b` for OR.\n1", .shows = "Use `a | b` for OR.\n" },
+    .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is **bo", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is" },
+    .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\n1", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\n" },
+    .{ .open = "> 1. ", .shows = "" },
+    .{ .open = "\u{2022} ", .shows = "" },
+    .{ .open = "[^1]: ", .shows = "" },
+    .{ .open = "Term\n: ", .shows = "Term" },
+    .{ .open = "See [docs](https://fx.sh \"a) ", .shows = "See" },
+    .{ .open = "See [docs](<https://fx.sh/a) ", .shows = "See" },
+    .{ .open = "See [docs](https://fx.sh \"a\") and", .shows = "See [docs](https://fx.sh \"a\")" },
+    .{ .open = "a \\[see https://fx.sh ", .shows = "a" },
+    .{ .open = "a \\[see](x) then", .shows = "a \\[see](x)" },
+    .{ .open = "[see https://fx.sh more](x y z) and", .shows = "[see https://fx.sh more](x y z)" },
+    .{ .open = "[see https://fx.sh more](x y z", .shows = "" },
+    .{ .open = "A \u{1F468}\u{200D}", .shows = "A" },
+    .{ .open = "A \u{1F468}\u{200D}\u{1F469}", .shows = "A" },
+    .{ .open = "A \u{304B}\u{3099}", .shows = "A" },
+    .{ .open = "A \u{304B}\u{3099}\u{304D}", .shows = "A \u{304B}\u{3099}" },
 };
 
 test "an open line shows only the words whose final form is known" {
