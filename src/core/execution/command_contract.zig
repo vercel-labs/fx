@@ -1,5 +1,5 @@
 const std = @import("std");
-const command_output_content = @import("../tooling/command_output_content.zig");
+const command_output_content = @import("../tooling/tooling.zig").command_output_content;
 
 pub const CommandOutputStream = command_output_content.Stream;
 pub const CommandOutputCallback = command_output_content.Callback;

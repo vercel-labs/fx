@@ -194,6 +194,24 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
         self.assertEqual([], found)
 
+    def test_a_root_may_import_the_protocol_libfx_folder_directly(self) -> None:
+        found = self.direct(
+            {
+                "src/napi_core_main.zig": 'const frame_writer = @import("protocol/libfx/writer.zig");\n',
+                "src/protocol/libfx/writer.zig": "",
+            }
+        )
+        self.assertEqual([], found)
+
+    def test_a_root_may_not_import_the_rest_of_the_protocol_directly(self) -> None:
+        found = self.direct(
+            {
+                "src/napi_core_main.zig": 'const types = @import("protocol/acp/types.zig");\n',
+                "src/protocol/acp/types.zig": "",
+            }
+        )
+        self.assertEqual([("src/napi_core_main.zig", "src/protocol/acp/types.zig")], [(d.root, d.target) for d in found])
+
     def test_non_path_imports_and_the_napi_fetch_state_file_pass(self) -> None:
         found = self.direct(
             {
@@ -231,6 +249,155 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
 
     def test_this_repository_keeps_libfx_out_of_the_terminal_app_and_the_cli(self) -> None:
         self.assertEqual([], check_libfx_boundary.crossings(REPO_ROOT))
+
+
+class HostThroughLibTests(unittest.TestCase):
+    """The host (src/main.zig, src/core/app/, src/core/cli/) reaches libfx's engine only through lib.zig."""
+
+    def report(self, files: dict[str, str], baseline: str = "", closed: tuple[str, ...] = ()) -> check_libfx_boundary.HostReport:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, {**files, check_libfx_boundary.HOST_BASELINE: baseline})
+            return check_libfx_boundary.host_report(root, closed)
+
+    def test_a_host_file_that_reaches_the_engine_through_lib_passes(self) -> None:
+        found = self.report(
+            {
+                "src/core/app/a.zig": 'const libfx = @import("../../libfx/lib.zig");\n',
+                "src/libfx/lib.zig": 'pub const agent_runtime = @import("../core/agent/agent_runtime.zig");\n',
+                "src/core/agent/agent_runtime.zig": "",
+            }
+        )
+        self.assertEqual(([], [], []), (found.new, found.stale, found.closed))
+
+    def test_a_new_direct_engine_import_from_the_host_fails(self) -> None:
+        found = self.report(
+            {
+                "src/core/app/a.zig": 'const std = @import("std");\nconst worker = @import("../agent/worker_runtime.zig");\n',
+                "src/core/agent/worker_runtime.zig": "",
+            }
+        )
+        self.assertEqual(
+            [("src/core/app/a.zig", 2, "src/core/agent/worker_runtime.zig", "agent and worker")],
+            [(e.source, e.line, e.target, e.area) for e in found.new],
+        )
+
+    def test_a_direct_import_in_the_baseline_passes(self) -> None:
+        found = self.report(
+            {"src/core/cli/b.zig": 'const s = @import("../session/session.zig");\n', "src/core/session/session.zig": ""},
+            baseline="src/core/cli/b.zig -> src/core/session/session.zig\n",
+        )
+        self.assertEqual(([], [], []), (found.new, found.stale, found.closed))
+
+    def test_a_stale_baseline_line_fails(self) -> None:
+        found = self.report(
+            {"src/core/cli/b.zig": 'const std = @import("std");\n'},
+            baseline="# The host's direct engine imports.\nsrc/core/cli/b.zig -> src/core/session/session.zig\n",
+        )
+        self.assertEqual([("src/core/cli/b.zig", "src/core/session/session.zig")], found.stale)
+        self.assertEqual([], found.new)
+
+    def test_a_second_import_of_a_baselined_pair_fails(self) -> None:
+        found = self.report(
+            {
+                "src/main.zig": 'const a = @import("libfx/skills/skill_runtime.zig");\ntest "x" {\n    _ = @import("libfx/skills/skill_runtime.zig");\n}\n',
+                "src/libfx/skills/skill_runtime.zig": "",
+            },
+            baseline="src/main.zig -> src/libfx/skills/skill_runtime.zig\n",
+        )
+        self.assertEqual([("src/main.zig", 3)], [(e.source, e.line) for e in found.new])
+
+    def test_an_import_into_a_closed_area_fails_even_in_the_baseline(self) -> None:
+        found = self.report(
+            {"src/core/app/c.zig": 'const compactor = @import("../../libfx/compactor/compactor.zig");\n', "src/libfx/compactor/compactor.zig": ""},
+            baseline="src/core/app/c.zig -> src/libfx/compactor/compactor.zig\n",
+            closed=("compactor",),
+        )
+        self.assertEqual([("src/core/app/c.zig", "compactor")], [(e.source, e.area) for e in found.closed])
+        self.assertEqual([], found.new)
+
+    def test_each_area_the_plan_sends_to_libfx_counts(self) -> None:
+        targets = {
+            "src/core/agent/worker_runtime.zig": "agent and worker",
+            "src/core/session/session.zig": "session",
+            "src/libfx/compactor/compactor.zig": "compactor",
+            "src/core/subagent/authority.zig": "subagent",
+            "src/libfx/skills/skill_runtime.zig": "skills",
+            "src/libfx/mcp/mcp_contract.zig": "MCP core",
+            "src/core/tooling/tool_dispatch.zig": "tool runner",
+            "src/libfx/permissions/permissions.zig": "permissions",
+        }
+        files = {path: "" for path in targets}
+        files["src/main.zig"] = "".join(f'const x{i} = @import("{path[4:]}");\n' for i, path in enumerate(targets))
+        found = self.report(files)
+        self.assertEqual(sorted(targets.items()), sorted((e.target, e.area) for e in found.new))
+
+    def test_the_tui_bound_files_the_host_kept_files_and_other_folders_do_not_count(self) -> None:
+        found = self.report(
+            {
+                "src/core/app/d.zig": (
+                    'const a = @import("../agent/assistant_presentation.zig");\n'
+                    'const b = @import("../agent/presentation/code_highlight.zig");\n'
+                    'const c = @import("../../host/permissions/approval_prompt.zig");\n'
+                    'const d = @import("../../host/tools/tool_admission.zig");\n'
+                    'const e = @import("../../host/tools/file_mutation_contract.zig");\n'
+                    'const f = @import("../../host/permissions/auto_classifier.zig");\n'
+                    'const g = @import("../config/config.zig");\n'
+                ),
+                "src/core/agent/assistant_presentation.zig": "",
+                "src/core/agent/presentation/code_highlight.zig": "",
+                "src/host/permissions/approval_prompt.zig": "",
+                "src/host/tools/tool_admission.zig": "",
+                "src/host/tools/file_mutation_contract.zig": "",
+                "src/host/permissions/auto_classifier.zig": "",
+                "src/core/config/config.zig": "",
+                "src/ui/render.zig": 'const w = @import("../core/agent/worker_runtime.zig");\n',
+                "src/core/agent/worker_runtime.zig": "",
+            }
+        )
+        self.assertEqual(([], [], []), (found.new, found.stale, found.closed))
+
+    def test_main_reports_a_new_import_a_stale_line_and_a_closed_area_and_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                {
+                    **ROOTS,
+                    "src/acp/server.zig": "",
+                    "src/core/app/a.zig": 'const w = @import("../agent/worker_runtime.zig");\nconst c = @import("../../libfx/compactor/compactor.zig");\n',
+                    "src/core/agent/worker_runtime.zig": "",
+                    "src/libfx/compactor/compactor.zig": "",
+                    check_libfx_boundary.HOST_BASELINE: "src/core/app/a.zig -> src/libfx/compactor/compactor.zig\nsrc/main.zig -> src/core/session/session.zig\n",
+                },
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_libfx_boundary.main(["--repo", str(root), "--closed", "compactor"])
+        self.assertEqual(1, status)
+        text = stderr.getvalue()
+        self.assertIn("src/core/app/a.zig:1 imports src/core/agent/worker_runtime.zig directly (agent and worker); reach it through src/libfx/lib.zig", text)
+        self.assertIn("src/main.zig -> src/core/session/session.zig is in the baseline but no longer imported; remove the line", text)
+        self.assertIn("src/core/app/a.zig:2 imports src/libfx/compactor/compactor.zig, in a closed area (compactor)", text)
+
+    def test_write_baseline_lists_each_open_direct_import_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                {
+                    "src/main.zig": 'const a = @import("libfx/skills/skill_runtime.zig");\nconst b = @import("libfx/compactor/compactor.zig");\n',
+                    "src/libfx/skills/skill_runtime.zig": "",
+                    "src/libfx/compactor/compactor.zig": "",
+                },
+            )
+            check_libfx_boundary.write_host_baseline(root, ("compactor",))
+            text = (root / check_libfx_boundary.HOST_BASELINE).read_text(encoding="utf-8")
+        self.assertEqual(["src/main.zig -> src/libfx/skills/skill_runtime.zig"], [line for line in text.splitlines() if line and not line.startswith("#")])
+
+    def test_this_repository_matches_its_host_baseline(self) -> None:
+        found = check_libfx_boundary.host_report(REPO_ROOT)
+        self.assertEqual(([], [], []), (found.new, found.stale, found.closed))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 const std = @import("std");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const wait_card = @import("../../core/agent/wait_card.zig");
-const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
+const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
@@ -15,7 +15,7 @@ const info_panel_presentation = @import("info_panel_presentation.zig");
 const usage_presentation = @import("usage_presentation.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
-const skill_runtime = @import("../../core/skills/skill_runtime.zig");
+const skill_runtime = @import("../../libfx/skills/skills.zig").skill_runtime;
 const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");

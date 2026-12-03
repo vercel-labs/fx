@@ -1,5 +1,5 @@
 const std = @import("std");
-const session_notices = @import("../session/session.zig");
+const session_notices = @import("../../libfx/lib.zig").session;
 const agents = @import("../agents/agents.zig");
 const credentials = @import("../auth/credentials.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -13,14 +13,14 @@ const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
-const command_output_content = @import("../tooling/command_output_content.zig");
+const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const io_mod = @import("../shared/io.zig");
-const permission_request = @import("../permissions/permission_request.zig");
+const permission_request = @import("../../libfx/lib.zig").permission_request;
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const types = @import("../shared/types.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const ui_render = @import("../../ui/render.zig");
@@ -178,8 +178,8 @@ fn writeRouteRecoveryBody(
 }
 
 test "shutdown settles queued finishes once without double-saving a pacer-deferred presentation" {
-    const session_runtime = @import("../session/session.zig");
-    const session_adapter = @import("../session/session_adapter.zig");
+    const session_runtime = @import("../../libfx/lib.zig").session;
+    const session_adapter = @import("../../libfx/lib.zig").session_adapter;
     const ShutdownApp = struct {
         alloc: std.mem.Allocator,
         pacer: assistant_pacer.AssistantPacer = .{},
@@ -2507,7 +2507,7 @@ const FakeApp = struct {
     last_class: transcript_runtime.RawEntryClass = .unknown_raw,
     attention_count: usize = 0,
     last_attention_turn_id: u64 = 0,
-    last_attention_kind: ?@import("../hooks/hooks.zig").AttentionKind = null,
+    last_attention_kind: ?@import("../../libfx/hooks/hooks.zig").AttentionKind = null,
     persisted_finishes: std.ArrayList(types.FinishedPrompt) = .empty,
     finish_persistence_error: ?anyerror = null,
     program_status: program_status.Reporter = .{},
@@ -2598,7 +2598,7 @@ const FakeApp = struct {
         self: *FakeApp,
         _: anytype,
         turn_id: u64,
-        kind: @import("../hooks/hooks.zig").AttentionKind,
+        kind: @import("../../libfx/hooks/hooks.zig").AttentionKind,
     ) void {
         self.attention_count += 1;
         self.last_attention_turn_id = turn_id;
@@ -4224,7 +4224,7 @@ test "core.app_worker_runtime emits permission attention once when approval open
     try std.testing.expectEqual(@as(usize, 1), app.attention_count);
     try std.testing.expectEqual(@as(u64, 73), app.last_attention_turn_id);
     try std.testing.expectEqual(
-        @as(?@import("../hooks/hooks.zig").AttentionKind, .permission),
+        @as(?@import("../../libfx/hooks/hooks.zig").AttentionKind, .permission),
         app.last_attention_kind,
     );
 
@@ -4240,7 +4240,7 @@ test "core.app_worker_runtime emits permission attention once when approval open
 test "core.app_worker_runtime emits question and route recovery attention only for active prompts" {
     const cases = [_]struct {
         source: worker_runtime.QuestionPromptSource,
-        expected: @import("../hooks/hooks.zig").AttentionKind,
+        expected: @import("../../libfx/hooks/hooks.zig").AttentionKind,
     }{
         .{ .source = .agent_question, .expected = .question },
         .{ .source = .mcp_elicitation, .expected = .question },
@@ -4261,7 +4261,7 @@ test "core.app_worker_runtime emits question and route recovery attention only f
 
         try std.testing.expectEqual(@as(usize, 1), app.attention_count);
         try std.testing.expectEqual(@as(u64, 81), app.last_attention_turn_id);
-        try std.testing.expectEqual(@as(?@import("../hooks/hooks.zig").AttentionKind, case.expected), app.last_attention_kind);
+        try std.testing.expectEqual(@as(?@import("../../libfx/hooks/hooks.zig").AttentionKind, case.expected), app.last_attention_kind);
     }
 
     var invalid = FakeApp.init(std.testing.allocator);
@@ -6293,7 +6293,7 @@ const GateApp = struct {
     main_agent: struct {
         total_input_tokens: u64 = 0,
         total_output_tokens: u64 = 0,
-        session: @import("../session/session.zig").SessionRuntime = .{ .max_history_turns = 8 },
+        session: @import("../../libfx/lib.zig").session.SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: app_session_runtime.Persistence = .{},
         worker: worker_runtime.WorkerRuntime = .{},
     } = .{},
@@ -6376,7 +6376,7 @@ const FlushApp = struct {
         total_input_tokens: u64 = 0,
         total_output_tokens: u64 = 0,
         total_web_search_requests: u64 = 0,
-        session: @import("../session/session.zig").SessionRuntime = .{ .max_history_turns = 8 },
+        session: @import("../../libfx/lib.zig").session.SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: app_session_runtime.Persistence = .{},
         worker: worker_runtime.WorkerRuntime = .{},
         stream: types.StreamState = .{},
@@ -6416,7 +6416,7 @@ const FlushApp = struct {
         return &self.main_agent;
     }
 
-    pub fn toolAdvertisementSet(_: *const @This(), _: anytype) @import("../tooling/tool_set.zig").ToolSet {
+    pub fn toolAdvertisementSet(_: *const @This(), _: anytype) @import("../../libfx/lib.zig").tool_set.ToolSet {
         return @import("../../builtins/tools.zig").advertisement_set;
     }
 

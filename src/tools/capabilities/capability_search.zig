@@ -1,10 +1,10 @@
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const result_store = @import("../../core/session/result_store.zig");
-const capability_retrieval = @import("../../core/tooling/capability_retrieval.zig");
-const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
-const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
-const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
+const capability_retrieval = @import("../../core/tooling/tooling.zig").capability_retrieval;
+const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
+const tool_mcp_runtime = @import("../../core/tooling/tooling.zig").tool_mcp_runtime;
+const tool_result_limits = @import("../../core/tooling/tooling.zig").tool_result_limits;
 const skill_search = @import("../skills/skill_search.zig");
 
 const Allocator = std.mem.Allocator;

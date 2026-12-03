@@ -2,7 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const host_target = @import("../hosts/target.zig");
-const command_admission = @import("../permissions/command_admission.zig");
+const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const command_runner = @import("command_runner.zig");
@@ -2513,7 +2513,7 @@ const GatedRoute = enum {
             // stubborn captured command and permits later work".
             .shell => "trap '' TERM; printf ran",
             // A bare `printf` takes the direct read-only route
-            // (`src/core/permissions/direct_command.zig`).
+            // (`src/libfx/permissions/direct_command.zig`).
             .direct => "printf ran",
         };
     }

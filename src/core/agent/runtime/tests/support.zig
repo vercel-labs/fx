@@ -1,12 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../../stream_provider.zig");
-const command_admission = @import("../../../permissions/command_admission.zig");
+const command_admission = @import("../../../../libfx/permissions/permissions.zig").command_admission;
 const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
-const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
+const permission_auto_classifier = @import("../../../../host/permissions/auto_classifier.zig");
 const types = @import("../../../shared/types.zig");
 const cache_warmer = @import("../cache_warmer.zig");
-const permissions = @import("../../../permissions/permissions.zig");
+const permissions = @import("../../../../libfx/permissions/permissions.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const builtin_context = @import("../../../../builtins/context.zig");
 const builtin_gateway = @import("../../../../builtins/gateway.zig");
@@ -17,18 +17,18 @@ const session_codec = @import("../../../session/session_codec.zig");
 const model_provider = @import("../../../config/model_provider.zig");
 const command_replay_store = @import("../../../session/command_replay_store.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
+const lifecycle_hooks = @import("../../../../libfx/hooks/hooks.zig");
 const model_capabilities = @import("../../../config/model_capabilities.zig");
 const model_catalog = @import("../../../gateway/model_catalog.zig");
 const provider_set = @import("../../../gateway/provider_set.zig");
-const file_mutation = @import("../../../tooling/file_mutation.zig");
-const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
+const file_mutation = @import("../../../../host/tools/file_mutation.zig");
+const file_mutation_contract = @import("../../../../host/tools/file_mutation_contract.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
 const pathing = @import("../../../workspace/pathing.zig");
-const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
-const tool_runtime = @import("../../../tooling/tool_runtime.zig");
-const command_output_content = @import("../../../tooling/command_output_content.zig");
+const tool_dispatch = @import("../../../tooling/tooling.zig").tool_dispatch;
+const tool_runtime = @import("../../../../host/tools/tool_runtime.zig");
+const command_output_content = @import("../../../tooling/tooling.zig").command_output_content;
 const testing_write_file = if (builtin.is_test)
     @import("../../../../tools/filesystem/write_file.zig")
 else
@@ -784,9 +784,6 @@ pub const FakeAgentRuntimeDeps = struct {
     /// `recovery_record_writes` when the turn held, so a test can see the
     /// writes after it.
     recovery_record_writes_at_hold: usize = 0,
-    /// Returned by every session writer check; null confirms the writer.
-    session_writer_error: ?anyerror = null,
-    session_writer_checks: usize = 0,
     recovery_checkpoints: std.ArrayList(session_codec.RecoveryCheckpoint) = .empty,
     recovery_checkpoint_error: ?anyerror = null,
     recovery_checkpoint_error_at: ?usize = null,
@@ -945,7 +942,6 @@ pub const FakeAgentRuntimeDeps = struct {
                 .clear = clearRecoveryCheckpoint,
             } else null,
             .restore_failed_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreFailedPrompt else null,
-            .confirm_session_writer = confirmSessionWriter,
             .propagate_grant = @This().propagateGrant,
             .emit_event = emitEvent,
             .save_route_recovery_status = savedRouteRecoveryStatus,
@@ -992,12 +988,6 @@ pub const FakeAgentRuntimeDeps = struct {
             self.handoff_wait.?.mail = null;
         }
         return wait.answer;
-    }
-
-    fn confirmSessionWriter(raw: *anyopaque) anyerror!void {
-        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        self.session_writer_checks += 1;
-        if (self.session_writer_error) |err| return err;
     }
 
     fn clearRecoveryCheckpoint(raw: *anyopaque) !void {

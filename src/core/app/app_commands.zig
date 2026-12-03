@@ -6,7 +6,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
-const session_display_metadata = @import("../session/session_display_metadata.zig");
+const session_display_metadata = @import("../../libfx/lib.zig").session_display_metadata;
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
@@ -35,12 +35,12 @@ const workspace_commands = @import("../workspace/workspace_commands.zig");
 const image_commands = @import("../images/image_commands.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
-const session_permission_state = @import("../permissions/session_permission_state.zig");
-const skill_commands = @import("../skills/skill_commands.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
+const session_permission_state = @import("../../libfx/lib.zig").session_permission_state;
+const skill_commands = @import("../../libfx/lib.zig").skill_commands;
+const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
 const text_utils = @import("../shared/text_utils.zig");
 const trace_report = @import("trace_report.zig");
-const session_commands = @import("../session/session_commands.zig");
+const session_commands = @import("session_commands.zig");
 // The on/off helpers the settings menu, the statusline, and the typed commands share (app_agent_runtime.zig).
 const onOffText = setting_change.onOffText;
 const previousOnOff = setting_change.previousOnOff;
@@ -49,7 +49,7 @@ const info_panel = @import("../input/info_panel.zig");
 const usage = @import("../../usage/usage.zig");
 const usage_host = @import("usage_host.zig");
 const types = @import("../shared/types.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
@@ -59,7 +59,7 @@ const test_builtin_skills = if (@import("builtin").is_test)
 else
     struct {};
 const test_mcp_contract = if (@import("builtin").is_test)
-    @import("../mcp/mcp_contract.zig")
+    @import("../../libfx/lib.zig").mcp_contract
 else
     struct {};
 const test_mcp_config = if (@import("builtin").is_test)
@@ -71,7 +71,7 @@ const test_mcp_host = if (@import("builtin").is_test)
 else
     struct {};
 const test_tool_dispatch = if (@import("builtin").is_test)
-    @import("../tooling/tool_dispatch.zig")
+    @import("../../libfx/lib.zig").tool_dispatch
 else
     struct {};
 

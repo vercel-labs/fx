@@ -1,10 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
-const skill_contract = @import("../../skills/skill_contract.zig");
+const skill_contract = @import("../../../libfx/skills/skills.zig").skill_contract;
 const types = @import("../../shared/types.zig");
-const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
-const tool_projection = @import("../../tooling/tool_projection.zig");
+const tool_dispatch = @import("../../tooling/tooling.zig").tool_dispatch;
+const tool_projection = @import("../../tooling/tooling.zig").tool_projection;
 const io_mod = @import("../../shared/io.zig");
 
 const runtime_deps = @import("deps.zig");
@@ -726,7 +726,7 @@ test "parallel classifier keeps only a leading safe read-only group" {
 }
 
 test "host calls run together until a writer, which runs alone" {
-    const host_tool_runtime = @import("../../tooling/host_tool_runtime.zig");
+    const host_tool_runtime = @import("../../../host/tools/host_tool_runtime.zig");
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
         \\[{"name":"list","description":"List","inputSchema":{},"idempotent":true},
         \\ {"name":"read","description":"Read","inputSchema":{},"writes":false},
@@ -753,7 +753,7 @@ test "host calls run together until a writer, which runs alone" {
 }
 
 test "a host group holds at most max_parallel_host_calls calls" {
-    const host_tool_runtime = @import("../../tooling/host_tool_runtime.zig");
+    const host_tool_runtime = @import("../../../host/tools/host_tool_runtime.zig");
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
         \\[{"name":"read","description":"Read","inputSchema":{},"idempotent":true}]
     , .{});

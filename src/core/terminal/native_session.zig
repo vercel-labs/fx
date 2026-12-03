@@ -14,7 +14,7 @@ const process_provider_mod = @import(
     "../execution/process_provider.zig",
 );
 const process_tree = @import("../execution/process_tree.zig");
-const command_admission = @import("../permissions/command_admission.zig");
+const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const command_runner = @import("../execution/command_runner.zig");
 const execution_router = @import("../execution/router.zig");
 const io_mod = @import("../shared/io.zig");

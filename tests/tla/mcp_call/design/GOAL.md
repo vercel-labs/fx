@@ -2,7 +2,7 @@
 
 ## The problem
 
-An MCP tool's result goes into the model's context. A long list, such as every open issue in a Linear team, costs thousands of tokens on every call, crowds out the work, and is the wrong tool for questions like "how many of these are assigned to Malte". Today fx inlines up to 16 KiB of a tool result and keeps the rest behind a handle the model can only page through with `read_tool_result` (`src/core/session/result_store.zig:14-15`, `:66-96`). An MCP result is also cut to 64 KiB before it gets there, so the rest of a larger list is lost (`src/core/mcp/tool_result.zig:245-267`).
+An MCP tool's result goes into the model's context. A long list, such as every open issue in a Linear team, costs thousands of tokens on every call, crowds out the work, and is the wrong tool for questions like "how many of these are assigned to Malte". Today fx inlines up to 16 KiB of a tool result and keeps the rest behind a handle the model can only page through with `read_tool_result` (`src/core/session/result_store.zig:14-15`, `:66-96`). An MCP result is also cut to 64 KiB before it gets there, so the rest of a larger list is lost (`src/libfx/mcp/tool_result.zig:245-267`).
 
 The request, from a user of fx: let a tool call's output go to a file instead of through context, or let the shell call MCP tools directly, as in `call_mcp linear_list '{...}' > /tmp/linear_list`. The shell version was preferred because it composes with pipes, `jq`, loops, and files. It is "code mode" for bash.
 

@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const command_policy = @import("command_policy.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
-const file_mutation_contract = @import("file_mutation_contract.zig");
+const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -2015,7 +2015,7 @@ test "captured display target uses retained command without consuming output" {
     var executions = managed_execution.Runtime.init(alloc);
     defer executions.deinit();
     const command = "printf LABEL";
-    const admission = @import("../permissions/command_admission.zig");
+    const admission = @import("../../libfx/permissions/permissions.zig").command_admission;
     var started = try executions.startCaptured(alloc, .{
         .execution_id = "shell-label",
         .command = command,

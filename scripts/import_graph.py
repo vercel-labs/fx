@@ -52,10 +52,18 @@ NOT_READ = (f"src/{IMPORTS_FILE}",)
 # Each module folder and its front door: outside code imports only the door.
 DOORS = {
     "src/core/agents": "src/core/agents/agents.zig",
-    "src/core/compactor": "src/core/compactor/compactor.zig",
+    "src/libfx/hooks": "src/libfx/hooks/hooks.zig",
+    "src/libfx/permissions": "src/libfx/permissions/permissions.zig",
+    "src/libfx/compactor": "src/libfx/compactor/compactor.zig",
+    "src/libfx/continuation": "src/libfx/continuation/continuation.zig",
     "src/core/indexer": "src/core/indexer/indexer.zig",
-    "src/core/recovery": "src/core/recovery/recovery.zig",
-    "src/core/session_manager": "src/core/session_manager/api.zig",
+    "src/libfx/mcp": "src/libfx/mcp/mcp.zig",
+    "src/libfx/mcp/core": "src/libfx/mcp/core/core.zig",
+    "src/libfx/mcp/protocol": "src/libfx/mcp/protocol/protocol.zig",
+    "src/libfx/quiesce": "src/libfx/quiesce/quiesce.zig",
+    "src/libfx/recovery": "src/libfx/recovery/recovery.zig",
+    "src/libfx/session_manager": "src/libfx/session_manager/api.zig",
+    "src/libfx/skills": "src/libfx/skills/skills.zig",
     "src/libfx": "src/libfx/lib.zig",
 }
 
@@ -67,10 +75,10 @@ def is_cli(path: str) -> bool:
 
 
 def module_of(path: str) -> str | None:
-    for folder in DOORS:
-        if path.startswith(folder + "/"):
-            return folder
-    return None
+    """The innermost module folder that holds `path`: a module under
+    src/libfx/ keeps its own door."""
+    holding = [folder for folder in DOORS if path.startswith(folder + "/")]
+    return max(holding, key=len) if holding else None
 
 
 def import_targets(text: str) -> Iterator[str]:

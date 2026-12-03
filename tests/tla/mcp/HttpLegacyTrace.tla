@@ -2,7 +2,7 @@
 \* Trace wrapper for HttpLegacy.tla (U07). tests/bun/bridge.ts generates TraceObs
 \* from machine "http_legacy".
 \*
-\* Mapping from the Zig core (src/mcp/core/http_legacy.zig):
+\* Mapping from the Zig core (src/libfx/mcp/core/http_legacy.zig):
 \*   - Each record is one model action, named in snake_case; one core step may
 \*     write several (the client actions an initialize answer enables at once).
 \*   - Requests are the request ids in the trace; id 0 is none.

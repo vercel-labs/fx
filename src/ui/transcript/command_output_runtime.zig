@@ -18,7 +18,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
-const command_output_content = @import("../../core/tooling/command_output_content.zig");
+const command_output_content = @import("../../core/tooling/tooling.zig").command_output_content;
 const render_engine = @import("../render_engine.zig");
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
 

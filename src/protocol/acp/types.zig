@@ -1,7 +1,7 @@
 //! ACP v1 messages and the `sh.fx` keys fx adds to them, as fx writes them.
 //! It imports only std and the rest of `src/protocol/`, so clients in other
 //! repositories can build it without fx (`scripts/check-protocol-boundary.sh`).
-//! Messages built from fx's own types are in `src/acp/fx_messages.zig`.
+//! Messages built from fx's own types are in `src/protocol/libfx/fx_messages.zig`.
 const std = @import("std");
 const jsonrpc = @import("../jsonrpc.zig");
 const sh_fx = @import("../fx/sh_fx.zig");
@@ -142,6 +142,16 @@ pub fn writeAgentMessageChunk(w: *std.Io.Writer, message_id: []const u8, text: [
     try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
     try writeJsonStr(text, w);
     try w.writeAll("}}");
+}
+
+/// An agent text chunk that carries a context notice: `_meta` marks it as one for a client that lists
+/// `sh.fx/contextNotice`.
+pub fn writeContextNoticeChunk(w: *std.Io.Writer, message_id: []const u8, text: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":");
+    try writeJsonStr(message_id, w);
+    try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(text, w);
+    try w.writeAll("},\"_meta\":{\"sh.fx/contextNotice\":{}}}");
 }
 
 /// ACP v1 Session Notice: shown to the user, never part of the session's
@@ -425,6 +435,8 @@ pub const AgentCapabilities = struct {
     extensions: sh_fx.Set = .empty,
     /// Deletes saved sessions through ACP's `session/delete`.
     session_delete: bool = false,
+    /// Answers ACP's unstable `session/status`.
+    session_status: bool = false,
     /// Accepts a client system prompt on `session/new` in append mode.
     system_prompt: bool = false,
     /// Serves `type: "acp"` MCP servers over this connection.
@@ -455,6 +467,7 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, agent_version: []const u8, cap
     try w.writeAll("\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}");
     if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
     if (capabilities.session_delete) try w.writeAll(",\"delete\":{}");
+    if (capabilities.session_status) try w.writeAll(",\"status\":{}");
     try w.writeByte('}');
     try writeExtensionList(w, capabilities.extensions);
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");

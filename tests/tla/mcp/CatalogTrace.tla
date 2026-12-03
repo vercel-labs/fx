@@ -1,7 +1,7 @@
 ---- MODULE CatalogTrace ----
 \* Trace wrapper for Catalog.tla (U05). tests/bun/bridge.ts generates TraceObs.
 \*
-\* Mapping from the Zig core (src/mcp/core/catalog.zig):
+\* Mapping from the Zig core (src/libfx/mcp/core/catalog.zig):
 \*   - Each record is one action, named as in the model in snake_case. The
 \*     core has no single state name, so records carry "-" as from and to,
 \*     and every step matches the whole projection instead.

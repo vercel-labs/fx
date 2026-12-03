@@ -7,7 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+from scripts import import_graph
 from scripts.check_libfx_boundary import BANNED, ROOTS, imports_of
 from scripts.import_graph import CLI_DIRECTORIES, LIBFX_ROOTS, graph, import_targets, is_cli, module_of
 
@@ -19,10 +21,18 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 # reports, so a change to the reader's list must change this one too.
 FRONT_DOORS = {
     "src/core/agents": "agents.zig",
-    "src/core/compactor": "compactor.zig",
+    "src/libfx/hooks": "hooks.zig",
+    "src/libfx/permissions": "permissions.zig",
+    "src/libfx/compactor": "compactor.zig",
+    "src/libfx/continuation": "continuation.zig",
     "src/core/indexer": "indexer.zig",
-    "src/core/recovery": "recovery.zig",
-    "src/core/session_manager": "api.zig",
+    "src/libfx/mcp": "mcp.zig",
+    "src/libfx/mcp/core": "core.zig",
+    "src/libfx/mcp/protocol": "protocol.zig",
+    "src/libfx/quiesce": "quiesce.zig",
+    "src/libfx/recovery": "recovery.zig",
+    "src/libfx/session_manager": "api.zig",
+    "src/libfx/skills": "skills.zig",
     "src/libfx": "lib.zig",
 }
 
@@ -116,9 +126,18 @@ class ImportGraphTests(unittest.TestCase):
         for path in ("src/napi_core_main.zig", "src/acp/server.zig", "src/core/application.zig", "src/uikit.zig", "src/core/client.zig"):
             self.assertFalse(is_cli(path), path)
         self.assertEqual("src/core/agents", module_of("src/core/agents/agent.zig"))
-        self.assertEqual("src/core/session_manager", module_of("src/core/session_manager/log/reader.zig"))
+        self.assertEqual("src/libfx/session_manager", module_of("src/libfx/session_manager/log/reader.zig"))
         self.assertIsNone(module_of("src/core/agents_menu.zig"))
         self.assertIsNone(module_of("src/core/agent/worker_runtime.zig"))
+
+    def test_a_module_inside_another_module_owns_its_files(self) -> None:
+        # L17 moves modules with their own doors under src/libfx/, whose door is lib.zig.
+        nested = {"src/libfx": "src/libfx/lib.zig", "src/libfx/recovery": "src/libfx/recovery/recovery.zig"}
+        with mock.patch.dict(import_graph.DOORS, nested, clear=True):
+            self.assertEqual("src/libfx/recovery", module_of("src/libfx/recovery/recovery.zig"))
+            self.assertEqual("src/libfx/recovery", module_of("src/libfx/recovery/inner/step.zig"))
+            self.assertEqual("src/libfx", module_of("src/libfx/socket.zig"))
+            self.assertEqual("src/libfx", module_of("src/libfx/recovery_notes.zig"))
 
     def test_first_crossings_only(self) -> None:
         write_tree(
@@ -186,8 +205,8 @@ class ImportGraphTests(unittest.TestCase):
             },
             doors["src/core/agents"],
         )
-        self.assertEqual([], doors["src/core/recovery"]["violations"])
-        self.assertEqual([], doors["src/core/recovery"]["files"])
+        self.assertEqual([], doors["src/libfx/recovery"]["violations"])
+        self.assertEqual([], doors["src/libfx/recovery"]["files"])
 
     def test_every_module_is_reached_only_through_its_door(self) -> None:
         outside = "src/core/app/app.zig"

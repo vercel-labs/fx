@@ -13,7 +13,7 @@ const remote_slot = @import("remote_slot.zig");
 const config = @import("config.zig");
 const config_write = @import("config_write.zig");
 const settings_keys = @import("../config/settings_keys.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
+const tool_mcp_runtime = @import("../tooling/tooling.zig").tool_mcp_runtime;
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -26,8 +26,8 @@ const test_server = @import("vercel/test_server.zig");
 
 const TokenHash = remote_slot.TokenHash;
 
-const host_wire: @import("../mcp/elicitation.zig").Wire = .modern_mcp;
-const host_operation: @import("../mcp/elicitation.zig").Operation = .{ .tools_call = "" };
+const host_wire: @import("../../libfx/mcp/mcp.zig").elicitation.Wire = .modern_mcp;
+const host_operation: @import("../../libfx/mcp/mcp.zig").elicitation.Operation = .{ .tools_call = "" };
 
 pub const team_setting_key = settings_keys.sandbox_team_key;
 pub const project_setting_key = settings_keys.sandbox_project_key;

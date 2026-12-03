@@ -18,19 +18,24 @@ const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const transport = @import("transport.zig");
+const frame_writer = @import("../protocol/libfx/writer.zig");
+const session_info = @import("../protocol/libfx/session_info.zig");
 const acp_types = @import("../protocol/acp/types.zig");
-const fx_messages = @import("fx_messages.zig");
-const client_info = @import("client_info.zig");
+const fx_messages = @import("../protocol/libfx/fx_messages.zig");
+const turn_sink = @import("../protocol/libfx/sink.zig");
+const Need = turn_sink.Need;
+const UserChunk = turn_sink.UserChunk;
+const client_info = @import("../protocol/libfx/client_info.zig");
 const sessions = @import("sessions.zig");
 const leader_mod = @import("leader.zig");
 const takeover_mod = @import("takeover.zig");
 const prompt_handler = @import("prompt.zig");
-const prompt_test_controls = @import("prompt_test_controls.zig");
+const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
 const startup_state = @import("../core/config/startup_state.zig");
-const skill_loading = @import("../core/skills/skill_loading.zig");
+const skill_loading = @import("../libfx/skills/skills.zig").skill_loading;
 const settings_catalog = @import("../core/config/settings_catalog.zig");
 const setting_change = @import("../core/config/setting_change.zig");
-const compactor = @import("../core/compactor/compactor.zig");
+const compactor = @import("../libfx/compactor/compactor.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const credentials = @import("../core/auth/credentials.zig");
@@ -44,10 +49,10 @@ const token_pass = @import("../core/gateway/token_pass.zig");
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
-const hooks = @import("../core/hooks/hooks.zig");
+const hooks = @import("../libfx/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
-const skill_runtime = @import("../core/skills/skill_runtime.zig");
+const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
 const session_codec = @import("../core/session/session_codec.zig");
 const session_log = @import("../core/session/session_log.zig");
 const session_store = @import("../core/session/session_store.zig");
@@ -64,26 +69,27 @@ const subagent_authority = @import("../core/subagent/authority.zig");
 const types = @import("../core/shared/types.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
-const web_fetch_runtime = @import("../core/tooling/web_fetch_runtime.zig");
-const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
-const elicitation = @import("../core/mcp/elicitation.zig");
-const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
-const permissions = @import("../core/permissions/permissions.zig");
-const host_tool_runtime = @import("../core/tooling/host_tool_runtime.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+const web_fetch_runtime = @import("../host/tools/web_fetch_runtime.zig");
+const web_search_runtime = @import("../host/tools/web_search_runtime.zig");
+const elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
+const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
+const permissions = @import("../libfx/permissions/permissions.zig");
+const host_tool_runtime = @import("../host/tools/host_tool_runtime.zig");
+const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
 const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
 const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
-const libfx_steering = @import("libfx_steering.zig");
-const prompt_line = @import("prompt_line.zig");
-const connection = @import("connection.zig");
+const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
+const prompt_line = @import("../protocol/libfx/prompt_line.zig");
+const connection = @import("../protocol/libfx/connection.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
-const libfx_journal = @import("libfx_journal.zig");
+const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
-const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
-const mcp_access_policy = @import("../core/mcp/access_policy.zig");
+const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
+const mcp_access_policy = @import("../libfx/mcp/mcp.zig").access_policy;
 const workspace_binding = @import("workspace_binding.zig");
 const process_host = @import("process_host/process_host.zig");
+const session_store_paths = @import("../core/session/session_store_paths.zig");
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -104,6 +110,7 @@ const AcpMethod = enum {
     session_close,
     session_list,
     session_delete,
+    session_status,
     session_prompt,
     session_set_config_option,
     session_set_mode,
@@ -131,6 +138,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "session/close")) return .session_close;
         if (std.mem.eql(u8, method, "session/list")) return .session_list;
         if (std.mem.eql(u8, method, "session/delete")) return .session_delete;
+        if (std.mem.eql(u8, method, "session/status")) return .session_status;
         if (std.mem.eql(u8, method, "session/prompt")) return .session_prompt;
         if (std.mem.eql(u8, method, "session/set_config_option")) return .session_set_config_option;
         if (std.mem.eql(u8, method, "session/set_mode")) return .session_set_mode;
@@ -169,6 +177,8 @@ const AcpMethod = enum {
             // the settings (TurnSettings), and the change applies from
             // the next turn, as in the TUI.
             .session_set_config_option,
+            // A snapshot of the session's status, answered at once.
+            .session_status,
             => false,
             .session_list,
             .session_delete,
@@ -334,7 +344,7 @@ pub const Member = struct {
     /// The process host, which outlives every connection.
     host: *Host,
     gone: bool = false,
-    writer: *transport.Writer,
+    writer: *frame_writer.Writer,
     initialized: bool,
     terminal_ui: bool,
     client_notices: bool,
@@ -415,6 +425,11 @@ pub const ActiveSessionState = struct {
     /// (`keepIfLastHolder`), the last member's close (`leaveWithInput`), or the close's start. A join that
     /// finds it set is refused (`joinSession`), so no client joins a session whose close has begun.
     close_decided: bool = false,
+    /// The state fx reported last for this session: what `session/status` and `session/list`
+    /// give, and what each state update sent. Set in the hold of `audience_mutex` that sends
+    /// the update, before the update goes out, so status never says running for a turn whose
+    /// idle went out (`tests/tla/acp/AcpSessionState.tla` StatusTruthful). Under `audience_mutex`.
+    reported_state: sh_fx.SessionState = .idle,
     /// The turns running in this session, or null when none runs.
     prompt: ?*ActivePrompt = null,
     /// `&own_workspace`, or the launch workspace for the one session of the
@@ -438,7 +453,7 @@ pub const ActiveSessionState = struct {
     /// and `account_id`: each session keeps its own credential, so one
     /// session's refresh or provider change never touches another's.
     gateway_team: ?[]u8 = null,
-    observer_hooks: ?@import("libfx_hooks.zig").Config = null,
+    observer_hooks: ?@import("../protocol/libfx/libfx_hooks.zig").Config = null,
     /// The user's hooks for this session's own workspace, or null when hooks are off or on Wasm.
     /// `openSession` opens it; the session ends and frees it when the session is freed.
     user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
@@ -446,7 +461,7 @@ pub const ActiveSessionState = struct {
     /// The saved session; null on the wasm host, which keeps `wasm_state`.
     v2: ?*session_adapter.Session = null,
     /// The home of the session store while workspace captures are on, set
-    /// as each prompt starts; null when they are off (D98).
+    /// when the session opens; null when they are off (D98).
     capture_home: ?[]const u8 = null,
     /// The current turn's workspace captures.
     turn_capture: turn_capture.TurnCapture = .{},
@@ -470,7 +485,7 @@ pub const ActiveSessionState = struct {
     /// The writer a turn sends its updates and requests through. Its callback hands
     /// each frame to the session's main connection, so a turn holds no connection.
     /// `openSession` sets it, because the callback needs the session's address.
-    client_writer: transport.Writer = undefined,
+    client_writer: frame_writer.Writer = undefined,
     /// The client requests this session's turns have open, with their answers.
     outbound: SessionOutbound = .{},
     /// Guards `members`, and keeps one turn's updates in order across every
@@ -700,7 +715,7 @@ pub const ServerState = struct {
     /// The process's shared parts: its store, leader, session table, catalog,
     /// and runtimes. Every connection of the process points at the same host.
     host: *Host,
-    writer: transport.Writer,
+    writer: frame_writer.Writer,
     /// This connection's id, which its waiting input carries (see `ConnectionId`).
     connection_id: ConnectionId = no_connection,
     initialized: bool = false,
@@ -780,6 +795,8 @@ pub const ServerState = struct {
 
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
+        // No hint reaches this connection's writer after this.
+        self.host.list_watchers.forget(self.host.alloc, self.connection_id);
         if (self.pending_member) |member| {
             markMemberGone(member);
             member.drop();
@@ -1079,7 +1096,7 @@ test "ACP credential preparation preserves the existing borrowed credential" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, Discard.write),
+        .writer = frame_writer.Writer.initCallback(null, Discard.write),
     };
     defer state.deinit();
     test_host.subagent_authority_mutex = .init;
@@ -1106,7 +1123,7 @@ test "ACP provider routes are host-managed only when configured and never leak i
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, Discard.write),
+        .writer = frame_writer.Writer.initCallback(null, Discard.write),
     };
     defer state.deinit();
     test_host.subagent_authority_mutex = .init;
@@ -1339,7 +1356,7 @@ pub const Audience = struct {
         member: *Member,
         alloc: Allocator,
         method: []const u8,
-        need: RunningCopy.Need,
+        need: Need,
         with: []const u8,
         without: ?[]const u8,
     ) !void {
@@ -1366,7 +1383,7 @@ pub const Audience = struct {
         self: *Audience,
         alloc: Allocator,
         method: []const u8,
-        need: RunningCopy.Need,
+        need: Need,
         with: []const u8,
         without: ?[]const u8,
     ) !void {
@@ -1379,7 +1396,7 @@ pub const Audience = struct {
         self: *Audience,
         alloc: Allocator,
         method: []const u8,
-        need: RunningCopy.Need,
+        need: Need,
         with: []const u8,
         without: ?[]const u8,
     ) !void {
@@ -1412,7 +1429,7 @@ pub const Audience = struct {
 
     /// Whether every member's writer has stopped, the main's included: each client closed its
     /// output, so the update just sent reached nobody. A stopped writer drops a notification
-    /// without an error (`transport.Writer.writeFailed`), so the turn goes on; a caller that must
+    /// without an error (`frame_writer.Writer.writeFailed`), so the turn goes on; a caller that must
     /// know, such as a tool call's pending card or a display send that traces what it dropped
     /// (R3.8), asks here.
     pub fn reachedNobody(self: *Audience) bool {
@@ -1455,6 +1472,92 @@ pub const Audience = struct {
         self.session.audience_mutex.unlock(io_mod.getIo());
     }
 };
+
+/// Makes `state` the state that `session/status` and `session/list` give for the audience's
+/// session, and sends it to each member that lists `sh.fx/sessionState`, in this hold, so the
+/// state is set before its update goes out (`tests/tla/acp/AcpSessionState.tla` StatusTruthful).
+/// An unchanged state without a stop sends nothing. A failed write is traced: the state update is a
+/// hint, and the member's own write path drops a client that left. The caller holds
+/// `audience_mutex`; the audience starts and ends at its first member.
+pub fn reportStateLocked(audience: *Audience, state: sh_fx.SessionState, stop: ?sh_fx.StopInfo) void {
+    const session = audience.session;
+    if (session.reported_state == state and stop == null) return;
+    session.reported_state = state;
+    if (session.members.items.len == 0 or !audience.anyLists(.session_state)) return;
+    const alloc = session.members.items[0].host.alloc;
+    var params: std.Io.Writer.Allocating = .init(alloc);
+    defer params.deinit();
+    sh_fx.writeStateUpdateParams(&params.writer, session.session_id, state, stop) catch |err| {
+        debug_trace.logf("acp", "event=state_update_not_built session={s} state={s} err={s}", .{ session.session_id, state.jsonString(), @errorName(err) });
+        return;
+    };
+    audience.next_member = 0;
+    defer audience.next_member = 0;
+    audience.writeEach(alloc, sh_fx.method.session_state_update, .{ .extension = .session_state }, params.written(), null) catch |err| {
+        debug_trace.logf("acp", "event=state_update_dropped session={s} state={s} err={s}", .{ session.session_id, state.jsonString(), @errorName(err) });
+    };
+}
+
+/// `reportStateLocked` in its own hold of `audience_mutex`.
+pub fn reportState(session: *ActiveSessionState, state: sh_fx.SessionState) void {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    reportStateLocked(&audience, state, null);
+}
+
+/// Reports the end of `session`'s turn as idle with the turn's stop: its stop reason, by the name
+/// `protocol` gives it, or the error that answers its prompt. A turn that never reported running,
+/// such as one whose prompt was refused before it started, reports nothing.
+/// Returns whether it reported, so the caller knows the turn ran.
+fn reportTurnEnd(session: *ActiveSessionState, outcome: prompt_handler.TerminalOutcome, protocol: acp_types.PromptProtocol) bool {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    if (session.reported_state == .idle) return false;
+    const stop: sh_fx.StopInfo = switch (outcome) {
+        .stop_reason => |reason| .{ .reason = protocol.stopReasonString(reason) },
+        .rpc_error => |rpc_error| .{ .failure = .{ .code = rpc_error.code, .message = rpc_error.message } },
+    };
+    reportStateLocked(&audience, .idle, stop);
+    return true;
+}
+
+/// Tells the connections that listed `session`'s folder that its list changed. The caller has
+/// saved the change, and holds none of the session's locks (`ListWatchers.hint` writes to other
+/// connections). A session the store doesn't keep is in no list.
+pub fn hintListChanged(session: *ActiveSessionState) void {
+    if (session.v2 == null) return;
+    const host = session.host orelse return;
+    host.list_watchers.hint(host.alloc, session_store_paths.normalizeWorkspaceRoot(session.workspace_root));
+}
+
+/// Writes `session`'s reported state to a client that opens it, through `writer`, when its
+/// `extensions` list `sh.fx/sessionState`: after any replay and before the open's answer. The
+/// caller holds `audience_mutex`, so no state change comes between this one and the client's listing.
+pub fn writeStateToOpenerLocked(session: *ActiveSessionState, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) !void {
+    if (!extensions.contains(.session_state)) return;
+    var params: std.Io.Writer.Allocating = .init(alloc);
+    defer params.deinit();
+    try sh_fx.writeStateUpdateParams(&params.writer, session.session_id, session.reported_state, null);
+    try writer.writeNotification(alloc, sh_fx.method.session_state_update, params.written());
+}
+
+/// The state `session_id` reports when this process holds it in memory, for any connection, or
+/// null when it holds no such session.
+pub fn openSessionState(state: *ServerState, session_id: []const u8) ?sh_fx.SessionState {
+    if (findSession(state, session_id)) |session| return reportedState(session);
+    if (comptime !follow_supported) return null;
+    const shared = &state.host.shared;
+    shared.mutex.lockUncancelable(io_mod.getIo());
+    defer shared.mutex.unlock(io_mod.getIo());
+    const session = shared.findLocked(session_id) orelse return null;
+    return reportedState(session);
+}
+
+fn reportedState(session: *ActiveSessionState) sh_fx.SessionState {
+    session.audience_mutex.lockUncancelable(io_mod.getIo());
+    defer session.audience_mutex.unlock(io_mod.getIo());
+    return session.reported_state;
+}
 
 /// Sends the list of clients to each member that lists `sh.fx/sessionClients`, while a membership
 /// change is pending. A member whose write fails is dropped, and the list goes out again without
@@ -1614,6 +1717,75 @@ pub fn lockAudience(session: *ActiveSessionState) Audience {
     return .{ .session = session };
 }
 
+/// The sink a turn of `session` sends through: the session's audience. Each send walks the
+/// members from the first one, as a fresh `Audience` does.
+pub fn sessionSink(session: *ActiveSessionState) turn_sink.Sink {
+    return .{ .context = session, .vtable = &audience_sink };
+}
+
+const audience_sink: turn_sink.Sink.VTable = .{
+    .hold = AudienceSink.hold,
+    .release = AudienceSink.release,
+    .deliver = AudienceSink.deliver,
+    .write_each = AudienceSink.writeEach,
+    .deliver_user_chunk = AudienceSink.deliverChunk,
+    .keep_progress = AudienceSink.keepProgress,
+    .any_lists = AudienceSink.anyLists,
+    .lacks = AudienceSink.lacks,
+    .reached_nobody = AudienceSink.reachedNobody,
+};
+
+/// The audience's side of `turn_sink.Sink`. Every function but `hold` runs while the caller
+/// holds `audience_mutex`.
+const AudienceSink = struct {
+    fn session(context: *anyopaque) *ActiveSessionState {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn hold(context: *anyopaque) void {
+        session(context).audience_mutex.lockUncancelable(io_mod.getIo());
+    }
+
+    fn release(context: *anyopaque) void {
+        var audience = Audience{ .session = session(context) };
+        audience.unlock();
+    }
+
+    fn deliver(context: *anyopaque, alloc: Allocator, method: []const u8, need: Need, with: []const u8, without: ?[]const u8) anyerror!void {
+        var audience = Audience{ .session = session(context) };
+        return audience.deliver(alloc, method, need, with, without);
+    }
+
+    fn writeEach(context: *anyopaque, alloc: Allocator, method: []const u8, need: Need, with: []const u8, without: ?[]const u8) anyerror!void {
+        var audience = Audience{ .session = session(context) };
+        return audience.writeEach(alloc, method, need, with, without);
+    }
+
+    fn deliverChunk(context: *anyopaque, alloc: Allocator, session_id: []const u8, chunk: UserChunk) anyerror!usize {
+        var audience = Audience{ .session = session(context) };
+        return deliverUserChunk(&audience, alloc, session_id, chunk);
+    }
+
+    fn keepProgress(context: *anyopaque, params: []const u8) void {
+        var audience = Audience{ .session = session(context) };
+        audience.keepProgress(params);
+    }
+
+    fn anyLists(context: *anyopaque, extension: sh_fx.Extension) bool {
+        const audience = Audience{ .session = session(context) };
+        return audience.anyLists(extension);
+    }
+
+    fn lacks(context: *anyopaque, need: Need) bool {
+        return someMemberLacks(session(context), need);
+    }
+
+    fn reachedNobody(context: *anyopaque) bool {
+        var audience = Audience{ .session = session(context) };
+        return audience.reachedNobody();
+    }
+};
+
 /// What a client that joins a running turn needs to see of it: each update the
 /// turn has sent, in order, with the params each kind of client takes. It is
 /// freed when the save that commits the turn to the log runs, and again when the
@@ -1623,27 +1795,6 @@ pub const RunningCopy = struct {
     /// Past this many bytes the copy stops: a joiner is told that the earlier
     /// output is not shown, and no later update of the turn is kept.
     pub const limit_bytes: usize = 16 << 20;
-
-    /// Which members take an entry's `with` params. The others take `without`.
-    pub const Need = union(enum) {
-        /// Every member takes `with`.
-        none,
-        /// A member takes `with` when it lists this extension.
-        extension: sh_fx.Extension,
-        /// A member takes `with` when its client shows ACP notices.
-        notices,
-        /// A member takes `with` when it lists ACP's `session.compaction` capability.
-        compaction,
-        /// A prompt chunk: a member takes `with` when its listing of `sh.fx/sessionClients` is
-        /// `listed`, and it is not `sender`, the connection that sent the prompt.
-        prompt_chunk: struct { listed: bool, sender: ?ConnectionId },
-        /// A steer chunk: a member takes `with` when its listing of `sh.fx/sessionClients` is
-        /// `listed`, and its `sh.fx/steerInput` is `steer_input`.
-        steer_chunk: struct { listed: bool, steer_input: bool },
-        /// A member takes `with` unless it is `sender`, the connection that sent the
-        /// prompt, which sees its own prompt in its own client.
-        except_sender: ConnectionId,
-    };
 
     pub const Entry = struct {
         /// A static method name: `session/update` or an `sh.fx` method.
@@ -1781,30 +1932,6 @@ pub const RunningCopy = struct {
     }
 };
 
-/// A user chunk that fx sends to the other clients: a prompt's text or image, or a steer.
-pub const UserChunk = struct {
-    /// The connection that sent the prompt or the steer. A listing client gets it as `sh.fx/client`.
-    /// Null for a host's steer.
-    sender: ?ConnectionId,
-    message_id: []const u8,
-    content: Content,
-
-    pub const Content = union(enum) {
-        text: []const u8,
-        image: struct { media_type: []const u8, bytes: []const u8 },
-        steer: struct { text: []const u8, request_id: ?jsonrpc.RequestId, input_id: ?[]const u8 },
-    };
-
-    /// The bytes the chunk holds, which the running copy counts against its limit.
-    pub fn size(self: UserChunk) usize {
-        return self.message_id.len + switch (self.content) {
-            .text => |text| text.len,
-            .image => |image| image.media_type.len + image.bytes.len,
-            .steer => |steer| steer.text.len + (if (steer.input_id) |id| id.len else 0),
-        };
-    }
-};
-
 /// Copies `chunk` into memory that the running copy owns. Free it with `freeUserChunk`.
 fn dupeUserChunk(alloc: Allocator, chunk: UserChunk) !UserChunk {
     var owned = UserChunk{ .sender = chunk.sender, .message_id = &.{}, .content = .{ .text = &.{} } };
@@ -1896,7 +2023,7 @@ pub fn deliverUserChunk(audience: *Audience, alloc: Allocator, session_id: []con
             if (!hasUserChunkReceiver(audience.session, chunk, listed, steer_input)) continue;
             const params = try userChunkParams(alloc, session_id, chunk, listed, steer_input);
             defer alloc.free(params);
-            const need: RunningCopy.Need = if (std.meta.activeTag(chunk.content) == .steer)
+            const need: Need = if (std.meta.activeTag(chunk.content) == .steer)
                 .{ .steer_chunk = .{ .listed = listed, .steer_input = steer_input } }
             else
                 .{ .prompt_chunk = .{ .listed = listed, .sender = chunk.sender } };
@@ -1911,7 +2038,7 @@ pub fn deliverUserChunk(audience: *Audience, alloc: Allocator, session_id: []con
 }
 
 /// Whether `member` takes the `with` params of an entry that needs `need`.
-fn memberTakes(member: *const Member, need: RunningCopy.Need) bool {
+fn memberTakes(member: *const Member, need: Need) bool {
     return switch (need) {
         .none => true,
         .extension => |extension| member.extensions.contains(extension),
@@ -1920,12 +2047,13 @@ fn memberTakes(member: *const Member, need: RunningCopy.Need) bool {
         .prompt_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and takesPromptFrom(member, chunk.sender),
         .steer_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and
             member.sendsSteerInput() == chunk.steer_input,
+        .context_text => |text| !member.client_notices and member.extensions.contains(.context_notice) == text.listed,
         .except_sender => |sender| !connection.sameConnection(member.connection_id, sender),
     };
 }
 
 /// Whether the owner or a member of `session` does not take `need`. The caller holds the audience lock.
-pub fn someMemberLacks(session: *ActiveSessionState, need: RunningCopy.Need) bool {
+fn someMemberLacks(session: *ActiveSessionState, need: Need) bool {
     if (!memberTakes(mainLocked(session).?, need)) return true;
     for (session.members.items) |member| {
         if (!memberTakes(member, need)) return true;
@@ -2039,7 +2167,7 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     errdefer session.left_waiting.deinit(state.host.alloc);
     const opener = try takePendingMember(state);
     errdefer opener.drop();
-    session.client_writer = transport.Writer.initCallback(session, forwardToMain);
+    session.client_writer = frame_writer.Writer.initCallback(session, forwardToMain);
     // The connection defaults for new sessions are copied now, so this session keeps them when its main client changes.
     session.context_limits = state.context_limits;
     session.toolbox_behind = state.toolbox_behind;
@@ -2054,6 +2182,12 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     session.session_titles = state.session_titles;
     session.cache_warming = state.cache_warming;
     session.workspace_capture = state.workspace_capture;
+    session.capture_home = if (!session.workspace_capture)
+        null
+    else if (sessionsStore(state.host)) |store|
+        store.home
+    else
+        null;
     session.web_search_runtime = web_search_runtime.Runtime.init(.{ .provider = state.host.cfg.provider_set.gateway.fx_search });
     if (binding) |staged| {
         session.own_workspace = .{};
@@ -3293,7 +3427,7 @@ pub fn run(alloc: Allocator, cfg: Config) !void {
     defer if (comptime !build_options.libfx) command_auth.shutdown();
     var host = Host.open(alloc, cfg);
     defer host.deinit();
-    const served = runServer(alloc, cfg, transport.Reader.init(), transport.Writer.init(), .{ .lead = true, .host = &host });
+    const served = runServer(alloc, cfg, transport.Reader.init(), frame_writer.Writer.init(), .{ .lead = true, .host = &host });
     waitForSessionsToEnd(&host);
     return served;
 }
@@ -3309,7 +3443,7 @@ pub fn runWithTransport(
     alloc: Allocator,
     cfg: Config,
     reader_value: transport.Reader,
-    writer_value: transport.Writer,
+    writer_value: frame_writer.Writer,
 ) !void {
     try configureProcessTrace(cfg);
     defer if (comptime !build_options.libfx) command_auth.shutdown();
@@ -3322,7 +3456,7 @@ fn runServer(
     alloc: Allocator,
     cfg: Config,
     reader_value: transport.Reader,
-    writer_value: transport.Writer,
+    writer_value: frame_writer.Writer,
     options: RunOptions,
 ) !void {
     var state = ServerState{
@@ -3487,7 +3621,7 @@ fn copyLeadingIds(context: ?*anyopaque, alloc: Allocator) error{OutOfMemory}![][
 /// `runServer` the stdio connection runs, with the process's host, and the socket's
 /// reader and writer. It never leads, so it starts no leader. It returns after its
 /// own `deinit`, which the leader waits for.
-fn runSocketConnection(context: ?*anyopaque, reader: transport.Reader, writer: transport.Writer) void {
+fn runSocketConnection(context: ?*anyopaque, reader: transport.Reader, writer: frame_writer.Writer) void {
     const host: *Host = @ptrCast(@alignCast(context.?));
     runServer(host.alloc, host.cfg, reader, writer, .{
         .host = host,
@@ -4128,6 +4262,8 @@ pub fn writePermissionQuestion(
     var audience = lockAudience(session);
     defer audience.unlock();
     try storeOpenQuestion(session, question, sender_params, other_params);
+    // The turn waits for this answer: the state says so before the requests go out.
+    reportStateLocked(&audience, .requires_action, null);
     const sender = promptSender(session);
     for (session.members.items) |member| {
         if (hasQuestionEntry(session, question.id, member.connection_id)) continue;
@@ -4264,6 +4400,8 @@ pub fn awaitPermissionQuestion(session: *ActiveSessionState, question: Permissio
     var cancels: RequestList = .{};
     const winner_or_null = takeQuestionWinner(session, alloc, question.id, &cancels);
     for (cancels.items[0..cancels.len]) |request| publishRequestCancellationLocked(session, &audience, request);
+    // The turn goes on with the answer, or without one.
+    if (session.reported_state == .requires_action) reportStateLocked(&audience, .running, null);
     var winner = winner_or_null orelse return .deny;
     defer winner.deinit(alloc);
     if (winner.cancelled or winner.error_json != null) return .deny;
@@ -4491,6 +4629,7 @@ pub fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !v
         .session_resume => sessions.handleResumeSession(state, alloc, msg),
         .session_close => handleCloseSession(state, alloc, msg),
         .session_list => sessions.handleListSessions(state, alloc, msg),
+        .session_status => sessions.handleSessionStatus(state, alloc, msg),
         .session_set_config_option => handleSetConfigOption(state, alloc, msg),
         .session_set_mode => handleSetMode(state, alloc, msg),
         .libfx_checkpoint => handleKernelCheckpoint(state, alloc, msg),
@@ -6099,7 +6238,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             permission_mode,
             &active.usage,
             input_id,
-        ) catch |err| .{
+        ) catch |err| if (err == error.Cancelled) .{ .stop_reason = .cancelled } else .{
             .rpc_error = .{
                 .code = ErrorCode.internal_error,
                 // A storage fault is named (D29); the wasm host keeps the error name.
@@ -6171,6 +6310,9 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             break :next null;
         };
 
+        // The turn's last update went out; its idle comes before its answer. Its save, and a title
+        // the turn installed, changed the session's list: the hint follows, before the answer.
+        if (reportTurnEnd(session, outcome, .of(host.cfg.minimalKernel()))) hintListChanged(session);
         publishTurnOutcome(active, ended_from, ended_msg.id, ended_group, outcome, finished);
         withdrawLeavingInputs(session, cancelled_steers, &.{});
         for (cancelled_steers) |steer| answerCancelled(host, session, steer.from, steer.request_id);
@@ -6192,6 +6334,8 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             }
             var waiting = taken;
             defer waiting.deinit(host.alloc);
+            // The next turn runs from here: its state comes before the steers it starts with.
+            reportState(session, .running);
             switch (waiting) {
                 .steers => |steers| {
                     active.input_id = acceptedInputForNextTurn(active.alloc, session, steers.items);
@@ -6435,7 +6579,7 @@ fn answerTurnPrompt(
     active: *ActivePrompt,
     from: ConnectionId,
     id: ?jsonrpc.RequestId,
-    need: RunningCopy.Need,
+    need: Need,
     with: Answer,
     without: Answer,
 ) !void {
@@ -6602,7 +6746,7 @@ fn answerSteer(
     active: *ActivePrompt,
     audience: ?*Audience,
     sender: libfx_steering.Sender,
-    need: RunningCopy.Need,
+    need: Need,
     with: Answer,
     without: Answer,
 ) !void {
@@ -7011,7 +7155,7 @@ const TokenPassFixture = struct {
         self.state = .{
             .alloc = alloc,
             .host = &self.host,
-            .writer = transport.Writer.init(),
+            .writer = frame_writer.Writer.init(),
             .api_key = &self.api_key,
             .credential_source = .ai_gateway_api_key,
         };
@@ -7705,6 +7849,8 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
         .mcp_servers = state.host.cfg.allowsAcpMcp(),
         .extensions = agentExtensions(state.host.cfg.minimalKernel()),
         .session_delete = host_target.is_wasm,
+        // The web core holds one session and keeps no store, so it doesn't answer `session/status`.
+        .session_status = !host_target.is_wasm,
         .system_prompt = !host_target.is_wasm and !state.host.cfg.minimalKernel(),
         // fx takes only what ACP v1 defines and fx's MCP engine speaks: stdio and
         // HTTP.
@@ -7719,12 +7865,13 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
 /// tools. Every build sends hooks, tool call identities, permission modes,
 /// model recovery, and turn events to a client that lists them.
 fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
-    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients });
+    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice });
     if (minimal_kernel) {
         set.setUnion(.initMany(&.{ .host_steering, .journal, .host_tools }));
     } else if (!host_target.is_wasm) {
         set.insert(.prompt_delivery);
     }
+    if (!host_target.is_wasm) set.setUnion(.initMany(&.{ .session_state, .list_changes }));
     return set;
 }
 
@@ -8071,7 +8218,7 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
     var state = ServerState{
         .alloc = std.testing.allocator,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&capture, Capture.write),
+        .writer = frame_writer.Writer.initCallback(&capture, Capture.write),
         .selected_model = &model,
     };
     state.host.cfg.auth_mode = .host_managed;
@@ -8130,7 +8277,7 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     var state = ServerState{
         .alloc = std.testing.allocator,
         .host = &test_host,
-        .writer = transport.Writer.init(),
+        .writer = frame_writer.Writer.init(),
         .selected_model = &model,
     };
     state.host.cfg.minimal_kernel = false;
@@ -8145,7 +8292,7 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
         },
     });
     var active: ActiveSessionState = undefined;
-    active.client_writer = transport.Writer.initCallback(&active, forwardToMain);
+    active.client_writer = frame_writer.Writer.initCallback(&active, forwardToMain);
     active.provider = .gateway;
     active.subagent_host = null;
 
@@ -8307,7 +8454,7 @@ fn answerSender(
     alloc: Allocator,
     from: ConnectionId,
     id: ?jsonrpc.RequestId,
-    need: RunningCopy.Need,
+    need: Need,
     with: Answer,
     without: Answer,
 ) !void {
@@ -8330,7 +8477,7 @@ fn answerSenderLocked(
     alloc: Allocator,
     from: ConnectionId,
     id: ?jsonrpc.RequestId,
-    need: RunningCopy.Need,
+    need: Need,
     with: Answer,
     without: Answer,
 ) !void {
@@ -8353,7 +8500,7 @@ fn answerSenderLocked(
     traceDroppedAnswer(session, id, "sender_left", null);
 }
 
-fn writeAnswer(writer: *transport.Writer, alloc: Allocator, id: ?jsonrpc.RequestId, answer: Answer) !void {
+fn writeAnswer(writer: *frame_writer.Writer, alloc: Allocator, id: ?jsonrpc.RequestId, answer: Answer) !void {
     switch (answer) {
         .response => |body| try writer.writeResponse(alloc, id, body),
         .rpc_error => |rpc_error| try writer.writeError(alloc, id, rpc_error),
@@ -8799,31 +8946,31 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     defer out.deinit();
     try out.writer.writeAll("{\"configOptions\":[");
     if (comptime !host_target.is_wasm) {
-        try sessions.writeProviderConfigOption(
+        try session_info.writeProviderConfigOption(
             &out.writer,
             target_session.provider,
             state.configured_providers.definitions,
         );
         try out.writer.writeAll(",");
     }
-    try sessions.writeModelConfigOption(
+    try session_info.writeModelConfigOption(
         &out.writer,
         target_session.model,
         state.host.capability_resolver.catalogEntries(),
     );
     try out.writer.writeAll(",");
-    try sessions.writeModeConfigOption(&out.writer, state.host.cfg.mode_registry, target_session.mode, own_member.extensions.contains(.permission_mode));
+    try session_info.writeModeConfigOption(&out.writer, state.host.cfg.mode_registry, target_session.mode, own_member.extensions.contains(.permission_mode));
     if (sessions.effortConfigState(state, target_session)) |config| {
         try out.writer.writeAll(",");
-        try sessions.writeEffortConfigOption(&out.writer, config.efforts, config.current);
+        try session_info.writeEffortConfigOption(&out.writer, config.efforts, config.current);
     }
     if (sessions.fastConfigState(state, target_session)) |current| {
         try out.writer.writeAll(",");
-        try sessions.writeFastConfigOption(&out.writer, current);
+        try session_info.writeFastConfigOption(&out.writer, current);
     }
     if (sessions.ultrafastConfigState(state, target_session)) |current| {
         try out.writer.writeAll(",");
-        try sessions.writeUltrafastConfigOption(&out.writer, current);
+        try session_info.writeUltrafastConfigOption(&out.writer, current);
     }
     try out.writer.writeAll("]}");
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
@@ -9192,13 +9339,13 @@ test "ACP ultrafast disable applies to volatile SDK sessions without a durable s
     var state = ServerState{
         .alloc = std.testing.allocator,
         .host = &test_host,
-        .writer = transport.Writer.init(),
+        .writer = frame_writer.Writer.init(),
         .configured_ultrafast_mode = true,
         .process_ultrafast_override = true,
     };
     state.host.cfg.minimal_kernel = true;
     var active: ActiveSessionState = undefined;
-    active.client_writer = transport.Writer.initCallback(&active, forwardToMain);
+    active.client_writer = frame_writer.Writer.initCallback(&active, forwardToMain);
     active.v2 = null;
     active.wasm_state = null;
     active.ultrafast_mode = true;
@@ -9605,7 +9752,7 @@ test "applySessionMode uses registered mode policy and ignores unknown modes" {
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
-    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
 
     try std.testing.expectEqualStrings("apply", applySessionMode(registry, &session, "apply").?.id);
     try std.testing.expectEqualStrings("apply", session.mode);
@@ -9793,7 +9940,7 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, Discard.write),
+        .writer = frame_writer.Writer.initCallback(null, Discard.write),
     };
     state.host.cfg.minimal_kernel = true;
     var session: ActiveSessionState = .{
@@ -9813,7 +9960,7 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
-    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
     defer session.outbound.pending.deinit(alloc);
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
@@ -9848,10 +9995,10 @@ test "ACP outbound waiters resolve to deny on cancellation" {
     var state = ServerState{
         .alloc = std.testing.allocator,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&capture, Capture.write),
+        .writer = frame_writer.Writer.initCallback(&capture, Capture.write),
     };
     var session: ActiveSessionState = undefined;
-    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
     session.prompt = null;
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
@@ -9879,10 +10026,10 @@ test "ACP client input end gives a pending request no client and refuses new one
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.init(),
+        .writer = frame_writer.Writer.init(),
     };
     var session: ActiveSessionState = undefined;
-    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
     session.outbound = .{};
@@ -9914,7 +10061,7 @@ test "ACP session cancel_flag refuses new outbound requests until a new prompt c
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&capture, Capture.write),
+        .writer = frame_writer.Writer.initCallback(&capture, Capture.write),
     };
     var session: ActiveSessionState = .{
         .session_id = @constCast("session"),
@@ -9933,7 +10080,7 @@ test "ACP session cancel_flag refuses new outbound requests until a new prompt c
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
-    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
     defer session.outbound.pending.deinit(alloc);
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
@@ -9967,10 +10114,10 @@ test "ACP outbound responses correlate out of order and ignore unknown ids" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.init(),
+        .writer = frame_writer.Writer.init(),
     };
     var session: ActiveSessionState = undefined;
-    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
     session.outbound = .{};
@@ -10018,10 +10165,10 @@ test "ACP client requests of every kind get their own answer, a cancel, or the c
         var state = ServerState{
             .alloc = alloc,
             .host = &test_host,
-            .writer = transport.Writer.initCallback(&capture, Capture.write),
+            .writer = frame_writer.Writer.initCallback(&capture, Capture.write),
         };
         var session: ActiveSessionState = undefined;
-        session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
+        session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
         try attachOpenerForTest(&session, &state);
         defer releaseTestSession(&state, &session);
         session.outbound = .{};
@@ -10091,10 +10238,10 @@ test "ACP a waiter blocked on the client wakes for each kind of answer, cancel, 
         var state = ServerState{
             .alloc = alloc,
             .host = &test_host,
-            .writer = transport.Writer.initCallback(&capture, Capture.write),
+            .writer = frame_writer.Writer.initCallback(&capture, Capture.write),
         };
         var session: ActiveSessionState = undefined;
-        session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
+        session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
         try attachOpenerForTest(&session, &state);
         defer releaseTestSession(&state, &session);
         session.outbound = .{};
@@ -10172,7 +10319,7 @@ test "a main's leave parked after its record leaves keeps its copy unanswered un
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&leaver_frames, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&leaver_frames, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10180,7 +10327,7 @@ test "a main's leave parked after its record leaves keeps its copy unanswered un
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10226,7 +10373,7 @@ test "a main that leaves takes its copy of the question away, and the follower k
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&leaver_frames, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&leaver_frames, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10235,7 +10382,7 @@ test "a main that leaves takes its copy of the question away, and the follower k
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_cancels, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&follower_cancels, CountingWriter.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10265,7 +10412,7 @@ test "a permission question sends one request to each client, under that client'
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&leader_frames, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&leader_frames, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10274,7 +10421,7 @@ test "a permission question sends one request to each client, under that client'
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_frames, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&follower_frames, CountingWriter.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10307,7 +10454,7 @@ test "a permission question offers allow for this session only to the client tha
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10315,7 +10462,7 @@ test "a permission question offers allow for this session only to the client tha
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10354,7 +10501,7 @@ test "a permission question drops a client whose write fails and keeps the other
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&leader_frames, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&leader_frames, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10362,7 +10509,7 @@ test "a permission question drops a client whose write fails and keeps the other
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, FailingFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, FailingFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10391,7 +10538,7 @@ test "a decision cancels each other written request of the question, and not the
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&leader_cancels, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&leader_cancels, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10400,7 +10547,7 @@ test "a decision cancels each other written request of the question, and not the
     var first = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&first_cancels, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&first_cancels, CountingWriter.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10409,7 +10556,7 @@ test "a decision cancels each other written request of the question, and not the
     var second = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&second_cancels, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&second_cancels, CountingWriter.write),
         .connection_id = 3,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10438,7 +10585,7 @@ test "refused answers change nothing and send nothing: an option not offered, a 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&leader_cancels, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&leader_cancels, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10447,7 +10594,7 @@ test "refused answers change nothing and send nothing: an option not offered, a 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_cancels, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&follower_cancels, CountingWriter.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10486,7 +10633,7 @@ test "the last target's leave denies the question at once" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10494,7 +10641,7 @@ test "the last target's leave denies the question at once" {
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10519,7 +10666,7 @@ test "a joiner gets its own request for the open question, with its own id" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&leader_frames, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&leader_frames, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10528,7 +10675,7 @@ test "a joiner gets its own request for the open question, with its own id" {
     var joiner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&joiner_frames, CountingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&joiner_frames, CountingWriter.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10599,7 +10746,7 @@ test "a join during a parked leave waits for it, and is listed after the new mai
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10607,7 +10754,7 @@ test "a join during a parked leave waits for it, and is listed after the new mai
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10615,7 +10762,7 @@ test "a join during a parked leave waits for it, and is listed after the new mai
     var joiner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 3,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10656,7 +10803,7 @@ test "a session request that reads its target before a leave and its follow afte
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10664,7 +10811,7 @@ test "a session request that reads its target before a leave and its follow afte
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10696,7 +10843,7 @@ test "a turn that holds the main record reads its client field after the member 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10731,7 +10878,7 @@ test "ACP legacy URL publication owns partial allocations" {
             var state = ServerState{
                 .alloc = alloc,
                 .host = &test_host,
-                .writer = transport.Writer.init(),
+                .writer = frame_writer.Writer.init(),
             };
             defer state.deinit();
             const reserved = try reserveLegacyUrl(
@@ -10765,7 +10912,7 @@ test "ACP legacy URL state requires consent and completion" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.init(),
+        .writer = frame_writer.Writer.init(),
     };
     defer state.deinit();
     const origin = tool_mcp_runtime.InputOrigin{
@@ -10925,7 +11072,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     });
     defer v2.close();
     var active: ActiveSessionState = undefined;
-    active.client_writer = transport.Writer.initCallback(&active, forwardToMain);
+    active.client_writer = frame_writer.Writer.initCallback(&active, forwardToMain);
     active.session_write_mutex = .init;
     active.wasm_state = null;
     active.v2 = v2;
@@ -10967,7 +11114,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
 test "ACP model commits honor the active session write boundary" {
     const alloc = std.testing.allocator;
     var active: ActiveSessionState = undefined;
-    active.client_writer = transport.Writer.initCallback(&active, forwardToMain);
+    active.client_writer = frame_writer.Writer.initCallback(&active, forwardToMain);
     active.v2 = null;
     active.session_write_mutex = .init;
     active.model = try alloc.dupe(u8, "old-model");
@@ -11026,13 +11173,13 @@ fn testCredentialServer(host: *Host, alloc: Allocator) ServerState {
     return .{
         .alloc = alloc,
         .host = host,
-        .writer = transport.Writer.initCallback(null, Discard.write),
+        .writer = frame_writer.Writer.initCallback(null, Discard.write),
     };
 }
 
 fn testCodexSession(state: *ServerState, session: *ActiveSessionState, alloc: Allocator, token: []const u8) !void {
     session.* = undefined;
-    session.client_writer = transport.Writer.initCallback(session, forwardToMain);
+    session.client_writer = frame_writer.Writer.initCallback(session, forwardToMain);
     // Publishing locks the settings mutex and checks the provider, so both
     // must be set; `undefined` would leave them as garbage.
     session.settings_mutex = .init;
@@ -11218,7 +11365,7 @@ test "a session is in the shared table until it closes, and a follower is droppe
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
         .launch = .{ .root = launch_root },
     };
     defer state.deinit();
@@ -11255,7 +11402,7 @@ test "a session is in the shared table until it closes, and a follower is droppe
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardFrames.write),
     };
     defer follower.deinit();
     try joinMemberForTest(session, &follower);
@@ -11344,7 +11491,7 @@ test "a follower that leaves after the owner left while it read its standing clo
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11352,7 +11499,7 @@ test "a follower that leaves after the owner left while it read its standing clo
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11405,7 +11552,7 @@ test "two holders that let go of a session at once leave one of them to close it
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11413,7 +11560,7 @@ test "two holders that let go of a session at once leave one of them to close it
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11461,7 +11608,7 @@ test "two connections whose members left a session close it only once" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11469,14 +11616,14 @@ test "two connections whose members left a session close it only once" {
     var first = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&first_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&first_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer first.deinit();
     var joiner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&joiner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&joiner_wire, AnswerWire.write),
         .connection_id = 3,
     };
     defer joiner.deinit();
@@ -11566,7 +11713,7 @@ test "a last member that leaves as a follower after a stale read still runs its 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11574,7 +11721,7 @@ test "a last member that leaves as a follower after a stale read still runs its 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11627,7 +11774,7 @@ test "a last member that leaves as a follower after a stale read stops the runni
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11635,7 +11782,7 @@ test "a last member that leaves as a follower after a stale read stops the runni
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11674,7 +11821,7 @@ test "a client that joins while the last holder waits for its kept turn keeps th
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11682,7 +11829,7 @@ test "a client that joins while the last holder waits for its kept turn keeps th
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.keep_turn_on_disconnect}),
     };
@@ -11690,7 +11837,7 @@ test "a client that joins while the last holder waits for its kept turn keeps th
     var joiner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&joiner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&joiner_wire, AnswerWire.write),
         .connection_id = 3,
     };
     defer joiner.deinit();
@@ -11737,7 +11884,7 @@ test "a queued prompt's answer is written on the connection that sent it, not on
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11745,7 +11892,7 @@ test "a queued prompt's answer is written on the connection that sent it, not on
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11809,7 +11956,7 @@ test "the clients list goes to the members that list sh.fx/sessionClients, and t
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11818,7 +11965,7 @@ test "the clients list goes to the members that list sh.fx/sessionClients, and t
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11842,7 +11989,7 @@ test "the main client's takeover makes the next client in join order main in the
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11851,7 +11998,7 @@ test "the main client's takeover makes the next client in join order main in the
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11881,7 +12028,7 @@ test "no clients list is written once no member is left" {
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11890,7 +12037,7 @@ test "no clients list is written once no member is left" {
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11925,7 +12072,7 @@ test "a member whose write fails is dropped, and the list goes out again without
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11934,7 +12081,7 @@ test "a member whose write fails is dropped, and the list goes out again without
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11964,7 +12111,7 @@ fn initModelCallsPair(alloc: Allocator, test_host: *Host, owner_wire: *ClientsWi
         .owner = .{
             .alloc = alloc,
             .host = test_host,
-            .writer = transport.Writer.initCallback(owner_wire, ClientsWire.write),
+            .writer = frame_writer.Writer.initCallback(owner_wire, ClientsWire.write),
             .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
             .connection_id = 1,
             .extensions = .initMany(&.{.model_calls}),
@@ -11972,7 +12119,7 @@ fn initModelCallsPair(alloc: Allocator, test_host: *Host, owner_wire: *ClientsWi
         .follower = .{
             .alloc = alloc,
             .host = test_host,
-            .writer = transport.Writer.initCallback(follower_wire, ClientsWire.write),
+            .writer = frame_writer.Writer.initCallback(follower_wire, ClientsWire.write),
             .connection_id = 2,
         },
     };
@@ -11994,7 +12141,7 @@ test "a main whose write fails hands its update to the next client with the para
     var listing = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&listing_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&listing_wire, ClientsWire.write),
         .connection_id = 3,
         .extensions = .initMany(&.{.model_calls}),
     };
@@ -12069,7 +12216,7 @@ test "a listing member's prompt chunk names the sender, and the sender gets no c
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -12078,7 +12225,7 @@ test "a listing member's prompt chunk names the sender, and the sender gets no c
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -12102,7 +12249,7 @@ test "a member that does not list sh.fx/sessionClients gets its prompt chunk wit
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -12111,7 +12258,7 @@ test "a member that does not list sh.fx/sessionClients gets its prompt chunk wit
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12136,7 +12283,7 @@ test "a steer group's chunks each name their own sender, for the listing members
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -12145,7 +12292,7 @@ test "a steer group's chunks each name their own sender, for the listing members
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -12182,7 +12329,7 @@ test "with every member listing sh.fx/sessionClients, a user chunk is built once
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -12191,7 +12338,7 @@ test "with every member listing sh.fx/sessionClients, a user chunk is built once
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -12223,7 +12370,7 @@ test "with listing and non-listing members, a user chunk is built once for each 
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -12232,7 +12379,7 @@ test "with listing and non-listing members, a user chunk is built once for each 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -12240,7 +12387,7 @@ test "with listing and non-listing members, a user chunk is built once for each 
     var third = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&third_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&third_wire, ClientsWire.write),
         .connection_id = 3,
     };
     defer third.deinit();
@@ -12275,7 +12422,7 @@ test "a joiner's replay of a running image names the sender only for a listing j
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -12284,7 +12431,7 @@ test "a joiner's replay of a running image names the sender only for a listing j
     var plain = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&plain_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&plain_wire, ClientsWire.write),
         .connection_id = 2,
     };
     defer plain.deinit();
@@ -12299,7 +12446,7 @@ test "a joiner's replay of a running image names the sender only for a listing j
     var listing = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&listing_wire, ClientsWire.write),
+        .writer = frame_writer.Writer.initCallback(&listing_wire, ClientsWire.write),
         .connection_id = 3,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -12332,7 +12479,7 @@ test "a steer's outcome is written on the connection that sent the steer" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12340,7 +12487,7 @@ test "a steer's outcome is written on the connection that sent the steer" {
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12367,7 +12514,7 @@ test "an answer to a connection that has left the session is dropped, and no con
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12375,7 +12522,7 @@ test "an answer to a connection that has left the session is dropped, and no con
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12409,7 +12556,7 @@ test "a follower that does not list usage gets its answer without the usage meta
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12417,7 +12564,7 @@ test "a follower that does not list usage gets its answer without the usage meta
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12455,7 +12602,7 @@ test "a write that fails to a follower drops it and is traced, and the owner's t
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12463,7 +12610,7 @@ test "a write that fails to a follower drops it and is traced, and the owner's t
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, refuseAnswer),
+        .writer = frame_writer.Writer.initCallback(null, refuseAnswer),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12505,7 +12652,7 @@ test "a next turn that fails to start answers each waiting prompt and steer with
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12513,7 +12660,7 @@ test "a next turn that fails to start answers each waiting prompt and steer with
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12652,7 +12799,7 @@ test "a prompt that arrives after the close has begun is refused, and starts no 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12660,7 +12807,7 @@ test "a prompt that arrives after the close has begun is refused, and starts no 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12696,7 +12843,7 @@ test "a claim waits while a finished turn is being joined, and claims the slot o
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12704,7 +12851,7 @@ test "a claim waits while a finished turn is being joined, and claims the slot o
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12822,7 +12969,7 @@ test "a reap that finds a join under way waits for it, and joins nothing once th
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12830,7 +12977,7 @@ test "a reap that finds a join under way waits for it, and joins nothing once th
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12911,7 +13058,7 @@ test "a close waits while a follower holds a use, and frees the session only aft
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12919,7 +13066,7 @@ test "a close waits while a follower holds a use, and frees the session only aft
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12986,7 +13133,7 @@ test "after a close has taken the session out of the table, retain finds nothing
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12994,7 +13141,7 @@ test "after a close has taken the session out of the table, retain finds nothing
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -13066,7 +13213,7 @@ test "a follower's prompt on an idle session starts a turn on that session, and 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -13075,7 +13222,7 @@ test "a follower's prompt on an idle session starts a turn on that session, and 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -13113,7 +13260,7 @@ test "a follower's queued prompt and steer, sent while the owner's turn runs, ar
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -13122,7 +13269,7 @@ test "a follower's queued prompt and steer, sent while the owner's turn runs, ar
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -13193,7 +13340,7 @@ test "a follower's $/cancel_request withdraws its own queued prompt, and not the
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -13202,7 +13349,7 @@ test "a follower's $/cancel_request withdraws its own queued prompt, and not the
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -13268,7 +13415,7 @@ test "two prompts that arrive together on an idle session start one turn, and th
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -13277,7 +13424,7 @@ test "two prompts that arrive together on an idle session start one turn, and th
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -13349,7 +13496,7 @@ test "a follower's $/cancel_request with its own running prompt's id stops that 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -13358,7 +13505,7 @@ test "a follower's $/cancel_request with its own running prompt's id stops that 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -13403,7 +13550,7 @@ test "a follower's $/cancel_request with the same request id number as the owner
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -13412,7 +13559,7 @@ test "a follower's $/cancel_request with the same request id number as the owner
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -13461,7 +13608,7 @@ const CancelPair = struct {
         self.state = .{
             .alloc = alloc,
             .host = &self.host,
-            .writer = transport.Writer.initCallback(&self.owner_wire, AnswerWire.write),
+            .writer = frame_writer.Writer.initCallback(&self.owner_wire, AnswerWire.write),
             .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
             .connection_id = 1,
         };
@@ -13469,7 +13616,7 @@ const CancelPair = struct {
         self.follower = .{
             .alloc = alloc,
             .host = &self.host,
-            .writer = transport.Writer.initCallback(&self.follower_wire, AnswerWire.write),
+            .writer = frame_writer.Writer.initCallback(&self.follower_wire, AnswerWire.write),
             .connection_id = 2,
             .initialized = true,
         };
@@ -13616,7 +13763,7 @@ test "a session/cancel for a session this connection neither owns nor follows ge
     var stranger = ServerState{
         .alloc = alloc,
         .host = &pair.host,
-        .writer = transport.Writer.initCallback(&stranger_wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&stranger_wire, AnswerWire.write),
         .connection_id = 3,
         .initialized = true,
     };
@@ -14265,7 +14412,7 @@ test "eb03: ACP steering records input_accepted unless session journal declares 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
     };
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, v2.id(), v2), null);
@@ -14300,7 +14447,7 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
 
     // The write fails with an I/O error and then succeeds. It is not `BrokenPipe`: that one means the
     // client closed for good, so the writer drops later notifications and refuses later frames
-    // (`transport.Writer.dropping`), and no client comes back on it.
+    // (`frame_writer.Writer.dropping`), and no client comes back on it.
     const FailingWriter = struct {
         fail_writes: bool = true,
         frames: std.ArrayList(u8) = .empty,
@@ -14320,7 +14467,7 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&capture, FailingWriter.write),
+        .writer = frame_writer.Writer.initCallback(&capture, FailingWriter.write),
     };
     defer state.deinit();
     var value = try acceptedInputTestSession(alloc, "s-withdraw", null);
@@ -14371,7 +14518,7 @@ test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, an
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&wire, AnswerWire.write),
+        .writer = frame_writer.Writer.initCallback(&wire, AnswerWire.write),
     };
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, v2.id(), v2), null);
@@ -14430,7 +14577,7 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
     };
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, v2.id(), v2), null);
@@ -14479,6 +14626,34 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
     try std.testing.expectEqualSlices(u64, &.{joined}, pending.ids);
+}
+
+test "a session opens with its store's home as its capture home while workspace captures are on, and with none while they are off" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.store = try session_adapter.Store.open(alloc, home);
+    for ([_]bool{ true, false }) |captures| {
+        var state = ServerState{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
+            .connection_id = 1,
+        };
+        defer state.deinit();
+        state.workspace_capture = captures;
+        const session = try openSession(&state, try acceptedInputTestSession(alloc, "s-capture", null), null);
+        if (captures) {
+            try std.testing.expectEqualStrings(test_host.store.?.home, session.capture_home orelse return error.TestExpectedCaptureHome);
+        } else {
+            try std.testing.expect(session.capture_home == null);
+        }
+    }
 }
 
 /// A saved v2 session with one committed turn and an open one, for the lock tests below.
@@ -14534,14 +14709,14 @@ test "a follower's leave withdraws its waiting steer while session_write_mutex i
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 1,
     };
     defer state.deinit();
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -14576,7 +14751,7 @@ test "$/cancel_request withdraws a late steer's record without session_write_mut
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 1,
     };
     defer state.deinit();
@@ -14628,14 +14803,14 @@ test "a late steer and a queued prompt get accepted records as they arrive, and 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 1,
     };
     defer state.deinit();
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -14698,13 +14873,13 @@ const DropFixture = struct {
         self.owner = .{
             .alloc = alloc,
             .host = &self.test_host,
-            .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+            .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
             .connection_id = 1,
         };
         self.follower = .{
             .alloc = alloc,
             .host = &self.test_host,
-            .writer = transport.Writer.initCallback(self, write),
+            .writer = frame_writer.Writer.initCallback(self, write),
             .connection_id = 2,
             .extensions = .initMany(&.{.session_clients}),
         };
@@ -14936,7 +15111,7 @@ test "eb03: $/cancel_request traces unqueued steering cancellation" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
     };
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, "s-trace", null), null);
@@ -14996,7 +15171,7 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&capture, Capture.write),
+        .writer = frame_writer.Writer.initCallback(&capture, Capture.write),
     };
     defer state.deinit();
     var value = try acceptedInputTestSession(alloc, "s-google-missing", null);
@@ -15085,14 +15260,14 @@ test "a late steer of a member that leaves while another client joins does not w
     var leaver = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 1,
     };
     defer leaver.deinit();
     var joiner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 3,
     };
     defer joiner.deinit();

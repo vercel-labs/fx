@@ -12,14 +12,15 @@ const acp_config = @import("../config.zig");
 const host_target = @import("../../core/hosts/target.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const gateway_provider = @import("../../core/gateway/gateway_provider.zig");
-const hooks = @import("../../core/hooks/hooks.zig");
+const hooks = @import("../../libfx/hooks/hooks.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
-const web_fetch_runtime = @import("../../core/tooling/web_fetch_runtime.zig");
+const web_fetch_runtime = @import("../../host/tools/web_fetch_runtime.zig");
 const mcp_host = @import("../../core/mcp_host/host.zig");
 const turn_capture = @import("../../core/workspace/turn_capture.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const leader_mod = @import("../leader.zig");
 const session_table = @import("session_table.zig");
+const list_watchers = @import("list_watchers.zig");
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../../core/runner/runner.zig");
 const token_pass_check = @import("../../core/gateway/token_pass_check.zig");
 
@@ -31,6 +32,7 @@ const Allocator = std.mem.Allocator;
 pub const leader_supported = !host_target.is_wasm and (builtin.target.os.tag == .macos or builtin.target.os.tag == .linux);
 
 pub const SessionTable = session_table.SessionTable;
+pub const ListWatchers = list_watchers.ListWatchers;
 
 /// What a socket connection answers `initialize` with beyond the stdio answer:
 /// this process's pid and the sessions it leads.
@@ -58,6 +60,8 @@ pub fn ProcessHost(comptime Session: type) type {
         /// The sessions this process has open, which its connections register,
         /// find and follow.
         shared: SessionTable(Session) = .{},
+        /// The connections that get a hint when a list of sessions changes.
+        list_watchers: ListWatchers = .{},
         /// The model catalog, read by every turn. Held around each use.
         capability_resolver: gateway_provider.CapabilityResolver = .{},
         catalog_mutex: std.Io.Mutex = .init,
@@ -122,6 +126,7 @@ pub fn ProcessHost(comptime Session: type) type {
             self.web_fetch_runtime.deinit(self.alloc);
             self.capability_resolver.deinit(self.alloc);
             self.shared.deinit(self.alloc);
+            self.list_watchers.deinit(self.alloc);
         }
     };
 }
