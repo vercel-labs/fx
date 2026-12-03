@@ -2649,10 +2649,26 @@ fn gatewayExtraHeaders(
             len += 1;
             buf[len] = .{ .name = "x-session-affinity", .value = id };
             len += 1;
-            if (isGatewayTraceId(id)) {
-                buf[len] = .{ .name = "x-ai-trace-id", .value = id };
-                len += 1;
-            }
+        }
+    }
+    len += agentTraceHeaders(buf[len..][0..agent_trace_headers_max], session_id, agent_trace).len;
+    return buf[0..len];
+}
+
+pub const agent_trace_headers_max = 3;
+
+/// AI Gateway's agent trace headers for one request, written into `buf`. The
+/// native client and the libfx host transport both send these.
+pub fn agentTraceHeaders(
+    buf: *[agent_trace_headers_max]std.http.Header,
+    session_id: ?[]const u8,
+    agent_trace: ?agent_stream_provider.AgentTrace,
+) []const std.http.Header {
+    var len: usize = 0;
+    if (session_id) |id| {
+        if (isGatewayTraceId(id)) {
+            buf[len] = .{ .name = "x-ai-trace-id", .value = id };
+            len += 1;
         }
     }
     if (agent_trace) |trace| {
@@ -2753,6 +2769,22 @@ test "gateway extra headers link a subagent's trace to its parent" {
     try std.testing.expectEqualStrings("child_456", headerValue(headers, "x-ai-trace-id").?);
     try std.testing.expectEqualStrings("main_123", headerValue(headers, "x-ai-parent-trace-id").?);
     try std.testing.expectEqualStrings("subagent", headerValue(headers, "x-ai-trace-kind").?);
+}
+
+test "agent trace headers keep a 128-byte id of AI Gateway's punctuation and refuse one byte more" {
+    var buf: [agent_trace_headers_max]std.http.Header = undefined;
+    const longest: [gateway_trace_id_max_bytes]u8 = @splat('a');
+    var punctuated = longest;
+    @memcpy(punctuated[0..4], "._:-");
+    const kept = agentTraceHeaders(&buf, &punctuated, .{ .kind = .subagent, .parent_session_id = &longest });
+    try std.testing.expectEqualStrings(&punctuated, headerValue(kept, "x-ai-trace-id").?);
+    try std.testing.expectEqualStrings(&longest, headerValue(kept, "x-ai-parent-trace-id").?);
+
+    const too_long: [gateway_trace_id_max_bytes + 1]u8 = @splat('a');
+    const refused = agentTraceHeaders(&buf, &too_long, .{ .kind = .subagent, .parent_session_id = &too_long });
+    try std.testing.expect(headerValue(refused, "x-ai-trace-id") == null);
+    try std.testing.expect(headerValue(refused, "x-ai-parent-trace-id") == null);
+    try std.testing.expectEqualStrings("subagent", headerValue(refused, "x-ai-trace-kind").?);
 }
 
 test "gateway extra headers leave out trace ids AI Gateway would refuse" {
