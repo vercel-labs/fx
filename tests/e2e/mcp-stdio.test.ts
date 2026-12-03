@@ -189,7 +189,8 @@ function createRoot(
   scriptPath: string,
   options: RootOptions = {},
 ): FixtureRoot {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-mcp-${label}-`)));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-mcp-${label}-`)));
   cleanupRoot = root;
   const home = join(root, "home");
   const workspace = join(root, "workspace");
