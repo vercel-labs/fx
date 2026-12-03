@@ -8133,7 +8133,7 @@ const word_roles_lists = .{
     .{ "shell", shell_programs },
     .{ "interpreter", interpreter_programs },
     .{ "command_operator", command_operators },
-    .{ "redirection", redirection_operators },
+    .{ "redirection", command_lex.redirection_operators },
 };
 
 const word_roles_meta = blk: {
@@ -8283,11 +8283,6 @@ const interpreter_programs = [_][]const u8{
 
 const command_operators = [_][]const u8{
     ";", "(", ")", "{", "}", "|", "||", "&", "&&",
-};
-
-const redirection_operators = [_][]const u8{
-    "<",  ">",  ">>", "<<",  "<<<", "<&", "<>",
-    ">|", ">&", "&>", "&>>",
 };
 
 /// One step of a shell command as the short form shows it.

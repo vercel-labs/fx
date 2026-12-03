@@ -91,15 +91,9 @@ pub fn byteAfterContinuations(input: []const u8, i: usize) u8 {
     return if (at < input.len) input[at] else 0;
 }
 
-/// The byte before `i` once line continuations are skipped, or 0 at the
-/// start. A newline after an escaped `\`, as in `a\\` and a newline, is no
-/// continuation, so the backslashes before it are counted.
-pub fn byteBeforeContinuations(input: []const u8, i: usize) u8 {
-    const at = indexBeforeContinuations(input, i) orelse return 0;
-    return input[at];
-}
-
-/// Where the byte that `byteBeforeContinuations` reads is, or null at the start.
+/// Where the byte before `i` is once line continuations are skipped, or null
+/// at the start. A newline after an escaped `\`, as in `a\\` and a newline,
+/// is no continuation, so the backslashes before it are counted.
 fn indexBeforeContinuations(input: []const u8, i: usize) ?usize {
     var at = i;
     while (at >= 2 and input[at - 1] == '\n' and input[at - 2] == '\\') {
@@ -352,7 +346,7 @@ fn append_operator_token(
 const RedirectionOperator = struct { len: usize, value: []const u8 };
 
 /// The redirection operators, each before any that starts it.
-const redirection_operators = [_][]const u8{ "&>>", "<<<", "&>", "<<", "<&", "<>", ">>", ">|", ">&", "<", ">" };
+pub const redirection_operators = [_][]const u8{ "&>>", "<<<", "&>", "<<", "<&", "<>", ">>", ">|", ">&", "<", ">" };
 
 fn redirection_operator(input: []const u8, start: usize) ?RedirectionOperator {
     for (redirection_operators) |operator| {
