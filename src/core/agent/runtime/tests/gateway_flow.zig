@@ -290,7 +290,7 @@ test "the next request disarms cache warming and saves the usage of its pings" {
 
 test "requests from other models and from subagents are not kept warm" {
     const alloc = std.testing.allocator;
-    inline for (.{ "openai/gpt-6.1", "subagent" }) |case| {
+    inline for (.{ "openai/gpt-6.1-sol", "subagent" }) |case| {
         const completions = [_]FakeCompletion{.{ .content = "ok" }};
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
@@ -5529,6 +5529,30 @@ fn quotaWaitRecord() recovery.Record {
     var probe: recovery.State = .{};
     _ = recovery.step(&probe, .{ .start = .{} }, 1_000);
     return recovery.step(&probe, .{ .failed = .{ .kind = .quota } }, 1_500).save.?;
+}
+
+test "a resumed request that asks before it resends saves the text its earlier run wrote with the question" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_checkpoint = true;
+    var fixture = PromptFixture{};
+    hooks.cancel_on_need_user = &fixture.cancel_flag;
+    var job = fixture.job();
+    job.recovery_resume = .{ .record = quotaWaitRecord() };
+    job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+    var gateway = FakeGateway.init(alloc, &.{});
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    // fx saves the turn with the question before it asks, so a crash while
+    // the question waits resumes from that save, which keeps the text.
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expect(hooks.recovery_checkpoints.items.len > 0);
+    for (hooks.recovery_checkpoints.items) |checkpoint| {
+        try std.testing.expectEqualStrings("RESUMED_PARTIAL", checkpoint.assistant_source);
+    }
 }
 
 test "a cancel while a resumed request asks before it resends keeps the text its earlier run wrote" {

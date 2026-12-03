@@ -2855,8 +2855,8 @@ test "session_commands handleModel picks the model the Models menu lists first" 
 
     // Every word must match, so a query no model matches is used as typed.
     app.fail_fetch = true;
-    try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/gpt-9");
-    try std.testing.expectEqualStrings("openai/gpt-9", app.selected_model.items);
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/test-unknown-model");
+    try std.testing.expectEqualStrings("openai/test-unknown-model", app.selected_model.items);
 }
 
 test "session_commands handleModel falls back to raw query when model fetch fails" {

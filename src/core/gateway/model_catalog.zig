@@ -1101,7 +1101,8 @@ test "picker curation shows Google's Neon, Carbon, Hydrogen in that order, befor
         .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 1_794_268_800, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 1_794_441_600, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 1_794_960_000, .has_tool_use = true },
-        .{ .id = @constCast("google/gemini-5-preview"), .model_type = @constCast("language"), .released = 1_800_000_000, .has_tool_use = true },
+        // A test name for a Google model newer than the lineup.
+        .{ .id = @constCast("google/test-newer-model"), .model_type = @constCast("language"), .released = 1_800_000_000, .has_tool_use = true },
     };
 
     var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
@@ -1113,7 +1114,7 @@ test "picker curation shows Google's Neon, Carbon, Hydrogen in that order, befor
         "google/gemini-4-hydrogen",
         "google/gemini-3.8-flash",
         "google/gemini-4-argon",
-        "google/gemini-5-preview",
+        "google/test-newer-model",
     };
     try std.testing.expectEqual(expected.len, curated.items.len);
     for (expected, curated.items) |want, entry| try std.testing.expectEqualStrings(want, entry.id);
@@ -1216,9 +1217,9 @@ test "projectModelIds preserves order and returns owned copies" {
 
 test "catalog order prefers tool use, tier, provider, then recency" {
     var entries = [_]ModelCatalogEntry{
-        .{ .id = @constCast("mistral/large-x"), .model_type = @constCast("language"), .released = 100 },
+        .{ .id = @constCast("mistral/mistral-large-4"), .model_type = @constCast("language"), .released = 100 },
         .{ .id = @constCast("anthropic/claude-haiku-4.5"), .model_type = @constCast("language"), .released = 99, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-flash"), .model_type = @constCast("language"), .released = 90, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-code-fast-1"), .model_type = @constCast("language"), .released = 90, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
         .{ .id = @constCast("anthropic/claude-opus-4.5"), .model_type = @constCast("language"), .released = 3, .has_tool_use = true },
         .{ .id = @constCast("anthropic/claude-opus-4.6"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
@@ -1229,16 +1230,16 @@ test "catalog order prefers tool use, tier, provider, then recency" {
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", entries[0].id);
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.5", entries[1].id);
     try std.testing.expectEqualStrings("openai/gpt-5", entries[2].id);
-    try std.testing.expectEqualStrings("xai/grok-flash", entries[3].id);
+    try std.testing.expectEqualStrings("xai/grok-code-fast-1", entries[3].id);
     try std.testing.expectEqualStrings("anthropic/claude-haiku-4.5", entries[4].id);
-    try std.testing.expectEqualStrings("mistral/large-x", entries[5].id);
+    try std.testing.expectEqualStrings("mistral/mistral-large-4", entries[5].id);
 }
 
 test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever their release dates" {
     var entries = [_]ModelCatalogEntry{
         .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 450, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 300, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-5"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-2.5-pro"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 500, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 200, .has_tool_use = true },
@@ -1250,7 +1251,7 @@ test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever t
 
     const expected = [_][]const u8{
         "openai/gpt-5",
-        "xai/grok-5",
+        "xai/grok-4.7",
         "google/gemini-4-neon",
         "google/gemini-4-carbon",
         "google/gemini-4-hydrogen",
@@ -1261,17 +1262,17 @@ test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever t
     for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
 }
 
-test "catalog order lists newer gpt and grok majors before older ones" {
+test "catalog order lists newer gpt and grok releases before older ones" {
     // The Gateway lists models oldest first.
     var entries = [_]ModelCatalogEntry{
         .{ .id = @constCast("openai/gpt-4.1"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5.6-sol"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5.6-sol-fast"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.5"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-6-sol"), .model_type = @constCast("language"), .released = 30, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-6.1-sol"), .model_type = @constCast("language"), .released = 40, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-6.1-sol-fast"), .model_type = @constCast("language"), .released = 40, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-5"), .model_type = @constCast("language"), .released = 50, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 50, .has_tool_use = true },
     };
 
     sort_utils.sort(ModelCatalogEntry, &entries, {}, compareModelCatalogEntries);
@@ -1282,8 +1283,8 @@ test "catalog order lists newer gpt and grok majors before older ones" {
         "openai/gpt-6-sol",
         "openai/gpt-5.6-sol",
         "openai/gpt-5.6-sol-fast",
-        "xai/grok-5",
         "xai/grok-4.7",
+        "xai/grok-4.5",
         "openai/gpt-4.1",
     };
     for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);

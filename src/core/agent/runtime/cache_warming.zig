@@ -367,7 +367,7 @@ test "only Claude requests through AI Gateway with fx's credential are kept warm
     };
     try testing.expectEqual(@as(?Skip, null), skipReason(base));
     var other = base;
-    other.model = "openai/gpt-6.1";
+    other.model = "openai/gpt-6.1-sol";
     try testing.expectEqual(@as(?Skip, .not_claude), skipReason(other));
     other = base;
     other.gateway_with_direct_credential = false;

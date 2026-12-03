@@ -19,8 +19,8 @@ import { Acp, NO_VIEW, type Observation, type View, laneOf, validate, viewOf } f
 // ---------------------------------------------------------------- catalog --
 
 const BOTH = "openai/gpt-6-astra"; // Fast (priority tier) and Ultrafast
-const FAST_ONLY = "openai/gpt-5.6-priority"; // Fast only
-const PLAIN = "anthropic/claude-plain"; // neither
+const FAST_ONLY = "openai/test-fast-only-model"; // Fast only
+const PLAIN = "anthropic/test-plain-model"; // neither
 const MODELS = [BOTH, FAST_ONLY, PLAIN];
 const SUP_FAST = [BOTH, FAST_ONLY];
 const SUP_ULTRA = [BOTH];
@@ -292,7 +292,7 @@ function syntheticTrace(): Observation[] {
  * several requests.
  */
 function mismatchControls(): Array<{ name: string; expect: string; got: string }> {
-  const shown = "anthropic/claude-plain";
+  const shown = "anthropic/test-plain-model";
   const request = (n: number, model: string | null): GatewayRequest => ({ n, lane: "standard", model });
   const cases = [
     // `session/new` is step 1, so the first prompt after it is step 2.

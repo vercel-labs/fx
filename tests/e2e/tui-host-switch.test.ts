@@ -7994,7 +7994,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
   // picker's speed stage shows the speed of the agent the picker changes, the
   // subagent, not the one on screen.
   async function stepBackFromSubagentSpeed(mainFastOn: boolean, subagentFastOn: boolean) {
-    const pickedModel = "openai/gpt-6-alt";
+    const pickedModel = "openai/test-picked-model";
     const bolt = "\u26a1";
     const pickerModel = (id: string) => ({
       id,
@@ -8009,7 +8009,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       },
     });
-    const pickerStatusLine = (pane: string) => pane.split("\n").filter((line) => line.includes("gpt-6-alt")).at(-1) ?? "";
+    const pickerStatusLine = (pane: string) => pane.split("\n").filter((line) => line.includes("test-picked-model")).at(-1) ?? "";
     const childWaits = held();
     let childCalls = 0;
     await withFx(
@@ -8052,7 +8052,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
         );
         await session.sendKeys(cardDigit(card, "Change model"));
         await session.waitForPane((pane) => composerContains(pane, "/model"), 15_000);
-        await session.sendLiteral("gpt-6-alt");
+        await session.sendLiteral("test-picked-model");
         await session.sendKeys("Enter");
         await session.waitForPane((pane) => pane.includes("default") && pane.includes("high") && pane.includes("xhigh"), 15_000);
         // Enter takes the level and opens the speed stage.
@@ -8183,7 +8183,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
         [
           { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
           { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
-          { id: "openai/gpt-5-alt", type: "language", tags: ["tool-use"] },
+          { id: "openai/test-other-model", type: "language", tags: ["tool-use"] },
         ],
         { mainRow: "listed" },
       );

@@ -10379,13 +10379,15 @@ fn processQueuedPromptLoop(
             // The module asks before resending a resumed request. The turn
             // reaches the log now, with the question's record, so Esc ends
             // it and a relaunch asks again
-            // (`tests/tla/recovery/Resume.tla` CancelNeverResumes).
+            // (`tests/tla/recovery/Resume.tla` CancelNeverResumes). It keeps
+            // the text the earlier run wrote, which the step restored, for a
+            // relaunch after a crash while it asks.
             try persistRecoveryCheckpoint(
                 deps,
                 finalization,
                 job,
                 within_turn_suffix.items,
-                "",
+                stream_ctx.interruption_source_or(""),
                 gateway_model,
                 route_fast_mode,
                 route_fast_mode,
