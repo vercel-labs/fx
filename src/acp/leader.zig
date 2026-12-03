@@ -307,13 +307,23 @@ fn setSendLimit(fd: posix.socket_t, ms: i64) SocketOptionError!void {
 
 /// Writes the frames of one connection. Each frame gets `max_write_wait_ms`
 /// from its start, so a client that stops reading, or reads too slowly, ends
-/// the write at that deadline.
+/// the write at that deadline. A frame that fails is cut, and a cut frame breaks
+/// the JSON-RPC stream, so the connection ends: the socket is shut down, which
+/// ends its reader as a client that closed does, and no later frame reaches it.
 const Sink = struct {
     fd: posix.socket_t,
+    broken: bool = false,
 
     fn write(context: ?*anyopaque, bytes: []const u8) anyerror!void {
         const sink: *Sink = @ptrCast(@alignCast(context.?));
-        try sendAll(sink.fd, bytes, io_mod.milliTimestamp() + max_write_wait_ms);
+        if (sink.broken) return error.BrokenPipe;
+        sendAll(sink.fd, bytes, io_mod.milliTimestamp() + max_write_wait_ms) catch |err| {
+            sink.broken = true;
+            debug_trace.logf("acp", "event=leader_frame_cut err={s}", .{@errorName(err)});
+            // A failed shutdown means the socket is already gone, and its reader ends by itself.
+            _ = std.c.shutdown(sink.fd, std.c.SHUT.RDWR);
+            return error.BrokenPipe;
+        };
     }
 };
 
@@ -530,6 +540,97 @@ test "a client that never reads cannot hold up stop: it returns within 3 s and r
     try testing.expect(elapsed_ms < 3000);
     try testing.expect(pathGone(io, socket_copy));
     try testing.expect(pathGone(io, folder_copy));
+}
+
+/// Answers each request with two large frames and does not stop when a write
+/// fails, as the ACP handlers do. `first_failure` is set by the first failed
+/// write, and `frames_after_failure` counts the frames written after it.
+const FloodRunner = struct {
+    payload: []const u8,
+    first_failure: std.atomic.Value(bool) = .init(false),
+    frames_after_failure: std.atomic.Value(usize) = .init(0),
+
+    fn run(context: ?*anyopaque, reader: transport.Reader, writer: frame_writer.Writer) void {
+        const self: *FloodRunner = @ptrCast(@alignCast(context.?));
+        var input = reader;
+        var output = writer;
+        while (true) {
+            const read = (input.readLine(testing.allocator) catch return) orelse return;
+            switch (read) {
+                .overflow => return,
+                .line => |line| {
+                    defer testing.allocator.free(line);
+                    for (0..2) |_| {
+                        output.writeResponse(testing.allocator, jsonrpc.RequestId{ .integer = 7 }, self.payload) catch {
+                            self.first_failure.store(true, .release);
+                            continue;
+                        };
+                        if (self.first_failure.load(.acquire)) _ = self.frames_after_failure.fetchAdd(1, .acq_rel);
+                    }
+                },
+            }
+        }
+    }
+};
+
+test "a client whose frame write times out gets its connection ended, and no frame follows the cut one" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    const payload = try alloc.alloc(u8, 64 * 1024);
+    defer alloc.free(payload);
+    @memset(payload, 'a');
+    payload[0] = '"';
+    payload[payload.len - 1] = '"';
+    var flood: FloodRunner = .{ .payload = payload };
+    const leader = try Leader.start(alloc, io, null, .{ .context = &flood, .run = FloodRunner.run });
+    var stopped = false;
+    defer if (!stopped) leader.stop(io);
+    const socket_copy = try alloc.dupe(u8, leader.socket_path);
+    defer alloc.free(socket_copy);
+    const folder_copy = try alloc.dupe(u8, leader.folder_path);
+    defer alloc.free(folder_copy);
+
+    const address = try std.Io.net.UnixAddress.init(socket_copy);
+    const client = try address.connect(io);
+    var client_closed = false;
+    defer if (!client_closed) client.close(io);
+    // The client sends and does not read. Its answers fill the socket, so one
+    // write blocks until its send time limit ends it, and the frame is cut.
+    for (0..never_read_lines) |_| {
+        if (!try sendLineNoWait(client.socket.handle, request_line)) break;
+    }
+
+    // The client stops reading until the leader's first write fails, which is the signal the
+    // frame was cut. Only then does the client read, so the leader's answers meet a full socket.
+    const wait_deadline = io_mod.milliTimestamp() + 10000;
+    while (!flood.first_failure.load(.acquire) and io_mod.milliTimestamp() < wait_deadline) {
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+
+    // The client reads. Once the leader ends the connection, the stream reaches end of file.
+    // Before the fix the leader keeps writing its answers, so the client never reaches it.
+    var reached_end = false;
+    var drained: usize = 0;
+    var buffer: [64 * 1024]u8 = undefined;
+    const deadline = io_mod.milliTimestamp() + 8000;
+    while (io_mod.milliTimestamp() < deadline and drained < 16 * 1024 * 1024) {
+        var fds = [_]posix.pollfd{.{ .fd = client.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+        if ((try posix.poll(&fds, 100)) == 0) continue;
+        const n = try posix.read(client.socket.handle, &buffer);
+        if (n == 0) {
+            reached_end = true;
+            break;
+        }
+        drained += n;
+    }
+    try testing.expect(flood.first_failure.load(.acquire));
+    try testing.expect(reached_end);
+    try testing.expectEqual(@as(usize, 0), flood.frames_after_failure.load(.acquire));
+
+    client.close(io);
+    client_closed = true;
+    leader.stop(io);
+    stopped = true;
 }
 
 test "setSocketOption answers a descriptor that is not open with ConnectionClosed" {

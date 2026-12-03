@@ -4835,7 +4835,7 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
         return;
     };
     defer if (with) |params| ctx.alloc.free(params);
-    deliverNotice(&ctx.updates, with, text, .shared, "context notice");
+    turn_updates.deliverContextNotice(&ctx.updates, with, text);
 }
 
 fn pushCommandOutputComplete(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) !void {
@@ -6608,6 +6608,43 @@ test "a hook notice is an ACP notice when the client set notices, and agent text
     try turn_updates.pushHookNotice(&ctx.updates, .warning, text);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_message_chunk\"") != null);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\"") == null);
+}
+
+test "a context notice is marked for a client that lists sh.fx/contextNotice, and plain for one that does not" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
+    defer turn_settings.deinit(alloc);
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = frame_writer.Writer.initCallback(&capture, HookNoticeCapture.write);
+    const session = server.firstSession(&state).?;
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = state.host,
+        .session = session,
+        .turn = &turn_settings,
+        .session_id = "session_1",
+        .updates = turnUpdates(alloc, session, "session_1"),
+    };
+
+    setTestClientNotices(session, false);
+    state.extensions = sh_fx.Set.initMany(&.{.context_notice});
+    session.members.items[0].extensions = state.extensions;
+    try pushContextNotice(@ptrCast(&ctx), "[context] skill descriptions shortened: 2");
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"_meta\":{\"sh.fx/contextNotice\":{}}") != null);
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\"") == null);
+
+    capture.bytes.clearRetainingCapacity();
+    state.extensions = .empty;
+    session.members.items[0].extensions = state.extensions;
+    try pushContextNotice(@ptrCast(&ctx), "[context] skill descriptions shortened: 3");
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "sh.fx/contextNotice") == null);
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_message_chunk\"") != null);
 }
 
 /// Marks the session's main client initialized, as its `initialize` would have.

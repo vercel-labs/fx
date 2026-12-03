@@ -88,6 +88,9 @@ MCSockets sockets-mutation-post-tool-early-others -
 MCSocketsLease sockets-lease -
 MCSocketsLease sockets-mutation-drop-on-failure LeaseGivenBack
 MCSocketsLease sockets-mutation-drop-on-failure-others -
+HostSteer host-steer -
+HostSteer host-steer-today NoLoss
+HostSteer host-steer-stuck HeldJoins
 EOF
 
 if [ "$run_driver" -eq 1 ]; then
