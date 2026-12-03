@@ -1011,90 +1011,93 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
     });
     const finishToolCalls = { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } };
 
-    const gateway = startDynamicFakeGateway(async (body: string) => {
-      const seen = toolResults(body);
-      for (const [id, text] of seen) {
-        const parsed = parseCallId(id);
-        if (parsed && !results.has(id)) results.set(id, { id, ...parsed, text, json: parseJson(text) });
-      }
-      // The prompt names the repository of its session, so each session sees only its own calls.
-      const label = (/for repo ([AB]), turn/.exec(body)?.[1] ?? repos[0]) as Repo;
-      const session = calls.filter((c) => repoOf(c) === label);
-      // A scenario with no sub-agent call has no child. The subagent tool is not
-      // advertised on every surface, so its absence does not mark a child.
-      const isChild = session.some((c) => world.calls[c]!.sub) && !body.includes("\"name\":\"subagent\"");
-      const mine = session.filter((c) => world.calls[c]!.sub === isChild);
-      if (!isChild && session.some((c) => world.calls[c]!.sub)) {
-        const delegate = `sub_${label}_t${turn}`;
-        if (!seen.has(delegate)) {
-          return fakeGatewaySse([{
-            type: "tool-call",
-            toolCallId: delegate,
-            toolName: "subagent",
-            input: { request: { action: "message", agent: "runner-child", message: "Run the shell command you are given." } },
-          }, finishToolCalls]);
+    let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+    let watcher: ReturnType<typeof setInterval> | undefined;
+    let headlessMs = 0;
+    let runFailed = false;
+    try {
+      gateway = startDynamicFakeGateway(async (body: string) => {
+        const seen = toolResults(body);
+        for (const [id, text] of seen) {
+          const parsed = parseCallId(id);
+          if (parsed && !results.has(id)) results.set(id, { id, ...parsed, text, json: parseJson(text) });
         }
-      }
-      // The first attempts of this turn go out together, in one response.
-      const first = mine.filter((c) => !seen.has(callId(c, turn, 0)));
-      if (first.length === mine.length && first.length > 0) return fakeGatewaySse([...first.map((c) => shellCall(c, 0)), finishToolCalls]);
-      for (const c of mine) {
-        for (let attempt = 0; ; attempt += 1) {
-          const id = callId(c, turn, attempt);
-          if (!seen.has(id)) break;
-          const result = results.get(id)!;
-          if (f.drive.stop && result.json?.state === "running" && !seen.has(`${id}_stop`)) {
-            // A stop while the runner awaits the id stops once the exec request
-            // reached the fake (`stopWhenExecSent`: its command line is held back).
-            // Any other stop waits until the fake sent the command line, so the
-            // id is out before the stop.
-            const reached = f.drive.stopWhenExecSent
-              ? await until(() => api.log.some((e: any) => e.kind === "exec"), 30_000)
-              : await until(() => api.log.some((e: any) => e.kind === "exec" && e.notes.includes("command line sent")), 30_000);
-            if (!reached) problems.push("the command never reached the runner before the stop");
-            stopAt = Date.now();
+        // The prompt names the repository of its session, so each session sees only its own calls.
+        const label = (/for repo ([AB]), turn/.exec(body)?.[1] ?? repos[0]) as Repo;
+        const session = calls.filter((c) => repoOf(c) === label);
+        // A scenario with no sub-agent call has no child. The subagent tool is not
+        // advertised on every surface, so its absence does not mark a child.
+        const isChild = session.some((c) => world.calls[c]!.sub) && !body.includes("\"name\":\"subagent\"");
+        const mine = session.filter((c) => world.calls[c]!.sub === isChild);
+        if (!isChild && session.some((c) => world.calls[c]!.sub)) {
+          const delegate = `sub_${label}_t${turn}`;
+          if (!seen.has(delegate)) {
             return fakeGatewaySse([{
               type: "tool-call",
-              toolCallId: `${id}_stop`,
-              toolName: "shell",
-              input: { request: { action: "stop", session_id: result.json.session_id } },
+              toolCallId: delegate,
+              toolName: "subagent",
+              input: { request: { action: "message", agent: "runner-child", message: "Run the shell command you are given." } },
             }, finishToolCalls]);
           }
-          if (refused(result) && attempt < (s?.retries[c] ?? 0) && !seen.has(callId(c, turn, attempt + 1))) {
-            return fakeGatewaySse([shellCall(c, attempt + 1), finishToolCalls]);
+        }
+        // The first attempts of this turn go out together, in one response.
+        const first = mine.filter((c) => !seen.has(callId(c, turn, 0)));
+        if (first.length === mine.length && first.length > 0) return fakeGatewaySse([...first.map((c) => shellCall(c, 0)), finishToolCalls]);
+        for (const c of mine) {
+          for (let attempt = 0; ; attempt += 1) {
+            const id = callId(c, turn, attempt);
+            if (!seen.has(id)) break;
+            const result = results.get(id)!;
+            if (f.drive.stop && result.json?.state === "running" && !seen.has(`${id}_stop`)) {
+              // A stop while the runner awaits the id stops once the exec request
+              // reached the fake (`stopWhenExecSent`: its command line is held back).
+              // Any other stop waits until the fake sent the command line, so the
+              // id is out before the stop.
+              const reached = f.drive.stopWhenExecSent
+                ? await until(() => api.log.some((e: any) => e.kind === "exec"), 30_000)
+                : await until(() => api.log.some((e: any) => e.kind === "exec" && e.notes.includes("command line sent")), 30_000);
+              if (!reached) problems.push("the command never reached the runner before the stop");
+              stopAt = Date.now();
+              return fakeGatewaySse([{
+                type: "tool-call",
+                toolCallId: `${id}_stop`,
+                toolName: "shell",
+                input: { request: { action: "stop", session_id: result.json.session_id } },
+              }, finishToolCalls]);
+            }
+            if (refused(result) && attempt < (s?.retries[c] ?? 0) && !seen.has(callId(c, turn, attempt + 1))) {
+              return fakeGatewaySse([shellCall(c, attempt + 1), finishToolCalls]);
+            }
           }
         }
-      }
-      return fakeGatewayFinalText(`turn ${turn} done`);
-    }, { models: [{ id: NEXT_MODEL, type: "language", tags: ["tool-use"] }] });
+        return fakeGatewayFinalText(`turn ${turn} done`);
+      }, { models: [{ id: NEXT_MODEL, type: "language", tags: ["tool-use"] }] });
 
-    const env = testEnvironment({
-      HOME: home,
-      XDG_DATA_HOME: join(home, ".local", "share"),
-      AI_GATEWAY_API_KEY: "fake-runner-key",
-      VERCEL_OIDC_TOKEN: "",
-      FX_GATEWAY_BASE_URL: gateway.baseUrl,
-      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
-      FX_TEST_VERCEL_API_URL: api.url,
-      FX_MODEL: NEXT_MODEL,
-    });
+      const env = testEnvironment({
+        HOME: home,
+        XDG_DATA_HOME: join(home, ".local", "share"),
+        AI_GATEWAY_API_KEY: "fake-runner-key",
+        VERCEL_OIDC_TOKEN: "",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_VERCEL_API_URL: api.url,
+        FX_MODEL: NEXT_MODEL,
+      });
 
-    // Watch the remote and Mac copies of the file while the run goes on (AC-12).
-    const watcher = setInterval(() => {
-      if (!file || cmdEditAt !== null) return;
-      const remote = api.remotePath(file);
-      if (existsSync(remote) && readFileSync(remote, "utf8") !== pushed) {
-        cmdEditAt = Date.now();
-        if (f.drive.macEdit) {
-          writeFileSync(file, "mac version 1\n");
-          macEditAt = Date.now();
+      // Watch the remote and Mac copies of the file while the run goes on (AC-12).
+      watcher = setInterval(() => {
+        if (!file || cmdEditAt !== null) return;
+        const remote = api.remotePath(file);
+        if (existsSync(remote) && readFileSync(remote, "utf8") !== pushed) {
+          cmdEditAt = Date.now();
+          if (f.drive.macEdit) {
+            writeFileSync(file, "mac version 1\n");
+            macEditAt = Date.now();
+          }
         }
-      }
-    }, 20);
+      }, 20);
 
-    let headlessMs = 0;
-    try {
       if (surface === "headless") {
         for (const repo of repos) {
           const started = Date.now();
@@ -1177,9 +1180,17 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
           }
         }
       }
+    } catch (err) {
+      runFailed = true;
+      throw err;
     } finally {
-      clearInterval(watcher);
-      gateway.stop();
+      runTeardownSync(
+        [
+          ["clearInterval", () => { if (watcher) clearInterval(watcher); }],
+          ["gateway.stop", () => gateway?.stop()],
+        ],
+        runFailed,
+      );
     }
     writeFileSync(join(dir, "vercel-log.json"), `${JSON.stringify(api.log, null, 2)}\n`);
     writeFileSync(join(dir, "results.json"), `${JSON.stringify([...results.values()], null, 2)}\n`);
