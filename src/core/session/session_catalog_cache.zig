@@ -1231,3 +1231,31 @@ test "the caller's stop ends a listing that is already reading a large session" 
     // listing must end as cancelled rather than finish the file.
     try std.testing.expectError(error.Cancelled, listActionableCatalog(store, alloc, null, &cancel));
 }
+
+test "a cancelled pass keeps the rows it verified and drops the rest" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
+    defer dir.close();
+
+    var workers: [1]CatalogWorker = .{.{ .read = undefined, .alloc = alloc }};
+    defer {
+        for (workers[0].entries.items) |*entry| entry.deinit(alloc);
+        workers[0].entries.deinit(alloc);
+    }
+    // One session read and verified before the stop, and one read and refused.
+    try workers[0].entries.append(alloc, .{
+        .value = .{ .excluded = try alloc.dupe(u8, "benchmark-verified") },
+        .fingerprint = @as(Fingerprint, @splat(4)),
+    });
+    try workers[0].entries.append(alloc, .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-refused") } });
+
+    var empty: Loaded = .{};
+    saveCancelled(alloc, dir, &empty, &workers);
+
+    var after = try Loaded.load(alloc, dir);
+    defer after.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), after.parsed.?.len);
+    try std.testing.expectEqualStrings("benchmark-verified", after.parsed.?[0].id);
+}

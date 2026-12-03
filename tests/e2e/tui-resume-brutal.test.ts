@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -17,7 +16,7 @@ import {
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { copyV1Fixture, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -691,78 +690,6 @@ test.skipIf(!tmuxAvailable())(
     });
   },
   300_000,
-);
-
-test.skipIf(!tmuxAvailable())(
-  "closing the resume menu ends the v1 scan and keeps the rows it read",
-  async () => {
-    const paths = makePaths("cancel-partial");
-    mkdirSync(paths.home, { recursive: true });
-    mkdirSync(paths.workspace, { recursive: true });
-    // Many real v1 sessions, so the rows a closed menu read can be kept and
-    // the scan cannot finish before it closes.
-    const [seed] = copyV1Fixture(paths.home, "plain", 1);
-    const sessions = join(paths.home, ".fx", "sessions");
-    const seedDir = join(sessions, seed!);
-    const metadata = JSON.parse(readFileSync(join(seedDir, "session.json"), "utf8"));
-    const replicas = 5_000;
-    for (let i = 0; i < replicas; i++) {
-      const id = `replica-${String(i).padStart(6, "0")}`;
-      const dir = join(sessions, id);
-      cpSync(seedDir, dir, { recursive: true });
-      writeFileSync(join(dir, "session.json"), JSON.stringify({ ...metadata, id }));
-    }
-    const cachePath = join(sessions, ".resume-catalog");
-    const gateway = startFakeGateway([]);
-    let session: TmuxSession | null = null;
-    const traceUntil = async (marker: string, timeoutMs: number): Promise<string | null> => {
-      const deadline = performance.now() + timeoutMs;
-      while (performance.now() < deadline) {
-        const text = existsSync(paths.trace) ? readFileSync(paths.trace, "utf8") : "";
-        const line = text.split("\n").find((entry) => entry.includes(marker));
-        if (line) return line;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      return null;
-    };
-    try {
-      session = await TmuxSession.create({
-        cmd: shellQuote(FX_BIN),
-        cwd: realpathSync(paths.workspace),
-        env: { ...gatewayEnv(paths.home, gateway), FX_TRACE_LOG: paths.trace, FX_TRACE_SCOPES: "core,session" },
-        width: 100,
-        height: 30,
-        minimumHistoryLines: 50_000,
-      });
-      await session.waitForComposer(TIMEOUT);
-      await session.sendText("/resume");
-      // The menu paints before the v1 folders are read, so its first part is
-      // the signal that the scan is about to start; close it at once.
-      expect(await traceUntil("session picker first part listed", TIMEOUT)).not.toBeNull();
-      await session.sendKeys("Escape");
-      // The menu can close before the v1 read is asked for, in which case the
-      // picker cancels its own task and no scan line is written; when one is,
-      // it never counts the whole catalog.
-      const cancelled = await traceUntil("session catalog cache cancelled", TIMEOUT);
-      if (cancelled) {
-        const read = Number(/read=(\d+)/.exec(cancelled)![1]);
-        expect(read).toBeLessThanOrEqual(replicas + 1);
-      }
-      await session.kill();
-      session = null;
-    } finally {
-      if (session) await session.kill();
-      gateway.stop();
-    }
-    // The rows read before the stop were written, so a later listing starts
-    // ahead; the ones it never reached are simply absent.
-    expect(existsSync(cachePath)).toBe(true);
-    const rows = readFileSync(cachePath).readUInt32LE("fx-resume-catalog-v6\n".length + 32);
-    expect(rows).toBeGreaterThan(0);
-    expect(rows).toBeLessThan(replicas + 1);
-    rmSync(paths.root, { recursive: true, force: true });
-  },
-  240_000,
 );
 
 test.skipIf(!tmuxAvailable() || process.env.FX_RESUME_BRUTAL !== "1")(
