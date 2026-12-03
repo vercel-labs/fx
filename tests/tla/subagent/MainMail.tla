@@ -16,7 +16,7 @@
 (* `runReportTurns` in src/acp/prompt.zig). ACP never marks its turns, so  *)
 (* its mail always waits: Joins = FALSE.                                   *)
 (*                                                                         *)
-(* `wait` (`Runtime.waitForMail` in src/core/subagent/tool_host.zig) wakes *)
+(* `wait` (`Runtime.waitForMail` in src/host/subagent/tool_host.zig) wakes *)
 (* on any waiting mail. It says the mail follows only when some of it      *)
 (* joined the running turn, and otherwise that it starts the next turn.    *)
 (* It can also return at once, before it looks at mail: while the user's   *)

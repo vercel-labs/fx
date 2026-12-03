@@ -308,7 +308,7 @@ function acpLatestUserIsReport(raw: string): boolean {
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");
 }
 
-/** Whether the request's latest user message is a child's approval note (`src/core/subagent/tool_host.zig` noteChildApproval). */
+/** Whether the request's latest user message is a child's approval note (`src/host/subagent/tool_host.zig` noteChildApproval). */
 function acpLatestUserIsApprovalNote(raw: string): boolean {
   const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
   return latest.includes("I wait for your approval to run:");

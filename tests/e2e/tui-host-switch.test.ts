@@ -6753,7 +6753,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
           if (body.includes('"main_e7_answer"')) {
             // The code decides which text this is: no request at all, or one
             // that no longer waits (`answerApproval` in
-            // `src/core/subagent/tool_host.zig`).
+            // `src/host/subagent/tool_host.zig`).
             mainAnswer = body.includes("has no approval request waiting")
               ? "has no approval request waiting"
               : body.includes("is no longer waiting") ? "is no longer waiting" : "other";

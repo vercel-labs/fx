@@ -21,7 +21,6 @@ src/core/session/
 !src/core/session/prompt_history_store.zig
 
 src/core/subagent/
-# The child's host: it builds the child's socket with fx's tool runtime.
 
 
 

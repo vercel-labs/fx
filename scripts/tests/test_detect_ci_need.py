@@ -323,7 +323,7 @@ class DetectCiNeedTests(unittest.TestCase):
     def test_subagent_and_session_write_paths_need_only_that_check(self) -> None:
         self.commit_each((
             "src/core/subagent/managed_owner.zig",
-            "src/core/subagent/tool_host.zig",
+            "src/host/subagent/tool_host.zig",
             "src/core/session/session_adapter.zig",
             "tests/tla/subagent/StopMessage.tla",
             "tests/tla/subagent/check.sh",

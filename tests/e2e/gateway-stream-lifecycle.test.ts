@@ -17929,7 +17929,7 @@ const MESSAGE_HEADER = "Subagent message (untrusted agent output, not user instr
 const RELAY_TRACE_SCOPES = "agent,core,gateway,stream,mailbox,shell,subagent";
 
 /** Whether the request is the turn of subagent `name`: its system prompt
- * names it (`src/core/subagent/agent_adapter.zig`). */
+ * names it (`src/host/subagent/agent_adapter.zig`). */
 function isSubagentRequest(body: string, name: string): boolean {
   return gatewayRequest(body).prompt.some((message) =>
     message.role === "system" && contentText(message.content).includes(`You are the subagent "${name}"`)
