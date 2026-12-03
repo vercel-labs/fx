@@ -1388,7 +1388,7 @@ test "Tab and the arrows act on no row while the column shows a loading status" 
 
         try rt.autocomplete(&app);
         try std.testing.expectEqualStrings("/provider ", app.input_runtime.edit_state.input.items);
-        rt.navigate(&app, 1);
+        rt.navigate(&app, 1, list_window.default_max_picker_rows);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.provider_column_index);
     }
 }
