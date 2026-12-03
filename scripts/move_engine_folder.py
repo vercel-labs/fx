@@ -292,12 +292,22 @@ def kept_prefixes(lines: list[str] | None) -> tuple[str, ...]:
     return tuple(line.strip()[1:].strip() for line in lines or () if line.strip().startswith("!"))
 
 
-def shrink_pending(lines: list[str], moves: list[Move]) -> list[str]:
-    """`lines` without each moved folder's line and its ! lines."""
+def shrink_pending(lines: list[str], moves: list[Move], files: Iterable[str]) -> list[str]:
+    """`lines` without each moved folder's line and its ! lines, and without
+    each ! line that names part of a moved path, such as
+    !src/core/permissions/auto_classifier for a move of auto_classifier.zig,
+    once no file it keeps is left among `files`, the files after the move."""
+    left = list(files)
     kept = []
     for line in lines:
         entry = line.strip().removeprefix("!").strip().rstrip("/")
         if any(entry == move.old or entry.startswith(move.old + "/") for move in moves):
+            continue
+        if (
+            line.strip().startswith("!")
+            and any(move.old.startswith(entry) for move in moves)
+            and not any(path.startswith(entry) for path in left)
+        ):
             continue
         kept.append(line)
     return kept
@@ -543,7 +553,7 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
             text_changed.append(path)
 
     if pending is not None:
-        shrunk = shrink_pending(pending, moves)
+        shrunk = shrink_pending(pending, moves, after_files)
         if shrunk != pending:
             write_text(repo, PENDING, "".join(shrunk))
     unit_tests = repo / UNIT_TEST_FILES

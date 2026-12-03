@@ -306,6 +306,36 @@ class MoveEngineFolderTests(unittest.TestCase):
         self.assertEqual("src/core/tooling/\n", (repo / "scripts/libfx-folder-pending.txt").read_text(encoding="utf-8"))
         self.assertIn("moved 1 file", out)
 
+    def test_a_prefix_line_drops_once_no_file_it_keeps_is_left(self) -> None:
+        # !src/core/permissions/auto_classifier keeps every file whose path
+        # starts with it. It goes once the moves leave none of them in place,
+        # and stays while one is left.
+        files = {
+            "src/main.zig": 'const a = @import("core/permissions/auto_classifier.zig");\n',
+            "src/core/permissions/permissions.zig": 'const std = @import("std");\n',
+            "src/core/permissions/auto_classifier.zig": 'const context = @import("auto_classifier_context.zig");\n',
+            "src/core/permissions/auto_classifier_context.zig": 'const std = @import("std");\n',
+            "scripts/libfx-folder-pending.txt": (
+                "src/core/permissions/\n# The auto reviewer is host policy.\n!src/core/permissions/auto_classifier\n"
+            ),
+        }
+        both = [
+            "src/core/permissions/auto_classifier.zig=src/host/permissions/auto_classifier.zig",
+            "src/core/permissions/auto_classifier_context.zig=src/host/permissions/auto_classifier_context.zig",
+        ]
+        repo = make_repo(self.root / "both", files)
+        code, _, err = run_tool(repo, *both)
+        self.assertEqual(0, code, err)
+        self.assertTrue((repo / "src/host/permissions/auto_classifier_context.zig").is_file())
+        self.assertEqual(
+            "src/core/permissions/\n# The auto reviewer is host policy.\n",
+            (repo / "scripts/libfx-folder-pending.txt").read_text(encoding="utf-8"),
+        )
+        repo = make_repo(self.root / "one", files)
+        code, _, err = run_tool(repo, both[1])
+        self.assertEqual(0, code, err)
+        self.assertEqual(files["scripts/libfx-folder-pending.txt"], (repo / "scripts/libfx-folder-pending.txt").read_text(encoding="utf-8"))
+
     def test_a_move_out_of_src_or_into_itself_is_a_usage_error(self) -> None:
         repo = make_repo(self.root, RECOVERY)
         for move in ("docs/x=src/libfx/x", "src/core/recovery=src/core/recovery/inner", "src/core/recovery"):
