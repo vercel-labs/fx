@@ -11099,6 +11099,67 @@ tmuxTest(
 );
 
 tmuxTest(
+  "keys in /login while its team list loads act on no row and fx keeps running",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-provider-team-list-keys-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      teamsDelayMs: 15_000,
+      teams: [{ id: "team_123", slug: "example-internal-team", name: "Example Internal Team" }],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane(
+      (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForPane(
+      (pane) => pane.includes("oauth") && pane.includes("api-key"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForText("loading teams...", TIMEOUT);
+
+    // Back in the provider column while the teams still load, the status line
+    // is not a row: Space and the arrows open nothing, even with its text typed
+    // by hand, and Tab writes nothing. The pauses only pace the keys; the
+    // checks after them read the result.
+    await session.sendKeys("Left");
+    await Bun.sleep(150);
+    await session.sendLiteral("loading teams...");
+    await session.waitForText("login loading teams...", TIMEOUT);
+    await session.sendKeys("Space");
+    await Bun.sleep(150);
+    await session.sendKeys("Down");
+    await session.sendKeys("Up");
+    await Bun.sleep(150);
+    expect(readFileSync(stderrPath, "utf8")).not.toContain("panic");
+
+    // Remove the typed text but keep the picker open on the loading teams.
+    for (let i = 0; i < "loading teams... ".length; i += 1) await session.sendKeys("BSpace");
+    await session.waitForPane(
+      (pane) => !pane.includes("login loading teams") && pane.includes("loading teams..."),
+      TIMEOUT,
+    );
+    await session.sendKeys("Tab");
+    await Bun.sleep(150);
+    expect(await session.capturePane()).not.toContain("login loading teams");
+
+    await session.sendKeys("Escape");
+    await session.sendKeys("C-u");
+    await session.waitForComposer(TIMEOUT);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "/credits with a login that needs a new sign-in says so",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-credits-renewal-rejected-"));
