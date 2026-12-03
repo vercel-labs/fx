@@ -203,6 +203,19 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
         self.assertEqual([], found)
 
+    def test_a_root_may_import_fx_s_pack_directly(self) -> None:
+        found = self.direct(
+            {
+                "src/wasm_core_main.zig": (
+                    'const builtin_modes = @import("builtins/modes.zig");\n'
+                    'const builtin_gateway = @import("builtins/gateway.zig");\n'
+                ),
+                "src/builtins/modes.zig": "",
+                "src/builtins/gateway.zig": "",
+            }
+        )
+        self.assertEqual([], found)
+
     def test_a_root_may_not_import_the_rest_of_the_protocol_directly(self) -> None:
         found = self.direct(
             {
