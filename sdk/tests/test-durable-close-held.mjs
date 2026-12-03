@@ -192,6 +192,24 @@ const cases = [
       await closeWithin(second, "the second agent");
     },
   },
+  {
+    name: "a turn another process takes and ends within the budget keeps that outcome after close",
+    async run(durability) {
+      const first = createFxAgent(agentOptions(durability));
+      const session = first.session();
+      const { turn, sessionId } = await holdPrompt(first, session, "hand off to another process");
+      await first.handOff({ within: 0 });
+      modelGate = null;
+      const closing = closeWithin(first, "the first agent");
+      const second = createFxAgent(agentOptions(durability));
+      const resumed = second.session(sessionId).resume();
+      assert.ok(resumed, "the handed-off turn is in the log and resumes");
+      assert.equal((await settled(resumed)).stopReason, "end_turn", "the other process ended the turn");
+      await closing;
+      assert.equal((await settled(turn)).stopReason, "end_turn", "the first view shows the other process's outcome");
+      await closeWithin(second, "the second agent");
+    },
+  },
 ];
 
 const results = [];
