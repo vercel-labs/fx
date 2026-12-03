@@ -661,7 +661,7 @@ pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
     const sentence = trimmed[0..end];
     if (sentence.len <= max_bytes) return .{ .text = sentence, .cut = false };
     const prefix = text_utils.utf8PrefixByBytes(sentence, max_bytes);
-    const at_word = if (std.mem.findScalarLast(u8, prefix, ' ')) |space|
+    const at_word = if (std.mem.findLastAny(u8, prefix, &std.ascii.whitespace)) |space|
         if (space > prefix.len / 2) prefix[0..space] else prefix
     else
         prefix;
@@ -844,6 +844,11 @@ test "a short line keeps the first sentence and cuts long ones at a word" {
     // A cut never splits a UTF-8 sequence.
     const unicode = shortLine("Ünïcödé ünïcödé ünïcödé ünïcödé", 9);
     try std.testing.expect(std.unicode.utf8ValidateSlice(unicode.text));
+}
+
+test "a short line cut ends a word at any ASCII whitespace, not only a space" {
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\tfile name here", 13).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\nfile name here", 13).text);
 }
 
 test "a short line cut after a vertical tab or form feed drops it, and the punctuation before it" {

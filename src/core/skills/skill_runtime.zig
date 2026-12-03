@@ -3737,6 +3737,17 @@ test "a menu description ends at a whole word and marks the cut, as the catalog'
     try std.testing.expect(std.mem.find(u8, catalog.text, cut.text) != null);
 }
 
+test "the catalog's cut ends a word at a line break as at a space" {
+    // The last whole word before the cut ends at a line break.
+    const before_break = catalogDescriptionCut("alpha beta\ngamma delta epsilon", 18);
+    try std.testing.expect(before_break.shortened);
+    try std.testing.expectEqual(@as(usize, 10), before_break.end);
+    // The cut falls right on a line break, so the word before it is whole.
+    const on_break = catalogDescriptionCut("alpha beta gamma\ndelta", 19);
+    try std.testing.expect(on_break.shortened);
+    try std.testing.expectEqual(@as(usize, 16), on_break.end);
+}
+
 /// Ends a description the catalog shortened, as `writeBoundedSkillName` ends
 /// a shortened name.
 const description_cut_marker = "...";
@@ -3758,8 +3769,9 @@ fn catalogDescriptionCut(text: []const u8, max_characters: usize) DescriptionCut
     if (whole == text.len) return .{ .end = whole, .shortened = false };
     const room = skillDescriptionPrefix(text, max_characters - description_cut_marker.len);
     var end = room;
-    if (text[room] != ' ') {
-        if (std.mem.findScalarLast(u8, text[0..room], ' ')) |space| {
+    // A line break in a block description ends a word as a space does.
+    if (!std.ascii.isWhitespace(text[room])) {
+        if (std.mem.findLastAny(u8, text[0..room], &std.ascii.whitespace)) |space| {
             if (space >= room / 2) end = space;
         }
     }
