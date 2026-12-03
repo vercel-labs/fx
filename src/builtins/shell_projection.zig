@@ -6,11 +6,11 @@ const std = @import("std");
 const build_options = @import("build_options");
 const builtin_tools = @import("tools.zig");
 const modes = @import("modes.zig");
-const mode_registry = @import("../core/modes/modes.zig").mode_registry;
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
-const tool_projection = @import("../core/tooling/tooling.zig").tool_projection;
-const tool_set_contract = @import("../core/tooling/tooling.zig").tool_set;
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
+const model_tool_schema = @import("../libfx/tools/tooling.zig").model_tool_schema;
+const tool_dispatch = @import("../libfx/tools/tooling.zig").tool_dispatch;
+const tool_projection = @import("../libfx/tools/tooling.zig").tool_projection;
+const tool_set_contract = @import("../libfx/tools/tooling.zig").tool_set;
 
 pub const ShellVariant = builtin_tools.ShellVariant;
 

@@ -1,13 +1,13 @@
 const std = @import("std");
-const observation = @import("../agent/runtime/observation.zig");
+const observation = @import("../../core/agent/runtime/observation.zig");
 const capability_retrieval = @import("capability_retrieval.zig");
-const types = @import("../shared/types.zig");
-const model_context_encoding = @import("../shared/model_context_encoding.zig");
-const context_limits = @import("../config/context_limits.zig");
-const elicitation = @import("../../libfx/mcp/mcp.zig").elicitation;
-const mrtr = @import("../../libfx/mcp/mcp.zig").mrtr;
-const mcp_contract = @import("../../libfx/mcp/mcp.zig").mcp_contract;
-const access_policy = @import("../../libfx/mcp/mcp.zig").access_policy;
+const types = @import("../../core/shared/types.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const context_limits = @import("../../core/config/context_limits.zig");
+const elicitation = @import("../mcp/mcp.zig").elicitation;
+const mrtr = @import("../mcp/mcp.zig").mrtr;
+const mcp_contract = @import("../mcp/mcp.zig").mcp_contract;
+const access_policy = @import("../mcp/mcp.zig").access_policy;
 
 const Allocator = std.mem.Allocator;
 

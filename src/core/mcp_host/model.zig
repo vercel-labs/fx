@@ -11,9 +11,9 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const context_limits = @import("../config/context_limits.zig");
 const permissions = @import("../../libfx/permissions/permissions.zig");
-const tool_dispatch = @import("../tooling/tooling.zig").tool_dispatch;
-const tool_mcp_runtime = @import("../tooling/tooling.zig").tool_mcp_runtime;
-const tool_result_limits = @import("../tooling/tooling.zig").tool_result_limits;
+const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
+const tool_mcp_runtime = @import("../../libfx/tools/tooling.zig").tool_mcp_runtime;
+const tool_result_limits = @import("../../libfx/tools/tooling.zig").tool_result_limits;
 const tool_runtime = @import("../../host/tools/tool_runtime.zig");
 const access_policy = @import("../../libfx/mcp/mcp.zig").access_policy;
 const catalog_state = @import("../../libfx/mcp/mcp.zig").catalog_state;
@@ -1594,7 +1594,7 @@ test "what the model got before stays the same: an error without data, a -32042,
     try testing.expectEqualStrings("{\"server\":\"srv\",\"tool\":\"mcp_srv_tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"isError\":false}}", ok.model_output);
 }
 
-/// The bridge's limit on one result (`src/core/tooling/mcp_call_capability.zig` `max_result_bytes`).
+/// The bridge's limit on one result (`src/libfx/tools/mcp_call_capability.zig` `max_result_bytes`).
 const command_result_bytes: usize = 16 * 1024 * 1024;
 
 const CommandCase = struct {

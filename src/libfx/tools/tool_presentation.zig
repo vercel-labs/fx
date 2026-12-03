@@ -1,19 +1,19 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const command_policy = @import("command_policy.zig");
-const managed_execution = @import("../execution/managed_execution.zig");
+const managed_execution = @import("../../core/execution/managed_execution.zig");
 const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
-const mem_utils = @import("../shared/mem_utils.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const shared_theme = @import("../shared/theme.zig");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const shared_theme = @import("../../core/shared/theme.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const toolbox = @import("toolbox.zig");
-const terminal_contracts = @import("../terminal/contracts.zig");
-const terminal_client_runtime = @import("../terminal/client.zig");
-const terminal_ui_projection = @import("../terminal/ui_projection.zig");
-const types = @import("../shared/types.zig");
+const terminal_contracts = @import("../../core/terminal/contracts.zig");
+const terminal_client_runtime = @import("../../core/terminal/client.zig");
+const terminal_ui_projection = @import("../../core/terminal/ui_projection.zig");
+const types = @import("../../core/shared/types.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else
@@ -2015,7 +2015,7 @@ test "captured display target uses retained command without consuming output" {
     var executions = managed_execution.Runtime.init(alloc);
     defer executions.deinit();
     const command = "printf LABEL";
-    const admission = @import("../../libfx/permissions/permissions.zig").command_admission;
+    const admission = @import("../permissions/permissions.zig").command_admission;
     var started = try executions.startCaptured(alloc, .{
         .execution_id = "shell-label",
         .command = command,

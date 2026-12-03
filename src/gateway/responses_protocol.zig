@@ -2,7 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const model_tool_schema = @import("../libfx/tools/tooling.zig").model_tool_schema;
 const types = @import("../core/shared/types.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
@@ -2738,18 +2738,18 @@ fn containsName(names: []const []const u8, expected: []const u8) bool {
 }
 
 test "Responses tools serialize typed static and dynamic functions once" {
-    const Tool = @import("../core/tooling/tooling.zig").tool_dispatch.Tool;
+    const Tool = @import("../libfx/tools/tooling.zig").tool_dispatch.Tool;
     const Static = struct {
-        fn decode(_: @import("../core/tooling/tooling.zig").tool_dispatch.DispatchContext, _: []const u8) @import("../core/tooling/tooling.zig").tool_dispatch.DispatchError!@import("../core/tooling/tooling.zig").tool_dispatch.DecodeResult {
+        fn decode(_: @import("../libfx/tools/tooling.zig").tool_dispatch.DispatchContext, _: []const u8) @import("../libfx/tools/tooling.zig").tool_dispatch.DispatchError!@import("../libfx/tools/tooling.zig").tool_dispatch.DecodeResult {
             return error.InvalidToolArguments;
         }
-        fn call(_: @import("../core/tooling/tooling.zig").tool_dispatch.DispatchContext, _: @import("../core/tooling/tooling.zig").tool_dispatch.ToolInput) @import("../core/tooling/tooling.zig").tool_dispatch.DispatchError!@import("../core/tooling/tooling.zig").tool_dispatch.ToolResult {
+        fn call(_: @import("../libfx/tools/tooling.zig").tool_dispatch.DispatchContext, _: @import("../libfx/tools/tooling.zig").tool_dispatch.ToolInput) @import("../libfx/tools/tooling.zig").tool_dispatch.DispatchError!@import("../libfx/tools/tooling.zig").tool_dispatch.ToolResult {
             return error.InvalidToolArguments;
         }
-        fn readsOnly(_: @import("../core/tooling/tooling.zig").tool_dispatch.ToolInput) bool {
+        fn readsOnly(_: @import("../libfx/tools/tooling.zig").tool_dispatch.ToolInput) bool {
             return true;
         }
-        fn irreversible(_: @import("../core/tooling/tooling.zig").tool_dispatch.ToolInput) bool {
+        fn irreversible(_: @import("../libfx/tools/tooling.zig").tool_dispatch.ToolInput) bool {
             return false;
         }
     };

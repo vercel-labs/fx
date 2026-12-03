@@ -1,5 +1,5 @@
 const std = @import("std");
-const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
 
 const Allocator = std.mem.Allocator;
 

@@ -2,7 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const js_host_workspace = @import("../../core/hosts/js_host_workspace.zig");
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
+const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
 
 const Allocator = std.mem.Allocator;
 

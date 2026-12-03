@@ -2,8 +2,8 @@ const std = @import("std");
 const permission_gate = @import("../../libfx/permissions/permissions.zig").permission_gate;
 const search_args = @import("search_args.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
+const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
+const tool_result_errors = @import("../../libfx/tools/tooling.zig").tool_result_errors;
 const web_search_contract = @import("../../host/tools/web_search_contract.zig");
 const web_search_runtime = @import("../../host/tools/web_search_runtime.zig");
 

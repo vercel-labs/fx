@@ -8,7 +8,7 @@
 //! only while that tool call runs.
 const std = @import("std");
 const builtin = @import("builtin");
-const types = @import("../shared/types.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 

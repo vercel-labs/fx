@@ -16,7 +16,7 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
-const tool_result_display = @import("../tooling/tooling.zig").tool_result_display;
+const tool_result_display = @import("../../libfx/tools/tooling.zig").tool_result_display;
 const text_utils = @import("../shared/text_utils.zig");
 
 pub const max_name_len: usize = 64;

@@ -10,7 +10,7 @@ const token_estimate = @import("../../shared/token_estimate.zig");
 const assistant_presentation = @import("../assistant_presentation.zig");
 const io_mod = @import("../../shared/io.zig");
 const file_mutation = @import("../../../host/tools/file_mutation.zig");
-const tool_dispatch = @import("../../tooling/tooling.zig").tool_dispatch;
+const tool_dispatch = @import("../../../libfx/tools/tooling.zig").tool_dispatch;
 const worker_runtime = @import("../worker_runtime.zig");
 const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../../builtins/tools.zig")

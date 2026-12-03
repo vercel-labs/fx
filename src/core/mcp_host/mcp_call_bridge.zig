@@ -28,7 +28,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const command_runner = @import("../execution/command_runner.zig");
-const capability_mod = @import("../tooling/tooling.zig").mcp_call_capability;
+const capability_mod = @import("../../libfx/tools/tooling.zig").mcp_call_capability;
 const mcp_call = @import("mcp_call.zig");
 const wire = @import("mcp_call_wire.zig");
 

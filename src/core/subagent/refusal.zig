@@ -29,7 +29,7 @@ pub const Refusal = union(enum) {
     /// that are not a JSON object before the decoder runs
     /// (`argument_integrity` in `src/core/agent/runtime/orchestrator.zig`),
     /// and a toolbox run's arguments are rebuilt from a parsed object
-    /// (`carriedCall` in `src/core/tooling/toolbox.zig`). Only a direct call of
+    /// (`carriedCall` in `src/libfx/tools/toolbox.zig`). Only a direct call of
     /// `decode` gets here, so that a parse failure never answers with a bare code.
     invalid_json,
     invalid_agent: AgentFault,

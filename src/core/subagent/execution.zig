@@ -21,7 +21,7 @@ const session_codec = @import("../session/session_codec.zig");
 const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
 const session_store = @import("../session/session_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const tool_dispatch = @import("../tooling/tooling.zig").tool_dispatch;
+const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
 const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
 

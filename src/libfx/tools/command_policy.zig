@@ -1,5 +1,5 @@
 const std = @import("std");
-const command_classification = @import("../shell_command/command_classification.zig");
+const command_classification = @import("../../core/shell_command/command_classification.zig");
 
 pub const DestructiveEffect = enum {
     discard_version_control_state,

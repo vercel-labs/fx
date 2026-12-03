@@ -1,6 +1,6 @@
 const std = @import("std");
-const display_width = @import("../shared/display_width.zig");
-const types = @import("../shared/types.zig");
+const display_width = @import("../../core/shared/display_width.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 

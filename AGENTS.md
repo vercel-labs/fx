@@ -98,7 +98,7 @@ Key rules:
 
 * `src/libfx/session_manager/` is the session store's format: it reads and writes session logs, the index and blobs, and reaches storage only through its storage socket, `storage_socket.zig`, which the host fills. `src/core/session_storage/`, the named module `session_storage`, fills it with the file system for fx, the Node addon and fx-core.wasm; the session manager imports it only in its own test builds. `tests/tla/session_manager/StorageSocket.tla` states the socket's rules, and `scripts/check-session-format-boundary.sh` enforces the boundary in CI.
 
-* `src/tools/` owns built-in tool implementations. Generic tool contracts and dispatch live in `src/core/tooling/`, whose front door is `tooling.zig`, and the modes in `src/core/modes/`, whose front door is `modes.zig`: outside code imports only those doors, and the import rules driver rejects an import past them (`FrontDoorOnly`). fx's tool pack, its executor, admission, file mutation checks, web tools and the bindings' host tools, lives in `src/host/tools/`. Default tool specs are centralized in `src/core/tooling/tool_specs.zig` or `src/builtins/tools.zig`, not in individual tool files.
+* `src/tools/` owns built-in tool implementations. Generic tool contracts and dispatch live in `src/libfx/tools/`, whose front door is `tooling.zig`, and the modes in `src/libfx/modes/`, whose front door is `modes.zig`: outside code imports only those doors, and the import rules driver rejects an import past them (`FrontDoorOnly`). fx's tool pack, its executor, admission, file mutation checks, web tools and the bindings' host tools, lives in `src/host/tools/`. Default tool specs are centralized in `src/libfx/tools/tool_specs.zig` or `src/builtins/tools.zig`, not in individual tool files.
 
 * `src/ui/` owns terminal rendering, event loop, input, transcript. It must not own product state.
 
@@ -435,7 +435,7 @@ Startup latency benchmarks live in `benchmarks/` and run in CI via `.github/work
 
 The `Startup Latency` job builds a ReleaseSafe binary, measures five CLI paths with hyperfine, and enforces per-command latency budgets. The same job runs `tests/e2e/tui-performance.test.ts` as the interactive terminal performance gate. A PR that exceeds either fails the check.
 
-The `Shell command overhead` job runs on every push to `main`, but on a pull request only when the change touches the shell tool, the command runner, `src/core/tooling/`, fx's tool pack in `src/host/tools/`, the `fx mcp call` bridge, the benchmark, or the build.
+The `Shell command overhead` job runs on every push to `main`, but on a pull request only when the change touches the shell tool, the command runner, `src/libfx/tools/`, fx's tool pack in `src/host/tools/`, the `fx mcp call` bridge, the benchmark, or the build.
 
 The long-turn memory and libfx runtime benchmarks run only on request. Start them with `gh workflow run bench.yml --ref <branch> -f long_turn_memory=true` or `-f libfx_runtime=true`.
 

@@ -26,10 +26,8 @@ src/core/subagent/
 !src/core/subagent/tool_host.zig
 !src/core/subagent/delivery_test_controls.zig
 
-src/core/tooling/
 
 
-src/core/modes/
 
 # Becomes a named module that libfx and the host both import, once its host imports are cut.
 src/core/shared/

@@ -1,13 +1,13 @@
 const std = @import("std");
-const result_store = @import("../session/result_store.zig");
-const command_replay_store = @import("../session/command_replay_store.zig");
-const compactor = @import("../../libfx/compactor/compactor.zig");
-const json_depth = @import("../shared/json_depth.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const result_store = @import("../../core/session/result_store.zig");
+const command_replay_store = @import("../../core/session/command_replay_store.zig");
+const compactor = @import("../compactor/compactor.zig");
+const json_depth = @import("../../core/shared/json_depth.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_presentation = @import("tool_presentation.zig");
-const types = @import("../shared/types.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 

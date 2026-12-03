@@ -17,7 +17,7 @@
 //! tool's error), `failed` or `denied` (what went wrong), or `refused`, with
 //! `reason` naming the refusal. Pure: no I/O, so it is tested on bytes.
 const std = @import("std");
-const capability_mod = @import("../tooling/tooling.zig").mcp_call_capability;
+const capability_mod = @import("../../libfx/tools/tooling.zig").mcp_call_capability;
 const mcp_call = @import("mcp_call.zig");
 
 const Allocator = std.mem.Allocator;

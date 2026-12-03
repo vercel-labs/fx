@@ -3,12 +3,12 @@ const testing_allocator = @import("../../../shared/testing_allocator.zig");
 const types = @import("../../../shared/types.zig");
 const debug_trace = @import("../../../shared/debug_trace.zig");
 const io_mod = @import("../../../shared/io.zig");
-const tool_result_errors = @import("../../../tooling/tooling.zig").tool_result_errors;
+const tool_result_errors = @import("../../../../libfx/tools/tooling.zig").tool_result_errors;
 const lifecycle_hooks = @import("../../../../libfx/hooks/hooks.zig");
 const session_runtime = @import("../../../session/session.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const builtin_tools = @import("../../../../builtins/tools.zig");
-const tool_dispatch = @import("../../../tooling/tooling.zig").tool_dispatch;
+const tool_dispatch = @import("../../../../libfx/tools/tooling.zig").tool_dispatch;
 
 const test_support = @import("support.zig");
 const runtime_finalization = @import("../finalization.zig");

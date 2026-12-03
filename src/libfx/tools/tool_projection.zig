@@ -1,12 +1,12 @@
 const std = @import("std");
 const toolbox = @import("toolbox.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const profiles = @import("../profiles/profiles.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const profiles = @import("../../core/profiles/profiles.zig");
 const model_tool_schema = @import("model_tool_schema.zig");
-const permissions = @import("../../libfx/permissions/permissions.zig");
+const permissions = @import("../permissions/permissions.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_set_contract = @import("tool_set.zig");
-const types = @import("../shared/types.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 

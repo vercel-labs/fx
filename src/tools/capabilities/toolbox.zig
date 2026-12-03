@@ -1,28 +1,28 @@
 //! The `toolbox` tool: opens, runs, and searches what the toolbox menu lists
-//! (`src/core/tooling/toolbox.zig`).
+//! (`src/libfx/tools/toolbox.zig`).
 //!
 //! It never adds anything to the tools fx sends. What it opens comes back as
 //! its result, at the end of the conversation, so every later request starts
 //! with exactly the bytes of the earlier ones (`tests/tla/toolbox/Toolbox.tla`
 //! ToolsFixed and PrefixStable). A run reaches the real MCP tool through the
 //! same permission check and call as a shell command's `fx mcp call`
-//! (`src/core/tooling/mcp_call_capability.zig`): the configured and saved
+//! (`src/libfx/tools/mcp_call_capability.zig`): the configured and saved
 //! rules, the prompt, and automatic review all see the real tool
 //! (RunNeedsAdmission). A run does not need an earlier open, so compaction
 //! strands nothing (RunWorksWhenAllowed).
 const std = @import("std");
-const tool_presentation = @import("../../core/tooling/tooling.zig").tool_presentation;
+const tool_presentation = @import("../../libfx/tools/tooling.zig").tool_presentation;
 const core_types = @import("../../core/shared/types.zig");
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const mcp_call_capability = @import("../../core/tooling/tooling.zig").mcp_call_capability;
-const capability_retrieval = @import("../../core/tooling/tooling.zig").capability_retrieval;
-const tool_mcp_runtime = @import("../../core/tooling/tooling.zig").tool_mcp_runtime;
+const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
+const mcp_call_capability = @import("../../libfx/tools/tooling.zig").mcp_call_capability;
+const capability_retrieval = @import("../../libfx/tools/tooling.zig").capability_retrieval;
+const tool_mcp_runtime = @import("../../libfx/tools/tooling.zig").tool_mcp_runtime;
 const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
 const capability_search_impl = @import("capability_search.zig");
 const skill_impl = @import("../skills/skill.zig");
 const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
 const skill_search = @import("../skills/skill_search.zig");
-const toolbox_core = @import("../../core/tooling/tooling.zig").toolbox;
+const toolbox_core = @import("../../libfx/tools/tooling.zig").toolbox;
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -586,7 +586,7 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
     if (args.get("run")) |value| if (value == .string) {
         // An MCP tool's row reads as a direct call of it does. A built-in
         // tool's rows show the call fx runs for it instead
-        // (`src/core/tooling/toolbox.zig` shownBuiltinRun), so "Running"
+        // (`src/libfx/tools/toolbox.zig` shownBuiltinRun), so "Running"
         // names a tool fx doesn't hold.
         const mcp = core_types.isMcpToolName(value.string);
         return .{

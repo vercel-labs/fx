@@ -2,10 +2,10 @@ const std = @import("std");
 const model_contract = @import("../../core/subagent/model_contract.zig");
 const refusal = @import("../../core/subagent/refusal.zig");
 const tool_provider = @import("../../core/subagent/tool_provider.zig");
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
+const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
+const tool_args = @import("../../libfx/tools/tooling.zig").tool_args;
 
 const Allocator = std.mem.Allocator;
 

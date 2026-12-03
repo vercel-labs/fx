@@ -14,11 +14,11 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
-const tooling_presentation = @import("../../core/tooling/tooling.zig").tool_presentation;
-const toolbox = @import("../../core/tooling/tooling.zig").toolbox;
-const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
+const tooling_presentation = @import("../../libfx/tools/tooling.zig").tool_presentation;
+const toolbox = @import("../../libfx/tools/tooling.zig").toolbox;
+const tool_result_errors = @import("../../libfx/tools/tooling.zig").tool_result_errors;
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
-const read_tool_result_presentation = @import("../../core/tooling/tooling.zig").read_tool_result_presentation;
+const read_tool_result_presentation = @import("../../libfx/tools/tooling.zig").read_tool_result_presentation;
 const mcp_tool_names = @import("../../libfx/mcp/mcp.zig").tool_names;
 const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
 const session_adapter = @import("../../core/session/session_adapter.zig");
@@ -1277,7 +1277,7 @@ const JsonField = union(enum) { string: []const u8, integer: i64, null_value, ar
 /// or, when it has a "request" field, among that object's fields only: a
 /// call can wrap its fields in {"request": {...}}, or send that object as
 /// JSON text, and core then reads nothing outside it, and nothing at all when
-/// "request" is neither (`unwrapRequest` in src/core/tooling/tool_args.zig). It reads the top-level field
+/// "request" is neither (`unwrapRequest` in src/libfx/tools/tool_args.zig). It reads the top-level field
 /// names to the end of the object, because a "request" field can come after
 /// the key, and it skips each value by jumping from quote to quote. It
 /// decodes only the key's own value, so a write_file call that holds a whole
@@ -1333,7 +1333,7 @@ fn objectField(scratch: std.mem.Allocator, json: []const u8, start: usize, key: 
 
 /// The value of `key` in a "request" that a model sent as JSON text, read as
 /// core reads it (`normalizeCompositeObjectValue` in
-/// src/core/tooling/tool_args.zig): text that nests too deep, is not valid
+/// src/libfx/tools/tool_args.zig): text that nests too deep, is not valid
 /// JSON, or is not one object gives no fields.
 fn requestTextField(scratch: std.mem.Allocator, text: []const u8, key: []const u8) std.mem.Allocator.Error!?JsonField {
     if (json_depth.exceeds(text)) return null;
@@ -1755,7 +1755,7 @@ const StoryTally = struct {
 /// Whether a toolbox call opens a skill: its `kind` says so, it opens a
 /// skill's location, or its result is the skill's text. Core reads an open
 /// without a `kind` as a skill's when no tool or server has the name
-/// (`lookupOf` in src/core/tooling/toolbox.zig).
+/// (`lookupOf` in src/libfx/tools/toolbox.zig).
 fn toolboxOpensSkill(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     if (storyArgString(scratch, record, "kind")) |kind| return std.mem.eql(u8, kind, "skill");
     const target = storyArgString(scratch, record, "open") orelse return false;
@@ -1888,7 +1888,7 @@ const wait_leads = [_][]const u8{ "waited for ", "waiting for ", stopped_wait_le
 
 /// What core's status of a wait the user stopped leads with:
 /// "Cancelled lander" (`subagentAction` in
-/// src/core/tooling/tool_presentation.zig). Ctrl+O keeps core's words.
+/// src/libfx/tools/tool_presentation.zig). Ctrl+O keeps core's words.
 const stopped_wait_lead = "Cancelled ";
 
 /// The subagents a wait the user stopped waited for, from `lead`, its
@@ -1903,7 +1903,7 @@ fn stoppedWaitNames(scratch: std.mem.Allocator, record: *const ToolDetailRecord,
 }
 
 /// What core puts after a wait's verb when it lists no subagents
-/// (`action_words` in src/core/tooling/tool_presentation.zig).
+/// (`action_words` in src/libfx/tools/tool_presentation.zig).
 const unnamed_wait_roster = "subagents";
 
 /// The subagents a wait's phrase lists after its verb, such as
@@ -1920,7 +1920,7 @@ fn waitRoster(phrase: []const u8) ?[]const u8 {
 
 /// Whether a command call ran a shell command. Core treats a tool name it
 /// does not know, such as a tool an old session used, as a command
-/// (src/core/tooling/tool_dispatch.zig, unregisteredActivityKind), but such a
+/// (src/libfx/tools/tool_dispatch.zig, unregisteredActivityKind), but such a
 /// call names no command, so the story counts it as another call.
 fn isShellCommandCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     if (record.activity_kind != .command) return false;
@@ -3063,7 +3063,7 @@ fn activeSubagentLead(scratch: std.mem.Allocator, record: *const ToolDetailRecor
 
 /// The verb a `subagent` call that names an agent reads with while its
 /// arguments stream in, by its action, as core words the call once it runs
-/// (`action_words` in src/core/tooling/tool_presentation.zig). A message's
+/// (`action_words` in src/libfx/tools/tool_presentation.zig). A message's
 /// verb depends on whether it starts its subagent, so it is not here.
 const streaming_subagent_verbs = [_]struct { action: []const u8, verb: []const u8 }{
     .{ .action = "wait", .verb = "Waiting for " },
@@ -3387,7 +3387,7 @@ fn searchedOutputName(
 }
 
 /// Core quotes a search in straight quotes (`quotedQuery` in
-/// src/core/tooling/read_tool_result_presentation.zig). One that holds a
+/// src/libfx/tools/read_tool_result_presentation.zig). One that holds a
 /// straight quote goes in curly quotes, so its own quotes stay apart from
 /// the row's.
 fn rowQuotedQuery(scratch: std.mem.Allocator, quoted_query: []const u8) ![]const u8 {

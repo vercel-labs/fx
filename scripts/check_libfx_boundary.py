@@ -67,7 +67,7 @@ ENGINE_AREAS = (
     ("subagent", ("src/core/subagent/",)),
     ("skills", ("src/libfx/skills/",)),
     ("MCP core", ("src/libfx/mcp/",)),
-    ("tool runner", ("src/core/tooling/",)),
+    ("tool runner", ("src/libfx/tools/",)),
     ("permissions", ("src/libfx/permissions/",)),
 )
 # The plan keeps these on the host: the prompt history's storage and host adapter (decision 52).

@@ -69,7 +69,7 @@ const test_builtin_gateway = if (builtin.is_test)
 else
     struct {};
 const context_contract = @import("../workspace/context_contract.zig");
-const mode_registry = @import("../modes/modes.zig").mode_registry;
+const mode_registry = @import("../../libfx/modes/modes.zig").mode_registry;
 const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
 const mcp_health = @import("../../libfx/lib.zig").mcp_health;
 const project_config = @import("../../libfx/lib.zig").mcp_project_config;

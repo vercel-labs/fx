@@ -7,10 +7,10 @@ const json_depth = @import("../../core/shared/json_depth.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
-const tool_args = @import("../../core/tooling/tooling.zig").tool_args;
+const tool_dispatch = @import("../../libfx/tools/tooling.zig").tool_dispatch;
+const tool_args = @import("../../libfx/tools/tooling.zig").tool_args;
 const compactor = @import("../../libfx/compactor/compactor.zig");
-const read_result_presentation = @import("../../core/tooling/tooling.zig").read_tool_result_presentation;
+const read_result_presentation = @import("../../libfx/tools/tooling.zig").read_tool_result_presentation;
 const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;

@@ -4,12 +4,12 @@ const json_depth = @import("../../core/shared/json_depth.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_result_cut_marker = @import("../../core/shared/tool_result_cut_marker.zig");
-const tool_result_limits = @import("../../core/tooling/tooling.zig").tool_result_limits;
-const tool_mcp_runtime = @import("../../core/tooling/tooling.zig").tool_mcp_runtime;
+const tool_result_limits = @import("../tools/tooling.zig").tool_result_limits;
+const tool_mcp_runtime = @import("../tools/tooling.zig").tool_mcp_runtime;
 const server_json_depth = @import("server_json_depth.zig");
 const tools_feature = @import("features/tools.zig");
 
-const tool_content = @import("../../core/tooling/tooling.zig").tool_content;
+const tool_content = @import("../tools/tooling.zig").tool_content;
 const image_data = @import("../../core/images/image_data.zig");
 const types = @import("../../core/shared/types.zig");
 const Allocator = std.mem.Allocator;

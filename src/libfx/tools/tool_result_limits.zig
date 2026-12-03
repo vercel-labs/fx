@@ -1,9 +1,9 @@
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const tool_result_cut_marker = @import("../shared/tool_result_cut_marker.zig");
-const types = @import("../shared/types.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const tool_result_cut_marker = @import("../../core/shared/tool_result_cut_marker.zig");
+const types = @import("../../core/shared/types.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
 pub const default_max_tool_result_bytes: usize = 64 * 1024;

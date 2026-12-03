@@ -1,5 +1,5 @@
 const std = @import("std");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 pub const description_max_bytes: usize = 1024;
 pub const truncation_marker = "... [truncated]";

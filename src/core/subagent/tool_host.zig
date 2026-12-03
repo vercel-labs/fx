@@ -31,7 +31,7 @@ const testing_event = @import("../shared/testing_event.zig");
 const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const mcp_access = @import("../../libfx/mcp/mcp.zig").access_policy;
-const mode_registry = @import("../modes/modes.zig").mode_registry;
+const mode_registry = @import("../../libfx/modes/modes.zig").mode_registry;
 const model_provider = @import("../config/model_provider.zig");
 const permissions = @import("../../libfx/permissions/permissions.zig");
 const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
@@ -39,9 +39,9 @@ const session = @import("../session/session.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
 const session_store = @import("../session/session_store.zig");
-const tool_set_contract = @import("../tooling/tooling.zig").tool_set;
-const tool_result_limits = @import("../tooling/tooling.zig").tool_result_limits;
-const toolbox_core = @import("../tooling/tooling.zig").toolbox;
+const tool_set_contract = @import("../../libfx/tools/tooling.zig").tool_set;
+const tool_result_limits = @import("../../libfx/tools/tooling.zig").tool_result_limits;
+const toolbox_core = @import("../../libfx/tools/tooling.zig").toolbox;
 const types = @import("../shared/types.zig");
 const usage_ledger = @import("usage_ledger.zig");
 
@@ -11476,7 +11476,7 @@ pub fn captureHostAuthorityWithMcpView(
 test "the root's authority names toolbox's open and search, less the ones a rule denies" {
     const alloc = std.testing.allocator;
     const builtin_tools = @import("../../builtins/tools.zig");
-    const tools = [_]@import("../tooling/tooling.zig").tool_dispatch.Tool{ builtin_tools.read_file, builtin_tools.toolbox };
+    const tools = [_]@import("../../libfx/tools/tooling.zig").tool_dispatch.Tool{ builtin_tools.read_file, builtin_tools.toolbox };
     const with_toolbox = tool_set_contract.ToolSet{ .registry = .{ .tools = &tools }, .order = &.{ "read_file", "toolbox" }, .read_only_tool_names = &.{} };
     var rules = [_]types.PermissionRule{.{ .permission = @constCast("skill"), .pattern = @constCast("*"), .action = .deny }};
     var root = try captureHostAuthorityWithMcpView(alloc, .{ .tool_set = with_toolbox, .mode = .full }, &.{}, .{ .rules = &rules }, &.{}, .{}, null);

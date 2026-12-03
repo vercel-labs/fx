@@ -91,23 +91,23 @@ const context_contract = @import("../core/workspace/context_contract.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
-const mode_registry = @import("../core/modes/modes.zig").mode_registry;
+const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const tool_projection_mod = @import("../core/tooling/tooling.zig").tool_projection;
-const model_tool_schema = @import("../core/tooling/tooling.zig").model_tool_schema;
+const tool_projection_mod = @import("../libfx/tools/tooling.zig").tool_projection;
+const model_tool_schema = @import("../libfx/tools/tooling.zig").model_tool_schema;
 const tool_admission = @import("../host/tools/tool_admission.zig");
-const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
-const tool_specs = @import("../core/tooling/tooling.zig").tool_specs;
-const tool_set_contract = @import("../core/tooling/tooling.zig").tool_set;
-const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
-const tool_presentation = @import("../core/tooling/tooling.zig").tool_presentation;
+const tool_dispatch = @import("../libfx/tools/tooling.zig").tool_dispatch;
+const tool_specs = @import("../libfx/tools/tooling.zig").tool_specs;
+const tool_set_contract = @import("../libfx/tools/tooling.zig").tool_set;
+const tool_mcp_runtime = @import("../libfx/tools/tooling.zig").tool_mcp_runtime;
+const tool_presentation = @import("../libfx/tools/tooling.zig").tool_presentation;
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
 const member_tools = @import("member_tools.zig");
-const tool_result_errors = @import("../core/tooling/tooling.zig").tool_result_errors;
+const tool_result_errors = @import("../libfx/tools/tooling.zig").tool_result_errors;
 const tool_runtime = @import("../host/tools/tool_runtime.zig");
-const command_output_content = @import("../core/tooling/tooling.zig").command_output_content;
+const command_output_content = @import("../libfx/tools/tooling.zig").command_output_content;
 const builtin_tools = @import("../builtins/tools.zig");
 const shell_projection = @import("../builtins/shell_projection.zig");
 const test_builtin_gateway = if (std_builtin.is_test)
@@ -1142,7 +1142,7 @@ fn callHostTool(
         if (parsed.value.object.get("contentType")) |kind| {
             if (kind == .string and std.mem.eql(u8, kind.string, "rich")) {
                 const failed = if (parsed.value.object.get("isError")) |value| value == .bool and value.bool else false;
-                return @import("../core/tooling/tooling.zig").tool_content.parseRichResult(alloc, content.string, @min(session.max_tool_result_bytes, max_result_bytes), failed);
+                return @import("../libfx/tools/tooling.zig").tool_content.parseRichResult(alloc, content.string, @min(session.max_tool_result_bytes, max_result_bytes), failed);
             }
         }
     }

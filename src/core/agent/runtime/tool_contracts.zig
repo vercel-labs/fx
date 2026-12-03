@@ -7,8 +7,8 @@ const diff = @import("../../output/diff.zig");
 const file_mutation = @import("../../../host/tools/file_mutation.zig");
 const session_permission_state = @import("../../../libfx/permissions/permissions.zig").session_permission_state;
 const command_replay_store = @import("../../session/command_replay_store.zig");
-const result_commit = @import("../../tooling/tooling.zig").result_commit;
-const tool_dispatch = @import("../../tooling/tooling.zig").tool_dispatch;
+const result_commit = @import("../../../libfx/tools/tooling.zig").result_commit;
+const tool_dispatch = @import("../../../libfx/tools/tooling.zig").tool_dispatch;
 
 pub const vision = @import("vision_contracts.zig");
 
@@ -109,7 +109,7 @@ pub const ToolExecutionResult = struct {
     web_fetch_completion: ?types.WebFetchCompletion = null,
     subagent_completion: ?types.SubagentStatus = null,
     inner_usage: ?types.ToolUsage = null,
-    selected_dynamic_tools: []const @import("../../tooling/tooling.zig").tool_mcp_runtime.SelectedTool = &.{},
+    selected_dynamic_tools: []const @import("../../../libfx/tools/tooling.zig").tool_mcp_runtime.SelectedTool = &.{},
     retired_dynamic_tool_names: []const []const u8 = &.{},
     tool_result_memory: ?types.ToolResultMemory = null,
     tool_result_memory_prepared: bool = false,
