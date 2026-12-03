@@ -4948,6 +4948,56 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "a right-aligned table cell cut at a run of spaces stays flush right after a resize",
+    async () => {
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(
+          "| Name | Value |\n" +
+            "|:-----|------:|\n" +
+            "| one | aaaa  bbbb cccc dddd |\n" +
+            "| two | short |\n\n" +
+            "TABLE_RIGHT_TAIL\n",
+        ),
+      ]);
+      gateways.push(gateway);
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: {
+          AI_GATEWAY_API_KEY: "fake-table-right-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 80,
+        height: 40,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Show the right-aligned table.");
+      await session.waitForText("TABLE_RIGHT_TAIL", TIMEOUT);
+
+      // At 18 columns the Value column holds 5 cells, and the cut of "aaaa
+      // bbbb ..." falls in its run of 2 spaces. The kept line ends at "aaaa",
+      // so it sits flush right like the cell's other lines.
+      await session.resizeWindow(18, 40);
+      await session.waitForPane(
+        (pane) => pane.split("\n").some((row) => row.startsWith("  │ one")) && pane.includes("dddd"),
+        TIMEOUT,
+      );
+      const rows = (await session.capturePaneGrid()).map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith("  │ one"));
+      expect(rows.slice(first, first + 4)).toEqual([
+        "  │ one  │  aaaa │",
+        "  │      │  bbbb │",
+        "  │      │  cccc │",
+        "  │      │  dddd │",
+      ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a custom theme flip recolors inline code and links in prose, table cells, and a hidden agent",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-custom-theme-flip-"));
