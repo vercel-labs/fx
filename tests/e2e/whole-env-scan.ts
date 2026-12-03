@@ -243,20 +243,20 @@ export function wholeEnvTmuxLines(source: string): number[] {
       const index = match.index!;
       const [blockStart, blockEnd] = enclosingBlock(index);
       if (!(blockStart < at && at <= blockEnd)) continue;
-      let cursor = index + match[0].length;
+      let afterName = index + match[0].length;
       let initMember = member;
       if (match[0].endsWith("{")) {
-        const pattern = cursor - 1;
+        const pattern = afterName - 1;
         const entry = items(pattern)
           .map(([a, b]) => code.slice(a, b).trim())
           .find((text) => text === name || new RegExp(`^[\\w$]+\\s*:\\s*${name}$`).test(text));
         if (entry === undefined) continue;
         initMember = entry.includes(":") ? entry.split(":")[0]!.trim() : name;
-        cursor = (closer.get(pattern) ?? pattern) + 1;
+        afterName = (closer.get(pattern) ?? pattern) + 1;
       }
       // The `=` of the initializer, past any type annotation.
       let equals = -1;
-      for (let i = cursor; i < code.length; i += 1) {
+      for (let i = afterName; i < code.length; i += 1) {
         if (closer.has(i)) {
           i = closer.get(i)!;
           continue;
