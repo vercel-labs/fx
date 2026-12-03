@@ -2906,13 +2906,16 @@ function turnView({ messageId, resumeRequest = null, start }) {
  * does, so that agents created without a durability share a store. `name` is
  * the factory's name in errors, and `label` the agent's.
  */
-// Resolves once the given work has ended, or once `ms` have passed, whichever comes first.
-async function waitForActive(active, ms) {
+// Resolves once the given work and the open views have ended, or once `ms` have passed, whichever comes first.
+// A view leaves `views` when its turn ends, here or in another process.
+async function waitForActive(active, views, ms) {
   let expired = false;
   let timer;
   const budget = new Promise((done) => { timer = setTimeout(() => { expired = true; done(); }, ms); });
   try {
-    while (active.size > 0 && !expired) await Promise.race([Promise.allSettled([...active]), budget]);
+    while ((active.size > 0 || views.size > 0) && !expired) {
+      await Promise.race([Promise.allSettled([...active, ...[...views].map((view) => view.result)]), budget]);
+    }
   } finally {
     clearTimeout(timer);
   }
@@ -3605,15 +3608,16 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         while (active.size > 0) await Promise.allSettled([...active]);
       },
       /**
-       * Lets go of the sessions. The turns this process runs get
-       * `defaultHandOffMs` to end or to be taken by another process; then they
-       * are cut off as handOff() cuts them, and a later open resumes them.
+       * Lets go of the sessions. The turns this process has open get
+       * `defaultHandOffMs` to end, here or in another process; then the ones
+       * still pending are cut off as handOff() cuts them, and a later open
+       * resumes them.
        */
       async close() {
         if (closed) return;
         closed = true;
         leaveGroup(agentsByName, agentName, registered, member);
-        await waitForActive(active, defaultHandOffMs);
+        await waitForActive(active, openViews, defaultHandOffMs);
         if (active.size > 0) await durableAgent.handOff({ within: 0 });
         while (active.size > 0) await Promise.allSettled([...active]);
         for (const view of [...openViews]) view.cutOff();
