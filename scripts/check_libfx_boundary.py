@@ -70,6 +70,12 @@ ENGINE_AREAS = (
     ("tool runner", ("src/core/tooling/",)),
     ("permissions", ("src/libfx/permissions/",)),
 )
+# The plan keeps these on the host: the prompt history's storage and host adapter (decision 52).
+HOST_KEPT = (
+    "src/core/session/prompt_history_store.zig",
+    "src/core/session/prompt_history_provider.zig",
+    "src/core/session/js_host_prompt_history.zig",
+)
 # Screen code in engine folders; the TUI split moves it, so it gets no lib.zig name.
 TUI_BOUND = (
     "src/core/agent/assistant_presentation.zig",
@@ -78,7 +84,16 @@ TUI_BOUND = (
     "src/core/agent/presentation/",
 )
 # Areas whose host imports all go through lib.zig.
-CLOSED_AREAS: tuple[str, ...] = ("compactor", "skills", "MCP core", "subagent", "tool runner", "permissions")
+CLOSED_AREAS: tuple[str, ...] = (
+    "compactor",
+    "skills",
+    "MCP core",
+    "subagent",
+    "tool runner",
+    "permissions",
+    "agent and worker",
+    "session",
+)
 HOST_BASELINE = "scripts/libfx-host-baseline.txt"
 
 # zig fmt may split the call over lines, with a comma after the path.
@@ -210,7 +225,7 @@ class HostReport:
 
 def engine_area(target: str) -> str | None:
     """The engine area `target` belongs to, or None for a file the host may import."""
-    if target.startswith(TUI_BOUND):
+    if target.startswith(HOST_KEPT) or target.startswith(TUI_BOUND):
         return None
     for name, prefixes in ENGINE_AREAS:
         if target.startswith(prefixes):

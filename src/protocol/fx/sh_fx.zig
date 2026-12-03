@@ -8,6 +8,7 @@
 //! that lists none receives only standard ACP messages.
 
 const std = @import("std");
+const writeJsonStr = @import("../jsonrpc.zig").writeJsonStr;
 
 pub const Extension = enum {
     /// Steers sent as `session/prompt` with `sh.fx/delivery`, and the
@@ -45,6 +46,13 @@ pub const Extension = enum {
     /// `sh.fx/sessionClients`: the client lists the clients that have the session open, and fx
     /// sends each listing client the list as `_sh.fx/session/clients_update`.
     session_clients,
+    /// `sh.fx/sessionState`: fx sends each change of a session's state as
+    /// `_sh.fx/session/state_update`, and gives the state in `session/status`
+    /// and in the rows of `session/list`.
+    session_state,
+    /// `sh.fx/listChanges`: after a change to the list of a folder's sessions is saved, fx
+    /// sends `_sh.fx/session/list_changed` to a client that listed that folder or every folder.
+    list_changes,
     /// `sh.fx/contextNotice` on an `agent_message_chunk` that carries a context notice's text, so a
     /// client that lists it can hide that text and keep the model's own text.
     context_notice,
@@ -65,6 +73,8 @@ pub const Extension = enum {
             .command_result => "sh.fx/commandResult",
             .keep_turn_on_disconnect => "sh.fx/keepTurnOnDisconnect",
             .session_clients => "sh.fx/sessionClients",
+            .session_state => "sh.fx/sessionState",
+            .list_changes => "sh.fx/listChanges",
             .context_notice => "sh.fx/contextNotice",
         };
     }
@@ -115,7 +125,75 @@ pub const method = struct {
     pub const session_model_call = "_sh.fx/session/model_call";
     pub const tools_call = "_sh.fx/tools/call";
     pub const session_clients_update = "_sh.fx/session/clients_update";
+    pub const session_state_update = "_sh.fx/session/state_update";
+    pub const session_list_changed = "_sh.fx/session/list_changed";
 };
+
+/// What a session is doing, as ACP v2's `StateUpdate` names it (`sh.fx/state`).
+pub const SessionState = enum {
+    running,
+    requires_action,
+    idle,
+
+    pub fn jsonString(self: SessionState) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// Why an idle state's turn ended: its stop reason, or the error that answered its prompt.
+pub const StopInfo = union(enum) {
+    /// The stop reason's name on the wire.
+    reason: []const u8,
+    /// A turn whose prompt was answered with this error, which ACP's unstable schema
+    /// reports as the `error` stop reason with the JSON-RPC error.
+    failure: struct { code: i64, message: []const u8 },
+};
+
+/// Writes the params of `_sh.fx/session/state_update`: `sessionId`, and `update`
+/// with `state` and, for an idle state that a turn's end makes, its stop. An idle
+/// state that no turn ended has no `stopReason`, which ACP reads as not reported.
+pub fn writeStateUpdateParams(w: *std.Io.Writer, session_id: []const u8, state: SessionState, stop: ?StopInfo) !void {
+    try w.writeAll("{\"sessionId\":");
+    try writeJsonStr(session_id, w);
+    try w.writeAll(",\"update\":{\"state\":");
+    try writeJsonStr(state.jsonString(), w);
+    if (stop) |value| switch (value) {
+        .reason => |reason| {
+            try w.writeAll(",\"stopReason\":");
+            try writeJsonStr(reason, w);
+        },
+        .failure => |failure| {
+            try w.print(",\"stopReason\":\"error\",\"error\":{{\"code\":{d},\"message\":", .{failure.code});
+            try writeJsonStr(failure.message, w);
+            try w.writeByte('}');
+        },
+    };
+    try w.writeAll("}}");
+}
+
+/// Writes the params of `_sh.fx/session/list_changed`: the folder whose list changed, as
+/// `cwd`, and no rows.
+pub fn writeListChangedParams(w: *std.Io.Writer, cwd: []const u8) !void {
+    try w.writeAll("{\"cwd\":");
+    try writeJsonStr(cwd, w);
+    try w.writeByte('}');
+}
+
+test "a state update carries the turn's stop only when the turn's end makes it idle" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeStateUpdateParams(&out.writer, "s1", .running, null);
+    try std.testing.expectEqualStrings("{\"sessionId\":\"s1\",\"update\":{\"state\":\"running\"}}", out.written());
+    out.clearRetainingCapacity();
+    try writeStateUpdateParams(&out.writer, "s1", .idle, .{ .reason = "end_turn" });
+    try std.testing.expectEqualStrings("{\"sessionId\":\"s1\",\"update\":{\"state\":\"idle\",\"stopReason\":\"end_turn\"}}", out.written());
+    out.clearRetainingCapacity();
+    try writeStateUpdateParams(&out.writer, "s1", .idle, .{ .failure = .{ .code = -32603, .message = "Session could not be saved" } });
+    try std.testing.expectEqualStrings(
+        "{\"sessionId\":\"s1\",\"update\":{\"state\":\"idle\",\"stopReason\":\"error\",\"error\":{\"code\":-32603,\"message\":\"Session could not be saved\"}}}",
+        out.written(),
+    );
+}
 
 test "clientList takes the extensions a client lists with an object" {
     const alloc = std.testing.allocator;

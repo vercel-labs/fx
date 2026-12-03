@@ -7,11 +7,11 @@
 //! the fx host move onto these names one area at a time.
 
 const std = @import("std");
-const worker_runtime = @import("../core/agent/worker_runtime.zig");
+pub const worker_runtime = @import("../core/agent/worker_runtime.zig");
 const agents = @import("../core/agents/agents.zig");
 const orchestrator = @import("../core/agent/runtime/orchestrator.zig");
 const turn_event = @import("../core/agent/runtime/turn_event.zig");
-const deps = @import("../core/agent/runtime/deps.zig");
+pub const agent_deps = @import("../core/agent/runtime/deps.zig");
 
 /// Runs a session's turns on its own worker thread.
 pub const Engine = worker_runtime.WorkerRuntime;
@@ -29,7 +29,7 @@ pub const Event = turn_event.TurnEvent;
 
 /// What a turn needs from its host: the model link, storage, permission
 /// answers and tool calls.
-pub const Socket = deps.AgentRuntimeDeps;
+pub const Socket = agent_deps.AgentRuntimeDeps;
 
 /// `expectSameSocket`, which tests two sockets alike.
 pub const socket = @import("socket.zig");
@@ -156,6 +156,38 @@ pub const permission_request = @import("permissions/permissions.zig").permission
 pub const permissions = @import("permissions/permissions.zig");
 pub const review_record = @import("permissions/permissions.zig").review_record;
 pub const session_permission_state = @import("permissions/permissions.zig").session_permission_state;
+pub const agent_execution_memory = @import("../core/agent/runtime/execution_memory.zig");
+pub const agent_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
+pub const agent_tool_admission = @import("../core/agent/runtime/tool_admission.zig");
+pub const agent_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+pub const assistant_stream = @import("../core/agent/runtime/assistant_stream.zig");
+pub const cache_warmer = @import("../core/agent/runtime/cache_warmer.zig");
+pub const effort_anchor = @import("../core/agent/runtime/effort_anchor.zig");
+pub const prompt_context = @import("../core/agent/runtime/prompt_context.zig");
+pub const question_answer = @import("../core/agent/question_answer.zig");
+pub const request_recovery = @import("../core/agent/runtime/request_recovery.zig");
+pub const runtime_context = @import("../core/agent/runtime/runtime_context.zig");
+pub const tool_preparation = @import("../core/agent/tool_preparation.zig");
+pub const user_hooks = @import("../core/agent/runtime/user_hooks.zig");
+/// Test helpers for turns; only test code uses it.
+pub const agent_test_support = @import("../core/agent/runtime/tests/support.zig");
+pub const command_replay_store = @import("../core/session/command_replay_store.zig");
+pub const js_host_session_store = @import("../core/session/js_host_session_store.zig");
+pub const result_store = @import("../core/session/result_store.zig");
+pub const session_catalog = @import("../core/session/session_catalog.zig");
+pub const session_catalog_cache = @import("../core/session/session_catalog_cache.zig");
+pub const session_child_store = @import("../core/session/session_child_store.zig");
+pub const session_display_metadata = @import("../core/session/session_display_metadata.zig");
+pub const session_json = @import("../core/session/session_json.zig");
+pub const session_layout = @import("../core/session/session_layout.zig");
+pub const session_log = @import("../core/session/session_log.zig");
+pub const session_persistence = @import("../core/session/session_persistence.zig");
+pub const session_store = @import("../core/session/session_store.zig");
+pub const session_summary_codec = @import("../core/session/session_summary_codec.zig");
+pub const session_title_generation = @import("../core/session/session_title_generation.zig");
+pub const submission_state = @import("../core/session/submission_state.zig");
+pub const v1_conversion = @import("../core/session/v1_conversion.zig");
+pub const web_fetch_artifacts = @import("../core/session/web_fetch_artifacts.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());

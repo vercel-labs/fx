@@ -209,8 +209,6 @@ pub fn handleNewLibfxSession(
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
         .client_system_prompt = client_system_prompt orelse &.{},
     });
     client_system_prompt = null;
@@ -266,8 +264,6 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     });
     durable_owned = false;
     revision_owned = false;
@@ -395,8 +391,6 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(4),
-        .cancel_flag = .init(false),
-        .pending_prompt_id = null,
     };
     active.client_writer = frame_writer.Writer.initCallback(&active, server.forwardToMain);
     defer active.session_rt.deinit(alloc);
@@ -613,9 +607,14 @@ fn writeNewSessionResponse(
 ) !void {
     setObserverHooks(session, observer_hooks);
     const session_id = session.session_id;
+    // Read before the catalog lock, which is below `subagent_authority_mutex` in the order.
+    const mode_id = server.liveSessionModeId(state.host, session);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     {
+        // Another client of the session may change its provider and model meanwhile.
+        session.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer session.settings_mutex.unlock(io_mod.getIo());
         server.lockCatalog(state.host);
         defer server.unlockCatalog(state.host);
         try server.refreshModelCatalogForOptionsLocked(state, session);
@@ -623,7 +622,7 @@ fn writeNewSessionResponse(
         try writeJsonStr(session_id, &out.writer);
         try out.writer.writeAll(",\"configOptions\":[");
         if (comptime !host_target.is_wasm) {
-            try writeProviderConfigOption(&out.writer, session.provider, state.configured_providers.definitions);
+            try writeProviderConfigOption(&out.writer, session.provider, state.configuredProviders().definitions);
             try out.writer.writeAll(",");
         }
         try writeModelConfigOption(
@@ -635,7 +634,7 @@ fn writeNewSessionResponse(
         try writeModeConfigOption(
             &out.writer,
             state.host.cfg.mode_registry,
-            session.mode,
+            mode_id,
             state.extensions.contains(.permission_mode),
         );
         if (effortConfigState(state, session)) |config| {
@@ -652,7 +651,7 @@ fn writeNewSessionResponse(
         }
     }
     try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
-    try writeJsonStr(session.mode, &out.writer);
+    try writeJsonStr(mode_id, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.host.cfg.mode_registry);
     try out.writer.writeByte('}');
@@ -661,6 +660,12 @@ fn writeNewSessionResponse(
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
     // The opener's list of clients follows its answer.
     server.releaseOpenerListHold(state, session);
+    {
+        // A new session is idle, and its state follows the answer that gives the client its id.
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        try server.writeStateToOpenerLocked(session, &state.writer, state.extensions, alloc);
+    }
 
     try sendAvailableCommands(state, alloc, session_id, "[]");
 }
@@ -742,8 +747,6 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     });
     loaded_owned = false;
     sid_owned = false;
@@ -918,6 +921,8 @@ fn joinSession(
         try sendSessionInfoUpdate(joiner, session, alloc, false);
         try server.replayRunningCopy(joiner, alloc, session);
     }
+    // The current state, after the replay and before an open permission request and the answer.
+    try server.writeStateToOpenerLocked(session, joiner.writer, joiner.extensions, alloc);
     try server.offerOpenPermissionQuestion(session, joiner, alloc);
     errdefer server.dropOpenPermissionCopies(session, joiner.connection_id);
     if (!server.listMemberLocked(session, joiner)) {
@@ -1511,6 +1516,12 @@ fn writeLoadSessionResponse(
     defer alloc.free(answer);
     // A session this request opens lists its opener before the answer.
     server.releaseOpenerListHold(state, session);
+    {
+        // The current state comes after the replay and before the answer, so the client never holds an old one.
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        try server.writeStateToOpenerLocked(session, &state.writer, state.extensions, alloc);
+    }
     try state.writer.writeResponse(alloc, msg.id, answer);
 }
 
@@ -1523,6 +1534,8 @@ fn buildSessionAnswer(
     session: *server.ActiveSessionState,
     folder: ?[]const u8,
 ) ![]u8 {
+    // Read before `settings_mutex` and the catalog lock, so the mode's lock is not taken under the catalog's.
+    const mode_id = server.liveSessionModeId(state.host, session);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     {
@@ -1535,7 +1548,7 @@ fn buildSessionAnswer(
         try server.refreshModelCatalogForOptionsLocked(state, session);
         try out.writer.writeAll("{\"configOptions\":[");
         if (comptime !host_target.is_wasm) {
-            try writeProviderConfigOption(&out.writer, session.provider, state.configured_providers.definitions);
+            try writeProviderConfigOption(&out.writer, session.provider, state.configuredProviders().definitions);
             try out.writer.writeAll(",");
         }
         try writeModelConfigOption(
@@ -1547,7 +1560,7 @@ fn buildSessionAnswer(
         try writeModeConfigOption(
             &out.writer,
             state.host.cfg.mode_registry,
-            session.mode,
+            mode_id,
             state.extensions.contains(.permission_mode),
         );
         if (effortConfigState(state, session)) |config| {
@@ -1564,7 +1577,7 @@ fn buildSessionAnswer(
         }
     }
     try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
-    try writeJsonStr(session.mode, &out.writer);
+    try writeJsonStr(mode_id, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.host.cfg.mode_registry);
     try out.writer.writeByte('}');
@@ -1697,8 +1710,6 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !*
         .permission_rules = state.permission_rules,
         .session_rt = activation.session_rt,
         .mcp_host = activation.mcp_host,
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, activation.workspace);
     if (activation.credential) |credential| server.adoptSessionCredential(state.alloc, session, credential);
     server.enableSubagentHost(session);
@@ -1818,7 +1829,40 @@ pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *js
         });
     // No store lists as no sessions.
     const v2_store = server.sessionsStore(state.host) orelse return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
+    // Watched before the read, so a change saved after the read is hinted.
+    if (state.extensions.contains(.list_changes)) {
+        const folder = if (params.cwd) |cwd| session_store_paths.normalizeWorkspaceRoot(cwd) else null;
+        try state.host.list_watchers.watch(state.host.alloc, state.connection_id, &state.writer, folder);
+    }
     return listV2Sessions(state, alloc, msg, v2_store, params);
+}
+
+/// `session/status`, in ACP's unstable schema: `open` when this process holds the session in memory,
+/// for any connection, and `saved` when only the store holds it, with the state for a client that
+/// lists `sh.fx/sessionState`. It changes nothing and doesn't attach this connection to the session.
+/// A session fx doesn't know gets `-32002` with its id (`tests/tla/acp/AcpSessionState.tla` StatusTruthful).
+pub fn handleSessionStatus(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, msg.params_raw orelse "null", .{}) catch
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    defer parsed.deinit();
+    const session_id = sessionId: {
+        if (parsed.value != .object) break :sessionId null;
+        const value = parsed.value.object.get("sessionId") orelse break :sessionId null;
+        break :sessionId if (value == .string) value.string else null;
+    } orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
+    if (server.openSessionState(state, session_id)) |session_state| {
+        if (!state.extensions.contains(.session_state)) return state.writer.writeResponse(alloc, msg.id, "{\"status\":\"open\"}");
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"status\":\"open\",\"_meta\":{\"sh.fx/state\":");
+        try writeJsonStr(session_state.jsonString(), &out.writer);
+        try out.writer.writeAll("}}");
+        return state.writer.writeResponse(alloc, msg.id, out.written());
+    }
+    if (server.sessionsStore(state.host)) |store| {
+        if (store.holds(alloc, session_id)) return state.writer.writeResponse(alloc, msg.id, "{\"status\":\"saved\"}");
+    }
+    return state.writer.writeError(alloc, msg.id, jsonrpc.sessionNotFound("Session not found", session_id));
 }
 
 /// Every v1 root of one listing, read once for all its pages. A connection keeps at most one.
@@ -1954,6 +1998,12 @@ fn writeSessionPage(
             try out.writer.writeAll(",\"updatedAt\":");
             try writeJsonStr(iso, &out.writer);
         }
+        // A session this process holds gives its state; one that is only saved gives none.
+        if (state.extensions.contains(.session_state)) if (server.openSessionState(state, summary.id)) |session_state| {
+            try out.writer.writeAll(",\"_meta\":{\"sh.fx/state\":");
+            try writeJsonStr(session_state.jsonString(), &out.writer);
+            try out.writer.writeAll("}");
+        };
         try out.writer.writeAll("}");
     }
     try out.writer.writeAll("]");
@@ -2508,10 +2558,11 @@ fn sessionUsageUpdate(
     active: *server.ActiveSessionState,
     model: []const u8,
     provider: model_provider.ProviderId,
+    providers: provider_set.Set,
 ) !?[]u8 {
     const used = active.context_used.load(.acquire);
     if (used == 0) return null;
-    const provider_bundle = owner.host.cfg.provider_set.select(provider);
+    const provider_bundle = providers.select(provider);
     const capabilities = capabilities: {
         server.lockCatalog(owner.host);
         defer server.unlockCatalog(owner.host);
@@ -2526,18 +2577,19 @@ fn sessionUsageUpdate(
 }
 
 /// The turn's usage update, to every audience member. The turn passes its own
-/// model and provider (TurnSettings), so a session/set_config_option during the
-/// turn doesn't change which context window the update reports. The owner's
-/// catalog builds the bytes, and every member gets the same ones.
+/// model, provider and providers (TurnSettings), so a session/set_config_option
+/// during the turn doesn't change which context window the update reports. The
+/// owner's catalog builds the bytes, and every member gets the same ones.
 pub fn sendTurnSessionUsageUpdate(
     active: *server.ActiveSessionState,
     model: []const u8,
     provider: model_provider.ProviderId,
+    providers: provider_set.Set,
     alloc: Allocator,
 ) !void {
     const main_record = server.holdMain(active);
     defer main_record.drop();
-    const json = (try sessionUsageUpdate(alloc, main_record, active, model, provider)) orelse return;
+    const json = (try sessionUsageUpdate(alloc, main_record, active, model, provider, providers)) orelse return;
     defer alloc.free(json);
     try sendToAudience(active, alloc, json);
 }
@@ -2559,9 +2611,9 @@ pub const EffortConfigState = struct {
 /// Reasoning-effort selector state for a session, or null when its model
 /// advertises no effort options (matching the TUI, which hides
 /// the effort picker for those models).
-/// Call with `catalog_mutex` held.
+/// Call with the session's `settings_mutex` and `catalog_mutex` held.
 pub fn effortConfigState(state: *server.ServerState, active: *const server.ActiveSessionState) ?EffortConfigState {
-    const bundle = state.host.cfg.provider_set.select(active.provider);
+    const bundle = active.providerSet(state.host).select(active.provider);
     const capabilities = state.host.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
@@ -2572,9 +2624,9 @@ pub fn effortConfigState(state: *server.ServerState, active: *const server.Activ
 
 /// Active-session Fast selector state. Like the CLI's speed picker, the option
 /// is exposed only when the active model offers a Fast lane.
-/// Call with `catalog_mutex` held.
+/// Call with the session's `settings_mutex` and `catalog_mutex` held.
 pub fn fastConfigState(state: *server.ServerState, active: *const server.ActiveSessionState) ?bool {
-    const bundle = state.host.cfg.provider_set.select(active.provider);
+    const bundle = active.providerSet(state.host).select(active.provider);
     const capabilities = state.host.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
@@ -2585,9 +2637,9 @@ pub fn fastConfigState(state: *server.ServerState, active: *const server.ActiveS
 
 /// Active-session ultrafast selector state. The option is exposed only where
 /// `model_capabilities.ultrafastSupported` allows Ultrafast.
-/// Call with `catalog_mutex` held.
+/// Call with the session's `settings_mutex` and `catalog_mutex` held.
 pub fn ultrafastConfigState(state: *server.ServerState, active: *const server.ActiveSessionState) ?bool {
-    const bundle = state.host.cfg.provider_set.select(active.provider);
+    const bundle = active.providerSet(state.host).select(active.provider);
     const capabilities = state.host.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
@@ -4566,8 +4618,6 @@ fn openJoinSession(owner: *server.ServerState) !*server.ActiveSessionState {
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 100 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, null);
 }
 
@@ -5702,7 +5752,7 @@ test "a session's info, usage and config options reach each kind of client with 
         const session = server.firstSession(&state).?;
         session.context_used.store(4096, .release);
         try sendTurnSessionInfoUpdate(session, alloc, true);
-        try sendTurnSessionUsageUpdate(session, session.model, session.provider, alloc);
+        try sendTurnSessionUsageUpdate(session, session.model, session.provider, session.providerSet(state.host), alloc);
         try capture.sync(io_mod.getIo());
 
         var read_back = try tmp.dir.openFile(io_mod.getIo(), "acp-new.jsonl", .{});
@@ -5788,8 +5838,6 @@ test "eb03: a failed ACP restore notice leaves the accepted input pending for th
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer {
         reopened_session.session_rt.deinit(alloc);
@@ -5916,8 +5964,6 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     defer {
         reopened_session.session_rt.deinit(alloc);
@@ -6006,8 +6052,6 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     var reopened_open = true;
     defer if (reopened_open) {

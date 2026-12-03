@@ -48,7 +48,7 @@ function stage(name: string, ok: boolean, summary: string) {
 // `Filter` for filtered ones (R11), and none may keep a matcher it replaced.
 const CALLERS = [
   { file: "src/core/app/model_cache_runtime.zig", uses: ["fuzzy_match.Ranking("], gone: ["fn matchModelQuery(", "fn containsAlphanumericRun(", "fn containsWordStartSubsequence(", "ranked_model_matches"] },
-  { file: "src/core/session/session_commands.zig", uses: ["fuzzy_match.Ranking("], gone: ["fuzzyModelScore(id, query)"] },
+  { file: "src/core/app/session_commands.zig", uses: ["fuzzy_match.Ranking("], gone: ["fuzzyModelScore(id, query)"] },
   { file: "src/core/slash_commands/command_specs.zig", uses: ["fuzzy_match.Ranking(", "fuzzy_match.Filter("], gone: ["fn completionCommandMatchRank(", "fn bestCompletionCommandMatch(", "fn containsIgnoreCase(", "fn helpCatalogSpecMatches(", "fn runtimeArgMatches("] },
   { file: "src/libfx/skills/skill_runtime.zig", uses: ["fuzzy_match.Ranking("], gone: ["fn skillMatchRank(", "fn asciiContainsIgnoreCase("] },
   { file: "src/core/session/session_catalog.zig", uses: ["fuzzy_match.Filter("], gone: ["containsIgnoreCase(displayTitle(summary)", "fn pickerLists(", "fn sessionMatchesQuery("] },
