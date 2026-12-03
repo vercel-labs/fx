@@ -1866,8 +1866,9 @@ fn afterEscape(text: []const u8, at: usize) bool {
 }
 
 /// The value of a secret that starts at `at` in `text`: `text[start..end]`,
-/// its quote, if it is a quoted assignment value, and whether it is an
-/// assignment's value at all.
+/// the quote that ends it, if it is an assignment value that a quote ends
+/// (`AssignmentValueSpan.quote`), and whether it is an assignment's value at
+/// all.
 const SecretValue = struct {
     start: usize,
     end: usize,
@@ -1879,12 +1880,13 @@ const SecretValue = struct {
 /// ends at `line_end` (`realLineEnd`). It is found as `maskSecrets` finds
 /// it, except that right after a JSON escape, such as the `n` of an escaped
 /// break, the text is read from `at`, as a line's start. Its value ends as
-/// in shell text: an unquoted one at whitespace or the line's end, a quoted
-/// one at its closing quote, over line breaks, and a URL's credentials at
-/// their `@`. So the line is read to its end, and past it only for a quoted
-/// value that reaches it or opens at it, or a URL that starts at `at`; a
-/// quoted value then ends at the next quote of its kind and a URL at the
-/// next `/`, so each byte is read about twice.
+/// in shell text: an unquoted one at whitespace or the line's end, one that
+/// a quote ends at that quote, over line breaks, and a URL's credentials at
+/// their `@`. A quote ends a value in quotes and the value of a `"KEY=value"`
+/// assignment, which runs to the next `"`. So the line is read to its end,
+/// and past it only for such a value that reaches it or opens at it, or a
+/// URL that starts at `at`; that value then ends at the next quote of its
+/// kind and a URL at the next `/`, so each byte is read about twice.
 fn secretValueAt(text: []const u8, at: usize, line_end: usize) ?SecretValue {
     // No secret starts at a line break.
     if (at >= line_end) return null;
@@ -1892,13 +1894,15 @@ fn secretValueAt(text: []const u8, at: usize, line_end: usize) ?SecretValue {
     const in_line = findSecretSpan(text[view_start..line_end], at - view_start);
     var span = in_line;
     const read_on = if (in_line) |found|
-        view_start + found.prefix_end + found.value_len == line_end and isQuotedValue(text, view_start, found)
+        view_start + found.prefix_end + found.value_len == line_end and found.quote != null
     else
         (line_end > at and (text[line_end - 1] == '\'' or text[line_end - 1] == '"')) or
-            std.mem.startsWith(u8, text[at..], "https://");
+            std.mem.startsWith(u8, text[at..], "https://") or
+            // A `"KEY=` that ends its line: its value starts on the next.
+            (at > view_start and text[at - 1] == '"' and text[line_end - 1] == '=');
     if (read_on) {
         if (findSecretSpan(text[view_start..], at - view_start)) |whole| {
-            if (isQuotedValue(text, view_start, whole) or std.mem.eql(u8, whole.kind, "url_credentials")) span = whole;
+            if (whole.quote != null or std.mem.eql(u8, whole.kind, "url_credentials")) span = whole;
         }
     }
     const found = span orelse return null;
@@ -1906,7 +1910,7 @@ fn secretValueAt(text: []const u8, at: usize, line_end: usize) ?SecretValue {
     return .{
         .start = start,
         .end = start + found.value_len,
-        .quote = if (isQuotedValue(text, view_start, found)) text[start - 1] else null,
+        .quote = found.quote,
         .assignment = std.mem.eql(u8, found.kind, "assignment"),
     };
 }
@@ -2013,13 +2017,6 @@ fn lineStartSecretValue(line_ends: *RealLineEnds, at: usize) ?MaskedValue {
     const value = secretValueAt(line_ends.text, at, line_ends.of(at)) orelse return null;
     const extent = maskedExtent(line_ends, value.start, value.end, value.quote);
     return .{ .start = value.start, .end = extent.end, .closing_quote = extent.closing_quote };
-}
-
-/// Whether `span`, found from `at` in `text`, is a quoted assignment value.
-fn isQuotedValue(text: []const u8, at: usize, span: SecretSpan) bool {
-    const value_start = at + span.prefix_end;
-    if (!std.mem.eql(u8, span.kind, "assignment") or value_start == 0) return false;
-    return text[value_start - 1] == '\'' or text[value_start - 1] == '"';
 }
 
 /// Where the tool payload line that holds `at` in `text` ends: at the next
@@ -2201,6 +2198,21 @@ test "a secret after an escaped backslash in a masked value is masked with it" {
         .{ "{\"command\":\"echo ok\\nAPI_KEY='a\\\\https://user:pass',LEAK_BSLASH_URL@example.com\"}", "LEAK_BSLASH_URL" },
         .{ "{\"output_delta\":\"echo ok\\nAPI_KEY='a\\\\TOKEN=' LEAK_RES_BS'\\n\"}", "LEAK_RES_BS" },
         .{ "echo ok\nAPI_KEY='a\\TOKEN=' LEAK_RAW_BS'", "LEAK_RAW_BS" },
+    }) |case| try expectMaskedForTest(try maskPayloadForTest(arena, case[0]), &.{case[1]}, "echo ok");
+}
+
+test "an assignment after a double quote is masked to its closing quote across a break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=a\\n' LEAK_OUTER_DQ1\\\"\"}", "LEAK_OUTER_DQ1" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=\\n' LEAK_OUTER_DQ2\\\"\"}", "LEAK_OUTER_DQ2" },
+        .{ "{\"command\":\"echo ok\\nTOKEN='API_KEY=x,\\\"SECRET=a\\n' LEAK_COVER_DQ\\\"\"}", "LEAK_COVER_DQ" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='UNCLOSED\\nsandbox -e \\\"TOKEN=part1\\n' LEAK_SANDBOX_DQ\\\"\"}", "LEAK_SANDBOX_DQ" },
+        .{ "{\"output_delta\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=a\\n' LEAK_RES_ODQ\\\"\\n\"}", "LEAK_RES_ODQ" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=a\\r\\n' LEAK_CRLF_ODQ\\\"\"}", "LEAK_CRLF_ODQ" },
+        .{ "{\"command\":\"echo ok\\n\\\"TOKEN=a\\nLEAK_CONTROL_DQ\\\"\"}", "LEAK_CONTROL_DQ" },
     }) |case| try expectMaskedForTest(try maskPayloadForTest(arena, case[0]), &.{case[1]}, "echo ok");
 }
 
@@ -2529,6 +2541,9 @@ const SecretSpan = struct {
     prefix_end: usize,
     value_len: usize,
     kind: []const u8,
+    /// The quote that ends an assignment's value, as `assignmentValueSpan`
+    /// reads it, or null for an unquoted value and every other kind.
+    quote: ?u8 = null,
 };
 
 const TerminalSafeToken = struct {
@@ -2647,7 +2662,7 @@ fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
         {
             const value_start = start + prefix.len;
             if (secretAssignmentValueSpan(text, start, value_start)) |value| {
-                return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment" };
+                return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote };
             }
         }
     }
@@ -2739,7 +2754,7 @@ fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
 
     const value_start = eq + 1;
     if (secretAssignmentValueSpan(text, start, value_start)) |value| {
-        return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment" };
+        return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote };
     }
     return null;
 }
@@ -2747,6 +2762,9 @@ fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
 const AssignmentValueSpan = struct {
     prefix_end: usize,
     value_len: usize,
+    /// The quote that ends the value: its own opening quote, or the `"` of
+    /// a `"KEY=value"` assignment; null when whitespace ends it.
+    quote: ?u8 = null,
 };
 
 fn secretAssignmentValueSpan(
@@ -2822,7 +2840,7 @@ fn assignmentValueSpan(
         var end = content_start;
         while (end < text.len and text[end] != '\n' and text[end] != '\r' and text[end] != quote) : (end += 1) {}
         const value_len = end - content_start;
-        if (value_len >= 1) return .{ .prefix_end = content_start, .value_len = value_len };
+        if (value_len >= 1) return .{ .prefix_end = content_start, .value_len = value_len, .quote = quote };
         return null;
     }
 
@@ -2832,7 +2850,7 @@ fn assignmentValueSpan(
             text[end] != '"') : (end += 1)
         {}
         const value_len = end - value_start;
-        if (value_len >= 1) return .{ .prefix_end = value_start, .value_len = value_len };
+        if (value_len >= 1) return .{ .prefix_end = value_start, .value_len = value_len, .quote = '"' };
         return null;
     }
 
