@@ -9334,8 +9334,11 @@ const ShortTextScan = struct {
                             // reads it. An array's `(`, as in `a=(1 # one`,
                             // and a function's empty `( )` open a part whose
                             // words keep the comment rule, as a subshell's do.
+                            // A `(` that starts a word opens a subshell: a
+                            // `\` at the end of a comment joins no lines, so
+                            // the words before it end at the comment's newline.
                             const before = wordsEndBefore(command, self.index - 1);
-                            const pattern = !opensArrayAt(command, before) and qualifiesWordAt(command, before, self.index);
+                            const pattern = !word_start and !opensArrayAt(command, before) and qualifiesWordAt(command, before, self.index);
                             try parts.append(self.scratch, if (pattern) .pattern else .subshell);
                         },
                         '"' => try parts.append(self.scratch, .double),
@@ -9493,11 +9496,14 @@ const ShortTextScan = struct {
 
     /// Whether a `(` follows a word with no space, as a zsh glob qualifier or
     /// a ksh pattern does, and is no function's empty `()`, which may hold
-    /// blanks and line continuations, as in `f( )`. The words before the `(`
-    /// end at `before`, and `after` is the byte after it.
+    /// blanks and line continuations, as in `f( )`. After a ksh pattern's
+    /// `@`, `?`, `*`, `+`, or `!`, bash with extglob reads `( )` and `()` as
+    /// a pattern too. The words before the `(` end at `before`, and `after`
+    /// is the byte after it.
     fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
         if (before == 0) return false;
         if (std.mem.findScalar(u8, command_lex.word_delimiters, command[before - 1]) != null) return false;
+        if (std.mem.findScalar(u8, command_lex.ksh_pattern_operators, command[before - 1]) != null) return true;
         var next = after;
         while (true) {
             var at = command_lex.skipLineContinuations(command, next);
@@ -17366,6 +17372,37 @@ test "an array's or a function's ( opens no pattern, so its words keep the comme
         // starts a comment, in arithmetic's `$( )` and outside it.
         "echo $(( $(f( )# don't\n{ echo 2; }; f) ))\nls -la",
         "echo $(f( )# don't\n{ echo 2; }; f)\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a comment's last \\ joins no line, and a ksh pattern of blanks or of nothing is a pattern" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        // bash and zsh read a `\` at the end of a comment as part of it, so
+        // the `(` on the next line in arithmetic's `$( )` starts a subshell,
+        // also after a line continuation, and its `# don't` is a comment.
+        "echo $(( $( # x\\\n(echo 1 # don't\n) ) ))\nls -la",
+        "echo $(( $( # x\\\n\\\n(echo 1 # don't\n) ) ))\nls -la",
+        // bash with extglob reads `@( )`, `*( )`, `+( )`, `!( )`, `?( )`,
+        // `@(<tab>)`, and `@()` as patterns, never as a function's `()`, so
+        // the `#` after each `)` is part of the word, also in `${x#...}` and
+        // in arithmetic's `$( )`.
+        "shopt -s extglob\necho @( )#2; ls -la",
+        "shopt -s extglob\necho *( )#2; ls -la",
+        "shopt -s extglob\necho +( )#2; ls -la",
+        "shopt -s extglob\necho !( )#2; ls -la",
+        "shopt -s extglob\necho ?( )#2; ls -la",
+        "shopt -s extglob\necho @(\t)#2; ls -la",
+        "shopt -s extglob\necho @()#2; ls -la",
+        "shopt -s extglob\necho ${x#@( )#2}; ls -la",
+        "shopt -s extglob\necho $(( $(printf %s @( )#2 | wc -c) ))\nls -la",
     }) |command| {
         std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
             std.debug.print("command: {s}\n", .{command});

@@ -409,6 +409,11 @@ fn isOneOf(operators: []const []const u8, value: []const u8) bool {
     return false;
 }
 
+/// The bytes that open a ksh pattern with the `(` right after them, as in
+/// `@(a|b)`, `*( )`, or `!()`: bash with extglob reads such a `(` as a
+/// pattern's even when only blanks or nothing come before its `)`.
+pub const ksh_pattern_operators = "@?*+!";
+
 /// The bytes after which a new word starts, so a `#` there starts a
 /// comment: the shell's blanks and newline, and the bytes of its operators
 /// and redirections.
