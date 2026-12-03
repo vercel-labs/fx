@@ -72,12 +72,6 @@ ENGINE_AREAS = (
     ("tool runner", ("src/libfx/tools/",)),
     ("permissions", ("src/libfx/permissions/",)),
 )
-# The plan keeps these on the host: the prompt history's storage and host adapter (decision 52).
-HOST_KEPT = (
-    "src/host/session/prompt_history_store.zig",
-    "src/host/session/prompt_history_provider.zig",
-    "src/host/session/js_host_prompt_history.zig",
-)
 # Areas whose host imports all go through lib.zig.
 CLOSED_AREAS: tuple[str, ...] = (
     "compactor",
@@ -220,8 +214,6 @@ class HostReport:
 
 def engine_area(target: str) -> str | None:
     """The engine area `target` belongs to, or None for a file the host may import."""
-    if target.startswith(HOST_KEPT):
-        return None
     for name, prefixes in ENGINE_AREAS:
         if target.startswith(prefixes):
             return name
