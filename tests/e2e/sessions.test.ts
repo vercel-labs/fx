@@ -2620,6 +2620,64 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
   }
 }, TIMEOUT * 4);
 
+const forkShrinkTest = "after the terminal shrinks, Up moves the /fork highlight within the prompts it draws";
+test.skipIf(!tmuxAvailable())(forkShrinkTest, async () => {
+  const fixture = createFixture("fx-v2-app-fork-shrink-");
+  const prompts = Array.from({ length: 7 }, (_, index) => `Fork shrink prompt ${index + 1}`);
+  const gateway = replyToLatest(prompts.map((prompt, index) => [prompt, `SHRINK_${index + 1}`] as [string, string]));
+  // The prompt rows the menu draws, by number, each with whether it is the
+  // highlighted one, which draws bold.
+  const forkRows = (escapes: string) => {
+    const lines = escapes.split("\n");
+    const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+    const menu = inlineMenu(plain);
+    const top = plain.indexOf(menu.rows[0]!);
+    return menu.rows.flatMap((row, offset) => {
+      const match = /^ {2}(\d+) {2}\S/.exec(row);
+      return match ? [{ number: Number(match[1]), selected: lines[top + offset]!.includes("\x1b[1m") }] : [];
+    });
+  };
+  const waitForRows = async (session: TmuxSession, check: (rows: Array<{ number: number; selected: boolean }>) => boolean) => {
+    const deadline = Date.now() + TIMEOUT;
+    for (;;) {
+      const rows = forkRows(await session.capturePaneEscapes());
+      if (check(rows)) return rows;
+      if (Date.now() > deadline) throw new Error(`/fork never drew the rows wanted: ${JSON.stringify(rows)}`);
+      await Bun.sleep(25);
+    }
+  };
+  try {
+    const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "auto" });
+    await app.session.resizeWindow(80, 40);
+    for (const [index, prompt] of prompts.entries()) {
+      await app.session.sendText(prompt);
+      await app.session.waitForPane((pane) => pane.includes(`SHRINK_${index + 1}`) && turnSettled(pane), TIMEOUT);
+    }
+    await app.session.waitForStableComposer();
+
+    // /fork opens on the newest prompt, with every prompt on screen.
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await waitForRows(app.session, (rows) => rows.length === 7 && rows.at(-1)!.selected);
+
+    // A short terminal draws only the last prompts.
+    await app.session.resizeWindow(80, 16);
+    const short = await waitForRows(app.session, (rows) => rows.length >= 2 && rows.length < 7 && rows.at(-1)?.number === 7 && rows.at(-1)!.selected);
+
+    // Up highlights prompt 6 among the same prompts: the list does not scroll.
+    await app.session.sendKeys("Up");
+    const after = await waitForRows(app.session, (rows) => rows.find((row) => row.selected)?.number === 6);
+    expect(after.map((row) => row.number)).toEqual(short.map((row) => row.number));
+
+    await app.session.sendKeys("Escape");
+    await app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
+    await quitApp(app);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
 
 const forkTest = "/fork starts a session before a chosen prompt and leaves the source as it was";
 test.skipIf(!tmuxAvailable())(forkTest, async () => {

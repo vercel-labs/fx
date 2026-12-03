@@ -11645,30 +11645,6 @@ test "app_input_runtime an effort menu move after the terminal shrinks starts fr
     try std.testing.expectEqual(drawn, menu.window_start);
 }
 
-test "app_input_runtime a fork menu move after the terminal shrinks starts from the prompts it draws" {
-    const alloc = std.testing.allocator;
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 8);
-    for (points, 0..) |*point, index| point.* = .{ .turn = index + 1, .prompt = try alloc.print("prompt {d}", .{index + 1}) };
-    const menu = &app.agent().session_persistence.fork_menu;
-    menu.* = .{ .points = points, .selected = 6 };
-    const Completion = input_completion_runtime.CompletionRuntime(RoutingFakeApp);
-
-    // A tall terminal left the seventh prompt highlighted with the window
-    // at the first; 18 rows draw only the last few. A move of 0 stores them.
-    app.shell.layout.rows = 18;
-    try std.testing.expect(try Completion.routeVisiblePickerMove(&app, app.agent(), 0));
-    const drawn = menu.window_start;
-    try std.testing.expect(drawn > 0);
-
-    // Up stays inside the drawn prompts.
-    menu.window_start = 0;
-    try std.testing.expect(try Completion.routeVisiblePickerMove(&app, app.agent(), -1));
-    try std.testing.expectEqual(@as(usize, 5), menu.selected);
-    try std.testing.expectEqual(drawn, menu.window_start);
-}
-
 test "app_input_runtime shift+tab leaves the permission mode alone while the effort menu is open" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

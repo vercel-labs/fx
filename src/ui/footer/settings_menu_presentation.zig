@@ -478,11 +478,11 @@ test "settings model choices on a short terminal draw the highlighted model" {
         .{ .id = @constCast("provider/m6"), .provider = "provider", .capabilities = .{} },
         .{ .id = @constCast("provider/m7"), .provider = "provider", .capabilities = .{} },
     };
-    // A tall terminal left the fifth model highlighted with the list at its
-    // first; this one has room for fewer model rows than that.
+    // Model open, as a tall terminal left it: the fifth model highlighted
+    // with the list at its first. This one has room for fewer model rows.
     const projection: render_input.SettingsMenuProjection = .{
         .active = true,
-        .selected_index = 4,
+        .selected_index = 6,
         .snapshot = test_snapshot,
         .models = .{ .active = true, .load_state = .ready, .items = &models, .selected_index = 4 },
     };
