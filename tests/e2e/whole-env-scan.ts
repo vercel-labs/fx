@@ -2,8 +2,10 @@
 // fxChildEnv(...) builds, for the check in tests/e2e/ci-shards.test.ts. It
 // reads the source as text: it follows the env through variables, spreads,
 // Object.assign, loops that copy Object.entries(...) into a variable, and the
-// values and objects that functions of the same file return. It does not
-// follow function parameters or imports.
+// values and objects that functions of the same file return. It knows
+// fxChildEnv by each name a file imports, destructures, or assigns it as, and
+// through a namespace import. It does not follow function parameters, or
+// functions that another file defines.
 
 const KEYWORDS = new Set([
   "as", "async", "await", "delete", "false", "function", "in", "instanceof", "new", "null",
@@ -107,10 +109,36 @@ function codeOnly(source: string): string {
   return out.join("");
 }
 
+// A pattern for a call of fxChildEnv in `code`: by its own name, also as a
+// namespace member such as `helpers.fxChildEnv(`, or by a name the file
+// imports (`fxChildEnv as name`), destructures (`{ fxChildEnv: name }`), or
+// assigns (`const name = fxChildEnv;`) it as.
+function fxChildEnvCall(code: string): RegExp {
+  const aliases = new Set<string>();
+  const collect = (list: string, entry: RegExp) => {
+    for (const item of list.split(",")) {
+      const match = entry.exec(item.trim());
+      if (match) aliases.add(match[1]!);
+    }
+  };
+  for (const match of code.matchAll(/\bimport\s+(?:type\s+)?\{([^}]*)\}/g)) {
+    collect(match[1]!, /^fxChildEnv\s+as\s+([A-Za-z_$][\w$]*)$/);
+  }
+  for (const match of code.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=/g)) {
+    collect(match[1]!, /^fxChildEnv\s*:\s*([A-Za-z_$][\w$]*)$/);
+  }
+  for (const match of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?fxChildEnv\s*[;\n]/g)) {
+    aliases.add(match[1]!);
+  }
+  const byAlias = [...aliases].map((name) => `|(?<![\\w$.])${name.replaceAll("$", "\\$")}\\s*\\(`).join("");
+  return new RegExp(`\\bfxChildEnv\\s*\\(${byAlias}`);
+}
+
 // The 1-based lines of the TmuxSession.create calls in `source` whose env
 // holds the whole environment that fxChildEnv(...) builds.
 export function wholeEnvTmuxLines(source: string): number[] {
   const code = codeOnly(source);
+  const callsFxChildEnv = fxChildEnvCall(code);
   const closer = new Map<number, number>();
   const blocks: Array<[number, number]> = [];
   const open: number[] = [];
@@ -188,7 +216,7 @@ export function wholeEnvTmuxLines(source: string): number[] {
       const s = skipSpace(start);
       if (s >= end) return false;
       if (code[s] === "{" && (closer.get(s) ?? end) < end) return objectWhole(s, member);
-      if (/\bfxChildEnv\s*\(/.test(code.slice(s, end))) return true;
+      if (callsFxChildEnv.test(code.slice(s, end))) return true;
       for (let i = s; i < end; i += 1) {
         if (closer.has(i)) {
           const before = code.slice(s, i).trimEnd().at(-1) ?? "";

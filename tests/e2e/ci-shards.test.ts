@@ -697,6 +697,10 @@ describe("TmuxSession environments", () => {
       spread: `const base = fxChildEnv();\nawait TmuxSession.create({ env: { ...base, FX_SOUND: "0" } });`,
       assign: `const env = {};\nObject.assign(env, fxChildEnv());\nawait TmuxSession.create({ env });`,
       helper: `const gatewayEnv = (home: string) => fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env: gatewayEnv(home) });`,
+      aliasedImport: `import { fxChildEnv as childEnv } from "../evals/eval-helpers";\nawait TmuxSession.create({ env: childEnv({ HOME: home }) });`,
+      aliasedVariable: `import { FX_BIN, fxChildEnv as childEnv } from "../evals/eval-helpers";\nconst env = childEnv();\nawait TmuxSession.create({ env });`,
+      destructuredAlias: `const { fxChildEnv: makeEnv } = await import("../evals/eval-helpers");\nawait TmuxSession.create({ env: makeEnv() });`,
+      namespace: `import * as helpers from "../evals/eval-helpers";\nawait TmuxSession.create({ env: helpers.fxChildEnv() });`,
       copiedInFixture: [
         `function fixture() {`,
         `  const env: Record<string, string> = {};`,
@@ -723,11 +727,15 @@ describe("TmuxSession environments", () => {
         `const f = fixture();`,
         `await TmuxSession.create({ env: { HOME: f.home } });`,
       ].join("\n"),
+      aliasOfOther: `import { fxChildEnv as makeEnv, localEnv as childEnv } from "./envs";\nawait TmuxSession.create({ env: childEnv() });`,
     };
     const scan = (cases: Record<string, string>) =>
       Object.fromEntries(Object.entries(cases).map(([name, source]) => [name, wholeEnvTmuxLines(source)]));
-    expect(scan(whole)).toEqual({ inline: [1], variable: [2], spread: [2], assign: [3], helper: [2], copiedInFixture: [7] });
-    expect(scan(own)).toEqual({ literal: [], otherProcess: [], otherFunction: [], inString: [], otherMember: [] });
+    expect(scan(whole)).toEqual({
+      inline: [1], variable: [2], spread: [2], assign: [3], helper: [2],
+      aliasedImport: [2], aliasedVariable: [3], destructuredAlias: [2], namespace: [2], copiedInFixture: [7],
+    });
+    expect(scan(own)).toEqual({ literal: [], otherProcess: [], otherFunction: [], inString: [], otherMember: [], aliasOfOther: [] });
   });
 
   test("no TmuxSession under tests/e2e or tests/tla gets the whole environment that fxChildEnv builds", () => {
