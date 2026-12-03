@@ -309,6 +309,24 @@ test "every saved input of the schema_diagnostic fuzz target starts with the len
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").schema_diagnostic);
 }
 
+/// The statuses the HTTP error seeds run at, besides the 403 every input runs as: 401, the other status
+/// titled "API access denied", and other client and server errors.
+const http_error_seed_statuses = [_]u10{ 400, 401, 402, 429, 500, 503 };
+
+/// Each of `bodies` as the HTTP error fuzz targets read it, a slice and then the status, once at each of
+/// `statuses`.
+fn httpErrorSeeds(comptime bodies: anytype, comptime statuses: []const u10) [bodies.len * statuses.len][]const u8 {
+    return comptime seeds: {
+        var out: [bodies.len * statuses.len][]const u8 = undefined;
+        for (0..bodies.len) |b| {
+            for (statuses, 0..) |status, i| {
+                out[b * statuses.len + i] = @import("fuzz_seed").encode(&.{ .{ .bytes = bodies[b] }, .{ .int = status } });
+            }
+        }
+        break :seeds out;
+    };
+}
+
 fn fuzzFormatHttpErrorNotice(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     var buffer: [4096]u8 = undefined;
@@ -332,7 +350,7 @@ fn fuzzFormatHttpErrorNotice(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodies" {
     try std.testing.fuzz({}, fuzzFormatHttpErrorNotice, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &(httpErrorSeeds(.{
             \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
             ,
             \\{"error":{"message":"","param":{"message":"Restricted.","name":"AccessError"},"provider":"bedrock"}}
@@ -346,7 +364,7 @@ test "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodie
             "plain text \x1b[2J from a proxy",
             "",
             "\xff\x00{",
-        }) ++ @import("fuzz_corpus").http_error_notice.*),
+        }, &http_error_seed_statuses) ++ @import("fuzz_corpus").http_error_notice.*),
     });
 }
 
@@ -416,7 +434,7 @@ fn fuzzFormatHttpDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies" {
     try std.testing.fuzz({}, fuzzFormatHttpDiagnostic, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &(httpErrorSeeds(.{
             \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
             ,
             \\{"error":{"code":"invalid_request_error","message":"invalid_request_error","provider":"anthropic"}}
@@ -430,7 +448,7 @@ test "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies"
             "<html>\x1b[2J 502 Bad Gateway</html>",
             "",
             "\xff\x00{",
-        }) ++ @import("fuzz_corpus").http_diagnostic.*),
+        }, &http_error_seed_statuses) ++ @import("fuzz_corpus").http_diagnostic.*),
     });
 }
 

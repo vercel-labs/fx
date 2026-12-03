@@ -914,12 +914,23 @@ fn fuzzAddReaderAgree(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files" {
+    const fuzz_seed = @import("fuzz_seed");
+    const yes = comptime fuzz_seed.value(bool, true);
+    const no = comptime fuzz_seed.value(bool, false);
+    // Each input is the file, the name's index, the file before (`fuzzBefore`), the entry (`fuzzEntry`),
+    // and the index of how deep the nested file is.
     try std.testing.fuzz({}, fuzzAddReaderAgree, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &([_][]const u8{
             "",
-            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-            "garbage!garbage!garbage!",
-        }) ++ @import("fuzz_corpus").mcp_add_reader_agree.*),
+            // A profile with servers and a misspelled key beside them, and an address with an
+            // Authorization header from a variable.
+            fuzz_seed.encode(&.{ yes, .{ .int = 1 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, yes, .{ .int = 1 }, .{ .int = 0 }, yes, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 0 } }),
+            // No .mcp.json yet, and a command with arguments and a variable that are not all valid,
+            // beside a file nested 256 deep.
+            fuzz_seed.encode(&.{ no, .{ .int = 0 }, .{ .int = 0 }, no, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 6 }, .{ .int = 1 }, .{ .int = 1 }, .{ .int = 5 }, .{ .int = 0 }, .{ .int = 8 } }),
+            // A profile of 80 other keys, servers under "mcp", and a wide misspelled key, and an address
+            // the reader skips, beside a file nested 1000 deep.
+            fuzz_seed.encode(&.{ yes, .{ .int = 2 }, .{ .int = 1 }, .{ .int = 80 }, .{ .int = 3 }, yes, .{ .int = 4 }, .{ .int = 70 }, yes, .{ .int = 3 }, .{ .int = 2 }, .{ .int = 5 }, .{ .int = 4 }, .{ .int = 0 }, .{ .int = 11 } }),
+        } ++ @import("fuzz_corpus").mcp_add_reader_agree.*),
     });
 }
