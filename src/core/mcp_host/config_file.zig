@@ -219,7 +219,7 @@ fn write(alloc: Allocator, file: File, path: []const u8, text: []const u8) !void
             // A link isn't replaced, which forks the file it points to, nor
             // followed, which could write outside the project.
             // The profile's own replace refuses one too.
-            if (std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false })) |stat| {
+            if (io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false })) |stat| {
                 if (stat.kind == .sym_link or stat.nlink > 1) return error.Linked;
             } else |err| if (err != error.FileNotFound) return err;
             try io_mod.writeFileAtomic(alloc, path, text);
@@ -922,4 +922,38 @@ test "an add the reader's check accepts is loaded by the reader's own entry poin
             "garbage!garbage!garbage!",
         }) ++ @import("fuzz_corpus").mcp_add_reader_agree.*),
     });
+}
+
+test "project config write and read return NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project");
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing", ".mcp.json" });
+    defer alloc.free(missing_path);
+    try std.testing.expectEqual(@as(?[]u8, null), try read(alloc, missing_path));
+
+    const project_path = try std.Io.Dir.path.join(alloc, &.{ root, "project", ".mcp.json" });
+    defer alloc.free(project_path);
+    try write(alloc, .project, project_path, "{\"mcpServers\":{}}");
+    const loaded = (try read(alloc, project_path)).?;
+    defer alloc.free(loaded);
+    try std.testing.expectEqualStrings("{\"mcpServers\":{}}", loaded);
+
+    // Use failing_allocator so write() must reject at statFile rather than falling through to writeFileAtomic.
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", ".mcp.json" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDir, write(std.testing.failing_allocator, .project, parent_blocked, "{}"));
+    try std.testing.expectError(error.NotDir, read(alloc, parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", ".mcp.json" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDir, write(std.testing.failing_allocator, .project, ancestor_blocked, "{}"));
+    try std.testing.expectError(error.NotDir, read(alloc, ancestor_blocked));
 }
