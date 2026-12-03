@@ -1115,7 +1115,9 @@ fn fuzzCrashCount(_: void, smith: *std.testing.Smith) !void {
     } else |_| {}
     if (value == .object) {
         if (snapshotCrashesOf(value.object)) |crashes| {
-            try std.testing.expect(crashes <= std.math.maxInt(u8));
+            const written = try a.print("{{\"crashes\":{d}}}", .{crashes});
+            const again = try std.json.parseFromSliceLeaky(std.json.Value, a, written, .{});
+            try std.testing.expectEqual(crashes, try snapshotCrashesOf(again.object));
         } else |_| {}
     }
 }
