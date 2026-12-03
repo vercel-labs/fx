@@ -67,6 +67,9 @@ pub fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr
 
     var buffer: [max_joined_command_bytes]u8 = undefined;
     const analysis = command_classification.analysis_command_tail(joinLineContinuations(command_text, &buffer));
+    // The terminal segment is read line by line, but a here-document's body
+    // is no command, so a command that opens one gets no note.
+    if (command_classification.opensHereDocument(analysis)) return null;
     const terminal = command_classification.terminal_exit_segment(analysis) orelse return null;
     const base = command_classification.base_command_token(terminal) orelse return null;
 
@@ -1158,6 +1161,62 @@ test "command notes read nice's and stdbuf's arguments past line continuations t
         try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
     }
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$(echo 1) nice -n\\\n > out 5 rm -rf /tmp/x").?);
+}
+
+test "command notes read the next line after nice or stdbuf fails at a newline" {
+    // nice or stdbuf has no value at the newline and fails, and sh, bash, and
+    // zsh then run the next line, whose own prefix is the analysis's to read.
+    for ([_][]const u8{
+        "nice -n > out\nMY_SECRET=1 rm -rf /tmp/x",
+        "stdbuf -o > out\nMY_SECRET=1 rm -rf /tmp/x",
+        "nice -n > out\nenv -u FOO; rm -rf /tmp/x",
+        "stdbuf -o > out\ntimeout bad; rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "command notes find a here-document after a quote that a substitution or $'...' holds" {
+    // sh, bash, and zsh read each `<<EOF` as a here-document, so the body never
+    // runs: the `"` in `$(echo '"')`, the `\'` in `$'\''`, and the `'` in
+    // `${X:-"'"}` end no quotes.
+    for ([_][]const u8{
+        "stdbuf -o \"$(echo '\"')\"<<EOF\nrm -rf /tmp/x\nEOF",
+        "nice -n \"$(echo '\"')\"<<EOF\nrm -rf /tmp/x\nEOF",
+        "stdbuf -o $'\\''<<EOF\nrm -rf /tmp/x\nEOF",
+        "nice -n $'\\''<<EOF\nrm -rf /tmp/x\nEOF",
+        "stdbuf -o \"${X:-\"'\"}\"<<EOF\nrm -rf /tmp/x\nEOF",
+    }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // The body's last line is the delimiter, not a grep that ran.
+    try std.testing.expect(semantic_exit_annotation("stdbuf -o \"$(echo '\"')\"<<grep\nhello\ngrep", 1, "") == null);
+    try std.testing.expect(semantic_exit_annotation("cat <<grep\nhello\ngrep", 1, "") == null);
+}
+
+test "command notes read past the redirections after nice's own arguments" {
+    // sh, bash, and zsh run `rm` in each: the redirection goes with nice.
+    for ([_][]const u8{
+        "nice > out; rm -rf /tmp/x",
+        "nice > out\nrm -rf /tmp/x",
+        "nice > out rm -rf /tmp/x",
+        "nice -5 > out; rm -rf /tmp/x",
+        "nice -n 5 > out; rm -rf /tmp/x",
+        "nice -n 5 > out rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice -n 5 > out grep foo", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice > out grep foo", 1, "").?);
 }
 
 test "command notes read the word after a redirection and its blanks as the target" {
