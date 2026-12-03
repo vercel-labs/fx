@@ -23,6 +23,7 @@ pub const debug = struct {
 };
 
 const app_lifecycle = @import("core/app/app_lifecycle.zig");
+const app_session_leader_runtime = @import("core/app/app_session_leader_runtime.zig");
 const provider_runtime = @import("core/app/provider_runtime.zig");
 const auth_runtime = @import("core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("core/auth/command_auth.zig");
@@ -620,6 +621,8 @@ const App = struct {
     alloc: Allocator,
     terminal: TerminalState = .{},
 
+    /// The TUI's leader socket for its session store.
+    session_leader: app_session_leader_runtime.Runtime = .{},
     auth: auth_runtime.Runtime = auth_runtime.Runtime.init(
         app_api_key_validator,
         app_oauth_transport,
@@ -1213,6 +1216,8 @@ const App = struct {
         // so their threads end before it closes.
         self.shell.stopBackgroundLoads();
         shutdown_trace.mark("transcript_loads_stopped");
+        // After the session is released (finalizePersistenceWithResumeHandoff): its lock is cleared first.
+        self.session_leader.stop();
         SessionAppRuntime.deinitPersistenceForProcessExit(self, main_agent);
         main_agent.question_prompt.deinit(self.alloc);
         shutdown_trace.mark("persistence_finalized");
@@ -1300,6 +1305,8 @@ const App = struct {
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
         SessionAppRuntime.finalizePersistence(self, main_agent);
+        // After the session is released: its lock is cleared and unlocked first.
+        self.session_leader.stop();
         shutdown_trace.mark("persistence_finalized");
         main_agent.worker.deinit(std.heap.c_allocator);
         self.web_fetch_runtime.deinit(self.alloc);
