@@ -918,7 +918,7 @@ pub fn annotatedLabelColumnWidth(items: []const []const u8, annotations: []const
     var widest: usize = 0;
     for (items, 0..) |item, i| {
         if (i >= annotations.len or annotations[i].len == 0) continue;
-        widest = @max(widest, display_width.visibleWidth(item));
+        widest = @max(widest, row_text.terminalSafeSingleLineWidth(item));
     }
     return widest;
 }
@@ -936,6 +936,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const width_usize: usize = width;
     if (width_usize == 0 or start_col == 0 or start_col > width) return row;
 
@@ -949,7 +950,9 @@ pub noinline fn composePickerOptionRowAnnotated(
     };
     const base_style = if (selected) selected_style else ui_render.dim_style;
     const available = width_usize - @as(usize, start_col - 1);
-    const item_width = display_width.visibleWidth(item);
+    // An item can be outside text, such as a catalog's model id, so it is
+    // measured and drawn with its escapes shown as text (R4.6).
+    const item_width = row_text.terminalSafeSingleLineWidth(item);
     const annotation_width = if (annotation.len == 0)
         0
     else
@@ -960,7 +963,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     const label_clip_width = if (show_annotation) item_width else available;
 
     try row.appendSlice(alloc, base_style);
-    try row_text.appendClipped(alloc, &row, item, @intCast(label_clip_width));
+    try row_text.appendTerminalSafeClipped(alloc, &row, item, @intCast(label_clip_width));
     if (show_annotation) {
         try row.appendNTimes(alloc, ' ', padded_label_width - item_width);
         try row.appendSlice(alloc, ui_render.reset_style);
@@ -2294,6 +2297,26 @@ test "compose model picker rows render raw catalog model ids" {
     var gateway = try composePickerOptionRow(std.testing.allocator, .model_stage, 1, "anthropic/claude-sonnet-4.6", false, 80);
     defer gateway.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, gateway.items, "anthropic/claude-sonnet-4.6") != null);
+}
+
+test "the model picker draws escapes in a catalog model id as text" {
+    const alloc = std.testing.allocator;
+    const id = "acme/\x1b[31mred\x1b]0;owned\x07";
+    var row = try composePickerOptionRow(alloc, .model_stage, 1, id, true, 80);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "acme/\\x1b[31mred\\x1b]0;owned\\x07") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "\x1b[31mred") == null);
+    try std.testing.expect(std.mem.find(u8, row.items, "\x1b]0;") == null);
+    try std.testing.expect(std.mem.findScalar(u8, row.items, 0x07) == null);
+
+    // The label column holds the id as drawn, so its annotation lines up.
+    const items = [_][]const u8{ id, "plain" };
+    const annotations = [_][]const u8{ "a", "b" };
+    try std.testing.expectEqual(row_text.terminalSafeSingleLineWidth(id), annotatedLabelColumnWidth(&items, &annotations));
+    var annotated = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, id, "a", annotatedLabelColumnWidth(&items, &annotations), false, 80);
+    defer annotated.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, annotated.items, "acme/\\x1b[31mred\\x1b]0;owned\\x07") != null);
+    try std.testing.expect(std.mem.findScalar(u8, annotated.items, 0x07) == null);
 }
 
 test "compose model picker status row aligns to active token" {
