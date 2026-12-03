@@ -4433,7 +4433,20 @@ test "a cancel during a child's expired Codex login refresh ends the child's run
         .provider = .codex,
     });
     defer admission.deinit(alloc);
-    var cancel = std.atomic.Value(bool).init(true);
+    var cancel = std.atomic.Value(bool).init(false);
+    const GatedRefresh = struct {
+        cancel: *std.atomic.Value(bool),
+
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            self.cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            return error.TestUnexpectedResult;
+        }
+    };
+    var refresh: GatedRefresh = .{ .cancel = &cancel };
+    app.auth.oauth_transport = .{ .context = &refresh, .execute_fn = GatedRefresh.execute };
 
     try std.testing.expectError(error.Cancelled, Runtime(FakeApp).prepareChildRunBase(
         &app,
