@@ -27298,6 +27298,95 @@ test("ACP records a session's workspace when the profile's entry for its folder 
   }
 }, 45000);
 
+test("ACP gives a session the effort the profile's entry for its folder sets", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-effort-");
+  const gateway = startFakeGateway([finalText("Done.")], {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] }],
+  });
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { effort: "low" }, { effort: "high" });
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access" });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(currentOption(run.created, "effort")).toBe("high");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP sends a session's first request with the tool choice the profile's entry for its folder sets", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-tool-choice-");
+  const gateway = startFakeGateway([finalText("Done.")]);
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { first_call_tool_choice: "auto" }, { first_call_tool_choice: "none" });
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access" });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(JSON.parse(gateway.requests[0]!.body).toolChoice?.type).toBe("none");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP denies a session's command by the rule the profile's entry for its folder sets", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-rules-");
+  const gateway = startFakeGateway([fakeShellRun("folder_rule_call", "printf '%s%s\\n' FOLDER RULE_OUT"), finalText("Done.")]);
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(
+      root,
+      { permission_mode: "ask", permission: { bash: { "printf *": "allow" } } },
+      { permission_mode: "ask", permission: { bash: { "printf *": "deny" } } },
+    );
+    const run = await promptInOtherFolder(root, gateway, "Run the command.");
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(run.messages.filter((message: any) => message.method === "session/request_permission")).toHaveLength(0);
+    expect(gateway.requests).toHaveLength(2);
+    // The command's output joins its two words; its arguments keep them apart.
+    expect(gateway.requests[1]!.body).not.toContain("FOLDERRULE_OUT");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP runs a session's hooks when the profile's entry for its folder turns experimental.hooks on", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-hooks-");
+  const gateway = startFakeGateway([finalText("Done.")]);
+  const marker = join(root.root, "folder-hook-ran");
+  let client: AcpClient | undefined;
+  try {
+    mkdirSync(join(root.external, ".fx"), { recursive: true });
+    writeFileSync(
+      join(root.external, ".fx", "hooks.json"),
+      JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: `touch '${marker}'` }] }] } }),
+    );
+    writeFolderEntries(root, { experimental: { hooks: false } }, { experimental: { hooks: true } });
+    const trusted = await runFx(["hook", "trust", "--all"], {
+      cwd: root.external,
+      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trusted.code).toBe(0);
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access" });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(existsSync(marker)).toBe(true);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
 /// Every file under `dir` and its bytes, by path relative to `dir`.
 function folderFiles(dir: string): Map<string, string> {
   const files = new Map<string, string>();
