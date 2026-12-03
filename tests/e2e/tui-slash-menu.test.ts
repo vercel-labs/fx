@@ -619,16 +619,29 @@ function savedTokenPassAnswer(home: string, apiKey: string): string | undefined 
   return JSON.parse(readFileSync(path, "utf8")).teams?.[tokenPassIdentity(apiKey)];
 }
 
-/// Waits until fx has taken the Token Pass check's answer, which its trace
-/// records.
-async function waitForTokenPassAnswer(tracePath: string, answer: "has_pass" | "no_pass") {
-  const line = `check answered answer=${answer}`;
+/// Waits until the trace records `line`.
+async function waitForTraceLine(tracePath: string, line: string) {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(line)) return;
     await Bun.sleep(25);
   }
   throw new Error(`Timed out waiting for "${line}" in ${tracePath}`);
+}
+
+/// Waits until fx has taken the Token Pass check's answer, which its trace
+/// records.
+function waitForTokenPassAnswer(tracePath: string, answer: "has_pass" | "no_pass") {
+  return waitForTraceLine(tracePath, `check answered answer=${answer}`);
+}
+
+/// Opens the instance list with Ctrl+X and switches to the first instance.
+async function switchToFirstInstance(session: TmuxSession) {
+  await session.sendKeys("C-x");
+  await session.waitForText("enter switch", 10_000);
+  await session.sendKeys("Up");
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => pane.includes("fx 1/2"), 10_000);
 }
 
 function tokenPassEnv(fixture: { home: string }, gateway: { baseUrl: string; chatUrl: string }, apiKey: string, tracePath: string) {
@@ -4424,6 +4437,113 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  for (const fastMode of [false, true]) {
+    test(
+      `a hidden first instance takes its Token Pass start model while a second instance is on show, with fast_mode ${fastMode}`,
+      async () => {
+        const fixture = createModelsMenuFixture();
+        const apiKey = `fake-hidden-start-model-${fastMode}`;
+        const tracePath = join(fixture.home, "trace.log");
+        writeFileSync(join(fixture.home, ".fx", "settings.json"), `${JSON.stringify({ fast_mode: fastMode })}\n`);
+        const creditsHeld = creditsGate();
+        let markRequested!: () => void;
+        const requested = new Promise<void>((resolve) => {
+          markRequested = resolve;
+        });
+        gateway = startFakeGateway([], {
+          models: tokenPassPickerModels,
+          usage: tokenPassCredits(() => true, creditsHeld.wait, markRequested),
+        });
+        session = await TmuxSession.create({
+          cwd: fixture.workspace,
+          stderrPath: fixture.stderrPath,
+          env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+          width: 160,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForComposer(10_000);
+        await requested;
+
+        // The first instance's check is still out when the second one comes on show.
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+        await session.waitForComposer(10_000);
+        creditsHeld.open();
+        await waitForTokenPassAnswer(tracePath, "has_pass");
+        await waitForTraceLine(tracePath, "start model noted model=deepseek/deepseek-v4.1-flash");
+
+        // The shown instance keeps its model, and the notice goes to the first instance.
+        const shown = await session.capturePane();
+        expect(shown).toContain("fx 2/2");
+        expect(shown).not.toContain("deepseek-v4.1-flash");
+        expect(shown).not.toContain("Token Pass is active");
+
+        await switchToFirstInstance(session);
+        const first = await session.waitForPane(
+          (pane) => pane.includes("deepseek-v4.1-flash") && pane.includes("Token Pass is active"),
+          10_000,
+        );
+        expect(first).toContain("Token Pass is active");
+        if (fastMode) {
+          // Token Pass pays only for standard speed, so the first instance turns Fast mode off.
+          await session.sendText("/fast");
+          const toggled = await session.waitForPane((pane) => /\* fast: (on|off)/.test(pane), 10_000);
+          expect(toggled.match(/\* fast: (on|off)/)?.[1]).toBe("on");
+        }
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      },
+      TEST_TIMEOUT,
+    );
+  }
+
+  test(
+    "a /model on the launched instance does not settle the first instance's Token Pass start model",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-model-choice-start-model-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const creditsHeld = creditsGate();
+      let markRequested!: () => void;
+      const requested = new Promise<void>((resolve) => {
+        markRequested = resolve;
+      });
+      gateway = startFakeGateway([], {
+        models: tokenPassPickerModels,
+        usage: tokenPassCredits(() => true, creditsHeld.wait, markRequested),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await requested;
+
+      await session.sendText("/launch");
+      await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await session.waitForComposer(10_000);
+      await session.sendText("/model provider/plain-model");
+      await session.waitForText("Switched to provider/plain-model", 10_000);
+      creditsHeld.open();
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await waitForTraceLine(tracePath, "start model=deepseek/deepseek-v4.1-flash");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("start model settled reason=model_choice");
+
+      await switchToFirstInstance(session);
+      const first = await session.waitForPane(
+        (pane) => pane.includes("deepseek-v4.1-flash") && pane.includes("Token Pass is active"),
+        10_000,
+      );
+      expect(first).toContain("Token Pass is active");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
     },
     TEST_TIMEOUT,
   );

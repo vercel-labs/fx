@@ -1882,6 +1882,9 @@ fn isGlobalTargetPattern(pattern: []const u8) bool {
 
 pub fn webFetchDomainTargetForUrl(alloc: std.mem.Allocator, url: []const u8) ![]u8 {
     const scheme_end = std.mem.find(u8, url, "://") orelse return error.InvalidToolArguments;
+    const scheme = url[0..scheme_end];
+    // Matches `url_policy.normalize`, which fetches only these two schemes, in any case.
+    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return error.InvalidToolArguments;
     const authority_start = scheme_end + "://".len;
     const authority_end = authorityEnd(url, authority_start);
     if (authority_end == authority_start) return error.InvalidToolArguments;
@@ -2649,6 +2652,21 @@ test "web_fetch permission target is canonical domain rather than full url" {
     }, .none);
 
     try std.testing.expectEqualStrings("domain:example.com", target);
+}
+
+test "webFetchDomainTargetForUrl refuses a text before :// that is not http or https" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "a:b://host", "user:pw@x://host", "ftp://host" }) |url| {
+        try std.testing.expectError(error.InvalidToolArguments, webFetchDomainTargetForUrl(alloc, url));
+    }
+
+    const kept = try webFetchDomainTargetForUrl(alloc, "https://host");
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("domain:host", kept);
+
+    const upper = try webFetchDomainTargetForUrl(alloc, "HTTP://Host/x");
+    defer alloc.free(upper);
+    try std.testing.expectEqualStrings("domain:host", upper);
 }
 
 test "web_fetch permission target supports bracketed ipv6 literal urls" {
