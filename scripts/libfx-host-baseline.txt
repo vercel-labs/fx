@@ -12,7 +12,6 @@ src/core/app/app_callbacks.zig -> src/core/session/session_adapter.zig
 src/core/app/app_callbacks.zig -> src/core/session/session_adapter.zig
 src/core/app/app_callbacks.zig -> src/core/session/session_codec.zig
 src/core/app/app_callbacks.zig -> src/core/session/session_codec.zig
-src/core/app/app_commands.zig -> src/core/app/session_commands.zig
 src/core/app/app_commands.zig -> src/core/session/session_display_metadata.zig
 src/core/app/app_host_config_runtime.zig -> src/core/session/session_codec.zig
 src/core/app/app_input_runtime.zig -> src/core/session/prompt_history_store.zig
@@ -20,8 +19,6 @@ src/core/app/app_input_runtime.zig -> src/core/session/prompt_history_store.zig
 src/core/app/app_input_runtime.zig -> src/core/session/session.zig
 src/core/app/app_input_runtime.zig -> src/core/session/session_adapter.zig
 src/core/app/app_input_runtime.zig -> src/core/session/session_catalog.zig
-src/core/app/app_input_runtime.zig -> src/core/app/session_commands.zig
-src/core/app/app_permission_runtime.zig -> src/core/app/session_commands.zig
 src/core/app/app_render_runtime.zig -> src/core/session/session_child_store.zig
 src/core/app/app_render_runtime.zig -> src/core/session/session_store.zig
 src/core/app/app_render_runtime.zig -> src/core/session/session_store.zig
@@ -44,15 +41,12 @@ src/core/app/app_worker_runtime.zig -> src/core/session/session.zig
 src/core/app/app_worker_runtime.zig -> src/core/session/session.zig
 src/core/app/app_worker_runtime.zig -> src/core/session/session.zig
 src/core/app/app_worker_runtime.zig -> src/core/session/session_adapter.zig
-src/core/app/input_completion_runtime.zig -> src/core/app/session_commands.zig
 src/core/app/input_history_runtime.zig -> src/core/session/prompt_history_store.zig
 src/core/app/input_submit_runtime.zig -> src/core/session/submission_state.zig
-src/core/app/personal_shortcut_runtime.zig -> src/core/app/session_commands.zig
 src/core/app/prompt_history_runtime.zig -> src/core/session/prompt_history_provider.zig
 src/core/app/prompt_history_runtime.zig -> src/core/session/prompt_history_store.zig
 src/core/app/provider_runtime.zig -> src/core/session/session_codec.zig
 src/core/app/terminal_clipboard_runtime.zig -> src/core/session/session_adapter.zig
-src/core/app/token_pass_runtime.zig -> src/core/app/session_commands.zig
 src/core/cli/cli_ask.zig -> src/core/session/command_replay_store.zig
 src/core/cli/cli_ask.zig -> src/core/session/session.zig
 src/core/cli/cli_ask.zig -> src/core/session/session_adapter.zig
@@ -78,12 +72,6 @@ src/main.zig -> src/core/session/session_adapter.zig
 src/main.zig -> src/core/session/session_catalog_cache.zig
 src/main.zig -> src/core/session/session_child_store.zig
 src/main.zig -> src/core/session/session_codec.zig
-src/main.zig -> src/core/app/session_commands.zig
-src/main.zig -> src/core/app/session_commands.zig
-src/main.zig -> src/core/app/session_commands.zig
-src/main.zig -> src/core/app/session_commands.zig
-src/main.zig -> src/core/app/session_commands.zig
-src/main.zig -> src/core/app/session_commands.zig
 src/main.zig -> src/core/session/session_json.zig
 src/main.zig -> src/core/session/session_layout.zig
 src/main.zig -> src/core/session/session_log.zig
