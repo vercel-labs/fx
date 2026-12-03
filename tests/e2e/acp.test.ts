@@ -27266,3 +27266,211 @@ test(
   },
   TIMEOUT,
 );
+
+// Session state and session/status: the "Session status and list changes" section of
+// src/protocol/spec/sh-fx.md, which tests/tla/acp/AcpSessionState.tla models.
+describe("acp: session state and status", () => {
+  let client: AcpClient | undefined;
+  afterEach(async () => {
+    await client?.close();
+    client = undefined;
+  });
+
+  /// The client capabilities that list every sh.fx extension AcpClient lists, and sh.fx/sessionState.
+  const stateCapabilities = { _meta: { ...fxClientCapabilities._meta, "sh.fx/sessionState": {} } };
+
+  /// The `update` of each `_sh.fx/session/state_update` for `sessionId` in `lines`, in order.
+  function stateUpdates(lines: any[], sessionId: string): any[] {
+    return lines.filter((m) => m.method === "_sh.fx/session/state_update" && m.params?.sessionId === sessionId).map((m) => m.params.update);
+  }
+
+  /// The index in `lines` of each state update for `sessionId`.
+  function stateIndexes(lines: any[], sessionId: string): number[] {
+    return lines.flatMap((m, i) => (m.method === "_sh.fx/session/state_update" && m.params?.sessionId === sessionId ? [i] : []));
+  }
+
+  /// The index in `lines` of the answer to request `id`.
+  function answerIndex(lines: any[], id: number): number {
+    return lines.findIndex((m) => m.id === id && (m.result !== undefined || m.error !== undefined) && m.method === undefined);
+  }
+
+  /// The indexes in `lines` of the `session/update` notifications of `sessionId` whose update is `kind`.
+  function updateIndexes(lines: any[], sessionId: string, kind: string): number[] {
+    return lines.flatMap((m, i) =>
+      m.method === "session/update" && m.params?.sessionId === sessionId && m.params?.update?.sessionUpdate === kind ? [i] : [],
+    );
+  }
+
+  test("fx acp lists session/status and answers open with the state, saved once closed, and -32002 for a session it doesn't know", async () => {
+    const root = createIsolatedRoot("fx-acp-status-");
+    const gateway = startFakeGateway([finalText("STATUS_DONE")]);
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      const init = (await client.request("initialize", { protocolVersion: 1, clientCapabilities: stateCapabilities }, 1)) as any;
+      expect(init.result.agentCapabilities.sessionCapabilities.status).toEqual({});
+      const created = (await client.request("session/new", { mcpServers: [] }, 2)) as any;
+      const sessionId = created.result.sessionId as string;
+      const open = (await client.request("session/status", { sessionId }, 3, 5_000)) as any;
+      expect(open.result).toEqual({ status: "open", _meta: { "sh.fx/state": "idle" } });
+      const { promptResult } = await runPrompt(client, "STATUS_PROMPT", TIMEOUT);
+      expect(promptResult.result.stopReason).toBe("end_turn");
+      const closed = (await client.request("session/close", { sessionId }, 4)) as any;
+      expect(closed.error).toBeUndefined();
+      const saved = (await client.request("session/status", { sessionId }, 5, 5_000)) as any;
+      expect(saved.result).toEqual({ status: "saved" });
+      // session/status changes nothing: the session is still only saved.
+      const again = (await client.request("session/status", { sessionId }, 6, 5_000)) as any;
+      expect(again.result).toEqual({ status: "saved" });
+      const unknown = (await client.request("session/status", { sessionId: "sess_unknown_status" }, 7, 5_000)) as any;
+      expect(unknown.error.code).toBe(-32002);
+      expect(unknown.error.data).toEqual({ sessionId: "sess_unknown_status" });
+      const missing = (await client.request("session/status", {}, 8, 5_000)) as any;
+      expect(missing.error.code).toBe(-32602);
+      expect(client.stderr).toBe("");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a client that lists sh.fx/sessionState gets idle after session/new, running before a turn's first update, and idle with its stop reason before the answer", async () => {
+    const root = createIsolatedRoot("fx-acp-state-turn-");
+    const gateway = startFakeGateway([finalText("STATE_TURN_DONE")]);
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: stateCapabilities }, 1);
+      const created = (await client.request("session/new", { mcpServers: [] }, 2)) as any;
+      const sessionId = created.result.sessionId as string;
+      const { promptResult } = await runPrompt(client, "STATE_PROMPT", TIMEOUT);
+      expect(promptResult.result.stopReason).toBe("end_turn");
+      const lines = parsedLines(client);
+      expect(stateUpdates(lines, sessionId)).toEqual([{ state: "idle" }, { state: "running" }, { state: "idle", stopReason: "end_turn" }]);
+      const [idleAfterNew, running, idle] = stateIndexes(lines, sessionId);
+      expect(idleAfterNew!).toBeGreaterThan(answerIndex(lines, 2));
+      const chunks = updateIndexes(lines, sessionId, "agent_message_chunk");
+      expect(chunks.length).toBeGreaterThan(0);
+      expect(running!).toBeLessThan(chunks[0]!);
+      expect(idle!).toBeGreaterThan(chunks.at(-1)!);
+      expect(idle!).toBeLessThan(answerIndex(lines, promptResult.id));
+      expect(client.stderr).toBe("");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("session/status answers at once during a turn with running, and a permission request makes the session requires_action", async () => {
+    const root = createIsolatedRoot("fx-acp-state-wait-");
+    const target = join(root.workspace, "state.txt");
+    const heldReply = deferred<Response>();
+    const gateway = startFakeGateway([() => heldReply.promise, finalText("STATE_WAIT_DONE")]);
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: stateCapabilities }, 1);
+      const created = (await client.request("session/new", { mcpServers: [] }, 2)) as any;
+      const sessionId = created.result.sessionId as string;
+      const asked = (await client.request("session/set_config_option", { sessionId, configId: "mode", value: "ask" }, 3)) as any;
+      expect(asked.error).toBeUndefined();
+      sendPrompt(client, 4, "STATE_WAIT_PROMPT");
+      await waitForCondition("the first Gateway request", () => gateway.requests.length === 1);
+      const running = (await client.request("session/status", { sessionId }, 5, 5_000)) as any;
+      expect(running.result).toEqual({ status: "open", _meta: { "sh.fx/state": "running" } });
+      heldReply.resolve(fileToolCall("state_write_1", target, "state\n"));
+      let answer: any;
+      while (!answer) {
+        const message = (await client.readLine(TIMEOUT)) as any;
+        if (message.id === 4 && message.method === undefined) answer = message;
+      }
+      expect(answer.result.stopReason).toBe("end_turn");
+      const lines = parsedLines(client);
+      expect(stateUpdates(lines, sessionId)).toEqual([
+        { state: "idle" },
+        { state: "running" },
+        { state: "requires_action" },
+        { state: "running" },
+        { state: "idle", stopReason: "end_turn" },
+      ]);
+      const indexes = stateIndexes(lines, sessionId);
+      const request = lines.findIndex((m) => m.method === "session/request_permission");
+      expect(indexes[2]!).toBeLessThan(request);
+      expect(indexes[3]!).toBeGreaterThan(request);
+      expect(client.stderr).toBe("");
+    } finally {
+      heldReply.resolve(finalText("unused"));
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a client that doesn't list sh.fx/sessionState gets no state update, and session/status gives it no state", async () => {
+    const root = createIsolatedRoot("fx-acp-state-unlisted-");
+    const gateway = startFakeGateway([finalText("UNLISTED_DONE")]);
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1 }, 1);
+      const created = (await client.request("session/new", { mcpServers: [] }, 2)) as any;
+      const sessionId = created.result.sessionId as string;
+      const { promptResult } = await runPrompt(client, "UNLISTED_PROMPT", TIMEOUT);
+      expect(promptResult.result.stopReason).toBe("end_turn");
+      const open = (await client.request("session/status", { sessionId }, 3, 5_000)) as any;
+      expect(open.result).toEqual({ status: "open" });
+      expect(stateUpdates(parsedLines(client), sessionId)).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a load sends the session's state before its answer, and session/list gives the state of an open session's row only", async () => {
+    const root = createIsolatedRoot("fx-acp-state-load-");
+    const gateway = startFakeGateway([finalText("LOAD_STATE_DONE")]);
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: stateCapabilities }, 1);
+      const created = (await client.request("session/new", { mcpServers: [] }, 2)) as any;
+      const sessionId = created.result.sessionId as string;
+      const { promptResult } = await runPrompt(client, "LOAD_STATE_PROMPT", TIMEOUT);
+      expect(promptResult.result.stopReason).toBe("end_turn");
+      const listedOpen = (await client.request("session/list", {}, 3, 5_000)) as any;
+      const openRow = listedOpen.result.sessions.find((row: any) => row.sessionId === sessionId);
+      expect(openRow._meta?.["sh.fx/state"]).toBe("idle");
+      await client.request("session/close", { sessionId }, 4);
+      const listedSaved = (await client.request("session/list", {}, 5, 5_000)) as any;
+      const savedRow = listedSaved.result.sessions.find((row: any) => row.sessionId === sessionId);
+      expect(savedRow).toBeDefined();
+      expect(savedRow._meta?.["sh.fx/state"]).toBeUndefined();
+      const before = parsedLines(client).length;
+      const loaded = (await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 6)) as any;
+      expect(loaded.error).toBeUndefined();
+      const lines = parsedLines(client).slice(before);
+      expect(stateUpdates(lines, sessionId)).toEqual([{ state: "idle" }]);
+      expect(stateIndexes(lines, sessionId)[0]!).toBeLessThan(answerIndex(lines, 6));
+      expect(client.stderr).toBe("");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a client on the leader socket sees another connection's session open, and its load gets the state before the answer", async () => {
+    const root = createShortIsolatedRoot("fx-acp-state-leader-");
+    const gateway = startFakeGateway([finalText("LEADER_STATE_DONE")]);
+    let follower: LeaderSocketClient | undefined;
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: leaderEnv(root, gateway) });
+      const { sessionId } = await publishLedSession(client, "LEADER_STATE_PROMPT");
+      const socket = (JSON.parse(sessionLock(root.home, sessionId)) as { socket: string }).socket;
+      follower = await LeaderSocketClient.connect(socket);
+      await follower.request("initialize", { protocolVersion: 1, clientCapabilities: stateCapabilities });
+      const status = await follower.request("session/status", { sessionId }, 5_000);
+      expect(status.answer.result).toEqual({ status: "open", _meta: { "sh.fx/state": "idle" } });
+      const loaded = await follower.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] });
+      expect(loaded.answer.error).toBeUndefined();
+      expect(stateUpdates(loaded.before, sessionId)).toEqual([{ state: "idle" }]);
+    } finally {
+      follower?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+});
