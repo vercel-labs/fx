@@ -607,6 +607,8 @@ fn writeNewSessionResponse(
 ) !void {
     setObserverHooks(session, observer_hooks);
     const session_id = session.session_id;
+    // Read before the catalog lock, which is below `subagent_authority_mutex` in the order.
+    const mode_id = server.liveSessionModeId(state.host, session);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     {
@@ -629,7 +631,7 @@ fn writeNewSessionResponse(
         try writeModeConfigOption(
             &out.writer,
             state.host.cfg.mode_registry,
-            session.mode,
+            mode_id,
             state.extensions.contains(.permission_mode),
         );
         if (effortConfigState(state, session)) |config| {
@@ -646,7 +648,7 @@ fn writeNewSessionResponse(
         }
     }
     try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
-    try writeJsonStr(session.mode, &out.writer);
+    try writeJsonStr(mode_id, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.host.cfg.mode_registry);
     try out.writer.writeByte('}');
@@ -1515,6 +1517,8 @@ fn buildSessionAnswer(
     session: *server.ActiveSessionState,
     folder: ?[]const u8,
 ) ![]u8 {
+    // Read before `settings_mutex` and the catalog lock, so the mode's lock is not taken under the catalog's.
+    const mode_id = server.liveSessionModeId(state.host, session);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     {
@@ -1539,7 +1543,7 @@ fn buildSessionAnswer(
         try writeModeConfigOption(
             &out.writer,
             state.host.cfg.mode_registry,
-            session.mode,
+            mode_id,
             state.extensions.contains(.permission_mode),
         );
         if (effortConfigState(state, session)) |config| {
@@ -1556,7 +1560,7 @@ fn buildSessionAnswer(
         }
     }
     try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
-    try writeJsonStr(session.mode, &out.writer);
+    try writeJsonStr(mode_id, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.host.cfg.mode_registry);
     try out.writer.writeByte('}');

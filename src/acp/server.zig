@@ -3187,6 +3187,15 @@ pub fn liveSessionModeId(host: *Host, session: *ActiveSessionState) []const u8 {
     return session.mode;
 }
 
+/// The mode `session` works in now and the permission mode it enforces, read in one hold of the lock
+/// `session/set_mode` writes them under, so both come from the same mode. The caller holds no lock after
+/// the line in the session's order (see `ActiveSessionState.session_write_mutex`).
+fn liveSessionMode(host: *Host, session: *ActiveSessionState) StartingMode {
+    host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer host.subagent_authority_mutex.unlock(io_mod.getIo());
+    return .{ .id = session.mode, .permission_mode = session.permission_mode };
+}
+
 /// The authority resolver's parent mode for `parent_id`: the root session's live mode. A child with no mode of
 /// its own or from its profile follows it on each tool call, as a TUI child follows its root
 /// (`src/core/app/app_session_runtime.zig` subagentParentPermissionMode).
@@ -5019,6 +5028,8 @@ fn deliveredDecision(outcome: DeliveryOutcome) ?PromptDecision {
 /// (`startClaimedTurn`).
 fn claimTurnLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message, session: *ActiveSessionState) !*ActivePrompt {
     const own_member = ownMember(state, session);
+    // The mode the turn starts with (`ActivePrompt.mode`).
+    const mode = liveSessionMode(state.host, session);
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -5027,8 +5038,8 @@ fn claimTurnLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Me
         .alloc = alloc,
         .msg = try cloneMessage(alloc, msg),
         .from = own_member.connection_id,
-        .mode = session.mode,
-        .permission_mode = session.permission_mode,
+        .mode = mode.id,
+        .permission_mode = mode.permission_mode,
         .usage_shown = own_member.extensions.contains(.usage),
         .delivery_shown = own_member.extensions.contains(.prompt_delivery),
         .keep_turn = keepsTurns(own_member),
@@ -6195,8 +6206,9 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                     session.turn.cancel_flag.store(false, .seq_cst);
                     clearYieldRequest(session);
                     session.steering.open(host.alloc);
-                    mode = session.mode;
-                    permission_mode = session.permission_mode;
+                    const live = liveSessionMode(host, session);
+                    mode = live.id;
+                    permission_mode = live.permission_mode;
                     break :next waiting;
                 } else |err| {
                     debug_trace.logf("acp", "failed to start the next waiting turn err={s}", .{@errorName(err)});
@@ -8835,6 +8847,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         });
     }
 
+    // Read before the catalog lock, which is below `subagent_authority_mutex` in the order.
+    const mode_id = liveSessionModeId(state.host, target_session);
     lockCatalog(state.host);
     defer unlockCatalog(state.host);
     try refreshModelCatalogForOptionsLocked(state, target_session);
@@ -8856,7 +8870,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         state.host.capability_resolver.catalogEntries(),
     );
     try out.writer.writeAll(",");
-    try session_info.writeModeConfigOption(&out.writer, state.host.cfg.mode_registry, target_session.mode, own_member.extensions.contains(.permission_mode));
+    try session_info.writeModeConfigOption(&out.writer, state.host.cfg.mode_registry, mode_id, own_member.extensions.contains(.permission_mode));
     if (sessions.effortConfigState(state, target_session)) |config| {
         try out.writer.writeAll(",");
         try session_info.writeEffortConfigOption(&out.writer, config.efforts, config.current);
