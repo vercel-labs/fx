@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { endedJsonlLineTexts, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
+import { endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
@@ -2014,9 +2014,9 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
       turn, live: reopenTurnRows(liveText, turn), resumed: reopenTurnRows(resumedText, turn),
     }));
     // The calls whose results have a stored copy, which the session names.
-    const log = endedJsonlLineTexts(readFileSync(join(sessionDir(home, onlySessionId(home)), "log.jsonl"), "utf8"));
+    const log = endedLogLines(home, onlySessionId(home)) as any[];
     const stored = scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)).filter((id) => log.some((line) =>
-      line.includes(`"type":"tool_result"`) && line.includes(`"call_id":"${id}"`) && /"artifact_ref":"result-[^"]+"/.test(line)));
+      line.kind === "item" && line.type === "tool_result" && line.data?.call_id === id && /^result-./.test(line.data?.artifact_ref ?? "")));
     const tapes = scenario.tapes ? stderrPaths.map((path) => readFileSync(tapePathOf(path))) : [];
     passed = true;
     return { rows, full, resized, stored, tapes };
