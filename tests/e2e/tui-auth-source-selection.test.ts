@@ -9358,7 +9358,7 @@ test(
     const login = await runCodexLoginWithBrowser(env);
     expect(login.code).toBe(1);
     expect(login.stdout).not.toContain("Signed in with Codex.");
-    expect(login.stderr).toContain("fx login: could not load the target model catalog (malformed_response)");
+    expect(login.stderr).toContain("fx login: Codex subscription sent a model list fx could not read (HTTP 200). Try again in a moment.");
     expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(true);
     const settingsPath = join(home, ".fx", "settings.json");
     expect(existsSync(settingsPath)).toBe(false);
@@ -12008,6 +12008,48 @@ tmuxTest("provider preparation completes existing-key recovery for a held prompt
   expect(gateway.requests[0]!.headers.get("authorization")).toBe(`Bearer ${ENV_TOKEN}`);
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, TIMEOUT);
+
+tmuxTest("a switch to AI Gateway with an API key that the model list refuses names the API key, not /login", async () => {
+  for (const [status, want] of [
+    [401, "Vercel AI Gateway did not accept the API key for its model list (HTTP 401). Check the API key, then switch again. The current provider is unchanged."],
+    [403, "Vercel AI Gateway refused access to its model list (HTTP 403). Check that this account or team can use Vercel AI Gateway, then switch again. The current provider is unchanged."],
+  ] as const) {
+    home = mkdtempSync(join(tmpdir(), `fx-switch-key-refused-${status}-`));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([], { models: () => new Response("refused", { status }) });
+    chatgptOauth = startFakeChatGptOAuth();
+    writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+    const settingsPath = join(home, ".fx", "settings.json");
+    writeFileSync(settingsPath, JSON.stringify({ provider: "codex", models: { codex: "gpt-5.6-sol" } }));
+    const trace = join(home, "trace.log");
+    session = await startFx(home, stderrPath, gateway, undefined, trace, { ...chatgptOauth.env, FX_MODEL: undefined, FX_SOUND: "0", FX_TRACE_SCOPES: "provider" });
+    await session.waitForComposer(TIMEOUT);
+    await openProviderPicker(session);
+    await session.sendLiteral("vercel");
+    await session.sendKeys("Enter");
+    await session.waitForText("api-key", TIMEOUT);
+    await session.sendLiteral("api-key");
+    await session.sendKeys("Enter");
+    await session.waitForText("env", TIMEOUT);
+    await session.sendLiteral("env");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => collapsedText(pane).includes(want), TIMEOUT);
+    // The trace keeps the HTTP status, so a bug report shows why.
+    await waitForTrace(trace, `category=authentication http_status=${status}`, 5000);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("Sign in again with /login");
+    expect(scrollback).not.toContain(ENV_TOKEN);
+    expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.kill();
+    session = null;
+    gateway.stop();
+    gateway = null;
+    chatgptOauth.stop();
+    chatgptOauth = null;
+  }
+}, 2 * TIMEOUT);
 
 // Another fx process refreshed the shared login after this one loaded the
 // model list, and the gateway stopped accepting the old token. The model list

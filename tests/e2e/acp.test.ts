@@ -484,6 +484,8 @@ function startAcpFakeCodex(options: {
   route?: (body: string) => string | Promise<string>;
   /** Restricts the served catalog to these slugs. Unset serves every built-in model. */
   catalogSlugs?: string[];
+  /** Answers every model list request with this HTTP status instead of the catalog. */
+  modelsStatus?: number;
 } = {}) {
   const accessToken = acpChatGptAccessToken("acct_acp_e2e", "stale");
   const refreshedAccessToken = acpChatGptAccessToken("acct_acp_e2e", "fresh");
@@ -501,6 +503,9 @@ function startAcpFakeCodex(options: {
       const recorded = { path, authorization: request.headers.get("authorization") };
       if (path === "/models") {
         modelRequests.push(recorded);
+        if (options.modelsStatus !== undefined) {
+          return Response.json({ error: { message: "model list unavailable" } }, { status: options.modelsStatus });
+        }
         const builtIn = [
           { slug: "gpt-5.6-sol", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "high" }], additional_speed_tiers: ["fast"], input_modalities: ["text", "image"], context_window: 272000 },
           { slug: "gpt-5.6-luna", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "medium" }], additional_speed_tiers: [], input_modalities: ["text"], context_window: 272000 },
@@ -18400,6 +18405,40 @@ describe("acp: model-independent", () => {
         expect(outputs(listedCallId)).toHaveLength(1);
         expect(outputs(listedCallId)[0]).toContain("Sent to listed-helper");
         expect(codex.requests.map((request) => JSON.parse(request.body).model)).not.toContain(unlistedModel);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        codex.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP provider switch says why the target's model list did not load",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-provider-catalog-reason-");
+      const gateway = startFakeGateway([]);
+      const codex = startAcpFakeCodex({ modelsStatus: 503 });
+      writeSeededAcpChatGptLogin(root.home, codex.accessToken);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_TEST_OPENAI_CODEX_RESPONSES_URL: codex.responsesUrl,
+            FX_TEST_OPENAI_CODEX_MODELS_URL: codex.modelsUrl,
+          },
+        });
+        await startAutoSession(client);
+        const switched = await client.request("session/set_config_option", { configId: "provider", value: "codex" }, 4) as any;
+        expect(switched.error?.message).toBe(
+          "Codex subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment.",
+        );
+        expect(codex.modelRequests.length).toBeGreaterThan(0);
+        expect(JSON.stringify(switched)).not.toContain(codex.accessToken);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
