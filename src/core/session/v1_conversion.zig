@@ -334,6 +334,18 @@ pub fn rememberedId(alloc: Allocator, home: []const u8, workspace: []const u8) !
     };
 }
 
+/// Whether v1's listing shows the root `id`, as `listRoots` does: a root, or a folder whose kind
+/// cannot be told, which it lists as one. It reads only: nothing converts and nothing is written.
+pub fn listsRoot(alloc: Allocator, home: []const u8, id: []const u8) bool {
+    var store = session_store.Store.initReadOnlyFromHome(alloc, home, "/") catch return false;
+    defer store.deinit(alloc);
+    const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
+        error.OutOfMemory => return false,
+        else => return true,
+    };
+    return kind == .root;
+}
+
 /// v1's read-only detail of the root `id`, for `fx session {id}` (D61), or
 /// null when v1 holds no such root. It converts and writes nothing. Caller
 /// owns the result.
