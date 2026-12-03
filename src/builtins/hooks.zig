@@ -5,7 +5,7 @@
 //! the Core hook harness.
 
 const std = @import("std");
-const hooks = @import("../core/hooks/hooks.zig");
+const hooks = @import("../libfx/hooks/hooks.zig");
 const herdr = @import("hooks/herdr.zig");
 
 pub const notifications = @import("hooks/notifications.zig");

@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const command_output_content = @import("../tooling/command_output_content.zig");
+const command_output_content = @import("../tooling/tooling.zig").command_output_content;
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");

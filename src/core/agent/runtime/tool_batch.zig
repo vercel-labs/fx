@@ -4,8 +4,8 @@ const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
 const diff = @import("../../output/diff.zig");
-const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
-const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
+const tool_dispatch = @import("../../tooling/tooling.zig").tool_dispatch;
+const tool_result_errors = @import("../../tooling/tooling.zig").tool_result_errors;
 const result_store = @import("../../session/result_store.zig");
 
 const runtime_config = @import("config.zig");

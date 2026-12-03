@@ -4563,7 +4563,7 @@ test "trace renderer events report what the full ring dropped" {
 }
 
 const TestTranscriptEntry = @import("../../ui/transcript/runtime.zig").TranscriptEntry;
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 
 test "trace transcript keeps semantic table, code block, and thematic rule contents" {
     const alloc = std.testing.allocator;

@@ -27,7 +27,7 @@ pub const ModSkillRoots = if (build_options.libfx) struct {
     }
 } else mods.ModRoots;
 const sort_utils = @import("../../core/shared/sort_utils.zig");
-const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
+const tool_result_limits = @import("../../core/tooling/tooling.zig").tool_result_limits;
 const text_utils = @import("../../core/shared/text_utils.zig");
 const testing_fifo = @import("../../core/shared/testing_fifo.zig");
 

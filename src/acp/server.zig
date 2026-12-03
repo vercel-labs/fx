@@ -49,7 +49,7 @@ const token_pass = @import("../core/gateway/token_pass.zig");
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
-const hooks = @import("../core/hooks/hooks.zig");
+const hooks = @import("../libfx/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
@@ -69,13 +69,13 @@ const subagent_authority = @import("../core/subagent/authority.zig");
 const types = @import("../core/shared/types.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
-const web_fetch_runtime = @import("../core/tooling/web_fetch_runtime.zig");
-const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
+const web_fetch_runtime = @import("../host/tools/web_fetch_runtime.zig");
+const web_search_runtime = @import("../host/tools/web_search_runtime.zig");
 const elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
-const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
-const permissions = @import("../core/permissions/permissions.zig");
-const host_tool_runtime = @import("../core/tooling/host_tool_runtime.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
+const permissions = @import("../libfx/permissions/permissions.zig");
+const host_tool_runtime = @import("../host/tools/host_tool_runtime.zig");
+const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
 const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
 const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -88,7 +88,10 @@ const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const mcp_access_policy = @import("../libfx/mcp/mcp.zig").access_policy;
 const workspace_binding = @import("workspace_binding.zig");
+const configured_providers = @import("configured_providers.zig");
+const provider_set = @import("../core/gateway/provider_set.zig");
 const process_host = @import("process_host/process_host.zig");
+const session_store_paths = @import("../core/session/session_store_paths.zig");
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -109,6 +112,7 @@ const AcpMethod = enum {
     session_close,
     session_list,
     session_delete,
+    session_status,
     session_prompt,
     session_set_config_option,
     session_set_mode,
@@ -136,6 +140,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "session/close")) return .session_close;
         if (std.mem.eql(u8, method, "session/list")) return .session_list;
         if (std.mem.eql(u8, method, "session/delete")) return .session_delete;
+        if (std.mem.eql(u8, method, "session/status")) return .session_status;
         if (std.mem.eql(u8, method, "session/prompt")) return .session_prompt;
         if (std.mem.eql(u8, method, "session/set_config_option")) return .session_set_config_option;
         if (std.mem.eql(u8, method, "session/set_mode")) return .session_set_mode;
@@ -174,6 +179,8 @@ const AcpMethod = enum {
             // the settings (TurnSettings), and the change applies from
             // the next turn, as in the TUI.
             .session_set_config_option,
+            // A snapshot of the session's status, answered at once.
+            .session_status,
             => false,
             .session_list,
             .session_delete,
@@ -399,6 +406,43 @@ pub const Member = struct {
     }
 };
 
+/// The running turn's flags and bookkeeping, embedded by value in its session
+/// (`ActiveSessionState.turn`), so it lives and locks as the session does.
+/// `session()` gets back to the session from `&session.turn`.
+pub const SessionTurn = struct {
+    /// The home of the session store while workspace captures are on, set
+    /// when the session opens; null when they are off (D98).
+    capture_home: ?[]const u8 = null,
+    /// The current turn's workspace captures.
+    turn_capture: turn_capture.TurnCapture = .{},
+    /// The summary of the session's latest finished turn, its times and the
+    /// tokens fx counted, for that turn's response. The turn's worker writes
+    /// it and then answers the prompt (`promptWorkerMain`), so both happen on
+    /// one thread.
+    turn_summary: ?types.TurnSummary = null,
+    cancel_flag: std.atomic.Value(bool) = .init(false),
+    /// Set with `cancel_flag` only by a cancel that stops the turn: the
+    /// client's `session/cancel`, its closed steering, or a host tool it
+    /// cancelled. A steer that cuts the reply short sets `cancel_flag` alone,
+    /// so the turn's workspace captures, which watch this, keep running (D98).
+    /// Cleared as each prompt starts.
+    turn_cancel: std.atomic.Value(bool) = .init(false),
+    /// The host asked the running libfx turn to stop at its next safe point
+    /// (`libfx/yield`). Cleared when a prompt starts.
+    yield_requested: std.atomic.Value(bool) = .init(false),
+    pending_prompt_id: ?jsonrpc.RequestId = null,
+
+    /// The session that holds this turn half.
+    pub fn session(self: *SessionTurn) *ActiveSessionState {
+        return @alignCast(@fieldParentPtr("turn", self));
+    }
+};
+
+test "a session's turn half leads back to its session" {
+    var session: ActiveSessionState = undefined;
+    try std.testing.expectEqual(&session, session.turn.session());
+}
+
 pub const ActiveSessionState = struct {
     /// The process host, which outlives the session. `openSession` sets it; a test
     /// session may leave it null.
@@ -420,6 +464,11 @@ pub const ActiveSessionState = struct {
     /// (`keepIfLastHolder`), the last member's close (`leaveWithInput`), or the close's start. A join that
     /// finds it set is refused (`joinSession`), so no client joins a session whose close has begun.
     close_decided: bool = false,
+    /// The state fx reported last for this session: what `session/status` and `session/list`
+    /// give, and what each state update sent. Set in the hold of `audience_mutex` that sends
+    /// the update, before the update goes out, so status never says running for a turn whose
+    /// idle went out (`tests/tla/acp/AcpSessionState.tla` StatusTruthful). Under `audience_mutex`.
+    reported_state: sh_fx.SessionState = .idle,
     /// The turns running in this session, or null when none runs.
     prompt: ?*ActivePrompt = null,
     /// `&own_workspace`, or the launch workspace for the one session of the
@@ -450,11 +499,6 @@ pub const ActiveSessionState = struct {
     session_id: []u8,
     /// The saved session; null on the wasm host, which keeps `wasm_state`.
     v2: ?*session_adapter.Session = null,
-    /// The home of the session store while workspace captures are on, set
-    /// when the session opens; null when they are off (D98).
-    capture_home: ?[]const u8 = null,
-    /// The current turn's workspace captures.
-    turn_capture: turn_capture.TurnCapture = .{},
     wasm_state: ?session_codec.DurableSessionState = null,
     wasm_revision: ?[]u8 = null,
     /// A session's locks, in the one order every path takes them; a section that holds one takes
@@ -491,20 +535,19 @@ pub const ActiveSessionState = struct {
     /// fields, `fast_mode`, `ultrafast_mode` and `effort`. The request thread
     /// holds it while `session/set_config_option` changes them; a turn holds it
     /// while it picks its credential and copies them, and while it publishes a
-    /// renewed credential. Lock order: `settings_mutex`, then `catalog_mutex`,
-    /// then `session_write_mutex`.
+    /// renewed credential. It is the first lock of the session's order (see
+    /// `session_write_mutex`), and the host's `catalog_mutex` is below all of them.
     settings_mutex: std.Io.Mutex = .init,
     /// Input plus output tokens of the latest main-model completion, the
     /// context `usage_update` reports; 0 until a completion reports both.
     /// `usize` keeps it atomic on wasm32.
     context_used: std.atomic.Value(usize) = .init(0),
-    /// The summary of the session's latest finished turn, its times and the
-    /// tokens fx counted, for that turn's response. The turn's worker writes
-    /// it and then answers the prompt (`promptWorkerMain`), so both happen on
-    /// one thread.
-    turn_summary: ?types.TurnSummary = null,
     model: []u8,
     provider: model_provider.ProviderId = .gateway,
+    /// The configured providers that `provider` is bound to, held for the session:
+    /// its opener's at first, and the connection's that last changed `provider`
+    /// after that. Read under `settings_mutex`, and changed with `provider`.
+    providers: ?*configured_providers.List = null,
     mode: []const u8,
     /// `workspace.root`.
     workspace_root: []const u8,
@@ -545,17 +588,7 @@ pub const ActiveSessionState = struct {
     /// session's turn records more.
     tool_identities: tool_call_identities.Record = .{},
     tool_identities_mutex: std.Io.Mutex = .init,
-    cancel_flag: std.atomic.Value(bool),
-    /// Set with `cancel_flag` only by a cancel that stops the turn: the
-    /// client's `session/cancel`, its closed steering, or a host tool it
-    /// cancelled. A steer that cuts the reply short sets `cancel_flag` alone,
-    /// so the turn's workspace captures, which watch this, keep running (D98).
-    /// Cleared as each prompt starts.
-    turn_cancel: std.atomic.Value(bool) = .init(false),
-    /// The host asked the running libfx turn to stop at its next safe point
-    /// (`libfx/yield`). Cleared when a prompt starts.
-    yield_requested: std.atomic.Value(bool) = .init(false),
-    pending_prompt_id: ?jsonrpc.RequestId,
+    turn: SessionTurn = .{},
     steering: libfx_steering.Runtime = .{},
     /// The steers for the next turn and the queued prompts, which wait for
     /// the running turn to end. Taken with `lockLine`, before every other lock
@@ -577,6 +610,12 @@ pub const ActiveSessionState = struct {
     /// an open turn's tool images can take a session past one window and one
     /// prompt, and what a running session held must reopen.
     staging_needed: StagedTotals = .{},
+
+    /// `host`'s providers with this session's configured ones. The caller holds
+    /// `settings_mutex`, or a lock that a change of `provider` takes.
+    pub fn providerSet(self: *const ActiveSessionState, host: *const Host) provider_set.Set {
+        return configured_providers.setWith(host.cfg.provider_set, self.providers);
+    }
 
     /// The session's hooks runtime, or null (also on Wasm, which runs none).
     pub fn hooksRuntime(self: *ActiveSessionState) ?*runtime_lifecycle.UserHooksRuntime {
@@ -700,7 +739,9 @@ pub const Membership = struct {
 const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
 
 pub const ServerState = struct {
-    configured_providers: @import("../core/config/configured_provider.zig").Registry = .{},
+    /// The configured providers of this connection's settings at `initialize`.
+    /// Each session bound to one and each of its turns hold the list too.
+    providers: ?*configured_providers.List = null,
     alloc: Allocator,
     /// The process's shared parts: its store, leader, session table, catalog,
     /// and runtimes. Every connection of the process points at the same host.
@@ -785,6 +826,8 @@ pub const ServerState = struct {
 
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
+        // No hint reaches this connection's writer after this.
+        self.host.list_watchers.forget(self.host.alloc, self.connection_id);
         if (self.pending_member) |member| {
             markMemberGone(member);
             member.drop();
@@ -818,7 +861,17 @@ pub const ServerState = struct {
         self.permission_rules.deinit(self.alloc);
         self.host_tools.deinit();
         if (self.client_info) |*info| info.deinit();
-        self.configured_providers.deinit(self.alloc);
+        configured_providers.dropOrNull(self.providers);
+    }
+
+    /// This connection's configured providers, borrowed while it lives.
+    pub fn configuredProviders(self: *const ServerState) @import("../core/config/configured_provider.zig").Registry {
+        return configured_providers.registryOf(self.providers);
+    }
+
+    /// The host's providers with this connection's configured ones.
+    pub fn providerSet(self: *const ServerState) provider_set.Set {
+        return configured_providers.setWith(self.host.cfg.provider_set, self.providers);
     }
 };
 
@@ -1159,17 +1212,17 @@ test "ACP provider routes are host-managed only when configured and never leak i
 }
 
 pub fn streamProviderFor(
-    host: *const Host,
+    providers: provider_set.Set,
     provider: model_provider.ProviderId,
 ) @import("../core/agent/stream_provider.zig").Provider {
-    return host.cfg.provider_set.select(provider).agent_stream_or_unavailable();
+    return providers.select(provider).agent_stream_or_unavailable();
 }
 
 pub fn catalogProviderFor(
-    host: *const Host,
+    providers: provider_set.Set,
     provider: model_provider.ProviderId,
 ) ?@import("../core/gateway/model_catalog.zig").Provider {
-    return host.cfg.provider_set.select(provider).model_catalog;
+    return providers.select(provider).model_catalog;
 }
 
 pub fn refreshModelCredential(
@@ -1460,6 +1513,92 @@ pub const Audience = struct {
         self.session.audience_mutex.unlock(io_mod.getIo());
     }
 };
+
+/// Makes `state` the state that `session/status` and `session/list` give for the audience's
+/// session, and sends it to each member that lists `sh.fx/sessionState`, in this hold, so the
+/// state is set before its update goes out (`tests/tla/acp/AcpSessionState.tla` StatusTruthful).
+/// An unchanged state without a stop sends nothing. A failed write is traced: the state update is a
+/// hint, and the member's own write path drops a client that left. The caller holds
+/// `audience_mutex`; the audience starts and ends at its first member.
+pub fn reportStateLocked(audience: *Audience, state: sh_fx.SessionState, stop: ?sh_fx.StopInfo) void {
+    const session = audience.session;
+    if (session.reported_state == state and stop == null) return;
+    session.reported_state = state;
+    if (session.members.items.len == 0 or !audience.anyLists(.session_state)) return;
+    const alloc = session.members.items[0].host.alloc;
+    var params: std.Io.Writer.Allocating = .init(alloc);
+    defer params.deinit();
+    sh_fx.writeStateUpdateParams(&params.writer, session.session_id, state, stop) catch |err| {
+        debug_trace.logf("acp", "event=state_update_not_built session={s} state={s} err={s}", .{ session.session_id, state.jsonString(), @errorName(err) });
+        return;
+    };
+    audience.next_member = 0;
+    defer audience.next_member = 0;
+    audience.writeEach(alloc, sh_fx.method.session_state_update, .{ .extension = .session_state }, params.written(), null) catch |err| {
+        debug_trace.logf("acp", "event=state_update_dropped session={s} state={s} err={s}", .{ session.session_id, state.jsonString(), @errorName(err) });
+    };
+}
+
+/// `reportStateLocked` in its own hold of `audience_mutex`.
+pub fn reportState(session: *ActiveSessionState, state: sh_fx.SessionState) void {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    reportStateLocked(&audience, state, null);
+}
+
+/// Reports the end of `session`'s turn as idle with the turn's stop: its stop reason, by the name
+/// `protocol` gives it, or the error that answers its prompt. A turn that never reported running,
+/// such as one whose prompt was refused before it started, reports nothing.
+/// Returns whether it reported, so the caller knows the turn ran.
+fn reportTurnEnd(session: *ActiveSessionState, outcome: prompt_handler.TerminalOutcome, protocol: acp_types.PromptProtocol) bool {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    if (session.reported_state == .idle) return false;
+    const stop: sh_fx.StopInfo = switch (outcome) {
+        .stop_reason => |reason| .{ .reason = protocol.stopReasonString(reason) },
+        .rpc_error => |rpc_error| .{ .failure = .{ .code = rpc_error.code, .message = rpc_error.message } },
+    };
+    reportStateLocked(&audience, .idle, stop);
+    return true;
+}
+
+/// Tells the connections that listed `session`'s folder that its list changed. The caller has
+/// saved the change, and holds none of the session's locks (`ListWatchers.hint` writes to other
+/// connections). A session the store doesn't keep is in no list.
+pub fn hintListChanged(session: *ActiveSessionState) void {
+    if (session.v2 == null) return;
+    const host = session.host orelse return;
+    host.list_watchers.hint(host.alloc, session_store_paths.normalizeWorkspaceRoot(session.workspace_root));
+}
+
+/// Writes `session`'s reported state to a client that opens it, through `writer`, when its
+/// `extensions` list `sh.fx/sessionState`: after any replay and before the open's answer. The
+/// caller holds `audience_mutex`, so no state change comes between this one and the client's listing.
+pub fn writeStateToOpenerLocked(session: *ActiveSessionState, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) !void {
+    if (!extensions.contains(.session_state)) return;
+    var params: std.Io.Writer.Allocating = .init(alloc);
+    defer params.deinit();
+    try sh_fx.writeStateUpdateParams(&params.writer, session.session_id, session.reported_state, null);
+    try writer.writeNotification(alloc, sh_fx.method.session_state_update, params.written());
+}
+
+/// The state `session_id` reports when this process holds it in memory, for any connection, or
+/// null when it holds no such session.
+pub fn openSessionState(state: *ServerState, session_id: []const u8) ?sh_fx.SessionState {
+    if (findSession(state, session_id)) |session| return reportedState(session);
+    if (comptime !follow_supported) return null;
+    const shared = &state.host.shared;
+    shared.mutex.lockUncancelable(io_mod.getIo());
+    defer shared.mutex.unlock(io_mod.getIo());
+    const session = shared.findLocked(session_id) orelse return null;
+    return reportedState(session);
+}
+
+fn reportedState(session: *ActiveSessionState) sh_fx.SessionState {
+    session.audience_mutex.lockUncancelable(io_mod.getIo());
+    defer session.audience_mutex.unlock(io_mod.getIo());
+    return session.reported_state;
+}
 
 /// Sends the list of clients to each member that lists `sh.fx/sessionClients`, while a membership
 /// change is pending. A member whose write fails is dropped, and the list goes out again without
@@ -2075,10 +2214,16 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     session.toolbox_behind = state.toolbox_behind;
     session.auto_compact_percent = state.auto_compact_percent;
     session.context_enabled = state.context_enabled;
+    // A session in its own folder takes that folder's settings, as the TUI and `fx ask` do.
+    if (binding) |staged| {
+        session.agent_step_limit = staged.folder.agent_step_limit;
+        session.max_tool_result_bytes = staged.folder.max_tool_result_bytes;
+        session.context_enabled = staged.folder.context_enabled;
+    }
     session.session_titles = state.session_titles;
     session.cache_warming = state.cache_warming;
     session.workspace_capture = state.workspace_capture;
-    session.capture_home = if (!session.workspace_capture)
+    session.turn.capture_home = if (!session.workspace_capture)
         null
     else if (sessionsStore(state.host)) |store|
         store.home
@@ -2105,6 +2250,7 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     opener.list_held = true;
     _ = listMemberLocked(session, opener);
     addMembershipLocked(state, session, opener);
+    session.providers = configured_providers.holdOrNull(state.providers);
     // Without `follow_supported` no other connection can follow the session.
     if (comptime follow_supported) {
         {
@@ -2998,7 +3144,7 @@ fn destroySession(state: *ServerState, active: *ActiveSessionState) void {
     }
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.
-    active.turn_capture.deinit();
+    active.turn.turn_capture.deinit();
     if (comptime has_v2_session_store) {
         if (active.v2) |v2| v2.close();
     }
@@ -3009,6 +3155,7 @@ fn destroySession(state: *ServerState, active: *ActiveSessionState) void {
     active.report_calls.deinit(std.heap.c_allocator);
     active.web_search_runtime.deinit();
     freeSessionCredential(state.alloc, active);
+    configured_providers.dropOrNull(active.providers);
     // The copy goes before the store is freed; a turn's copy is never kept past its session.
     active.running_copy.release(state.alloc, .session_released);
     // Each follower is owned by its own connection; only the list is freed here.
@@ -3169,6 +3316,15 @@ pub fn liveSessionModeId(host: *Host, session: *ActiveSessionState) []const u8 {
     host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
     defer host.subagent_authority_mutex.unlock(io_mod.getIo());
     return session.mode;
+}
+
+/// The mode `session` works in now and the permission mode it enforces, read in one hold of the lock
+/// `session/set_mode` writes them under, so both come from the same mode. The caller holds no lock after
+/// the line in the session's order (see `ActiveSessionState.session_write_mutex`).
+fn liveSessionMode(host: *Host, session: *ActiveSessionState) StartingMode {
+    host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer host.subagent_authority_mutex.unlock(io_mod.getIo());
+    return .{ .id = session.mode, .permission_mode = session.permission_mode };
 }
 
 /// The authority resolver's parent mode for `parent_id`: the root session's live mode. A child with no mode of
@@ -3646,7 +3802,7 @@ fn putOutboundRequest(session: *ActiveSessionState, state: *Member, pending: Pen
     if (state.input_ended) return null;
     // A request that starts after its session was cancelled or closed is refused too, so
     // session/close and session/load never wait on it. The next prompt clears the flag.
-    if (session.cancel_flag.load(.seq_cst)) return null;
+    if (session.turn.cancel_flag.load(.seq_cst)) return null;
     if (state.next_outbound_request_id > @as(u64, @intCast(std.math.maxInt(i64)))) return null;
     session.outbound.mutex.lockUncancelable(io);
     defer session.outbound.mutex.unlock(io);
@@ -4158,6 +4314,8 @@ pub fn writePermissionQuestion(
     var audience = lockAudience(session);
     defer audience.unlock();
     try storeOpenQuestion(session, question, sender_params, other_params);
+    // The turn waits for this answer: the state says so before the requests go out.
+    reportStateLocked(&audience, .requires_action, null);
     const sender = promptSender(session);
     for (session.members.items) |member| {
         if (hasQuestionEntry(session, question.id, member.connection_id)) continue;
@@ -4294,6 +4452,8 @@ pub fn awaitPermissionQuestion(session: *ActiveSessionState, question: Permissio
     var cancels: RequestList = .{};
     const winner_or_null = takeQuestionWinner(session, alloc, question.id, &cancels);
     for (cancels.items[0..cancels.len]) |request| publishRequestCancellationLocked(session, &audience, request);
+    // The turn goes on with the answer, or without one.
+    if (session.reported_state == .requires_action) reportStateLocked(&audience, .running, null);
     var winner = winner_or_null orelse return .deny;
     defer winner.deinit(alloc);
     if (winner.cancelled or winner.error_json != null) return .deny;
@@ -4521,6 +4681,7 @@ pub fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !v
         .session_resume => sessions.handleResumeSession(state, alloc, msg),
         .session_close => handleCloseSession(state, alloc, msg),
         .session_list => sessions.handleListSessions(state, alloc, msg),
+        .session_status => sessions.handleSessionStatus(state, alloc, msg),
         .session_set_config_option => handleSetConfigOption(state, alloc, msg),
         .session_set_mode => handleSetMode(state, alloc, msg),
         .libfx_checkpoint => handleKernelCheckpoint(state, alloc, msg),
@@ -4768,7 +4929,7 @@ fn handleKernelHandoff(
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    if (active.steering.requestHandoff(&active.cancel_flag)) {
+    if (active.steering.requestHandoff(&active.turn.cancel_flag)) {
         debug_trace.logf("acp", "libfx handoff interrupts the streaming reply", .{});
     }
     try state.writer.writeResponse(alloc, msg.id, "null");
@@ -4799,7 +4960,7 @@ fn handleKernelYield(
         .code = ErrorCode.invalid_params,
         .message = sh_fx.method.session_yield ++ " needs a journal to keep the turn in",
     });
-    active.yield_requested.store(true, .seq_cst);
+    active.turn.yield_requested.store(true, .seq_cst);
     debug_trace.logf("acp", "libfx yield requested", .{});
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
@@ -5013,6 +5174,8 @@ fn deliveredDecision(outcome: DeliveryOutcome) ?PromptDecision {
 /// (`startClaimedTurn`).
 fn claimTurnLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message, session: *ActiveSessionState) !*ActivePrompt {
     const own_member = ownMember(state, session);
+    // The mode the turn starts with (`ActivePrompt.mode`).
+    const mode = liveSessionMode(state.host, session);
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -5021,15 +5184,15 @@ fn claimTurnLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Me
         .alloc = alloc,
         .msg = try cloneMessage(alloc, msg),
         .from = own_member.connection_id,
-        .mode = session.mode,
-        .permission_mode = session.permission_mode,
+        .mode = mode.id,
+        .permission_mode = mode.permission_mode,
         .usage_shown = own_member.extensions.contains(.usage),
         .delivery_shown = own_member.extensions.contains(.prompt_delivery),
         .keep_turn = keepsTurns(own_member),
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
-    session.turn_cancel.store(false, .seq_cst);
-    session.cancel_flag.store(false, .seq_cst);
+    session.turn.turn_cancel.store(false, .seq_cst);
+    session.turn.cancel_flag.store(false, .seq_cst);
     clearYieldRequest(session);
     session.steering.open(state.alloc);
     session.waiting_prompts.worker_running = true;
@@ -5136,7 +5299,7 @@ fn deliverSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?js
     // A steer cuts a streaming reply short, as in the fx CLI.
     return .{ .steered = .{
         .bytes = text.len,
-        .interrupts_reply = session.steering.claimInterrupt(&session.cancel_flag),
+        .interrupts_reply = session.steering.claimInterrupt(&session.turn.cancel_flag),
     } };
 }
 
@@ -5856,7 +6019,7 @@ fn handleKernelSteer(
     };
     // While the model streams a reply, the steer cuts it short, as in the fx
     // CLI. The turn shows the steer when a boundary places it.
-    if (active.steering.claimInterrupt(&active.cancel_flag)) {
+    if (active.steering.claimInterrupt(&active.turn.cancel_flag)) {
         debug_trace.logf("acp", "libfx steer interrupts the streaming reply bytes={d}", .{text.string.len});
     }
     try state.writer.writeResponse(alloc, msg.id, "null");
@@ -6134,7 +6297,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     var mode = active.mode;
     var permission_mode = active.permission_mode;
     while (true) {
-        awaitTokenPassForPrompt(host, &session.cancel_flag);
+        awaitTokenPassForPrompt(host, &session.turn.cancel_flag);
         // The turn takes over the input's log record, delivering it or, if it fails before it
         // starts, withdrawing it.
         const input_id = active.input_id;
@@ -6195,12 +6358,13 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             if (hold.taken) |taken| {
                 var waiting = taken;
                 if (startNextTurn(active, session, &waiting)) {
-                    session.turn_cancel.store(false, .seq_cst);
-                    session.cancel_flag.store(false, .seq_cst);
+                    session.turn.turn_cancel.store(false, .seq_cst);
+                    session.turn.cancel_flag.store(false, .seq_cst);
                     clearYieldRequest(session);
                     session.steering.open(host.alloc);
-                    mode = session.mode;
-                    permission_mode = session.permission_mode;
+                    const live = liveSessionMode(host, session);
+                    mode = live.id;
+                    permission_mode = live.permission_mode;
                     break :next waiting;
                 } else |err| {
                     debug_trace.logf("acp", "failed to start the next waiting turn err={s}", .{@errorName(err)});
@@ -6221,6 +6385,9 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             break :next null;
         };
 
+        // The turn's last update went out; its idle comes before its answer. Its save, and a title
+        // the turn installed, changed the session's list: the hint follows, before the answer.
+        if (reportTurnEnd(session, outcome, .of(host.cfg.minimalKernel()))) hintListChanged(session);
         publishTurnOutcome(active, ended_from, ended_msg.id, ended_group, outcome, finished);
         withdrawLeavingInputs(session, cancelled_steers, &.{});
         for (cancelled_steers) |steer| answerCancelled(host, session, steer.from, steer.request_id);
@@ -6242,6 +6409,8 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             }
             var waiting = taken;
             defer waiting.deinit(host.alloc);
+            // The next turn runs from here: its state comes before the steers it starts with.
+            reportState(session, .running);
             switch (waiting) {
                 .steers => |steers| {
                     active.input_id = acceptedInputForNextTurn(active.alloc, session, steers.items);
@@ -6261,7 +6430,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
 
 /// A new prompt clears a libfx yield request that the turn before it never reached.
 fn clearYieldRequest(session: *ActiveSessionState) void {
-    if (session.yield_requested.swap(false, .seq_cst)) {
+    if (session.turn.yield_requested.swap(false, .seq_cst)) {
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
     }
 }
@@ -6421,13 +6590,13 @@ fn publishStartingSteers(session: *ActiveSessionState, alloc: Allocator, steers:
 /// At a cancel boundary of a libfx turn: whether steering, not the user,
 /// cancelled it, and why. A steer's cancel is spent so the turn goes on.
 pub fn takeSteeringInterrupt(active: *ActiveSessionState) ?libfx_steering.Runtime.Interrupt {
-    return active.steering.takeInterrupt(&active.cancel_flag);
+    return active.steering.takeInterrupt(&active.turn.cancel_flag);
 }
 
 /// Spends a steer's interrupt the running libfx turn no longer needs, so its
 /// cancel flag reports only a user cancel.
 pub fn releaseSteeringInterrupt(active: *ActiveSessionState) void {
-    active.steering.releaseInterrupt(&active.cancel_flag);
+    active.steering.releaseInterrupt(&active.turn.cancel_flag);
 }
 
 /// Records that the running libfx turn's step works on an announced tool call.
@@ -6443,7 +6612,7 @@ pub fn steeringHandoffPending(active: *ActiveSessionState) bool {
 /// Records what the running libfx turn's current step does, which decides
 /// whether a queued steer interrupts it.
 pub fn noteSteeringPhase(active: *ActiveSessionState, step: u64, phase: libfx_steering.Phase) void {
-    if (active.steering.notePhase(step, phase, &active.cancel_flag)) {
+    if (active.steering.notePhase(step, phase, &active.turn.cancel_flag)) {
         debug_trace.logf("acp", "queued libfx steer interrupts the streaming reply step={d}", .{step});
     }
 }
@@ -6451,13 +6620,13 @@ pub fn noteSteeringPhase(active: *ActiveSessionState, step: u64, phase: libfx_st
 /// Whether the `queued` steers a web host holds should interrupt the running
 /// libfx turn's streaming reply now; if so the turn's cancel flag is set.
 pub fn claimHostSteeringInterrupt(active: *ActiveSessionState, queued: usize) bool {
-    return active.steering.claimHostInterrupt(queued, &active.cancel_flag);
+    return active.steering.claimHostInterrupt(queued, &active.turn.cancel_flag);
 }
 
 /// A handoff a web host holds for the running libfx turn: the turn ends at its
 /// next safe point, as with `_sh.fx/session/end_turn_for_steer`.
 pub fn noteHostSteeringHandoff(active: *ActiveSessionState) void {
-    _ = active.steering.requestHandoff(&active.cancel_flag);
+    _ = active.steering.requestHandoff(&active.turn.cancel_flag);
 }
 
 /// A boundary of a libfx turn whose web host keeps the steering queue.
@@ -6612,7 +6781,7 @@ fn stopResponse(active: *ActivePrompt, stop_reason: acp_types.StopReason, usage:
         &response.writer,
         stop_reason,
         active.usage,
-        active.session.turn_summary,
+        active.session.turn.turn_summary,
         usage,
         .of(active.host.cfg.minimalKernel()),
     );
@@ -7125,8 +7294,6 @@ const TokenPassFixture = struct {
             .permission_mode = .ask,
             .permission_rules = .{},
             .session_rt = .{ .max_history_turns = 0 },
-            .cancel_flag = std.atomic.Value(bool).init(false),
-            .pending_prompt_id = null,
         };
         self.session.host = &self.host;
         return &self.session;
@@ -7296,7 +7463,7 @@ test "ACP prompt's Token Pass wait ends as soon as session/cancel arrives, not w
     var reader: ReaderDuringWait = .{ .state = state, .session = session, .input = .session_cancel };
     FakeAwakeClock.releaseAt(3, &reader.due);
     const thread = try std.Thread.spawn(.{}, ReaderDuringWait.run, .{&reader});
-    awaitTokenPassForPrompt(state.host, &session.cancel_flag);
+    awaitTokenPassForPrompt(state.host, &session.turn.cancel_flag);
     thread.join();
 
     try std.testing.expectEqual(@as(i64, 3), FakeAwakeClock.elapsedMs());
@@ -7316,7 +7483,7 @@ test "ACP prompt's Token Pass wait ends as soon as the client's input ends, not 
     var reader: ReaderDuringWait = .{ .state = state, .session = session, .input = .end_of_input };
     FakeAwakeClock.releaseAt(3, &reader.due);
     const thread = try std.Thread.spawn(.{}, ReaderDuringWait.run, .{&reader});
-    awaitTokenPassForPrompt(state.host, &session.cancel_flag);
+    awaitTokenPassForPrompt(state.host, &session.turn.cancel_flag);
     thread.join();
 
     try std.testing.expectEqual(@as(i64, 3), FakeAwakeClock.elapsedMs());
@@ -7550,10 +7717,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         state.provider = startup.provider;
         state.process_provider_override = config_runtime.providerEnvOverride() != null;
     }
-    state.configured_providers.deinit(alloc);
-    state.configured_providers = startup.configured_providers;
+    const providers = try configured_providers.List.create(alloc, startup.configured_providers);
     startup.configured_providers = .{};
-    state.host.cfg.provider_set.definitions = state.configured_providers.definitions;
+    configured_providers.dropOrNull(state.providers);
+    state.providers = providers;
     state.gateway_source_preference = startup.credential_source_preference;
     state.configured_model = try alloc.dupe(u8, startup.configured_model);
 
@@ -7657,19 +7824,28 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
 
     if (!state.host.cfg.minimalKernel()) {
-        const startup_catalog = catalogProviderFor(state.host, state.provider) orelse
+        const startup_catalog = catalogProviderFor(state.providerSet(), state.provider) orelse
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
                 .message = "Selected provider is unavailable in this host",
             });
         // Nothing in the reply needs the catalog, so its first load runs
-        // while the client goes on (`awaitFirstCatalogLoad`).
-        state.host.capability_resolver.startLoad(state.host.alloc, startup_catalog, serverCatalogInput(state, null));
+        // while the client goes on (`awaitFirstCatalogLoad`). Other
+        // connections' sessions load and read the catalog meanwhile.
+        {
+            lockCatalog(state.host);
+            defer unlockCatalog(state.host);
+            state.host.capability_resolver.startLoad(state.host.alloc, startup_catalog, serverCatalogInput(state, null));
+        }
         // The checks below read the start model, which the catalog's Token
         // Pass marks can change, so a check that reads the catalog takes its
         // first load and the answer first.
         if (startupChecksReadCatalog(state)) {
-            _ = try resolveSelectedModelCapabilities(state, startup_catalog);
+            {
+                lockCatalog(state.host);
+                defer unlockCatalog(state.host);
+                _ = try resolveSelectedModelCapabilities(state, startup_catalog);
+            }
             if (comptime !host_target.is_wasm) takeTokenPassAnswer(state);
         }
     }
@@ -7755,6 +7931,8 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
         .mcp_servers = state.host.cfg.allowsAcpMcp(),
         .extensions = agentExtensions(state.host.cfg.minimalKernel()),
         .session_delete = host_target.is_wasm,
+        // The web core holds one session and keeps no store, so it doesn't answer `session/status`.
+        .session_status = !host_target.is_wasm,
         .system_prompt = !host_target.is_wasm and !state.host.cfg.minimalKernel(),
         // fx takes only what ACP v1 defines and fx's MCP engine speaks: stdio and
         // HTTP.
@@ -7775,6 +7953,7 @@ fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
     } else if (!host_target.is_wasm) {
         set.insert(.prompt_delivery);
     }
+    if (!host_target.is_wasm) set.setUnion(.initMany(&.{ .session_state, .list_changes }));
     return set;
 }
 
@@ -7783,6 +7962,8 @@ fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
 /// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
 /// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
 /// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
+/// The caller holds the catalog lock: other connections' sessions load and
+/// read the catalog meanwhile.
 fn resolveSelectedModelCapabilities(
     state: *ServerState,
     provider: model_catalog.Provider,
@@ -7793,7 +7974,7 @@ fn resolveSelectedModelCapabilities(
         provider,
         serverCatalogInput(state, &cancel_flag),
         state.selected_model,
-        state.host.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
+        state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
 }
@@ -7832,12 +8013,34 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 /// no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.host.cfg.minimalKernel()) return;
-    const provider = catalogProviderFor(state.host, state.provider) orelse return;
+    const provider = catalogProviderFor(state.providerSet(), state.provider) orelse return;
     const input = serverCatalogInput(state, null);
+    lockCatalog(state.host);
+    defer unlockCatalog(state.host);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the connection's own.
     if (state.host.capability_resolver.holdsCatalogFor(provider, input.access)) return;
     try state.host.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
+}
+
+/// The selected model's capabilities for a start override's check, or null
+/// when the catalog cannot say: there is no catalog for its first load, or the
+/// lookup failed, and the turn-time check is the backstop. The caller holds
+/// the catalog lock, and reads the borrowed effort list under it.
+fn overrideCapabilitiesLocked(state: *ServerState) model_capabilities.ResolveError!?model_capabilities.Capabilities {
+    var capabilities: model_capabilities.Capabilities = undefined;
+    if (state.host.capability_resolver.state == .idle) {
+        // `initialize` does not wait for the catalog's first load, and a
+        // libfx core starts none; explicit effort and fast overrides are the
+        // creation-time consumers that need it.
+        const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse return null;
+        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
+    } else {
+        const fallback = state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model);
+        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
+    }
+    if (state.host.capability_resolver.state == .failed) return null;
+    return capabilities;
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after
@@ -7849,23 +8052,14 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     state.effort = effort;
     if (effort.isDefault()) return true;
 
-    const bundle = state.host.cfg.provider_set.select(state.provider);
-    const fallback = bundle.fallbackModelCapabilities(state.selected_model);
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.host.capability_resolver.state == .idle) {
-        // `initialize` does not wait for the catalog's first load, and a
-        // libfx core starts none; explicit effort and fast overrides are the
-        // creation-time consumers that need it.
-        const catalog_provider = catalogProviderFor(state.host, state.provider) orelse return true;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
-    }
-    // A failed catalog lookup cannot name the supported set; the turn-time
-    // capability check remains the backstop.
-    if (state.host.capability_resolver.state == .failed) return true;
-
-    const rejection = effortOverrideRejection(alloc, capabilities, effort, state.selected_model) catch {
+    const checked: Allocator.Error!?[]u8 = checked: {
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        // A failed catalog lookup cannot name the supported set.
+        const capabilities = (try overrideCapabilitiesLocked(state)) orelse return true;
+        break :checked effortOverrideRejection(alloc, capabilities, effort, state.selected_model);
+    };
+    const rejection = checked catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate reasoning effort",
@@ -7956,21 +8150,14 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     state.fast_mode = fast;
     if (!fast) return true;
 
-    const bundle = state.host.cfg.provider_set.select(state.provider);
-    const fallback = bundle.fallbackModelCapabilities(state.selected_model);
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.host.capability_resolver.state == .idle) {
-        // Shares the effort override's one-shot catalog resolve: creation is
-        // the only point that can reject before any turn runs.
-        const catalog_provider = catalogProviderFor(state.host, state.provider) orelse return true;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
-    }
-    // A failed catalog lookup cannot confirm a fast path; the turn-time
-    // capability gate remains the backstop.
-    if (state.host.capability_resolver.state == .failed) return true;
-
+    // Shares the effort override's one-shot catalog resolve: creation is
+    // the only point that can reject before any turn runs.
+    const capabilities = capabilities: {
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        // A failed catalog lookup cannot confirm a fast path.
+        break :capabilities (try overrideCapabilitiesLocked(state)) orelse return true;
+    };
     const rejection = fastOverrideRejection(alloc, capabilities, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -8031,13 +8218,20 @@ fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     if (state.provider != .gateway) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
     }
-    const catalog_provider = catalogProviderFor(state.host, state.provider) orelse
+    const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
-    const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    if (state.host.capability_resolver.state == .failed) {
+    var verified = true;
+    const rejection = rejection: {
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
+        verified = state.host.capability_resolver.state != .failed;
+        if (!verified) break :rejection null;
+        break :rejection try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);
+    };
+    if (!verified) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode requires a verified Gateway model catalog");
     }
-    const rejection = try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);
     if (rejection) |message| {
         defer alloc.free(message);
         return writeUltrafastOverrideFailure(state, alloc, msg, message);
@@ -8197,6 +8391,7 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     var active: ActiveSessionState = undefined;
     active.client_writer = frame_writer.Writer.initCallback(&active, forwardToMain);
     active.provider = .gateway;
+    active.providers = null;
     active.subagent_host = null;
 
     try refreshModelCatalogForOptions(&state, &active);
@@ -8230,8 +8425,8 @@ fn handleCancel(session: *ActiveSessionState, notify_client: bool) void {
     // then clears the flag, or after it, which stops that turn. If the flag were
     // set before the lock, a claim could run in between and the cancel would
     // stop the next turn.
-    session.turn_cancel.store(true, .seq_cst);
-    session.steering.cancelForUser(&session.cancel_flag);
+    session.turn.turn_cancel.store(true, .seq_cst);
+    session.steering.cancelForUser(&session.turn.cancel_flag);
     session.waiting_prompts.unlock();
     // A prompt waiting for its subagents' reports stops waiting.
     session.worker.nudgeWaiter();
@@ -8644,7 +8839,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .code = ErrorCode.invalid_params,
                 .message = "Invalid provider",
             });
-        const target = parsed_provider.bind(state.configured_providers) catch
+        const target = parsed_provider.bind(state.configuredProviders()) catch
             return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
         const session = target_session;
         if (!target.eql(session.provider)) {
@@ -8694,7 +8889,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Credential cannot authorize the selected provider",
                 });
             };
-            const catalog_provider = catalogProviderFor(state.host, target) orelse
+            const catalog_provider = catalogProviderFor(state.providerSet(), target) orelse
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
                     .message = "Selected provider is unavailable in this host",
@@ -8756,6 +8951,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 alloc,
                 session,
                 target,
+                state.providers,
                 selected_model,
             ) catch {
                 return state.writer.writeError(alloc, msg.id, .{
@@ -8841,6 +9037,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         });
     }
 
+    // Read before the catalog lock, which is below `subagent_authority_mutex` in the order.
+    const mode_id = liveSessionModeId(state.host, target_session);
     lockCatalog(state.host);
     defer unlockCatalog(state.host);
     try refreshModelCatalogForOptionsLocked(state, target_session);
@@ -8852,7 +9050,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         try session_info.writeProviderConfigOption(
             &out.writer,
             target_session.provider,
-            state.configured_providers.definitions,
+            state.configuredProviders().definitions,
         );
         try out.writer.writeAll(",");
     }
@@ -8862,7 +9060,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         state.host.capability_resolver.catalogEntries(),
     );
     try out.writer.writeAll(",");
-    try session_info.writeModeConfigOption(&out.writer, state.host.cfg.mode_registry, target_session.mode, own_member.extensions.contains(.permission_mode));
+    try session_info.writeModeConfigOption(&out.writer, state.host.cfg.mode_registry, mode_id, own_member.extensions.contains(.permission_mode));
     if (sessions.effortConfigState(state, target_session)) |config| {
         try out.writer.writeAll(",");
         try session_info.writeEffortConfigOption(&out.writer, config.efforts, config.current);
@@ -8895,7 +9093,7 @@ pub fn refreshModelCatalogForOptions(state: *ServerState, active: *const ActiveS
 pub fn refreshModelCatalogForOptionsLocked(state: *ServerState, active: *const ActiveSessionState) !void {
     if (comptime host_target.is_wasm) return;
     if (state.host.cfg.minimalKernel()) return;
-    const provider = catalogProviderFor(state.host, active.provider) orelse return;
+    const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
     // A refresh replaces the catalog's entries. A working subagent reads its
     // own copy of the catalog (`ModelRoute` in prompt.zig), so a refresh frees
     // nothing it reads. The refresh is skipped while the session's subagents
@@ -8940,6 +9138,7 @@ fn commitActiveSessionProvider(
     alloc: Allocator,
     session: *ActiveSessionState,
     provider: model_provider.ProviderId,
+    providers: ?*configured_providers.List,
     model: []const u8,
 ) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -8951,6 +9150,10 @@ fn commitActiveSessionProvider(
     alloc.free(session.model);
     session.model = staged_model;
     session.provider = provider;
+    // A running turn holds the list it started with.
+    const previous = session.providers;
+    session.providers = configured_providers.holdOrNull(providers);
+    configured_providers.dropOrNull(previous);
 }
 
 /// A v2 session stores its preferences as one value, so every change
@@ -9166,7 +9369,7 @@ fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast:
 }
 
 fn activeSessionCapabilities(state: *ServerState, session: *const ActiveSessionState) model_capabilities.Capabilities {
-    const bundle = state.host.cfg.provider_set.select(session.provider);
+    const bundle = session.providerSet(state.host).select(session.provider);
     lockCatalog(state.host);
     defer unlockCatalog(state.host);
     return state.host.capability_resolver.available(session.model, bundle.fallbackModelCapabilities(session.model));
@@ -9652,8 +9855,6 @@ test "applySessionMode uses registered mode policy and ignores unknown modes" {
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
 
@@ -9860,8 +10061,6 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
     defer session.outbound.pending.deinit(alloc);
@@ -9869,14 +10068,14 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
     defer releaseTestSession(&state, &session);
     session.steering.open(alloc);
     defer session.steering.deinit(alloc);
-    _ = session.steering.notePhase(1, .reply, &session.cancel_flag);
+    _ = session.steering.notePhase(1, .reply, &session.turn.cancel_flag);
     try session.steering.enqueue(alloc, "use tabs");
-    try std.testing.expect(session.steering.claimInterrupt(&session.cancel_flag));
-    try std.testing.expect(session.cancel_flag.load(.seq_cst));
+    try std.testing.expect(session.steering.claimInterrupt(&session.turn.cancel_flag));
+    try std.testing.expect(session.turn.cancel_flag.load(.seq_cst));
     // The turn's workspace captures keep running (D98).
-    try std.testing.expect(!session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!session.turn.turn_cancel.load(.seq_cst));
     handleCancel(&session, false);
-    try std.testing.expect(session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(session.turn.turn_cancel.load(.seq_cst));
 }
 
 test "ACP outbound waiters resolve to deny on cancellation" {
@@ -9980,8 +10179,6 @@ test "ACP session cancel_flag refuses new outbound requests until a new prompt c
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
     defer session.outbound.pending.deinit(alloc);
@@ -9999,7 +10196,7 @@ test "ACP session cancel_flag refuses new outbound requests until a new prompt c
     try std.testing.expect(cancelled.cancelled);
 
     // The next prompt clears the flag, and its requests reach the client again.
-    session.cancel_flag.store(false, .seq_cst);
+    session.turn.cancel_flag.store(false, .seq_cst);
     const after_reset = (try beginOutboundRequest(&session, .elicitation)).?;
     handleClientResponse(&state, alloc, &.{
         .id = .{ .integer = @intCast(after_reset.id) },
@@ -10209,8 +10406,6 @@ fn openHandOffTestSession(state: *ServerState, session_id: []const u8) !*ActiveS
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 8 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, null);
 }
 
@@ -10982,6 +11177,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     active.model = try alloc.dupe(u8, "old-model");
     defer alloc.free(active.model);
     active.provider = .gateway;
+    active.providers = null;
     active.effort = .auto;
     active.fast_mode = false;
     active.ultrafast_mode = false;
@@ -10989,7 +11185,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     try std.testing.expect(active.ultrafast_mode);
     active.ultrafast_mode = false;
     try commitActiveSessionModel(alloc, &active, "new-model");
-    try commitActiveSessionProvider(alloc, &active, .codex, "child-model");
+    try commitActiveSessionProvider(alloc, &active, .codex, null, "child-model");
     try commitActiveSessionEffort(alloc, &active, .literal("high"));
     {
         var preferences = try v2.currentPreferences(alloc);
@@ -11290,8 +11486,6 @@ test "a session is in the shared table until it closes, and a follower is droppe
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 8 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, null);
 
     // Open, the session is in the table, where another connection can find it.
@@ -11357,8 +11551,6 @@ fn openAnswerSession(alloc: Allocator, owner: *ServerState, follower: *ServerSta
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 8 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, null);
     try joinMemberForTest(session, follower);
     return session;
@@ -11568,7 +11760,7 @@ const LastLeaveWorker = struct {
     fn run(self: *LastLeaveWorker) void {
         var waited: u64 = 0;
         while (waited < lock_cycle_timeout_ms) : (waited += 1) {
-            if (self.wait_for_cancel and self.session.cancel_flag.load(.acquire)) {
+            if (self.wait_for_cancel and self.session.turn.cancel_flag.load(.acquire)) {
                 self.stopped = true;
                 break;
             }
@@ -12473,7 +12665,7 @@ test "a follower that does not list usage gets its answer without the usage meta
     defer follower.deinit();
     state.extensions = sh_fx.Set.initMany(&.{.usage});
     const session = try openAnswerSession(alloc, &state, &follower);
-    session.turn_summary = .{};
+    session.turn.turn_summary = .{};
 
     var owner_turn = answerTestPrompt(&state, session, 1);
     publishTurnOutcome(&owner_turn, 1, .{ .integer = 7 }, &.{}, .{ .stop_reason = .end_turn }, null);
@@ -13429,7 +13621,7 @@ test "a follower's $/cancel_request with its own running prompt's id stops that 
 
     // The follower cancels request 4, the prompt its own connection started.
     handleRequestCancellation(&follower, alloc, "{\"requestId\":4}");
-    try std.testing.expect(session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(session.turn.turn_cancel.load(.seq_cst));
 
     // The turn ends with the cancelled answer, which goes to the follower and not to the owner.
     publishTurnOutcome(running, 2, .{ .integer = 4 }, &.{}, .{ .stop_reason = .cancelled }, null);
@@ -13485,7 +13677,7 @@ test "a follower's $/cancel_request with the same request id number as the owner
     // The follower cancels request 1, a number its own connection never sent. The owner's
     // turn is not the follower's, so nothing stops, and nothing is answered.
     handleRequestCancellation(&follower, alloc, "{\"requestId\":1}");
-    try std.testing.expect(!session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!session.turn.turn_cancel.load(.seq_cst));
     try std.testing.expect(session.prompt == running);
     try std.testing.expectEqual(owner_before, owner_wire.bytes.items.len);
     try std.testing.expectEqual(follower_before, follower_wire.bytes.items.len);
@@ -13560,7 +13752,7 @@ test "a follower's session/cancel request stops the owner's running turn, and th
         .params_raw = "{\"sessionId\":\"session_answers\"}",
     };
     try dispatch(&pair.follower, alloc, &cancel_msg);
-    try std.testing.expect(pair.session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(pair.session.turn.turn_cancel.load(.seq_cst));
     try std.testing.expect(std.mem.find(u8, pair.follower_wire.bytes.items, "\"id\":9") != null);
     try std.testing.expect(std.mem.find(u8, pair.follower_wire.bytes.items, "\"result\":null") != null);
     try std.testing.expectEqual(owner_before, pair.owner_wire.bytes.items.len);
@@ -13646,7 +13838,7 @@ test "a follower's session/cancel notification stops the owner's running turn, a
         .params_raw = "{\"sessionId\":\"session_answers\"}",
     };
     try dispatchNotification(&pair.follower, alloc, &cancel_note);
-    try std.testing.expect(pair.session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(pair.session.turn.turn_cancel.load(.seq_cst));
     try std.testing.expectEqual(follower_before, pair.follower_wire.bytes.items.len);
     try std.testing.expectEqual(owner_before, pair.owner_wire.bytes.items.len);
 
@@ -13680,7 +13872,7 @@ test "a session/cancel for a session this connection neither owns nor follows ge
     try dispatch(&stranger, alloc, &cancel_msg);
     try std.testing.expect(std.mem.find(u8, stranger_wire.bytes.items, "\"code\":-32002") != null);
     try std.testing.expect(std.mem.find(u8, stranger_wire.bytes.items, "No active session") != null);
-    try std.testing.expect(!pair.session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!pair.session.turn.turn_cancel.load(.seq_cst));
 }
 
 test "a follower's cancel on an idle session does not stop the next turn" {
@@ -13696,7 +13888,7 @@ test "a follower's cancel on an idle session does not stop the next turn" {
         .params_raw = "{\"sessionId\":\"session_answers\"}",
     };
     try dispatch(&pair.follower, alloc, &cancel_msg);
-    try std.testing.expect(pair.session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(pair.session.turn.turn_cancel.load(.seq_cst));
     try std.testing.expect(std.mem.find(u8, pair.follower_wire.bytes.items, "\"id\":9,\"result\":null") != null);
 
     // The owner's next prompt claims the turn. The claim clears both flags, so the cancel does not reach it.
@@ -13708,8 +13900,8 @@ test "a follower's cancel on an idle session does not stop the next turn" {
         else => return error.TestUnexpectedResult,
     }
     const running = turn orelse return error.TestUnexpectedResult;
-    try std.testing.expect(!pair.session.turn_cancel.load(.seq_cst));
-    try std.testing.expect(!pair.session.cancel_flag.load(.seq_cst));
+    try std.testing.expect(!pair.session.turn.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!pair.session.turn.cancel_flag.load(.seq_cst));
 
     // The turn ends normally, and its sender, the owner, gets end_turn.
     publishTurnOutcome(running, 1, .{ .integer = 1 }, &.{}, .{ .stop_reason = .end_turn }, null);
@@ -13748,7 +13940,7 @@ test "a cancel that waits for a claim stops that turn, and both flags agree" {
     // The cancel thread waits for the lock, so after the fix the flag stays unset for the whole
     // wait. Before the fix it is set at once, so 250 ms is enough to see it.
     const deadline = io_mod.milliTimestamp() + 250;
-    while (!pair.session.turn_cancel.load(.seq_cst) and io_mod.milliTimestamp() < deadline) {
+    while (!pair.session.turn.turn_cancel.load(.seq_cst) and io_mod.milliTimestamp() < deadline) {
         io_mod.sleep(std.time.ns_per_ms);
     }
 
@@ -13763,8 +13955,59 @@ test "a cancel that waits for a claim stops that turn, and both flags agree" {
 
     // The claim ran first, so the cancel stops that turn and sets both flags. Before
     // the fix, the claim cleared the early flag and the cancel set only the other one.
-    try std.testing.expect(pair.session.turn_cancel.load(.seq_cst));
-    try std.testing.expect(pair.session.cancel_flag.load(.seq_cst));
+    try std.testing.expect(pair.session.turn.turn_cancel.load(.seq_cst));
+    try std.testing.expect(pair.session.turn.cancel_flag.load(.seq_cst));
+}
+
+/// Changes a session's mode as `selectSessionMode` does, under `subagent_authority_mutex`,
+/// back and forth until told to stop.
+const ModeChanger = struct {
+    host: *Host,
+    session: *ActiveSessionState,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ModeChanger) void {
+        var ask = true;
+        while (!self.stop.load(.seq_cst)) : (ask = !ask) {
+            self.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+            defer self.host.subagent_authority_mutex.unlock(io_mod.getIo());
+            _ = applySessionMode(self.host.cfg.mode_registry, self.session, if (ask) "ask" else "apply");
+        }
+    }
+};
+
+test "a claim reads the session's mode under the lock that session/set_mode writes it under" {
+    const alloc = std.testing.allocator;
+    var pair: CancelPair = undefined;
+    try pair.open(alloc);
+    defer pair.close();
+    const modes = [_]mode_registry.ModeSpec{
+        .{ .id = "ask", .name = "Ask", .permission_mode = .ask },
+        .{ .id = "apply", .name = "Apply", .permission_mode = .auto },
+    };
+    pair.host.cfg.mode_registry = .{ .default_mode_id = "ask", .modes = modes[0..] };
+    // Each claim then finds one of the two modes, also before the first change.
+    _ = applySessionMode(pair.host.cfg.mode_registry, pair.session, "ask");
+
+    var changer = ModeChanger{ .host = &pair.host, .session = pair.session };
+    const thread = try std.Thread.spawn(.{}, ModeChanger.run, .{&changer});
+    defer {
+        changer.stop.store(true, .seq_cst);
+        thread.join();
+    }
+    const msg = sessionPromptTestMessage(1);
+    for (0..200) |_| {
+        pair.session.waiting_prompts.lock();
+        const claimed = claimTurnLocked(&pair.state, alloc, &msg, pair.session) catch |err| {
+            pair.session.waiting_prompts.unlock();
+            return err;
+        };
+        pair.session.waiting_prompts.unlock();
+        defer giveBackClaim(pair.session, claimed);
+        // The turn starts in one mode: its id and its permission mode come from the same change.
+        const expected: types.PermissionMode = if (std.mem.eql(u8, claimed.mode, "ask")) .ask else .auto;
+        try std.testing.expectEqual(expected, claimed.permission_mode);
+    }
 }
 
 test "the owner's prompt reaches the follower's client as its turn starts, and the owner's client gets no copy" {
@@ -14276,8 +14519,6 @@ fn acceptedInputTestSession(alloc: Allocator, session_id: []const u8, v2: ?*sess
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
 }
 
@@ -14552,9 +14793,9 @@ test "a session opens with its store's home as its capture home while workspace 
         state.workspace_capture = captures;
         const session = try openSession(&state, try acceptedInputTestSession(alloc, "s-capture", null), null);
         if (captures) {
-            try std.testing.expectEqualStrings(test_host.store.?.home, session.capture_home orelse return error.TestExpectedCaptureHome);
+            try std.testing.expectEqualStrings(test_host.store.?.home, session.turn.capture_home orelse return error.TestExpectedCaptureHome);
         } else {
-            try std.testing.expect(session.capture_home == null);
+            try std.testing.expect(session.turn.capture_home == null);
         }
     }
 }

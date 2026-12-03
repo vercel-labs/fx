@@ -21,7 +21,7 @@ const shared_theme = @import("../shared/theme.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const notification_sound = @import("../notifications/sound.zig");
-const tool_result_limits = @import("../tooling/tool_result_limits.zig");
+const tool_result_limits = @import("../tooling/tooling.zig").tool_result_limits;
 const compactor = @import("../../libfx/compactor/compactor.zig");
 const types = @import("../shared/types.zig");
 
@@ -640,20 +640,15 @@ fn loadStartupStateWithKeychainRead(
         }
     }
     // A rejected local profile cannot safely identify the destination of model data.
-    if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
-        if (diagnostic.layer != .user) continue;
-        switch (diagnostic.cause) {
-            .durable_path_unsafe => {
+    if (auth_mode == .local) {
+        if (profileUnreadable(detailed.diagnostics)) return error.InvalidProfileConfiguration;
+        for (detailed.diagnostics) |diagnostic| {
+            if (diagnostic.layer == .user and diagnostic.cause == .durable_path_unsafe) {
                 if (credential_mode != .stored) return error.InvalidProfileConfiguration;
                 state.model_requests_blocked = true;
-            },
-            .malformed_settings,
-            .settings_too_large,
-            .invalid_model_id,
-            => return error.InvalidProfileConfiguration,
-            else => {},
+            }
         }
-    };
+    }
 
     state.workspace_access = try workspace_access.WorkspaceAccess.init(
         alloc,
@@ -732,12 +727,13 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.permission_mode = loadPermissionMode(settings.permission_mode);
     state.yolo_acknowledged = settings.yolo_acknowledged orelse false;
     state.permission_rules = try types.dupePermissionRuleSet(alloc, settings.permission_rules);
-    state.agent_step_limit = loadAgentStepLimit(state.agent_step_limit, settings.max_agent_steps);
-    state.max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
+    const folder = resolveFolderSettings(state.agent_step_limit, settings);
+    state.agent_step_limit = folder.agent_step_limit;
+    state.max_tool_result_bytes = folder.max_tool_result_bytes;
+    state.context_enabled = folder.context_enabled;
     state.auto_compact_percent = compactor.resolvePercent(settings.auto_compact_percent, io_mod.getenv("FX_AUTO_COMPACT_PERCENT"));
     state.context_limits = config_runtime.resolveContextLimits(settings, &.{});
     state.tool_placement = settings.tool_placement;
-    state.context_enabled = settings.context orelse true;
     const fast_mode = resolveStartupFastMode(
         state.model_source,
         settings.fast_mode,
@@ -884,6 +880,53 @@ test "loadSavedPermissionMode keeps the FX_PERMISSION_MODE override" {
     });
     defer env.deinit();
     try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, null, home_root));
+}
+
+/// What a run takes from the folder it works in: how many model steps a turn
+/// may take, how much of a tool result the model reads, and whether the
+/// project context reaches the model.
+pub const FolderSettings = struct {
+    agent_step_limit: usize,
+    max_tool_result_bytes: usize,
+    context_enabled: bool,
+};
+
+/// The folder settings that the merged settings of one workspace give, over
+/// `default_agent_step_limit`, with `FX_MAX_AGENT_STEPS` on top. Startup and
+/// each `fx acp` session, in the folder its client names, read them through it.
+/// `provider_order` and `provider_strict` are left out: ACP sessions apply no
+/// gateway provider routing (`src/builtins/commands.zig` agentRunOptions).
+pub fn resolveFolderSettings(default_agent_step_limit: usize, settings: *const config_runtime.Settings) FolderSettings {
+    return .{
+        .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
+        .max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes),
+        .context_enabled = settings.context orelse true,
+    };
+}
+
+/// Whether the profile, or its entry for the workspace, did not parse, so fx
+/// with local credentials does not start in that workspace. `fx acp` refuses
+/// a session in such a folder for the same reason.
+pub fn profileUnreadable(diagnostics: []const config_runtime.ConfigDiagnostic) bool {
+    for (diagnostics) |diagnostic| {
+        if (diagnostic.layer != .user) continue;
+        switch (diagnostic.cause) {
+            .malformed_settings, .settings_too_large, .invalid_model_id => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+test "profileUnreadable counts only a profile that does not parse" {
+    try std.testing.expect(!profileUnreadable(&.{}));
+    try std.testing.expect(!profileUnreadable(&.{.{ .layer = .project, .cause = .malformed_settings }}));
+    try std.testing.expect(!profileUnreadable(&.{.{ .layer = .user, .cause = .private_state_permissions_tightened }}));
+    try std.testing.expect(profileUnreadable(&.{
+        .{ .layer = .project, .cause = .malformed_settings },
+        .{ .layer = .user, .cause = .malformed_settings },
+    }));
+    try std.testing.expect(profileUnreadable(&.{.{ .layer = .user, .cause = .invalid_model_id }}));
 }
 
 fn loadAgentStepLimit(fallback: usize, configured: ?usize) usize {

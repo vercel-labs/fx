@@ -68,7 +68,7 @@ const session_catalog_cache = @import("session_catalog_cache.zig");
 const child_state = @import("../subagent/child_state.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const artifact_digest = @import("artifact_digest.zig");
-const session_permission_state = @import("../permissions/session_permission_state.zig");
+const session_permission_state = @import("../../libfx/permissions/permissions.zig").session_permission_state;
 const model_provider = @import("../config/model_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const history_range = @import("../shared/history_range.zig");
@@ -428,6 +428,15 @@ pub const Store = struct {
             level_start = level_end;
         }
         return ids.items;
+    }
+
+    /// Whether the store holds session `id`, as `session/list` shows it and a load opens it: a v2
+    /// session, or a v1 root, which a load converts. It reads only: nothing converts and nothing
+    /// is written. False for an id neither holds.
+    pub fn holds(store: *Store, alloc: Allocator, id: []const u8) bool {
+        var peeked = store.manager.peek(alloc, id) catch return v1_conversion.listsRoot(alloc, store.home, id);
+        peeked.deinit(alloc);
+        return true;
     }
 
     /// Whether another process has session `id` open; true when unsure.
