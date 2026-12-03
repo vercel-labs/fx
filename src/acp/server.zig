@@ -13749,6 +13749,55 @@ test "a cancel that waits for a claim stops that turn, and both flags agree" {
     try std.testing.expect(pair.session.turn.cancel_flag.load(.seq_cst));
 }
 
+/// Changes a session's mode as `selectSessionMode` does, under `subagent_authority_mutex`,
+/// back and forth until told to stop.
+const ModeChanger = struct {
+    host: *Host,
+    session: *ActiveSessionState,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ModeChanger) void {
+        var ask = true;
+        while (!self.stop.load(.seq_cst)) : (ask = !ask) {
+            self.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+            defer self.host.subagent_authority_mutex.unlock(io_mod.getIo());
+            _ = applySessionMode(self.host.cfg.mode_registry, self.session, if (ask) "ask" else "apply");
+        }
+    }
+};
+
+test "a claim reads the session's mode under the lock that session/set_mode writes it under" {
+    const alloc = std.testing.allocator;
+    var pair: CancelPair = undefined;
+    try pair.open(alloc);
+    defer pair.close();
+    const modes = [_]mode_registry.ModeSpec{
+        .{ .id = "ask", .name = "Ask", .permission_mode = .ask },
+        .{ .id = "apply", .name = "Apply", .permission_mode = .auto },
+    };
+    pair.host.cfg.mode_registry = .{ .default_mode_id = "ask", .modes = modes[0..] };
+
+    var changer = ModeChanger{ .host = &pair.host, .session = pair.session };
+    const thread = try std.Thread.spawn(.{}, ModeChanger.run, .{&changer});
+    defer {
+        changer.stop.store(true, .seq_cst);
+        thread.join();
+    }
+    const msg = sessionPromptTestMessage(1);
+    for (0..200) |_| {
+        pair.session.waiting_prompts.lock();
+        const claimed = claimTurnLocked(&pair.state, alloc, &msg, pair.session) catch |err| {
+            pair.session.waiting_prompts.unlock();
+            return err;
+        };
+        pair.session.waiting_prompts.unlock();
+        defer giveBackClaim(pair.session, claimed);
+        // The turn starts in one mode: its id and its permission mode come from the same change.
+        const expected: types.PermissionMode = if (std.mem.eql(u8, claimed.mode, "ask")) .ask else .auto;
+        try std.testing.expectEqual(expected, claimed.permission_mode);
+    }
+}
+
 test "the owner's prompt reaches the follower's client as its turn starts, and the owner's client gets no copy" {
     const alloc = std.testing.allocator;
     var pair: CancelPair = undefined;
