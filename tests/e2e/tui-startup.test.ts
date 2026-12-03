@@ -1464,8 +1464,9 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
     expected: string,
   ) {
     const { escapes, stderrPath } = await startThemedSession(root, {}, { ...options, colorFgBg: "15;0" });
-    await Bun.sleep(500);
-    const pane = (await session!.capturePane()).replace(/\s+/g, " ");
+    const pane = (
+      await session!.waitForPane((current) => current.replace(/\s+/g, " ").includes(expected), 8_000)
+    ).replace(/\s+/g, " ");
     expect(pane).toContain(expected);
     expect(pane.split("so fx uses its own colors").length - 1).toBe(1);
     // fx's own dark hint color, not the terminal's plain text.
@@ -1591,8 +1592,9 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         // A name this fx does not have says so once, and the theme stays.
         writeFileSync(settingsPath, JSON.stringify({ theme: "nope" }));
         const kept = "settings.json names nope, which this fx doesn't have, so fx keeps off · pick one with /theme, or run fx config set theme fx";
+        // Later checks of the same file stay quiet: `src/core/app/app_theme_runtime.zig`
+        // "a settings theme this fx does not have says so once while the file stays the same".
         await session!.waitForPane((pane) => flat(pane).includes(flat(kept)), 8_000);
-        await Bun.sleep(2_500);
         expect(flat(await session!.capturePane()).split(flat(kept)).length - 1).toBe(1);
         expect(await session!.capturePaneEscapes()).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
 

@@ -171,3 +171,43 @@ test "the settings theme reads only the theme key, and nothing from an unreadabl
     try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":" });
     try std.testing.expect(try readSettingsTheme(alloc, home) == null);
 }
+
+test "a settings theme this fx does not have says so once while the file stays the same" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io, ".fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"nope\"}" });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        theme_sync: State = .{},
+        notices: usize = 0,
+        applied: usize = 0,
+
+        pub fn writeDomainNotice(self: *@This(), _: anytype, _: bool) !void {
+            self.notices += 1;
+        }
+
+        pub fn applyThemeSetting(self: *@This(), _: []const u8) !bool {
+            self.applied += 1;
+            return true;
+        }
+    };
+    var app: FakeApp = .{ .alloc = alloc };
+    Runtime(FakeApp).collect(&app, 0);
+    try std.testing.expectEqual(@as(usize, 1), app.notices);
+    // Later checks find the same file and say nothing more.
+    Runtime(FakeApp).collect(&app, check_interval_ms);
+    Runtime(FakeApp).collect(&app, 2 * check_interval_ms);
+    try std.testing.expectEqual(@as(usize, 1), app.notices);
+    try std.testing.expectEqual(@as(usize, 0), app.applied);
+}

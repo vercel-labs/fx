@@ -652,6 +652,7 @@ test "the live catalog scans once at the start, and again each time /theme is ty
     const waitForScan = struct {
         fn run(list: *Live) void {
             if (list.task) |task| {
+                // A yield that fails only makes the loop spin once more.
                 while (!task.done.load(.acquire)) std.Thread.yield() catch {};
             }
         }
