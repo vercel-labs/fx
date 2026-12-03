@@ -1,5 +1,5 @@
 const std = @import("std");
-const hooks = @import("../hooks/hooks.zig");
+const hooks = @import("../../libfx/hooks/hooks.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 
 pub const Preferences = notification_contract.Preferences;

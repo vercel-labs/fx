@@ -1,4 +1,4 @@
-const web_search_contract = @import("../core/tooling/web_search_contract.zig");
+const web_search_contract = @import("../host/tools/web_search_contract.zig");
 
 pub const Request = web_search_contract.ProviderRequest;
 pub const Progress = web_search_contract.Progress;

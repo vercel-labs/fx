@@ -29,6 +29,9 @@ pub const Need = union(enum) {
     /// A steer chunk: a member takes `with` when its listing of `sh.fx/sessionClients` is
     /// `listed`, and its `sh.fx/steerInput` is `steer_input`.
     steer_chunk: struct { listed: bool, steer_input: bool },
+    /// A context notice's text: a member that does not show notices takes `with` when its listing of
+    /// `sh.fx/contextNotice` is `listed`.
+    context_text: struct { listed: bool },
     /// A member takes `with` unless it is `sender`, the connection that sent the
     /// prompt, which sees its own prompt in its own client.
     except_sender: ConnectionId,

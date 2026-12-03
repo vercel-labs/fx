@@ -49,7 +49,7 @@ const token_pass = @import("../core/gateway/token_pass.zig");
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
-const hooks = @import("../core/hooks/hooks.zig");
+const hooks = @import("../libfx/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
@@ -69,13 +69,13 @@ const subagent_authority = @import("../core/subagent/authority.zig");
 const types = @import("../core/shared/types.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
-const web_fetch_runtime = @import("../core/tooling/web_fetch_runtime.zig");
-const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
+const web_fetch_runtime = @import("../host/tools/web_fetch_runtime.zig");
+const web_search_runtime = @import("../host/tools/web_search_runtime.zig");
 const elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
-const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
-const permissions = @import("../core/permissions/permissions.zig");
-const host_tool_runtime = @import("../core/tooling/host_tool_runtime.zig");
-const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+const tool_mcp_runtime = @import("../core/tooling/tooling.zig").tool_mcp_runtime;
+const permissions = @import("../libfx/permissions/permissions.zig");
+const host_tool_runtime = @import("../host/tools/host_tool_runtime.zig");
+const tool_dispatch = @import("../core/tooling/tooling.zig").tool_dispatch;
 const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
 const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -1949,6 +1949,7 @@ fn memberTakes(member: *const Member, need: Need) bool {
         .prompt_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and takesPromptFrom(member, chunk.sender),
         .steer_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and
             member.sendsSteerInput() == chunk.steer_input,
+        .context_text => |text| !member.client_notices and member.extensions.contains(.context_notice) == text.listed,
         .except_sender => |sender| !connection.sameConnection(member.connection_id, sender),
     };
 }
@@ -6128,7 +6129,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             permission_mode,
             &active.usage,
             input_id,
-        ) catch |err| .{
+        ) catch |err| if (err == error.Cancelled) .{ .stop_reason = .cancelled } else .{
             .rpc_error = .{
                 .code = ErrorCode.internal_error,
                 // A storage fault is named (D29); the wasm host keeps the error name.
@@ -7748,7 +7749,7 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
 /// tools. Every build sends hooks, tool call identities, permission modes,
 /// model recovery, and turn events to a client that lists them.
 fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
-    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients });
+    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice });
     if (minimal_kernel) {
         set.setUnion(.initMany(&.{ .host_steering, .journal, .host_tools }));
     } else if (!host_target.is_wasm) {

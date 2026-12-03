@@ -26,9 +26,8 @@ such as std or node_api, do not count.
 The host, src/main.zig and the files under src/core/app/ and src/core/cli/,
 also reaches libfx's engine only through lib.zig (plan row L16). The engine is
 the files the plan sends to libfx/: src/core/agent/, session/, compactor/,
-subagent/, skills/, mcp/, tooling/ and permissions/, less the files the plan
-keeps on the host (tooling/tool_admission.zig, tooling/file_mutation* and
-permissions/auto_classifier*) and the screen code that goes to the TUI. Each
+subagent/, skills/, mcp/, tooling/ and permissions/, less the screen code
+that goes to the TUI. Each
 direct import the host still makes is a line of scripts/libfx-host-baseline.txt,
 so the check fails on a new one and on a line that no longer matches an import,
 and the baseline only shrinks. An area whose imports all go through lib.zig is
@@ -69,14 +68,10 @@ ENGINE_AREAS = (
     ("skills", ("src/libfx/skills/",)),
     ("MCP core", ("src/libfx/mcp/",)),
     ("tool runner", ("src/core/tooling/",)),
-    ("permissions", ("src/core/permissions/",)),
+    ("permissions", ("src/libfx/permissions/",)),
 )
-# The plan keeps these on the host (docs: tool admission, file mutation checks, the auto reviewer,
-# and the prompt history's storage and host adapter, decision 52).
+# The plan keeps these on the host: the prompt history's storage and host adapter (decision 52).
 HOST_KEPT = (
-    "src/core/tooling/tool_admission.zig",
-    "src/core/tooling/file_mutation",
-    "src/core/permissions/auto_classifier",
     "src/core/session/prompt_history_store.zig",
     "src/core/session/prompt_history_provider.zig",
     "src/core/session/js_host_prompt_history.zig",
@@ -87,7 +82,6 @@ TUI_BOUND = (
     "src/core/agent/question_prompt.zig",
     "src/core/agent/wait_card.zig",
     "src/core/agent/presentation/",
-    "src/core/permissions/approval_prompt.zig",
 )
 # Areas whose host imports all go through lib.zig.
 CLOSED_AREAS: tuple[str, ...] = (

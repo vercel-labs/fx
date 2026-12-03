@@ -689,7 +689,7 @@ pub fn recordSelectedDynamicTools(alloc: Allocator, tools: *std.ArrayList(agent_
 
 /// Adds or replaces one selected MCP definition. The parsed schema is
 /// allocated in `alloc`, which must outlive every step that advertises it.
-pub fn recordSelectedDynamicTool(alloc: Allocator, tools: *std.ArrayList(agent_stream_provider.DynamicFunctionTool), selected: @import("../../tooling/tool_mcp_runtime.zig").SelectedTool) !void {
+pub fn recordSelectedDynamicTool(alloc: Allocator, tools: *std.ArrayList(agent_stream_provider.DynamicFunctionTool), selected: @import("../../tooling/tooling.zig").tool_mcp_runtime.SelectedTool) !void {
     const name = selected.name;
     const schema_json = selected.schema_json;
     const schema = try std.json.parseFromSliceLeaky(

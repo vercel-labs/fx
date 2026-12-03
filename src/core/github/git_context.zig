@@ -5,7 +5,7 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
-const direct_command = @import("../permissions/direct_command.zig");
+const direct_command = @import("../../libfx/permissions/permissions.zig").direct_command;
 
 const Allocator = std.mem.Allocator;
 
