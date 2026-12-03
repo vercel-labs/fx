@@ -16,7 +16,7 @@ const FAKE = join(import.meta.dir, "../fakes/stdio.ts");
 const FAKE_HTTP = join(import.meta.dir, "../fakes/http.ts");
 const WITH_SERVER = join(import.meta.dir, "../with-server.ts");
 const MODERN = "2026-07-28";
-// The engine's default lost_limit (src/mcp/core/engine.zig), as ObsLostLimit.
+// The engine's default lost_limit (src/libfx/mcp/core/engine.zig), as ObsLostLimit.
 const LOST_LIMIT = 2;
 const LEGACY = "2025-11-25";
 

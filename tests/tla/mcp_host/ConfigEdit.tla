@@ -12,7 +12,7 @@
 \*     for a file nested past `json_depth.max_depth`: the edit writes the whole
 \*     file back, and the JSON writer aborts well before the depth a file can
 \*     reach, so fx never renders such a file. The reader has no such limit.
-\*   - src/core/mcp/project_config.zig: the reader. An entry it skips is of a
+\*   - src/libfx/mcp/project_config.zig: the reader. An entry it skips is of a
 \*     class below; a misspelled key is one `scanSuspiciousProfileKeys` finds.
 \*     The scan the reader runs at load gives up on a big file (more than 64
 \*     top-level keys, or 64 entries under one key); the scan an edit runs

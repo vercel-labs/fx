@@ -19,8 +19,8 @@ const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const read_tool_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
-const mcp_tool_names = @import("../../core/mcp/tool_names.zig");
-const skill_invocation = @import("../../core/skills/skill_invocation.zig");
+const mcp_tool_names = @import("../../libfx/mcp/mcp.zig").tool_names;
+const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
@@ -5037,7 +5037,7 @@ fn streamingToolboxIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, 
 }
 
 /// How an MCP call's result starts: the server it ran on comes first
-/// (`write_envelope` in src/core/mcp/tool_result.zig).
+/// (`write_envelope` in src/libfx/mcp/tool_result.zig).
 const mcp_result_server_field = "{\"server\":";
 
 /// The server an MCP call's result names. Null for any other call and for a
@@ -5107,7 +5107,7 @@ fn startsWithSegment(text: []const u8, segment: []const u8) bool {
 }
 
 /// `server` as an MCP tool's alias spells it (`buildBaseToolName` in
-/// src/core/mcp/tool_names.zig).
+/// src/libfx/mcp/tool_names.zig).
 fn mcpAliasSegment(scratch: std.mem.Allocator, server: []const u8) ![]const u8 {
     const segment = try scratch.dupe(u8, server);
     for (segment) |*byte| if (!mcp_tool_names.isIdentifierByte(byte.*)) {
@@ -5117,7 +5117,7 @@ fn mcpAliasSegment(scratch: std.mem.Allocator, server: []const u8) ![]const u8 {
 }
 
 /// The most bytes in an MCP tool's alias. Core cuts a longer one there
-/// (`candidateWithSuffix` in src/core/mcp/tool_names.zig), so an alias that
+/// (`candidateWithSuffix` in src/libfx/mcp/tool_names.zig), so an alias that
 /// long may have lost the end of its tool's name.
 const max_mcp_alias_bytes = 64;
 
@@ -5131,7 +5131,7 @@ const McpToolParts = struct {
     /// a result names, the alias shows where the server's name ends only
     /// when one "_" follows "mcp_": with more, the name may hold some, as
     /// "my_srv" and "Team notes" do (`buildBaseToolName` in
-    /// src/core/mcp/tool_names.zig). An alias core cut short may also have
+    /// src/libfx/mcp/tool_names.zig). An alias core cut short may also have
     /// lost the end of the tool's name.
     certain: bool,
 };
@@ -5215,7 +5215,7 @@ fn mcpRowWords(scratch: std.mem.Allocator, alias: []const u8, row: *const StoryR
 
 /// A tool's name as lower-case words: "read thread" for read_thread, and
 /// "get issue" for getIssue. Core's aliases hold only letters, digits, "_",
-/// and "-" (`isIdentifierByte` in src/core/mcp/tool_names.zig), but a name a
+/// and "-" (`isIdentifierByte` in src/libfx/mcp/tool_names.zig), but a name a
 /// model sent or a session saved may hold any byte, so callers make the
 /// words terminal-safe.
 fn toolNameWords(scratch: std.mem.Allocator, name: []const u8) ![]const u8 {

@@ -397,26 +397,26 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
-const subagent_tool_host = @import("../subagent/tool_host.zig");
+const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
 const io_mod = @import("../shared/io.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const local_time = @import("../shared/local_time.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
-const mcp_tool_result = @import("../mcp/tool_result.zig");
-const permissions = @import("../permissions/permissions.zig");
+const mcp_tool_result = @import("../../libfx/lib.zig").mcp_tool_result;
+const permissions = @import("../../libfx/lib.zig").permissions;
 const cli_config = @import("../cli/cli_config.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_entries = @import("../config/settings_entries.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const git_context = @import("../github/git_context.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
+const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
 const profile_paths = @import("../shared/profile_paths.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const display_width = @import("../shared/display_width.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const tool_presentation = @import("../tooling/tool_presentation.zig");
+const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
@@ -1536,7 +1536,7 @@ fn writeCompactionEventFields(r: *Records, event: *const diagnostics.CompactionE
     try r.boolean("failed", event.failed);
     // A detail holds internal counters and names, and for a failed
     // summary request the provider's error text, which was masked when
-    // it was recorded (src/core/compactor/trace.zig).
+    // it was recorded (src/libfx/compactor/trace.zig).
     if (event.detail_len > 0) try r.text("detail", try neutralized(r.arena, event.detail()));
     try r.boolean("truncated", event.truncated);
 }
@@ -5019,7 +5019,7 @@ test "trace cell piece length reaches the narrowest table column" {
 }
 
 test "trace compaction records events without file tracing" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
@@ -5075,7 +5075,7 @@ test "trace compaction records events without file tracing" {
 }
 
 test "trace compaction keeps a failure after later events fill the window" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
@@ -5115,7 +5115,7 @@ test "trace compaction keeps a failure after later events fill the window" {
 }
 
 test "trace failed compaction details keep whole characters past the ring's bound" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
@@ -6544,7 +6544,7 @@ test "trace network keeps a failed call after later calls fill the window" {
 }
 
 test "trace problems list the newest kept failures the windows no longer hold" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
@@ -6661,7 +6661,7 @@ test "trace problems list replies cut off at their output limit and what fx did 
 }
 
 test "trace failures count the session's failures past what is kept" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
     const StubApp = struct {};
@@ -6707,7 +6707,7 @@ test "trace failures count the session's failures past what is kept" {
 }
 
 test "trace says when no failure was kept" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
     const StubApp = struct {};
@@ -8096,7 +8096,7 @@ test "trace records stay one valid JSON line for fuzzed text" {
 
 test "trace stays well formed with every ring full and a long transcript" {
     const alloc = std.testing.allocator;
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
     const hostile = "AI_GATEWAY_API_KEY=abcdefghijklmnop \"quoted\" \\ \xff\xc3 \u{2028}\n";

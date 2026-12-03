@@ -19,7 +19,7 @@
 // the wire, and the question fx shows must match one of the model states that
 // step can reach. The driver then follows only those. From the log it reads
 // how the newest turn ended and that turn's newest `recovery` piece, decoded
-// as `src/core/recovery/recovery.zig` encodes it: the phase, the clean flag,
+// as `src/libfx/recovery/recovery.zig` encodes it: the phase, the clean flag,
 // the abrupt-death count, and the question a waiting record asks.
 //
 // Runs on request, from the repository root after `zig build`:

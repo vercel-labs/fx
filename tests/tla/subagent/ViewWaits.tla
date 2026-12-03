@@ -13,7 +13,7 @@
 (* object, kinds B, C and D (`question_prompt`, src/core/agents/agent.zig:38*)
 (* synced at src/core/app/app_worker_runtime.zig:1404-1444), or a wait with *)
 (* no prompt, kind E (`waitsForUser`, src/core/output/worker_status.zig:105-*)
-(* 112, statuses from src/core/recovery/recovery.zig:142-152).              *)
+(* 112, statuses from src/libfx/recovery/recovery.zig:142-152).             *)
 (*                                                                         *)
 (* `Design` picks the mechanism the view uses. `"a"` is the design the      *)
 (* person chose (2026-11-25): a third owned prompt, the wait card, lent into *)

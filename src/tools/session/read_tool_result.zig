@@ -9,7 +9,7 @@ const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
-const compactor = @import("../../core/compactor/compactor.zig");
+const compactor = @import("../../libfx/compactor/compactor.zig");
 const read_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
 const types = @import("../../core/shared/types.zig");
 

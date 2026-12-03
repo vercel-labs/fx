@@ -1,4 +1,4 @@
-// U04 version detection, step 6: the era core (src/mcp/core/era.zig) driven by
+// U04 version detection, step 6: the era core (src/libfx/mcp/core/era.zig) driven by
 // tests/tla/drivers/mcp/labs/stdio_lab.zig against the scripted fake server. Every scenario
 // checks the era, stdio, and request traces against their models, and what
 // the server actually received, from its own log.

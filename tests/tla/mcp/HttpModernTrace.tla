@@ -2,7 +2,7 @@
 \* Trace wrapper for HttpModern.tla (U06). tests/bun/bridge.ts generates TraceObs
 \* from the records of one logical request (one instance, such as "x3").
 \*
-\* Mapping from the Zig core (src/mcp/core/http_modern.zig):
+\* Mapping from the Zig core (src/libfx/mcp/core/http_modern.zig):
 \*   - Each record is one action, named as in the model in snake_case;
 \*     `answer` and `ok` are the parameters of Answer and Relisted.
 \*   - Ids aren't in the trace: each post is a new U02 request, and the U02

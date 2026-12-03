@@ -1,6 +1,6 @@
 const std = @import("std");
 const observation = @import("observation.zig");
-const skill_contract = @import("../../skills/skill_contract.zig");
+const skill_contract = @import("../../../libfx/skills/skills.zig").skill_contract;
 const command_admission = @import("../../permissions/command_admission.zig");
 const types = @import("../../shared/types.zig");
 const diff = @import("../../output/diff.zig");

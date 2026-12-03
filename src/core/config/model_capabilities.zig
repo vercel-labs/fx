@@ -127,6 +127,20 @@ pub fn expectCapabilitiesEqualForTest(expected: Capabilities, actual: Capabiliti
 
 pub const ResolveError = error{Cancelled};
 
+/// Why the model catalog is down (`model_catalog.FailureCategory`).
+pub const CatalogFailureCategory = enum {
+    authentication,
+    rate_limited,
+    gateway_unavailable,
+    cancellation,
+    transport,
+    malformed_response,
+    http_status,
+    resource_exhausted,
+    runtime,
+};
+
+/// A host's capability resolver, which a subagent's turn shares.
 pub const Resolver = struct {
     ctx: *anyopaque,
     resolve_fn: *const fn (
@@ -134,6 +148,10 @@ pub const Resolver = struct {
         arena: std.mem.Allocator,
         model: []const u8,
     ) ResolveError!Capabilities,
+    /// The failure that keeps the host's model catalog down, read as the
+    /// host's own turn reads it (`AgentRuntimeDeps.model_catalog_failure`).
+    /// Null when the host cannot tell.
+    catalog_failure_fn: ?*const fn (ctx: *anyopaque) ?CatalogFailureCategory = null,
 
     pub fn resolve(self: Resolver, arena: std.mem.Allocator, model: []const u8) ResolveError!Capabilities {
         return self.resolve_fn(self.ctx, arena, model);
