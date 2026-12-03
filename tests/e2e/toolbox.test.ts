@@ -263,6 +263,43 @@ describe("toolbox", () => {
     expect(lines).toContain(`- cut-catalog-nl: ${x96}...`);
   }, 40_000);
 
+  test("the toolbox menu ends a cut word at a line break, and keeps the word when the cut falls on one", async () => {
+    const root = createRoot();
+    // The last whitespace before the 100-byte cut is a line break past its middle.
+    writeBlockSkill(root.home, "cut-at-break", ["m".repeat(60), "n".repeat(60)]);
+    // The cut falls right on a line break, after a space past its middle.
+    writeBlockSkill(root.home, "cut-on-break", [`${"p".repeat(60)} ${"r".repeat(39)}`, "s".repeat(60)]);
+    const active = start([fakeGatewayFinalText("TOOLBOX_BREAK_MENU_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const menu = systemTexts(body(modelRequests(active)[0]!)).find((text) => text.includes("<toolbox>")) ?? "";
+    const lines = menu.split("\n");
+    expect(lines).toContain(`- cut-at-break: ${"m".repeat(60)}…`);
+    expect(lines).toContain(`- cut-on-break: ${"p".repeat(60)} ${"r".repeat(39)}…`);
+  }, 40_000);
+
+  test("with toolbox denied, the skill catalog ends a cut description at a line break", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { toolbox: "deny" } }));
+    // Over the catalog's 200 characters; the last whitespace before its cut is the line break.
+    writeBlockSkill(root.home, "catalog-at-break", [`${"w".repeat(120)} ${"x".repeat(60)}`, "y".repeat(100)]);
+    const active = start([fakeGatewayFinalText("TOOLBOX_DENIED_CATALOG_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const system = systemTexts(body(modelRequests(active)[0]!)).join("\n");
+    expect(system).toContain("<available_skills>");
+    expect(system).toContain(`${"w".repeat(120)} ${"x".repeat(60)}...`);
+    expect(system).not.toContain(`${"w".repeat(120)}...`);
+  }, 40_000);
+
   test("toolbox opens an MCP server and runs its tool without changing anything earlier requests sent", async () => {
     const root = createRoot();
     const active = start([
