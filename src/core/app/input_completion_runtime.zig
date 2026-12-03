@@ -2475,6 +2475,68 @@ test "model picker effort autocomplete reads the picked model's capabilities onc
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
 
+/// Opens the speed stage of a pick of "test/model" at "high", as Enter on the
+/// effort step leaves it, with the effort step's untouched mark set to `mark`.
+/// Returns the index of "high".
+fn openSpeedStageAtHighForTest(comptime Rt: type, alloc: std.mem.Allocator, app: *ModelPickerCompletionTestApp, mark: ?usize) !usize {
+    const high = model_capabilities.reasoningEffortIndex(app.resolvedModelCapabilities("test/model"), types.ReasoningEffort.literal("high"));
+    // The text comes first: replacing the composer clears the picker's flow.
+    try Rt.setModelComposerText(app, "/model {s} {s} ", .{ "test/model", "high" });
+    try app.input_runtime.picker.beginModelPickerFlow(alloc, "test/model", high, false, false, .fast);
+    app.input_runtime.picker.model_picker_effort_preselect = mark;
+    return high;
+}
+
+test "model picker Tab on the speed stage keeps the untouched effort mark only for its own level" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+
+    const high = try openSpeedStageAtHighForTest(rt, alloc, &app, null);
+    // The mark names the level the speed stage holds, so Tab keeps it.
+    app.input_runtime.picker.model_picker_effort_preselect = high;
+    try rt.autocompleteModelPickerSelection(&app);
+    try std.testing.expectEqualStrings("/model test/model high normal", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, high), app.input_runtime.picker.model_picker_effort_preselect);
+
+    // A mark for another level, as after the model's levels change, is dropped.
+    _ = try openSpeedStageAtHighForTest(rt, alloc, &app, high - 1);
+    try rt.autocompleteModelPickerSelection(&app);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.picker.model_picker_effort_preselect);
+
+    // No mark, as after a typed level, stays no mark.
+    _ = try openSpeedStageAtHighForTest(rt, alloc, &app, null);
+    try rt.autocompleteModelPickerSelection(&app);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.picker.model_picker_effort_preselect);
+}
+
+test "model picker step back from speed keeps the untouched effort mark only for its own level" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(ModelPickerCompletionTestApp);
+    var app = ModelPickerCompletionTestApp{ .alloc = alloc };
+    defer app.deinit();
+
+    const high = try openSpeedStageAtHighForTest(rt, alloc, &app, null);
+    // The mark names the level the speed stage holds, so Left keeps it.
+    app.input_runtime.picker.model_picker_effort_preselect = high;
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqualStrings("/model test/model ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
+    try std.testing.expectEqual(high, app.input_runtime.picker.model_picker_effort_index);
+    try std.testing.expectEqual(@as(?usize, high), app.input_runtime.picker.model_picker_effort_preselect);
+
+    // A mark for another level, as after the model's levels change, is dropped.
+    _ = try openSpeedStageAtHighForTest(rt, alloc, &app, high - 1);
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.picker.model_picker_effort_preselect);
+
+    // No mark, as after a typed level, stays no mark.
+    _ = try openSpeedStageAtHighForTest(rt, alloc, &app, null);
+    try std.testing.expect(try rt.stepBackModelPicker(&app, &app.main_agent));
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.picker.model_picker_effort_preselect);
+}
+
 test "inline slash completion uses the shared visible suffix and acceptance path" {
     const alloc = std.testing.allocator;
     const rt = CompletionRuntime(InlineCompletionTestApp);

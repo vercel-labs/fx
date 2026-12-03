@@ -1634,18 +1634,23 @@ test("ACP finishes a provider search the turn ended before it finished", async (
 function createIsolatedRoot(prefix: string) {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", prefix)));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  const external = join(root, "external");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  mkdirSync(external, { recursive: true });
-  return {
-    root,
-    home,
-    workspace: realpathSync(workspace),
-    external: realpathSync(external),
-  };
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const external = join(root, "external");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(external, { recursive: true });
+    return {
+      root,
+      home,
+      workspace: realpathSync(workspace),
+      external: realpathSync(external),
+    };
+  } catch (err) {
+    rmSync(root, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 /** Writes the agent profile `name` under `workspace`'s `.fx/agents`. */
@@ -1700,18 +1705,23 @@ async function askForReviewerFromSessionWorkspace(root: ReturnType<typeof create
 
 function createShortIsolatedRoot(prefix: string) {
   const root = realpathSync(mkdtempSync(join("/tmp", prefix)));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  const external = join(root, "external");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  mkdirSync(external, { recursive: true });
-  return {
-    root,
-    home,
-    workspace: realpathSync(workspace),
-    external: realpathSync(external),
-  };
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const external = join(root, "external");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(external, { recursive: true });
+    return {
+      root,
+      home,
+      workspace: realpathSync(workspace),
+      external: realpathSync(external),
+    };
+  } catch (err) {
+    rmSync(root, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 function writeProjectOmissionFixture(root: ReturnType<typeof createIsolatedRoot>) {

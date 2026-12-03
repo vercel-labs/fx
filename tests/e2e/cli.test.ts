@@ -9179,27 +9179,27 @@ describe("cli: MCP profile", () => {
   test("status and list start no MCP server, and doctor and show connect it", async () => {
     // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
     const root = realpathSync(mkdtempSync(join("/tmp", "fx-cli-mcp-inspect-")));
-    const home = join(root, "home");
-    const workspace = join(root, "workspace");
-    const pidPath = join(root, "mcp.pid");
-    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-    mkdirSync(workspace);
-    writeFileSync(join(home, ".fx", "settings.json"), "{}\n", { mode: 0o600 });
-    writeFileSync(
-      join(home, ".fx", "mcp.json"),
-      JSON.stringify({
-        mcp: {
-          fixture: {
-            type: "local",
-            command: [process.execPath, MODERN_MCP_FIXTURE],
-            environment: { FX_MCP_PID_PATH: pidPath },
-          },
-        },
-      }),
-      { mode: 0o600 },
-    );
-    const env = { HOME: home, ...NO_GATEWAY_AUTH, FX_DISABLE_KEYCHAIN: "1" };
     try {
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const pidPath = join(root, "mcp.pid");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(workspace);
+      writeFileSync(join(home, ".fx", "settings.json"), "{}\n", { mode: 0o600 });
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            fixture: {
+              type: "local",
+              command: [process.execPath, MODERN_MCP_FIXTURE],
+              environment: { FX_MCP_PID_PATH: pidPath },
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const env = { HOME: home, ...NO_GATEWAY_AUTH, FX_DISABLE_KEYCHAIN: "1" };
       const status = await runFx(["status", "--json"], { cwd: workspace, env });
       expect(status.code).toBe(0);
       expect(JSON.parse(status.stdout.trim()).mcp).toMatchObject({

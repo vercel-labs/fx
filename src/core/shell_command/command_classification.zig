@@ -5,10 +5,6 @@ const lex = @import("command_lex.zig");
 const whitespace = lex.whitespace;
 const is_whitespace = lex.is_whitespace;
 
-/// The bytes after which a new word starts, so a `#` there starts a comment:
-/// the shell's blanks and its operators.
-pub const word_start_delimiters = whitespace ++ ";&|()<>";
-
 /// The operators that end a top-level word and the command in it. A
 /// redirection, `<` or `>`, also ends a word, but it does not change which
 /// command runs, so `word_end` keeps it in the word: `CI=a>out rm` still names `rm`.
@@ -279,7 +275,7 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
             continue;
         }
         // A line continuation keeps the state.
-        if (!joinsLines(command, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
+        if (!joinsLines(command, i)) word_start = std.mem.findScalar(u8, lex.word_delimiters, ch) != null;
         // The `&` or `|` of a redirection, as in `2>&1` or `>|out`, ends no command.
         const joined = (ch == '&' or ch == '|') and redirection.joins(command, i);
         if (!joined) switch (ch) {
@@ -381,7 +377,7 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             }
             // A line continuation keeps the state. Only the shell's blanks and
             // operators end a word: `\r` is part of one, so `a\r#` starts no comment.
-            if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
+            if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, lex.word_delimiters, ch) != null;
         }
         // Whether this `&` or `|` is part of a redirection, in a word.
         var joined = false;
@@ -409,6 +405,12 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
                 parens -= 1;
             } else if (ch == '(') {
                 parens += 1;
+            } else if (processSubstitutionOpen(input, i)) |open| {
+                // A `<( )` or `>( )` runs a command, read as a `$( )` is,
+                // and the word goes on after it, so `<(echo 1)#2` is one word.
+                i = shellTextEnd(input, open + 1, .command, depth + 1) orelse return null;
+                word_start = false;
+                continue;
             },
         }
         if (ch == '\\') {
@@ -435,6 +437,15 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
     }
     // A redirection at the very end has no target, as in `CI=a>`.
     return if (text == .word and redirection == .none) i else null;
+}
+
+/// Where the `(` of the process substitution that starts at `i`, `<(` or
+/// `>(`, is, or null when none starts there. A line continuation may come
+/// between its bytes, as bash reads `<\<newline>(`.
+fn processSubstitutionOpen(input: []const u8, i: usize) ?usize {
+    if (input[i] != '<' and input[i] != '>') return null;
+    const open = lex.skipLineContinuations(input, i + 1);
+    return if (open < input.len and input[open] == '(') open else null;
 }
 
 /// Where the piece of shell text at `i` ends: a quote or a substitution
@@ -639,8 +650,15 @@ pub fn opensHereDocument(command: []const u8) bool {
                 continue;
             }
         }
+        // A `<( )` or `>( )` is read as a `$( )` is, and the word goes on
+        // after it, so the `#` of `<(echo 1)#2` starts no comment.
+        if (processSubstitutionOpen(command, i)) |open| {
+            i = shellTextEnd(command, open + 1, .command, 0) orelse return false;
+            word_start = false;
+            continue;
+        }
         const end = pieceEnd(command, i, .word, 0) orelse return false;
-        word_start = end == i + 1 and std.mem.findScalar(u8, word_start_delimiters, ch) != null;
+        word_start = end == i + 1 and std.mem.findScalar(u8, lex.word_delimiters, ch) != null;
         i = end;
     }
     return false;
@@ -999,6 +1017,40 @@ test "terminal segment reads the & or | of a redirection as part of the command"
     // A pipe after a redirection still starts the next command.
     try std.testing.expectEqualStrings("wc -l", terminal_exit_segment("grep foo 2>&1 | wc -l").?);
     try std.testing.expect(terminal_exit_segment("grep foo 2>&1 && echo done") == null);
+}
+
+test "a # right after a process substitution in a $( ) is part of the word" {
+    // bash and zsh read `<(echo 1)#2` and `>(cat >/dev/null)#2` as one word,
+    // also inside `$( )`, so the `)` after it closes the `$( )`, and the last
+    // segment is `ls -la`.
+    for ([_][]const u8{
+        "echo $(printf %s <(echo 1)#2 | wc -c)\nls -la",
+        "echo $(printf %s >(cat >/dev/null)#2 | wc -c)\nls -la",
+        "echo $(cat <(echo 'a)')#2)\nls -la",
+        "echo $(cat <(echo $(echo 1)#2)#3)\nls -la",
+        "echo $(printf %s <(echo 1)\\\n#2 | wc -c)\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("ls -la", terminal_exit_segment(command) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // An assignment's value is one word, so the command after it is the program.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=$(cat <(echo 1)#2) rm -rf /tmp/x"));
+    // A blank before the `#`, or a subshell's `)`, still starts a comment,
+    // which hides the `)` of the `$( )`.
+    try std.testing.expect(terminal_exit_segment("echo $(cat <(echo 1) #2)\nls -la") == null);
+    try std.testing.expect(terminal_exit_segment("echo $( (echo 1)#2)\nls -la") == null);
+}
+
+test "a here-document after a process substitution opens, and a # right after one starts no comment" {
+    try std.testing.expect(opensHereDocument("cat <(echo 1)#2 <<EOF\nx\nEOF"));
+    try std.testing.expect(opensHereDocument("cat >(cat)#2 <<EOF\nx\nEOF"));
+    try std.testing.expect(opensHereDocument("diff <(sort a) <(sort b) <<EOF\nx\nEOF"));
+    // After a blank the `#` starts a comment, so its `<<` opens nothing.
+    try std.testing.expect(!opensHereDocument("cat <(echo 1) #2 <<EOF"));
+    // A quote inside one is its own, so it hides no `<<` after it.
+    try std.testing.expect(opensHereDocument("cat <(echo \"'\")#2 <<EOF\nx\nEOF"));
 }
 
 test "a backslash before a newline joins the start of a substitution" {

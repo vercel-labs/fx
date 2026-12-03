@@ -13,6 +13,7 @@ import { keystrokeFrames, lastTranscriptRow, replayGrids } from "./info-panel";
 import { readTapeFrames } from "./render-lab/tape";
 import { createConfiguredProviderFixture as configuredProvider } from "./fixtures/chat-completions";
 import {
+  composerContains,
   fakeGatewayFinalText,
   heldFakeGatewayFinalText,
   lastComposerLine,
@@ -1047,31 +1048,135 @@ test.skipIf(!tmuxAvailable())("a typed /model <id> <effort> saves the typed leve
   }
 }, TIMEOUT * 2);
 
+// acme/quick lists low and high and offers Fast mode, so a saved xhigh runs at high.
+const quickFast = { ...catalog[0]!, id: "acme/quick", released: 140, tags: ["reasoning", "tool-use", "fast"], pricing: { fast: { input: "0.1", output: "0.2" } }, reasoning_options: [{ type: "effort", values: ["low", "high"] }] };
+const quickCommand = "/model acme/quick";
+
+/// The model step of a /model acme/quick pick, before Enter opens its levels.
+function onQuickModelStep(pane: string): boolean {
+  return composerContains(pane, quickCommand) && !pane.includes("default");
+}
+
+/// The effort step of a /model acme/quick pick: its levels show and the
+/// composer names no level yet.
+function onQuickEffortStep(pane: string): boolean {
+  return pane.includes("default") && pane.includes("low") && pane.includes("high") && composerContains(pane, quickCommand) && !composerContains(pane, `${quickCommand} low`) && !composerContains(pane, `${quickCommand} high`);
+}
+
+/// The Fast step of a /model acme/quick pick at `level`, before a speed is written.
+function onQuickFastStep(level: string): (pane: string) => boolean {
+  return (pane) => pane.includes("normal") && pane.includes("fast") && composerContains(pane, `${quickCommand} ${level}`) && !composerContains(pane, `${quickCommand} ${level} fast`) && !composerContains(pane, `${quickCommand} ${level} normal`);
+}
+
+/// One key of a picker flow and the pane it must lead to before the next key.
+type PickStep = { key: string; until: (pane: string) => boolean };
+
+function savedFastMode(current: Shell): boolean | undefined {
+  return (JSON.parse(readFileSync(join(current.home, ".fx", "settings.json"), "utf8")) as { fast_mode?: boolean }).fast_mode;
+}
+
+/// Runs a /model acme/quick pick with a saved xhigh: types `typed` and waits
+/// for `opened`, presses each step's key and waits for its pane, then presses
+/// Enter on the Fast step. Returns the saved effort and Fast mode once the
+/// footer shows `footerLevel`.
+async function pickQuick(typed: string, opened: (pane: string) => boolean, steps: PickStep[], footerLevel: string): Promise<{ effort?: string; fast?: boolean }> {
+  const current = await launch({ settings: { effort: "xhigh" }, catalog: [...catalog, quickFast] });
+  const { session } = current;
+  await session.waitForPane((pane) => /^auto · thinker · xhigh/m.test(pane), 5_000);
+  await session.sendLiteral(typed);
+  await session.waitForPane(opened, 5_000);
+  for (const step of steps) {
+    await session.sendKeys(step.key);
+    await session.waitForPane(step.until, 5_000);
+  }
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => new RegExp(`^auto · quick · ${footerLevel}`, "m").test(pane), 5_000);
+  await session.waitForComposer(5_000);
+  const deadline = Date.now() + 5_000;
+  while (savedFastMode(current) !== true && Date.now() < deadline) await Bun.sleep(25);
+  const saved = { effort: savedEffort(current), fast: savedFastMode(current) };
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  return saved;
+}
+
 test.skipIf(!tmuxAvailable())("Tab on the Fast step and Left back to the effort step keep the saved effort of an untouched /model pick", async () => {
-  // acme/quick lists low and high and offers Fast mode, so the saved xhigh runs at high.
-  const quick = { ...catalog[0]!, id: "acme/quick", released: 140, tags: ["reasoning", "tool-use", "fast"], pricing: { fast: { input: "0.1", output: "0.2" } }, reasoning_options: [{ type: "effort", values: ["low", "high"] }] };
-  const flows: Array<{ name: string; keys: string[] }> = [
-    { name: "Tab on Fast", keys: ["Enter", "Enter", "Tab", "Enter"] },
-    { name: "Left from Fast", keys: ["Enter", "Enter", "Left", "Enter", "Enter"] },
+  const flows: Array<{ name: string; steps: PickStep[] }> = [
+    {
+      name: "Tab on Fast",
+      steps: [
+        { key: "Enter", until: onQuickEffortStep },
+        { key: "Enter", until: onQuickFastStep("high") },
+        { key: "Tab", until: (pane) => composerContains(pane, `${quickCommand} high fast`) },
+      ],
+    },
+    {
+      name: "Left from Fast",
+      steps: [
+        { key: "Enter", until: onQuickEffortStep },
+        { key: "Enter", until: onQuickFastStep("high") },
+        { key: "Left", until: onQuickEffortStep },
+        { key: "Enter", until: onQuickFastStep("high") },
+      ],
+    },
   ];
   for (const flow of flows) {
-    const current = await launch({ settings: { effort: "xhigh" }, catalog: [...catalog, quick] });
-    const { session } = current;
-    await session.waitForPane((pane) => /^auto · thinker · xhigh/m.test(pane), 5_000);
-    await session.sendLiteral("/model acme/quick");
-    await session.waitForText("acme/quick", 5_000);
-    for (const key of flow.keys) {
-      await session.sendKeys(key);
-      await Bun.sleep(150);
-    }
-    await session.waitForPane((pane) => /^auto · quick · high/m.test(pane), 5_000);
-    await session.waitForComposer(5_000);
-    // Nothing was typed, so the saved wish stays xhigh.
-    expect(savedEffort(current), flow.name).toBe("xhigh");
-    expect(readFileSync(current.stderrPath, "utf8")).toBe("");
-    await quit(current);
+    // Nothing was typed, so the saved wish stays xhigh, and the Fast step's speed is saved.
+    expect(await pickQuick(quickCommand, onQuickModelStep, flow.steps, "high"), flow.name).toEqual({ effort: "xhigh", fast: true });
   }
 }, TIMEOUT * 2);
+
+test.skipIf(!tmuxAvailable())("a typed or changed /model effort is saved through Tab and Left on the Fast step", async () => {
+  const flows: Array<{ name: string; typed: string; opened: (pane: string) => boolean; steps: PickStep[]; level: string }> = [
+    {
+      name: "typed level, Tab on Fast",
+      typed: `${quickCommand} high `,
+      opened: onQuickFastStep("high"),
+      steps: [{ key: "Tab", until: (pane) => composerContains(pane, `${quickCommand} high fast`) }],
+      level: "high",
+    },
+    {
+      name: "typed level, Left from Fast",
+      typed: `${quickCommand} high `,
+      opened: onQuickFastStep("high"),
+      steps: [
+        { key: "Left", until: onQuickEffortStep },
+        { key: "Enter", until: onQuickFastStep("high") },
+      ],
+      level: "high",
+    },
+    {
+      name: "Tab on the effort step, Tab on Fast",
+      typed: quickCommand,
+      opened: onQuickModelStep,
+      steps: [
+        { key: "Enter", until: onQuickEffortStep },
+        { key: "Tab", until: (pane) => composerContains(pane, `${quickCommand} high`) && !pane.includes("normal") },
+        { key: "Space", until: onQuickFastStep("high") },
+        { key: "Tab", until: (pane) => composerContains(pane, `${quickCommand} high fast`) },
+      ],
+      level: "high",
+    },
+    {
+      name: "Left from Fast, then a lower level",
+      typed: quickCommand,
+      opened: onQuickModelStep,
+      steps: [
+        { key: "Enter", until: onQuickEffortStep },
+        { key: "Enter", until: onQuickFastStep("high") },
+        { key: "Left", until: onQuickEffortStep },
+        // Up moves from high to low; the Fast step that Enter opens shows it.
+        { key: "Up", until: onQuickEffortStep },
+        { key: "Enter", until: onQuickFastStep("low") },
+      ],
+      level: "low",
+    },
+  ];
+  for (const flow of flows) {
+    // The person named or moved to a level, so that level is saved, not the older xhigh.
+    expect(await pickQuick(flow.typed, flow.opened, flow.steps, flow.level), flow.name).toEqual({ effort: flow.level, fast: true });
+  }
+}, TIMEOUT * 3);
 
 test.skipIf(!tmuxAvailable())("picking a model with /model starts its effort step on the level it runs at, and Enter keeps the saved effort", async () => {
   // acme/narrow lists only low and high, so the saved xhigh runs at high.
