@@ -207,6 +207,18 @@ pub fn sendCompactionHistory(state: ReplayClient, alloc: Allocator, session_id: 
 }
 
 pub fn sendAgentHistoryChunk(state: ReplayClient, alloc: Allocator, session_id: []const u8, ids: *ReplayIds, text: []const u8) !void {
+    return writeAgentHistoryChunk(state, alloc, session_id, ids, text, .may_drop);
+}
+
+/// Sends a history chunk as `sendAgentHistoryChunk` does, except that a chunk dropped for a closed
+/// client comes back as `error.BrokenPipe`, so the caller knows that the client never got it.
+pub fn sendAgentHistoryChunkChecked(state: ReplayClient, alloc: Allocator, session_id: []const u8, ids: *ReplayIds, text: []const u8) !void {
+    return writeAgentHistoryChunk(state, alloc, session_id, ids, text, .must_reach);
+}
+
+const ChunkDrop = enum { may_drop, must_reach };
+
+fn writeAgentHistoryChunk(state: ReplayClient, alloc: Allocator, session_id: []const u8, ids: *ReplayIds, text: []const u8, drop: ChunkDrop) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"sessionId\":");
@@ -218,7 +230,10 @@ pub fn sendAgentHistoryChunk(state: ReplayClient, alloc: Allocator, session_id: 
         text,
     );
     try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    switch (drop) {
+        .may_drop => try state.writer.writeNotification(alloc, "session/update", out.writer.buffered()),
+        .must_reach => try state.writer.writeNotificationChecked(alloc, "session/update", out.writer.buffered()),
+    }
 }
 
 test "a replayed message takes its turn and place as its id" {
