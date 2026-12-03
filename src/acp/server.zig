@@ -18,6 +18,7 @@ const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const transport = @import("transport.zig");
+const frame_loop = @import("frame_loop.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
 const session_info = @import("../protocol/libfx/session_info.zig");
 const acp_types = @import("../protocol/acp/types.zig");
@@ -27,8 +28,7 @@ const Need = turn_sink.Need;
 const UserChunk = turn_sink.UserChunk;
 const client_info = @import("../protocol/libfx/client_info.zig");
 const sessions = @import("sessions.zig");
-const leader_mod = @import("leader.zig");
-const takeover_mod = @import("takeover.zig");
+const leader_start = @import("leader_start.zig");
 const prompt_handler = @import("prompt.zig");
 const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
 const startup_state = @import("../core/config/startup_state.zig");
@@ -3118,7 +3118,7 @@ pub fn run(alloc: Allocator, cfg: Config) !void {
     defer if (comptime !build_options.libfx) command_auth.shutdown();
     var host = Host.open(alloc, cfg);
     defer host.deinit();
-    const served = runServer(alloc, cfg, transport.Reader.init(), frame_writer.Writer.init(), .{ .lead = true, .host = &host });
+    const served = runServer(alloc, cfg, transport.stdinReader(), frame_writer.Writer.init(), .{ .lead = true, .host = &host });
     waitForSessionsToEnd(&host);
     return served;
 }
@@ -3166,62 +3166,7 @@ fn runServer(
         if (options.lead) startLeader(&state);
     }
 
-    var reader = reader_value;
-    while (!state.terminate_connection) {
-        reapPrompts(&state);
-        const line_result = reader.readLine(alloc) catch break;
-        if (line_result == null) break;
-        const line = switch (line_result.?) {
-            // `tests/tla/acp/AcpSessionTarget.tla` OversizeIs32600 and NeverAuthCode.
-            .overflow => {
-                state.writer.writeError(alloc, null, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Request frame too large",
-                }) catch break;
-                continue;
-            },
-            .line => |value| value,
-        };
-        defer alloc.free(line);
-
-        const frame = jsonrpc.parseFrame(alloc, line) catch |err| {
-            const code = switch (err) {
-                error.ParseError => ErrorCode.parse_error,
-                else => ErrorCode.invalid_request,
-            };
-            state.writer.writeError(alloc, null, .{ .code = code, .message = "Parse error" }) catch break;
-            continue;
-        };
-        var msg = switch (frame) {
-            .message => |message| message,
-            .too_deep => |too_deep| {
-                defer jsonrpc.freeTooDeep(alloc, too_deep);
-                answerTooDeepFrame(&state, alloc, too_deep, line.len) catch break;
-                continue;
-            },
-        };
-        defer jsonrpc.freeMessage(alloc, &msg);
-
-        if (msg.isResponse()) {
-            handleClientResponse(&state, alloc, &msg);
-            continue;
-        }
-
-        if (!shouldRespondToMessage(&msg)) {
-            dispatchNotification(&state, alloc, &msg) catch {};
-            if (state.terminate_connection) break;
-            continue;
-        }
-
-        dispatch(&state, alloc, &msg) catch |err| {
-            const auth_notice = auth_runtime.preparationFailureNotice(err);
-            state.writer.writeError(alloc, msg.id, .{
-                .code = if (auth_notice != null) ErrorCode.invalid_request else ErrorCode.internal_error,
-                .message = auth_notice orelse @errorName(err),
-            }) catch break;
-        };
-        if (state.terminate_connection) break;
-    }
+    frame_loop.run(FrameHandlers, &state, alloc, reader_value);
     // A client that listed sh.fx/keepTurnOnDisconnect keeps its running
     // turns: they finish and are saved, and state.deinit() joins them and the
     // queued prompts. Any other client's turns stop first, as before, so their
@@ -3276,36 +3221,14 @@ pub fn runningTurnKeeps(session: *const ActiveSessionState) bool {
 /// fx acp runs without one, and the reason is traced.
 fn startLeader(state: *ServerState) void {
     const store = sessionsStore(state.host) orelse return;
-    const io = io_mod.getIo();
     const host = state.host;
     // Set before the leader starts, since a client may connect at once.
-    host.leader_info = .{
-        .pid = @intCast(std.c.getpid()),
-        .sessions = .{ .context = store, .copy_ids = copyLeadingIds },
-    };
-    // Set before the leader accepts, so a session that a client opens at once
-    // has its takeover hook. The manager reads the hook without a lock.
-    store.manager.setLockWon(takeover_mod.takeOverDeadLeader, takeover_mod.max_record_bytes);
-    const leader = leader_mod.Leader.start(host.alloc, io, io_mod.getenv("TMPDIR"), .{
+    host.leader_info = leader_start.info(store);
+    const leader = leader_start.start(host.alloc, io_mod.getIo(), io_mod.getenv("TMPDIR"), store, .{
         .context = host,
         .run = runSocketConnection,
-    }) catch |err| {
-        debug_trace.logf("acp", "event=leader_not_started err={s}", .{@errorName(err)});
-        return;
-    };
-    store.manager.setLeaderRecord(leader.record) catch |err| {
-        debug_trace.logf("acp", "event=leader_not_started err={s}", .{@errorName(err)});
-        leader.stop(io);
-        return;
-    };
+    }) orelse return;
     host.leader = leader;
-}
-
-/// The leader's session list: the ids the store's manager leads, copied under
-/// the manager's own short lock. The caller frees each id and the slice.
-fn copyLeadingIds(context: ?*anyopaque, alloc: Allocator) error{OutOfMemory}![][]u8 {
-    const store: *session_adapter.Store = @ptrCast(@alignCast(context.?));
-    return store.manager.leadingIds(alloc);
 }
 
 /// Runs one socket connection as a full ACP connection of this process: the same
@@ -3322,8 +3245,24 @@ fn runSocketConnection(context: ?*anyopaque, reader: transport.Reader, writer: f
     };
 }
 
-fn shouldRespondToMessage(msg: *const jsonrpc.Message) bool {
-    return !msg.isResponse() and msg.id != null;
+/// The server's side of the frame loop (`frame_loop.zig`).
+const FrameHandlers = struct {
+    pub const reap = reapPrompts;
+    pub const tooDeep = answerTooDeepFrame;
+    pub const response = handleClientResponse;
+    pub const notification = dispatchNotification;
+    pub const request = dispatch;
+    pub const requestFailed = requestFailedAnswer;
+};
+
+/// The answer to a request whose handler failed: a sign-in that could not be
+/// prepared says why with `-32600`; any other error is `-32603` with its name.
+fn requestFailedAnswer(err: anyerror) jsonrpc.RpcError {
+    const auth_notice = auth_runtime.preparationFailureNotice(err);
+    return .{
+        .code = if (auth_notice != null) ErrorCode.invalid_request else ErrorCode.internal_error,
+        .message = auth_notice orelse @errorName(err),
+    };
 }
 
 /// Stores a client's answer in the request it answers. Every session this connection has open can
@@ -9515,23 +9454,6 @@ test "applySessionMode uses registered mode policy and ignores unknown modes" {
     try std.testing.expectEqual(types.PermissionMode.auto, session.permission_mode);
     _ = applySessionMode(registry, &session, "inspect");
     try std.testing.expectEqual(types.PermissionMode.ask, session.permission_mode);
-}
-
-test "ACP notifications with absent id are not response targets" {
-    const alloc = std.testing.allocator;
-    var notification = try jsonrpc.parseMessage(
-        alloc,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"unknown/notification\",\"params\":{}}",
-    );
-    defer jsonrpc.freeMessage(alloc, &notification);
-    try std.testing.expect(!shouldRespondToMessage(&notification));
-
-    var null_id_request = try jsonrpc.parseMessage(
-        alloc,
-        "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"unknown/request\",\"params\":{}}",
-    );
-    defer jsonrpc.freeMessage(alloc, &null_id_request);
-    try std.testing.expect(shouldRespondToMessage(&null_id_request));
 }
 
 test "ACP method parser classifies request dispatch methods" {
