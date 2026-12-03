@@ -19,6 +19,8 @@
 #   filter-asks-early   the first blocked reply asks, with no resend       FilterBounded
 #   cannot-ask-resends  fx ask resends a request that needs the user       CannotAskEnds
 #   asking-host-resends the TUI resends without the user's answer          AskingHostWaits
+#   unanswered-drops    fx acp drops a request whose crash question nobody
+#                       can answer                                         AskingHostWaits
 #   filter-answer-keeps-count  the user's answer keeps the blocks' count  AnswerGivesResends
 #   budget-on-unbudgeted  a non-budgeted host ends on the retry budget     BudgetOnlyForBudgeted
 #   budget-never-ends   a budgeted host keeps retrying past its budget     BudgetEnds
@@ -126,6 +128,7 @@ Recovery recovery-mutation-filter-unbounded FilterBounded
 Recovery recovery-mutation-filter-asks-early FilterBounded
 Recovery recovery-mutation-cannot-ask-resends CannotAskEnds
 Recovery recovery-mutation-asking-host-resends AskingHostWaits
+Recovery recovery-mutation-unanswered-drops AskingHostWaits
 Recovery recovery-mutation-filter-answer-keeps-count AnswerGivesResends
 Recovery recovery-mutation-budget-on-unbudgeted BudgetOnlyForBudgeted
 Recovery recovery-mutation-budget-never-ends temporal
