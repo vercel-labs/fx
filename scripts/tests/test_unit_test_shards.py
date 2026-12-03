@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import pathlib
 import re
 import subprocess
@@ -7,6 +8,8 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr
+from unittest import mock
 
 from scripts import unit_test_shards as shards
 from scripts.tests.workflow_text import workflow_files
@@ -30,7 +33,7 @@ def unit_cache_keys(workflow: str) -> list[str]:
     """Every literal ci-unit-* Zig cache key in `workflow`, quoted or not, with
     or without a trailing comment; keys built from an expression are left out."""
     keys = []
-    for value in re.findall(r"(?m)^\s+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
+    for value in re.findall(r"(?m)^[ \t]+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
         value = re.sub(r"[ \t]+#.*$", "", value).strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
@@ -178,6 +181,23 @@ class UnitTestShardTests(unittest.TestCase):
             (src / "a.zig").write_text('test {}\ntest "x" {}\n    test "y" {}\ntest decl_name {}\n', encoding="utf-8")
             (src / "b.zig").write_text("test {}\nconst t = \"test\";\n", encoding="utf-8")
             self.assertEqual({"a": 3}, shards.test_files(src))
+
+    def test_an_unclosed_test_name_ends_at_its_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "a.zig"
+            path.write_text('test "abc\nconst x = 1;\ntest "real" {}\ntest "a\\\ntest "b" {}\n', encoding="utf-8")
+            self.assertEqual(["real", "b"], shards._named_tests(path))
+
+    def test_finding_named_tests_is_linear_on_blank_lines(self) -> None:
+        # An indent pattern that may cross lines scans every blank line after
+        # each line start, which is quadratic: seconds at this size.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "a.zig"
+            path.write_text(" \n" * 40_000 + "const x = 1;\n", encoding="utf-8")
+            start = time.perf_counter()
+            self.assertEqual([], shards._named_tests(path))
+            elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 1.0, f"took {elapsed:.2f} s")
 
     def test_overlapping_filters_share_a_shard(self) -> None:
         # "core.runner." is a substring of "core.runner.vercel.stream.test.",
@@ -374,6 +394,15 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual([], unit_cache_keys("          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}\n"))
         self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
 
+    def test_reading_unit_cache_keys_is_linear_on_blank_lines(self) -> None:
+        # An indent that may cross lines retries every later blank line from
+        # each line start, which is quadratic: seconds at this size.
+        workflow = " \n" * 40_000 + "        with:\n          cache-key: ci-unit-ReleaseSafe\n"
+        start = time.perf_counter()
+        self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(workflow))
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+
     def test_a_yaml_workflow_is_checked_for_unit_cache_keys_too(self) -> None:
         # GitHub runs .yaml workflows as well, so the key check reads them.
         with tempfile.TemporaryDirectory() as folder:
@@ -482,6 +511,42 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertEqual(1, len(found), found)
             self.assertIn("core/mcp/mcp_json", found[0])
             self.assertIn("nothing: no file imports it", found[0])
+
+    def test_check_prints_its_problems_safely(self) -> None:
+        # A listed import comes from the repository, so its control bytes print
+        # as \xNN and cannot drive the terminal.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text({"missing\x1b]52;c;aGk=\x07": 1}), encoding="utf-8")
+            stderr = io.StringIO()
+            with mock.patch.object(shards, "SRC", src), mock.patch.object(shards, "outside_problems", return_value=[]), \
+                    redirect_stderr(stderr):
+                status = shards.run(["unit_test_shards", "check", "3"])
+        self.assertEqual(1, status)
+        self.assertNotIn("\x1b", stderr.getvalue())
+        self.assertNotIn("\x07", stderr.getvalue())
+        self.assertIn("imports src/missing\\x1b]52;c;aGk=\\x07.zig, which is gone", stderr.getvalue())
+
+    def test_a_list_line_that_is_not_utf8_is_checked_and_printed_safely(self) -> None:
+        # The list file keeps its bytes, so check names the line instead of crashing.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / shards.IMPORTS_FILE).write_bytes(shards.imports_text({"missing\udcff": 1}).encode("utf-8", "surrogateescape"))
+            stderr = io.StringIO()
+            with mock.patch.object(shards, "SRC", src), mock.patch.object(shards, "outside_problems", return_value=[]), \
+                    redirect_stderr(stderr):
+                status = shards.run(["unit_test_shards", "check", "3"])
+        self.assertEqual(1, status)
+        self.assertNotIn("\udcff", stderr.getvalue())
+        self.assertIn("imports src/missing\\xff.zig, which is gone", stderr.getvalue())
+
+    def test_a_usage_error_prints_its_arguments_safely(self) -> None:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            status = shards.main(["unit_test_shards", "check", "\x1b[2J\x07"])
+        self.assertEqual(2, status)
+        self.assertNotIn("\x1b", stderr.getvalue())
+        self.assertIn("error: the shard index and count must be whole numbers, not \\x1b[2J\\x07", stderr.getvalue())
 
     def test_main_outside_list_with_unreached_entries_fails(self) -> None:
         main_outside = {
@@ -697,6 +762,41 @@ class UnitTestShardTests(unittest.TestCase):
             reachable = shards._reachable_zig_files(src, "core/a.zig")
         self.assertEqual({"core/a.zig", "b.zig"}, reachable)
 
+    def test_a_zig_fmt_wrapped_import_is_reachable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const b = @import(\n    "b.zig",\n);\nconst c = @import( // c\n    "c.zig"\n);\ntest "a" {}\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            write_zig(src, "core/c.zig", 'test "c" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig", "core/b.zig", "core/c.zig"}, reachable)
+
+    def test_an_import_inside_a_string_is_not_reachable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const doc =\n    \\\\const b = @import("b.zig");\n;\nconst s = "@import(\\"c.zig\\")";\ntest "a" {}\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            write_zig(src, "core/c.zig", 'test "c" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig"}, reachable)
+
+    def test_an_escaped_import_path_is_followed_and_a_non_zig_one_is_not(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const b = @import("\\x62.zig");\nconst d = @embedFile("data.txt");\nconst e = @import("data.txt");\ntest "a" {}\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            write_zig(src, "core/data.txt", "data\n")
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
+    def test_an_import_path_that_names_no_file_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const n = @import("b\\x00.zig");\nconst s = @import("\\u{D800}.zig");\nconst b = @import("b.zig");\ntest "a" {}\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
     def test_a_double_slash_inside_a_string_does_not_hide_an_import(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp) / "src"
@@ -712,6 +812,25 @@ class UnitTestShardTests(unittest.TestCase):
             write_zig(src, "core/dead.zig", 'test "dead" {}\n')
             reachable = shards._reachable_zig_files(src, "core/a.zig")
         self.assertEqual({"core/a.zig"}, reachable)
+
+    def test_an_import_with_an_escape_out_of_unicode_range_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const u = @import("\\u{110000}.zig");\nconst n = @import("\\u{110000}");\nconst b = @import("b.zig");\ntest "a" {}\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
+    def test_following_imports_is_linear_on_unclosed_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", '"\\' * 50_000 + '\nconst b = @import("b.zig");\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            start = time.perf_counter()
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+            elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
 
     def test_comment_stripping_is_linear_on_unclosed_quotes(self) -> None:
         # Each input is one line of 50,000 unclosed quote pairs. A pattern that

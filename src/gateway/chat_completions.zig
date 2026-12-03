@@ -30,11 +30,11 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
     return .{
         // The image fallback asks the connection's own vision model, so it
         // is on only when the settings name one.
-        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .declares_effort_levels = true },
+        .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model },
         .title_model = definition.title_model,
         // Each protocol sends signed or encrypted reasoning back, so a model
         // that binds it does here too.
-        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm },
+        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm, .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
         .permission_reviewer = .{ .context = context, .review_fn = review },
@@ -81,12 +81,14 @@ fn build(raw: ?*anyopaque, alloc: Allocator, request: streams.RequestData) ![]u8
 /// another endpoint. Caller owns the result.
 pub fn build_for(definition: *const definitions.Definition, alloc: Allocator, request: streams.RequestData) ![]u8 {
     const identity = bound_identity(definition);
-    for (request.messages) |message| if (message.provider_replay) |replay| {
-        if (!replay.matches(.{ .provider = identity, .model = request.model })) {
-            debug_trace.logf("gateway", "provider_replay_omitted reason=source_mismatch", .{});
-            break;
-        }
-    };
+    if (debug_trace.isScopeEnabled("gateway")) {
+        for (request.messages) |message| if (message.provider_replay) |replay| {
+            if (!replay.matches(.{ .provider = identity, .model = request.model })) {
+                debug_trace.logf("gateway", "provider_replay_omitted reason=source_mismatch", .{});
+                break;
+            }
+        };
+    }
     const metadata = definition.metadata_for(request.model);
     const request_fields: request_fragment.Fragment = if (metadata) |known| known.request orelse .{} else .{};
     const level = effort_fields(metadata, request.provider_options.reasoning);
@@ -166,6 +168,10 @@ test "chat completions adapter binds replay to endpoint authority and wires proj
     defer changed_registry.deinit(alloc);
     const definition = registry.get("local").?;
     const adapter = bundle(definition).agent_stream.?;
+    // A custom connection names models its own way; the model, not the protocol, says who made it.
+    try std.testing.expect(adapter.fromOpenAIOrAnthropic("claude-opus-4-6"));
+    try std.testing.expect(adapter.fromOpenAIOrAnthropic("openai/gpt-6.1-sol"));
+    try std.testing.expect(!adapter.fromOpenAIOrAnthropic("local-model"));
     const replay: types.ProviderReplay = .{
         .source = .{ .provider = bundle(definition).model_catalog.?.provider_id, .model = "model" },
         .parts_json = "{\"reasoning_details\":[{\"signature\":\"signed\"}],\"_tool_call_ids\":[]}",
@@ -464,7 +470,7 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     // the connection for the trace itself, as `select` does.
     var review_stream = bundle(state.definition).agent_stream.?;
     review_stream.trace_name = state.definition.id;
-    var result = gateway_step.streamModelCompletion(review_stream, alloc, .{
+    const sent = gateway_step.streamModelCompletion(review_stream, alloc, .{
         .credential = .{ .direct = .{ .secret_bytes = state.input.credential, .source = state.input.credential_source } },
         .model = model,
         .retry_count = 1,
@@ -480,13 +486,23 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
         .attempt_evidence = &evidence,
         .events = .{ .context = &event_context, .emit_fn = ignore_event },
         .cancel_flag = cancel,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Cancelled => return .cancelled,
-        error.RequiredToolMissing => return .{ .completion = .{ .completion = .{} } },
-        else => return .{ .failed = classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err)) },
+    });
+    return reviewSendOutcome(alloc, sent, cancel.load(.seq_cst));
+}
+
+/// How a review send ends, from what its stream returned and whether the
+/// review was cancelled by then. It takes ownership of `sent`.
+fn reviewSendOutcome(alloc: Allocator, sent: anyerror!streams.Result, cancelled: bool) !classifier.TransportOutcome {
+    var result = sent catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.RequiredToolMissing and !cancelled) return .{ .completion = .{ .completion = .{} } };
+        return classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
     };
     errdefer result.deinit(alloc);
+    if (cancelled) {
+        result.deinit(alloc);
+        return .cancelled;
+    }
     if (result == .failed) {
         const failure = classifier.TransportFailure.ofProvider(result.failed);
         result.deinit(alloc);
@@ -498,9 +514,50 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
         result.deinit(alloc);
         return .{ .failed = .{ .kind = .rejected, .error_name = "output_limit" } };
     }
+    if (classifier.TransportFailure.ofFinishReason(result.completed.completion.finish_reason)) |failure| {
+        result.deinit(alloc);
+        return .{ .failed = failure };
+    }
     const owned = try alloc.create(streams.Result);
     owned.* = result;
     return .{ .completion = .{ .completion = owned.completed.completion, .context = owned, .deinit_fn = free_result } };
+}
+
+test "a custom connection's review send ends like the other reviewers' sends" {
+    const Tag = std.meta.Tag(classifier.TransportOutcome);
+    const finished = struct {
+        fn with(reason: ?types.ProviderFinishReason) streams.Result {
+            return .{ .completed = .{ .completion = .{ .finish_reason = reason } } };
+        }
+    }.with;
+    const cases = [_]struct {
+        sent: anyerror!streams.Result,
+        cancelled: bool = false,
+        outcome: Tag,
+        kind: ?classifier.TransportFailure.Kind = null,
+    }{
+        .{ .sent = error.Cancelled, .outcome = .cancelled },
+        // The proxy tunnel spells a cancel `Canceled` (`typesafe_permission_reviewer.zig`).
+        .{ .sent = error.Canceled, .outcome = .cancelled },
+        // An Esc that lands while the send fails is a cancel, never a failure the person is asked about.
+        .{ .sent = error.ProxyAuthenticationRequired, .cancelled = true, .outcome = .cancelled },
+        .{ .sent = finished(.tool_calls), .cancelled = true, .outcome = .cancelled },
+        // A filter refuses the same review again (`tests/tla/auto_classifier/ReviewWait.tla` NoRetryAfterPermanent).
+        .{ .sent = finished(.content_filter), .outcome = .failed, .kind = .content_filter },
+        .{ .sent = finished(.provider_error), .outcome = .failed, .kind = .server },
+        .{ .sent = finished(.length), .outcome = .failed, .kind = .rejected },
+        .{ .sent = error.ProxyAuthenticationRequired, .outcome = .failed, .kind = .rejected },
+        .{ .sent = error.ConnectionRefused, .outcome = .failed, .kind = .offline },
+        .{ .sent = .{ .failed = .{ .kind = .rate_limited } }, .outcome = .failed, .kind = .rate_limited },
+        .{ .sent = finished(.tool_calls), .outcome = .completion },
+        .{ .sent = finished(null), .outcome = .completion },
+    };
+    for (cases) |case| {
+        var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.cancelled);
+        defer if (outcome == .completion) outcome.completion.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
+        if (case.kind) |kind| try std.testing.expectEqual(kind, outcome.failed.kind);
+    }
 }
 
 test "eb03: ChatMessage.input_id leaves configured protocol request bodies byte-identical" {

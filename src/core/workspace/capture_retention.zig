@@ -98,6 +98,7 @@
 //! `Admission.refusal` says why a capture was refused; nothing is deleted
 //! beyond whole inactive sessions.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
@@ -634,7 +635,7 @@ const Candidate = struct {
 /// Every session with captures, but `current_key`'s, with its refs. A store
 /// whose refs cannot be listed offers none, and the trace names it.
 fn inventory(arena: Allocator, ready: safe_git.StoreReady, stores: []const []const u8, current_key: []const u8, limits: safe_git.Limits) Allocator.Error![]Candidate {
-    var by_key: std.array_hash_map.String(Candidate) = .empty;
+    var by_key: collections.StringArrayMap(Candidate) = .empty;
     for (stores, 0..) |store, index| {
         const listing = switch (try capture_store.storeOutput(arena, ready, try capture_store.refStore(arena, store), .list_refs, limits)) {
             .ok => |stdout| stdout,
@@ -1418,6 +1419,13 @@ test "capture retention: a cancel that lands in a helper still reaches maintenan
     for ([_]CancelInHelper.Helper{ .refresh, .count_loose, .measure, .read_usage }) |helper| {
         var task: CancelInHelper = .{ .profile = &profile, .store = store };
         var future = try io.concurrent(CancelInHelper.run, .{ &task, helper });
+        // The task borrows `task`: a test that fails before its cancel leaves
+        // nothing running against it. It waits for `go`, so releasing that
+        // first is what lets the cancel finish.
+        errdefer {
+            task.go.store(true, .release);
+            future.cancel(io);
+        }
         const releaser = try std.Thread.spawn(.{}, CancelInHelper.release, .{&task});
         const began = io_mod.milliTimestamp();
         // As `turn_capture.finishMaintenance` cancels one past its grace.
@@ -1450,6 +1458,10 @@ test "capture retention reads back every ref line and usage it accepts on fuzzed
             " ",
         }) ++ @import("fuzz_corpus").capture_retention_parse.*),
     });
+}
+
+test "every saved input of the capture_retention_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").capture_retention_parse);
 }
 
 /// The clock `fuzzParse` reads usage against.

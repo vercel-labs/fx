@@ -94,20 +94,20 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
         .boolean => try field(jw, "type", "boolean"),
         .integer => {
             try field(jw, "type", "integer");
-            if (key.minimum) |minimum| {
+            if (key.minimum()) |minimum| {
                 try jw.objectField("minimum");
                 try jw.write(minimum);
             }
-            if (key.maximum) |maximum| {
+            if (key.maximum()) |maximum| {
                 try jw.objectField("maximum");
                 try jw.write(maximum);
             }
         },
         .string => {
             try field(jw, "type", "string");
-            if (key.values.len > 0) {
+            if (key.values().len > 0) {
                 try jw.objectField("enum");
-                try jw.write(key.values);
+                try jw.write(key.values());
             }
             if (key.text == .resource_name) {
                 try jw.objectField("minLength");
@@ -127,7 +127,7 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try jw.beginObject();
             try field(jw, "type", "string");
             try jw.endObject();
-            if (key.max_items) |max_items| {
+            if (key.maxItems()) |max_items| {
                 try jw.objectField("maxItems");
                 try jw.write(max_items);
             }
@@ -137,9 +137,9 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try jw.objectField("additionalProperties");
             try jw.beginObject();
             try field(jw, "type", "string");
-            if (key.values.len > 0) {
+            if (key.values().len > 0) {
                 try jw.objectField("enum");
-                try jw.write(key.values);
+                try jw.write(key.values());
             }
             try jw.endObject();
         },
@@ -147,7 +147,7 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try field(jw, "type", "object");
             try jw.objectField("properties");
             try jw.beginObject();
-            for (key.children, key.child_descriptions) |child, description| {
+            for (key.children(), key.childDescriptions()) |child, description| {
                 try jw.objectField(child);
                 try jw.beginObject();
                 try field(jw, "description", description);

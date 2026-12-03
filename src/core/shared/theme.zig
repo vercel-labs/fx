@@ -17,6 +17,7 @@ const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
 const sort_utils = @import("sort_utils.zig");
 const text_utils = @import("text_utils.zig");
+const testing_fifo = @import("testing_fifo.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
 pub const Rgb = struct { r: u8, g: u8, b: u8 };
@@ -1152,12 +1153,33 @@ fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []con
     defer dir.close(io_mod.getIo());
     const file_name = try alloc.print("{s}.json", .{name});
     defer alloc.free(file_name);
-    var file = dir.openFile(io_mod.getIo(), file_name, .{}) catch |err| switch (err) {
+    // A stat never opens the file, so a FIFO here cannot block fx.
+    _ = dir.statFile(io_mod.getIo(), file_name, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => return true,
     };
-    file.close(io_mod.getIo());
     return true;
+}
+
+test "FXC-2627: a FIFO theme file counts as present without blocking, and a missing one does not" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "pipe.json" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const found = try hasThemeFileInDir(alloc, root, "pipe");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(found);
+    try std.testing.expect(!try hasThemeFileInDir(alloc, root, "missing"));
 }
 
 fn resolveNamedFromDir(

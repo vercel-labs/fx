@@ -1332,8 +1332,12 @@ const overflow_completions = [_]FakeCompletion{
 /// Runs a turn with one prior tool turn whose first request overflows the context window.
 /// The turn compacts once and retries, unless a PreCompact hook blocks the compaction.
 fn runOverflowTurn(gateway: *FakeGateway, deps: *FakeAgentRuntimeDeps, lifecycle: runtime_lifecycle.LifecycleContext) !void {
-    deps.available_capability_overrides = &overflow_capabilities;
     var fixture = PromptFixture{};
+    return runOverflowTurnWith(gateway, deps, lifecycle, &fixture);
+}
+
+fn runOverflowTurnWith(gateway: *FakeGateway, deps: *FakeAgentRuntimeDeps, lifecycle: runtime_lifecycle.LifecycleContext, fixture: *PromptFixture) !void {
+    deps.available_capability_overrides = &overflow_capabilities;
     var job = fixture.job();
     job.model = @constCast(overflow_model);
     var prior_calls = [_]ToolCall{toolCall("prior-read", "read_file", "{\"path\":\"notes.md\"}")};
@@ -1387,6 +1391,87 @@ test "a PreCompact hook blocks an automatic compaction" {
     }
     try std.testing.expect(noticed);
     for (deps.history_turns.items) |turn| try std.testing.expect(turn != .compacted_summary);
+}
+
+/// Presses Esc once the PreCompact hook has started, as a person, or
+/// steering, does while the hook runs.
+const CancelWhenHookStarts = struct {
+    dir: std.Io.Dir,
+    started: []const u8,
+    cancel: *std.atomic.Value(bool),
+
+    fn run(self: *CancelWhenHookStarts) void {
+        var waited_ms: usize = 0;
+        while (waited_ms < 20_000) : (waited_ms += 5) {
+            if (self.dir.access(io_mod.getIo(), self.started, .{})) |_| {
+                self.cancel.store(true, .seq_cst);
+                return;
+            } else |_| {}
+            io_mod.sleep(5 * std.time.ns_per_ms);
+        }
+    }
+};
+
+test "a cancel during PreCompact hooks keeps the reply text an attempt wrote before it was cut off" {
+    const alloc = std.testing.allocator;
+    const partial = [_][]const u8{"PARTIAL_BEFORE_HOOKS"};
+    const steering = [_][]const u8{"STEER_DURING_HOOKS"};
+    // The first attempt writes part of its reply and loses its connection,
+    // and the resend overflows, so a compaction starts and runs its hook.
+    // Steering joins in the same step, whose next pass runs the hook again,
+    // compacts, and sends the steered request.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed },
+        .{ .status = .bad_request, .err_body = overflow_error_body },
+        .{ .content = "Retain the completed prior turn and continue from it." },
+        .{ .chunks = &.{"STEERED_DONE"}, .content = "STEERED_DONE" },
+    };
+    for ([_]bool{ false, true }) |steered| {
+        var user_fixture = try UserStopFixture.init(alloc);
+        defer user_fixture.deinit(alloc);
+        // The hook waits until the cancel stops it; it runs at once if the
+        // turn compacts again. Its marker's path comes from the environment,
+        // so the command names no file that changes after it was trusted.
+        const marker = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "started" });
+        defer alloc.free(marker);
+        try user_fixture.env.put("HOOK_MARKER_PATH", marker);
+        const hooks_json = try startEventHooksJson(alloc, "PreCompact", "[ -e \"$HOOK_MARKER_PATH\" ] && exit 0; touch \"$HOOK_MARKER_PATH\"; sleep 20");
+        defer alloc.free(hooks_json);
+        var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+        defer runtime.deinit();
+        var gateway = FakeGateway.init(alloc, if (steered) &completions else completions[0..2]);
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        if (steered) {
+            deps.immediate_steering_messages = &steering;
+            deps.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        }
+        var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+        lifecycle.user_hooks = &runtime;
+        lifecycle.scope.session_id = "session-1";
+        var canceller: CancelWhenHookStarts = .{ .dir = user_fixture.tmp.dir, .started = "workspace/started", .cancel = &fixture.cancel_flag };
+        const thread = try std.Thread.spawn(.{}, CancelWhenHookStarts.run, .{&canceller});
+
+        const result = runOverflowTurnWith(&gateway, &deps, lifecycle, &fixture);
+        thread.join();
+        try result;
+
+        if (steered) {
+            // The steering joins the turn after the cut attempt's text.
+            try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+            try expectBodyContainsInOrder(&gateway, 3, &.{ "PARTIAL_BEFORE_HOOKS", "STEER_DURING_HOOKS" });
+            try test_support.expectNewlineBeforeText(&deps, "STEERED_DONE");
+            try std.testing.expectEqualStrings("STEERED_DONE", deps.finish_assistant_text.?);
+        } else {
+            try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+            const cancelled = deps.history_turns.items[deps.history_turns.items.len - 1];
+            try std.testing.expect(cancelled == .interrupted);
+            try std.testing.expectEqualStrings("PARTIAL_BEFORE_HOOKS", cancelled.interrupted.assistant orelse "");
+            try std.testing.expectEqual(types.CancellationOrigin.compaction, cancelled.interrupted.cancellation_origin);
+        }
+    }
 }
 
 test "PreCompact context reaches the summary request" {
@@ -2280,6 +2365,7 @@ test "common Stop handler errors fail open" {
 /// A prompt the worker owns, allocated the way its queue frees it.
 fn ownedWorkerPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "provider/model"),

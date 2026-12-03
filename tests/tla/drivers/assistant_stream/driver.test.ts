@@ -94,10 +94,12 @@ describe("checker", () => {
   const seq: Sequence = ["w", "o", "w"];
   const word = (n: number, kind: "plain" | "bold") => ({ k: kind, n, text: `w${n}` });
   const screen = (rows: ObsScreen["rows"]): ObsScreen => ({ rows, history: 0 });
+  // The open line's last word waits for the next piece, and "**w3" waits for its
+  // closer, so w3 shows only at the end, and there as text after a mark.
   const clean: ObsScreen[] = [
+    screen([]),
     screen([{ cells: [word(1, "plain")], text: "w1" }]),
     screen([{ cells: [word(1, "plain")], text: "w1" }]),
-    screen([{ cells: [word(1, "plain"), word(3, "bold")], text: "w1 w3" }]),
     screen([{
       cells: [word(1, "plain"), { k: "mark" as const, n: 0, text: "**" }, word(3, "plain")],
       text: "w1 **w3",
@@ -111,7 +113,7 @@ describe("checker", () => {
   test("an opener that the final output closes is not shown as a mark", () => {
     const closed: Sequence = ["w", "o", "w", "c"];
     const shown: ObsScreen[] = [
-      screen([{ cells: [word(1, "plain")], text: "w1" }]),
+      screen([]),
       screen([{
         cells: [word(1, "plain"), { k: "mark" as const, n: 0, text: "**" }],
         text: "w1 **",
@@ -122,17 +124,16 @@ describe("checker", () => {
     expect(failure?.step).toBe(2);
   });
 
-  test("a stray closer is a mark once a token other than a closer follows it", () => {
+  test("a stray closer shows as a mark once the word it ends is whole", () => {
     const stray: Sequence = ["w", "c", "w"];
-    const marked = screen([{
-      cells: [word(1, "plain"), { k: "mark" as const, n: 0, text: "**" }, word(3, "plain")],
-      text: "w1 ** w3",
-    }]);
     const shown: ObsScreen[] = [
-      screen([{ cells: [word(1, "plain")], text: "w1" }]),
-      screen([{ cells: [word(1, "plain")], text: "w1" }]),
-      marked,
-      marked,
+      screen([]),
+      screen([]),
+      screen([{ cells: [word(1, "plain"), { k: "mark" as const, n: 0, text: "**" }], text: "w1**" }]),
+      screen([{
+        cells: [word(1, "plain"), { k: "mark" as const, n: 0, text: "**" }, word(3, "plain")],
+        text: "w1** w3",
+      }]),
     ];
     expect(checkSequence(stray, "design_a", shown)).toBeNull();
   });
@@ -143,12 +144,7 @@ describe("checker", () => {
       cells: [word(1, "plain"), { k: "mark" as const, n: 0, text: "**" }, { k: "mark" as const, n: 0, text: "**" }],
       text: "w1 ****",
     }]);
-    const shown: ObsScreen[] = [
-      screen([{ cells: [word(1, "plain")], text: "w1" }]),
-      screen([{ cells: [word(1, "plain")], text: "w1" }]),
-      screen([{ cells: [word(1, "plain")], text: "w1" }]),
-      marked,
-    ];
+    const shown: ObsScreen[] = [screen([]), screen([]), screen([]), marked];
     expect(checkSequence(closers, "design_a", shown)).toBeNull();
   });
 
@@ -162,12 +158,7 @@ describe("checker", () => {
       cells: [word(1, "plain"), { k: "mark" as const, n: 0, text: "**" }, { k: "mark" as const, n: 0, text: "**" }],
       text: "w1****",
     }]);
-    const shown: ObsScreen[] = [
-      screen([{ cells: [word(1, "plain")], text: "w1" }]),
-      screen([{ cells: [word(1, "plain")], text: "w1" }]),
-      marked,
-      bothMarks,
-    ];
+    const shown: ObsScreen[] = [screen([]), screen([]), marked, bothMarks];
     expect(checkSequence(closerThenOpener, "design_a", shown)).toBeNull();
   });
 
@@ -184,7 +175,7 @@ describe("checker", () => {
   test("a mark the final output does not have fails NoUnfinalMark at its step", () => {
     const newline: Sequence = ["w", "nl", "w"];
     const held: ObsScreen[] = [
-      screen([{ cells: [word(1, "plain")], text: "w1" }]),
+      screen([]),
       screen([{ cells: [word(1, "plain"), { k: "mark" as const, n: 0, text: "**" }], text: "w1 **" }]),
     ];
     const failure = checkSequence(newline, "design_a", held);

@@ -11,10 +11,6 @@ pub const RawEnviron = [*:null]const ?[*:0]const u8;
 // Process globals are installed before threads start and remain read-only.
 var real_io: ?std.Io = null;
 
-// Fallback used by non-test code only when setIo was not called. The real
-// application installs `real_io` from main before spawning threads.
-var fallback_threaded: std.Io.Threaded = .init_single_threaded;
-
 // The fallback is built once, by the first thread that needs it, because
 // building it installs process storage: the Darwin process adapter,
 // `net_connect.wrap`, and `os_errors.wrap` each write one vtable there before
@@ -99,7 +95,7 @@ noinline fn fallbackIo() std.Io {
 
 fn buildFallbackIo() std.Io {
     if (comptime builtin.is_test) return processIo(std.testing.io);
-    return processIo(fallback_threaded.io());
+    return processIo(std.Io.Threaded.global_single_threaded.io());
 }
 
 /// Opens an absolute directory path without following any path component.
@@ -345,22 +341,12 @@ pub fn openExistingRegularFile(
     });
 }
 
-/// Opens a regular file for appending, creating it with `mode` when it is missing. A symbolic link
-/// at that name is refused, never followed, and every write goes to the end of the file.
-pub fn openAppendNoFollow(dir: std.Io.Dir, sub_path: []const u8, mode: std.posix.mode_t) !std.Io.File {
+/// Opens a regular file for appending, creating it with owner-only mode when it is missing. A symbolic
+/// link at that name is refused, never followed, and every write goes to the end of the file. A FIFO or
+/// other non-regular file fails with `error.DurablePathUnsafe` at once, without waiting for a reader.
+pub fn openAppendNoFollow(dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.Unsupported;
-    var flags: std.posix.O = .{
-        .ACCMODE = .WRONLY,
-        .CREAT = true,
-        .APPEND = true,
-        .NOFOLLOW = true,
-    };
-    if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
-    const fd = std.posix.openat(dir.handle, sub_path, flags, mode) catch |err| switch (err) {
-        error.SymLinkLoop => return error.DurablePathUnsafe,
-        else => return err,
-    };
-    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    return openRegularFileForAppend(dir, sub_path, .no_follow);
 }
 
 /// Opens an existing read-only regular file according to `final_symlink`.
@@ -432,7 +418,7 @@ fn openExistingRegularFileWithPolicy(
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = std.posix.openat(dir.handle, sub_path, flags, 0) catch |err| switch (err) {
+    const fd = openat(dir.handle, sub_path, flags, 0) catch |err| switch (err) {
         error.NoDevice, error.SymLinkLoop, error.NotDir => return error.DurablePathUnsafe,
         else => return err,
     };
@@ -499,6 +485,70 @@ fn makeFileBlocking(file: *std.Io.File) !void {
     file.flags.nonblocking = false;
 }
 
+/// The open system call on `path`, with EINTR retried. `std.posix.openat` has
+/// no case for EROFS, and macOS reports a Unix socket as errno 102, which
+/// `std.c.E` does not name: both reached `unexpectedErrno` and came back as
+/// `error.Unexpected`, so this maps the errno itself (see `openErrno`). A path
+/// with a NUL byte is `error.BadPathName`, where `toPosixPath` would trap.
+/// Errno 102 is EOPNOTSUPP on macOS, which `open` also returns for `O_SHLOCK`
+/// or `O_EXLOCK` on a file system without locks; no caller passes those flags,
+/// and one that does must read `NoDevice` as that too.
+pub fn openat(dir_fd: std.posix.fd_t, path: []const u8, flags: std.posix.O, mode: std.posix.mode_t) std.posix.OpenError!std.posix.fd_t {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.BadPathName;
+    const path_z = try std.posix.toPosixPath(path);
+    while (true) {
+        if (comptime builtin.target.os.tag == .linux) {
+            const rc = std.os.linux.openat(dir_fd, &path_z, flags, mode);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return @intCast(rc),
+                .INTR => continue,
+                else => |err| return openErrno(err),
+            }
+        } else if (comptime builtin.target.os.tag == .macos) {
+            const rc = std.c.openat(dir_fd, &path_z, flags, @as(c_uint, mode));
+            if (rc != -1) return rc;
+            const err = std.c.errno(rc);
+            if (err == .INTR) continue;
+            return openErrno(err);
+        } else {
+            return std.posix.openatZ(dir_fd, &path_z, flags, mode);
+        }
+    }
+}
+
+/// The error for a failed open, named as `std.posix.openatZ` names it, with
+/// two additions. A macOS socket (errno 102) is `NoDevice`, as Linux reports a
+/// socket (ENXIO), because a socket is not a regular file. EROFS keeps its
+/// cause, and EFAULT is a typed error, not `unreachable`.
+fn openErrno(err: anytype) std.posix.OpenError {
+    if (comptime builtin.target.os.tag == .macos) {
+        if (@backingInt(err) == 102) return error.NoDevice;
+    }
+    return switch (err) {
+        .ROFS => error.ReadOnlyFileSystem,
+        .FAULT, .INVAL, .ILSEQ => error.BadPathName,
+        .ACCES => error.AccessDenied,
+        .FBIG, .OVERFLOW => error.FileTooBig,
+        .ISDIR => error.IsDir,
+        .LOOP => error.SymLinkLoop,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NAMETOOLONG => error.NameTooLong,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NODEV, .NXIO => error.NoDevice,
+        .NOENT, .SRCH => error.FileNotFound,
+        .NOMEM => error.SystemResources,
+        .NOSPC => error.NoSpaceLeft,
+        .NOTDIR => error.NotDir,
+        .PERM => error.PermissionDenied,
+        .EXIST => error.PathAlreadyExists,
+        .BUSY => error.DeviceBusy,
+        .OPNOTSUPP => error.FileLocksUnsupported,
+        .AGAIN => error.WouldBlock,
+        .TXTBSY => error.FileBusy,
+        else => |e| std.posix.unexpectedErrno(e),
+    };
+}
+
 /// Owner-only: a trace log can carry request details.
 const append_file_mode = 0o600;
 
@@ -547,7 +597,7 @@ fn openRegularFileForAppend(
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = std.posix.openat(dir.handle, sub_path, flags, append_file_mode) catch |err| switch (err) {
+    const fd = openat(dir.handle, sub_path, flags, append_file_mode) catch |err| switch (err) {
         error.NoDevice, error.SymLinkLoop, error.NotDir, error.IsDir => return error.DurablePathUnsafe,
         else => return err,
     };
@@ -682,6 +732,54 @@ test "append open follows a symlink to a regular file, but not under no_follow" 
     try std.testing.expectEqualStrings("through link", bytes);
 }
 
+test "FXC-2689: openAppendNoFollow refuses a FIFO at once and never waits for a reader" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.join(alloc, &.{ root, "journal.fifo" });
+    defer alloc.free(fifo);
+    const fifo_z = try alloc.dupeSentinel(u8, fifo, 0);
+    defer alloc.free(fifo_z);
+    try testing_fifo.makeFifo(fifo_z.ptr);
+
+    var guard: testing_fifo.ReaderGuard = .{};
+    try guard.start(fifo_z.ptr);
+    defer guard.finish();
+    const opened = openAppendNoFollow(tmp.dir, "journal.fifo");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, opened);
+}
+
+test "FXC-2689: openAppendNoFollow creates a missing file with mode 0600 and appends to it" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var first = try openAppendNoFollow(tmp.dir, "journal.jsonl");
+    try first.writeStreamingAll(getIo(), "one\n");
+    first.close(getIo());
+
+    var second = try openAppendNoFollow(tmp.dir, "journal.jsonl");
+    try second.writeStreamingAll(getIo(), "two\n");
+    second.close(getIo());
+
+    const stat = try tmp.dir.statFile(getIo(), "journal.jsonl", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    var read = try tmp.dir.openFile(getIo(), "journal.jsonl", .{});
+    defer read.close(getIo());
+    const bytes = try readFileToEnd(alloc, &read, 64);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("one\ntwo\n", bytes);
+}
+
 test "read-only regular files remain valid when atomic replacement unlinks the descriptor" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
@@ -770,6 +868,52 @@ test "opened file path evidence rejects a deleted handle" {
     defer file.close(getIo());
     try tmp.dir.deleteFile(getIo(), "target");
     try std.testing.expectError(error.HandlePathUnavailable, openedFilePathAlloc(alloc, file));
+}
+
+test "a failed open names EROFS, a device, a loop, a directory and a fault, and keeps the rest as std gives them" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const E = if (builtin.target.os.tag == .linux) std.os.linux.E else std.c.E;
+    try std.testing.expectEqual(error.ReadOnlyFileSystem, openErrno(E.ROFS));
+    try std.testing.expectEqual(error.NoDevice, openErrno(E.NXIO));
+    try std.testing.expectEqual(error.NoDevice, openErrno(E.NODEV));
+    try std.testing.expectEqual(error.SymLinkLoop, openErrno(E.LOOP));
+    try std.testing.expectEqual(error.NotDir, openErrno(E.NOTDIR));
+    try std.testing.expectEqual(error.IsDir, openErrno(E.ISDIR));
+    try std.testing.expectEqual(error.AccessDenied, openErrno(E.ACCES));
+    try std.testing.expectEqual(error.BadPathName, openErrno(E.FAULT));
+    try std.testing.expectEqual(error.FileNotFound, openErrno(E.NOENT));
+    try std.testing.expectEqual(error.PathAlreadyExists, openErrno(E.EXIST));
+    if (comptime builtin.target.os.tag == .macos) {
+        try std.testing.expectEqual(error.NoDevice, openErrno(@as(E, @fromBackingInt(@intCast(102)))));
+    }
+}
+
+test "a Unix socket at a durable path is DurablePathUnsafe for read-only, read-write, and append opens" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const sys = std.posix.system;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rc = sys.socket(sys.AF.UNIX, sys.SOCK.STREAM, 0);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+    const sock: std.posix.fd_t = @intCast(rc);
+    defer _ = sys.close(sock);
+    // The path is relative to the working folder, so it fits macOS's 104-byte socket name.
+    var addr: sys.sockaddr.un = .{ .path = @splat(0) };
+    _ = try std.mem.print(addr.path[0 .. addr.path.len - 1], ".zig-cache/tmp/{s}/sock", .{&tmp.sub_path});
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(sys.bind(sock, @ptrCast(&addr), @sizeOf(sys.sockaddr.un))));
+    try std.testing.expectError(error.DurablePathUnsafe, openExistingRegularFile(tmp.dir, "sock", .read_only));
+    try std.testing.expectError(error.DurablePathUnsafe, openExistingRegularFile(tmp.dir, "sock", .read_write));
+    try std.testing.expectError(error.DurablePathUnsafe, openAppendNoFollow(tmp.dir, "sock"));
+}
+
+test "openat refuses a path with a NUL byte as BadPathName instead of trapping" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectError(
+        error.BadPathName,
+        openat(tmp.dir.handle, "a\x00b", .{ .ACCMODE = .RDONLY }, 0),
+    );
 }
 
 pub fn setEnvironMap(m: *const std.process.Environ.Map) void {
@@ -1569,6 +1713,62 @@ fn existingFilePermissions(path: []const u8) ?std.Io.File.Permissions {
 
 pub fn sleep(ns: u64) void {
     getIo().sleep(.{ .nanoseconds = @intCast(ns) }, .real) catch {};
+}
+
+/// How long a closer waits for a lock before it skips what it holds, so fx's
+/// close path always reaches its exit (`session_adapter.closeOpenTurns`,
+/// `request_recovery.closeActive`).
+pub const close_wait_ms: u64 = 1_000;
+
+/// Tries `mutex` until `ms` milliseconds have passed on the awake clock, polling
+/// about every 5 ms, and reports whether it got the lock. The bound is that
+/// clock, not a count of polls: a sleep that runs long only makes the next
+/// check come later, and a sleep that fails only makes the next try come sooner.
+pub fn lockWithin(mutex: *std.Io.Mutex, ms: u64) bool {
+    const started_ms = awakeMilliTimestamp();
+    const budget_ms: i64 = @intCast(ms);
+    while (!mutex.tryLock()) {
+        if (awakeMilliTimestamp() - started_ms >= budget_ms) return false;
+        // Dropped on purpose: the clock check above ends the wait, so a failed
+        // sleep cannot stretch it (RULES R3.1).
+        getIo().sleep(.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
+    }
+    return true;
+}
+
+test "lockWithin takes a free mutex at once" {
+    var mutex: std.Io.Mutex = .init;
+    try std.testing.expect(lockWithin(&mutex, 1000));
+    mutex.unlock(getIo());
+}
+
+const HeldByOtherThread = struct {
+    mutex: *std.Io.Mutex,
+    locked_ready: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+
+    fn hold(self: *@This()) void {
+        self.mutex.lockUncancelable(getIo());
+        self.locked_ready.set(getIo());
+        self.release.waitUncancelable(getIo());
+        self.mutex.unlock(getIo());
+    }
+};
+
+test "lockWithin gives up on a mutex another thread holds once ms has passed on the awake clock" {
+    var mutex: std.Io.Mutex = .init;
+    var holder = HeldByOtherThread{ .mutex = &mutex };
+    const thread = try std.Thread.spawn(.{}, HeldByOtherThread.hold, .{&holder});
+    holder.locked_ready.waitUncancelable(getIo());
+    const budget_ms: u64 = 100;
+    const started_ms = awakeMilliTimestamp();
+    const got = lockWithin(&mutex, budget_ms);
+    const elapsed_ms = awakeMilliTimestamp() - started_ms;
+    holder.release.set(getIo());
+    thread.join();
+    try std.testing.expect(!got);
+    try std.testing.expect(elapsed_ms >= budget_ms);
+    try std.testing.expect(elapsed_ms < budget_ms + 2000);
 }
 
 /// Reads terminal attributes. Every errno is an error, including the EBADF

@@ -3266,6 +3266,10 @@ test "safe git parses fuzzed index listings and version lines without inventing 
     });
 }
 
+test "every saved input of the safe_git_output fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").safe_git_output);
+}
+
 fn fuzzGitOutput(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

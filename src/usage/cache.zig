@@ -11,6 +11,7 @@ const report = @import("report.zig");
 const codex = @import("codex.zig");
 const grok = @import("grok.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -200,7 +201,9 @@ pub fn encode(alloc: Allocator, identity: Identity, entry: Entry) ![]u8 {
 /// string, so `bytes` may be freed right after.
 pub fn decode(gpa: Allocator, identity: Identity, bytes: []const u8) ?Owned {
     var arena = std.heap.ArenaAllocator.init(gpa);
-    const wire = json_decode.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch {
+    // `encode` writes every text, from a provider's JSON or a hex digest, as
+    // a JSON string, so one saved as an array of numbers is not fx's.
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .allocate = .alloc_always }) catch {
         arena.deinit();
         return null;
     };
@@ -217,7 +220,7 @@ pub fn decode(gpa: Allocator, identity: Identity, bytes: []const u8) ?Owned {
 fn validRows(rows: []const report.ModelRow) bool {
     if (rows.len > report.max_models) return false;
     for (rows) |row| {
-        if (row.model.len == 0 or row.model.len > 256) return false;
+        if (row.model.len == 0 or row.model.len > durable_model.max_bytes) return false;
         if (!row.totals.valid()) return false;
     }
     return true;
@@ -325,6 +328,64 @@ test "merge keeps the newer part of each half" {
     try testing.expectEqual(@as(f64, 5), fresh.budget.?.value.spent);
 }
 
+test "usage cache decodes a model name of 300 and 1024 bytes" {
+    const id = identityOf(.api_key, "k", "");
+    inline for (.{ 300, 1024 }) |len| {
+        const name = try testing.allocator.alloc(u8, len);
+        defer testing.allocator.free(name);
+        @memset(name, 'm');
+        const rows = [_]report.ModelRow{.{ .model = name, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+        const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = &rows } };
+        const bytes = try encode(testing.allocator, id, entry);
+        defer testing.allocator.free(bytes);
+        var decoded = decode(testing.allocator, id, bytes) orelse return error.TestUnexpectedResult;
+        defer decoded.deinit();
+        try testing.expectEqual(@as(usize, len), decoded.entry.today.?.models[0].model.len);
+        var owned = try own(testing.allocator, id, entry);
+        owned.deinit();
+    }
+}
+
+test "usage cache refuses a model name of 1025 bytes" {
+    const id = identityOf(.api_key, "k", "");
+    const name = try testing.allocator.alloc(u8, 1025);
+    defer testing.allocator.free(name);
+    @memset(name, 'm');
+    const rows = [_]report.ModelRow{.{ .model = name, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+    const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = &rows } };
+    try testing.expectError(error.InvalidCache, own(testing.allocator, id, entry));
+    const bytes = try encode(testing.allocator, id, entry);
+    defer testing.allocator.free(bytes);
+    try testing.expect(decode(testing.allocator, id, bytes) == null);
+}
+
+test "usage cache store keeps a model name of 300 and 1024 bytes and refuses 1025" {
+    const io = testing.io;
+    const id = identityOf(.api_key, "k", "");
+    inline for (.{ 300, 1024 }) |len| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const name = try testing.allocator.alloc(u8, len);
+        defer testing.allocator.free(name);
+        @memset(name, 'm');
+        const rows = [_]report.ModelRow{.{ .model = name, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+        var stored = try store(testing.allocator, io, tmp.dir, id, .{
+            .today = .{ .day = 5, .at_ms = 600, .models = &rows },
+        }, test_now, null);
+        defer stored.deinit();
+        try testing.expectEqual(@as(usize, len), stored.entry.today.?.models[0].model.len);
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const too_long = try testing.allocator.alloc(u8, 1025);
+    defer testing.allocator.free(too_long);
+    @memset(too_long, 'm');
+    const rows = [_]report.ModelRow{.{ .model = too_long, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+    try testing.expectError(error.InvalidCache, store(testing.allocator, io, tmp.dir, id, .{
+        .today = .{ .day = 5, .at_ms = 600, .models = &rows },
+    }, test_now, null));
+}
+
 test "the cache file round-trips and rejects other identities" {
     const a = identityOf(.member, "acct_1", "team_1");
     const b = identityOf(.api_key, "acct_1", "team_1");
@@ -343,6 +404,30 @@ test "the cache file round-trips and rejects other identities" {
     try testing.expect(decode(testing.allocator, b, bytes) == null);
     try testing.expect(decode(testing.allocator, a, "{\"schema_version\":2}") == null);
     try testing.expect(decode(testing.allocator, a, "garbage") == null);
+}
+
+test "the cache file reads its text only from JSON strings" {
+    const alloc = testing.allocator;
+    const id = identityOf(.api_key, "k", "");
+    const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = oneRow(1.5) } };
+    const bytes = try encode(alloc, id, entry);
+    defer alloc.free(bytes);
+    var decoded = decode(alloc, id, bytes).?;
+    decoded.deinit();
+    // The identity and a model's name as arrays of their bytes, which
+    // `encode` never writes.
+    for ([_][]const u8{ &id, oneRow(1.5)[0].model }) |text| {
+        const quoted = try std.mem.concat(alloc, u8, &.{ "\"", text, "\"" });
+        defer alloc.free(quoted);
+        var numbers: std.Io.Writer.Allocating = .init(alloc);
+        defer numbers.deinit();
+        for (text, 0..) |byte, index| try numbers.writer.print("{s}{d}", .{ if (index == 0) "[" else ",", byte });
+        try numbers.writer.writeByte(']');
+        const saved = try std.mem.replaceOwned(u8, alloc, bytes, quoted, numbers.written());
+        defer alloc.free(saved);
+        try testing.expect(!std.mem.eql(u8, saved, bytes));
+        try testing.expect(decode(alloc, id, saved) == null);
+    }
 }
 
 test "a decoded entry outlives the bytes it came from" {

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -9,6 +9,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -515,8 +516,7 @@ async function runStress(config: Config): Promise<Paths> {
   let passed = false;
   let cacheBuildMs = 0;
   try {
-    // v1's listing cache: without it the listing reads every v1 session,
-    // and fx lists them without writing it back.
+    // v1's listing cache: without it the listing reads every v1 session.
     const cachePath = join(paths.home, ".fx", "sessions", ".resume-catalog");
     rmSync(cachePath, { force: true });
     const buildStarted = performance.now();
@@ -530,7 +530,14 @@ async function runStress(config: Config): Promise<Paths> {
     await session.sendText("/resume");
     await waitForMenu(session, REAL_TITLE, "Current workspace");
     cacheBuildMs = performance.now() - buildStarted;
-    expect(existsSync(cachePath)).toBe(false);
+    // The listing writes the rows it verified, so this cold one builds the
+    // cache the next listing answers from. It lands while the menu is open.
+    const cacheDeadline = performance.now() + TIMEOUT * 4;
+    while (!existsSync(cachePath) && performance.now() < cacheDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(existsSync(cachePath)).toBe(true);
+    expect(statSync(cachePath).size).toBeGreaterThan(0);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => {
       const plain = stripAnsi(pane);
@@ -683,6 +690,73 @@ test.skipIf(!tmuxAvailable())(
     });
   },
   300_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "closing the resume menu ends the v1 scan before it reads every session",
+  async () => {
+    const paths = makePaths("cancel-partial");
+    mkdirSync(paths.home, { recursive: true });
+    mkdirSync(paths.workspace, { recursive: true });
+    // Many v1 sessions, so the scan cannot finish before the menu closes.
+    const fixture = spawnSync(
+      "python3",
+      [
+        join(import.meta.dirname, "..", "..", "benchmarks", "session_list_fixture.py"),
+        "--home",
+        paths.home,
+        "--workspace",
+        realpathSync(paths.workspace),
+        "--sessions",
+        "20000",
+        "--log-size",
+        "64",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(fixture.status).toBe(0);
+    const gateway = startFakeGateway([]);
+    let session: TmuxSession | null = null;
+    const traceUntil = async (marker: string, timeoutMs: number): Promise<string | null> => {
+      const deadline = performance.now() + timeoutMs;
+      while (performance.now() < deadline) {
+        const text = existsSync(paths.trace) ? readFileSync(paths.trace, "utf8") : "";
+        const line = text.split("\n").find((entry) => entry.includes(marker));
+        if (line) return line;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return null;
+    };
+    try {
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: realpathSync(paths.workspace),
+        env: { ...gatewayEnv(paths.home, gateway), FX_TRACE_LOG: paths.trace, FX_TRACE_SCOPES: "core,session" },
+        width: 100,
+        height: 30,
+        minimumHistoryLines: 50_000,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/resume");
+      // The menu paints before the v1 folders are read, so its first part is
+      // the signal that the scan is about to start; close it at once.
+      expect(await traceUntil("session picker first part listed", TIMEOUT)).not.toBeNull();
+      await session.sendKeys("Escape");
+      const cancelled = await traceUntil("session catalog cache cancelled", TIMEOUT * 2);
+      expect(cancelled).not.toBeNull();
+      const read = Number(/read=(\d+)/.exec(cancelled!)![1]);
+      // The scan ended before it read the whole catalog.
+      expect(read).toBeGreaterThan(0);
+      expect(read).toBeLessThan(20000);
+      await session.kill();
+      session = null;
+    } finally {
+      if (session) await session.kill();
+      gateway.stop();
+      rmSync(paths.root, { recursive: true, force: true });
+    }
+  },
+  180_000,
 );
 
 test.skipIf(!tmuxAvailable() || process.env.FX_RESUME_BRUTAL !== "1")(

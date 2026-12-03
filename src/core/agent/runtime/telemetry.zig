@@ -334,6 +334,7 @@ fn writeMessageRoles(writer: *std.Io.Writer, messages: []const ChatMessage) std.
 }
 
 pub fn traceReturnedToolCalls(arena: Allocator, ctx: TraceContext, tool_calls: []const ToolCall) !void {
+    if (!debug_trace.isScopeEnabled("tool")) return;
     for (tool_calls) |call| {
         const preview_text = debug_trace.keylessJsonPreview(arena, call.arguments_json) catch "<preview-error>";
         debug_trace.eventf(

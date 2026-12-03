@@ -730,6 +730,8 @@ test "waiting for a connect ends promptly when its task is canceled" {
     defer pair.close();
 
     var task = try io.concurrent(awaitConnected, .{ io, pair.fds[0] });
+    // A test that fails before its cancel leaves nothing running on its stack.
+    errdefer _ = task.cancel(io) catch {};
     try io.sleep(.fromMilliseconds(100), .awake);
     const started = std.Io.Clock.Timestamp.now(io, .awake);
     const result = task.cancel(io);
@@ -815,6 +817,8 @@ test "a cancel while a connect waits closes its socket and ends within 100 ms" {
     // A cancel that landed before `holdStart` ran would otherwise check the descriptor of an earlier test.
     started_fd.store(-1, .release);
     var task = try io.concurrent(holdConnect, .{ io, loopback(9) });
+    // A test that fails before its cancel leaves nothing running on its stack.
+    errdefer _ = task.cancel(io) catch {};
     // `holdStart` records the descriptor when the connect begins, so the cancel is ordered after the start by that
     // signal and not by a sleep. The wait is bounded, so a connect that never starts fails the test instead of hanging it.
     var polls: u32 = 0;
@@ -981,6 +985,8 @@ test "waiting for a connect uses no CPU while it waits" {
 
     wait_cpu_us.store(-1, .release);
     var task = try io.concurrent(awaitMeasured, .{ io, pair.fds[0] });
+    // A test that fails before its cancel leaves nothing running on its stack.
+    errdefer _ = task.cancel(io) catch {};
     try io.sleep(.fromMilliseconds(1500), .awake);
     try testing.expectError(error.Canceled, task.cancel(io));
     const cpu_us = wait_cpu_us.load(.acquire);

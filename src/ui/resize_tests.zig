@@ -2,7 +2,6 @@
 //! `vt_emulator.Grid` without a TTY or signals.
 
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const question_prompt = @import("../core/agent/question_prompt.zig");
 const wait_card = @import("../core/agent/wait_card.zig");
@@ -20,7 +19,6 @@ const builtin_commands = @import("../builtins/commands.zig");
 
 const surface_frame = @import("footer/surface_frame.zig");
 const surface_invalidation = @import("footer/surface_invalidation.zig");
-const interaction_state = @import("footer/interaction_state.zig");
 const approval_prompt = @import("../core/permissions/approval_prompt.zig");
 const render_input = @import("footer/render_input.zig");
 const footer_viewport = @import("footer/viewport.zig");
@@ -2530,7 +2528,7 @@ fn countRowsContaining(h: *Harness, needle: []const u8) !usize {
     return count;
 }
 
-test "a provisional tail draws its open bold run formatted before the line ends" {
+test "a provisional tail draws an open bold run only once it closes, formatted before the line ends" {
     var h = try Harness.init(std.testing.allocator, 40, 24, 4);
     defer h.deinit();
     try h.shell.initViewport(&h.metrics, 1);
@@ -2542,6 +2540,15 @@ test "a provisional tail draws its open bold run formatted before the line ends"
     try processor.push(h.alloc, "Streaming **bold", &committed);
     try std.testing.expectEqual(@as(usize, 0), committed.items.len);
 
+    try applyProvisionalTail(&h, &processor);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    // The run is still open, so its words wait.
+    const open_row = try findRowContaining(&h, "Streaming");
+    try expectRowTrimmedEquals(&h, open_row, "  Streaming");
+
+    try processor.push(h.alloc, "** run", &committed);
+    try std.testing.expectEqual(@as(usize, 0), committed.items.len);
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
     try h.flush();
@@ -2568,7 +2575,7 @@ test "a cancelled tail freezes into the same bold row it showed" {
     defer processor.deinit(h.alloc);
     var committed: std.ArrayList(u8) = .empty;
     defer committed.deinit(h.alloc);
-    try processor.push(h.alloc, "Streaming **bold", &committed);
+    try processor.push(h.alloc, "Streaming **bold** run", &committed);
 
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
@@ -2603,7 +2610,9 @@ test "an open line with control bytes draws the row its committed line draws" {
     defer open_processor.deinit(open.alloc);
     var open_committed: std.ArrayList(u8) = .empty;
     defer open_committed.deinit(open.alloc);
-    try open_processor.push(open.alloc, line, &open_committed);
+    // The space after the last word shows that word ends, so the open line
+    // draws all of it.
+    try open_processor.push(open.alloc, line ++ " ", &open_committed);
     try applyProvisionalTail(&open, &open_processor);
     try open.renderTranscriptFrame();
     try open.flush();
@@ -2688,7 +2697,9 @@ test "a long open tail never enters native history and its line commits once" {
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
     try h.flush();
-    _ = try findRowContaining(&h, "TAIL_END");
+    // The tail draws every word but the last, which can still grow.
+    _ = try findRowContaining(&h, "victor whiskey xray yankee zulu");
+    try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "TAIL_END"));
     try std.testing.expectEqual(early_rows, h.shell.transcriptCommitDiagnostic().history_visual_offset);
 
     try processor.push(alloc, "\n", &committed);
@@ -2739,7 +2750,8 @@ test "a provisional tail continues the committed text of its turn without a seco
     try processor.push(h.alloc, "Committed line\nsecond line\n", &committed);
     _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, committed.items);
     committed.clearRetainingCapacity();
-    try processor.push(h.alloc, "third words", &committed);
+    // The last word can still grow, so the tail draws the two before it.
+    try processor.push(h.alloc, "third words more", &committed);
 
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
@@ -2769,7 +2781,8 @@ test "a provisional tail keeps the blank rows its committed text ends with" {
         defer committed.deinit(h.alloc);
         try processor.push(h.alloc, "First paragraph", &committed);
         try processor.push(h.alloc, case.gap, &committed);
-        try processor.push(h.alloc, "Second", &committed);
+        // The space ends the word, so the tail draws it.
+        try processor.push(h.alloc, "Second ", &committed);
         _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, committed.items);
         committed.clearRetainingCapacity();
 
@@ -2780,7 +2793,7 @@ test "a provisional tail keeps the blank rows its committed text ends with" {
         const open_row = try findRowContaining(&h, "Second");
         try std.testing.expectEqual(first_row + 1 + case.blank_rows, open_row);
 
-        try processor.push(h.alloc, " paragraph\n", &committed);
+        try processor.push(h.alloc, "paragraph\n", &committed);
         _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, committed.items);
         try h.renderTranscriptFrame();
         try h.flush();
@@ -2805,7 +2818,8 @@ test "a provisional tail after a user prompt keeps the footer gap of its committ
     defer processor.deinit(h.alloc);
     var committed: std.ArrayList(u8) = .empty;
     defer committed.deinit(h.alloc);
-    try processor.push(h.alloc, "Tail answer", &committed);
+    // The space ends the last word, so the tail draws both words.
+    try processor.push(h.alloc, "Tail answer ", &committed);
     try applyProvisionalTail(&h, &processor);
 
     h.frame_redraw = true;
@@ -9257,6 +9271,127 @@ test "settled resize with rows-only change resets terminal scrollback" {
     try std.testing.expectEqual(@as(u16, 1), h.shell.owned_top_row);
     try std.testing.expectEqual(@as(u16, 1), h.shell.viewport_top_row);
     try std.testing.expect(std.mem.find(u8, emitted, "\x1b[3J") != null);
+}
+
+/// Every sent prompt on the screen keeps the rail's column and the last
+/// column on the terminal background, fills the columns between them, and
+/// draws no character in the last column.
+fn expectFilledPromptRows(h: *Harness) !void {
+    const fill: vt_emulator.Color = .{ .indexed = 236 };
+    var row: u16 = 1;
+    var found = false;
+    while (row <= h.shell.layout.content_bottom) : (row += 1) {
+        const rail = h.vt.cellAt(row, 1).?;
+        if (rail.codepoint != '┃') continue;
+        // A blank line inside a message draws the rail alone.
+        if (h.vt.cellAt(row, 3).?.codepoint == ' ' and h.vt.cellAt(row, 2).?.style.bg.eql(fill) and h.vt.cellAt(row, 2).?.codepoint == ' ') continue;
+        found = true;
+        var col: u16 = 2;
+        while (col < h.vt.cols) : (col += 1) {
+            const cell = h.vt.cellAt(row, col).?;
+            if (cell.style.bg.eql(fill)) continue;
+            std.debug.print("row {d} col {d} bg={any} cp={u}\n", .{ row, col, cell.style.bg, cell.codepoint });
+            return error.TestExpectedFill;
+        }
+        const gap = h.vt.cellAt(row, h.vt.cols).?;
+        if (gap.codepoint != ' ') {
+            std.debug.print("gap row {d} cp={u} bg={any}\n", .{ row, gap.codepoint, gap.style.bg });
+            return error.TestExpectedEmptyGap;
+        }
+        try std.testing.expect(gap.style.bg.eql(.default));
+    }
+    try std.testing.expect(found);
+}
+
+test "a filled prompt keeps every character on the fill after a narrower and a wider resize" {
+    const alloc = std.testing.allocator;
+    ui_render.initTheme(false, null);
+    ui_render.setMessageBackground(true);
+    defer {
+        ui_render.setMessageBackground(false);
+        ui_render.initTheme(false, null);
+    }
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    _ = try h.shell.writeUserPromptCard(
+        alloc,
+        &h.metrics,
+        .{ .text = @constCast("the fill ends with the same gap as the left one"), .images = &.{} },
+        false,
+        &.{},
+    );
+    try h.shell.writeTranscript(alloc, &h.metrics, "an answer that takes a row\n", true);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    try expectFilledPromptRows(&h);
+
+    try h.driveResize(28, 12, 4, true);
+    try expectFilledPromptRows(&h);
+
+    try h.driveResize(64, 12, 4, true);
+    try expectFilledPromptRows(&h);
+}
+
+/// The rows on screen that start with a sent prompt's rail, trailing spaces
+/// cut, joined by line breaks. Owned by the caller.
+fn sentPromptRowsText(alloc: std.mem.Allocator, h: *Harness) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var row: u16 = 1;
+    while (row <= h.shell.layout.content_bottom) : (row += 1) {
+        if (h.vt.cellAt(row, 1).?.codepoint != '┃') continue;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try h.vt.rowTextTrimmed(row, &text);
+        if (out.items.len > 0) try out.append(alloc, '\n');
+        try out.appendSlice(alloc, text.items);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "a resize never starts a sent prompt's row with the space at its wrap point" {
+    const alloc = std.testing.allocator;
+    const word = text_utils.repeat("W", 28);
+    for ([_]bool{ false, true }) |filled| {
+        errdefer std.debug.print("filled={}\n", .{filled});
+        ui_render.initTheme(false, null);
+        ui_render.setMessageBackground(filled);
+        defer {
+            ui_render.setMessageBackground(false);
+            ui_render.initTheme(false, null);
+        }
+        // The fill leaves one more column clear at the right.
+        const gap: u16 = @intFromBool(filled);
+        var h = try Harness.init(alloc, 64 + gap, 12, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+        _ = try h.shell.writeUserPromptCard(
+            alloc,
+            &h.metrics,
+            .{ .text = @constCast(word ++ " next words here"), .images = &.{} },
+            false,
+            &.{},
+        );
+        try h.shell.writeTranscript(alloc, &h.metrics, "an answer\n", true);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        const wide = try sentPromptRowsText(alloc, &h);
+        defer alloc.free(wide);
+        try std.testing.expectEqualStrings("┃ " ++ word ++ " next words here", wide);
+
+        // 28 text columns: the word ends in the last column, and the space
+        // after it is the wrap point.
+        try h.driveResize(30 + gap, 12, 4, true);
+        const narrow = try sentPromptRowsText(alloc, &h);
+        defer alloc.free(narrow);
+        try std.testing.expectEqualStrings("┃ " ++ word ++ "\n┃ next words here", narrow);
+
+        try h.driveResize(64 + gap, 12, 4, true);
+        const back = try sentPromptRowsText(alloc, &h);
+        defer alloc.free(back);
+        try std.testing.expectEqualStrings("┃ " ++ word ++ " next words here", back);
+    }
 }
 
 test "with NO_COLOR a resize that replays sent messages writes no color to the terminal" {

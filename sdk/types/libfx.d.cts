@@ -25,7 +25,7 @@ export type FxWasmModule = typeof globalThis extends { WebAssembly: { Module: ab
 /** The `fetch` libfx calls: always with a URL string and an init object. The global `fetch` fits. */
 export type FxFetch = (input: string, init: RequestInit) => Promise<Response>;
 
-/** An error as libfx reports it in results and events. */
+/** An error as libfx reports it in results and events. Its `code` is `crash_loop` when a turn crashed fx three times and fx stopped it. */
 export interface FxErrorSummary {
   name: string;
   message: string;
@@ -60,7 +60,7 @@ export type FxModelChoice =
     ultrafast?: never;
   }
   | {
-    /** The model ID. On AI Gateway it defaults to fx's built-in model; Codex, Grok, and custom providers need one. */
+    /** The model ID. On AI Gateway it defaults to fx's built-in model; Google, Codex, Grok, and custom providers need one. */
     model?: string | undefined;
     /** @deprecated Use `model: { id, effort }`. */
     effort?: FxEffort;
@@ -761,7 +761,7 @@ export interface FxCustomProviderModel {
 
 /** A server that speaks OpenAI Chat Completions, such as a local model server or a router. */
 export interface FxCustomProviderDefinition {
-  /** Names the provider to `credentials()`: a letter, then letters, digits, `_` or `-`, at most 64 characters. Not `gateway`, `codex`, `grok` or `google`. */
+  /** Names the provider to `credentials()`: a letter, then letters, digits, `_` or `-`, at most 64 characters. Not `gateway`, `google`, `codex` or `grok`. */
   name: string;
   /** The API prefix: requests go to `{baseUrl}/chat/completions`. HTTPS, or HTTP on localhost. */
   baseUrl: string;
@@ -795,7 +795,7 @@ export type FxEngineOptions = FxSharedOptions<FxEngineEvent> & FxModelChoice & F
     /** The AI Gateway credential. Required. */
     apiKey: string;
   })
-  | ((FxCodexProvider | FxGrokProvider | FxGoogleProvider | FxCustomProvider) & {
+  | ((FxGoogleProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
     /** The AI Gateway credential, unused by this provider's turns. */
     apiKey?: string | undefined;
     /** The provider's own model. Required: fx's built-in model is an AI Gateway id. */
@@ -831,7 +831,7 @@ export declare function memory(options?: MemoryOptions): Durability;
 // Durable agents
 
 /** Options for `createFxAgent()`. */
-export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxCodexProvider | FxGrokProvider | FxGoogleProvider | FxCustomProvider) & {
+export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxModelChoice & (FxGatewayProvider | FxGoogleProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
   /** Every host tool sets `idempotent`. */
   tools?: FxAgentTools;
   /** The AI Gateway credential. Without it, libfx uses `AI_GATEWAY_API_KEY`, then on Vercel the deployment's OIDC token. */

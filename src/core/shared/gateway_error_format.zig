@@ -259,6 +259,10 @@ test "an effort update refusal is read or refused on fuzzed Gateway error bodies
     });
 }
 
+test "every saved input of the effort_update_refusal fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").effort_update_refusal);
+}
+
 /// The bytes `appendSafeToken` writes, and the `name=` and space around them.
 fn isSchemaDiagnosticByte(byte: u8) bool {
     return switch (byte) {
@@ -299,6 +303,10 @@ test "a schema diagnostic is safe tokens or nothing on fuzzed Gateway error bodi
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").schema_diagnostic.*),
     });
+}
+
+test "every saved input of the schema_diagnostic fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").schema_diagnostic);
 }
 
 fn fuzzFormatHttpErrorNotice(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -342,6 +350,10 @@ test "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodie
     });
 }
 
+test "every saved input of the http_error_notice fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").http_error_notice);
+}
+
 fn fuzzNamesOutOfCredits(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     var buffer: [4096]u8 = undefined;
@@ -375,6 +387,10 @@ test "an out-of-credits code is read or refused on fuzzed Gateway error bodies" 
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").out_of_credits.*),
     });
+}
+
+test "every saved input of the out_of_credits fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").out_of_credits);
 }
 
 fn fuzzFormatHttpDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -416,6 +432,10 @@ test "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies"
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").http_diagnostic.*),
     });
+}
+
+test "every saved input of the http_diagnostic fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").http_diagnostic);
 }
 
 fn formatHttpDiagnostic(

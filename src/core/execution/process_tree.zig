@@ -1,10 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const darwin_pidinfo = @import("darwin_pidinfo.zig");
 const darwin_process_spawn = @import("../shared/darwin_process_spawn.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const process_identity = @import("process_identity.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1263,7 +1265,7 @@ fn captureDarwinPipeIdentity(
     fd: std.posix.fd_t,
 ) !DarwinPipeIdentity {
     if (comptime builtin.target.os.tag != .macos) return error.ProcessTreeUnsupported;
-    return captureDarwinPipeIdentityWith(LibcPidInfo, pid, fd);
+    return captureDarwinPipeIdentityWith(darwin_pidinfo.Libc, pid, fd);
 }
 
 /// Reads the pipe behind `fd` in `pid`. A zero or negative return reads errno:
@@ -1275,15 +1277,14 @@ fn captureDarwinPipeIdentityWith(
     fd: std.posix.fd_t,
 ) !DarwinPipeIdentity {
     var info: Darwin.PipeFdInfo = undefined;
-    Raw.clearErrno();
-    const read_len = Raw.fdCall(pid, fd, Darwin.proc_pid_fd_pipe_info, std.mem.asBytes(&info));
-    if (read_len <= 0) {
-        return switch (errnoFromCode(Raw.readErrno())) {
+    const read = darwin_pidinfo.readFd(Raw, pid, fd, Darwin.proc_pid_fd_pipe_info, std.mem.asBytes(&info));
+    if (read.len <= 0) {
+        return switch (read.errno) {
             .SRCH => error.ProcessNotFound,
             else => error.ProcessIdentityUnavailable,
         };
     }
-    if (read_len != @as(c_int, @sizeOf(Darwin.PipeFdInfo))) {
+    if (read.len != @as(c_int, @sizeOf(Darwin.PipeFdInfo))) {
         return error.ProcessIdentityUnavailable;
     }
     return .{
@@ -1455,7 +1456,7 @@ fn listMacOSProcessIdsWith(
     }
 }
 
-fn darwinGroupMemberIsLive(read: PidInfoRead, pbi_status: u32) bool {
+fn darwinGroupMemberIsLive(read: darwin_pidinfo.Read, pbi_status: u32) bool {
     if (read.len <= 0) return read.errno != .SRCH;
     if (read.len != @as(c_int, @sizeOf(Darwin.ProcBsdInfo))) return true;
     return pbi_status != Darwin.process_status_zombie;
@@ -1506,7 +1507,7 @@ test "FXC-2260: darwinProcessGroupLiveMemberCount treats full buffer with dead s
     const FakeLibproc = struct {
         var list_bytes: c_int = 0;
         var list_pids: [64]c_int = @splat(0);
-        var next_read: PidInfoRead = .{ .len = 0, .errno = .SRCH };
+        var next_read: darwin_pidinfo.Read = .{ .len = 0, .errno = .SRCH };
         var next_status: u32 = 0;
 
         fn listGroupPids(pgid: std.posix.pid_t, buffer: []c_int) c_int {
@@ -1516,7 +1517,7 @@ test "FXC-2260: darwinProcessGroupLiveMemberCount treats full buffer with dead s
             return list_bytes;
         }
 
-        fn pidInfoArg(_: std.posix.pid_t, _: c_int, _: u64, buffer: []u8) PidInfoRead {
+        fn pidInfoArg(_: std.posix.pid_t, _: c_int, _: u64, buffer: []u8) darwin_pidinfo.Read {
             if (next_read.len == @as(c_int, @sizeOf(Darwin.ProcBsdInfo)) and
                 buffer.len >= @sizeOf(Darwin.ProcBsdInfo))
             {
@@ -1590,7 +1591,7 @@ pub fn exitedUncollectedSince(pid: std.posix.pid_t, token: process_identity.Proc
     const start = token.macos_start orelse return false;
     var info: Darwin.ProcBsdInfo = undefined;
     // The last argument asks for exited processes as well.
-    const read_len = Darwin.proc_pidinfo(pid, Darwin.proc_pid_bsd_info, 1, &info, @sizeOf(Darwin.ProcBsdInfo));
+    const read_len = darwin_pidinfo.Libc.proc_pidinfo(pid, Darwin.proc_pid_bsd_info, 1, &info, @sizeOf(Darwin.ProcBsdInfo));
     if (read_len != @sizeOf(Darwin.ProcBsdInfo)) return false;
     return info.pbi_status == Darwin.process_status_zombie and
         info.pbi_start_tvsec == start.seconds and
@@ -3118,8 +3119,8 @@ test "ending a real session leaves the leader and a setsid daemon alone" {
     try waitReadable(reports, 15_000);
     const line_len = try std.posix.read(reports, &line);
     var pids = std.mem.tokenizeScalar(u8, std.mem.trim(u8, line[0..line_len], "\n"), ' ');
-    const member_pid = try std.fmt.parseInt(std.posix.pid_t, pids.next().?, 10);
-    const daemon_pid = try std.fmt.parseInt(std.posix.pid_t, pids.next().?, 10);
+    const member_pid = try testing_pid.parse(pids.next().?);
+    const daemon_pid = try testing_pid.parse(pids.next().?);
     const daemon_identity = (try captureSnapshot(alloc, daemon_pid)).identity;
     defer if (captureSnapshot(alloc, daemon_pid)) |now| {
         // Cleanup: the daemon may have ended already.
@@ -3219,7 +3220,7 @@ test "a real session is empty once its last member is gone" {
     var line: [32]u8 = undefined;
     try waitReadable(reports, 15_000);
     const line_len = try std.posix.read(reports, &line);
-    const member_pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line[0..line_len], "\n"), 10);
+    const member_pid = try testing_pid.parse(line[0..line_len]);
 
     try std.testing.expect(!try sessionIsEmpty(alloc, leader_pid));
     try std.posix.kill(member_pid, std.posix.SIG.KILL);
@@ -3648,7 +3649,7 @@ fn sampleMacOSTrackedActivity(
     };
     if (!snapshot.identity.eql(expected_identity) or !snapshotIsAlive(snapshot)) return .gone;
     var task_info: Darwin.ProcTaskInfo = undefined;
-    const task_len = Darwin.proc_pidinfo(
+    const task_len = darwin_pidinfo.Libc.proc_pidinfo(
         pid,
         Darwin.proc_pid_task_info,
         0,
@@ -3690,33 +3691,6 @@ fn readLinuxProcFile(file: std.Io.File, buffer: []u8) !usize {
     }
 }
 
-/// One `proc_pidinfo` call: the bytes it filled, and why it failed when it
-/// filled none.
-const PidInfoRead = struct {
-    len: c_int,
-    errno: std.c.E,
-};
-
-/// The libc calls under `SystemLibproc`. A test swaps them for fakes that
-/// leave errno stale or out of range.
-const LibcPidInfo = struct {
-    fn call(pid: std.posix.pid_t, flavor: c_int, arg: u64, buffer: []u8) c_int {
-        return Darwin.proc_pidinfo(pid, flavor, arg, buffer.ptr, @intCast(buffer.len));
-    }
-
-    fn fdCall(pid: std.posix.pid_t, fd: std.posix.fd_t, flavor: c_int, buffer: []u8) c_int {
-        return Darwin.proc_pidfdinfo(pid, fd, flavor, buffer.ptr, @intCast(buffer.len));
-    }
-
-    fn clearErrno() void {
-        std.c._errno().* = 0;
-    }
-
-    fn readErrno() c_int {
-        return std.c._errno().*;
-    }
-};
-
 const SystemLibproc = struct {
     fn listGroupPids(pgid: std.posix.pid_t, buffer: []c_int) c_int {
         return Darwin.proc_listpids(
@@ -3727,47 +3701,14 @@ const SystemLibproc = struct {
         );
     }
 
-    fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
-        return pidInfoArgWith(LibcPidInfo, pid, flavor, 0, buffer);
+    fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) darwin_pidinfo.Read {
+        return darwin_pidinfo.read(darwin_pidinfo.Libc, pid, flavor, 0, buffer);
     }
 
-    fn pidInfoArg(pid: std.posix.pid_t, flavor: c_int, arg: u64, buffer: []u8) PidInfoRead {
-        return pidInfoArgWith(LibcPidInfo, pid, flavor, arg, buffer);
+    fn pidInfoArg(pid: std.posix.pid_t, flavor: c_int, arg: u64, buffer: []u8) darwin_pidinfo.Read {
+        return darwin_pidinfo.read(darwin_pidinfo.Libc, pid, flavor, arg, buffer);
     }
 };
-
-/// Reads errno only when the call returned 0 or less. errno is cleared first,
-/// so a value that an earlier call left behind is never taken for this call's.
-fn pidInfoWith(
-    comptime Raw: type,
-    pid: std.posix.pid_t,
-    flavor: c_int,
-    buffer: []u8,
-) PidInfoRead {
-    return pidInfoArgWith(Raw, pid, flavor, 0, buffer);
-}
-
-fn pidInfoArgWith(
-    comptime Raw: type,
-    pid: std.posix.pid_t,
-    flavor: c_int,
-    arg: u64,
-    buffer: []u8,
-) PidInfoRead {
-    Raw.clearErrno();
-    const len = Raw.call(pid, flavor, arg, buffer);
-    // Read at once: nothing else may run between the call and this read.
-    const errno: std.c.E = if (len <= 0) errnoFromCode(Raw.readErrno()) else .SUCCESS;
-    return .{ .len = len, .errno = errno };
-}
-
-/// A code outside the range of `std.c.E` becomes `.SUCCESS`, which the caller
-/// reads as a failure with no known cause.
-fn errnoFromCode(code: c_int) std.c.E {
-    const Backing = @typeInfo(std.c.E).@"enum".tag_type;
-    const backing = std.math.cast(Backing, code) orelse return .SUCCESS;
-    return @fromBackingInt(backing);
-}
 
 /// Reads one `proc_pidinfo` flavor into `buffer`. A zero or negative return
 /// says why in errno: ESRCH means the process is gone. Anything else, such as
@@ -3915,7 +3856,7 @@ const ScriptedLibproc = struct {
         bsd = .filled;
     }
 
-    fn pidInfo(_: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
+    fn pidInfo(_: std.posix.pid_t, flavor: c_int, buffer: []u8) darwin_pidinfo.Read {
         @memset(buffer, 0);
         const script = if (flavor == Darwin.proc_pid_unique_identifier_info) unique else bsd;
         return switch (script) {
@@ -3987,23 +3928,23 @@ const ErrnoLibproc = struct {
         len_after_call = 0;
     }
 
-    fn call(_: std.posix.pid_t, _: c_int, _: u64, _: []u8) c_int {
+    pub fn call(_: std.posix.pid_t, _: c_int, _: u64, _: []u8) c_int {
         if (code_after_call) |code| errno = code;
         return len_after_call;
     }
 
-    fn clearErrno() void {
+    pub fn clearErrno() void {
         errno = 0;
     }
 
-    fn readErrno() c_int {
+    pub fn readErrno() c_int {
         return errno;
     }
 };
 
 const ErrnoScriptedLibproc = struct {
-    fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) PidInfoRead {
-        return pidInfoWith(ErrnoLibproc, pid, flavor, buffer);
+    fn pidInfo(pid: std.posix.pid_t, flavor: c_int, buffer: []u8) darwin_pidinfo.Read {
+        return darwin_pidinfo.read(ErrnoLibproc, pid, flavor, 0, buffer);
     }
 };
 
@@ -4062,16 +4003,16 @@ const PipeFdLibproc = struct {
         len_after_call = 0;
     }
 
-    fn fdCall(_: std.posix.pid_t, _: std.posix.fd_t, _: c_int, _: []u8) c_int {
+    pub fn fdCall(_: std.posix.pid_t, _: std.posix.fd_t, _: c_int, _: []u8) c_int {
         if (code_after_call) |code| errno = code;
         return len_after_call;
     }
 
-    fn clearErrno() void {
+    pub fn clearErrno() void {
         errno = 0;
     }
 
-    fn readErrno() c_int {
+    pub fn readErrno() c_int {
         return errno;
     }
 };
@@ -4162,7 +4103,7 @@ const Darwin = struct {
     // Stable libproc process-identity flavor; the SDK omits this constant from
     // its public header, but XNU defines the record as API with a fixed size.
     const proc_pid_unique_identifier_info: c_int = 17;
-    const proc_pid_bsd_info: c_int = 3;
+    const proc_pid_bsd_info: c_int = darwin_pidinfo.bsd_info_flavor;
     const proc_pid_fd_pipe_info: c_int = 6;
     const proc_pid_task_info: c_int = 4;
     const proc_pgrp_only: u32 = 2;
@@ -4268,30 +4209,7 @@ const Darwin = struct {
         p_reserve3: u64,
     };
 
-    const ProcBsdInfo = extern struct {
-        pbi_flags: u32,
-        pbi_status: u32,
-        pbi_xstatus: u32,
-        pbi_pid: u32,
-        pbi_ppid: u32,
-        pbi_uid: u32,
-        pbi_gid: u32,
-        pbi_ruid: u32,
-        pbi_rgid: u32,
-        pbi_svuid: u32,
-        pbi_svgid: u32,
-        rfu_1: u32,
-        pbi_comm: [16]u8,
-        pbi_name: [32]u8,
-        pbi_nfiles: u32,
-        pbi_pgid: u32,
-        pbi_pjobc: u32,
-        e_tdev: u32,
-        e_tpgid: u32,
-        pbi_nice: i32,
-        pbi_start_tvsec: u64,
-        pbi_start_tvusec: u64,
-    };
+    const ProcBsdInfo = darwin_pidinfo.BsdInfo;
 
     extern "c" fn proc_listchildpids(
         ppid: c_int,
@@ -4308,22 +4226,6 @@ const Darwin = struct {
         @"type": u32,
         typeinfo: u32,
         buffer: ?*anyopaque,
-        buffersize: c_int,
-    ) c_int;
-
-    extern "c" fn proc_pidinfo(
-        pid: c_int,
-        flavor: c_int,
-        arg: u64,
-        buffer: *anyopaque,
-        buffersize: c_int,
-    ) c_int;
-
-    extern "c" fn proc_pidfdinfo(
-        pid: c_int,
-        fd: c_int,
-        flavor: c_int,
-        buffer: *anyopaque,
         buffersize: c_int,
     ) c_int;
 
@@ -4602,6 +4504,10 @@ test "Linux /proc stat and io write_bytes parsers stay bounded and valid on fuzz
     });
 }
 
+test "every saved input of the linux_proc_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").linux_proc_parse);
+}
+
 test "parseLinuxStat includes waited-for child cutime and cstime in cpu_time" {
     const stat = "42 ((a) b c)) S 7 42 42 0 -1 4194304 1 0 0 0 11 22 33 44 20 0 1 0 98765 0 0";
     const parsed = try parseLinuxStat(stat);
@@ -4732,8 +4638,8 @@ test "Linux sampleActivity keeps unreaped zombie child CPU with a busy sibling" 
         if (line_buf[filled - 1] == '\n') break;
     }
     var parts = std.mem.tokenizeAny(u8, line_buf[0..filled], " \r\n");
-    const p1_pid = try std.fmt.parseInt(std.posix.pid_t, parts.next().?, 10);
-    _ = try std.fmt.parseInt(std.posix.pid_t, parts.next().?, 10);
+    const p1_pid = try testing_pid.parse(parts.next().?);
+    _ = try testing_pid.parse(parts.next().?);
 
     const s1 = tracker.sampleActivity(parent.id.?, true);
     try std.testing.expect(s1.cpu_time > 0);

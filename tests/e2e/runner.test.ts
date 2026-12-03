@@ -17,6 +17,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
+import { endedJsonlLineTexts } from "./saved-sessions";
 import {
   expectRemoteLoginNeverSent,
   fakeApiToken,
@@ -305,10 +306,11 @@ async function withSandboxFixture(
   setup?: RemoteSetupFixture,
   homeViaLink = false,
   homeName = "home",
+  repoName = "repo",
 ) {
   const root = createDir();
   const home = join(root, homeName);
-  const repo = join(root, "repo");
+  const repo = join(root, repoName);
   // The fake maps this root's Mac paths to its own folder, so a command's mkdir and the
   // push agree on one path. A test that brings its own setup keeps it.
   const ownSetup = setup ? undefined : startRemoteSetupFixture({ macRoots: [realpathSync(root)] });
@@ -1051,11 +1053,8 @@ function jsonText(text: string): string {
 // The lines of every saved session log under the fixture's home.
 function savedLogLines(home: string): string[] {
   const logs = (readdirSync(join(home, ".fx"), { recursive: true }) as string[]).filter((name) => basename(name) === "log.jsonl");
-  return logs.flatMap((name) =>
-    readFileSync(join(home, ".fx", name), "utf8")
-      .split("\n")
-      .filter((line) => line.length > 0),
-  );
+  // Each run has exited, so each log is read strictly.
+  return logs.flatMap((name) => endedJsonlLineTexts(readFileSync(join(home, ".fx", name), "utf8")));
 }
 
 // `session/load` in a new `fx acp` process: the session/update notifications it replays.
@@ -1110,6 +1109,7 @@ async function expectHostileRefusal(options: {
   input: object;
   config: (repo: string) => object;
   homeName?: string;
+  repoName?: string;
   encoded: string;
   plain: string;
 }) {
@@ -1151,6 +1151,7 @@ async function expectHostileRefusal(options: {
     undefined,
     false,
     options.homeName,
+    options.repoName,
   );
 }
 
@@ -1176,6 +1177,19 @@ describe("FXC-2596: a hostile sandbox config or provider refusal shows plain tex
       config: () => ({ provider: ['/no/such/bad\x1b[31m\x07\n"prov'] }),
       encoded: "bad&#x1b;[31m&#x07;&#x0a;&quot;prov is not an executable file",
       plain: 'bad\\x1b[31m\\x07\\x0a"prov is not an executable file',
+    });
+  }, TIMEOUT * 3);
+});
+
+describe("FXC-2621: a hostile remote cwd refusal shows plain text to the person", () => {
+  test("a workspace folder with ESC, BEL, LF and a quote: the encoded text, the log and ACP show plain text", async () => {
+    await expectHostileRefusal({
+      call: "call_hostile_cwd",
+      input: { action: "run", command: "echo hostile-cwd", runner: "remote", cwd: createDir() },
+      config: () => ({}),
+      repoName: 'bad\x1b[31m\x07\n"repo',
+      encoded: 'bad&#x1b;[31m&#x07;&#x0a;&quot;repo',
+      plain: 'bad\\x1b[31m\\x07\\x0a"repo',
     });
   }, TIMEOUT * 3);
 });
@@ -4090,7 +4104,8 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
           await session.waitForText("__FX_EXIT_0__", TIMEOUT);
           const scrollback = await session.captureFullScrollback();
           expect(scrollback).toContain("Local done.");
-          expect(scrollback).toContain("● Running on remote sleep 2; echo done");
+          // The row names the command's programs, as the TUI's does.
+          expect(scrollback).toContain("● Running on remote sleep, echo");
           expect(scrollback).toContain("● Running echo local-ok");
           expect(scrollback).not.toContain("on remote echo local-ok");
         },

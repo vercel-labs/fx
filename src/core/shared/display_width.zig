@@ -43,72 +43,126 @@ const RgiNode = packed struct(u32) {
     padding: u10 = 0,
 };
 
-const rgi_codepoint_count: usize = blk: {
-    @setEvalBranchQuota(2_000_000);
-    var unique: [unicode_data.rgi_trie_edges.len]u21 = undefined;
-    var count: usize = 0;
-    for (unicode_data.rgi_trie_edges) |edge| {
-        var seen = false;
-        for (unique[0..count]) |codepoint| {
-            if (codepoint == edge.codepoint) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) {
-            unique[count] = edge.codepoint;
-            count += 1;
-        }
-    }
-    break :blk count;
+const RgiEdge = extern struct {
+    cp_id: u8,
+    child: u8,
 };
 
-const RgiData = struct {
-    nodes: [unicode_data.rgi_trie_nodes.len]RgiNode,
-    edge_codepoint_ids: [unicode_data.rgi_trie_edges.len]u8,
-    codepoints: [rgi_codepoint_count]u21,
-};
+const rgi_build = blk: {
+    @setEvalBranchQuota(4_000_000);
+    const orig_nodes = unicode_data.rgi_trie_nodes;
+    const orig_edges = unicode_data.rgi_trie_edges;
 
-const rgi_data: RgiData = blk: {
-    @setEvalBranchQuota(2_000_000);
-    if (rgi_codepoint_count > std.math.maxInt(u8) + 1) {
-        @compileError("RGI trie edge alphabet no longer fits in u8");
-    }
-
-    var data: RgiData = undefined;
+    var codepoints: [256]u21 = undefined;
     var codepoint_count: usize = 0;
-    for (unicode_data.rgi_trie_edges, 0..) |edge, edge_index| {
-        if (edge.child != edge_index + 1) {
-            @compileError("RGI trie child numbering is no longer implicit");
+    var orig_edge_cp_ids: [orig_edges.len]u8 = undefined;
+    for (orig_edges, 0..) |edge, edge_index| {
+        if (edge.child <= edge_index) {
+            @compileError("RGI trie is no longer topologically ordered");
         }
-
-        var codepoint_id: ?u8 = null;
-        for (data.codepoints[0..codepoint_count], 0..) |codepoint, index| {
-            if (codepoint == edge.codepoint) {
-                codepoint_id = @intCast(index);
+        var found: ?u8 = null;
+        for (codepoints[0..codepoint_count], 0..) |cp, idx| {
+            if (cp == edge.codepoint) {
+                found = @intCast(idx);
                 break;
             }
         }
-        if (codepoint_id == null) {
-            codepoint_id = @intCast(codepoint_count);
-            data.codepoints[codepoint_count] = edge.codepoint;
+        if (found == null) {
+            if (codepoint_count >= 256) @compileError("RGI trie edge alphabet no longer fits in u8");
+            found = @intCast(codepoint_count);
+            codepoints[codepoint_count] = edge.codepoint;
             codepoint_count += 1;
         }
-        data.edge_codepoint_ids[edge_index] = codepoint_id.?;
-    }
-    if (codepoint_count != rgi_codepoint_count) {
-        @compileError("RGI trie edge alphabet count mismatch");
+        orig_edge_cp_ids[edge_index] = found.?;
     }
 
-    for (unicode_data.rgi_trie_nodes, 0..) |node, index| {
-        data.nodes[index] = .{
-            .edge_start = @intCast(node.edge_start),
-            .edge_len = @intCast(node.edge_len),
-            .terminal = node.terminal,
-        };
+    // Bottom-up DAFSA minimization: children always have higher indices than
+    // their parent, so iterating in reverse assigns every child's canonical ID
+    // before its parent is hashed.
+    const hash_cap = 1024;
+    var hash_slots: [hash_cap]?u16 = @splat(null);
+    var node_map: [orig_nodes.len]u8 = undefined;
+    var min_nodes: [512]RgiNode = undefined;
+    var min_edges: [orig_edges.len]RgiEdge = undefined;
+    var min_node_count: usize = 0;
+    var min_edge_count: usize = 0;
+
+    var orig_idx: usize = orig_nodes.len;
+    while (orig_idx > 0) {
+        orig_idx -= 1;
+        const onode = orig_nodes[orig_idx];
+        var h: u32 = if (onode.terminal) 0x9e3779b1 else 0x85ebca6b;
+        h = (h ^ onode.edge_len) *% 16777619;
+        var k: usize = 0;
+        while (k < onode.edge_len) : (k += 1) {
+            const eidx = onode.edge_start + k;
+            const cp_id = orig_edge_cp_ids[eidx];
+            const child_id = node_map[orig_edges[eidx].child];
+            h = (h ^ (@as(u32, cp_id) << 8 | child_id)) *% 16777619;
+        }
+
+        var slot = h & (hash_cap - 1);
+        var matched: ?u8 = null;
+        while (hash_slots[slot]) |cand_idx| {
+            const cand = min_nodes[cand_idx];
+            if (cand.terminal == onode.terminal and cand.edge_len == onode.edge_len) {
+                var same = true;
+                var j: usize = 0;
+                while (j < onode.edge_len) : (j += 1) {
+                    const eidx = onode.edge_start + j;
+                    const ce = min_edges[cand.edge_start + j];
+                    if (ce.cp_id != orig_edge_cp_ids[eidx] or ce.child != node_map[orig_edges[eidx].child]) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) {
+                    matched = @intCast(cand_idx);
+                    break;
+                }
+            }
+            slot = (slot + 1) & (hash_cap - 1);
+        }
+
+        if (matched) |existing| {
+            node_map[orig_idx] = existing;
+        } else {
+            if (min_node_count >= 256) @compileError("Minimized RGI DAFSA no longer fits in u8 node IDs");
+            const new_id: u8 = @intCast(min_node_count);
+            const edge_start = min_edge_count;
+            var j: usize = 0;
+            while (j < onode.edge_len) : (j += 1) {
+                const eidx = onode.edge_start + j;
+                min_edges[min_edge_count] = .{
+                    .cp_id = orig_edge_cp_ids[eidx],
+                    .child = node_map[orig_edges[eidx].child],
+                };
+                min_edge_count += 1;
+            }
+            min_nodes[min_node_count] = .{
+                .edge_start = @intCast(edge_start),
+                .edge_len = @intCast(onode.edge_len),
+                .terminal = onode.terminal,
+            };
+            hash_slots[slot] = @intCast(min_node_count);
+            min_node_count += 1;
+            node_map[orig_idx] = new_id;
+        }
     }
-    break :blk data;
+
+    const final_nodes = min_nodes[0..min_node_count].*;
+    const final_edges = min_edges[0..min_edge_count].*;
+    const final_codepoints = codepoints[0..codepoint_count].*;
+    break :blk .{
+        .root = node_map[0],
+        .nodes = final_nodes,
+        .edges = final_edges,
+        .codepoints = final_codepoints,
+    };
 };
+
+const RgiData = @TypeOf(rgi_build);
+const rgi_data: RgiData = rgi_build;
 
 pub const DecodedRune = struct {
     len: usize,
@@ -444,6 +498,28 @@ fn isZeroWidthContinuation(codepoint: u21) bool {
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
 }
 
+/// True when the code point at `index` joins the one before it into one
+/// shown character, so a word piece that ends at `index` is not finished:
+/// a zero-width mark, a ZWJ sequence, a kana voiced mark, a conjoining
+/// Hangul vowel or final, or the second half of a flag. A run of flags may
+/// count as joined when it is not, which only holds a flag back longer.
+pub fn joinsPrevious(text: []const u8, index: usize) bool {
+    if (index == 0 or index >= text.len) return false;
+    const next = decodeNextRune(text, index).codepoint;
+    if (isZeroWidthContinuation(next)) return true;
+    if (next == 0x3099 or next == 0x309a) return true;
+    if ((next >= 0x1160 and next <= 0x11ff) or (next >= 0xd7b0 and next <= 0xd7ff)) return true;
+    var start = index - 1;
+    while (start > 0 and index - start < 4 and text[start] & 0xc0 == 0x80) start -= 1;
+    const previous = decodeNextRune(text, start).codepoint;
+    if (previous == 0x200d) return true;
+    return isRegionalIndicator(previous) and isRegionalIndicator(next);
+}
+
+pub fn isRegionalIndicator(codepoint: u21) bool {
+    return codepoint >= 0x1f1e6 and codepoint <= 0x1f1ff;
+}
+
 fn isInRanges(codepoint: u21, ranges: []const PackedRange) bool {
     var low: usize = 0;
     var high = ranges.len;
@@ -479,7 +555,7 @@ fn isInSourceRanges(codepoint: u21, ranges: []const unicode_data.Range) bool {
 }
 
 fn matchRgiSequence(text: []const u8, index: usize) usize {
-    var node_index: u32 = 0;
+    var node_index: u8 = rgi_data.root;
     var cursor = index;
     var longest: usize = 0;
     var depth: usize = 0;
@@ -495,20 +571,21 @@ fn matchRgiSequence(text: []const u8, index: usize) usize {
     return longest;
 }
 
-fn findTrieChild(node_index: u32, codepoint: u21) ?u32 {
+fn findTrieChild(node_index: u8, codepoint: u21) ?u8 {
     const node = rgi_data.nodes[node_index];
     const edge_start: usize = node.edge_start;
     var low = edge_start;
     var high = edge_start + node.edge_len;
     while (low < high) {
         const middle = low + (high - low) / 2;
-        const edge_codepoint = rgi_data.codepoints[rgi_data.edge_codepoint_ids[middle]];
+        const edge = rgi_data.edges[middle];
+        const edge_codepoint = rgi_data.codepoints[edge.cp_id];
         if (codepoint < edge_codepoint) {
             high = middle;
         } else if (codepoint > edge_codepoint) {
             low = middle + 1;
         } else {
-            return @intCast(middle + 1);
+            return edge.child;
         }
     }
     return null;
@@ -558,6 +635,34 @@ pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool
 
     while (i < bytes.len and isWordPieceWhitespace(bytes[i])) : (i += 1) {}
     return i;
+}
+
+test "joinsPrevious joins only a code point that forms one shown character with the one before it" {
+    const Case = struct { text: []const u8, index: usize, joins: bool };
+    const cases = [_]Case{
+        .{ .text = "\u{1F468}\u{200D}", .index = 4, .joins = true }, // ZWJ after an emoji
+        .{ .text = "\u{1F468}\u{200D}\u{1F469}", .index = 7, .joins = true }, // emoji after a ZWJ
+        .{ .text = "\u{1F44D}\u{1F3FD}", .index = 4, .joins = true }, // skin tone
+        .{ .text = "e\u{0301}", .index = 1, .joins = true }, // combining acute
+        .{ .text = "\u{304B}\u{3099}", .index = 3, .joins = true }, // kana voiced mark
+        .{ .text = "\u{304B}\u{309A}", .index = 3, .joins = true }, // kana semi-voiced mark
+        .{ .text = "\u{1100}\u{1161}", .index = 3, .joins = true }, // Hangul vowel jamo
+        .{ .text = "\u{1100}\u{D7B0}", .index = 3, .joins = true }, // Hangul extended-B jamo
+        .{ .text = "\u{1F1FA}\u{1F1F8}", .index = 4, .joins = true }, // second flag half
+        .{ .text = "\u{304B}\u{304D}", .index = 3, .joins = false }, // two kana
+        .{ .text = "\u{1F468}a", .index = 4, .joins = false }, // letter after an emoji
+        .{ .text = "\u{1F1FA}a", .index = 4, .joins = false }, // letter after a flag half
+        .{ .text = "\u{200D}", .index = 0, .joins = false }, // nothing before it
+        .{ .text = "ab", .index = 2, .joins = false }, // past the end
+        .{ .text = "\xff\xfea", .index = 2, .joins = false }, // malformed bytes before it
+        .{ .text = "\xe3\x81\u{3099}", .index = 2, .joins = true }, // cut sequence before a voiced mark
+    };
+    for (cases) |case| {
+        std.testing.expectEqual(case.joins, joinsPrevious(case.text, case.index)) catch |err| {
+            std.debug.print("text {f} index {d}\n", .{ std.zig.fmtString(case.text), case.index });
+            return err;
+        };
+    }
 }
 
 test "RGI runtime lookup data stays within the measured size budget" {
@@ -942,6 +1047,10 @@ test "fuzz display unit boundaries" {
     });
 }
 
+test "every saved input of the display_width fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").display_width);
+}
+
 fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
     var buffer: [256]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -1031,6 +1140,10 @@ test "nextWordPieceEnd stays within bounds and preserves UTF-8 and ANSI escape b
     });
 }
 
+test "every saved input of the next_word_piece_end fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").next_word_piece_end);
+}
+
 fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {
     var buffer: [256]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -1060,4 +1173,21 @@ fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {
             pos = end;
         }
     }
+}
+
+test "minimized RGI DAFSA matches original Unicode trie on every node and edge" {
+    const Check = struct {
+        fn walk(orig_idx: u32, dafsa_idx: u8) !void {
+            const orig = unicode_data.rgi_trie_nodes[orig_idx];
+            const min = rgi_data.nodes[dafsa_idx];
+            try std.testing.expectEqual(orig.terminal, min.terminal);
+            try std.testing.expectEqual(@as(usize, orig.edge_len), @as(usize, min.edge_len));
+            for (0..orig.edge_len) |k| {
+                const oe = unicode_data.rgi_trie_edges[orig.edge_start + k];
+                const next_dafsa = findTrieChild(dafsa_idx, oe.codepoint) orelse return error.TestUnexpectedResult;
+                try walk(oe.child, next_dafsa);
+            }
+        }
+    };
+    try Check.walk(0, rgi_data.root);
 }

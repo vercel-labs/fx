@@ -1,5 +1,7 @@
 const std = @import("std");
+const command_router = @import("../core/slash_commands/command_router.zig");
 const command_specs = @import("../core/slash_commands/command_specs.zig");
+const provider_catalog = @import("../core/auth/provider_catalog.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -23,12 +25,27 @@ const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "E
 /// Options for local commands that only take `--json`.
 pub const json_only_options = [_]command_specs.OptionDoc{json_option};
 
-const login_providers = [_]command_specs.SubcommandDoc{
+/// Puts one doc for each catalog provider, keyed by its slug, in catalog order.
+fn inCatalogOrder(comptime docs: []const command_specs.SubcommandDoc) [provider_catalog.entries.len]command_specs.SubcommandDoc {
+    if (docs.len != provider_catalog.entries.len) @compileError("each catalog provider needs exactly one doc");
+    var ordered: [provider_catalog.entries.len]command_specs.SubcommandDoc = undefined;
+    for (&ordered, provider_catalog.entries) |*slot, entry| {
+        slot.* = for (docs) |doc| {
+            if (std.mem.eql(u8, doc.usage, entry.slug)) break doc;
+        } else @compileError("no doc for provider " ++ entry.slug);
+    }
+    return ordered;
+}
+
+pub const login_usage = "login [" ++ provider_catalog.slug_choices ++ "] [--api-key]";
+pub const logout_usage = "logout [" ++ provider_catalog.slug_choices ++ "] [--disconnect]";
+
+const login_providers = inCatalogOrder(&.{
     .{ .usage = "vercel", .description = "Vercel AI Gateway (the default when fx can't ask in a terminal)", .options = &login_options },
+    .{ .usage = "google", .description = "Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
-    .{ .usage = "google", .description = "Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
-};
+});
 
 pub const login_options = [_]command_specs.OptionDoc{
     .{ .flag = "--api-key", .description = "Paste an AI Gateway or Gemini API key instead of signing in through the browser" },
@@ -42,12 +59,12 @@ pub const google_logout_options = [_]command_specs.OptionDoc{
     .{ .flag = "--disconnect", .description = "Also disconnect your Google Account from fx" },
 };
 
-const logout_providers = [_]command_specs.SubcommandDoc{
+const logout_providers = inCatalogOrder(&.{
     .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)" },
+    .{ .usage = "google", .description = "Google AI Ultra plan or Gemini API key", .options = &google_logout_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
-    .{ .usage = "google", .description = "Google AI Ultra plan or Gemini API key", .options = &google_logout_options },
-};
+});
 
 pub const sessions_options = [_]command_specs.OptionDoc{
     .{ .flag = "--live", .description = "List only the sessions an fx process has open now, with their subagents" },
@@ -269,7 +286,7 @@ const mod_subcommands = [_]command_specs.SubcommandDoc{
 
 const permission_modes = [_][]const u8{ "ask", "auto", "full-access" };
 /// The built-in providers. A configured connection's name is also accepted.
-const builtin_providers = [_][]const u8{ "gateway", "codex", "grok", "google" };
+const builtin_providers = provider_catalog.provider_names;
 
 /// Whether a command takes the gateway provider-order flags.
 const ProviderOrder = enum { with_provider_order, without_provider_order };
@@ -286,7 +303,7 @@ fn agentRunOptions(comptime scope: []const u8, comptime provider_order: Provider
         .{ .flag = "--auto", .description = "Automatically review unresolved permission requests" },
         .{ .flag = "--full-access", .description = "Disable fx permission checks" },
         .{ .flag = "--yolo", .description = "Alias for --full-access" },
-        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (gateway, codex, grok, google, or a configured name)", .values = &builtin_providers },
+        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (" ++ provider_catalog.provider_name_list ++ ", or a configured name)", .values = &builtin_providers },
         .{ .flag = "--model <id>", .description = "Override the model for " ++ scope },
         .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope },
         .{ .flag = "--fast", .description = "Enable Fast mode for " ++ scope ++ " when the model supports it" },
@@ -371,7 +388,7 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .login,
         .token = "login",
-        .usage = "login [vercel|codex|grok|google] [--api-key]",
+        .usage = login_usage,
         .summary = "Sign in to Vercel or a selected provider",
         .subcommands = &login_providers,
         .options = &login_options,
@@ -379,7 +396,7 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .logout,
         .token = "logout",
-        .usage = "logout [vercel|codex|grok|google] [--disconnect]",
+        .usage = logout_usage,
         .summary = "Sign out of Vercel or a selected provider session",
         .subcommands = &logout_providers,
         .options = &google_logout_options,
@@ -703,7 +720,7 @@ pub const top_level_flags = [_]TopLevelFlag{
     },
     .{
         .usage = "--provider <name>",
-        .description = "Override the model provider for an interactive session (gateway, codex, grok, google, or a configured name)",
+        .description = "Override the model provider for an interactive session (" ++ provider_catalog.provider_name_list ++ ", or a configured name)",
     },
     .{
         .usage = "--provider-order <a,b,...>",
@@ -829,7 +846,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename <title>", .completion_description = "rename the current session", .presentation_category = .session, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session before a prompt", .presentation_category = .session },
     .{ .kind = .login, .command = "/login", .help_entry = "/login", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
-    .{ .kind = .logout, .command = "/logout", .help_entry = "/logout [vercel|codex|grok|google] [--disconnect]", .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
+    .{ .kind = .logout, .command = "/logout", .help_entry = "/" ++ logout_usage, .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
     .{ .kind = .provider, .command = "/provider", .help_entry = "/provider", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
     .{ .kind = .stats, .command = "/stats", .help_entry = "/stats", .completion_description = "show terminal rendering counters", .presentation_category = .account },
     .{ .kind = .usage, .command = "/usage", .aliases = &.{}, .help_entry = "/usage", .completion_description = "show your provider's usage and spend", .presentation_category = .account },
@@ -845,7 +862,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .mods, .command = "/mods", .help_entry = "/mods [list|show|add|update|enable|disable|remove]", .completion_description = "install and manage mods", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .copy, .command = "/copy", .help_entry = "/copy", .completion_description = "copy the last assistant response", .presentation_category = .session },
+    .{ .kind = .copy, .command = "/copy", .help_entry = "/copy [all|target]", .completion_description = "copy the latest reply or a named target from recent replies", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product, .show_in_welcome = true },
     .{ .kind = .trace, .command = "/trace", .help_entry = "/trace", .completion_description = "copy a private diagnostic trace as JSONL", .presentation_category = .product },
     .{ .kind = .compact, .command = "/compact", .help_entry = "/compact", .completion_description = "summarize context into a fresh window", .presentation_category = .session },
@@ -865,6 +882,13 @@ pub const slash_specs = [_]SlashSpec{
 };
 
 pub const slash_registry = SlashRegistry{ .commands = slash_specs[0..] };
+
+/// Whether a personal shortcut may bind this fx command line: the same command-kind
+/// rule the key press applies. A refused command is refused when the profile loads,
+/// when `fx config` writes it, and again when its key is pressed.
+pub fn shortcutMayBind(command: []const u8) bool {
+    return command_router.chordCommandRoute(command_router.parse(slash_registry, command)) != .refuse;
+}
 
 pub fn matchesSlashExact(cmd: []const u8, kind: SlashKind) bool {
     return command_specs.matchesSlashExact(slash_registry, cmd, kind);
@@ -925,7 +949,7 @@ test "fx config help names settings by their current keys" {
             const dot = std.mem.findScalar(u8, word, '.') orelse continue;
             const key = settings_keys.find(word[0..dot]) orelse continue;
             var known = false;
-            for (key.children) |child| known = known or std.mem.eql(u8, child, word[dot + 1 ..]);
+            for (key.children()) |child| known = known or std.mem.eql(u8, child, word[dot + 1 ..]);
             try std.testing.expect(known);
             checked += 1;
         }

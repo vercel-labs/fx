@@ -479,6 +479,10 @@ test "a stable latest.txt parses into a safe target or is refused on fuzzed byte
     });
 }
 
+test "every saved input of the stable_target fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").stable_target);
+}
+
 test "a dev manifest parses into a safe target or is refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzDevManifest, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -491,4 +495,8 @@ test "a dev manifest parses into a safe target or is refused on fuzzed bytes" {
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").dev_manifest.*),
     });
+}
+
+test "every saved input of the dev_manifest fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").dev_manifest);
 }

@@ -21,7 +21,7 @@
 import { createReadStream, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { parseValue } from "../graph.mjs";
-import { Harness, canonical, coreOf, eventFor, shownOf, type Act } from "./lib.ts";
+import { Harness, canonical, coreOf, eventFor, shownOf, type Act, type Limits } from "./lib.ts";
 
 type Transition = { index: number; key: string; from: string; to: string; act: Act; expected: string };
 type Plan = {
@@ -168,7 +168,9 @@ function planFor(graphPath: string): Promise<Plan> {
   return plan;
 }
 
-export async function specToCode(bin: string, graphPath: string): Promise<SpecToCodeResult> {
+/// Replays the graph at `graphPath` against the core in `bin`, run with the
+/// limits of the config that wrote the graph.
+export async function specToCode(bin: string, graphPath: string, limits: Limits): Promise<SpecToCodeResult> {
   const plan = await planFor(graphPath);
   const taken = new Uint8Array(plan.transitions.length);
   const untaken = new Map<string, number>();
@@ -184,7 +186,10 @@ export async function specToCode(bin: string, graphPath: string): Promise<SpecTo
   // The cheapest route from `from` to the nearest core state with an untaken
   // transition, or null when every transition is taken. A route either
   // avoids crashes or starts with one and continues from the zero state; a
-  // harness restart costs about as much as 200 steps.
+  // harness restart costs about as much as 200 steps. A graph whose config
+  // leaves Crash out (MCQueue.cfg) has no Crash to take, so its route starts
+  // with a plain restart of the harness, which must show the zero state.
+  type Route = { restart: boolean; steps: Transition[] };
   const n = plan.cores.length;
   const crashCost = 200;
   const zero = plan.coreIndex.get(plan.zero)!;
@@ -197,7 +202,7 @@ export async function specToCode(bin: string, graphPath: string): Promise<SpecTo
     }
     return path;
   };
-  const nearest = (from: string): Transition[] | null => {
+  const nearest = (from: string): Route | null => {
     const source = plan.coreIndex.get(from)!;
     let best = -1;
     let bestCost = Infinity;
@@ -210,12 +215,12 @@ export async function specToCode(bin: string, graphPath: string): Promise<SpecTo
       if (crashed >= 0 && crashCost + crashed < bestCost) { best = v; bestCost = crashCost + crashed; viaCrash = true; }
     }
     if (best < 0) return null;
-    if (!viaCrash) return walk(source, best);
-    const crash = (plan.outgoing.get(from) ?? []).find((t) => t.act.name === "Crash")!;
-    return [crash, ...walk(zero, best)];
+    if (!viaCrash) return { restart: false, steps: walk(source, best) };
+    const crash = (plan.outgoing.get(from) ?? []).find((t) => t.act.name === "Crash");
+    return crash ? { restart: false, steps: [crash, ...walk(zero, best)] } : { restart: true, steps: walk(zero, best) };
   };
 
-  const harness = await Harness.start(bin);
+  const harness = await Harness.start(bin, limits);
   if (canonical(harness.last) !== plan.initShown) {
     await harness.close();
     return result(0, { path: ["start"], expected: plan.initShown, shown: canonical(harness.last) });
@@ -245,7 +250,13 @@ export async function specToCode(bin: string, graphPath: string): Promise<SpecTo
       }
       const route = nearest(current);
       if (!route) break;
-      for (const t of route) {
+      if (route.restart) {
+        path.push("restart");
+        await harness.crash();
+        if (canonical(harness.last) !== plan.initShown) return result(harness.crashes, { path: [...path], expected: plan.initShown, shown: canonical(harness.last) });
+        current = plan.zero;
+      }
+      for (const t of route.steps) {
         const failure = await take(t);
         if (failure) return result(harness.crashes, failure);
       }

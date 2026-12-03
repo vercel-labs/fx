@@ -6,10 +6,13 @@
 //! came.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const elicitation = @import("elicitation.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const server_json_depth = @import("server_json_depth.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -155,7 +158,7 @@ const BoundsFrame = struct {
     object: bool,
     members: usize = 0,
     expect_key: bool = true,
-    names: std.StringHashMapUnmanaged(void) = .empty,
+    names: collections.StringArrayMap(void) = .empty,
 };
 
 /// Whether the JSON text of one request goes past a bound of `validateJsonBounds`, read as the tree
@@ -263,6 +266,7 @@ pub fn parseRequestJsonForWire(
     limits: Limits,
 ) Error![]InputRequest {
     if (input_requests_json.len > limits.max_json_bytes) return error.MetadataLimitExceeded;
+    if (json_depth.exceedsDepth(input_requests_json, server_json_depth.max_server_json_depth)) return error.MetadataLimitExceeded;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, input_requests_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -389,7 +393,7 @@ fn stringifyBounded(
 ) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(value, &out.writer) catch
         return error.OutOfMemory;
     if (out.written().len > max_bytes) return error.MetadataLimitExceeded;
     return try out.toOwnedSlice();
@@ -726,4 +730,15 @@ fn checkAllocationFailures(alloc: Allocator) !void {
     freeRequests(alloc, requests);
     const from_text = try readRequests(alloc, &.{}, "{\"form\":" ++ form_request ++ "}", .modern_mcp, .{});
     freeRequests(alloc, from_text);
+}
+
+test "input requests nested past the server depth limit are refused before the parse allocates" {
+    const limit = server_json_depth.max_server_json_depth;
+    const at_limit = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    const past_limit = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.MetadataLimitExceeded, parseRequestJsonForWire(failing.allocator(), past_limit, .modern_mcp, .{}));
+    // At the limit the text still reaches the parse, which is the first allocation that fails here.
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseRequestJsonForWire(reached.allocator(), at_limit, .modern_mcp, .{}));
 }

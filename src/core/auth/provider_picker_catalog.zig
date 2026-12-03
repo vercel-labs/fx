@@ -6,6 +6,7 @@
 //! a masked entry field and never reaches the composer.
 
 const std = @import("std");
+const configured_provider = @import("../config/configured_provider.zig");
 const host_target = @import("../hosts/target.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("provider_catalog.zig");
@@ -22,7 +23,7 @@ pub const Method = enum {
     api_key,
 };
 
-pub const max_provider_options = provider_catalog.entries.len;
+pub const max_provider_options = provider_catalog.entries.len + configured_provider.max_providers;
 const max_method_options = 2;
 /// The team column lists at most this many teams; accounts beyond it see the
 /// first 128 and can still change teams through the sign-in flow.
@@ -113,20 +114,27 @@ pub fn parseMethod(value: []const u8) ?Method {
     return null;
 }
 
+/// The WASM runtime cannot sign in to Grok or Google, so its lists leave them out.
 fn providerVisible(id: model_provider.ProviderId) bool {
     if (comptime host_target.is_wasm) return id != .grok and id != .google;
     return true;
 }
 
+/// The providers a person can choose on this host, in catalog order. Every
+/// provider list reads it: `/provider`, `/login`, the `fx login` question,
+/// the setup picker, and ACP.
+pub const visible_providers: []const model_provider.ProviderId = blk: {
+    var ids: []const model_provider.ProviderId = &.{};
+    for (provider_catalog.entries) |entry| {
+        if (providerVisible(entry.id)) ids = ids ++ [_]model_provider.ProviderId{entry.id};
+    }
+    break :blk ids;
+};
+
 /// Writes the visible provider slugs into `out` and returns how many landed.
 pub fn providerOptions(out: *[max_provider_options][]const u8) usize {
-    var count: usize = 0;
-    for (&provider_catalog.entries) |*entry| {
-        if (!providerVisible(entry.id)) continue;
-        out[count] = entry.slug;
-        count += 1;
-    }
-    return count;
+    for (visible_providers, 0..) |id, index| out[index] = provider_catalog.find(id).slug;
+    return visible_providers.len;
 }
 
 pub fn providerMethods(id: model_provider.ProviderId) []const Method {
@@ -221,4 +229,15 @@ test "key source slugs round trip and map to their credentials" {
     try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, keySourceCredential(.env).?);
     try std.testing.expectEqual(types.CredentialSource.stored_key, keySourceCredential(.saved).?);
     try std.testing.expect(keySourceCredential(.new) == null);
+}
+
+test "provider options follow the catalog order" {
+    var buf: [max_provider_options][]const u8 = undefined;
+    const count = providerOptions(&buf);
+    const expected = if (comptime host_target.is_wasm)
+        &[_][]const u8{ "vercel", "codex" }
+    else
+        &[_][]const u8{ "vercel", "google", "codex", "grok" };
+    try std.testing.expectEqual(expected.len, count);
+    for (expected, buf[0..count]) |want, got| try std.testing.expectEqualStrings(want, got);
 }

@@ -177,3 +177,7 @@ test "rex_rule records decoder never fails" {
         }) ++ @import("fuzz_corpus").rex_rule_records.*),
     });
 }
+
+test "every saved input of the rex_rule_records fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").rex_rule_records);
+}

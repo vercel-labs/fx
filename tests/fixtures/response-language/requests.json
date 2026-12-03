@@ -97,10 +97,7 @@
       "text": "Run zig build. Then tell me why the lockfile is broken.",
       "bare": true
     },
-    {
-      "text": "Translate the error message into Korean.",
-      "switch": true
-    },
+    "Translate the error message into Korean.",
     "Ask José to review the lockfile.",
     {
       "text": "Ask José to review the lockfile.",

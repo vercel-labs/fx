@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
@@ -306,6 +306,21 @@ async function runAsk(
 }
 
 describe("fx ask with hooks", () => {
+  test("FXC-2627: a trusted hook runs, and fx ask finishes, when the run log is a FIFO", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    writeProjectHooks(root, addContextHooks());
+    const logs = join(root.home, ".fx", "logs");
+    mkdirSync(logs, { recursive: true });
+    const log = join(logs, "hooks.jsonl");
+    makeFifo(log);
+
+    const { result, bodies } = await ask(root, "Say hello.", [fakeGatewayFinalText("hello")]);
+
+    expect(result.code).toBe(0);
+    expect(bodies[0]).toContain(CONTEXT_MARK);
+    expect(statSync(log).isFIFO()).toBe(true);
+  }, TIMEOUT);
+
   test("a PreToolUse hook denies a shell call, and the model sees the reason", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, denyShellHooks(root.hookRan));
@@ -674,6 +689,56 @@ describe("fx ask with hooks", () => {
     expect(result.stderr).not.toContain("\x1b");
     // The model's request carries the reason with its raw bytes, JSON-escaped as \u001b (R4.6: model text is not escaped).
     expect(bodies[1]).toContain(`\\u001b[31m${DENY_REASON}`);
+  });
+
+  test("a tool name with an ESC sequence shows as visible text in the deny notice on stderr", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    writeProjectHooks(root, {
+      hooks: {
+        PreToolUse: [{ hooks: [{ type: "command", id: "guard", command: `echo '${DENY_REASON}' >&2; exit 2` }] }],
+      },
+    });
+
+    const { result } = await ask(root, "Run the odd tool.", [
+      fakeGatewayToolCall("call_esc_deny", "evil\x1b[31mtool", {}),
+      fakeGatewayFinalText("the call was refused"),
+    ]);
+
+    expect(result.code).toBe(0);
+    // The deny notice names the tool with its escape sequence shown as text, and no raw ESC byte reaches stderr (R4.6).
+    expect(result.stderr).toContain(`Hook guard blocked evil\\x1b[31mtool: ${DENY_REASON}`);
+    expect(result.stderr).not.toContain("\x1b");
+  });
+
+  test("a tool name with an ESC sequence shows as visible text in the stop notice of a changed hook on stderr", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const guard = join(root.workspace, "guard.sh");
+    writeFileSync(guard, "exit 0\n");
+    writeProjectHooks(root, {
+      hooks: {
+        PreToolUse: [{ hooks: [{ type: "command", id: "guard", command: "sh guard.sh" }] }],
+      },
+    });
+    await trustProjectHooks(root);
+    // The person edits the trusted guard. Nobody trusts the edit, so the guard does not start.
+    writeFileSync(guard, "echo changed\n");
+
+    const { result } = await runAsk(
+      root,
+      "Run the odd tool.",
+      startFakeGateway([
+        fakeGatewayToolCall("call_esc_changed", "evil\x1b[31mtool", {}),
+        fakeGatewayFinalText("the call was stopped"),
+      ]),
+      ["--yolo", "--no-save"],
+      false,
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain(
+      "Call to evil\\x1b[31mtool stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+    );
+    expect(result.stderr).not.toContain("\x1b");
   });
 
   test("an untrusted project PreToolUse hook does not run in fx ask, and runs once fx hook trust trusts it", async () => {

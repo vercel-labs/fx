@@ -5,10 +5,7 @@ const builtin_skills = @import("../../builtins/skills.zig");
 const skill_invocation = @import("../../core/skills/skill_invocation.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const skill_contract = @import("../../core/skills/skill_contract.zig");
-const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
-const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
-const context_limits = @import("../../core/config/context_limits.zig");
 const io_mod = @import("../../core/shared/io.zig");
 
 const Allocator = std.mem.Allocator;

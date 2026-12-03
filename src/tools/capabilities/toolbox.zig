@@ -21,7 +21,6 @@ const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
 const capability_search_impl = @import("capability_search.zig");
 const skill_impl = @import("../skills/skill.zig");
 const skill_invocation = @import("../../core/skills/skill_invocation.zig");
-const skill_search = @import("../skills/skill_search.zig");
 const toolbox_core = @import("../../core/tooling/toolbox.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -157,7 +156,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const arguments_json = if (arguments_value) |value| arguments: {
         var out: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer out.deinit();
-        std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
         break :arguments try out.toOwnedSlice();
     } else try ctx.allocator.dupe(u8, "{}");
     errdefer ctx.allocator.free(arguments_json);
@@ -438,10 +437,10 @@ fn skillLocation(ctx: tool_dispatch.DispatchContext, arena: Allocator, input: *c
 
 fn writeSkillArgs(w: *std.Io.Writer, input: *const Input, location: ?[]const u8) std.Io.Writer.Error!void {
     try w.writeAll(if (location != null) "{\"location\":" else "{\"name\":");
-    try std.json.Stringify.value(location orelse input.target, .{}, w);
+    try text_utils.writeJsonCompact(location orelse input.target, w);
     if (input.resource) |resource| {
         try w.writeAll(",\"resource\":");
-        try std.json.Stringify.value(resource, .{}, w);
+        try text_utils.writeJsonCompact(resource, w);
     }
     if (input.offset) |offset| try w.print(",\"offset\":{d}", .{offset});
     try w.writeByte('}');
@@ -542,7 +541,7 @@ fn withBuiltins(alloc: Allocator, arena: Allocator, result: []const u8, matches:
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    std.json.Stringify.value(parsed, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(parsed, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -773,10 +772,14 @@ test "a toolbox call is carried as a run exactly when its decode reads a run" {
     });
 }
 
+test "every saved input of the toolbox_run_shape fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_run_shape);
+}
+
 /// A runner that describes `glob_files` only, for the search tests.
 const DescribingRunner = struct {
-    fn explainNothing(_: *anyopaque, _: Allocator, _: []const u8) anyerror![]const u8 {
-        return "";
+    fn explainNothing(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
+        return .{ .model = "" };
     }
     fn describeGlob(_: *anyopaque, _: Allocator, tool: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
         if (!std.mem.eql(u8, tool, "glob_files")) return null;
@@ -786,7 +789,7 @@ const DescribingRunner = struct {
         return &.{};
     }
     var unused: u8 = 0;
-    const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_fn = explainNothing, .describe_fn = describeGlob, .search_fn = searchNothing };
+    const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_texts_fn = explainNothing, .describe_fn = describeGlob, .search_fn = searchNothing };
 };
 
 test "a search's result gains the built-in tools behind toolbox it found, with their arguments" {
@@ -823,7 +826,7 @@ test "a failed toolbox open says why and what to do next, by the name it was giv
     var context: u8 = 0;
     const with_mcp: tool_dispatch.DispatchContext = .{
         .allocator = std.testing.allocator,
-        .mcp_call_capability = .{ .context = &context, .agent = 0, .authorize_fn = Failing.authorize, .call_fn = Failing.call, .lookup_fn = Failing.lookup },
+        .mcp_call_capability = .{ .context = &context, .agent = "", .authorize_fn = Failing.authorize, .call_fn = Failing.call, .lookup_fn = Failing.lookup },
     };
     const Case = struct { ctx: tool_dispatch.DispatchContext, args: []const u8, says: []const []const u8 };
     const cases = [_]Case{
@@ -957,15 +960,15 @@ const BallastFixture = struct {
     const ballast_bytes = 256 * 1024;
     const glob_definition = "{\"type\":\"function\",\"name\":\"glob_files\",\"description\":\"Find files.\",\"inputSchema\":{\"type\":\"object\"}}";
     var unused: u8 = 0;
-    const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_fn = explain, .describe_fn = describe, .search_fn = searchBuiltins };
-    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .agent = 0, .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
+    const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_texts_fn = explain, .describe_fn = describe, .search_fn = searchBuiltins };
+    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .agent = "", .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
 
     fn fill(arena: Allocator) Allocator.Error!void {
         @memset(try arena.alloc(u8, ballast_bytes), 'b');
     }
-    fn explain(_: *anyopaque, arena: Allocator, tool: []const u8) anyerror![]const u8 {
+    fn explain(_: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
         try fill(arena);
-        return arena.print("{s} runs as its own call.", .{tool});
+        return .{ .model = try arena.print("{s} runs as its own call.", .{tool}) };
     }
     fn describe(_: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
         if (!std.mem.eql(u8, tool, "glob_files")) return null;
