@@ -9335,7 +9335,7 @@ const ShortTextScan = struct {
                             // and a function's empty `( )` open a part whose
                             // words keep the comment rule, as a subshell's do.
                             const before = wordsEndBefore(command, self.index - 1);
-                            const pattern = !opensArrayAt(command, before) and qualifiesWordAt(command, before, self.index);
+                            const pattern = !command_lex.opensArrayAt(command, before) and qualifiesWordAt(command, before, self.index);
                             try parts.append(self.scratch, if (pattern) .pattern else .subshell);
                         },
                         '"' => try parts.append(self.scratch, .double),
@@ -9474,7 +9474,7 @@ const ShortTextScan = struct {
     /// Whether the `(` at the scan opens an array's words, as in
     /// `files=(a b)`, where a line continuation may come before the `(`.
     fn opensArray(self: *const ShortTextScan) bool {
-        return opensArrayAt(self.command, self.joinedAt());
+        return command_lex.opensArrayAt(self.command, self.joinedAt());
     }
 
     /// Where the words before the `(` at `open` end, before the line
@@ -9506,18 +9506,6 @@ const ShortTextScan = struct {
             next = at;
         }
         return next < command.len and command[next] != ')';
-    }
-
-    /// Whether a `(` opens an array's words, as in `files=(a b)` or
-    /// `files+=(c)`. The words before the `(` end at `before_end`.
-    fn opensArrayAt(command: []const u8, before_end: usize) bool {
-        const before = command[0..before_end];
-        if (!std.mem.endsWith(u8, before, "=")) return false;
-        var start = before.len - 1;
-        if (start > 0 and before[start - 1] == '+') start -= 1;
-        const name_end = start;
-        while (start > 0 and (std.ascii.isAlphanumeric(before[start - 1]) or before[start - 1] == '_')) start -= 1;
-        return start < name_end and (start == 0 or std.mem.findScalar(u8, command_lex.whitespace ++ ";&|(", before[start - 1]) != null);
     }
 };
 
