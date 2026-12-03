@@ -7271,6 +7271,91 @@ test "another client's initialize starts the catalog's first load under the cata
     try std.testing.expect(!loop.failed.load(.seq_cst));
 }
 
+/// Reads its session's model capabilities through a turn's own settings, as a
+/// turn's model calls do, one new turn after another until `stop` is set.
+const TurnReader = struct {
+    host: *server.Host,
+    session: *server.ActiveSessionState,
+    stop: std.atomic.Value(bool) = .init(false),
+    turns: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *TurnReader) void {
+        const alloc = std.testing.allocator;
+        while (!self.stop.load(.seq_cst)) {
+            var turn_settings = blk: {
+                self.session.settings_mutex.lockUncancelable(io_mod.getIo());
+                defer self.session.settings_mutex.unlock(io_mod.getIo());
+                break :blk TurnSettings.capture(alloc, self.session) catch {
+                    self.failed.store(true, .seq_cst);
+                    return;
+                };
+            };
+            defer turn_settings.deinit(alloc);
+            var ctx = AcpContext{
+                .alloc = alloc,
+                .host = self.host,
+                .session = self.session,
+                .turn = &turn_settings,
+                .session_id = self.session.session_id,
+                .updates = turnUpdates(alloc, self.session, self.session.session_id),
+            };
+            defer ctx.deinitPublishedToolCalls();
+            _ = availableModelCapabilities(&ctx, turn_settings.model);
+            _ = self.turns.fetchAdd(1, .seq_cst);
+        }
+    }
+
+    /// Reads the definition it is handed, as a custom provider's factory does,
+    /// for a provider whose catalog answers at once.
+    fn readDefinition(_: ?*anyopaque, definition: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+        var sum: u8 = 0;
+        for (definition.id) |byte| sum +%= byte;
+        std.mem.doNotOptimizeAway(sum);
+        return .{ .model_catalog = .{ .fetch_fn = ProviderProfileFixture.answerCatalog } };
+    }
+};
+
+test "a turn keeps the custom providers it started with while session/set_config_option changes the provider" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    // New sessions start on `local`, which has a saved model.
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"provider":"local","models":{"local":"test-model"}}
+    });
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.cfg.provider_set.configured_fn = TurnReader.readDefinition;
+    var state: server.ServerState = undefined;
+    try fixture.connect(alloc, &state);
+    defer state.deinit();
+    const new_params = try std.fmt.allocPrint(alloc, "{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{fixture.workspace});
+    defer alloc.free(new_params);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/new", .params_raw = new_params };
+    try server.dispatch(&state, alloc, &new_msg);
+    const session = server.firstSession(&state).?;
+    try std.testing.expect(session.provider == .configured);
+
+    var reader = TurnReader{ .host = &fixture.host, .session = session };
+    const thread = try std.Thread.spawn(.{}, TurnReader.run, .{&reader});
+    defer thread.join();
+    defer reader.stop.store(true, .seq_cst);
+    while (reader.turns.load(.seq_cst) == 0 and !reader.failed.load(.seq_cst)) std.Thread.yield() catch {};
+    var switches: usize = 0;
+    while (switches < 16 and !reader.failed.load(.seq_cst)) : (switches += 1) {
+        const to_gateway = switches % 2 == 0;
+        const params = try std.fmt.allocPrint(alloc, "{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"{s}\"}}", .{ session.session_id, if (to_gateway) "gateway" else "local" });
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 3 }, .method = "session/set_config_option", .params_raw = params };
+        try server.dispatch(&state, alloc, &msg);
+        // Only this thread changes the provider.
+        try std.testing.expectEqual(to_gateway, session.provider == .gateway);
+    }
+    try std.testing.expect(!reader.failed.load(.seq_cst));
+}
+
 test "a tool context sends its turn's own copy of the sign-in" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
