@@ -185,6 +185,19 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertEqual(1, code, output)
         self.assert_reported_safely(output, b"non-root owner")
 
+    def test_a_call_by_a_relative_path_from_a_subfolder_keeps_the_finding(self) -> None:
+        # The script changes to the repository root after it sources its
+        # helper, so the helper must find its own folder by an absolute path.
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "../scripts/check-public-surface.sh"], cwd=self.root / "src", env=self.env, capture_output=True
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"Tracked personal paths found:\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
     def test_every_finding_with_outside_text_goes_through_report(self) -> None:
         for number, line in enumerate(SCRIPT_PATH.read_text(encoding="utf-8").splitlines(), 1):
             if line.lstrip().startswith("printf") and "%s" in line:

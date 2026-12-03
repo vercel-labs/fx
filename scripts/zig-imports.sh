@@ -15,8 +15,13 @@
 # that line would pass unseen.
 export LC_ALL=C
 
+# This file's folder, found once while it is sourced: a caller may source it by
+# a relative path and then change folder, so the functions below must not
+# look it up again.
+zig_imports_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 zig_imports_in() {
-  python3 "$(dirname "${BASH_SOURCE[0]}")/zig_imports.py" -- "$@"
+  python3 "$zig_imports_dir/zig_imports.py" -- "$@"
 }
 
 # Prints the imports in the files git grep finds with the given options and
@@ -65,5 +70,5 @@ sys.path.insert(0, sys.argv[1])
 from zig_imports import display
 text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
 sys.stderr.buffer.write("\n".join(display(line) for line in text.split("\n")).encode("utf-8"))
-' "$(dirname "${BASH_SOURCE[0]}")"
+' "$zig_imports_dir"
 }
