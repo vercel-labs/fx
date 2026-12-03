@@ -264,7 +264,9 @@ fn fitColumns(spec: Spec, widths: ColumnWidths, available: usize) ColumnFit {
     if (flex >= columns) return fit;
     var needed = neededWidth(fit);
     if (needed <= available) return fit;
-    if (flex + 1 < fit.columns and fit.widths[flex] -| (needed - available) < min_flex_width) {
+    // An empty flex column has nothing to keep readable, so the last column
+    // stays and clips.
+    if (flex + 1 < fit.columns and fit.widths[flex] > 0 and fit.widths[flex] -| (needed - available) < min_flex_width) {
         fit.columns -= 1;
         needed = neededWidth(fit);
         if (needed <= available) return fit;
@@ -499,6 +501,18 @@ test "menu frame keeps the later columns when a middle column is empty for every
     var spec = menu.spec(3, 4);
     spec.flex_column = 1;
     try expectPlainRow(spec, 2, 100, 6, "  nodesc      global .fx");
+}
+
+test "menu frame keeps the last column, clipped, when the flex column is empty and the row is narrow" {
+    const rows = [_][]const []const u8{&.{ "nodesc", "", "global .fx" }};
+    const menu: TestMenu = .{ .rows = &rows };
+    var spec = menu.spec(3, 4);
+    spec.flex_column = 1;
+    const plain = try plainRow(std.testing.allocator, spec, 2, 16, 6);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "nodesc") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "glob") != null);
+    try std.testing.expect(display_width.visibleWidth(plain) <= 16);
 }
 
 test "menu frame sizes a column by the text it draws, not the raw bytes" {

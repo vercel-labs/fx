@@ -192,6 +192,13 @@ pub fn CompletionRuntime(comptime App: type) type {
             return picker_presentation.slashCompletionVisibleRows(prefix, count, app.shell.layout.rows, budget.input_extra, budget.banner_rows);
         }
 
+        /// The rows the footer shows a list picker in now, such as `/model`'s,
+        /// `/copy`'s, or `/provider`'s, so the window moves as the drawn one does.
+        fn listPickerVisibleRows(app: *App, agent: *AppAgent) !u16 {
+            const budget = try footerRowBudget(app, agent);
+            return picker_presentation.activeListPickerReservedRows(app.shell.layout.rows, budget.input_extra, budget.banner_rows);
+        }
+
         pub fn routeSlashCompletionMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             const count = visibleSlashCompletionCount(app, agent);
             if (count == 0) return false;
@@ -410,7 +417,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 app.input_runtime.picker.copy_completion_index = copyPickerIndex(app, labels);
                 app.input_runtime.picker.copy_completion_window_start = copyPickerWindowStart(app, labels.len, app.input_runtime.picker.copy_completion_index);
                 app.input_runtime.picker.copy_completion_moved = true;
-                navigatePickerOptions(&app.input_runtime.picker.copy_completion_index, &app.input_runtime.picker.copy_completion_window_start, labels.len, delta);
+                navigatePickerOptions(&app.input_runtime.picker.copy_completion_index, &app.input_runtime.picker.copy_completion_window_start, labels.len, delta, try listPickerVisibleRows(app, agent));
                 return true;
             }
             if (hasFileQuery(app)) {
@@ -418,11 +425,11 @@ pub fn CompletionRuntime(comptime App: type) type {
                 return true;
             }
             if (hasModelQuery(app)) {
-                navigateModelPicker(app, delta);
+                navigateModelPicker(app, delta, try listPickerVisibleRows(app, agent));
                 return true;
             }
             if (provider_picker_runtime.Runtime(App).hasQuery(app)) {
-                if (!agent.stream.active) provider_picker_runtime.Runtime(App).navigate(app, delta);
+                if (!agent.stream.active) provider_picker_runtime.Runtime(App).navigate(app, delta, try listPickerVisibleRows(app, agent));
                 return true;
             }
             // Mid-turn bare `/model`: consume arrows without slash/skill navigation.
@@ -1210,13 +1217,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             return true;
         }
 
-        pub fn navigateModelPicker(app: *App, delta: i32) void {
+        /// Moves the `/model` picker's selection in a list `rows` rows tall.
+        pub fn navigateModelPicker(app: *App, delta: i32, rows: u16) void {
             const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return;
             switch (query.stage) {
-                .model => navigateModelCompletion(app, query.query, delta),
+                .model => navigateModelCompletion(app, query.query, delta, rows),
                 .effort => {
                     var values: [types.ReasoningEffort.max_options + 1]types.ReasoningEffort = undefined;
-                    navigatePickerOptions(&app.input_runtime.picker.model_picker_effort_index, &app.input_runtime.picker.model_picker_effort_window_start, effortCompletionValues(app, effortPickerModel(app, query.command), query.query, &values), delta);
+                    navigatePickerOptions(&app.input_runtime.picker.model_picker_effort_index, &app.input_runtime.picker.model_picker_effort_window_start, effortCompletionValues(app, effortPickerModel(app, query.command), query.query, &values), delta, rows);
                 },
                 .fast => {
                     var labels: [3][]const u8 = undefined;
@@ -1228,6 +1236,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                         &app.input_runtime.picker.model_picker_fast_window_start,
                         count,
                         delta,
+                        rows,
                     );
                     app.input_runtime.picker.model_picker_fast_index = speedOptionIndex(
                         labels[display_index % count],
@@ -1236,14 +1245,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
         }
 
-        fn navigateModelCompletion(app: *App, query: []const u8, delta: i32) void {
+        fn navigateModelCompletion(app: *App, query: []const u8, delta: i32, rows: u16) void {
             var buf: [32][]const u8 = undefined;
             const count = modelPickerCompletions(app, query, &buf);
             if (count == 0) return;
             app.input_runtime.picker.model_completion_index = modelPickerIndex(app, buf[0..count]);
             app.input_runtime.picker.model_completion_window_start = modelPickerWindowStart(app, count, app.input_runtime.picker.model_completion_index);
             app.input_runtime.picker.model_completion_anchor_current = false;
-            navigatePickerOptions(&app.input_runtime.picker.model_completion_index, &app.input_runtime.picker.model_completion_window_start, count, delta);
+            navigatePickerOptions(&app.input_runtime.picker.model_completion_index, &app.input_runtime.picker.model_completion_window_start, count, delta, rows);
         }
 
         pub fn modelPickerCompletions(app: *App, query: []const u8, out: *[32][]const u8) usize {
@@ -1296,7 +1305,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             return null;
         }
 
-        const navigatePickerOptions = list_window.advanceSelection;
+        const navigatePickerOptions = list_window.advanceSelectionWithin;
 
         fn setModelComposerText(app: *App, comptime fmt: []const u8, args: anytype) !void {
             const text = try app.alloc.print(fmt, args);

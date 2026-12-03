@@ -41,6 +41,7 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const list_window = @import("../shared/list_window.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const image_commands = @import("../images/image_commands.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -8811,14 +8812,42 @@ test "app_input_runtime model picker window moves up before reverse scrolling" {
 
     var down: usize = 0;
     while (down < 6) : (down += 1) {
-        Runtime(RoutingFakeApp).navigateModelPicker(&app, 1);
+        Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
     }
     try std.testing.expectEqual(@as(usize, 6), app.input_runtime.picker.model_completion_index);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_completion_window_start);
 
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, -1);
+    Runtime(RoutingFakeApp).navigateModelPicker(&app, -1, list_window.default_max_picker_rows);
     try std.testing.expectEqual(@as(usize, 5), app.input_runtime.picker.model_completion_index);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_completion_window_start);
+}
+
+test "app_input_runtime model picker on a short terminal moves up without jumping" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    // 8 rows leave the picker three rows.
+    app.shell.layout.rows = 8;
+    const completions: []const []const u8 = &.{
+        "provider/model-0",
+        "provider/model-1",
+        "provider/model-2",
+        "provider/model-3",
+        "provider/model-4",
+        "provider/model-5",
+        "provider/model-6",
+        "provider/model-7",
+    };
+    app.model_completion_values = completions;
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+
+    for (0..4) |_| try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
+    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_completion_index);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_completion_window_start);
+
+    try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
+    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.picker.model_completion_index);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_completion_window_start);
 }
 
 test "app_input_runtime model picker consumes Enter while cache is loading for an empty query" {
@@ -8877,7 +8906,7 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_completion_index);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 2);
+    Runtime(RoutingFakeApp).navigateModelPicker(&app, 2, list_window.default_max_picker_rows);
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(ModelPickerStage.fast, app.input_runtime.picker.model_picker_stage);
     try std.testing.expectEqualStrings(
@@ -8887,9 +8916,9 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     // The fast stage lands on the recommended fast default; navigation
     // still reaches normal and back.
     try std.testing.expect(app.input_runtime.picker.selectedModelPickerFast());
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1);
+    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
     try std.testing.expect(!app.input_runtime.picker.selectedModelPickerFast());
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1);
+    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
     try std.testing.expect(app.input_runtime.picker.selectedModelPickerFast());
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
@@ -8967,7 +8996,7 @@ test "app_input_runtime model picker exposes opaque Gateway reasoning effort" {
         app.input_runtime.picker.model_picker_pending_model.items,
     );
 
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1);
+    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
