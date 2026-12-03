@@ -1075,21 +1075,68 @@ async function completeDisplayedCodexLogin(
   );
 }
 
+const SUBSCRIPTION_LINK_POLL_INTERVAL_MS = 25;
+
+function extractDisplayedSubscriptionLoginUrl(
+  escapes: string,
+  label: string,
+  authorizationUrlPrefix: string,
+): string | null {
+  if (!escapes.includes(label)) return null;
+  let searchFrom = 0;
+  while (searchFrom < escapes.length) {
+    const urlStart = escapes.indexOf(authorizationUrlPrefix, searchFrom);
+    if (urlStart < 0) return null;
+    const linkStart = escapes.lastIndexOf("\x1b]8;", urlStart);
+    const urlEnd = escapes.indexOf("\x1b\\", urlStart);
+    if (
+      linkStart >= 0 &&
+      urlEnd > urlStart &&
+      escapes.indexOf("\x1b\\", linkStart) === urlEnd &&
+      !escapes.slice(linkStart, urlStart).includes("\x07")
+    ) {
+      return escapes.slice(urlStart, urlEnd);
+    }
+    searchFrom = urlStart + authorizationUrlPrefix.length;
+  }
+  return null;
+}
+
+async function waitForDisplayedSubscriptionLoginUrl(
+  activeSession: Pick<TmuxSession, "capturePaneEscapes">,
+  label: string,
+  authorizationUrlPrefix: string,
+  timeoutMs = TIMEOUT,
+  pollIntervalMs = SUBSCRIPTION_LINK_POLL_INTERVAL_MS,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const escapes = await activeSession.capturePaneEscapes();
+    const authorizationUrl = extractDisplayedSubscriptionLoginUrl(
+      escapes,
+      label,
+      authorizationUrlPrefix,
+    );
+    if (authorizationUrl !== null) return authorizationUrl;
+    if (Date.now() >= deadline) {
+      throw new Error(`${label} hyperlink was not rendered within ${timeoutMs}ms`);
+    }
+    if (pollIntervalMs > 0) await Bun.sleep(pollIntervalMs);
+  }
+}
+
 async function completeDisplayedSubscriptionLogin(
   activeSession: TmuxSession,
   label: string,
   authorizationUrlPrefix: string,
   expectedStatus = 200,
 ) {
-  await activeSession.waitForText(label, TIMEOUT);
-  const escapes = await activeSession.capturePaneEscapes();
-  const urlStart = escapes.indexOf(authorizationUrlPrefix);
-  const linkStart = escapes.lastIndexOf("\x1b]8;", urlStart);
-  const urlEnd = escapes.indexOf("\x1b\\", urlStart);
-  if (urlStart < 0 || linkStart < 0 || urlEnd < 0) {
-    throw new Error(`${label} hyperlink was not rendered`);
-  }
-  const authorizationUrl = escapes.slice(urlStart, urlEnd);
+  const authorizationUrl = await waitForDisplayedSubscriptionLoginUrl(
+    activeSession,
+    label,
+    authorizationUrlPrefix,
+    TIMEOUT,
+  );
   const response = await fetch(authorizationUrl, { redirect: "follow" });
   expect(response.status).toBe(expectedStatus);
 }
@@ -12790,3 +12837,81 @@ tmuxTest("a 401 on every team says the login is refused and to run /login", asyn
   expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
+
+test("waitForDisplayedSubscriptionLoginUrl waits past a mid-repaint snapshot until one capture holds both label and OSC 8 link", async () => {
+  const prefix = "http://127.0.0.1:53688/oauth/authorize?";
+  const fullUrl = `${prefix}response_type=code&state=abc123`;
+  const frame2 = [
+    "Sign in with Codex",
+    `  Open   \x1b]8;id=fx-codex-auth;${fullUrl}\x1b\\Authorize with Codex\x1b]8;;\x1b\\`,
+  ].join("\n");
+  // Simulates macOS 1,024-byte PTY chunk 1 of frame 3: row 21 overwritten by
+  // progress text and row 27 truncated inside the OSC 8 URL before ST (\x1b\\).
+  const midFrame3 = [
+    "● refuser was cancelled",
+    "• Generating (0s) (↑93 ↓5)",
+    "Sign in with Codex",
+    `  Open   \x1b]8;id=fx-codex-auth;${prefix}response_type=co`,
+  ].join("\n");
+  const labelWithoutLink = "Sign in with Codex\n  Open   Authorize with Codex";
+  const linkWithoutLabel = `Sign in with Codex\n  Open   \x1b]8;id=fx-codex-auth;${fullUrl}\x1b\\pending\x1b]8;;\x1b\\`;
+  const plainUrlAfterOtherLink = [
+    "Sign in with Codex",
+    `  \x1b]8;;https://other.example\x1b\\other\x1b]8;;\x1b\\ ${fullUrl} Authorize with Codex`,
+  ].join("\n");
+  const fullFrame3 = [
+    "● refuser was cancelled",
+    "• Generating (0s) (↑93 ↓5)",
+    "Sign in with Codex",
+    `  Open   \x1b]8;id=fx-codex-auth;${fullUrl}\x1b\\Authorize with Codex\x1b]8;;\x1b\\`,
+  ].join("\n");
+
+  expect(extractDisplayedSubscriptionLoginUrl(frame2, "Authorize with Codex", prefix)).toBe(fullUrl);
+
+  const snapshots = [midFrame3, labelWithoutLink, linkWithoutLabel, plainUrlAfterOtherLink, fullFrame3];
+  let escapeCalls = 0;
+  const scripted = {
+    async capturePaneEscapes() {
+      const idx = Math.min(escapeCalls, snapshots.length - 1);
+      escapeCalls += 1;
+      return snapshots[idx]!;
+    },
+  };
+
+  const url = await waitForDisplayedSubscriptionLoginUrl(
+    scripted,
+    "Authorize with Codex",
+    prefix,
+    1_000,
+    0,
+  );
+  expect(url).toBe(fullUrl);
+  expect(escapeCalls).toBe(snapshots.length);
+
+  // Google and Grok labels work through the same extractor.
+  const googlePrefix = "http://127.0.0.1:53688/o/oauth2/v2/auth?";
+  const googleUrl = `${googlePrefix}client_id=test&state=xyz`;
+  expect(
+    extractDisplayedSubscriptionLoginUrl(
+      `Sign in with Google\n  Open   \x1b]8;id=fx-google-auth;${googleUrl}\x1b\\Continue with Google\x1b]8;;\x1b\\`,
+      "Continue with Google",
+      googlePrefix,
+    ),
+  ).toBe(googleUrl);
+
+  // Timeout error must name the missing label.
+  const alwaysMissing = {
+    async capturePaneEscapes() {
+      return "Sign in with Grok\n  Open   Authorize with Grok";
+    },
+  };
+  await expect(
+    waitForDisplayedSubscriptionLoginUrl(
+      alwaysMissing,
+      "Authorize with Grok",
+      "http://127.0.0.1:53688/oauth2/authorize?",
+      5,
+      0,
+    ),
+  ).rejects.toThrow("Authorize with Grok");
+});
