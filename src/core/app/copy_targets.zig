@@ -1645,6 +1645,29 @@ test "a line continuation between a < or > and its ( keeps the process substitut
     );
 }
 
+test "an escaped byte, an empty line, or a real newline after a < or > opens no process substitution" {
+    // bash reads no process substitution in `<\<newline>\(`, where the `(`
+    // is quoted, nor in `<\<newline><newline>(` or `<<newline>(`, where a
+    // newline comes first (it stops at a syntax error in each). So the `(`
+    // opens a subshell or nothing, a `#` after its `)` starts a comment, and
+    // the `'a` in it opens no quote: c1 ends at its line, and c2 and c3 at
+    // the `)` of their `$(...)`. In c4 the line after the one that the
+    // continuation joins starts with no `<` before it, so its `(` opens a
+    // subshell, and bash prints `c4 /dev/fd/63#22`.
+    try expectPromptedCommands(
+        "$ echo c1 <\\\n\\(echo 1)#2 'a\nb'\n" ++
+            "$ echo c2 $(printf %s <\\\n\n(echo 1)#2 'a\n)\n" ++
+            "$ echo c3 $(printf %s <\n(echo 1)#2 'a\n)\n" ++
+            "$ echo c4 $(printf %s <\\\n(echo 1)#2\n(echo 2)# don't\n)\nc4 /dev/fd/63#22\n" ++
+            "$ echo next\nnext\n",
+        "echo c1 <\\\n\\(echo 1)#2 'a\n" ++
+            "echo c2 $(printf %s <\\\n\n(echo 1)#2 'a\n)\n" ++
+            "echo c3 $(printf %s <\n(echo 1)#2 'a\n)\n" ++
+            "echo c4 $(printf %s <\\\n(echo 1)#2\n(echo 2)# don't\n)\n" ++
+            "echo next\n",
+    );
+}
+
 test "nesting deeper than ShellCommand.max_depth ends the command at its line" {
     const alloc = std.testing.allocator;
     var body: std.ArrayList(u8) = .empty;
