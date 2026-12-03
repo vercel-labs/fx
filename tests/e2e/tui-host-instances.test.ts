@@ -321,11 +321,16 @@ const COMMAND_APPROVAL_PROMPT = "Would you like to run the following command?";
 
 // The saved session in `sessions/v2/<id>` whose files hold `marker`, by id.
 function sessionHolding(home: string, marker: string): string | null {
+  return sessionHoldingIn(join(home, ".fx"), marker);
+}
+
+// The same, for the profile folder `root`, such as `$FX_HOME`.
+function sessionHoldingIn(root: string, marker: string): string | null {
   const holds = (path: string): boolean => readdirSync(path).some((entry) => {
     const full = join(path, entry);
     return statSync(full).isDirectory() ? holds(full) : readFileSync(full, "latin1").includes(marker);
   });
-  const dir = join(home, ".fx", "sessions", "v2");
+  const dir = join(root, "sessions", "v2");
   if (!existsSync(dir)) return null;
   const ids = readdirSync(dir).filter((id) => !id.startsWith(".") && statSync(join(dir, id)).isDirectory());
   return ids.find((id) => holds(join(dir, id))) ?? null;
@@ -333,7 +338,12 @@ function sessionHolding(home: string, marker: string): string | null {
 
 // The host records in `home`, each as its file's session ids.
 function hostRecords(home: string): string[][] {
-  const dir = join(home, ".fx", "hosts");
+  return hostRecordsIn(join(home, ".fx"));
+}
+
+// The host records in the profile folder `root`, such as `$FX_HOME`.
+function hostRecordsIn(root: string): string[][] {
+  const dir = join(root, "hosts");
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((name) => name.endsWith(".json"))
@@ -3138,6 +3148,47 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     TIMEOUT,
   );
 
+
+  test(
+    "host records go under FX_HOME, not HOME, and resuming restores the group from there",
+    async () => {
+      const home = createIsolatedTestHome();
+      const fxHome = join(home, "profile");
+      mkdirSync(fxHome, { mode: 0o700 });
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-fxhome-")));
+      try {
+        await withHost(answerByLetter, { instances: 2, remainOnExit: true, env: { FX_HOME: fxHome }, reuse: { home, workspace } }, async ({ session }) => {
+          for (const [index, letter] of ["A", "B"].entries()) {
+            if (index > 0) {
+              await switchAgent(session, index + 1);
+              await session.waitForPane((pane) => pane.includes(`fx ${index + 1}/2`), 15_000);
+              await session.waitForComposer(15_000);
+            }
+            await session.sendText(`HOST_${letter} first run`);
+            await session.waitForReplyAndTurnEnd(`HOST_ANSWER_${letter}`, 30_000);
+          }
+          await quitWith(session, "/exit");
+        });
+        const [a, b] = ["A", "B"].map((letter) => sessionHoldingIn(fxHome, `HOST_ANSWER_${letter}`)!);
+        expect(hostRecordsIn(fxHome)).toEqual([[a, b]]);
+        expect(existsSync(join(home, ".fx", "hosts"))).toBe(false);
+        expect(sessionHolding(home, "HOST_ANSWER_A")).toBeNull();
+
+        await withHost(answerByLetter, { args: `--resume ${b}`, env: { FX_HOME: fxHome }, reuse: { home, workspace } }, async ({ session }) => {
+          const first = await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes("HOST_ANSWER_B"), 30_000);
+          expect(shownAnswers(first)).toEqual(["HOST_ANSWER_B"]);
+          await switchAgent(session, 2);
+          const second = await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes("HOST_ANSWER_A"), 15_000);
+          expect(shownAnswers(second)).toEqual(["HOST_ANSWER_A"]);
+        });
+        expect(existsSync(join(home, ".fx", "hosts"))).toBe(false);
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 
   test(
     "resuming brings each instance back in the profile it ran in",

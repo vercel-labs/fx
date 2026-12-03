@@ -1368,6 +1368,31 @@ describe("mod clashes and order", () => {
     }
   }, 90000);
 
+  test("with FX_HOME set, doctor's clash fixes name $FX_HOME/themes and $FX_HOME/agents, not ~/.fx", async () => {
+    const f = fixture(body => completion(body.model, "reply"));
+    try {
+      const fxHome = join(f.home, "profile");
+      mkdirSync(fxHome, { mode: 0o700 });
+      const env = { ...f.env, FX_HOME: fxHome };
+      const alpha = makeModFolder(f, "alpha", { name: "alpha", version: "1.0.0", description: "Alpha" }, { "themes/clash.json": themeFile("#FF0000"), ...profileFiles("helper", "ALPHA_HELPER_MARKER") });
+      const beta = makeModFolder(f, "beta", { name: "beta", version: "1.0.0", description: "Beta" }, { "themes/clash.json": themeFile("#00FF00"), ...profileFiles("helper", "BETA_HELPER_MARKER") });
+      expect((await runFx(["mod", "add", "--yes", alpha], { cwd: f.workspace, env, timeoutMs: 20000 })).code).toBe(0);
+      expect((await runFx(["mod", "add", "--yes", beta], { cwd: f.workspace, env, timeoutMs: 20000 })).code).toBe(0);
+      expect(existsSync(join(fxHome, "mods"))).toBe(true);
+      expect(existsSync(join(f.home, ".fx", "mods"))).toBe(false);
+
+      const doctor = await runFx(["doctor"], { cwd: f.workspace, env, timeoutMs: 30000 });
+      expect(doctor.stdout).toContain("theme 'clash' is defined by multiple mods (alpha, beta), so neither loads");
+      expect(doctor.stdout).toContain("profile 'helper' is defined by multiple mods (alpha, beta), so neither loads");
+      expect(doctor.stdout).toContain("place the theme in $FX_HOME/themes");
+      expect(doctor.stdout).toContain("define the profile in $FX_HOME/agents");
+      expect(doctor.stdout).not.toContain("~/.fx/themes");
+      expect(doctor.stdout).not.toContain("~/.fx/agents");
+    } finally {
+      f.close();
+    }
+  }, 90000);
+
   test.skipIf(!tmuxAvailable())("two mods with one skill name keep both copies, each labelled with its mod in /skills", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     let session: TmuxSession | null = null;

@@ -84,7 +84,7 @@ pub const Store = struct {
     /// Where the store is, for a message about one that can't be read.
     pub fn place(s: Store) []const u8 {
         return switch (s.backend) {
-            .file => "~/" ++ profile_paths.root_dir_name ++ "/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ file_name,
+            .file => profile_paths.displayText("~/" ++ profile_paths.root_dir_name ++ "/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ file_name),
             .keychain => "the Keychain item " ++ native_keychain.mcp_host_credentials_service_name,
         };
     }
@@ -678,6 +678,12 @@ test "the store is the one no older fx opens" {
     try testing.expectEqualStrings("FX_MCP_OAUTH_CREDENTIALS_V3", native_keychain.mcp_host_credentials_service_name);
     try testing.expectEqualStrings("the Keychain item FX_MCP_OAUTH_CREDENTIALS_V3", (Store{ .home = "/Users/example", .backend = .keychain }).place());
     try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place());
+}
+
+test "the file store's place names $FX_HOME when FX_HOME moves fx's folder" {
+    try profile_paths.useFxHome("/Users/example/profile", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try testing.expectEqualStrings("$FX_HOME/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place());
 }
 
 /// A document that parses is saved as version 2 and reads back the same, so
