@@ -823,13 +823,15 @@ test "ask presentation draws a provisional tail and drops it when committed text
     defer runtime.deinit();
 
     const events = try alloc.alloc(assistant_presentation.Event, 1);
-    events[0] = .{ .text = try alloc.dupe(u8, "Streaming bold") };
+    // The last two words of the open line wait, since a later word could still move them.
+    events[0] = .{ .text = try alloc.dupe(u8, "Streaming bold words here") };
     const sink = runtime.semanticSink();
     try sink.assistant_tail.?(sink.ctx, alloc, events);
     try std.testing.expectEqual(@as(usize, 1), runtime.shell.assistant_tail.items.len);
     try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "Streaming bold"));
+    try std.testing.expectEqual(@as(usize, 0), try askGridRowsContaining(&runtime, "words"));
 
-    try runtime.pushText("Streaming bold\n");
+    try runtime.pushText("Streaming bold words here\n");
     try std.testing.expectEqual(@as(usize, 0), runtime.shell.assistant_tail.items.len);
     try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "Streaming bold"));
     try runtime.finish();
