@@ -71,7 +71,9 @@ function statusOf(response: any): StatusAnswer {
 
 // ------------------------------------------------------------------ runs --
 
-async function runPlan(plan: Plan, dir: string) {
+/// `states`: the model under check sends state updates, so a new session's idle, which fx
+/// sends after the session/new answer, is awaited before the sync that counts it.
+async function runPlan(plan: Plan, dir: string, states: boolean) {
   mkdirSync(dir, { recursive: true });
   const fixture = new Fixture(binary);
   const observations: Observation[] = [];
@@ -118,6 +120,10 @@ async function runPlan(plan: Plan, dir: string) {
         if (typeof sessionId !== "string") throw new Error(`session/new failed: ${JSON.stringify(created.error)}`);
         ids.set(step.s, sessionId);
         observations.push(base("open", { s: step.s }));
+        if (states) {
+          await waitFor("the new session's state", () =>
+            fixture.acp!.notifications.some((n) => n.method === STATE_METHOD && n.params?.sessionId === sessionId));
+        }
         sync();
       } else if (step.op === "prompt") {
         const requests = fixture.holds.length;
@@ -219,7 +225,7 @@ async function main() {
   const results = [];
   for (const plan of plans) {
     const dir = join(reportDir, "traces", plan.name);
-    const run = await runPlan(plan, dir);
+    const run = await runPlan(plan, dir, rules);
     const bounds: Bounds = { rules, hints, sessions: run.sessions, maxTurns: plan.steps.filter((step) => step.op === "prompt").length };
     const processFailed = run.processes.some((proc) => proc.exit !== 0);
     const checked = run.error ? null : await validate(run.observations, dir, bounds);
