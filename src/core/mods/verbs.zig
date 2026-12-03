@@ -1468,9 +1468,11 @@ fn invalidText(inv: mods.Invalid) []const u8 {
         .name_mismatch => "mod.json names a different mod.",
         .symlink => "mod folder contains a symbolic link, which fx refuses.",
         .special_file => "mod folder contains a special file, which fx refuses.",
-        .too_large => "mod exceeds the 4096-file or 64 MiB limit.",
+        .too_large => "mod exceeds the 4096-entry or 64 MiB limit.",
         .ambiguous => "mod has both enabled and disabled links.",
         .reserved_source_record => "mod folder contains a reserved .fx-mod-source.json file.",
+        .not_symlink => "mod entry is not a symbolic link.",
+        .over_limit => "too many mods are installed; remove one before adding another (32 max).",
     };
 }
 

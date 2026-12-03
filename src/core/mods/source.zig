@@ -47,6 +47,25 @@ pub fn parse(arg: []const u8) Parsed {
     return .{ .git = .{ .url = split.url, .ref = split.ref } };
 }
 
+/// Resolves `arg` like `parse`, additionally probing the filesystem for `file://`
+/// sources: if the full path exists on disk it has no ref; otherwise it splits
+/// at the last `@` whose left side is an existing path, allowing `/` in refs.
+pub fn parseWithFs(io: std.Io, arg: []const u8) Parsed {
+    if (arg.len == 0) return .{ .invalid = .empty };
+    if (arg.len > max_source_bytes) return .{ .invalid = .too_long };
+    if (hasControlByte(arg)) return .{ .invalid = .bad_characters };
+    if (!isUrl(arg)) return .{ .local = arg };
+    if (std.mem.findScalar(u8, arg, ' ') != null) return .{ .invalid = .bad_characters };
+    if (std.mem.startsWith(u8, arg, "file://")) {
+        const split = splitFileRef(io, arg);
+        if (split.ref) |ref| {
+            if (!isValidRef(ref)) return .{ .invalid = .bad_ref };
+        }
+        return .{ .git = .{ .url = split.url, .ref = split.ref } };
+    }
+    return parse(arg);
+}
+
 fn hasControlByte(text: []const u8) bool {
     for (text) |byte| {
         if (byte < 0x20 or byte == 0x7f) return true;
@@ -69,10 +88,48 @@ const Split = struct {
 
 fn splitRef(arg: []const u8) Split {
     const path_start = pathStart(arg) orelse return .{ .url = arg, .ref = null };
-    const last_slash = std.mem.findScalarLast(u8, arg, '/') orelse 0;
-    const search_from = @max(path_start, last_slash);
-    const at = std.mem.findScalarPos(u8, arg, search_from, '@') orelse return .{ .url = arg, .ref = null };
-    return .{ .url = arg[0..at], .ref = arg[at + 1 ..] };
+    if (std.mem.startsWith(u8, arg, "file://")) {
+        const last_slash = std.mem.findScalarLast(u8, arg, '/') orelse 0;
+        const search_from = @max(path_start, last_slash);
+        const at = std.mem.findScalarPos(u8, arg, search_from, '@') orelse return .{ .url = arg, .ref = null };
+        return .{ .url = arg[0..at], .ref = arg[at + 1 ..] };
+    }
+    return splitAfterPathStart(arg, path_start);
+}
+
+fn splitAfterPathStart(arg: []const u8, path_start: usize) Split {
+    var end = arg.len;
+    while (std.mem.findScalarLast(u8, arg[0..end], '@')) |at| {
+        if (at <= path_start) break;
+        if (arg[at - 1] != '/' and arg[at - 1] != ':') {
+            return .{ .url = arg[0..at], .ref = arg[at + 1 ..] };
+        }
+        end = at;
+    }
+    return .{ .url = arg, .ref = null };
+}
+
+fn splitFileRef(io: std.Io, arg: []const u8) Split {
+    const prefix_len = "file://".len;
+    const full_path = arg[prefix_len..];
+    if (pathExistsOnDisk(io, full_path)) return .{ .url = arg, .ref = null };
+
+    var end = arg.len;
+    while (std.mem.findScalarLast(u8, arg[prefix_len..end], '@')) |rel_at| {
+        const at = prefix_len + rel_at;
+        if (at > prefix_len and pathExistsOnDisk(io, arg[prefix_len..at])) {
+            return .{ .url = arg[0..at], .ref = arg[at + 1 ..] };
+        }
+        end = at;
+    }
+    const path_start = pathStart(arg) orelse return .{ .url = arg, .ref = null };
+    return splitAfterPathStart(arg, path_start);
+}
+
+fn pathExistsOnDisk(io: std.Io, path: []const u8) bool {
+    if (path.len == 0) return false;
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
 }
 
 /// Where the path starts: the first `:` of `git@host:path`, or the first `/`
@@ -442,12 +499,45 @@ test "parse reads folders, URLs and refs" {
     try expectGit("https://example.com:8443/org/glm@deadbeef", "https://example.com:8443/org/glm", "deadbeef");
 }
 
+test "parse splits git refs that contain slashes" {
+    try expectGit("https://example.com/org/glm@release/v1", "https://example.com/org/glm", "release/v1");
+    try expectGit("https://example.com/@org/glm@release/v1", "https://example.com/@org/glm", "release/v1");
+    try expectGit("https://example.com/@org/glm", "https://example.com/@org/glm", null);
+    try expectGit("git@host:org/repo@feat/x", "git@host:org/repo", "feat/x");
+    try expectGit("https://example.com/a@b/repo.git@feat/x", "https://example.com/a@b/repo.git", "feat/x");
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "a@b/repo");
+    const a_at_b_repo = try tmp.dir.realPathFileAlloc(io, "a@b/repo", alloc);
+    defer alloc.free(a_at_b_repo);
+    const url_a_at_b = try alloc.print("file://{s}", .{a_at_b_repo});
+    defer alloc.free(url_a_at_b);
+    const parsed_dir = parseWithFs(io, url_a_at_b).git;
+    try std.testing.expectEqualStrings(url_a_at_b, parsed_dir.url);
+    try std.testing.expect(parsed_dir.ref == null);
+
+    try tmp.dir.createDirPath(io, "repo_slash");
+    const repo_slash = try tmp.dir.realPathFileAlloc(io, "repo_slash", alloc);
+    defer alloc.free(repo_slash);
+    const url_base = try alloc.print("file://{s}", .{repo_slash});
+    defer alloc.free(url_base);
+    const url_with_ref = try alloc.print("file://{s}@release/v1", .{repo_slash});
+    defer alloc.free(url_with_ref);
+    const parsed_slash = parseWithFs(io, url_with_ref).git;
+    try std.testing.expectEqualStrings(url_base, parsed_slash.url);
+    try std.testing.expectEqualStrings("release/v1", parsed_slash.ref.?);
+}
+
 test "parse refuses bad refs, control bytes, spaces and long arguments" {
     try std.testing.expectEqual(Problem.empty, parse("").invalid);
     try std.testing.expectEqual(Problem.bad_ref, parse("https://example.com/org/glm@").invalid);
     try std.testing.expectEqual(Problem.bad_ref, parse("https://example.com/org/glm@-x").invalid);
     try std.testing.expectEqual(Problem.bad_ref, parse("https://example.com/org/glm@a..b").invalid);
-    try std.testing.expectEqual(Problem.bad_ref, parse("git@host:org/repo@v1@v2").invalid);
+    try expectGit("git@host:org/repo@v1@v2", "git@host:org/repo@v1", "v2");
     try std.testing.expectEqual(Problem.bad_characters, parse("https://example.com/org/glm@v1 x").invalid);
     try std.testing.expectEqual(Problem.bad_characters, parse("https://example.com/org/glm\n").invalid);
     try std.testing.expectEqual(Problem.bad_characters, parse("./glm\x1b[31m").invalid);

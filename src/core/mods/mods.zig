@@ -260,7 +260,7 @@ pub fn prepareInstall(
     sweepStaleFetches(io_mod.getIo(), root_path) catch |err| {
         debug_trace.logf("mods", "could not clear old fetches: {s}", .{@errorName(err)});
     };
-    return switch (source.parse(arg)) {
+    return switch (source.parseWithFs(io_mod.getIo(), arg)) {
         .invalid => |problem| .{ .source_invalid = problem },
         .local => |path| prepareLocal(alloc, root_path, path),
         .git => |git| prepareGit(alloc, root_path, git, cancel),
@@ -328,7 +328,10 @@ pub fn prepareUpdate(
     defer loaded.deinit(alloc);
     const old_mod = switch (loaded) {
         .none => return .not_installed,
-        .bad => return .bad_mod,
+        .bad => |bad| if (bad.problem == .not_symlink)
+            return .{ .refused = .{ .invalid = .not_symlink } }
+        else
+            return .bad_mod,
         .mod => |m| m,
     };
     const old_on = old_mod.on;
@@ -336,7 +339,7 @@ pub fn prepareUpdate(
     defer alloc.free(old_path_copy);
 
     const maybe_bytes = store.readRecord(alloc, realStore(root_path), name) catch |err| switch (err) {
-        error.RecordTooLarge => return .bad_record,
+        error.RecordTooLarge, error.NotRegularFile => return .bad_record,
         else => return err,
     };
     const bytes = maybe_bytes orelse return .no_record;
@@ -348,7 +351,7 @@ pub fn prepareUpdate(
 
     var is_git = false;
     var prep_res: PrepareResult = undefined;
-    switch (source.parse(record.source)) {
+    switch (source.parseWithFs(io_mod.getIo(), record.source)) {
         .git => |git| {
             is_git = true;
             const scratch = try std.Io.Dir.path.join(alloc, &.{ root_path, scratch_dir_name });
@@ -1725,4 +1728,65 @@ test "loadModMcpServersFromPins resolves against pinned version path, enforces c
     }
     try std.testing.expectEqual(@as(usize, 1), clashes.len);
     try std.testing.expectEqualStrings("shared", clashes[0].server);
+}
+
+test "refresh refuses folder and git updates whose providers fail mod validation and keeps the old version" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var call_arena = std.heap.ArenaAllocator.init(alloc);
+    defer call_arena.deinit();
+    const arena = call_arena.allocator();
+
+    const root = try makeRoot(arena, &tmp);
+    try tmp.dir.createDirPath(io, "src");
+    const src = try tmp.dir.realPathFileAlloc(io, "src", arena);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"glm\",\"version\":\"1.0.0\",\"providers\":{\"glm\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}}",
+    });
+
+    const installed = try install(arena, root, src, null);
+    try std.testing.expect(installed == .installed);
+
+    // Folder update defining reserved `gateway` and `..` command path must be refused.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"glm\",\"version\":\"2.0.0\",\"providers\":{\"gateway\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"command\",\"command\":[\"../escape.sh\"]}}}}",
+    });
+    const bad_folder = try refresh(arena, root, "glm", null);
+    try std.testing.expect(bad_folder != .folder_copied);
+
+    // Git update defining a `..` command path must be refused too.
+    try tmp.dir.createDirPath(io, "repo");
+    const repo = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/mod.json",
+        .data = "{\"name\":\"gitmod\",\"version\":\"1.0.0\",\"providers\":{\"p\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}}",
+    });
+    _ = try gitRun(arena, &.{ "git", "init", "-q", "-b", "main", repo });
+    try gitCommit(arena, repo, "v1");
+
+    const repo_url = try arena.print("file://{s}", .{repo});
+    const git_installed = try install(arena, root, repo_url, null);
+    try std.testing.expect(git_installed == .installed);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/mod.json",
+        .data = "{\"name\":\"gitmod\",\"version\":\"2.0.0\",\"providers\":{\"p\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"command\",\"command\":[\"../escape.sh\"]}}}}",
+    });
+    try gitCommit(arena, repo, "v2-bad");
+    const bad_git = try refresh(arena, root, "gitmod", null);
+    try std.testing.expect(bad_git != .updated);
+
+    var glm_loaded = try load(alloc, root, "glm");
+    defer glm_loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("1.0.0", glm_loaded.mod.version);
+
+    var git_loaded = try load(alloc, root, "gitmod");
+    defer git_loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("1.0.0", git_loaded.mod.version);
 }

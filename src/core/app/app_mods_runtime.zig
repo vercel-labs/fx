@@ -19,7 +19,9 @@ pub const ModNotice = struct {
 pub const State = struct {
     sink_mutex: std.Io.Mutex = .init,
     notices: std.ArrayList(ModNotice) = .empty,
-    active_jobs: std.atomic.Value(usize) = .init(0),
+    /// Owns all background `/mods` tasks; `stop` cancels and awaits it before
+    /// draining notices so no task touches freed `State` (`tests/tla/mods/ModJobs.tla`, `RULES.md` R3.9).
+    jobs: std.Io.Group = .init,
     closing: std.atomic.Value(bool) = .init(false),
     skills_refresh_needed: std.atomic.Value(bool) = .init(false),
     mcp_reload_needed: std.atomic.Value(bool) = .init(false),
@@ -27,6 +29,10 @@ pub const State = struct {
     pub fn pushNotice(self: *State, text: []u8, warning: bool) void {
         self.sink_mutex.lockUncancelable(io_mod.getIo());
         defer self.sink_mutex.unlock(io_mod.getIo());
+        if (self.closing.load(.acquire)) {
+            std.heap.c_allocator.free(text);
+            return;
+        }
         self.notices.append(std.heap.c_allocator, .{ .text = text, .warning = warning }) catch {
             std.heap.c_allocator.free(text);
         };
@@ -48,6 +54,7 @@ pub const State = struct {
 
     pub fn runVerbs(self: *State, home: []const u8, rest: []const u8) !void {
         if (comptime build_options.libfx) return;
+        if (self.closing.load(.acquire)) return;
         const a = std.heap.c_allocator;
         var argv = command_lex.tokenize_argv(a, rest) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -65,6 +72,7 @@ pub const State = struct {
 
     fn startVerbs(self: *State, home: []const u8, args: []const []const u8) !void {
         if (comptime builtin.single_threaded) return error.ThreadsUnsupported;
+        if (self.closing.load(.acquire)) return;
         const a = std.heap.c_allocator;
         const job = try a.create(VerbJob);
         errdefer a.destroy(job);
@@ -77,35 +85,22 @@ pub const State = struct {
         for (args, owned) |arg, *copy| copy.* = try a.dupe(u8, arg);
         job.home = try a.dupe(u8, home);
 
-        _ = self.active_jobs.fetchAdd(1, .acq_rel);
-        errdefer _ = self.active_jobs.fetchSub(1, .acq_rel);
-        const thread = try std.Thread.spawn(.{}, VerbJob.run, .{job});
-        thread.detach();
+        try self.jobs.concurrent(io_mod.getIo(), VerbJob.run, .{job});
     }
 
     pub fn deinit(self: *State) void {
-        self.stop(exit_wait_loops);
+        self.stop();
     }
 
-    const exit_wait_loops = 200;
-
-    /// Asks every job to stop, waits up to `max_wait_loops` times 10 ms, and
-    /// frees the queued notices. `closing` stays set, so a job that still
-    /// runs stops its git child instead of finishing the fetch.
-    fn stop(self: *State, max_wait_loops: usize) void {
+    /// Cancels and awaits every running `/mods` job, then drains and frees any
+    /// remaining notices (`tests/tla/mods/ModJobs.tla` `NoUseAfterFree`, `NoLateNotice`).
+    fn stop(self: *State) void {
         self.closing.store(true, .release);
-        var wait_loops: usize = 0;
-        while (self.active_jobs.load(.acquire) > 0 and wait_loops < max_wait_loops) : (wait_loops += 1) {
-            // A job only lowers the count when it ends, so exit polls it, at most
-            // `max_wait_loops` times; a sleep cut short only checks again sooner.
-            io_mod.getIo().sleep(.fromMilliseconds(10), .awake) catch {};
-        }
+        self.jobs.cancel(io_mod.getIo());
         const remaining = self.takeNotices();
         if (remaining.len > 0) debug_trace.logf("mods", "event=notices_dropped count={d} reason=exit", .{remaining.len});
         for (remaining) |n| std.heap.c_allocator.free(n.text);
         std.heap.c_allocator.free(remaining);
-        const running = self.active_jobs.load(.acquire);
-        if (running > 0) debug_trace.logf("mods", "event=jobs_still_running count={d} reason=exit_wait_ended", .{running});
     }
 
     const VerbJob = struct {
@@ -127,7 +122,6 @@ pub const State = struct {
             defer {
                 job.free();
                 a.destroy(job);
-                _ = self.active_jobs.fetchSub(1, .acq_rel);
             }
             var out: std.Io.Writer.Allocating = .init(a);
             defer out.deinit();
@@ -172,16 +166,49 @@ test "app_mods_runtime queues and drains notices" {
     try std.testing.expectEqualStrings("Installed glm (1.0.0).", notices[0].text);
 }
 
-test "app_mods_runtime keeps the cancel set for a job that outlives the exit wait" {
+test "app_mods_runtime drops notices pushed after stop and waits for running jobs" {
+    const TaskCtx = struct {
+        state: *State,
+        started: std.atomic.Value(bool) = .init(false),
+        finished: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            ctx.started.store(true, .release);
+            const deadline = io_mod.milliTimestamp() + 5_000;
+            while (!ctx.state.closing.load(.acquire)) {
+                if (io_mod.milliTimestamp() >= deadline) return;
+                // Test poll: an interrupted sleep only checks `closing` sooner.
+                io_mod.getIo().sleep(.fromMilliseconds(5), .awake) catch {};
+            }
+            ctx.state.pushNotice(std.heap.c_allocator.dupe(u8, "late job notice") catch return, false);
+            ctx.finished.store(true, .release);
+        }
+    };
+
     var state: State = .{};
-    state.active_jobs.store(1, .release);
-    state.pushNotice(try std.heap.c_allocator.dupe(u8, "Installed glm (1.0.0)."), false);
+    var task_ctx: TaskCtx = .{ .state = &state };
+    try state.jobs.concurrent(io_mod.getIo(), TaskCtx.run, .{&task_ctx});
+    const started_deadline = io_mod.milliTimestamp() + 5_000;
+    while (!task_ctx.started.load(.acquire)) {
+        if (io_mod.milliTimestamp() >= started_deadline) {
+            state.stop();
+            return error.TestWorkerDidNotStart;
+        }
+        // Test poll: an interrupted sleep only checks `started` sooner.
+        io_mod.getIo().sleep(.fromMilliseconds(2), .awake) catch {};
+    }
 
-    state.stop(0);
-
+    state.stop();
     try std.testing.expect(state.closing.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 1), state.active_jobs.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), state.notices.items.len);
+    try std.testing.expect(task_ctx.finished.load(.acquire));
+
+    state.pushNotice(try std.heap.c_allocator.dupe(u8, "late notice"), false);
+    const after_close = state.takeNotices();
+    defer {
+        for (after_close) |n| std.heap.c_allocator.free(n.text);
+        std.heap.c_allocator.free(after_close);
+    }
+    try std.testing.expectEqual(@as(usize, 0), after_close.len);
 }
 
 test "app_mods_runtime records skills refresh only on a successful mod change" {
@@ -204,10 +231,9 @@ test "app_mods_runtime records skills refresh only on a successful mod change" {
     const add_cmd = try std.testing.allocator.print("add {s} --yes", .{src});
     defer std.testing.allocator.free(add_cmd);
     try state.runVerbs(home, add_cmd);
-    while (state.active_jobs.load(.acquire) > 0) {
-        // The job lowers the count only when it ends; a sleep cut short only checks sooner.
-        io_mod.getIo().sleep(.fromMilliseconds(5), .awake) catch {};
-    }
+    state.jobs.await(io_mod.getIo()) catch |err| switch (err) {
+        error.Canceled => {},
+    };
     try std.testing.expect(state.takeSkillsRefresh());
     try std.testing.expect(!state.takeSkillsRefresh());
     try std.testing.expect(state.takeMcpReload());
@@ -215,10 +241,9 @@ test "app_mods_runtime records skills refresh only on a successful mod change" {
 
     // A non-mutating command (`list`) does not request a skill or MCP reload.
     try state.runVerbs(home, "list");
-    while (state.active_jobs.load(.acquire) > 0) {
-        // The job lowers the count only when it ends; a sleep cut short only checks sooner.
-        io_mod.getIo().sleep(.fromMilliseconds(5), .awake) catch {};
-    }
+    state.jobs.await(io_mod.getIo()) catch |err| switch (err) {
+        error.Canceled => {},
+    };
     try std.testing.expect(!state.takeSkillsRefresh());
     try std.testing.expect(!state.takeMcpReload());
 }

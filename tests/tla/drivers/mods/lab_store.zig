@@ -79,7 +79,10 @@ fn formatOutcome(buf: *[64]u8, outcome: store.Outcome) []const u8 {
         .exists => "exists",
         .missing => "missing",
         .busy => "busy",
-        .invalid => |inv| std.mem.print(buf, "invalid:{s}", .{@tagName(inv)}) catch "invalid",
+        .invalid => |inv| switch (inv) {
+            .not_symlink, .over_limit => @tagName(inv),
+            else => std.mem.print(buf, "invalid:{s}", .{@tagName(inv)}) catch "invalid",
+        },
     };
 }
 

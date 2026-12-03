@@ -54,6 +54,8 @@ pub const Invalid = enum {
     too_large,
     ambiguous,
     reserved_source_record,
+    not_symlink,
+    over_limit,
 };
 
 pub const ModProblem = enum {
@@ -410,14 +412,26 @@ pub fn readRecord(alloc: std.mem.Allocator, store: Store, name: []const u8) !?[]
     };
     defer mod_dir.close(io);
 
+    // Checked before opening so a named pipe or device never blocks.
+    const pre_stat = mod_dir.statFile(io, record_file_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.IsDir, error.NotDir, error.SymLinkLoop => return error.NotRegularFile,
+        else => return err,
+    };
+    if (pre_stat.kind != .file) return error.NotRegularFile;
+
     var record_file = mod_dir.openFile(io, record_file_name, .{
         .mode = .read_only,
         .follow_symlinks = false,
     }) catch |err| switch (err) {
         error.FileNotFound => return null,
+        error.IsDir, error.NotDir, error.SymLinkLoop => return error.NotRegularFile,
         else => return err,
     };
     defer record_file.close(io);
+
+    const rec_stat = try record_file.stat(io);
+    if (rec_stat.kind != .file) return error.NotRegularFile;
 
     return try readBoundedRecord(alloc, io, &record_file);
 }
@@ -714,12 +728,24 @@ fn runChangeLocked(
     };
     defer root_dir.close(io);
 
-    const on_exists = (try entryKindNoFollow(root_dir, io, name)) != null;
-    const off_exists = (try entryKindNoFollow(root_dir, io, off_name)) != null;
-    if (on_exists and off_exists) return .{ .invalid = .ambiguous };
+    const on_kind = try entryKindNoFollow(root_dir, io, name);
+    const off_kind = try entryKindNoFollow(root_dir, io, off_name);
+    if (on_kind != null and off_kind != null) return .{ .invalid = .ambiguous };
+    if (on_kind orelse off_kind) |entry_kind| {
+        if (entry_kind != .sym_link) return .{ .invalid = .not_symlink };
+    }
 
-    const seen: SeenLink = if (on_exists) .on else if (off_exists) .off else .none;
+    const seen: SeenLink = if (on_kind != null) .on else if (off_kind != null) .off else .none;
     if (checkMissingOrExists(kind, seen)) |outcome| return outcome;
+
+    if (kind == .add) {
+        var scratch_state = std.heap.ArenaAllocator.init(alloc);
+        defer scratch_state.deinit();
+        const scanned = try scanEntries(scratch_state.allocator(), root_dir, io);
+        if (scanned.entries.len >= manifest.max_mods or scanned.over_limit) {
+            return .{ .invalid = .over_limit };
+        }
+    }
 
     store.ops.step(store.ops.ctx, .locked);
 
@@ -1042,6 +1068,8 @@ fn copyDirTree(
         switch (kind) {
             .sym_link => return .symlink,
             .directory => {
+                counters.files += 1;
+                if (counters.files > max_copy_files) return .too_large;
                 var child_src = src_dir.openDir(io, entry.name, .{
                     .iterate = true,
                     .follow_symlinks = false,
@@ -2238,4 +2266,137 @@ test "collectUninstalled sweeps unpinned versions of removed mods and keeps live
     const pins_path = try std.Io.Dir.path.join(alloc, &.{ root, ".locks", "pins" });
     defer alloc.free(pins_path);
     try std.testing.expectEqual(@as(usize, 0), try countEntriesInDir(pins_path));
+}
+
+test "readRecord refuses a FIFO without hanging" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try makeTempDirPath(alloc, &tmp, "mods");
+    defer alloc.free(root);
+    const src = try writeModSource(alloc, &tmp, "src", "glm", "1.0.0");
+    defer alloc.free(src);
+
+    var state: TestLockState = .{};
+    defer state.steps.deinit(alloc);
+    const s = testStore(root, &state);
+    try std.testing.expectEqual(Outcome.ok, try add(alloc, s, "glm", src, "{\"source\":\"/tmp/src\",\"ref\":null,\"commit\":null,\"pinned\":false}"));
+
+    var loaded = try load(alloc, s, "glm");
+    defer loaded.deinit(alloc);
+    const rec_path = try std.Io.Dir.path.join(alloc, &.{ loaded.mod.path, record_file_name });
+    defer alloc.free(rec_path);
+    try std.Io.Dir.cwd().deleteFile(io, rec_path);
+    const mkfifo_res = try std.process.run(alloc, io, .{ .argv = &.{ "mkfifo", rec_path } });
+    defer alloc.free(mkfifo_res.stdout);
+    defer alloc.free(mkfifo_res.stderr);
+    try std.testing.expect(mkfifo_res.term == .exited and mkfifo_res.term.exited == 0);
+
+    const ReaderCtx = struct {
+        store: Store,
+        done: std.atomic.Value(bool) = .init(false),
+        got_not_regular_file: bool = false,
+        fn run(ctx: *@This()) void {
+            defer ctx.done.store(true, .release);
+            if (readRecord(std.heap.c_allocator, ctx.store, "glm")) |maybe| {
+                if (maybe) |bytes| std.heap.c_allocator.free(bytes);
+            } else |err| {
+                if (err == error.NotRegularFile) ctx.got_not_regular_file = true;
+            }
+        }
+    };
+    var reader_ctx: ReaderCtx = .{ .store = s };
+    const thread = try std.Thread.spawn(.{}, ReaderCtx.run, .{&reader_ctx});
+    var waited_ms: u64 = 0;
+    while (!reader_ctx.done.load(.acquire) and waited_ms < 250) : (waited_ms += 5) {
+        // Test poll: an interrupted sleep only checks `done` sooner.
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    const finished_fast = reader_ctx.done.load(.acquire);
+    if (!finished_fast) {
+        // Unblock the FIFO open so the test thread exits cleanly without leaking.
+        if (std.Io.Dir.cwd().openFile(io, rec_path, .{ .mode = .write_only })) |wf| {
+            wf.close(io);
+        } else |_| {}
+    }
+    thread.join();
+    try std.testing.expect(finished_fast);
+    try std.testing.expect(reader_ctx.got_not_regular_file);
+}
+
+test "runChange refuses a non-symlink entry without modifying it" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try makeTempDirPath(alloc, &tmp, "mods");
+    defer alloc.free(root);
+    const src = try writeModSource(alloc, &tmp, "src", "plaindir", "1.0.0");
+    defer alloc.free(src);
+
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    try root_dir.createDirPath(io, "plaindir/keep");
+
+    var state: TestLockState = .{};
+    defer state.steps.deinit(alloc);
+    const s = testStore(root, &state);
+
+    const off_res = try setOn(alloc, s, "plaindir", false);
+    try std.testing.expectEqual(Outcome{ .invalid = .not_symlink }, off_res);
+    try std.testing.expect((try entryKindNoFollow(root_dir, io, "plaindir")) == .directory);
+    try std.testing.expect((try entryKindNoFollow(root_dir, io, "plaindir.off")) == null);
+
+    const rm_res = try remove(alloc, s, "plaindir");
+    try std.testing.expectEqual(Outcome{ .invalid = .not_symlink }, rm_res);
+    try std.testing.expect((try entryKindNoFollow(root_dir, io, "plaindir")) == .directory);
+
+    const upd_res = try update(alloc, s, "plaindir", src, null);
+    try std.testing.expectEqual(Outcome{ .invalid = .not_symlink }, upd_res);
+    try std.testing.expect((try entryKindNoFollow(root_dir, io, "plaindir")) == .directory);
+
+    const add_res = try add(alloc, s, "plaindir", src, null);
+    try std.testing.expectEqual(Outcome{ .invalid = .not_symlink }, add_res);
+    try std.testing.expect((try entryKindNoFollow(root_dir, io, "plaindir")) == .directory);
+}
+
+test "copy refuses more than max_copy_files empty directories and add refuses past max_mods" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try makeTempDirPath(alloc, &tmp, "mods");
+    defer alloc.free(root);
+    const many_dirs_src = try writeModSource(alloc, &tmp, "many_dirs", "many", "1.0.0");
+    defer alloc.free(many_dirs_src);
+    var src_dir = try std.Io.Dir.cwd().openDir(io, many_dirs_src, .{});
+    defer src_dir.close(io);
+    var name_buf: [32]u8 = undefined;
+    for (0..max_copy_files + 1) |i| {
+        const sub = try std.mem.print(&name_buf, "d{d}", .{i});
+        try src_dir.createDir(io, sub, .default_dir);
+    }
+
+    var state: TestLockState = .{};
+    defer state.steps.deinit(alloc);
+    const s = testStore(root, &state);
+    try std.testing.expectEqual(Outcome{ .invalid = .too_large }, try add(alloc, s, "many", many_dirs_src, null));
+
+    var sub_buf: [32]u8 = undefined;
+    for (0..manifest.max_mods) |i| {
+        const mod_name = try std.mem.print(&name_buf, "mod-{d}", .{i});
+        const mod_sub = try std.mem.print(&sub_buf, "src-{d}", .{i});
+        const mod_src = try writeModSource(alloc, &tmp, mod_sub, mod_name, "1.0.0");
+        defer alloc.free(mod_src);
+        try std.testing.expectEqual(Outcome.ok, try add(alloc, s, mod_name, mod_src, null));
+    }
+
+    const extra_src = try writeModSource(alloc, &tmp, "src-extra", "mod-extra", "1.0.0");
+    defer alloc.free(extra_src);
+    const over = try add(alloc, s, "mod-extra", extra_src, null);
+    try std.testing.expectEqual(Outcome{ .invalid = .over_limit }, over);
 }
