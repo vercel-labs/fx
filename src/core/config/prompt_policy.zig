@@ -1,4 +1,4 @@
-pub const ModelPromptOverlayFn = *const fn (model: []const u8) ?[]const u8;
+const ModelPromptOverlayFn = *const fn (model: []const u8) ?[]const u8;
 
 pub const Policy = struct {
     system_prompt: []const u8,

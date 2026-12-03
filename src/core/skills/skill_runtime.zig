@@ -1699,22 +1699,29 @@ pub const SkillMenu = struct {
     }
 
     pub fn moveSourceFilter(self: *SkillMenu, items: []const Skill, delta: i32) bool {
-        if (!self.advanceSourceFilter(delta)) return false;
+        if (!self.advanceSourceFilter(items, delta)) return false;
         self.clamp(items);
         return true;
     }
 
-    fn advanceSourceFilter(self: *SkillMenu, delta: i32) bool {
+    /// Moves to the next source with skills, skipping empty ones; `All`
+    /// always counts. Returns false when no other source has any.
+    fn advanceSourceFilter(self: *SkillMenu, items: []const Skill, delta: i32) bool {
         if (!self.active) return false;
-        const count = skill_menu_source_filters.len;
-        const current = skillMenuSourceFilterIndex(self.source_filter);
-        var next = @as(i32, @intCast(current)) + delta;
-        if (next < 0) next = @as(i32, @intCast(count)) - 1;
-        if (next >= @as(i32, @intCast(count))) next = 0;
-        self.source_filter = skill_menu_source_filters[@intCast(next)];
-        self.selected_index = 0;
-        self.window_start = 0;
-        return true;
+        const count: i32 = @intCast(skill_menu_source_filters.len);
+        const step: i32 = if (delta < 0) -1 else 1;
+        var next: i32 = @intCast(skillMenuSourceFilterIndex(self.source_filter));
+        var tries: i32 = 1;
+        while (tries < count) : (tries += 1) {
+            next = @mod(next + step, count);
+            const candidate = skill_menu_source_filters[@intCast(next)];
+            if (!skillMenuSourceFilterAvailable(items, candidate)) continue;
+            self.source_filter = candidate;
+            self.selected_index = 0;
+            self.window_start = 0;
+            return true;
+        }
+        return false;
     }
 
     pub fn clamp(self: *SkillMenu, items: []const Skill) void {
@@ -2350,6 +2357,24 @@ fn optionalStringEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left.?, right.?);
 }
 
+/// Whether the skills menu offers `filter`: `All` always, any other source
+/// only when it has at least one skill.
+fn skillMenuSourceFilterAvailable(items: []const Skill, filter: SkillMenuSourceFilter) bool {
+    if (filter == .all) return true;
+    for (items) |skill| {
+        if (skillMenuFilterForSource(skill.source) == filter) return true;
+    }
+    return false;
+}
+
+/// Whether Tab can move the skills menu to another source.
+pub fn skillMenuHasOtherSource(items: []const Skill, current: SkillMenuSourceFilter) bool {
+    for (skill_menu_source_filters) |filter| {
+        if (filter != current and skillMenuSourceFilterAvailable(items, filter)) return true;
+    }
+    return false;
+}
+
 fn skillMenuSourceFilterIndex(filter: SkillMenuSourceFilter) usize {
     for (skill_menu_source_filters, 0..) |candidate, index| {
         if (candidate == filter) return index;
@@ -2858,7 +2883,7 @@ pub const Runtime = struct {
     }
 
     pub fn moveMenuSourceFilter(self: *Runtime, delta: i32) bool {
-        if (!self.menu.advanceSourceFilter(delta)) return false;
+        if (!self.menu.advanceSourceFilter(self.items, delta)) return false;
         self.rebuildPreparedMenuIndex();
         self.menu.clampCount(self.menuItemCount());
         return true;
@@ -3737,6 +3762,17 @@ test "a menu description ends at a whole word and marks the cut, as the catalog'
     try std.testing.expect(std.mem.find(u8, catalog.text, cut.text) != null);
 }
 
+test "the catalog's cut ends a word at a line break as at a space" {
+    // The last whole word before the cut ends at a line break.
+    const before_break = catalogDescriptionCut("alpha beta\ngamma delta epsilon", 18);
+    try std.testing.expect(before_break.shortened);
+    try std.testing.expectEqual(@as(usize, 10), before_break.end);
+    // The cut falls right on a line break, so the word before it is whole.
+    const on_break = catalogDescriptionCut("alpha beta gamma\ndelta", 19);
+    try std.testing.expect(on_break.shortened);
+    try std.testing.expectEqual(@as(usize, 16), on_break.end);
+}
+
 /// Ends a description the catalog shortened, as `writeBoundedSkillName` ends
 /// a shortened name.
 const description_cut_marker = "...";
@@ -3758,12 +3794,13 @@ fn catalogDescriptionCut(text: []const u8, max_characters: usize) DescriptionCut
     if (whole == text.len) return .{ .end = whole, .shortened = false };
     const room = skillDescriptionPrefix(text, max_characters - description_cut_marker.len);
     var end = room;
-    if (text[room] != ' ') {
-        if (std.mem.findScalarLast(u8, text[0..room], ' ')) |space| {
+    // A line break in a block description ends a word as a space does.
+    if (!std.ascii.isWhitespace(text[room])) {
+        if (std.mem.findLastAny(u8, text[0..room], &std.ascii.whitespace)) |space| {
             if (space >= room / 2) end = space;
         }
     }
-    return .{ .end = std.mem.trimEnd(u8, text[0..end], " ,;:").len, .shortened = true };
+    return .{ .end = std.mem.trimEnd(u8, text[0..end], ",;:" ++ std.ascii.whitespace).len, .shortened = true };
 }
 
 fn skillDescriptionPrefix(text: []const u8, max_characters: usize) usize {
@@ -4363,6 +4400,38 @@ test "skill menu empty query and source filters preserve source grouping" {
     try std.testing.expectEqual(@as(usize, 1), skillMenuFilterQueryCount(&skills, .agents, "zig"));
 }
 
+test "skill menu source tabs skip empty sources and stay put when none other has skills" {
+    const skills = [_]Skill{
+        staticSkill("managed", "managed skill", .global_fx),
+        staticSkill("compat", "compatibility skill", .global_agents),
+    };
+    var menu: SkillMenu = .{};
+    menu.open(&skills);
+    var seen: [skill_menu_source_filters.len]SkillMenuSourceFilter = undefined;
+    for (&seen) |*filter| {
+        try std.testing.expect(menu.moveSourceFilter(&skills, 1));
+        filter.* = menu.source_filter;
+        try std.testing.expect(skillMenuSourceFilterAvailable(&skills, filter.*));
+    }
+    try std.testing.expectEqual(SkillMenuSourceFilter.fx, seen[0]);
+    try std.testing.expectEqual(SkillMenuSourceFilter.agents, seen[1]);
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, seen[2]);
+    try std.testing.expect(skillMenuHasOtherSource(&skills, .all));
+
+    const only_fx = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    menu.open(&only_fx);
+    try std.testing.expect(menu.moveSourceFilter(&only_fx, 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.fx, menu.source_filter);
+    try std.testing.expect(menu.moveSourceFilter(&only_fx, 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, menu.source_filter);
+
+    const none = [_]Skill{};
+    menu.open(&none);
+    try std.testing.expect(!menu.moveSourceFilter(&none, 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, menu.source_filter);
+    try std.testing.expect(!skillMenuHasOtherSource(&none, .all));
+}
+
 test "skill menu opens focuses moves and clamps loaded items" {
     const skills = [_]Skill{
         staticSkill("managed", "managed skill", .global_fx),
@@ -4393,9 +4462,10 @@ test "skill menu opens focuses moves and clamps loaded items" {
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
     try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill().?.name);
 
+    // Tab skips the sources with no skills, Claude and Codex here.
     try std.testing.expect(runtime.moveMenuSourceFilter(1));
-    try std.testing.expectEqual(SkillMenuSourceFilter.claude, runtime.menu.source_filter);
-    try std.testing.expect(runtime.selectedMenuSkill() == null);
+    try std.testing.expectEqual(SkillMenuSourceFilter.agents, runtime.menu.source_filter);
+    try std.testing.expectEqualStrings("compat", runtime.selectedMenuSkill().?.name);
     try std.testing.expect(runtime.moveMenuSourceFilter(-1));
     try std.testing.expectEqual(SkillMenuSourceFilter.workspace, runtime.menu.source_filter);
     try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill().?.name);
@@ -5167,6 +5237,21 @@ test "catalog descriptions end at a whole word and mark the cut" {
     const accented_cut = catalogDescriptionCut(accented, limit);
     try std.testing.expect(std.unicode.utf8ValidateSlice(accented[0..accented_cut.end]));
     try std.testing.expect(std.mem.endsWith(u8, accented[0..accented_cut.end], "café"));
+}
+
+test "catalog descriptions drop a line break and the punctuation before it at a cut" {
+    const limit = context_limits.catalog_skill_description_characters;
+    const room = limit - description_cut_marker.len;
+    // A block description keeps its line breaks. Each cut below lands right
+    // after the break, so the break and the punctuation before it go too.
+    const after_newline = text_utils.repeat("n", room - 1) ++ "\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 1, .shortened = true }, catalogDescriptionCut(after_newline, limit));
+    const after_comma = text_utils.repeat("c", room - 2) ++ ",\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_comma, limit));
+    const after_semicolon = text_utils.repeat("s", room - 2) ++ ";\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_semicolon, limit));
+    const after_colon = text_utils.repeat("o", room - 2) ++ ":\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_colon, limit));
 }
 
 test "skill catalog marks a description it shortened" {

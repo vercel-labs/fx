@@ -23,7 +23,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
-import { holdChildAnswer, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, holdChildAnswer } from "./saved-sessions";
 
 const TIMEOUT = 20_000;
 const ULTRA_MODEL = "openai/gpt-6-astra";
@@ -1014,7 +1014,7 @@ describe("ultrafast fake Gateway", () => {
           expect(body).toContain("ULTRA_CHILD_1");
         }
         expect(childBodies[2]).toContain("ULTRA_CHILD_2");
-        const log = parseEndedJsonlLines<any>(readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId!, "log.jsonl"), "utf8"));
+        const log = endedLogLines(root.home, sessionId!) as any[];
         const spawned = log.filter((line) => line.kind === "child_spawned");
         expect(spawned).toHaveLength(3);
         expect(new Set(spawned.map((line) => line.child)).size).toBe(1);
@@ -1193,7 +1193,10 @@ describe("ultrafast fake Gateway", () => {
           await session.waitForComposer(TIMEOUT);
           await waitForGatewayModelCatalog(gateway);
           await session.sendKeys("C-p");
-          const catalog = await session.waitForText("tab provider", TIMEOUT);
+          const catalog = await session.waitForPane(
+            (pane) => /^models\s/m.test(pane) && pane.includes(ULTRA_MODEL),
+            TIMEOUT,
+          );
           expect(catalog).toContain(ULTRA_MODEL);
           expect(catalog).toContain("Ultra");
           await session.sendKeys("Enter");
@@ -1632,8 +1635,8 @@ describe("ultrafast fake Gateway", () => {
   });
 });
 
-const UNLISTED_CODEX_MODEL = "gpt-9-unlisted";
-const UNLISTED_GROK_MODEL = "grok-9-unlisted";
+const UNLISTED_CODEX_MODEL = "test-unlisted-codex-model";
+const UNLISTED_GROK_MODEL = "test-unlisted-grok-model";
 const GOOGLE_FAST_MODEL = "gemini-4-hydrogen";
 const GOOGLE_TEST_API_KEY = "AIza-fake-gemini-key-for-fast-e2e";
 const NOT_LISTED_FAST_WAIT = "Fast mode availability for this model is still loading; try /fast again in a moment.";

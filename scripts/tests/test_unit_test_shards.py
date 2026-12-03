@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import pathlib
 import re
 import subprocess
@@ -7,6 +8,8 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr
+from unittest import mock
 
 from scripts import unit_test_shards as shards
 from scripts.tests.workflow_text import workflow_files
@@ -30,7 +33,7 @@ def unit_cache_keys(workflow: str) -> list[str]:
     """Every literal ci-unit-* Zig cache key in `workflow`, quoted or not, with
     or without a trailing comment; keys built from an expression are left out."""
     keys = []
-    for value in re.findall(r"(?m)^\s+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
+    for value in re.findall(r"(?m)^[ \t]+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
         value = re.sub(r"[ \t]+#.*$", "", value).strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
@@ -391,6 +394,15 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual([], unit_cache_keys("          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}\n"))
         self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
 
+    def test_reading_unit_cache_keys_is_linear_on_blank_lines(self) -> None:
+        # An indent that may cross lines retries every later blank line from
+        # each line start, which is quadratic: seconds at this size.
+        workflow = " \n" * 40_000 + "        with:\n          cache-key: ci-unit-ReleaseSafe\n"
+        start = time.perf_counter()
+        self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(workflow))
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+
     def test_a_yaml_workflow_is_checked_for_unit_cache_keys_too(self) -> None:
         # GitHub runs .yaml workflows as well, so the key check reads them.
         with tempfile.TemporaryDirectory() as folder:
@@ -499,6 +511,42 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertEqual(1, len(found), found)
             self.assertIn("core/mcp/mcp_json", found[0])
             self.assertIn("nothing: no file imports it", found[0])
+
+    def test_check_prints_its_problems_safely(self) -> None:
+        # A listed import comes from the repository, so its control bytes print
+        # as \xNN and cannot drive the terminal.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text({"missing\x1b]52;c;aGk=\x07": 1}), encoding="utf-8")
+            stderr = io.StringIO()
+            with mock.patch.object(shards, "SRC", src), mock.patch.object(shards, "outside_problems", return_value=[]), \
+                    redirect_stderr(stderr):
+                status = shards.run(["unit_test_shards", "check", "3"])
+        self.assertEqual(1, status)
+        self.assertNotIn("\x1b", stderr.getvalue())
+        self.assertNotIn("\x07", stderr.getvalue())
+        self.assertIn("imports src/missing\\x1b]52;c;aGk=\\x07.zig, which is gone", stderr.getvalue())
+
+    def test_a_list_line_that_is_not_utf8_is_checked_and_printed_safely(self) -> None:
+        # The list file keeps its bytes, so check names the line instead of crashing.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / shards.IMPORTS_FILE).write_bytes(shards.imports_text({"missing\udcff": 1}).encode("utf-8", "surrogateescape"))
+            stderr = io.StringIO()
+            with mock.patch.object(shards, "SRC", src), mock.patch.object(shards, "outside_problems", return_value=[]), \
+                    redirect_stderr(stderr):
+                status = shards.run(["unit_test_shards", "check", "3"])
+        self.assertEqual(1, status)
+        self.assertNotIn("\udcff", stderr.getvalue())
+        self.assertIn("imports src/missing\\xff.zig, which is gone", stderr.getvalue())
+
+    def test_a_usage_error_prints_its_arguments_safely(self) -> None:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            status = shards.main(["unit_test_shards", "check", "\x1b[2J\x07"])
+        self.assertEqual(2, status)
+        self.assertNotIn("\x1b", stderr.getvalue())
+        self.assertIn("error: the shard index and count must be whole numbers, not \\x1b[2J\\x07", stderr.getvalue())
 
     def test_main_outside_list_with_unreached_entries_fails(self) -> None:
         main_outside = {

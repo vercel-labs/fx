@@ -190,7 +190,7 @@ COLD_MEMOP_INTRINSICS = {
 P = C.c_void_p
 STRUCT, ARRAY, INTEGER, POINTER = 10, 11, 8, 12
 FLOATS = (1, 2, 3)
-INTERNAL_LINKAGE, PRIVATE_LINKAGE = 8, 9
+EXTERNAL_LINKAGE, INTERNAL_LINKAGE, PRIVATE_LINKAGE = 0, 8, 9
 FUNCTION_INDEX = 0xFFFFFFFF
 GET_ELEMENT_PTR = 29
 PTR_TO_INT, INT_TO_PTR = 39, 40
@@ -398,6 +398,8 @@ class Llvm:
         self.BuildSelect = f("LLVMBuildSelect", P, P, P, P, P, C.c_char_p)
         self.BuildZExt = f("LLVMBuildZExt", P, P, P, P, C.c_char_p)
         self.FunctionCallConv = f("LLVMGetFunctionCallConv", C.c_uint, P)
+        self.GetNamedIFunc = f("LLVMGetNamedGlobalIFunc", P, P, C.c_char_p, C.c_size_t)
+        self.DeleteFunction = f("LLVMDeleteFunction", None, P)
 
     def _fn(self, name, res, *args):
         fn = getattr(self.lib, name)
@@ -562,7 +564,14 @@ def sparse_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> 
                 user = llvm.GetUser(use)
                 if not llvm.IsACallInst(user):
                     raise _Skip("non-call use")
-                if not llvm.name(llvm.CalledValue(user)).startswith("llvm.memcpy.p0.p0."):
+                callee = llvm.CalledValue(user)
+                if (
+                    not llvm.IsAIntrinsic(user)
+                    or not callee
+                    or not llvm.IsAFunction(callee)
+                    or not llvm.name(callee).startswith("llvm.memcpy.p0.p0.")
+                    or llvm.NumArgOperands(user) != 4
+                ):
                     raise _Skip("non-copy call use")
                 if llvm.GetOperand(user, 1) != glob or llvm.GetOperand(user, 0) == glob:
                     raise _Skip("constant is not only the copy source")
@@ -822,6 +831,43 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
     return summary
 
 
+def _append_coalesced_bytes(
+    llvm: Llvm,
+    ctx,
+    byteorder: str,
+    raw: bytes,
+    base: int,
+    out: list,
+    max_leaves: int,
+    max_bytes: int,
+) -> None:
+    """Splits contiguous nonzero runs in `raw` into unaligned 8-, 4-, 2-, and
+    1-byte integer stores in `byteorder`."""
+    widths = (
+        (8, llvm.Int64Ty(ctx)),
+        (4, llvm.Int32Ty(ctx)),
+        (2, llvm.Int16Ty(ctx)),
+        (1, llvm.Int8Ty(ctx)),
+    )
+    n = len(raw)
+    i = 0
+    while i < n:
+        if raw[i] == 0:
+            i += 1
+            continue
+        end = i + 1
+        while end < n and raw[end] != 0:
+            end += 1
+        while i < end:
+            rem = end - i
+            w, width_ty = next((size, ty) for size, ty in widths if rem >= size)
+            word = int.from_bytes(raw[i:i + w], byteorder)
+            out.append((base + i, llvm.ConstInt(width_ty, word, 0), w, 1))
+            if len(out) > max_leaves or sum(leaf[2] for leaf in out) > max_bytes:
+                raise _Skip("too many nonzero bytes")
+            i += w
+
+
 def _nonzero_leaves(
     llvm: Llvm,
     td,
@@ -842,17 +888,9 @@ def _nonzero_leaves(
     kind = llvm.TypeKind(ty)
     if kind == STRUCT:
         for i in range(llvm.CountStructElems(ty)):
-            _nonzero_leaves(
-                llvm,
-                td,
-                llvm.AggElem(value, i),
-                base + llvm.OffsetOfElement(td, ty, i),
-                out,
-                max_leaves,
-                max_bytes,
-                ctx=ctx,
-                byteorder=byteorder,
-            )
+            elem = llvm.AggElem(value, i)
+            off = base + llvm.OffsetOfElement(td, ty, i)
+            _nonzero_leaves(llvm, td, elem, off, out, max_leaves, max_bytes, ctx=ctx, byteorder=byteorder)
         return
     if kind == ARRAY:
         element = llvm.ElementType(ty)
@@ -865,48 +903,14 @@ def _nonzero_leaves(
         ):
             length = C.c_size_t()
             raw = C.string_at(llvm.GetAsString(value, C.byref(length)), length.value)
-            n = len(raw)
-            i = 0
-            while i < n:
-                while i < n and raw[i] == 0:
-                    i += 1
-                if i >= n:
-                    break
-                end = i + 1
-                while end < n and raw[end] != 0:
-                    end += 1
-                while i < end:
-                    rem = end - i
-                    if rem >= 8:
-                        w, width_ty = 8, llvm.Int64Ty(ctx)
-                    elif rem >= 4:
-                        w, width_ty = 4, llvm.Int32Ty(ctx)
-                    elif rem >= 2:
-                        w, width_ty = 2, llvm.Int16Ty(ctx)
-                    else:
-                        w, width_ty = 1, llvm.Int8Ty(ctx)
-                    word = int.from_bytes(raw[i:i + w], byteorder)
-                    out.append((base + i, llvm.ConstInt(width_ty, word, 0), w, 1))
-                    if len(out) > max_leaves or sum(leaf[2] for leaf in out) > max_bytes:
-                        raise _Skip("too many nonzero bytes")
-                    i += w
+            _append_coalesced_bytes(llvm, ctx, byteorder, raw, base, out, max_leaves, max_bytes)
             return
         stride = llvm.ABISize(td, element)
         for i in range(llvm.ArrayLen(ty)):
             item = llvm.AggElem(value, i)
             if not item:
                 raise _Skip("unreadable array element")
-            _nonzero_leaves(
-                llvm,
-                td,
-                item,
-                base + i * stride,
-                out,
-                max_leaves,
-                max_bytes,
-                ctx=ctx,
-                byteorder=byteorder,
-            )
+            _nonzero_leaves(llvm, td, item, base + i * stride, out, max_leaves, max_bytes, ctx=ctx, byteorder=byteorder)
         return
     scalar = (
         (kind == INTEGER and llvm.IsAConstantInt(value))
@@ -2115,15 +2119,28 @@ def cold_memops(
         raw_name = libc_name.encode()
         existing = llvm.GetNamedFunction(mod, raw_name)
         if existing:
-            if llvm.GlobalValueType(existing) != fn_type or llvm.FunctionCallConv(existing) != 0:
+            if (
+                not llvm.IsDeclaration(existing)
+                or llvm.GetLinkage(existing) != EXTERNAL_LINKAGE
+                or llvm.FunctionCallConv(existing) != 0
+                or llvm.GlobalValueType(existing) != fn_type
+            ):
                 libc_targets[libc_name] = None
                 return None
             target_fn = existing
-        elif llvm.GetNamedAlias(mod, raw_name, len(raw_name)) or llvm.GetNamedGlobal(mod, raw_name):
+        elif (
+            llvm.GetNamedGlobal(mod, raw_name)
+            or llvm.GetNamedAlias(mod, raw_name, len(raw_name))
+            or llvm.GetNamedIFunc(mod, raw_name, len(raw_name))
+        ):
             libc_targets[libc_name] = None
             return None
         else:
             target_fn = llvm.AddFunction(mod, raw_name, fn_type)
+            if llvm.name(target_fn) != libc_name:
+                llvm.DeleteFunction(target_fn)
+                libc_targets[libc_name] = None
+                return None
         libc_targets[libc_name] = (target_fn, fn_type)
         return libc_targets[libc_name]
 

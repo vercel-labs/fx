@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const tool_dispatch = @import("tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,12 +64,11 @@ pub fn terminalActionFieldCorrectionJson(
 pub const terminal_ended_error_code = "TerminalEnded";
 
 pub fn isTerminalEndedFailure(
-    alloc: Allocator,
     output: []const u8,
 ) Allocator.Error!bool {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        alloc,
+        tool_dispatch.presentation_scratch_allocator,
         output,
         .{},
     ) catch |err| return switch (err) {
@@ -92,25 +92,21 @@ pub fn isTerminalEndedFailure(
 }
 
 test "terminal ended failures are recognized only by their exact code" {
-    const alloc = std.testing.allocator;
     try std.testing.expect(try isTerminalEndedFailure(
-        alloc,
         "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalEnded\"}}",
     ));
     try std.testing.expect(!try isTerminalEndedFailure(
-        alloc,
         "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalSessionLost\"}}",
     ));
-    try std.testing.expect(!try isTerminalEndedFailure(alloc, "TerminalEnded"));
+    try std.testing.expect(!try isTerminalEndedFailure("TerminalEnded"));
 }
 
 pub fn inspectTerminalActionFieldCorrection(
-    alloc: Allocator,
     output: []const u8,
 ) Allocator.Error!?TerminalActionFieldCorrectionView {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        alloc,
+        tool_dispatch.presentation_scratch_allocator,
         output,
         .{},
     ) catch |err| return switch (err) {

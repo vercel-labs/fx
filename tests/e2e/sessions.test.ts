@@ -45,7 +45,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -323,8 +323,9 @@ function fixtureGit(fixture: Fixture, args: string[], gitDir?: string): string {
 /// The `workspace_capture` items of a session's log, as their records (D98).
 /// Pass `killed` when fx was SIGKILLed, since its log may end torn.
 function workspaceCaptures(fixture: Fixture, id: string, killed = false): any[] {
-  const text = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8");
-  const lines = killed ? parseCompleteJsonlLines<any>(text) : parseEndedJsonlLines<any>(text);
+  const lines = killed
+    ? parseCompleteJsonlLines<any>(readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8"))
+    : (endedLogLines(fixture.home, id) as any[]);
   return lines
     .filter((line) => line.kind === "item" && line.type === "workspace_capture")
     .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
@@ -415,7 +416,7 @@ test("fx ask records the repository at each turn's start and end only with exper
     expect(records.map((record) => record.phase)).toEqual(["start", "end"]);
     // The prompt reached the log before the start capture, so a kill
     // during the capture keeps it.
-    const kinds = parseEndedJsonlLines<any>(readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8"))
+    const kinds = (endedLogLines(fixture.home, id) as any[])
       .filter((line) => line.kind === "item")
       .map((line) => line.type);
     expect(kinds.indexOf("user")).toBeGreaterThanOrEqual(0);
@@ -951,7 +952,7 @@ test("fx sessions repairs an entry that a lost index write left behind (D107)", 
     // The close wrote the log's own stamp, not a zero one, so the first
     // listing has nothing to repair and writes nothing, which is what a
     // read-only profile needs too (D107).
-    const closedEntry = afterFirstTurn.toString().split("\n").filter(Boolean).at(-1)!;
+    const closedEntry = endedJsonlLineTexts(afterFirstTurn.toString()).at(-1)!;
     expect(closedEntry).toContain('"op":"put"');
     expect(closedEntry).not.toContain('"log":0,');
     const firstListing = JSON.parse((await command(fixture, gateway, ["sessions", "--json"])).stdout);
@@ -970,9 +971,72 @@ test("fx sessions repairs an entry that a lost index write left behind (D107)", 
     expect(repairedRow.history_len).toBe(2);
     expect(repairedRow.updated_at_ms).toBeGreaterThan(firstRow.updated_at_ms);
     // And the repair is written, so the next listing need not read the log.
-    const listedLines = readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length;
+    const listedLines = endedJsonlLineTexts(readFileSync(indexPath, "utf8")).length;
     await command(fixture, gateway, ["sessions", "--json"]);
-    expect(readFileSync(indexPath, "utf8").split("\n").filter(Boolean).length).toBe(listedLines);
+    expect(endedJsonlLineTexts(readFileSync(indexPath, "utf8")).length).toBe(listedLines);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("a listing of v1 sessions writes the rows it verified, and the next listing reuses them (D107)", async () => {
+  const fixture = createFixture("fx-v1-catalog-cache-");
+  const gateway = startFakeGateway([]);
+  try {
+    const ids = copyV1Fixture(fixture.home, "plain", 2);
+    const cachePath = join(fixture.home, ".fx", "sessions", ".resume-catalog");
+    const listing = async () => JSON.parse((await command(fixture, gateway, ["sessions", "--all", "--json"])).stdout);
+
+    const first = await listing();
+    expect(first.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+    expect(existsSync(cachePath)).toBe(true);
+    const written = statSync(cachePath);
+
+    // The rows it wrote are the ones it verified, so the next listing answers
+    // from them and the file stays as it is.
+    const second = await listing();
+    expect(second.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+    expect(statSync(cachePath).mtimeMs).toBe(written.mtimeMs);
+
+    // A folder that changes is read again, and its row follows it.
+    const changed = ids[1]!;
+    const metadataPath = join(fixture.home, ".fx", "sessions", changed, "session.json");
+    const metadata = JSON.parse(readFileSync(metadataPath, "utf8"));
+    writeFileSync(metadataPath, JSON.stringify({ ...metadata, title: "CACHED_ROW_REFUSED" }));
+    const third = await listing();
+    const row = third.sessions.find((session: any) => session.id === changed);
+    expect(row.title).toBe("CACHED_ROW_REFUSED");
+    expect(statSync(cachePath).mtimeMs).not.toBe(written.mtimeMs);
+    // And the untouched session kept answering from its row.
+    expect(third.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("a session whose subagent role cannot be checked is listed and never cached (D107)", async () => {
+  const fixture = createFixture("fx-v1-cache-child-");
+  const gateway = startFakeGateway([]);
+  try {
+    const [id] = copyV1Fixture(fixture.home, "plain", 1);
+    const sessions = join(fixture.home, ".fx", "sessions");
+    const cachePath = join(sessions, ".resume-catalog");
+    // A control marker that cannot be read: whether this session is a child's
+    // cannot be told, so its row must not be written back.
+    mkdirSync(join(sessions, id!, "subagent"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(sessions, id!, "subagent", "control.json"), "{ not json");
+
+    const listing = async () => JSON.parse((await command(fixture, gateway, ["sessions", "--all", "--json"])).stdout);
+    const first = await listing();
+    expect(first.sessions.map((session: any) => session.id)).toContain(id);
+    expect(existsSync(cachePath)).toBe(false);
+
+    // Read again, not remembered: a second listing sees the same thing.
+    const second = await listing();
+    expect(second.sessions.map((session: any) => session.id)).toContain(id);
+    expect(existsSync(cachePath)).toBe(false);
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -1099,9 +1163,7 @@ test("a v2 session saved before model identity existed emits one <fx-context-upd
     // log matches a v2 session saved before fx named the model in turn context.
     const logPath = join(storeRoot(fixture.home), id, "log.jsonl");
     let stripped = false;
-    const rewritten = readFileSync(logPath, "utf8")
-      .split("\n")
-      .filter(Boolean)
+    const rewritten = endedJsonlLineTexts(readFileSync(logPath, "utf8"))
       .map((line) => {
         if (line.includes('"type":"runtime_context"') && line.includes(`\\nmodel: ${FAKE_GATEWAY_MODEL}\\n`)) {
           const crcIdx = line.lastIndexOf(',"crc":"');
@@ -1712,12 +1774,9 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
     expect(typeof kept).toBe("number");
     const path = join(storeRoot(fixture.home), id, "log.jsonl");
     const text = readFileSync(path, "utf8");
-    // fx exited on its own, and writes one record per line, so a record's index is its raw line's index.
-    // The text ends in a newline, so the raw lines are the records and one empty text after the last
-    // newline: a blank line inside the log would shift the indexes, and fails here.
+    // fx exited on its own and writes one record per line, so a record's index is its raw line's index: the strict reader refuses a blank line, so the indexes line up.
     const records = parseEndedJsonlLines<any>(text);
     const raw = text.split("\n");
-    expect(raw).toHaveLength(records.length + 1);
     const at = records.findIndex((record) => record.kind === "item" && record.type === "user" && record.turn === kept);
     expect(at).toBeGreaterThan(0);
     raw[at] = raw[at]!.replace("request.", "requast.");
@@ -4743,19 +4802,6 @@ function askIn(fixture: Fixture, gateway: any, cwd: string, args: string[]) {
 /// The tools a request offered the model, by name.
 const offeredTools = (body: string): string[] => (JSON.parse(body).tools ?? []).map((tool: { name: string }) => tool.name);
 
-/// Writes session `id`'s log again with `edit` applied to each line's text
-/// before its CRC, each line sealed with its CRC32C again.
-function rewriteLogLines(fixture: Fixture, id: string, edit: (head: string) => string) {
-  const path = join(storeRoot(fixture.home), id, "log.jsonl");
-  const marker = ',"crc":"';
-  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
-  const sealed = lines.map((text) => {
-    const head = edit(text.slice(0, text.lastIndexOf(marker)));
-    return `${head}${marker}${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
-  });
-  writeFileSync(path, sealed.join(""));
-}
-
 test("a session saved with one call id in several steps resumes as before, and a new reuse gets an fx id", async () => {
   const fixture = createFixture("fx-session-reused-call-id-");
   const write = (id: string, name: string) => fakeGatewayToolCall(id, "write_file", { path: name, content: name });
@@ -4769,7 +4815,7 @@ test("a session saved with one call id in several steps resumes as before, and a
     const id = JSON.parse(first.stdout).session_id;
     expect(gateway.requests).toHaveLength(4);
     // Saved the way fx did before each call got its own id: one id in all three steps.
-    rewriteLogLines(fixture, id, (head) => head.replaceAll('"call_b"', '"call_a"').replaceAll('"call_c"', '"call_a"'));
+    rewriteLogLines(fixture.home, id, (head) => head.replaceAll('"call_b"', '"call_a"').replaceAll('"call_c"', '"call_a"'));
     expect(savedText(fixture.home, id)).not.toMatch(/call_[bc]/);
 
     const second = await ask(fixture, gateway, ["--resume", id, "Write d."]);
@@ -4795,7 +4841,7 @@ test("a session saved with one call id in several steps resumes as before, and a
 function rewriteSpawnData(fixture: Fixture, id: string, edit: (data: Record<string, unknown>) => void) {
   const path = join(storeRoot(fixture.home), id, "log.jsonl");
   const marker = ',"crc":"';
-  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+  const lines = endedJsonlLineTexts(readFileSync(path, "utf8"));
   const sealed = lines.map((text) => {
     const line = JSON.parse(text.slice(0, text.lastIndexOf(marker)) + "}");
     expect(line.kind).not.toBe("snapshot");
@@ -5503,13 +5549,41 @@ async function waitForSavedText(dir: string, needle: string, timeoutMs = TIMEOUT
   while (Date.now() < deadline) {
     const files = existsSync(dir) ? (readdirSync(dir, { recursive: true }) as string[]) : [];
     for (const name of files) {
-      const path = join(dir, name);
-      if (statSync(path).isFile() && readFileSync(path, "utf8").includes(needle)) return;
+      if (savedFileHas(join(dir, name), needle)) return;
     }
     await Bun.sleep(50);
   }
   throw new Error(`no saved file ever contained ${needle}`);
 }
+
+/// Whether the file at `path` contains `needle`. fx writes a blob under a
+/// temporary name and then renames it, so a file listed a moment ago can be
+/// gone: it has nothing to read, and the next listing has its new name.
+function savedFileHas(path: string, needle: string): boolean {
+  try {
+    return statSync(path).isFile() && readFileSync(path, "utf8").includes(needle);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+test("waiting for saved text skips a file that is gone by the time it is read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-saved-text-gone-"));
+  try {
+    // A link to nothing is listed but cannot be read, as a blob's temporary
+    // file is once fx has renamed it. The text is saved only after the wait
+    // has listed it.
+    mkdirSync(join(dir, "blobs"));
+    symlinkSync(join(dir, "renamed-away"), join(dir, "blobs", ".pending.0000.tmp"));
+    const waited = waitForSavedText(dir, "fx-compactor-v1", 2_000);
+    await Bun.sleep(200);
+    writeFileSync(join(dir, "blobs", "saved"), "fx-compactor-v1");
+    await waited;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!tmuxAvailable())("fx session lists a compacted session's every turn and its summary", async () => {
   // Three turns, `/compact`, one more turn, then `fx session {id}`.
@@ -6052,6 +6126,85 @@ test("fx session <id>/<agent> reads a subagent by the name its parent gave it", 
   }
 }, TIMEOUT * 3);
 
+test("a subagent's spawn line whose mode, profile or user request is a list of bytes is one fx can't read, as a number there is", async () => {
+  // The line as fx wrote it, and a value this fx already can't read. Then
+  // the mode "yolo", the profile "main" and a user request as bytes, which
+  // fx never writes.
+  for (const edit of [null, { permission_mode: 5 }, { permission_mode: [121, 111, 108, 111] }, { profile: [109, 97, 105, 110] }, { root_user_messages: [[27, 91, 50, 74]] }]) {
+    const fixture = createFixture("fx-v2-spawn-bytes-");
+    let round: 1 | 2 = 1;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("Review round two.") ? "AGENT_REVIEW_TWO" : "AGENT_REVIEW_ONE");
+      if (isReportTurn(body)) return fakeGatewayFinalText(round === 1 ? "AGENT_REPORT_ONE" : "AGENT_REPORT_TWO");
+      const call = round === 1 ? "agent-one" : "agent-two";
+      if (body.includes(call)) return fakeGatewayFinalText(round === 1 ? "AGENT_SENT_ONE" : "AGENT_SENT_TWO");
+      return fakeGatewayToolCall(call, "subagent", { request: { action: "message", agent: "reviewer", message: round === 1 ? "Review round one." : "Review round two." } });
+    }, { classifierDecision: "clear" });
+    try {
+      const first = await ask(fixture, gateway, ["First agent review."]);
+      expect(first.code).toBe(0);
+      const id = JSON.parse(first.stdout).session_id;
+      if (edit) rebuildLog(fixture.home, id, (line) => line.kind === "child_spawned" ? { ...line, data: { ...line.data, ...edit } } : line);
+      round = 2;
+      const resumed = await ask(fixture, gateway, ["--resume", id, "Second agent review."]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(0);
+      // Only a line fx can read gives the reviewer its second round.
+      const sent = gateway.requests.filter((request: any) => request.body.includes("Review round two.")).length;
+      if (edit === null) expect(sent).toBeGreaterThan(0);
+      else expect(sent).toBe(0);
+      const shown = await command(fixture, gateway, ["session", `${id}/reviewer`, "--json"]);
+      expect(shown.code).toBe(0);
+      expect(JSON.parse(shown.stdout).history_len).toBe(edit === null ? 2 : 1);
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 10);
+
+test("a v1 session.json whose text is a list of its UTF-8 bytes is not converted, and stays as v1 saved it", async () => {
+  // The fixture as v1 wrote it, then its workspace, title and model each as
+  // the bytes of the same text, which no JSON writer saves.
+  for (const key of [null, "workspace_root", "title", "model"]) {
+    const fixture = createFixture("fx-v1-metadata-bytes-");
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("RESUMED_ANSWER"));
+    try {
+      const [id] = copyV1Fixture(fixture.home, "plain");
+      const path = join(fixture.home, ".fx", "sessions", id!, "session.json");
+      if (key) {
+        const metadata = JSON.parse(readFileSync(path, "utf8"));
+        metadata[key] = [...Buffer.from(metadata[key])];
+        writeFileSync(path, JSON.stringify(metadata));
+      }
+      const saved = readFileSync(path, "utf8");
+      const shown = await command(fixture, gateway, ["session", "--id", id!, "--json"]);
+      expect(shown.signal).toBeNull();
+      expect(shown.code).toBe(key === null ? 0 : 1);
+      if (key !== null) {
+        expect(JSON.parse(shown.stdout)).toMatchObject({
+          code: "InvalidSessionFormat",
+          error: `session ${id} can't be read: session.json InvalidSessionMetadata; run \`fx doctor\``,
+        });
+      }
+      const resumed = await ask(fixture, gateway, ["--resume", id!, "again"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(key === null ? 0 : 1);
+      if (key === null) {
+        expect(gateway.requests.length).toBeGreaterThan(0);
+      } else {
+        expect(JSON.parse(resumed.stdout).error).toBe("InvalidSessionFormat");
+        expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(path, "utf8")).toBe(saved);
+      }
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 6);
+
+
 test("fx sessions --live and fx session --tail refuse bad flags with exit 2", async () => {
   const fixture = createFixture("fx-v2-live-flags-");
   const gateway = startFakeGateway([fakeGatewayFinalText("FLAGS_ANSWER")]);
@@ -6391,6 +6544,79 @@ test("an older session moves off its side folder on its next open, and the model
   }
 }, TIMEOUT * 3);
 
+
+/// Adds a `set` line to the end of session `id`'s log, sealed as fx seals
+/// its own, for a value another writer saved.
+function appendSet(home: string, id: string, key: string, value: unknown) {
+  const count = logLines(home, id).filter((line: any) => line.kind !== "snapshot").length;
+  let seen = 0;
+  rebuildLog(home, id, (line) => {
+    seen += 1;
+    return seen < count ? line : [line, { v: line.v, seq: 0, ts: line.ts, kind: "set", key, value }];
+  });
+}
+
+test("a map digest saved as a list of bytes is not read as text, so the resume refuses the session", async () => {
+  const fixture = createFixture("fx-v2-map-bytes-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("MAP_MOVED"), fakeGatewayFinalText("MAP_RECORDS"), fakeGatewayFinalText("MAP_UNUSED")]);
+  try {
+    for (const key of ["moved_files", "compaction_records"]) {
+      const created = await ask(fixture, gateway, [`A ${key} question.`]);
+      expect(created.code).toBe(0);
+      const id = JSON.parse(created.stdout).session_id;
+      // A terminal's escape sequence as bytes, which are UTF-8.
+      appendSet(fixture.home, id, key, { map: [27, 91, 50, 74] });
+      const asked = gateway.requests.length;
+      const resumed = await ask(fixture, gateway, ["--resume", id, "Again."]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(1);
+      expect(JSON.parse(resumed.stdout).error).toContain("InvalidSessionFormat");
+      expect(resumed.stderr).not.toContain("panic");
+      expect(gateway.requests).toHaveLength(asked);
+    }
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
+test("fx doctor names a converted subagent's left-out file only when its v1 source saved it as text", async () => {
+  const kept = "fx converted it already, so anything an older fx added since stays only in this folder";
+  for (const [file, reason] of [
+    ["logs/commands/replay.bin", "fx converted it already without logs/commands/replay.bin, so this folder keeps it"],
+    // A terminal's escape sequence as bytes, which are UTF-8.
+    [[27, 91, 50, 74], kept],
+  ] as const) {
+    const fixture = createFixture("fx-v2-v1-source-bytes-");
+    const gateway = startFakeGateway([]);
+    try {
+      // A converted subagent whose v1 folder stays, and its v2 log.
+      const childId = "child-v1-source-0001";
+      const v1 = join(fixture.home, ".fx", "sessions", childId);
+      mkdirSync(v1, { recursive: true, mode: 0o700 });
+      writeFileSync(join(v1, "session.json"), JSON.stringify({ subagent_child: true }), { mode: 0o600 });
+      const v2 = sessionDir(fixture.home, childId);
+      mkdirSync(join(v2, "blobs"), { recursive: true, mode: 0o700 });
+      const ts = Date.now();
+      const lines = [
+        { v: 1, seq: 1, ts, kind: "session_created", id: childId, workspace: fixture.workspace, role: "child", host: "child", parent: "parent-v1-source-0001" },
+        { v: 1, seq: 2, ts: ts + 1, kind: "set", key: "v1_source", value: { fingerprint: "", left_out: [{ file, cause: "too_large", bytes: 999 }], left_out_total: 1 } },
+      ];
+      writeFileSync(join(v2, "log.jsonl"), lines.map((line) => `${JSON.stringify(line)}\n`).join(""), { mode: 0o600 });
+      // Seals each line as fx does.
+      rebuildLog(fixture.home, childId, (line) => line);
+      const doctor = await command(fixture, gateway, ["doctor", "--json"]);
+      expect(doctor.signal).toBeNull();
+      expect(doctor.code).toBe(0);
+      const check = JSON.parse(doctor.stdout).checks.find((entry: any) => typeof entry.detail === "string" && entry.detail.includes(childId));
+      expect(check.detail).toContain(reason);
+      expect(doctor.stdout).not.toContain("\\u001b");
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 2);
 
 test("doctor reports a damaged session and removes only old terminal and side folders with no session", async () => {
   const fixture = createFixture("fx-v2-doctor-");

@@ -15,7 +15,7 @@ import { inspectRuntime, requireAccepted, type Model, type RuntimeEvidence } fro
 
 const { TmuxSession, startDynamicFakeGateway, fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, FAKE_GATEWAY_MODEL, tmuxAvailable } =
   await targetHelpers();
-const { firstCompleteJsonlLine, parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
+const { endedJsonlLineTexts, firstCompleteJsonlLine, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 const TIMEOUT = 20_000;
 
 type Reply = (body: string) => Response | Promise<Response>;
@@ -68,8 +68,9 @@ function fixture(label: string) {
       if (!existsSync(sessionsRoot)) return [];
       return readdirSync(sessionsRoot).filter(id => !id.startsWith(".") && existsSync(join(sessionsRoot, id, "log.jsonl"))).sort();
     },
+    /// Session `id`'s records. Read only after `quit`: fx ended on its own, so a torn last line is a bug.
     log(id: string): any[] {
-      return parseCompleteJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
+      return parseEndedJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
     },
     firstLine(id: string): any {
       return firstCompleteJsonlLine(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
@@ -432,7 +433,8 @@ test.skipIf(!tmuxAvailable())("planted: a fork moved inside a turn is rejected",
 test.skipIf(!tmuxAvailable())("planted: a fork whose copied line differs from its source is rejected", async () => {
   const verdict = await plantedVerdict(["fork"], copy => {
     const path = join(copy.sessions, kept!.fork, "log.jsonl");
-    const lines = readFileSync(path, "utf8").trimEnd().split("\n");
+    // fx quit before this, so the kept fork's log is read strictly.
+    const lines: string[] = endedJsonlLineTexts(readFileSync(path, "utf8"));
     const at = lines.findIndex(line => line.includes("Fork prompt one."));
     assert(at > 0, "the kept fork copied the first prompt");
     lines[at] = resealed(lines[at]!, "Fork prompt one.", "Fork prompt ONE.");

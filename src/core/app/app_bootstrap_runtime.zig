@@ -689,20 +689,22 @@ pub fn Runtime(comptime App: type) type {
             if (app.requested_resume == null) {
                 const welcome_message = try deps.welcome_message(app.alloc);
                 defer app.alloc.free(welcome_message);
-                var welcome_preview_buf: [96]u8 = undefined;
-                const welcome_preview = debug_trace.terminalPreview(welcome_preview_buf[0..], welcome_message);
-                debug_trace.logf(
-                    "paint",
-                    "welcome_write bytes={d} reserved_rows={d} has_version={s} has_help={s} has_feedback={s} preview=\"{s}\"",
-                    .{
-                        welcome_message.len,
-                        ui_render.welcome_message_reserved_rows,
-                        if (std.mem.find(u8, welcome_message, " v") != null) "true" else "false",
-                        if (std.mem.find(u8, welcome_message, "Run /help") != null) "true" else "false",
-                        if (std.mem.find(u8, welcome_message, "Feedback?") != null) "true" else "false",
-                        welcome_preview,
-                    },
-                );
+                if (debug_trace.isScopeEnabled("paint")) {
+                    var welcome_preview_buf: [96]u8 = undefined;
+                    const welcome_preview = debug_trace.terminalPreview(welcome_preview_buf[0..], welcome_message);
+                    debug_trace.logf(
+                        "paint",
+                        "welcome_write bytes={d} reserved_rows={d} has_version={s} has_help={s} has_feedback={s} preview=\"{s}\"",
+                        .{
+                            welcome_message.len,
+                            ui_render.welcome_message_reserved_rows,
+                            if (std.mem.find(u8, welcome_message, " v") != null) "true" else "false",
+                            if (std.mem.find(u8, welcome_message, "Run /help") != null) "true" else "false",
+                            if (std.mem.find(u8, welcome_message, "Feedback?") != null) "true" else "false",
+                            welcome_preview,
+                        },
+                    );
+                }
                 try app.writeTranscriptClassified(welcome_message, true, .welcome);
                 // Fresh sessions only: on resume the transcript must stay
                 // empty until the deferred session load replays history.
@@ -729,6 +731,9 @@ pub fn Runtime(comptime App: type) type {
                     .body = recording_body,
                     .visibility = if (recording.active.show_inline_notice) .compact_and_full else .full_only,
                 }, true);
+            }
+            if (startup.theme_notice) |body| {
+                try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
             }
             {
                 var detail_writer: std.Io.Writer.Allocating = .init(app.alloc);

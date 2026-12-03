@@ -74,8 +74,7 @@ pub fn call(
     token: mcp_call.Token,
     operation: wire.Operation,
 ) (CallError || std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError)!Reply {
-    const address = try std.Io.net.UnixAddress.init(socket_path);
-    const stream = try connect(io, &address, capability_mod.roomWaitMs());
+    const stream = try connect(io, socket_path, capability_mod.roomWaitMs());
     defer stream.close(io);
     var write_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &write_buffer);
@@ -101,25 +100,47 @@ pub fn call(
 /// rather than making it wait, as on Linux.
 const full_queue_refuses = builtin.target.os.tag.isDarwin();
 
+/// The first pause before a refused connection is tried again, and the
+/// longest pause, which each pause doubles up to.
+const connect_pause_ms: u64 = 20;
+const max_connect_pause_ms: u64 = 500;
+
 /// Connects to the bridge. A bridge with its most connections open lets new
 /// clients wait in its listen queue. Where a full queue refuses a connection,
-/// the client connects again, with a growing pause, for up to `wait_ms`, then
-/// fails with `error.FxBusy`. A refused connection sent nothing, so this
-/// never sends a request twice.
-fn connect(io: std.Io, address: *const std.Io.net.UnixAddress, wait_ms: u32) (std.Io.net.UnixAddress.ConnectError || error{FxBusy})!std.Io.net.Stream {
+/// and the fx that made the socket still runs, the client connects again, with
+/// a growing pause, for up to `wait_ms`, then fails with `error.FxBusy`. A
+/// socket that a killed fx left behind is refused too, and fails at once. A
+/// refused connection sent nothing, so this never sends a request twice.
+fn connect(io: std.Io, socket_path: []const u8, wait_ms: u32) (std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError || error{FxBusy})!std.Io.net.Stream {
+    const address = try std.Io.net.UnixAddress.init(socket_path);
     if (comptime !full_queue_refuses) return address.connect(io);
     const started_ms = io_mod.awakeMilliTimestamp();
-    var pause_ms: u64 = 20;
+    var pause_ms = connect_pause_ms;
     while (true) {
         return address.connect(io) catch |err| {
             if (err != error.ConnectionRefused) return err;
-            if (io_mod.awakeMilliTimestamp() - started_ms >= wait_ms) return error.FxBusy;
+            if (!bridgeRuns(io, socket_path)) return err;
+            const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
+            if (waited_ms >= wait_ms) return error.FxBusy;
             // Nothing announces room in another process's listen queue, so it pauses.
-            io_mod.sleep(pause_ms * std.time.ns_per_ms);
-            pause_ms = @min(pause_ms * 2, 500);
+            io_mod.sleep(@min(pause_ms, @as(u64, @intCast(@as(i64, wait_ms) - waited_ms))) * std.time.ns_per_ms);
+            pause_ms = @min(pause_ms * 2, max_connect_pause_ms);
             continue;
         };
     }
+}
+
+/// Whether the fx that made the socket at `socket_path` still runs: its bridge
+/// holds the exclusive lock on the live file beside the socket until fx ends
+/// (`wire.live_file`). When that cannot be told, fx counts as running, so the
+/// client waits as for a full queue.
+fn bridgeRuns(io: std.Io, socket_path: []const u8) bool {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const live_path = wire.livePath(&buffer, socket_path) orelse return true;
+    const live = std.Io.Dir.cwd().openFile(io, live_path, .{}) catch |err| return err != error.FileNotFound;
+    defer live.close(io);
+    // A shared lock is free only when no fx holds the exclusive one. Closing the file lets it go.
+    return !(live.tryLock(io, .shared) catch return true);
 }
 
 /// Reads all of `file` as the arguments text. A read that fails or ends on a
@@ -793,17 +814,60 @@ test "a shape summary of a million nested arrays says so, parses nothing, and al
     try std.testing.expect(counting.requested_bytes < 64 * 1024);
 }
 
+/// A bridge's private directory for a test: its socket path and its live file path.
+const TestBridgeDir = struct {
+    dir: []u8,
+    socket: []u8,
+    live: []u8,
+
+    fn make(io: std.Io) !TestBridgeDir {
+        // A short path: a socket path has at most 104 bytes on macOS.
+        var suffix: [8]u8 = undefined;
+        io.random(&suffix);
+        const dir = try std.testing.allocator.print("/tmp/fxmc-{s}", .{std.fmt.bytesToHex(suffix, .lower)});
+        errdefer std.testing.allocator.free(dir);
+        try std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+        const socket = try std.testing.allocator.print("{s}/s", .{dir});
+        errdefer std.testing.allocator.free(socket);
+        const live = try std.testing.allocator.print("{s}/{s}", .{ dir, wire.live_file });
+        return .{ .dir = dir, .socket = socket, .live = live };
+    }
+
+    fn remove(self: TestBridgeDir, io: std.Io) void {
+        // Ignored: a directory left in /tmp does no harm.
+        std.Io.Dir.cwd().deleteTree(io, self.dir) catch {};
+        std.testing.allocator.free(self.live);
+        std.testing.allocator.free(self.socket);
+        std.testing.allocator.free(self.dir);
+    }
+};
+
+test "a socket that a killed fx left behind fails at once as unavailable, not busy after the wait" {
+    const io = std.testing.io;
+    const paths = try TestBridgeDir.make(io);
+    defer paths.remove(io);
+    // What a killed fx leaves: its socket file with no listener, and its live file with no lock on it.
+    {
+        const address = try std.Io.net.UnixAddress.init(paths.socket);
+        var listener = try address.listen(io, .{});
+        listener.deinit(io);
+    }
+    (try std.Io.Dir.cwd().createFile(io, paths.live, .{})).close(io);
+
+    const started_ms = io_mod.awakeMilliTimestamp();
+    try std.testing.expectError(error.ConnectionRefused, connect(io, paths.socket, 5_000));
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 1_000);
+}
+
 test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {
     if (comptime !full_queue_refuses) return error.SkipZigTest;
     const io = std.testing.io;
-    // A short path: a socket path has at most 104 bytes on macOS.
-    var suffix: [8]u8 = undefined;
-    io.random(&suffix);
-    const path = try std.testing.allocator.print("/tmp/fxmc-{s}.sock", .{std.fmt.bytesToHex(suffix, .lower)});
-    defer std.testing.allocator.free(path);
-    // Ignored: the listener may not have made the file, and one left in /tmp does no harm.
-    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
-    const address = try std.Io.net.UnixAddress.init(path);
+    const paths = try TestBridgeDir.make(io);
+    defer paths.remove(io);
+    // The fx that listens runs: it holds the lock on its live file.
+    const live = try std.Io.Dir.cwd().createFile(io, paths.live, .{ .lock = .exclusive });
+    defer live.close(io);
+    const address = try std.Io.net.UnixAddress.init(paths.socket);
     var listener = try address.listen(io, .{ .kernel_backlog = 1 });
     defer listener.deinit(io);
     // Fill the queue with connections the listener never accepts.
@@ -813,7 +877,7 @@ test "where a full listen queue refuses a connection, the client connects again 
     try std.testing.expectError(error.ConnectionRefused, address.connect(io));
 
     // Full for the whole wait: busy.
-    try std.testing.expectError(error.FxBusy, connect(io, &address, 100));
+    try std.testing.expectError(error.FxBusy, connect(io, paths.socket, 100));
 
     // Room comes while it waits: it connects.
     const Accepter = struct {
@@ -827,6 +891,6 @@ test "where a full listen queue refuses a connection, the client connects again 
     };
     const accepter = try std.Thread.spawn(.{}, Accepter.run, .{&listener});
     defer accepter.join();
-    const stream = try connect(io, &address, 5_000);
+    const stream = try connect(io, paths.socket, 5_000);
     stream.close(io);
 }

@@ -42,11 +42,13 @@ pub var diff_added_style: []const u8 = shared_theme.fx_dark.diff_added_style;
 pub var diff_removed_style: []const u8 = shared_theme.fx_dark.diff_removed_style;
 pub var diff_added_marker_style: []const u8 = "";
 pub var diff_removed_marker_style: []const u8 = "";
-pub var approval_button_active_style: []const u8 = shared_theme.fx_dark.approval_button_active_style;
 pub var approval_button_inactive_style: []const u8 = shared_theme.fx_dark.approval_button_inactive_style;
 pub var selected_completion_style: []const u8 = shared_theme.fx_dark.selected_completion_style;
 // Statusbar permissions "auto": a step brighter than the statusline gray.
 pub var permission_auto_style: []const u8 = shared_theme.fx_dark.permission_auto_style;
+pub var accent_style: []const u8 = shared_theme.fx_dark.accent_style;
+pub var diff_added_word_style: []const u8 = shared_theme.fx_dark.diff_added_word_style;
+pub var diff_removed_word_style: []const u8 = shared_theme.fx_dark.diff_removed_word_style;
 var active_terminal_background: ?TerminalRgb = null;
 
 var truecolor_enabled: bool = true;
@@ -55,11 +57,26 @@ pub fn setTruecolorSupport(enabled: bool) void {
     truecolor_enabled = enabled;
 }
 
-// A configured light|dark pin (FX_THEME or the settings "theme" key) locks the
-// variant. Custom themes keep the live monitor so terminal mode flips
-// re-resolve the theme pair without a restart.
+/// A light|dark pin locks the variant. Startup records the pin that FX_THEME
+/// or the settings "theme" key chose, and `/theme` replaces it, so the record
+/// decides, not FX_THEME. Custom themes keep the live monitor so terminal
+/// mode flips re-resolve the theme pair without a restart.
 pub fn themeInputLocked() bool {
-    return explicitThemeOverride() != null or shared_theme.variantPinned();
+    return shared_theme.variantPinned();
+}
+
+test "a theme picked after an FX_THEME pin lets terminal mode updates in" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("FX_THEME", "dark");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+
+    shared_theme.setSource(null, .dark);
+    try std.testing.expect(themeInputLocked());
+    shared_theme.setSource("geist", .none);
+    try std.testing.expect(!themeInputLocked());
 }
 
 pub fn truecolorIsEnabled() bool {
@@ -109,10 +126,12 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     failure_style = failureStyle(theme, shared_theme.sourceName() != null);
     diff_added_style = theme.diff_added_style;
     diff_removed_style = theme.diff_removed_style;
-    approval_button_active_style = theme.approval_button_active_style;
     approval_button_inactive_style = theme.approval_button_inactive_style;
     selected_completion_style = theme.selected_completion_style;
     permission_auto_style = theme.permission_auto_style;
+    accent_style = theme.accent_style;
+    diff_added_word_style = theme.diff_added_word_style;
+    diff_removed_word_style = theme.diff_removed_word_style;
 
     // Terminal-following defaults keep diff markers monochrome. An explicit
     // light/dark pin or named theme enables its green/red marker colors.
@@ -146,6 +165,30 @@ pub fn messageBackgroundEnabled() bool {
     return user_message_card.fillEnabled();
 }
 
+/// The terminal's own light or dark mode, last detected at startup or told
+/// by a terminal theme notification. Null when fx never detected it, as
+/// when it started with the theme pinned to light or dark. The applied
+/// theme's mode can differ from it, so `/theme` reads this, not `is_light`.
+var terminal_light: ?bool = null;
+
+pub fn noteTerminalMode(light: bool) void {
+    terminal_light = light;
+}
+
+/// Test-only: forgets the detected mode, as a process that never asked the
+/// terminal has none.
+pub fn resetTerminalModeForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("resetTerminalModeForTest is test-only");
+    terminal_light = null;
+}
+
+/// The terminal's mode for resolving a theme: the last one fx detected, or
+/// the applied theme's when fx never detected one, as when it started
+/// pinned.
+pub fn themeModeLight() bool {
+    return terminal_light orelse is_light;
+}
+
 pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
     if (light != is_light) return true;
     const background = terminal_bg orelse return false;
@@ -155,7 +198,6 @@ pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
 
 // Explicit theme overrides skip OSC 11, leaving `rgb` null for fallback shading.
 pub const explicitThemeOverride = theme_detection.explicitThemeOverride;
-pub const explicitThemeName = theme_detection.explicitThemeName;
 pub const detectTheme = theme_detection.detectTheme;
 pub const parseOsc11Response = theme_protocol.parseOsc11Response;
 pub const truecolorSupportedForValues = theme_protocol.truecolorSupportedForValues;
@@ -233,9 +275,11 @@ pub fn askHeaderMessage(alloc: std.mem.Allocator, header: AskHeader) ![]u8 {
     );
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
+    // The mark keeps the terminal's own foreground in every theme, as in
+    // `welcomeMessage`.
     try out.writer.print(
         "{s}𝒇x{s} {s}{s}{s}{s}",
-        .{ subtitle_style, reset_style, hint_style, build_label, reset_style, dim_style },
+        .{ bold_style, reset_style, hint_style, build_label, reset_style, dim_style },
     );
     if (header.model.len > 0) {
         try out.writer.print(" · {f}", .{text_utils.terminalSafe(header.model)});
@@ -260,9 +304,10 @@ pub fn welcomeMessage(alloc: std.mem.Allocator) ![]u8 {
         build_options.app_version,
         build_options.git_commit,
     );
+    // The mark keeps the terminal's own foreground in every theme.
     return alloc.print(
         "{s}𝒇x{s}{s} {s} · Run /help for commands" ++ reset_style ++ "\n\n",
-        .{ subtitle_style, reset_style, dim_style, build_label },
+        .{ bold_style, reset_style, dim_style, build_label },
     );
 }
 
@@ -889,12 +934,12 @@ pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
 test "diff markers are monochrome by default and colored for selected themes" {
     const saved_truecolor = truecolorIsEnabled();
     defer {
-        shared_theme.setSource(null, false);
+        shared_theme.setSource(null, .none);
         setTruecolorSupport(saved_truecolor);
         initTheme(false, null);
     }
 
-    shared_theme.setSource(null, false);
+    shared_theme.setSource(null, .none);
     setTruecolorSupport(true);
     initTheme(false, null);
     try std.testing.expectEqualStrings("", diff_added_marker_style);
@@ -905,7 +950,7 @@ test "diff markers are monochrome by default and colored for selected themes" {
 
     // Explicit builtin pins are configured themes even though they use the
     // same palette as the terminal-following default.
-    shared_theme.setSource(null, true);
+    shared_theme.setSource(null, .dark);
     initTheme(false, null);
     try std.testing.expectEqualStrings(shared_theme.fx_dark.diff_added_marker_truecolor, diff_added_marker_style);
     try std.testing.expectEqualStrings(shared_theme.fx_dark.diff_removed_marker_truecolor, diff_removed_marker_style);
@@ -916,7 +961,7 @@ test "diff markers are monochrome by default and colored for selected themes" {
 
     // A named theme remains explicitly selected when its file is missing and
     // startup falls back to the builtin variant.
-    shared_theme.setSource("missing-light", false);
+    shared_theme.setSource("missing-light", .none);
     initTheme(true, null);
     try std.testing.expectEqualStrings(shared_theme.fx_light.diff_added_marker_fallback, diff_added_marker_style);
     try std.testing.expectEqualStrings(shared_theme.fx_light.diff_removed_marker_fallback, diff_removed_marker_style);
@@ -1012,7 +1057,7 @@ test "welcomeMessage keeps only the app name bright" {
     );
     const expected = try std.testing.allocator.print(
         "{s}𝒇x{s}{s} {s} · Run /help for commands" ++ reset_style ++ "\n\n",
-        .{ subtitle_style, reset_style, dim_style, build_label },
+        .{ bold_style, reset_style, dim_style, build_label },
     );
     defer std.testing.allocator.free(expected);
 
@@ -1075,7 +1120,7 @@ test "askHeaderMessage shows white version and muted model settings" {
     defer alloc.free(fast);
     const expected_fast = try alloc.print(
         "{s}𝒇x{s} {s}{s}{s}{s} · anthropic/claude-sonnet-5.5 · high · fast · fx ask --help{s}\n\n",
-        .{ subtitle_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
+        .{ bold_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
     );
     defer alloc.free(expected_fast);
     try std.testing.expectEqualStrings(expected_fast, fast);
@@ -1106,7 +1151,7 @@ test "askHeaderMessage shows help hint without empty model separator" {
     defer alloc.free(message);
     const expected = try alloc.print(
         "{s}𝒇x{s} {s}{s}{s}{s} · fx ask --help{s}\n\n",
-        .{ subtitle_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
+        .{ bold_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
     );
     defer alloc.free(expected);
 

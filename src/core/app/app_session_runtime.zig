@@ -572,28 +572,6 @@ pub const PreferenceCommitResult = struct {
     }
 };
 
-/// A request saved this long ago, or dated this far in the future, asks
-/// before it is sent again (`tests/tla/recovery/Resume.tla` OldAsks).
-const resume_max_age_ms: i64 = 24 * std.time.ms_per_hour;
-const resume_clock_slack_ms: i64 = 5 * std.time.ms_per_min;
-
-fn resumeIsStale(now_ms: i64, saved_ms: u64) bool {
-    const saved = std.math.cast(i64, saved_ms) orelse return true;
-    return now_ms -| saved > resume_max_age_ms or saved -| now_ms > resume_clock_slack_ms;
-}
-
-test "a resumed request older than a day, or dated ahead, asks first" {
-    const now: i64 = 10 * std.time.ms_per_day;
-    const now_u: u64 = @intCast(now);
-    try std.testing.expect(!resumeIsStale(now, now_u));
-    try std.testing.expect(!resumeIsStale(now, now_u - 23 * std.time.ms_per_hour));
-    try std.testing.expect(resumeIsStale(now, now_u - 25 * std.time.ms_per_hour));
-    // A clock a little ahead is noise; a record from the future is not.
-    try std.testing.expect(!resumeIsStale(now, now_u + std.time.ms_per_min));
-    try std.testing.expect(resumeIsStale(now, now_u + 10 * std.time.ms_per_min));
-    try std.testing.expect(resumeIsStale(now, std.math.maxInt(u64)));
-}
-
 /// Whether a saved result's file change shows after a resume as it did live,
 /// with its counts and its diff: a change that `call`, the call fx ran, made
 /// with edit_file or write_file. A toolbox run of one saves its result under
@@ -1412,6 +1390,11 @@ pub fn Runtime(comptime App: type) type {
                 try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
                 beginLiveSessionCancellation(app, agent);
             }
+            // The switch goes ahead now: a `/model <name>` still waiting for
+            // the catalog was for the chat that closes, and the facts loop
+            // drops it with a notice. A deferred or cancelled handoff above
+            // keeps the chat, and the name with it.
+            if (comptime @hasDecl(App, "markHeldModelQueryStale")) app.markHeldModelQueryStale();
             carryUnpaintedSaveFailure(agent, unpainted_save_failure);
             errdefer noteSwitchSaveFailure(app, agent);
             retireLiveSessionCompaction(agent);
@@ -1667,7 +1650,6 @@ pub fn Runtime(comptime App: type) type {
 
             // A checkpoint is a turn the page reloaded during: it stopped, and
             // the resume sends its request again once the session is up.
-            const resend_saved_ms: u64 = std.math.cast(u64, loaded.state.updated_at_ms) orelse 0;
             const resend = loaded.state.recovery_checkpoint != null;
             if (resend) {
                 appendCheckpointInterruptedTurn(app, &loaded.state) catch |err| {
@@ -1701,9 +1683,9 @@ pub fn Runtime(comptime App: type) type {
             loaded = undefined;
             try app.commitStartupResumeReplayAnchor();
             if (resend) {
+                // A reload here reads as a close: this host keeps no session log to count crashes in.
                 agent.session_persistence.pending_request_resume = .{
                     .record = null,
-                    .stale = resumeIsStale(io_mod.milliTimestamp(), resend_saved_ms),
                     .continues = false,
                 };
             }
@@ -2219,11 +2201,13 @@ pub fn Runtime(comptime App: type) type {
             try agent.session_persistence.pending_input_restore.queue(v2.id(), reader);
         }
 
+        /// The resumed flow's first frame has not committed yet, or a frame
+        /// is still being repaired.
         fn resumeHandoffPending(app: *const App) bool {
             if (comptime !@hasField(App, "shell")) return false;
             const Shell = @TypeOf(app.shell);
-            if (comptime @hasDecl(Shell, "pendingResumeFlow")) {
-                if (app.shell.pendingResumeFlow().len > 0) return true;
+            if (comptime @hasField(Shell, "installed_flow_unwritten")) {
+                if (app.shell.installed_flow_unwritten) return true;
             }
             if (comptime @hasDecl(Shell, "transcriptCommitDiagnostic")) {
                 if (app.shell.transcriptCommitDiagnostic().state == .recovering) return true;
@@ -2588,10 +2572,9 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }) orelse return;
             const now_ms = io_mod.milliTimestamp();
-            const stale = resumeIsStale(now_ms, found.saved_ms);
-            agent.session_persistence.pending_request_resume = .{ .record = found.record, .stale = stale };
+            agent.session_persistence.pending_request_resume = .{ .record = found.record, .crashes = found.crashes };
             agent.session_persistence.pending_resume_yielded = found.yielded;
-            debug_trace.logf("recovery", "event=resume_pending record={} stale={} yielded={} saved_ms={d} now_ms={d}", .{ found.record != null, stale, found.yielded, found.saved_ms, now_ms });
+            debug_trace.logf("recovery", "event=resume_pending record={} yielded={} saved_ms={d} now_ms={d}", .{ found.record != null, found.yielded, found.saved_ms, now_ms });
         }
 
         /// Sends the noted request again: the turn a previous process stopped
@@ -2658,9 +2641,9 @@ pub fn Runtime(comptime App: type) type {
             );
             defer checkpoint.deinit(app.alloc);
             const v2 = agent.session_persistence.v2;
-            if (v2) |v2_session| v2_session.setContinuesYielded(&entry.execution);
+            if (v2) |v2_session| v2_session.setContinuesYielded(&entry.execution, resumed.crashes);
             app.queueContinuedTurn(agent, &checkpoint, resumed, stop) catch |err| {
-                if (v2) |v2_session| v2_session.setContinuesYielded(null);
+                if (v2) |v2_session| v2_session.setContinuesYielded(null, 0);
                 return err;
             };
             taken_owned_elsewhere = true;
@@ -6036,7 +6019,7 @@ pub fn Runtime(comptime App: type) type {
             // A shell run that returned its command running, captured or tty,
             // has no exit status and reads "Still running", as it did live.
             const outcome_decision = command_decision orelse terminal_action_decision orelse
-                try tool_presentation.runningCommandDecision(action_arena.allocator(), call, result.output);
+                try tool_presentation.runningCommandDecision(call, result.output);
             const formatted_action_base = if (deferred)
                 try app.describeToolActionDeniedWithAdvertised(
                     agent,
@@ -15965,7 +15948,7 @@ test "eb03: restore result is held while recovering and applied on first poll af
     const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
     try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
 
-    // Install a tall resume projection so `pendingResumeFlow()` is active until handoff completes.
+    // Install a resume projection: its flow owes every row until its first frame commits.
     var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &app.shell, 0, 1);
     errdefer projection.deinit();
     _ = try projection.appendRawClassified("resumed line\n", .unknown_raw);
@@ -15975,15 +15958,15 @@ test "eb03: restore result is held while recovering and applied on first poll af
     try app.agent().session_persistence.pending_input_restore.startQueued();
     restore_test_controls.awaitRunning(&app.agent().session_persistence.pending_input_restore);
 
-    // Poll while handoff is still pending: result must be held, composer empty, no restore notice.
+    // Poll before the first frame commits: result must be held, composer empty, no restore notice.
     const notices_before = app.notices.items.len;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
     try std.testing.expect(app.agent().session_persistence.pending_input_restore.isActive());
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before, app.notices.items.len);
 
-    // Clear the pending resume source to simulate handoff completion; next poll applies it at once.
-    _ = app.shell.releaseUnpaintedResumeSource(alloc);
+    // The first frame's commit ends the unwritten state; next poll applies it at once.
+    app.shell.installed_flow_unwritten = false;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
     try std.testing.expect(!app.agent().session_persistence.pending_input_restore.isActive());
     try std.testing.expectEqualStrings("held until handoff", app.input_runtime.edit_state.input.items);

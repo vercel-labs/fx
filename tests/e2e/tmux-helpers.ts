@@ -849,16 +849,106 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 // test run ends, even when a timed-out test's body is still waiting.
 const liveSessions = new Set<TmuxSession>();
 
+/// Builds the `tmux new-session` command, credential `-e` flags, and private
+/// launcher script for a pane. Non-credential env overrides and unsets live in
+/// `launchScript` instead of `tmuxCommand`, so large environments (such as a
+/// runner's full `process.env` passed through `fxChildEnv`) never exceed
+/// tmux's 16 KiB `MAX_IMSGSIZE` command limit. Credentials stay in
+/// `sessionEnvArgs` (`-e KEY=VALUE`) only and never appear in `launchScript`
+/// or `tmuxCommand`.
+export function buildTmuxLaunchCommand(opts: {
+  cmd: string;
+  cwd: string;
+  env: Record<string, string | undefined>;
+  stderrPath?: string;
+  exitStatusPath: string;
+  launchScriptPath: string;
+  startGate?: string;
+  inheritedEnv?: Record<string, string | undefined>;
+}): {
+  sessionEnvArgs: string[];
+  launchScript: string;
+  tmuxCommand: string;
+} {
+  const env = localCreditsEnv(opts.env);
+  const inherited = opts.inheritedEnv ?? process.env;
+  const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
+  const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined ? ["-u", shellQuote(key)] : []
+  );
+  const defaultUnsetArgs = DEFAULT_UNSET_ENV_KEYS.flatMap((key) =>
+    Object.prototype.hasOwnProperty.call(env, key) ? [] : ["-u", shellQuote(key)]
+  );
+  const assignmentArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined || authEnvKeys.has(key) ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const sessionEnvArgs = Object.entries(env).flatMap(([key, value]) =>
+    value === undefined || !authEnvKeys.has(key) ? [] : ["-e", `${key}=${value}`]
+  );
+  const mirroredEnv = MIRRORED_ENV_KEYS.flatMap((key) =>
+    Object.prototype.hasOwnProperty.call(env, key)
+      ? []
+      : [[key, inherited[key]] as const]
+  );
+  const mirroredUnsetArgs = mirroredEnv.flatMap(([key, value]) =>
+    value === undefined ? ["-u", shellQuote(key)] : []
+  );
+  const mirroredAssignmentArgs = mirroredEnv.flatMap(([key, value]) =>
+    value === undefined ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const defaultArgs = [
+    ["FX_DISABLE_KEYCHAIN", "1"],
+    ["FX_TEST_SKIP_ONBOARDING", "1"],
+    ["FX_SOUND", "0"],
+    // fx panics if it makes a network request on the input loop.
+    ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
+  ].flatMap(([key, value]) =>
+    Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
+  );
+  const envArgs = [
+    ...unsetArgs,
+    ...mirroredUnsetArgs,
+    ...defaultUnsetArgs,
+    ...defaultArgs,
+    ...mirroredAssignmentArgs,
+    ...assignmentArgs,
+  ];
+  const envStr = envArgs.length > 0 ? `/usr/bin/env ${envArgs.join(" ")}` : "";
+  const command = envStr ? `${envStr} ${opts.cmd}` : opts.cmd;
+  // Match buildObservedCommand's prior behavior: omit `exec` when stderrPath is
+  // unset so compound commands with `;` (e.g. `fx logout ...; echo ...; sleep 60`)
+  // still run their trailing statements.
+  const launchScript = opts.stderrPath ? `exec ${command}\n` : `${command}\n`;
+  const observedCmd = buildObservedCommand(
+    `/bin/sh ${shellQuote(opts.launchScriptPath)}`,
+    opts.stderrPath,
+    opts.exitStatusPath,
+    opts.cwd,
+  );
+  const tmuxCommand = opts.startGate
+    ? `tmux wait-for ${shellQuote(opts.startGate)} && exec ${observedCmd}`
+    : observedCmd;
+  return { sessionEnvArgs, launchScript, tmuxCommand };
+}
+
 export class TmuxSession {
   readonly name: string;
   private readonly socketName?: string;
   private readonly exitStatusPath: string;
+  private readonly launchScriptPath: string;
   private readonly stderrPath?: string;
   private killed = false;
 
-  private constructor(name: string, exitStatusPath: string, socketName?: string, stderrPath?: string) {
+  private constructor(
+    name: string,
+    exitStatusPath: string,
+    launchScriptPath: string,
+    socketName?: string,
+    stderrPath?: string,
+  ) {
     this.name = name;
     this.exitStatusPath = exitStatusPath;
+    this.launchScriptPath = launchScriptPath;
     this.socketName = socketName;
     this.stderrPath = stderrPath;
   }
@@ -907,7 +997,6 @@ export class TmuxSession {
       isolated = false,
       socketName,
     } = opts ?? {};
-    const env = localCreditsEnv(requestedEnv);
 
     if (
       minimumHistoryLines !== undefined &&
@@ -925,57 +1014,20 @@ export class TmuxSession {
       : undefined);
     const startGate = `${name}-start`;
     const exitStatusPath = join(tmpdir(), `${name}.exit-status`);
+    const launchScriptPath = join(tmpdir(), `${name}.launch.sh`);
     rmSync(exitStatusPath, { force: true });
+    rmSync(launchScriptPath, { force: true });
 
-    const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
-    const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined ? ["-u", shellQuote(key)] : []
-    );
-    const defaultUnsetArgs = DEFAULT_UNSET_ENV_KEYS.flatMap((key) =>
-      Object.prototype.hasOwnProperty.call(env, key) ? [] : ["-u", shellQuote(key)]
-    );
-    const assignmentArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined || authEnvKeys.has(key) ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const sessionEnvArgs = Object.entries(env).flatMap(([key, value]) =>
-      value === undefined || !authEnvKeys.has(key) ? [] : ["-e", `${key}=${value}`]
-    );
-    const mirroredEnv = MIRRORED_ENV_KEYS.flatMap((key) =>
-      Object.prototype.hasOwnProperty.call(env, key)
-        ? []
-        : [[key, process.env[key]] as const]
-    );
-    const mirroredUnsetArgs = mirroredEnv.flatMap(([key, value]) =>
-      value === undefined ? ["-u", shellQuote(key)] : []
-    );
-    const mirroredAssignmentArgs = mirroredEnv.flatMap(([key, value]) =>
-      value === undefined ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const defaultArgs = [
-      ["FX_DISABLE_KEYCHAIN", "1"],
-      ["FX_TEST_SKIP_ONBOARDING", "1"],
-      ["FX_SOUND", "0"],
-      // fx panics if it makes a network request on the input loop.
-      ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
-    ].flatMap(([key, value]) =>
-      Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
-    );
-    const envArgs = [
-      ...unsetArgs,
-      ...mirroredUnsetArgs,
-      ...defaultUnsetArgs,
-      ...defaultArgs,
-      ...mirroredAssignmentArgs,
-      ...assignmentArgs,
-    ];
-    const envStr = envArgs.length > 0 ? `/usr/bin/env ${envArgs.join(" ")}` : "";
-    const command = envStr ? `${envStr} ${cmd}` : cmd;
-    const observedCmd = buildObservedCommand(
-      command,
+    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined;
+    const { sessionEnvArgs, launchScript, tmuxCommand } = buildTmuxLaunchCommand({
+      cmd,
+      cwd,
+      env: requestedEnv,
       stderrPath,
       exitStatusPath,
-      cwd,
-    );
+      launchScriptPath,
+      startGate: gatedLaunch ? startGate : undefined,
+    });
     const processEnv = {
       ...process.env,
       FX_DISABLE_KEYCHAIN: "1",
@@ -983,10 +1035,6 @@ export class TmuxSession {
     };
     for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];
 
-    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined;
-    const tmuxCommand = gatedLaunch
-      ? `tmux wait-for ${shellQuote(startGate)} && exec ${observedCmd}`
-      : observedCmd;
     const tmuxPrefix = [...(resolvedSocketName ? ["-L", resolvedSocketName] : []), ...TMUX_NO_CONFIG];
     const setupSessionName = `${name}-setup`;
     const killSetupSession = () => {
@@ -1063,6 +1111,7 @@ export class TmuxSession {
         "-t",
         setupSessionName,
       ];
+    writeFileSync(launchScriptPath, launchScript, { mode: 0o600 });
     try {
       execFileSync(
         "tmux",
@@ -1112,9 +1161,16 @@ export class TmuxSession {
         }
       }
       rmSync(exitStatusPath, { force: true });
+      rmSync(launchScriptPath, { force: true });
       throw err;
     }
-    const session = new TmuxSession(name, exitStatusPath, resolvedSocketName, stderrPath);
+    const session = new TmuxSession(
+      name,
+      exitStatusPath,
+      launchScriptPath,
+      resolvedSocketName,
+      stderrPath,
+    );
     liveSessions.add(session);
     try {
       for (const key of CREDENTIAL_ENV_KEYS) {
@@ -1487,7 +1543,8 @@ export class TmuxSession {
         });
       } catch {}
       const child = parseSingleChildPid(children, parent);
-      if (!processCommandLine(child).includes(this.exitStatusPath)) return child;
+      const childCmd = processCommandLine(child);
+      if (!childCmd.includes(this.exitStatusPath) && !childCmd.includes(this.launchScriptPath)) return child;
       parent = child;
     }
     throw new Error(`no command process under tmux pane ${this.panePid()}`);
@@ -1771,6 +1828,7 @@ export class TmuxSession {
       }
     }
     rmSync(this.exitStatusPath, { force: true });
+    rmSync(this.launchScriptPath, { force: true });
   }
 
   /// Closes the session's pane, as a closed terminal window does: tmux hangs

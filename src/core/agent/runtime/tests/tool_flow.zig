@@ -788,11 +788,10 @@ test "a turn asked to yield stops at its next step boundary after the first requ
     // One request went out; the tool ran; the second request never did.
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
-    // The record the yield left resumes without counting a death.
+    // The record the yield left resumes and sends.
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = hooks.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
-    try std.testing.expectEqual(@as(u8, 0), probe.abrupt_deaths);
 }
 
 test "a turn held for a cancelled restart sends its request in the same turn" {
@@ -1071,9 +1070,11 @@ test "a steer that joins a held turn saves the send's record with the rebuilt ch
 
 // A restart asked while a request is on the wire holds the retry that follows
 // its failure. A steer that cancels that hold must not carry the retry's state
-// into the steered request: the steered request opens a first attempt of a new
-// step, so its checkpoint counts no provider attempt before it.
-test "a steer that cancels a held retry starts a new step with a first attempt" {
+// into the steered request: the steered request opens a first attempt, so its
+// checkpoint counts no provider attempt before it. The model had not replied,
+// so the steer joins the step and does not spend it: the turn's second and
+// last step still sends the steered request.
+test "a steer that cancels a held retry joins its step with a first attempt" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
     var yield_flag = std.atomic.Value(bool).init(false);
@@ -1095,6 +1096,7 @@ test "a steer that cancels a held retry starts a new step with a first attempt" 
     hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
     var config = fixture.config();
     config.yield_flag = &yield_flag;
+    config.agent_step_limit = 2;
     hooks.restart_hold_end = .cancelled;
     hooks.restart_yield_flag = &yield_flag;
 
@@ -1272,11 +1274,10 @@ test "a failed marker write still leaves the yielded turn resumable" {
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 0), hooks.turn_yielded_marks);
-    // The record the yield left resumes without counting a death.
+    // The record the yield left resumes and sends.
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = hooks.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
-    try std.testing.expectEqual(@as(u8, 0), probe.abrupt_deaths);
 }
 
 test "a turn on a provider other than the gateway goes on to its end when asked to yield" {
@@ -1372,11 +1373,10 @@ test "a turn whose closing save fails goes on and stops at the next boundary" {
     // The refused stop let the second request go out; the next boundary stopped the turn.
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
-    // The record the yield left resumes without counting a death.
+    // The record the yield left resumes and sends.
     var probe: recovery.State = .{};
     const plan = recovery.step(&probe, .{ .start = .{ .resume_from = hooks.recovery_record.? } }, 0);
     try std.testing.expect(plan.send != null);
-    try std.testing.expectEqual(@as(u8, 0), probe.abrupt_deaths);
 }
 
 test "a turn whose closing saves all fail runs to its end and is never marked" {
@@ -1491,6 +1491,25 @@ test "a resumed request that continues no yielded turn sends the resume note" {
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "session_resumed") != null);
+}
+
+test "a resumed request at the crash-loop guard sends nothing and ends the turn with the notice" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "final" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var job = fixture.job();
+    job.recovery_resume = .{ .crashes = recovery.crash_loop_after };
+
+    try std.testing.expectError(error.CrashLoop, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+    try std.testing.expectEqualStrings(recovery.crash_loop_notice, hooks.system_notices.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_event_count);
 }
 
 test "a turn that continues a yielded resume projects the stopped turn without its abort note" {

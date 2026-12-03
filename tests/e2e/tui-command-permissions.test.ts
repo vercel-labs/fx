@@ -2403,6 +2403,11 @@ describe("effect-aware command permissions", () => {
         ["trace_run_inner_key", "echo ok\nTOKEN='A API_KEY=B'LEAKA1", "LEAKA1"],
         ["trace_run_glued_key", "echo ok\nDATABASE_URL='bTOKEN=LEAKB1TOKEN='", "LEAKB1"],
         ["trace_run_url_no_at", "echo ok\nhttps://user:LEAKE2\nPASSWORD=p@host.example", "LEAKE2"],
+        ["trace_run_escaped_backslash", "echo ok\nAPI_KEY='a\\TOKEN=' LEAK_BSLASH_123456'", "LEAK_BSLASH_123456"],
+        ["trace_run_deep_url", `echo ok\nTOKEN='API_KEY=https://user:${"A".repeat(80)}',LEAK_INNER_URL_789@example.com`, "LEAK_INNER_URL_789"],
+        ["trace_run_outer_double", "echo ok\nAPI_KEY='x\"TOKEN=a\n' LEAK_OUTER_DQ_LIVE\"", "LEAK_OUTER_DQ_LIVE"],
+        ["trace_run_cover_double", "echo ok\nTOKEN='API_KEY=x,\"SECRET=a\n' LEAK_COVER_DQ_LIVE\"", "LEAK_COVER_DQ_LIVE"],
+        ["trace_run_double_next_line", "echo ok\nAPI_KEY='x\"TOKEN=a\n' LEAK_DQ_NEXT_LIVE\"\necho BENIGN_NEXT_LINE", "LEAK_DQ_NEXT_LIVE"],
       ];
       const rootPrompt = "Run the secret run fixture.";
       const gateway = startDynamicFakeGateway(async (body) => {
@@ -2449,7 +2454,19 @@ describe("effect-aware command permissions", () => {
         expect(call).toBeDefined();
         expect(String(call!.args)).toContain("echo ok");
         expect(String(call!.args)).not.toContain(leak);
+        // A "KEY=value" mask ends at its closing \", so the masked arguments
+        // stay JSON.
+        if (!id.includes("double")) continue;
+        let parses = true;
+        try {
+          JSON.parse(String(call!.args));
+        } catch {
+          parses = false;
+        }
+        expect({ id, parses }).toEqual({ id, parses: true });
       }
+      const nextLine = calls.find((record) => record.call_id === "trace_run_double_next_line");
+      expect(String(nextLine!.args)).toContain("echo BENIGN_NEXT_LINE");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await activeSession.sendText("/quit");
@@ -3451,8 +3468,9 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(
         (body) => body.includes("Start and wait.")
-          // The first words after a wait, then a reply that never ends.
-          ? heldSse(Bun.sleep(HOLD_MS), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED" }])
+          // The first words after a wait, then a reply that never ends. The
+          // line ends, so its last word shows.
+          ? heldSse(Bun.sleep(HOLD_MS), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED\n" }])
           : sse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 1 } } }]),
         { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
       );
@@ -3617,23 +3635,27 @@ describe("effect-aware command permissions", () => {
         .split("\n")
         .map((line) => JSON.parse(line) as Record<string, unknown>);
       expect(lines[0]).toMatchObject({ type: "fx_trace" });
+      // The signal hits an idle TUI blocked inside libc/libSystem, outside fx's
+      // own executable image, so pc_offset is omitted instead of reporting a
+      // bogus ASLR-dependent offset.
       expect(lines[1]).toMatchObject({
         type: "fatal_error",
         error: "signal",
         message: expect.stringMatching(/^Segmentation fault/),
-        pc_offset: expect.stringMatching(/^0x[0-9a-f]+$/),
       });
+      expect(lines[1].pc_offset).toBeUndefined();
 
       activeSession = await start();
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("/trace");
       const report = await waitForNewTraceReport(tmpDir);
-      expect(report.one("last_crash")).toMatchObject({
+      const lastCrash = report.one("last_crash");
+      expect(lastCrash).toMatchObject({
         status: "recorded",
         error: "signal",
         message: expect.stringMatching(/^Segmentation fault/),
-        pc_offset: lines[1].pc_offset,
       });
+      expect(lastCrash.pc_offset).toBeUndefined();
       await activeSession.sendText("/quit");
       expect(await activeSession.waitForSessionEnd()).toBe(true);
       await activeSession.kill();

@@ -5,49 +5,78 @@ const lex = @import("command_lex.zig");
 const whitespace = lex.whitespace;
 const is_whitespace = lex.is_whitespace;
 
-/// The bytes after which a new word starts, so a `#` there starts a comment:
-/// the shell's blanks and its operators.
-const word_start_delimiters = whitespace ++ ";&|()<>";
-
 /// The operators that end a top-level word and the command in it. A
 /// redirection, `<` or `>`, also ends a word, but it does not change which
 /// command runs, so `word_end` keeps it in the word: `CI=a>out rm` still names `rm`.
 const control_operators = ";&|()";
 
-/// Whether the word that `word_end` ended at `cursor` stops at a control
-/// operator, so a command follows that the analysis cannot skip to.
-fn endsAtControlOperator(command: []const u8, cursor: usize) bool {
-    return cursor < command.len and std.mem.findScalar(u8, control_operators, command[cursor]) != null;
-}
+/// What the bytes read so far leave of a redirection operator: none, or one
+/// that waits for its target word. Only bytes read on their own count; a
+/// quote, an escape, or a substitution starts the target.
+const Redirection = enum {
+    none,
+    /// A `<` that can still join `<`, `&`, or `>`, as in `<<EOF`, `<&0`, or `<>f`.
+    lt,
+    /// `<<`, which can still join `<` or `-`, as in `<<<word` or `<<-EOF`.
+    lt_lt,
+    /// A `>` that can still join `>`, `&`, or `|`, as in `>>f`, `>&2`, or `>|f`.
+    gt,
+    /// The `&` of `&>`.
+    amp,
+    /// `&>`, which can still join `>`, as in `&>>f`.
+    amp_gt,
+    /// A whole operator that joins no more bytes, such as `>>`, `>&`, or `<<<`.
+    operator,
+
+    /// Whether the `&` or `|` at `i` is part of a redirection, and so ends no
+    /// command: the second byte of `>&`, `<&`, or `>|`, or the first of `&>`.
+    /// An operator that already has its two bytes joins nothing, so the
+    /// second `&` of `>&&>out` ends the command.
+    fn joins(self: Redirection, input: []const u8, i: usize) bool {
+        return switch (input[i]) {
+            '|' => self == .gt,
+            '&' => self == .gt or self == .lt or (self == .none and lex.byteAfterContinuations(input, i + 1) == '>'),
+            else => false,
+        };
+    }
+
+    /// The state after the `&` or `|` at which `joins` is true.
+    fn afterJoin(self: Redirection) Redirection {
+        return if (self == .none) .amp else .operator;
+    }
+
+    /// The state after the byte `ch`, read on its own and joining no
+    /// redirection as `&` or `|`. Null when `ch` is a `<` or `>` that no
+    /// operator takes, as in `>&>`, `>>>`, or `><`, which the shell rejects.
+    fn after(self: Redirection, ch: u8) ?Redirection {
+        return switch (ch) {
+            '<' => switch (self) {
+                .none => .lt,
+                .lt => .lt_lt,
+                .lt_lt => .operator,
+                else => null,
+            },
+            '>' => switch (self) {
+                .none => .gt,
+                .amp => .amp_gt,
+                .lt, .gt, .amp_gt => .operator,
+                else => null,
+            },
+            // `<<-` strips leading tabs from its here-document, so the `-` is
+            // part of the operator and the word after it is the delimiter.
+            '-' => if (self == .lt_lt) .operator else .none,
+            // A blank ends the operator, as in `> >out`, which joins nothing,
+            // and the operator still waits for its target word after it.
+            ' ', '\t' => if (self == .none) .none else .operator,
+            else => .none,
+        };
+    }
+};
 
 /// Whether the backslash at `i` is followed by a newline: the shell removes
 /// both before it reads words, so they join two lines into one.
 fn joinsLines(input: []const u8, i: usize) bool {
     return i + 1 < input.len and input[i] == '\\' and input[i + 1] == '\n';
-}
-
-/// `text` without the blanks, newlines, and line continuations at its ends,
-/// which run no command. In a segment that `terminal_exit_segment` cut, a `\`
-/// and a newline at the end are a line continuation: after an escaped `\`,
-/// the newline would end the segment.
-fn trimCommandText(text: []const u8) []const u8 {
-    var start: usize = 0;
-    var end = text.len;
-    while (start < end) {
-        if (joinsLines(text[0..end], start)) {
-            start += 2;
-        } else if (is_whitespace(text[start])) {
-            start += 1;
-        } else break;
-    }
-    while (end > start) {
-        if (end - start >= 2 and joinsLines(text, end - 2)) {
-            end -= 2;
-        } else if (is_whitespace(text[end - 1])) {
-            end -= 1;
-        } else break;
-    }
-    return text[start..end];
 }
 
 pub const Token = struct {
@@ -141,18 +170,35 @@ pub fn base_command_token(command: []const u8) ?[]const u8 {
 
 /// Returns the command tail after peeling only safe analysis prefixes.
 pub fn analysis_command_tail(command: []const u8) []const u8 {
-    const original = command;
+    // What the tail is when the loop refuses a word: the command as written,
+    // or, past a line whose prefixes the loop peeled, the lines after it.
+    var original = command;
     var cursor = skip_whitespace(command, 0);
     var peeled = false;
 
-    // A skipped word that holds or ends at a control operator, as in
-    // `CI=a;rm -rf /tmp/x`, is followed by another command, so the whole
-    // command stays for the analysis, which splits it at its operators.
+    // A skipped word that ends at a control operator, as in
+    // `CI=a;rm -rf /tmp/x`, leaves the cursor on it, so the tail starts
+    // there, `;rm -rf /tmp/x`, and the analysis splits it at its operators.
     while (next_token(command, cursor)) |token| {
+        // A newline ends the command, so the next line starts a command of
+        // its own: the loop reads its prefixes from the start, and a word
+        // there that it refuses gives that line and the ones after it, not
+        // this line's redirections.
+        if (peeled) {
+            const at = skipArgumentBlanks(command, cursor);
+            if (at < command.len and command[at] == '\n') {
+                original = command[at + 1 ..];
+                cursor = at + 1;
+                peeled = false;
+                continue;
+            }
+        }
         if (is_env_assignment(token.text)) {
             if (!is_safe_env_assignment(token.text)) return original;
-            cursor = word_end(command, token.start) orelse return original;
-            if (endsAtControlOperator(command, cursor)) return original;
+            const end = word_end(command, token.start) orelse return original;
+            // `CI=1<<EOF` opens a here-document, whose body is no command.
+            if (holdsHereDocument(command[token.start..end])) return original;
+            cursor = end;
             peeled = true;
             continue;
         }
@@ -160,23 +206,20 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
         if (is_safe_env_command(token.text)) {
             const env_arg = next_token(command, token.end) orelse return original;
             if (!is_env_assignment(env_arg.text) or !is_safe_env_assignment(env_arg.text)) return original;
-            cursor = word_end(command, env_arg.start) orelse return original;
-            if (endsAtControlOperator(command, cursor)) return original;
+            const end = word_end(command, env_arg.start) orelse return original;
+            if (holdsHereDocument(command[env_arg.start..end])) return original;
+            cursor = end;
             peeled = true;
             continue;
         }
 
         if (is_safe_priority_prefix(token.text)) {
-            const after = skip_nice_args(command, token.end);
-            if (std.mem.findAny(u8, command[token.end..after], control_operators) != null) return original;
-            cursor = after;
+            cursor = skip_nice_args(command, token.end) orelse return original;
             peeled = true;
             continue;
         }
         if (is_safe_stdio_prefix(token.text)) {
-            const after = skip_stdbuf_args(command, token.end);
-            if (std.mem.findAny(u8, command[token.end..after], control_operators) != null) return original;
-            cursor = after;
+            cursor = skip_stdbuf_args(command, token.end) orelse return original;
             peeled = true;
             continue;
         }
@@ -202,7 +245,10 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
 /// Returns the deterministic final command segment for default sh list
 /// semantics. Quotes, substitutions, `#` comments, and line continuations are
 /// read as the shell reads them, as in `word_end`, so an operator inside one
-/// ends no segment. Returns null when a quote or substitution is never closed.
+/// ends no segment. The `&` or `|` of a redirection, as in `2>&1` or `>|out`,
+/// ends no segment either. Returns null when a quote or substitution is never
+/// closed, or when a redirection still waits for its target at an operator,
+/// as in `>; grep` or `>&| grep`, which the shell rejects.
 pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, command, whitespace);
     if (trimmed.len == 0) return null;
@@ -215,44 +261,61 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     var last_segment: ?[]const u8 = null;
     // Whether the next byte starts a word: only a `#` there starts a comment.
     var word_start = true;
+    var redirection: Redirection = .none;
     var i: usize = 0;
     while (i < command.len) {
         const ch = command[i];
-        if (ch == '#' and word_start) {
+        // After a redirection operator, as in `<<-#note`, a new word starts.
+        if (ch == '#' and (word_start or redirection != .none)) {
+            // A redirection's target cannot be a comment, as in `>#note`.
+            if (redirection != .none) return null;
             // The comment runs to the end of its line, and that newline ends the segment.
             comment_start = i;
             i = std.mem.findScalarPos(u8, command, i, '\n') orelse break;
             continue;
         }
         // A line continuation keeps the state.
-        if (!joinsLines(command, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
-        switch (ch) {
+        if (!joinsLines(command, i)) word_start = std.mem.findScalar(u8, lex.word_delimiters, ch) != null;
+        // The `&` or `|` of a redirection, as in `2>&1` or `>|out`, ends no command.
+        const joined = (ch == '&' or ch == '|') and redirection.joins(command, i);
+        if (!joined) switch (ch) {
             '&' => return null,
             '|' => {
                 // The shell joins `|`, a line continuation, and `|` into `||`.
-                var next = i + 1;
-                while (joinsLines(command, next)) next += 2;
-                if (next < command.len and command[next] == '|') return null;
+                if (lex.byteAfterContinuations(command, i + 1) == '|') return null;
+                if (redirection != .none) return null;
                 last_segment = null;
                 segment_start = i + 1;
             },
             ';', '\n' => {
-                const ended = trimCommandText(command[segment_start .. comment_start orelse i]);
+                if (redirection != .none) return null;
+                const ended = lex.trimCommand(command[segment_start .. comment_start orelse i]);
                 if (ended.len > 0) last_segment = ended;
                 comment_start = null;
                 segment_start = i + 1;
             },
+            '(', ')' => if (redirection != .none) return null,
             else => {},
-        }
+        };
         if (ch == '\\') {
             if (i + 1 >= command.len) return null;
+            if (!joinsLines(command, i)) redirection = .none;
             i += 2;
             continue;
         }
-        i = pieceEnd(command, i, .word, 0) orelse return null;
+        const end = pieceEnd(command, i, .word, 0) orelse return null;
+        redirection = if (end != i + 1)
+            .none
+        else if (joined)
+            redirection.afterJoin()
+        else
+            (redirection.after(ch) orelse return null);
+        i = end;
     }
+    // A redirection at the very end has no target, as in `grep foo >`.
+    if (redirection != .none) return null;
 
-    const segment = trimCommandText(command[segment_start .. comment_start orelse command.len]);
+    const segment = lex.trimCommand(command[segment_start .. comment_start orelse command.len]);
     return if (segment.len > 0) segment else last_segment;
 }
 
@@ -274,9 +337,15 @@ pub fn next_token(input: []const u8, start: usize) ?Token {
 /// backslash escapes, and `$(...)`, `${...}`, and backquoted substitutions
 /// as the shell does, or null when one is never closed or the input ends in
 /// a backslash. The word ends at a blank or at an unquoted control operator
-/// (`control_operators`). `next_token` splits only on whitespace, so for
-/// `CI='x ls' rm` or `X=$(date +%s) rm` it would stop inside the value, and
-/// for `CI=a;rm` it would run past the `;`.
+/// (`control_operators`), but not at the `&` or `|` of a redirection such as
+/// `>&2` or `>|out` (`Redirection`), and not at the blanks after a
+/// redirection that waits for its target: the target is part of the word, so
+/// the word of `CI=a> out rm` is `CI=a> out`. It is also null when a
+/// redirection still waits for its target at a control operator, a comment,
+/// or the end, as in `>;`, `>&;`, `<(`, `> #`, or `> `.
+/// `next_token` splits only on whitespace, so for `CI='x ls' rm` or
+/// `X=$(date +%s) rm` it would stop inside the value, and for `CI=a;rm` it
+/// would run past the `;`.
 pub fn word_end(input: []const u8, start: usize) ?usize {
     return shellTextEnd(input, start, .word, 0);
 }
@@ -297,6 +366,7 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
     // Inside `$(...)`, whether the next byte starts a word: only a `#` there
     // starts a comment, which runs to the end of its line and can hide a `)`.
     var word_start = true;
+    var redirection: Redirection = .none;
     var i = start;
     while (i < input.len) {
         const ch = input[i];
@@ -307,10 +377,26 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             }
             // A line continuation keeps the state. Only the shell's blanks and
             // operators end a word: `\r` is part of one, so `a\r#` starts no comment.
-            if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
+            if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, lex.word_delimiters, ch) != null;
         }
+        // Whether this `&` or `|` is part of a redirection, in a word.
+        var joined = false;
         switch (text) {
-            .word => if (is_whitespace(ch) or std.mem.findScalar(u8, control_operators, ch) != null) return i,
+            .word => {
+                // A redirection still waiting for its target: the shell
+                // rejects `>;`, `>&;`, and `>` before a newline, and bash reads
+                // `<(` as a process substitution, which this reader does not follow.
+                if (ch == '\n') return if (redirection == .none) i else null;
+                // A `#` there starts a comment, as in `>#note`, so the target is missing too.
+                if (ch == '#' and redirection != .none) return null;
+                // Blanks between a redirection and its target, as in
+                // `CI=a> out rm`, stay in the word, so `rm` is the program.
+                if (is_whitespace(ch) and redirection == .none) return i;
+                if (std.mem.findScalar(u8, control_operators, ch) != null) {
+                    joined = redirection.joins(input, i);
+                    if (!joined) return if (redirection == .none) i else null;
+                }
+            },
             .double_quote => if (ch == '"') return i + 1,
             .parameter => if (ch == '}') return i + 1,
             .backquote => if (ch == '`') return i + 1,
@@ -319,10 +405,17 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
                 parens -= 1;
             } else if (ch == '(') {
                 parens += 1;
+            } else if (processSubstitutionOpen(input, i)) |open| {
+                // A `<( )` or `>( )` runs a command, read as a `$( )` is,
+                // and the word goes on after it, so `<(echo 1)#2` is one word.
+                i = shellTextEnd(input, open + 1, .command, depth + 1) orelse return null;
+                word_start = false;
+                continue;
             },
         }
         if (ch == '\\') {
             if (i + 1 >= input.len) return null;
+            if (!joinsLines(input, i)) redirection = .none;
             i += 2;
             continue;
         }
@@ -331,9 +424,28 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             i += 1;
             continue;
         }
-        i = pieceEnd(input, i, text, depth) orelse return null;
+        const end = pieceEnd(input, i, text, depth) orelse return null;
+        // Only a word's own bytes form a redirection; inside quotes or a
+        // substitution they are text.
+        if (text == .word) redirection = if (end != i + 1)
+            .none
+        else if (joined)
+            redirection.afterJoin()
+        else
+            (redirection.after(ch) orelse return null);
+        i = end;
     }
-    return if (text == .word) i else null;
+    // A redirection at the very end has no target, as in `CI=a>`.
+    return if (text == .word and redirection == .none) i else null;
+}
+
+/// Where the `(` of the process substitution that starts at `i`, `<(` or
+/// `>(`, is, or null when none starts there. A line continuation may come
+/// between its bytes, as bash reads `<\<newline>(`.
+fn processSubstitutionOpen(input: []const u8, i: usize) ?usize {
+    if (input[i] != '<' and input[i] != '>') return null;
+    const open = lex.skipLineContinuations(input, i + 1);
+    return if (open < input.len and input[open] == '(') open else null;
 }
 
 /// Where the piece of shell text at `i` ends: a quote or a substitution
@@ -345,8 +457,7 @@ fn pieceEnd(input: []const u8, i: usize, text: ShellText, depth: usize) ?usize {
         return (std.mem.findScalarPos(u8, input, i + 1, '\'') orelse return null) + 1;
     } else if (ch == '$') {
         // Line continuations go before words are read, so `$\<newline>(` still opens `$(`.
-        var opener = i + 1;
-        while (joinsLines(input, opener)) opener += 2;
+        const opener = lex.skipLineContinuations(input, i + 1);
         const next: u8 = if (opener < input.len) input[opener] else 0;
         if (next == '\'' and text != .double_quote) return ansiCQuoteEnd(input, opener + 1);
         if (next == '(') return shellTextEnd(input, opener + 1, .command, depth + 1);
@@ -419,23 +530,227 @@ fn is_accepted_command_identifier(token: []const u8) bool {
     return saw_letter and !prev_hyphen;
 }
 
-fn skip_nice_args(command: []const u8, start: usize) usize {
-    const first = next_token(command, start) orelse return start;
-    if (std.mem.eql(u8, first.text, "-n")) {
-        const value = next_token(command, first.end) orelse return start;
-        return value.end;
+/// The next argument a program gets after `start`, past blanks, line
+/// continuations, and the redirections before it, and where its word starts
+/// and ends. A word such as `-o> out` is the argument `-o` and a redirection,
+/// and `> out` and `2>&1` are only redirections, so the program never gets
+/// them. The text is empty at the end, at a newline, at a comment, or at a
+/// control operator, where the command's arguments end. Null when a word is
+/// never closed, or when a word it reads holds a here-document, whose body on
+/// the lines after it is no command.
+fn nextArgument(command: []const u8, start: usize) ?struct { text: []const u8, start: usize, end: usize } {
+    var cursor = start;
+    while (true) {
+        const at = skipArgumentBlanks(command, cursor);
+        if (at >= command.len or command[at] == '\n' or command[at] == '#') return .{ .text = "", .start = at, .end = at };
+        const end = word_end(command, at) orelse return null;
+        if (end == at) return .{ .text = "", .start = at, .end = at };
+        const word = command[at..end];
+        if (holdsHereDocument(word)) return null;
+        const text = argumentPart(word);
+        if (text.len > 0) return .{ .text = text, .start = at, .end = end };
+        cursor = end;
     }
-    if (first.text.len > 1 and first.text[0] == '-' and is_ascii_digit(first.text[1])) return first.end;
-    return start;
 }
 
-fn skip_stdbuf_args(command: []const u8, start: usize) usize {
-    var cursor = start;
-    while (next_token(command, cursor)) |token| {
-        if (!std.mem.startsWith(u8, token.text, "-")) break;
-        cursor = token.end;
+/// Past the blanks and line continuations at `start`, but not past a newline,
+/// which ends a command.
+fn skipArgumentBlanks(command: []const u8, start: usize) usize {
+    var at = start;
+    while (at < command.len) {
+        if (command[at] == ' ' or command[at] == '\t') {
+            at += 1;
+            continue;
+        }
+        const next = lex.skipLineContinuations(command, at);
+        if (next == at) break;
+        at = next;
     }
-    return cursor;
+    return at;
+}
+
+/// The part of a shell word before its first redirection, which is all the
+/// program gets of it: `-o` of `-o> out`, and nothing of `> out`, `&> out`,
+/// or `2>&1`, whose digits name a file descriptor. A `<` or `>` after a `\`
+/// or in a quote or substitution, read as `word_end` reads them, is part of
+/// the argument, and a line continuation is no byte of it, as in
+/// `2\<newline>> out`.
+fn argumentPart(word: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < word.len) {
+        switch (word[i]) {
+            '\\' => {
+                i += 2;
+                continue;
+            },
+            '<', '>' => return if (isJoinedDigits(word[0..i])) "" else word[0..i],
+            '&' => if (lex.byteAfterContinuations(word, i + 1) == '>') return word[0..i],
+            else => {},
+        }
+        i = pieceEnd(word, i, .word, 0) orelse return word;
+    }
+    return word;
+}
+
+/// Whether an unquoted `<<` or `<<-` in `word` opens a here-document. A
+/// here-string, `<<<`, opens none. Quotes, `$'...'`, and substitutions are
+/// read as `word_end` reads them, so a `<<` after a quote that one holds, as
+/// in `"$(echo '"')"<<EOF`, is found where it is.
+fn holdsHereDocument(word: []const u8) bool {
+    var i: usize = 0;
+    while (i < word.len) {
+        switch (word[i]) {
+            '\\' => {
+                i += 2;
+                continue;
+            },
+            '<' => {
+                const second = lex.skipLineContinuations(word, i + 1);
+                if (second < word.len and word[second] == '<') {
+                    const third = lex.skipLineContinuations(word, second + 1);
+                    if (third >= word.len or word[third] != '<') return true;
+                    i = third + 1;
+                    continue;
+                }
+            },
+            else => {},
+        }
+        i = pieceEnd(word, i, .word, 0) orelse return false;
+    }
+    return false;
+}
+
+/// Whether `command` opens a here-document outside quotes, substitutions,
+/// and comments. Quotes and substitutions are read as `word_end` reads
+/// them, and a `#` that starts a word starts a comment that runs to its
+/// newline, so `grep foo # <<bar` opens none, and the `'` of `# don't`
+/// hides no `<<` on the next line.
+pub fn opensHereDocument(command: []const u8) bool {
+    var word_start = true;
+    var i: usize = 0;
+    while (i < command.len) {
+        const ch = command[i];
+        if (ch == '\\') {
+            // A line continuation joins the word around it.
+            if (!joinsLines(command, i)) word_start = false;
+            i += 2;
+            continue;
+        }
+        if (ch == '#' and word_start) {
+            i = std.mem.findScalarPos(u8, command, i, '\n') orelse return false;
+            continue;
+        }
+        if (ch == '<') {
+            const second = lex.skipLineContinuations(command, i + 1);
+            if (second < command.len and command[second] == '<') {
+                const third = lex.skipLineContinuations(command, second + 1);
+                if (third >= command.len or command[third] != '<') return true;
+                i = third + 1;
+                word_start = true;
+                continue;
+            }
+        }
+        // A `<( )` or `>( )` is read as a `$( )` is, and the word goes on
+        // after it, so the `#` of `<(echo 1)#2` starts no comment.
+        if (processSubstitutionOpen(command, i)) |open| {
+            i = shellTextEnd(command, open + 1, .command, 0) orelse return false;
+            word_start = false;
+            continue;
+        }
+        const end = pieceEnd(command, i, .word, 0) orelse return false;
+        word_start = end == i + 1 and std.mem.findScalar(u8, lex.word_delimiters, ch) != null;
+        i = end;
+    }
+    return false;
+}
+
+/// Whether `text`, with its line continuations taken out, is only digits.
+fn isJoinedDigits(text: []const u8) bool {
+    var bytes: JoinedBytes = .{ .text = text };
+    while (bytes.next()) |ch| {
+        if (!is_ascii_digit(ch)) return false;
+    }
+    return true;
+}
+
+/// The bytes of `text` with its line continuations taken out, as the shell
+/// reads a word.
+const JoinedBytes = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn next(self: *JoinedBytes) ?u8 {
+        self.at = lex.skipLineContinuations(self.text, self.at);
+        if (self.at >= self.text.len) return null;
+        self.at += 1;
+        return self.text[self.at - 1];
+    }
+};
+
+/// Whether `text`, with its line continuations taken out, is `want`.
+fn joinedEql(text: []const u8, want: []const u8) bool {
+    var bytes: JoinedBytes = .{ .text = text };
+    for (want) |byte| {
+        if ((bytes.next() orelse return false) != byte) return false;
+    }
+    return bytes.next() == null;
+}
+
+/// Where `nice`'s own arguments, `-n N` or `-N`, end after `start`. They are
+/// read as the arguments nice gets, so a quoted space stays in one, a word
+/// ends at a control operator or a newline, and a redirection is none: in
+/// `nice -n > out rm`, `rm` is the value of `-n`. When `-n` has no value
+/// before an operator, a newline, or a comment, nice fails there and the
+/// command after it runs, so the arguments end there. The redirections after
+/// the arguments go with them, as in `nice -n 5 > out; rm`, up to the
+/// program or to what ends the command. Null when a word is never closed or
+/// holds a here-document.
+fn skip_nice_args(command: []const u8, start: usize) ?usize {
+    var cursor = start;
+    const first = nextArgument(command, start) orelse return null;
+    if (joinedEql(first.text, "-n")) {
+        const value = nextArgument(command, first.end) orelse return null;
+        if (value.text.len == 0) return if (value.end >= command.len) start else value.end;
+        cursor = value.end;
+    } else {
+        var bytes: JoinedBytes = .{ .text = first.text };
+        if (bytes.next() == '-') {
+            if (bytes.next()) |second| {
+                if (is_ascii_digit(second)) cursor = first.end;
+            }
+        }
+    }
+    // The program starts after the redirections that follow nice's own
+    // arguments, or the command ends at an operator, a newline, or a comment.
+    const program = nextArgument(command, cursor) orelse return null;
+    return if (program.text.len == 0 and program.start >= command.len) cursor else program.start;
+}
+
+/// Where `stdbuf`'s own arguments, the ones that start with `-`, end after
+/// `start`. `-i`, `-o`, and `-e` without a mode of their own take the next
+/// argument as it, so in `stdbuf -o> out rm`, `rm` is the mode. The
+/// redirections after the last option go with it, up to the program or to
+/// the operator, newline, or comment that ends the command. Null when a word
+/// is never closed or holds a here-document.
+fn skip_stdbuf_args(command: []const u8, start: usize) ?usize {
+    var cursor = start;
+    while (true) {
+        const option = nextArgument(command, cursor) orelse return null;
+        if (option.text.len == 0) return if (option.start >= command.len) cursor else option.start;
+        // The program starts here, after any redirections before it.
+        var bytes: JoinedBytes = .{ .text = option.text };
+        if (bytes.next() != '-') return option.start;
+        cursor = option.end;
+        if (stdbufOptionTakesMode(option.text)) cursor = (nextArgument(command, cursor) orelse return null).end;
+    }
+}
+
+/// Whether a `stdbuf` option names no mode itself, so the next argument is it.
+fn stdbufOptionTakesMode(option: []const u8) bool {
+    for ([_][]const u8{ "-i", "-o", "-e", "--input", "--output", "--error" }) |name| {
+        if (joinedEql(option, name)) return true;
+    }
+    return false;
 }
 
 fn is_timeout_duration(token: []const u8) bool {
@@ -640,6 +955,22 @@ test "terminal segment refuses a command that ends in a backslash" {
     try std.testing.expect(terminal_exit_segment("grep foo bar\\") == null);
 }
 
+test "terminal segment keeps an escaped blank at its end in its last word" {
+    // sh runs `printf 'x '`: the `\` quotes the blank, so the segment keeps
+    // both and never ends in a `\` that escapes nothing.
+    for ([_][2][]const u8{
+        .{ "printf x\\ ", "printf x\\ " },
+        .{ "printf x\\ ; ", "printf x\\ " },
+        .{ "printf x\\\t", "printf x\\\t" },
+        .{ "printf x\\   ", "printf x\\ " },
+        .{ "ls; printf x\\\\\\ ", "printf x\\\\\\ " },
+        // An escaped `\` quotes no blank, so the blank after it goes.
+        .{ "printf x\\\\ ", "printf x\\\\" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case[1], terminal_exit_segment(case[0]).?);
+    }
+}
+
 test "terminal segment reads a line of only a line continuation as blank" {
     // The shell removes each `\` and newline pair before it reads the
     // command, so the pair runs no command and is not part of one.
@@ -667,6 +998,59 @@ test "terminal segment reads a short circuit split by a line continuation" {
     try std.testing.expect(terminal_exit_segment("false |\\\n\\\n| grep foo") == null);
     // One pipe split across lines still names the command after it.
     try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("false |\\\n grep foo").?);
+}
+
+test "terminal segment reads the & or | of a redirection as part of the command" {
+    // `>|` writes a file even with noclobber set, and `2>&1`, `&>`, and `<&`
+    // copy or open file descriptors: none of them starts another command.
+    for ([_][]const u8{
+        "ls >| grep",
+        "ls >\\\n| grep",
+        "grep foo bar 2>&1",
+        "grep foo bar &>out",
+        "diff a b <&0",
+    }) |command| {
+        try std.testing.expectEqualStrings(command, terminal_exit_segment(command).?);
+    }
+    // An escaped `>` is a literal byte, so the `|` after it is a pipe.
+    try std.testing.expectEqualStrings("grep", terminal_exit_segment("ls \\>| grep").?);
+    // A pipe after a redirection still starts the next command.
+    try std.testing.expectEqualStrings("wc -l", terminal_exit_segment("grep foo 2>&1 | wc -l").?);
+    try std.testing.expect(terminal_exit_segment("grep foo 2>&1 && echo done") == null);
+}
+
+test "a # right after a process substitution in a $( ) is part of the word" {
+    // bash and zsh read `<(echo 1)#2` and `>(cat >/dev/null)#2` as one word,
+    // also inside `$( )`, so the `)` after it closes the `$( )`, and the last
+    // segment is `ls -la`.
+    for ([_][]const u8{
+        "echo $(printf %s <(echo 1)#2 | wc -c)\nls -la",
+        "echo $(printf %s >(cat >/dev/null)#2 | wc -c)\nls -la",
+        "echo $(cat <(echo 'a)')#2)\nls -la",
+        "echo $(cat <(echo $(echo 1)#2)#3)\nls -la",
+        "echo $(printf %s <(echo 1)\\\n#2 | wc -c)\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("ls -la", terminal_exit_segment(command) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // An assignment's value is one word, so the command after it is the program.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=$(cat <(echo 1)#2) rm -rf /tmp/x"));
+    // A blank before the `#`, or a subshell's `)`, still starts a comment,
+    // which hides the `)` of the `$( )`.
+    try std.testing.expect(terminal_exit_segment("echo $(cat <(echo 1) #2)\nls -la") == null);
+    try std.testing.expect(terminal_exit_segment("echo $( (echo 1)#2)\nls -la") == null);
+}
+
+test "a here-document after a process substitution opens, and a # right after one starts no comment" {
+    try std.testing.expect(opensHereDocument("cat <(echo 1)#2 <<EOF\nx\nEOF"));
+    try std.testing.expect(opensHereDocument("cat >(cat)#2 <<EOF\nx\nEOF"));
+    try std.testing.expect(opensHereDocument("diff <(sort a) <(sort b) <<EOF\nx\nEOF"));
+    // After a blank the `#` starts a comment, so its `<<` opens nothing.
+    try std.testing.expect(!opensHereDocument("cat <(echo 1) #2 <<EOF"));
+    // A quote inside one is its own, so it hides no `<<` after it.
+    try std.testing.expect(opensHereDocument("cat <(echo \"'\")#2 <<EOF\nx\nEOF"));
 }
 
 test "a backslash before a newline joins the start of a substitution" {
@@ -766,18 +1150,18 @@ test "a carriage return stays inside a top-level shell word" {
 
 test "a skipped word ends at an unquoted control operator" {
     // The shell ends a word at `;`, `&`, `|`, `(`, and `)`, so the command
-    // after the operator runs. The analysis keeps the whole command, and the
-    // risk note splits it at its operators.
-    for ([_][]const u8{
-        "CI=a;rm -rf /tmp/x",
-        "CI=a\r;rm -rf /tmp/x",
-        "CI=a\r&&rm -rf /tmp/x",
-        "CI=a\r|rm -rf /tmp/x",
-        "env CI=a\r;rm -rf /tmp/x",
-        "nice -n 5\r;rm -rf /tmp/x",
-        "stdbuf -oL\r;rm -rf /tmp/x",
-    }) |command| {
-        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    // after the operator runs. The tail starts at the operator, and the risk
+    // note splits it there.
+    for ([_][2][]const u8{
+        .{ "CI=a;rm -rf /tmp/x", ";rm -rf /tmp/x" },
+        .{ "CI=a\r;rm -rf /tmp/x", ";rm -rf /tmp/x" },
+        .{ "CI=a\r&&rm -rf /tmp/x", "&&rm -rf /tmp/x" },
+        .{ "CI=a\r|rm -rf /tmp/x", "|rm -rf /tmp/x" },
+        .{ "env CI=a\r;rm -rf /tmp/x", ";rm -rf /tmp/x" },
+        .{ "nice -n 5\r;rm -rf /tmp/x", ";rm -rf /tmp/x" },
+        .{ "stdbuf -oL\r;rm -rf /tmp/x", ";rm -rf /tmp/x" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case[1], analysis_command_tail(case[0]));
     }
     try std.testing.expectEqual(@as(?usize, 4), word_end("CI=a;rm", 0));
     // Quoted or escaped, an operator stays in the word.
@@ -785,6 +1169,335 @@ test "a skipped word ends at an unquoted control operator" {
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=a\\;b rm -rf /tmp/x"));
     // A redirection does not change which command runs, so it stays in the word.
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=a>out rm -rf /tmp/x"));
+}
+
+test "the & or | of a redirection stays in a skipped word" {
+    // `>&2`, `<&0`, `>&-`, `>|out`, and `&>out` redirect a file descriptor
+    // and end no command, so `rm` still runs after the prefix.
+    for ([_][]const u8{
+        "CI=a>&2 rm -rf /tmp/x",
+        "CI=a<&0 rm -rf /tmp/x",
+        "CI=a>&- rm -rf /tmp/x",
+        "CI=a>|out rm -rf /tmp/x",
+        "CI=a&>out rm -rf /tmp/x",
+        "CI=a&>>out rm -rf /tmp/x",
+        "env CI=a>&2 rm -rf /tmp/x",
+        "nice -5>&2 rm -rf /tmp/x",
+        "stdbuf -oL>&2 rm -rf /tmp/x",
+        "stdbuf -oL>|out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail(command));
+    }
+    try std.testing.expectEqualStrings("grep", base_command_token("CI=a>&2 grep foo").?);
+    try std.testing.expectEqualStrings("grep", base_command_token("CI=a>|out grep foo").?);
+    // An escaped `>` is a plain byte, so the `&` after it ends the command.
+    try std.testing.expectEqualStrings("&rm -rf /tmp/x", analysis_command_tail("CI=a\\>&rm -rf /tmp/x"));
+}
+
+test "a control operator next to a redirection still ends a skipped word" {
+    // Only `&` and `|` join `<` or `>` into one operator, so a `;`, `(`, or
+    // `)` there ends the word as it does anywhere else.
+    for ([_][]const u8{ "CI=a;>out grep foo", "CI=a(>out rm -rf /tmp/x", "CI=a)>out rm -rf /tmp/x" }) |command| {
+        try std.testing.expectEqual(@as(?usize, 4), word_end(command, 0));
+    }
+    // A `<` or `>` just before the operator has no target, so the word has
+    // no end that names the next command.
+    for ([_][]const u8{
+        "CI=a>; rm -rf /tmp/x",
+        "CI=a<; rm -rf /tmp/x",
+        "CI=a>\\\n; rm -rf /tmp/x",
+        "CI=a>( grep foo",
+        "CI=a<(echo x); rm -rf /tmp/x",
+        "CI=a>) grep foo",
+    }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    }
+    // An escaped `>` is a plain byte, so the word ends at the `;`.
+    try std.testing.expectEqual(@as(?usize, 6), word_end("CI=a\\>;rm", 0));
+}
+
+test "a two-byte redirection with no target has no clean word end" {
+    // `>&`, `<&`, `>|`, `&>`, and `>>` need a target word too, and an operator
+    // with its two bytes joins no third, so `>&&>out` is `>&` and then `&`.
+    for ([_][]const u8{
+        "CI=a>&; rm -rf /tmp/x",
+        "CI=a<&; rm -rf /tmp/x",
+        "CI=a>|; rm -rf /tmp/x",
+        "CI=a>&& rm -rf /tmp/x",
+        "CI=a>|| rm -rf /tmp/x",
+        "CI=a>&| rm -rf /tmp/x",
+        "CI=a<&| rm -rf /tmp/x",
+        "CI=a>|& rm -rf /tmp/x",
+        "CI=a>&\\\n; rm -rf /tmp/x",
+        "CI=a>\\\n&; rm -rf /tmp/x",
+        "CI=a>&&>out rm -rf /tmp/x",
+        "CI=a&>; rm -rf /tmp/x",
+        "CI=a>>; rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    }
+    // With its target, the word ends at the operator after it.
+    try std.testing.expectEqual(@as(?usize, 7), word_end("CI=a>&2;rm", 0));
+    try std.testing.expectEqual(@as(?usize, 9), word_end("CI=a&>out;rm", 0));
+}
+
+test "terminal segment gives up at a redirection that waits for its target" {
+    // The shell rejects each of these, so the command after the operator never runs.
+    for ([_][]const u8{
+        "diff a b >; grep foo",
+        "diff a b >&; grep foo",
+        "diff a b <&; grep foo",
+        "diff a b >|; grep foo",
+        "diff a b >&| grep foo",
+        "diff a b >\n grep foo",
+    }) |command| {
+        try std.testing.expect(terminal_exit_segment(command) == null);
+    }
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("diff a b >&2; grep foo").?);
+}
+
+test "terminal segment reads a pipe at the end of a line" {
+    // A pipe joins no redirection, so the command on the next line is its last part.
+    for ([_][]const u8{ "diff a b |\ngrep foo", "diff a b |\n  grep foo", "diff a b |\\\n\ngrep foo" }) |command| {
+        try std.testing.expectEqualStrings("grep foo", terminal_exit_segment(command).?);
+    }
+}
+
+test "a redirection that waits for its target at a newline has no clean word end" {
+    for ([_][]const u8{ "CI=a>&\nrm -rf /tmp/x", "CI=a>\nrm -rf /tmp/x", "CI=a>\n grep foo" }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    }
+}
+
+test "terminal segment gives up at a redirection with no target before the end, a comment, or a parenthesis" {
+    for ([_][]const u8{
+        "grep foo >",
+        "grep foo >&",
+        "diff a b ># comment\ngrep foo",
+        "diff a b >&# comment\ngrep foo",
+        "diff a b >); grep foo",
+        "diff a b >&); grep foo",
+        "diff a b <&); grep foo",
+        "diff a b >&(; grep foo",
+    }) |command| {
+        try std.testing.expect(terminal_exit_segment(command) == null);
+    }
+}
+
+test "a redirection operator joins only the bytes the shell joins" {
+    // `>&>`, `>>>`, `><`, `<&>`, and `>|>` are no operator, so the shell rejects them.
+    for ([_][]const u8{
+        "CI=a>&>out rm -rf /tmp/x",
+        "CI=a>>>out rm -rf /tmp/x",
+        "CI=a><out rm -rf /tmp/x",
+        "CI=a<&>out rm -rf /tmp/x",
+        "CI=a>|>out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+    }
+    try std.testing.expect(terminal_exit_segment("diff a b >&>out; grep foo") == null);
+    // `<<`, `<<<`, `<>`, `>>`, and `&>>` are operators, and their targets end them.
+    for ([_][]const u8{ "CI=a<<EOF rm", "CI=a<<<w rm", "CI=a<>f rm", "CI=a>>f rm", "CI=a&>>f rm" }) |command| {
+        try std.testing.expectEqual(std.mem.findScalar(u8, command, ' '), word_end(command, 0));
+    }
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("cat <<<word; grep foo").?);
+    try std.testing.expectEqualStrings("grep foo <>f", terminal_exit_segment("grep foo <>f").?);
+}
+
+test "a skipped word with a redirection that a comment or the end leaves without a target has no clean word end" {
+    // sh, dash, bash, and zsh reject each of these and run nothing.
+    for ([_][]const u8{
+        "CI=a>#note\nrm -rf /tmp/x",
+        "CI=a>&#note\nrm -rf /tmp/x",
+        "CI=a>#note rm -rf /tmp/x",
+        "CI=a>\\\n#note\nrm -rf /tmp/x",
+        "CI=a>",
+        "CI=a>&",
+        "CI=a<<",
+    }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    }
+    // An escaped or quoted `#` is the target, and a `#` inside a word is a plain byte.
+    for ([_][]const u8{ "CI=a>\\#note rm", "CI=a>\"#note\" rm", "CI=a#b>out rm" }) |command| {
+        try std.testing.expectEqual(std.mem.findScalar(u8, command, ' '), word_end(command, 0));
+    }
+}
+
+test "<<- is one redirection operator that waits for its here-document word" {
+    // The `-` of `<<-` is part of the operator, so the shell rejects each of these.
+    for ([_][]const u8{ "CI=a<<-; rm -rf /tmp/x", "CI=a<<-\nrm -rf /tmp/x", "CI=a<<->out rm -rf /tmp/x", "CI=a<<-" }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+    }
+    for ([_][]const u8{
+        "diff a b <<-; grep foo",
+        "grep foo <<-",
+        "diff a b <<-# note\ngrep foo",
+        "diff a b <<-); grep foo",
+    }) |command| {
+        try std.testing.expect(terminal_exit_segment(command) == null);
+    }
+    // `<<-EOF` reads `EOF` as its word, and `<-` and `<<<-` read the word `-`.
+    for ([_][]const u8{ "CI=a<<-EOF rm", "CI=a<-x rm", "CI=a<<<- rm" }) |command| {
+        try std.testing.expectEqual(std.mem.findScalar(u8, command, ' '), word_end(command, 0));
+    }
+}
+
+test "nice and stdbuf read the arguments they get, and a redirection is none of them" {
+    // sh, bash, and zsh pass `rm` as the value of `-n` or as the mode of `-o`,
+    // so nice and stdbuf fail and run nothing.
+    for ([_][2][]const u8{
+        .{ "nice -n > out rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n < /dev/null rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n 2> out rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n 5> out rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n 2>& 1 rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n &> out rm -rf /tmp/x", "-rf /tmp/x" },
+        .{ "nice -n> out rm -rf /tmp/x", "-rf /tmp/x" },
+        // `-rf` is one more option of stdbuf's.
+        .{ "stdbuf -o> out rm -rf /tmp/x", "/tmp/x" },
+        .{ "stdbuf -o > out rm -rf /tmp/x", "/tmp/x" },
+    }) |case| {
+        std.testing.expectEqualStrings(case[1], analysis_command_tail(case[0])) catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+    // Here the program comes after the wrapper's own arguments, and runs.
+    for ([_][]const u8{
+        "nice -n > out 5 rm -rf /tmp/x",
+        "nice -5> out rm -rf /tmp/x",
+        "nice -n 5 rm -rf /tmp/x",
+        "nice -n '5' rm -rf /tmp/x",
+        "stdbuf -o L rm -rf /tmp/x",
+        "stdbuf -oL > out rm -rf /tmp/x",
+        "stdbuf -o > out L rm -rf /tmp/x",
+        "stdbuf --output=L -e 0 rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail(command)) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // A `>` in quotes or after a `\` is an argument, here the value of `-n`.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n '>' rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n \\> rm -rf /tmp/x"));
+}
+
+test "the tail reads the prefixes of the next line from its start" {
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=1\nnice rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n > out\nstdbuf -oL rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n > out\nnice -n > out2\nrm -rf /tmp/x"));
+    // A word the tail refuses on the next line keeps that line and the ones
+    // after it, not the redirection of the line before.
+    try std.testing.expectEqualStrings("MY_SECRET=1 rm -rf /tmp/x", analysis_command_tail("CI=1\nMY_SECRET=1 rm -rf /tmp/x"));
+    // An assignment that opens a here-document is not peeled.
+    const heredoc = "CI=1<<EOF\nrm -rf /tmp/x\nEOF";
+    try std.testing.expectEqualStrings(heredoc, analysis_command_tail(heredoc));
+}
+
+test "a here-document opens outside comments, quotes, and substitutions" {
+    try std.testing.expect(opensHereDocument("cat <<EOF\nhi\nEOF"));
+    try std.testing.expect(opensHereDocument("# don't\ncat <<grep\nhello\ngrep"));
+    try std.testing.expect(opensHereDocument("a#b <<EOF\nx\nEOF"));
+    try std.testing.expect(!opensHereDocument("grep foo # <<bar"));
+    try std.testing.expect(!opensHereDocument("echo '<<x' \"<<y\" $(( 1 << 2 ))"));
+    try std.testing.expect(!opensHereDocument("cat <<< word"));
+}
+
+test "the tail starts on the next line when a wrapper's arguments end at a newline" {
+    // The next line's words are no prefix of the line before, so a word there
+    // that the tail would refuse, as `MY_SECRET=1`, leaves the redirection of
+    // the line before out of the tail.
+    try std.testing.expectEqualStrings("MY_SECRET=1 rm -rf /tmp/x", analysis_command_tail("nice -n > out\nMY_SECRET=1 rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("env -u FOO; rm -rf /tmp/x", analysis_command_tail("stdbuf -o > out\nenv -u FOO; rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n 5 > out\nrm -rf /tmp/x"));
+    // The redirections after nice's own arguments are no part of the tail.
+    try std.testing.expectEqualStrings("; rm -rf /tmp/x", analysis_command_tail("nice -n 5 > out; rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice > out rm -rf /tmp/x"));
+}
+
+test "nice's and stdbuf's arguments end where the command does" {
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n > out\nrm -rf /tmp/x"));
+    // The tail starts at the comment or the operator, which the analysis reads.
+    try std.testing.expectEqualStrings("# -o\nrm -rf /tmp/x", analysis_command_tail("stdbuf -o # -o\nrm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("# c\nrm -rf /tmp/x", analysis_command_tail("nice -n # c\nrm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("; rm -rf /tmp/x", analysis_command_tail("nice -n > out; rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("; rm -rf /tmp/x", analysis_command_tail("stdbuf -oL > out; rm -rf /tmp/x"));
+    // A here-document keeps the whole command, whose analysis reads no body.
+    const heredoc = "stdbuf -oL << EOF\nrm -rf /tmp/x\nEOF";
+    try std.testing.expectEqualStrings(heredoc, analysis_command_tail(heredoc));
+    // Line continuations are no bytes of an argument.
+    try std.testing.expectEqualStrings("-rf /tmp/x", analysis_command_tail("nice -n 2\\\n> out rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -\\\nn 5 rm -rf /tmp/x"));
+}
+
+test "a redirection still waits for its target after blanks" {
+    // sh, bash, and zsh reject each of these and run nothing.
+    for ([_][]const u8{
+        "CI=a> ",
+        "CI=a>& ",
+        "CI=a<<- ",
+        "CI=a>\t",
+        "CI=a> #note\nrm -rf /tmp/x",
+        "CI=a>& #note\nrm -rf /tmp/x",
+        "CI=a<<- #note\nrm -rf /tmp/x",
+        "CI=a<<- ; rm -rf /tmp/x",
+        "CI=a<<- \nrm -rf /tmp/x",
+        "CI=a> ; rm -rf /tmp/x",
+        "CI=a> \nrm -rf /tmp/x",
+        "CI=a> >out rm -rf /tmp/x",
+        "CI=a> | rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+    }
+    for ([_][]const u8{
+        "diff a b <<- ; grep foo",
+        "diff a b <<- # note\ngrep foo",
+        "diff a b <<- ); grep foo",
+        "grep foo <<- ",
+        "diff a b > # note\ngrep foo",
+        "diff a b > ; grep foo",
+        "grep foo > ",
+        "grep foo >\t",
+        "diff a b > >out; grep foo",
+    }) |command| {
+        try std.testing.expect(terminal_exit_segment(command) == null);
+    }
+    // The word after the blanks is the target, so the program comes after it.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=a> out rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("-rf /tmp/x", analysis_command_tail("CI=a> rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("foo", base_command_token("CI=a> grep foo").?);
+    try std.testing.expectEqualStrings("grep foo > out", terminal_exit_segment("diff a b; grep foo > out").?);
+}
+
+test "the tail after a skipped word with a substitution starts at its operator" {
+    // The risk note gives up at `$`, a backquote, or a redirection, so the
+    // tail leaves out the skipped word and starts at the operator after it.
+    for ([_][2][]const u8{
+        .{ "CI=$(echo a);rm -rf /tmp/x", ";rm -rf /tmp/x" },
+        .{ "CI=$(echo a); rm -rf /tmp/x", "; rm -rf /tmp/x" },
+        .{ "CI=${X:-a}&&rm -rf /tmp/x", "&&rm -rf /tmp/x" },
+        .{ "CI=`echo a`|rm -rf /tmp/x", "|rm -rf /tmp/x" },
+        .{ "CI=a>out; rm -rf /tmp/x", "; rm -rf /tmp/x" },
+        .{ "env CI=$(echo a); rm -rf /tmp/x", "; rm -rf /tmp/x" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case[1], analysis_command_tail(case[0]));
+    }
+}
+
+test "nice and stdbuf arguments are read as shell words" {
+    // A quoted space stays in the argument, so the `;` after it ends it.
+    for ([_][]const u8{ "nice -n '5 6';rm -rf /tmp/x", "nice -5' ';rm -rf /tmp/x", "stdbuf -o'L ';rm -rf /tmp/x" }) |command| {
+        try std.testing.expectEqualStrings(";rm -rf /tmp/x", analysis_command_tail(command));
+    }
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n 5 rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("stdbuf -oL -eL rm -rf /tmp/x"));
+    // A quote that never closes leaves the whole command.
+    try std.testing.expectEqualStrings("nice -n '5 rm -rf /tmp/x", analysis_command_tail("nice -n '5 rm -rf /tmp/x"));
 }
 
 /// Pieces of generated commands: the wrappers and environment assignments
@@ -797,6 +1510,7 @@ const fuzz_fragments = [_][]const u8{
     "10s",  "sudo", "bash", "nohup", "'",    "\"",     "\\",   "\\ ",
     "|",    "&&",   "&",    ";",     ">",    "=",      "-",    "\u{e9}",
     "$(",   ")",    "${",   "}",     "`",    "$'",     "#",    "\r",
+    "\\\n", ">|",   ">&",   "<",     "<<-",  "&>",     "2>",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -829,7 +1543,7 @@ fn fuzzClassification(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(@intFromPtr(command.ptr) + command.len, @intFromPtr(tail.ptr) + tail.len);
     if (terminal_exit_segment(command)) |segment| {
         try std.testing.expect(isWithin(command, segment) and segment.len > 0);
-        try std.testing.expectEqualStrings(std.mem.trim(u8, segment, whitespace), segment);
+        try std.testing.expectEqualStrings(lex.trimCommand(segment), segment);
     }
 
     const base = base_command_token(command) orelse return;

@@ -10,6 +10,10 @@ const turn_continuation = @import("../core/continuation/continuation.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const jsonrpc = @import("jsonrpc.zig");
+const output_contracts = if (host_target.is_wasm)
+    struct {}
+else
+    @import("../core/output/output_contracts.zig");
 const libfx_hooks = @import("libfx_hooks.zig");
 const acp_types = @import("types.zig");
 const mcp_servers = @import("mcp_servers.zig");
@@ -613,8 +617,8 @@ fn writeNewSessionResponse(
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 
-    try sendAvailableCommands(state, alloc, session_id, "[]");
-    prompt_handler.sendGatewayBaseUrlWarning(state, session_id);
+    try sendAvailableCommandsForState(state, alloc, session_id);
+    prompt_handler.sendStartupNotes(state, session_id);
 }
 
 pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -982,6 +986,7 @@ fn handleRestoreSession(
     }
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
+    try sendAvailableCommandsForState(state, alloc, session_id);
 
     setObserverHooks(state, observer_hooks);
     try writeLoadSessionResponse(
@@ -1094,7 +1099,19 @@ fn loadProjectMcpConfigs(
         choices.choices,
     );
     errdefer workspace.deinit(alloc);
-    for (workspace.diagnostics.items) |diagnostic| {
+    traceAcpWorkspaceDiagnostics(workspace.diagnostics.items);
+    // Project servers run in the session's workspace, which a client `cwd`
+    // may have moved away from the directory fx was launched in.
+    for (workspace.configs.items) |*config| {
+        if (config.transport != .stdio or config.cwd != null) continue;
+        config.cwd = try alloc.dupe(u8, workspace_root);
+    }
+    return workspace;
+}
+
+fn traceAcpWorkspaceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
+    if (!debug_trace.isScopeEnabled("mcp")) return;
+    for (diagnostics) |diagnostic| {
         var name_buf: [256]u8 = undefined;
         var variable_buf: [160]u8 = undefined;
         debug_trace.logf(
@@ -1114,13 +1131,6 @@ fn loadProjectMcpConfigs(
             },
         );
     }
-    // Project servers run in the session's workspace, which a client `cwd`
-    // may have moved away from the directory fx was launched in.
-    for (workspace.configs.items) |*config| {
-        if (config.transport != .stdio or config.cwd != null) continue;
-        config.cwd = try alloc.dupe(u8, workspace_root);
-    }
-    return workspace;
 }
 
 fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8) bool {
@@ -1215,6 +1225,7 @@ fn reloadActiveSession(
     }
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
+    try sendAvailableCommandsForState(state, alloc, session_id);
     return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks);
 }
 
@@ -1273,7 +1284,7 @@ fn writeLoadSessionResponse(
     try out.writer.writeByte('}');
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
-    prompt_handler.sendGatewayBaseUrlWarning(state, state.active_session.?.session_id);
+    prompt_handler.sendStartupNotes(state, state.active_session.?.session_id);
 }
 
 fn freshAcpState(
@@ -2217,6 +2228,25 @@ fn notifyPendingAcceptedInputs(
     }
 }
 
+fn writeAvailableCommandsArray(w: *std.Io.Writer, state: *const server.ServerState) !void {
+    if (comptime host_target.is_wasm) {
+        try w.writeAll("[]");
+        return;
+    }
+    if (state.cfg.minimalKernel()) {
+        try w.writeAll("[]");
+        return;
+    }
+    try std.json.Stringify.value(output_contracts.StatusSnapshot.native_acp_commands, .{}, w);
+}
+
+fn sendAvailableCommandsForState(state: *server.ServerState, alloc: Allocator, session_id: []const u8) !void {
+    var commands: std.Io.Writer.Allocating = .init(alloc);
+    defer commands.deinit();
+    try writeAvailableCommandsArray(&commands.writer, state);
+    try sendAvailableCommands(state, alloc, session_id, commands.writer.buffered());
+}
+
 fn sendAvailableCommands(state: *server.ServerState, alloc: Allocator, session_id: []const u8, commands_json: []const u8) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -2486,25 +2516,18 @@ pub fn writeEffortConfigOption(
     efforts: model_capabilities.ReasoningEffortOptions,
     current: types.ReasoningEffort,
 ) !void {
+    // The select shows the level the model runs at: a saved effort the model
+    // does not list shows the level it fits to, so the value is always one of
+    // the model's own options (`model_capabilities.effectiveEffortIn`).
+    const runs_at = model_capabilities.effectiveEffortIn(efforts.slice(), current);
     try w.writeAll("{\"id\":\"effort\",\"name\":\"Reasoning Effort\",\"description\":\"Controls how much the model thinks before responding\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current.label(), w);
+    try writeJsonStr(runs_at.label(), w);
     try w.writeAll(",\"options\":[{\"value\":\"auto\",\"name\":\"default\"}");
-    var current_listed = current == .auto;
     for (efforts.slice()) |effort| {
-        if (effort.eql(current)) current_listed = true;
         try w.writeAll(",{\"value\":");
         try writeJsonStr(effort.label(), w);
         try w.writeAll(",\"name\":");
         try writeJsonStr(effort.displayLabel(), w);
-        try w.writeAll("}");
-    }
-    // A persisted effort the active model does not advertise still renders, so
-    // the select never shows a value outside its own option list.
-    if (!current_listed) {
-        try w.writeAll(",{\"value\":");
-        try writeJsonStr(current.label(), w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(current.displayLabel(), w);
         try w.writeAll("}");
     }
     try w.writeAll("]}");
@@ -2541,19 +2564,21 @@ test "effortSupportedBy accepts auto and advertised names only" {
     try std.testing.expect(!effortSupportedBy(efforts, .literal("max")));
 }
 
-test "writeEffortConfigOption appends an unadvertised current effort" {
+test "writeEffortConfigOption shows the level an unadvertised current effort fits to, among the model's own options" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
         types.ReasoningEffort.literal("low"),
+        types.ReasoningEffort.literal("xhigh"),
     });
     try writeEffortConfigOption(&out.writer, efforts, .literal("max"));
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
+    try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("currentValue").?.string);
     const options = parsed.value.object.get("options").?.array;
     try std.testing.expectEqual(@as(usize, 3), options.items.len);
-    try std.testing.expectEqualStrings("max", options.items[2].object.get("value").?.string);
+    for (options.items) |option| try std.testing.expect(!std.mem.eql(u8, "max", option.object.get("value").?.string));
 }
 
 test "formatIso8601 produces valid format" {
@@ -4668,6 +4693,48 @@ test "ACP profileMcpServers loads mod MCP servers and clash notes through shared
     try std.testing.expect(std.mem.find(u8, configs.notes[0], "alpha, beta") != null);
 }
 
+test "ACP writeAvailableCommandsArray advertises native commands only outside minimal kernel" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    var state: server.ServerState = .{
+        .alloc = std.testing.allocator,
+        .cfg = .{
+            .default_model = "m",
+            .default_agent_step_limit = 1,
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .gateway_models_path = "",
+            .gateway_provider = test_builtin_gateway.provider,
+            .provider_set = provider_set.gateway_only(acp_session_test_bundle),
+            .secret_store = host.unavailable_secret_store,
+            .prompt_policy = .{ .system_prompt = "" },
+            .ignored_list_entries = &.{},
+            .max_list_entries = 0,
+            .max_read_file_bytes = 0,
+            .max_read_file_lines = 0,
+            .max_read_file_line_len = 0,
+            .max_command_output_bytes = 0,
+            .max_tool_result_bytes = 1024,
+            .max_history_turns = 10,
+            .context_registry = undefined,
+            .mode_registry = undefined,
+        },
+        .writer = undefined,
+    };
+    var native_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer native_out.deinit();
+    try writeAvailableCommandsArray(&native_out.writer, &state);
+    try std.testing.expectEqualStrings(
+        "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}]",
+        native_out.writer.buffered(),
+    );
+
+    state.cfg.minimal_kernel = true;
+    var minimal_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer minimal_out.deinit();
+    try writeAvailableCommandsArray(&minimal_out.writer, &state);
+    try std.testing.expectEqualStrings("[]", minimal_out.writer.buffered());
+}
+
 test "FXC-2427: an MCP identity lookup that runs out of memory fails the session replay" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
@@ -4840,4 +4907,41 @@ test "FXC-2245: ACP history replay uses display_output when present and falls ba
     try std.testing.expect(std.mem.find(u8, captured, "Path not found: nowhere\\\"dir") != null);
     try std.testing.expect(std.mem.find(u8, captured, "nowhere&quot;dir") == null);
     try std.testing.expect(std.mem.find(u8, captured, "Path not found: old&quot;dir") != null);
+}
+
+test "traceAcpWorkspaceDiagnostics emits lines only when mcp scope is enabled" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const diagnostics = [_]project_config.WorkspaceDiagnostic{.{
+        .cause = .missing_environment_variable,
+        .server_name = @constCast("diag-srv"),
+        .environment_field = .argument,
+        .environment_variable = @constCast("MISSING_VAR"),
+    }};
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    traceAcpWorkspaceDiagnostics(&diagnostics);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "paint");
+    traceAcpWorkspaceDiagnostics(&diagnostics);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    traceAcpWorkspaceDiagnostics(&diagnostics);
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] ACP workspace MCP config skipped cause=missing_environment_variable server=diag-srv field=argument variable=MISSING_VAR") != null);
 }
