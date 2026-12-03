@@ -629,6 +629,38 @@ describe("fx mod list, show, ls and rm", () => {
     } finally { f.close(); }
   }, 60000);
 
+  test("a description of only spaces gets no description row on the install screen or in show, and --json keeps it", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const blank = makeModFolder(f, "blank", { ...glmManifest("http://127.0.0.1:1/v1", null, "1.0.0", "   "), name: "blank", providers: undefined });
+      const worded = makeModFolder(f, "worded", { ...glmManifest("http://127.0.0.1:1/v1", null), name: "worded", providers: undefined });
+      const descriptionRow = /^ {2}description/m;
+
+      const refused = await fxMod(f, ["add", blank]);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("Mod: blank (1.0.0)");
+      expect(refused.stderr).not.toMatch(descriptionRow);
+      expect(refused.stderr).not.toMatch(/[ \t]\n/);
+      const added = await fxMod(f, ["add", "--yes", blank]);
+      expect(added.code, added.stderr).toBe(0);
+      expect(added.stderr).not.toMatch(descriptionRow);
+      expect(added.stderr).not.toMatch(/[ \t]\n/);
+
+      const shown = await fxMod(f, ["show", "blank"]);
+      expect(shown.code).toBe(0);
+      expect(shown.stdout).not.toMatch(descriptionRow);
+      expect(shown.stdout).not.toMatch(/[ \t]\n/);
+      const json = await fxMod(f, ["show", "blank", "--json"]);
+      expect(json.code).toBe(0);
+      expect(JSON.parse(json.stdout).description).toBe("   ");
+
+      // A description with words keeps its row.
+      expect((await fxMod(f, ["add", "--yes", worded])).code).toBe(0);
+      const wordedShown = await fxMod(f, ["show", "worded"]);
+      expect(wordedShown.stdout).toContain("  description  Coding plan\n");
+    } finally { f.close(); }
+  }, 60000);
+
   test("ls is an alias of list, mods is an alias of mod, and rm removes a mod", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
