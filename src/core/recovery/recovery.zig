@@ -369,8 +369,9 @@ fn savedQuestion(saved: State, start: Start) ?Status.Need {
 }
 
 /// The question a resumed request asks, without the keys the TUI names, for
-/// a host that offers its own answers (fx acp's Retry and Cancel). Null for
-/// a question that is not about resuming.
+/// a host that offers its own answers (fx acp's Retry and Cancel) and for the
+/// status that hosts with no keys report. Null for a question that is not
+/// about resuming.
 pub fn resumeQuestionText(need: Status.Need) ?[]const u8 {
     return switch (need) {
         .crash_loop => crash_loop_question,
