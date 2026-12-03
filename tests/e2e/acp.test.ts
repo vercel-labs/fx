@@ -19453,8 +19453,11 @@ describe("acp: model-independent", () => {
             request: { action: "message", agent: "sheller", message: "Run the command." },
           });
         });
-        const childOutcomes = (sessionId: string): string[] =>
-          (logLines(root.home, sessionId) as any[]).filter((line) => line.kind === "child_finished").map((line) => line.outcome);
+        const outcomesIn = (lines: any[]): string[] => lines.filter((line) => line.kind === "child_finished").map((line) => line.outcome);
+        // While fx runs, a line it is still writing is left out; once it has exited, its log is read strictly.
+        const childOutcomes = (sessionId: string): string[] => outcomesIn(logLines(root.home, sessionId) as any[]);
+        const endedChildOutcomes = (sessionId: string): string[] =>
+          outcomesIn(parseEndedJsonlLines(readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8")));
         try {
           client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
           const sessionId = await startAutoSession(client);
@@ -19478,7 +19481,7 @@ describe("acp: model-independent", () => {
           // work stays open for the next launch to repair, and its command
           // does not outlive fx. After session/cancel no prompt runs, and fx
           // stops the subagent as before.
-          expect(childOutcomes(sessionId)).toEqual(after === "while the prompt runs" ? [] : ["interrupted"]);
+          expect(endedChildOutcomes(sessionId)).toEqual(after === "while the prompt runs" ? [] : ["interrupted"]);
           await waitForCondition("the subagent's command to end", () => !processAlive(shellPid), TIMEOUT);
         } finally {
           await client?.close();
@@ -19516,8 +19519,11 @@ describe("acp: model-independent", () => {
           request: { action: "message", agent: "first", message: "RUN_COMMAND_ONE" },
         });
       });
+      // fx has exited when this reads the log, so it reads it strictly.
       const childOutcomes = (sessionId: string): string[] =>
-        (logLines(root.home, sessionId) as any[]).filter((line) => line.kind === "child_finished").map((line) => line.outcome);
+        parseEndedJsonlLines<any>(readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8"))
+          .filter((line) => line.kind === "child_finished")
+          .map((line) => line.outcome);
       try {
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
         const sessionId = await startAutoSession(client);
