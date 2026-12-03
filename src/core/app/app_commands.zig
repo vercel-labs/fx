@@ -706,6 +706,15 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// Finishes a typed `/model <name>` that waited for the catalog, once
+        /// no load runs: the list loaded, failed, or could not start.
+        pub fn collectHeldModelQueryFacts(app: *App, agent: *AppAgent) !void {
+            if (!app.model_cache.holdsModelQuery() or app.isModelCacheLoading()) return;
+            const query = app.model_cache.takeHeldModelQuery() orelse return;
+            defer app.alloc.free(query);
+            try session_commands.Commands(App).applyHeldModelQuery(app, agent, query);
+        }
+
         /// Rebuilds the open `/status` or `/permissions` panel when a running
         /// turn changed what it shows. Returns whether it did, so the footer
         /// repaints.

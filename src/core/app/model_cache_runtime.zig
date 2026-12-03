@@ -545,6 +545,10 @@ pub const Runtime = struct {
     token_pass_epoch: u32 = 0,
     first_frame_painted: bool = false,
     deferred_trigger: ?LoadTrigger = null,
+    /// A `/model <name>` typed before a loaded catalog could resolve it. It
+    /// waits here for the load, so the input loop never fetches the list
+    /// (RULES.md R2.1). Owned; main thread only.
+    held_model_query: ?[]u8 = null,
 
     pub fn init(alloc: Allocator, models_path: []const u8) Self {
         return .{
@@ -554,6 +558,7 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        if (self.held_model_query) |query| self.alloc.free(query);
         self.cancelAndJoin();
         self.discardStagedLocked();
         self.menu.deinit(self.alloc);
@@ -799,6 +804,12 @@ pub const Runtime = struct {
 
     pub fn resetForProviderChange(self: *Self) void {
         debug_trace.logf("catalog", "model catalog reset reason=provider_changed", .{});
+        // A held `/model <name>` named a model of the provider that is going.
+        if (self.held_model_query) |query| {
+            debug_trace.logf("catalog", "held model query dropped reason=provider_changed bytes={d}", .{query.len});
+            self.alloc.free(query);
+            self.held_model_query = null;
+        }
         self.reset();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -913,6 +924,25 @@ pub const Runtime = struct {
         if (self.state != .failed) return null;
         const failed = self.outcome.last_failure orelse return .runtime;
         return failed.failure.category;
+    }
+
+    /// Keeps `query` until the catalog load ends, in place of any query held
+    /// before it: the newest `/model <name>` wins.
+    pub fn holdModelQuery(self: *Self, query: []const u8) !void {
+        const copy = try self.alloc.dupe(u8, query);
+        if (self.held_model_query) |old| self.alloc.free(old);
+        self.held_model_query = copy;
+    }
+
+    pub fn holdsModelQuery(self: *const Self) bool {
+        return self.held_model_query != null;
+    }
+
+    /// The held query, which the caller then owns, or null.
+    pub fn takeHeldModelQuery(self: *Self) ?[]u8 {
+        const query = self.held_model_query orelse return null;
+        self.held_model_query = null;
+        return query;
     }
 
     pub fn snapshotCachedModelIds(self: *Self, alloc: Allocator) !?std.ArrayList([]u8) {
@@ -1479,6 +1509,25 @@ const StaleCatalog = struct {
         return .{ .context = self, .fetch_fn = fetch };
     }
 };
+
+test "a held model query keeps the newest one and is dropped on a provider change" {
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    try std.testing.expect(!runtime.holdsModelQuery());
+    try runtime.holdModelQuery("carbon");
+    try runtime.holdModelQuery("neon");
+    const taken = runtime.takeHeldModelQuery().?;
+    defer std.testing.allocator.free(taken);
+    try std.testing.expectEqualStrings("neon", taken);
+    try std.testing.expect(runtime.takeHeldModelQuery() == null);
+
+    try runtime.holdModelQuery("carbon");
+    runtime.resetForProviderChange();
+    try std.testing.expect(!runtime.holdsModelQuery());
+
+    // deinit frees a query still held.
+    try runtime.holdModelQuery("hydrogen");
+}
 
 test "model cache expires successful catalogs only when the provider requests refresh" {
     for ([_]bool{ false, true }) |expires| {
