@@ -18,7 +18,8 @@ Each root may import directly only lib.zig, the files under src/acp/ (until L24
 puts the ACP server behind lib.zig), the files under src/protocol/libfx/, which
 turn libfx's events into protocol messages for the host and the bindings both
 and reach the engine only through lib.zig, its own JavaScript host transports
-(src/gateway/host_*, src/gateway/js_host_* and src/core/hosts/js_host_*) and
+(src/gateway/host_*, src/gateway/js_host_* and src/core/hosts/js_host_*),
+fx's pack in src/builtins/, which is host content, and
 src/napi_fetch_state.zig. Any other path that a root imports directly fails the
 check, even when the file is not in a banned folder. Imports that are not paths,
 such as std or node_api, do not count.
@@ -56,6 +57,7 @@ DIRECT_PREFIXES = (
     "src/gateway/host_",
     "src/gateway/js_host_",
     "src/core/hosts/js_host_",
+    "src/builtins/",
 )
 
 HOST_FILES = ("src/main.zig",)

@@ -27,8 +27,8 @@ const configured_provider = libfx.configured_provider;
 const provider_catalog = libfx.provider_catalog;
 const model_provider = libfx.model_provider;
 const oauth_transport = libfx.oauth_transport;
-const builtin_gateway = libfx.builtin_gateway;
-const builtin_modes = libfx.builtin_modes;
+const builtin_gateway = @import("builtins/gateway.zig");
+const builtin_modes = @import("builtins/modes.zig");
 
 const c = @import("node_api");
 
