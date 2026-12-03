@@ -16,9 +16,9 @@
 (***************************************************************************)
 EXTENDS DurableHandOff
 
-CONSTANT CloseBug   \* "none" is the design; "unbounded" is the wait before the fix
+CONSTANT CloseBug   \* "none" is the design; "unbounded" is the wait before the fix; "early" closes once the workers are idle
 
-ASSUME CloseBug \in {"none", "unbounded"}
+ASSUME CloseBug \in {"none", "unbounded", "early"}
 
 VARIABLES closing, budget, closed
 
@@ -41,11 +41,13 @@ PassBudget ==
     /\ budget' = TRUE
     /\ UNCHANGED <<hvars, closing, closed>>
 
-\* The turns ended by themselves, or were never started, so close returns.
+\* The turn ended in the log, here or in another process, so close returns. The
+\* planted "early" bug returns as soon as the workers are idle, before that.
 Drained ==
     /\ closing
     /\ ~closed
     /\ Idle
+    /\ (CloseBug = "early" \/ progress = "done")
     /\ closed' = TRUE
     /\ UNCHANGED <<hvars, closing, budget>>
 
@@ -73,6 +75,9 @@ CSpec == CInit /\ [][CNext]_cvars /\ WF_cvars(PassBudget) /\ WF_cvars(CutAtBudge
 
 \* A close that starts always returns.
 CloseEnds == [](closing => <>closed)
+
+\* A close returns only once its turn has ended in the log, or once the budget has passed.
+CloseWaitsForTurn == closed => (progress = "done" \/ budget)
 
 \* A witness: a close that returns is reachable, so the property is not vacuous.
 NotClosed == ~closed

@@ -333,14 +333,19 @@ DurableStops DurableStops-witness-halted NoHalted
 DurableStops DurableStops-witness-stuck NoStuck
 VERDICTS
 
-# DurableClose.tla: a close of the agent ends. It waits for the turns it runs
-# up to the hand-off budget, then cuts them off as handOff() does, and a later
-# open resumes them. The planted bug is today's unbounded wait: it fails
-# CloseEnds (a temporal property), and its -others run holds the hand-off
-# invariants. The witness reaches a closed state.
+# DurableClose.tla: a close of the agent ends. It waits for the turns it has
+# open, here or in another process, up to the hand-off budget, then cuts the
+# ones still pending off as handOff() does, and a later open resumes them. A
+# close returns only once its turn ends or the budget passes (CloseWaitsForTurn).
+# The planted bugs: the unbounded wait fails CloseEnds (a temporal property),
+# and the early close, which returns once the workers are idle, fails
+# CloseWaitsForTurn. Each -others run holds the hand-off invariants. The witness
+# reaches a closed state.
 echo "== DurableClose"
 tlc_verdicts <<'VERDICTS' || status=1
 DurableClose DurableClose -
+DurableClose DurableClose-early CloseWaitsForTurn
+DurableClose DurableClose-early-others -
 DurableClose DurableClose-unbounded temporal
 DurableClose DurableClose-unbounded-others -
 DurableClose DurableClose-witness-closed NotClosed
