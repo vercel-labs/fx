@@ -31,6 +31,12 @@ test "a hook command's named files stay absolute, sorted, unique, and bounded fo
             "a \\<&./b",
             "sh <&0 \"./a.sh",
             "bash ${CLAUDE_PROJECT_DIR}/x.sh && ~/bin/y $HOME/z",
+            "sh 0<>./a.sh",
+            "false && echo x > ./12; sh 12>&1 ./a.sh",
+            "CI=1 12>./out ./a.sh",
+            "sh <\\\n> ./a.sh",
+            "sh \"./a\\\n.sh\"",
+            "python3 ./1- 2>&1-",
         }) ++ @import("fuzz_corpus").hook_named_files.*),
     });
 }

@@ -197,18 +197,18 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
             if (!is_safe_env_assignment(token.text)) return original;
             const end = word_end(command, token.start) orelse return original;
             // `CI=1<<EOF` opens a here-document, whose body is no command.
-            if (holdsHereDocument(command[token.start..end])) return original;
+            if (opensHereDocument(command[token.start..end])) return original;
             cursor = end;
             peeled = true;
             continue;
         }
 
+        // A newline ends env's arguments, as it ends the command, and a word
+        // that holds a here-document is refused.
         if (is_safe_env_command(token.text)) {
-            const env_arg = next_token(command, token.end) orelse return original;
+            const env_arg = nextArgument(command, token.end) orelse return original;
             if (!is_env_assignment(env_arg.text) or !is_safe_env_assignment(env_arg.text)) return original;
-            const end = word_end(command, env_arg.start) orelse return original;
-            if (holdsHereDocument(command[env_arg.start..end])) return original;
-            cursor = end;
+            cursor = env_arg.end;
             peeled = true;
             continue;
         }
@@ -228,8 +228,10 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
             peeled = true;
             continue;
         }
+        // A newline ends timeout's arguments too: `timeout` on a line of its
+        // own runs no command, and `5 rm` on the next line runs `5`.
         if (is_safe_timeout_prefix(token.text)) {
-            const duration = next_token(command, token.end) orelse return original;
+            const duration = nextArgument(command, token.end) orelse return original;
             if (!is_timeout_duration(duration.text)) return original;
             cursor = duration.end;
             peeled = true;
@@ -248,10 +250,13 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
 /// ends no segment. The `&` or `|` of a redirection, as in `2>&1` or `>|out`,
 /// ends no segment either. Returns null when a quote or substitution is never
 /// closed, or when a redirection still waits for its target at an operator,
-/// as in `>; grep` or `>&| grep`, which the shell rejects.
+/// as in `>; grep` or `>&| grep`, which the shell rejects. Null too when the
+/// command opens a here-document: the segments are read line by line, but a
+/// body is no command, as in `cat <<grep`, `hello`, `grep`.
 pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, command, whitespace);
     if (trimmed.len == 0) return null;
+    if (opensHereDocument(command)) return null;
 
     var segment_start: usize = 0;
     // Where a comment cuts the current segment short.
@@ -546,7 +551,7 @@ fn nextArgument(command: []const u8, start: usize) ?struct { text: []const u8, s
         const end = word_end(command, at) orelse return null;
         if (end == at) return .{ .text = "", .start = at, .end = at };
         const word = command[at..end];
-        if (holdsHereDocument(word)) return null;
+        if (opensHereDocument(word)) return null;
         const text = argumentPart(word);
         if (text.len > 0) return .{ .text = text, .start = at, .end = end };
         cursor = end;
@@ -592,39 +597,14 @@ fn argumentPart(word: []const u8) []const u8 {
     return word;
 }
 
-/// Whether an unquoted `<<` or `<<-` in `word` opens a here-document. A
-/// here-string, `<<<`, opens none. Quotes, `$'...'`, and substitutions are
-/// read as `word_end` reads them, so a `<<` after a quote that one holds, as
-/// in `"$(echo '"')"<<EOF`, is found where it is.
-fn holdsHereDocument(word: []const u8) bool {
-    var i: usize = 0;
-    while (i < word.len) {
-        switch (word[i]) {
-            '\\' => {
-                i += 2;
-                continue;
-            },
-            '<' => {
-                const second = lex.skipLineContinuations(word, i + 1);
-                if (second < word.len and word[second] == '<') {
-                    const third = lex.skipLineContinuations(word, second + 1);
-                    if (third >= word.len or word[third] != '<') return true;
-                    i = third + 1;
-                    continue;
-                }
-            },
-            else => {},
-        }
-        i = pieceEnd(word, i, .word, 0) orelse return false;
-    }
-    return false;
-}
-
 /// Whether `command` opens a here-document outside quotes, substitutions,
-/// and comments. Quotes and substitutions are read as `word_end` reads
-/// them, and a `#` that starts a word starts a comment that runs to its
-/// newline, so `grep foo # <<bar` opens none, and the `'` of `# don't`
-/// hides no `<<` on the next line.
+/// and comments, with an unquoted `<<` or `<<-`. A here-string, `<<<`, opens
+/// none. Quotes, `$'...'`, and substitutions are read as `word_end` reads
+/// them, so a `<<` after a quote that one holds, as in `"$(echo '"')"<<EOF`,
+/// is found where it is. A `#` that starts a word starts a comment that
+/// runs to its newline, so `grep foo # <<bar` opens none, and the `'` of
+/// `# don't` hides no `<<` on the next line. It reads one word, such as
+/// `CI=1<<EOF`, as well as a whole command.
 pub fn opensHereDocument(command: []const u8) bool {
     var word_start = true;
     var i: usize = 0;
@@ -1408,6 +1388,47 @@ test "a here-document opens outside comments, quotes, and substitutions" {
     try std.testing.expect(!opensHereDocument("cat <<< word"));
 }
 
+test "a command that opens a here-document has no terminal segment" {
+    // The last line of each is the delimiter, not a grep that ran.
+    for ([_][]const u8{
+        "cat <<grep\nhello\ngrep",
+        "cat <<-grep\nhello\n\tgrep",
+        "CI=1<<grep\nhello\ngrep",
+        "ls; cat <<grep\nhello\ngrep",
+    }) |command| {
+        std.testing.expect(terminal_exit_segment(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // A here-string, or a `<<` in quotes or a comment, opens none.
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("cat <<<word; grep foo").?);
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("echo '<<x'; grep foo").?);
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("echo a # <<x\ngrep foo").?);
+}
+
+test "timeout's and env's arguments end at a newline, so the tail is the command as written" {
+    // `timeout` or `env` on a line of its own gets no argument from the next
+    // line, which is a command of its own.
+    for ([_][]const u8{
+        "timeout\n5 rm -rf /tmp/x",
+        "env\nCI=1 rm -rf /tmp/x",
+        "timeout # 5\n5 rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings(command, analysis_command_tail(command)) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // An argument after a line continuation is still on the same line.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("timeout \\\n5 rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("env \\\nCI=1 rm -rf /tmp/x"));
+    // `5>out` sends file descriptor 5 to `out`, so `rm` is timeout's
+    // duration, which it refuses, and no command runs.
+    const fd_redirect = "timeout 5>out rm -rf /tmp/x";
+    try std.testing.expectEqualStrings(fd_redirect, analysis_command_tail(fd_redirect));
+}
+
 test "the tail starts on the next line when a wrapper's arguments end at a newline" {
     // The next line's words are no prefix of the line before, so a word there
     // that the tail would refuse, as `MY_SECRET=1`, leaves the redirection of
@@ -1510,7 +1531,8 @@ const fuzz_fragments = [_][]const u8{
     "10s",  "sudo", "bash", "nohup", "'",    "\"",     "\\",   "\\ ",
     "|",    "&&",   "&",    ";",     ">",    "=",      "-",    "\u{e9}",
     "$(",   ")",    "${",   "}",     "`",    "$'",     "#",    "\r",
-    "\\\n", ">|",   ">&",   "<",     "<<-",  "&>",     "2>",
+    "\\\n", ">|",   ">&",   "<",     "<<-",  "&>",     "2>",   "<<",
+    "<<<",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1544,6 +1566,8 @@ fn fuzzClassification(_: void, smith: *std.testing.Smith) !void {
     if (terminal_exit_segment(command)) |segment| {
         try std.testing.expect(isWithin(command, segment) and segment.len > 0);
         try std.testing.expectEqualStrings(lex.trimCommand(segment), segment);
+        // A here-document's body is no command, so no segment is read from it.
+        try std.testing.expect(!opensHereDocument(command));
     }
 
     const base = base_command_token(command) orelse return;

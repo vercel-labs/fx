@@ -678,8 +678,10 @@ fn probeTerminal(
             const resolved = theme_source.resolve(std.heap.c_allocator, std.heap.c_allocator, name, theme.light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch null;
             if (if (resolved) |result| result.loaded() else null) |custom| {
                 ui_render.applyTheme(custom, theme.rgb);
+                shared_theme.noteSourceShown(true);
             } else {
                 ui_render.initTheme(theme.light, theme.rgb);
+                shared_theme.noteSourceShown(false);
             }
             if (resolved) |*result| if (theme_notice) |out| out.write(name, result);
         } else {

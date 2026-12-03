@@ -12,6 +12,8 @@ import {
   FX_BIN,
   fxChildEnv,
   runEval,
+  runTeardown,
+  runTeardownSync,
   shouldLoadDotEnv,
 } from "./eval-helpers";
 
@@ -200,16 +202,61 @@ describe("eval helpers", () => {
   test("runPaths removes its /tmp root and stops started servers on a setup throw", async () => {
     const prefix = "fx-mcp-rules-setup-throw-check-";
     const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
-    await expect(
-      runPaths({
-        mode: "full-access",
-        rules: {},
-        label: "setup-throw-check",
-        extraServers: ["locked"],
-        parentFirst: ["bogus:step"],
-      }),
-    ).rejects.toThrow("no built-in step bogus:step");
+    const origServe = Bun.serve;
+    const ports: number[] = [];
+    (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
+      const server = origServe(...args);
+      if (typeof server.port === "number") ports.push(server.port);
+      return server;
+    }) as typeof Bun.serve;
+
+    try {
+      await expect(
+        runPaths({
+          mode: "full-access",
+          rules: {},
+          label: "setup-throw-check",
+          extraServers: ["locked"],
+          parentFirst: ["bogus:step"],
+        }),
+      ).rejects.toThrow("no built-in step bogus:step");
+    } finally {
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+    }
+
+    expect(ports.length).toBeGreaterThanOrEqual(2);
+    for (const port of ports) {
+      let open = false;
+      try {
+        const socket = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
+        open = true;
+        socket.end();
+      } catch {}
+      expect(open).toBe(false);
+    }
     const leaked = readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name));
     expect(leaked).toEqual([]);
+  });
+
+  test("runTeardown and runTeardownSync run every step and never hide an earlier error", async () => {
+    const order: string[] = [];
+    await expect(
+      runTeardown([
+        ["first", () => { order.push("first"); throw new Error("teardown-1"); }],
+        ["second", () => { order.push("second"); throw new Error("teardown-2"); }],
+        ["third", () => { order.push("third"); }],
+      ]),
+    ).rejects.toThrow("teardown-1");
+    expect(order).toEqual(["first", "second", "third"]);
+
+    const syncOrder: string[] = [];
+    runTeardownSync(
+      [
+        ["first", () => { syncOrder.push("first"); throw new Error("suppressed-sync-err"); }],
+        ["second", () => { syncOrder.push("second"); }],
+      ],
+      true,
+    );
+    expect(syncOrder).toEqual(["first", "second"]);
   });
 });
