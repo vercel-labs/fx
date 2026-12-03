@@ -5419,7 +5419,7 @@ const Source = struct {
     /// blob's path, from which readers load its bytes when they need them
     /// (D89). A fork reads the blobs it hard-linked here too.
     fn decodeUser(src: Source, pa: Allocator, data: []const u8) !session_event.ConversationUser {
-        const wire = try json_decode.parseFromSliceLeaky(WireUser, pa, data, .{ .allocate = .alloc_if_needed });
+        const wire = try json_decode.text_only.parseFromSliceLeaky(WireUser, pa, data, .{ .allocate = .alloc_if_needed });
         const images = try wire.toImages(pa);
         for (wire.images, images) |image, *out| {
             const hash = image.blob orelse continue;
@@ -8044,7 +8044,7 @@ const ChildReportData = struct { child: []const u8, work_id: []const u8 };
 /// it cannot be read. A newer fx's extra fields are ignored. Strings are in
 /// `a`.
 fn decodeChildReport(a: Allocator, data: []const u8) Allocator.Error!?ChildReportData {
-    return json_decode.parseFromSliceLeaky(ChildReportData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+    return json_decode.text_only.parseFromSliceLeaky(ChildReportData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -8077,7 +8077,7 @@ fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
 /// user's words.
 fn decodeAuthor(a: Allocator, data: []const u8) Allocator.Error!types.MessageAuthor {
     const Wire = struct { by: []const u8 };
-    const wire = json_decode.parseFromSliceLeaky(Wire, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .child,
     };
@@ -8207,7 +8207,7 @@ fn encodeBridgeCall(a: Allocator, record: types.BridgeCallRecord) ![]u8 {
 /// fails its checks, as a newer fx's outcome would. A newer fx's extra
 /// fields are ignored. Strings are in `arena`.
 fn decodeBridgeCall(arena: Allocator, data: []const u8) Allocator.Error!?types.BridgeCallRecord {
-    const record = json_decode.parseFromSliceLeaky(types.BridgeCallRecord, arena, data, .{
+    const record = json_decode.text_only.parseFromSliceLeaky(types.BridgeCallRecord, arena, data, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -8280,7 +8280,7 @@ fn noteCancelledCommand(src: Source, a: Allocator, builder: *session_log.Convers
 /// The call id a `cancelled_command` item's data names, or null when the
 /// data isn't one. Fields a newer fx adds are ignored.
 fn decodeCancelledCommand(a: Allocator, data: []const u8) Allocator.Error!?[]const u8 {
-    const value = json_decode.parseFromSliceLeaky(CancelledCommandData, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const value = json_decode.text_only.parseFromSliceLeaky(CancelledCommandData, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -8352,7 +8352,7 @@ fn noteCancelledWait(src: Source, a: Allocator, builder: *session_log.Conversati
 /// What a `cancelled_wait` item's data names, or null when the data isn't
 /// one. Fields a newer fx adds are ignored. The strings are in `a`.
 fn decodeCancelledWait(a: Allocator, data: []const u8) error{OutOfMemory}!?CancelledWaitData {
-    const value = json_decode.parseFromSliceLeaky(CancelledWaitData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+    const value = json_decode.text_only.parseFromSliceLeaky(CancelledWaitData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -8407,7 +8407,7 @@ fn noteSubagentStarted(src: Source, a: Allocator, builder: *session_log.Conversa
 /// The call id a `subagent_started` item's data names, or null when the data
 /// isn't one. Fields a newer fx adds are ignored. The id is in `a`.
 fn decodeSubagentStarted(a: Allocator, data: []const u8) error{OutOfMemory}!?[]const u8 {
-    const value = json_decode.parseFromSliceLeaky(SubagentStartedData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+    const value = json_decode.text_only.parseFromSliceLeaky(SubagentStartedData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -8463,7 +8463,7 @@ fn noteOpenedRecord(src: Source, a: Allocator, builder: *session_log.Conversatio
 /// when the data isn't one, such as a kind a newer fx added. Fields a newer
 /// fx adds are ignored. The strings are in `a`.
 fn decodeOpenedRecord(a: Allocator, data: []const u8) error{OutOfMemory}!?struct { call_id: []const u8, record: types.OpenedRecord } {
-    const value = json_decode.parseFromSliceLeaky(OpenedRecordData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+    const value = json_decode.text_only.parseFromSliceLeaky(OpenedRecordData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -8515,7 +8515,7 @@ fn noteToolDisplayOutput(src: Source, a: Allocator, builder: *session_log.Conver
 }
 
 fn decodeToolDisplayOutput(a: Allocator, data: []const u8) error{OutOfMemory}!?ToolDisplayOutputData {
-    const value = json_decode.parseFromSliceLeaky(ToolDisplayOutputData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+    const value = json_decode.text_only.parseFromSliceLeaky(ToolDisplayOutputData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -8579,7 +8579,7 @@ const FileReviewData = union(enum) {
 /// The rows a `file_review` item's data holds. A newer fx's extra fields
 /// are ignored. Strings are in `a` or `data`.
 fn decodeFileReview(a: Allocator, data: []const u8) Allocator.Error!FileReviewData {
-    const review = json_decode.parseFromSliceLeaky(FileReview, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const review = json_decode.text_only.parseFromSliceLeaky(FileReview, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .invalid = @errorName(err) },
     };
@@ -8769,7 +8769,7 @@ fn encodePiece(alloc: Allocator, event: Event) ![]u8 {
 /// A call record from the log, or null when it can't be parsed or fails its
 /// checks. A newer fx's extra fields are ignored. Strings are in `arena`.
 fn decodeModelCall(arena: Allocator, data: []const u8) Allocator.Error!?types.ModelCallRecord {
-    const record = json_decode.parseFromSliceLeaky(types.ModelCallRecord, arena, data, .{
+    const record = json_decode.text_only.parseFromSliceLeaky(types.ModelCallRecord, arena, data, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
@@ -8784,9 +8784,9 @@ fn decodeModelCall(arena: Allocator, data: []const u8) Allocator.Error!?types.Mo
 /// With `.alloc_if_needed`, strings may point into `data`.
 fn decodePiece(arena: Allocator, kind: PieceKind, data: []const u8, allocate: std.json.AllocWhen) !Event {
     const event: Event = switch (kind) {
-        .user => .{ .user = try (try json_decode.parseFromSliceLeaky(WireUser, arena, data, .{ .allocate = allocate })).toUser(arena) },
-        .steering => .{ .steering = .{ .text = (try json_decode.parseFromSliceLeaky(session_event.ConversationText, arena, data, .{ .allocate = allocate })).text } },
-        inline else => |tag| @unionInit(Event, @tagName(tag), try json_decode.parseFromSliceLeaky(
+        .user => .{ .user = try (try json_decode.text_only.parseFromSliceLeaky(WireUser, arena, data, .{ .allocate = allocate })).toUser(arena) },
+        .steering => .{ .steering = .{ .text = (try json_decode.text_only.parseFromSliceLeaky(session_event.ConversationText, arena, data, .{ .allocate = allocate })).text } },
+        inline else => |tag| @unionInit(Event, @tagName(tag), try json_decode.text_only.parseFromSliceLeaky(
             @FieldType(Event, @tagName(tag)),
             arena,
             data,
@@ -9999,6 +9999,44 @@ test "a session's usage, compaction and map values read as fx writes them" {
     const map = try decodeBlobMap(a, "{\"a.txt\":\"" ++ hash ++ "\"}");
     try testing.expectEqualStrings(hash, map.map.get("a.txt").?.text);
     try testing.expectError(error.InvalidSessionFormat, decodeBlobMap(a, "[]"));
+}
+
+test "a saved item's or piece's text reads only from a JSON string" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each reads text as fx writes it, a JSON string, and refuses the same
+    // text as an array of numbers, even of bytes that are UTF-8. "user" as
+    // bytes must not make an item the user's words.
+    try testing.expectEqual(types.MessageAuthor.user, try decodeAuthor(a, "{\"by\":\"user\"}"));
+    try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":[117,115,101,114]}"));
+    try testing.expect((try decodeChildReport(a, "{\"child\":\"c\",\"work_id\":\"w\"}")) != null);
+    try testing.expect((try decodeChildReport(a, "{\"child\":[99],\"work_id\":\"w\"}")) == null);
+    try testing.expect((try decodeCancelledCommand(a, "{\"call_id\":\"call-cmd\"}")) != null);
+    try testing.expect((try decodeCancelledCommand(a, "{\"call_id\":[99]}")) == null);
+    try testing.expect((try decodeCancelledWait(a, "{\"call_id\":\"call-wait\",\"subagents\":\"lander\"}")) != null);
+    try testing.expect((try decodeCancelledWait(a, "{\"call_id\":\"call-wait\",\"subagents\":[108,97,110,100,101,114]}")) == null);
+    try testing.expect((try decodeSubagentStarted(a, "{\"call_id\":\"call-start\"}")) != null);
+    try testing.expect((try decodeSubagentStarted(a, "{\"call_id\":[99]}")) == null);
+    try testing.expect((try decodeOpenedRecord(a, "{\"call_id\":\"call-open\",\"kind\":\"read\",\"target\":\"src/client.rs\"}")) != null);
+    try testing.expect((try decodeOpenedRecord(a, "{\"call_id\":\"call-open\",\"kind\":[114,101,97,100],\"target\":\"src/client.rs\"}")) == null);
+    try testing.expect((try decodeToolDisplayOutput(a, "{\"call_id\":\"call-read\",\"display_output\":\"plain\"}")) != null);
+    try testing.expect((try decodeToolDisplayOutput(a, "{\"call_id\":\"call-read\",\"display_output\":[112,108,97,105,110]}")) == null);
+    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"github.search\",\"outcome\":\"completed\"}")) != null);
+    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":[116],\"outcome\":\"completed\"}")) == null);
+    const call = "{\"at_ms\":1762300000000,\"elapsed_ms\":2140,\"purpose\":\"turn\",\"outcome\":\"completed\",\"provider\":\"gateway\",\"model\":";
+    try testing.expect((try decodeModelCall(a, call ++ "\"m\"}")) != null);
+    try testing.expect((try decodeModelCall(a, call ++ "[109]}")) == null);
+    const review = "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"new_line\":3,\"text\":";
+    try testing.expect(try decodeFileReview(a, review ++ "\"x = 1\"}]}") == .review);
+    try testing.expect(try decodeFileReview(a, review ++ "[120]}]}") == .invalid);
+    // Pieces: the user's own words, a steering message, and a turn's runtime
+    // context, which a type of its own reads.
+    _ = try decodePiece(a, .user, "{\"text\":\"ok\"}", .alloc_always);
+    try testing.expectError(error.UnexpectedToken, decodePiece(a, .user, "{\"text\":[111,107]}", .alloc_always));
+    try testing.expectError(error.UnexpectedToken, decodePiece(a, .steering, "{\"text\":[111,107]}", .alloc_always));
+    _ = try decodePiece(a, .runtime_context, "{\"messages\":[\"m\"]}", .alloc_always);
+    try testing.expectError(error.UnexpectedToken, decodePiece(a, .runtime_context, "{\"messages\":[[109]]}", .alloc_always));
 }
 
 test "a map's digests and a v1 source's fingerprint and file names read only from JSON strings" {

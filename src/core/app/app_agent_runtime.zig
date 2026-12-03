@@ -1609,6 +1609,7 @@ pub fn Runtime(comptime App: type) type {
                     .cancel_flag = &agent.worker.worker_cancel_requested,
                     .trace_ctx = .{ .turn_id = job.turn_id },
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
+                    .toolbox_name = toolbox.call_name,
                     .fold_every_turn = refold != null,
                 },
             }) catch |err| {
@@ -1924,6 +1925,22 @@ pub fn Runtime(comptime App: type) type {
             try writer.writeAll(body);
         }
 
+        /// The parent's run that `job` is a turn of, or null. Work the parent
+        /// started runs as a subagent turn, as it does without a child agent:
+        /// the parent's steering is labeled as its feedback, and the reviewer
+        /// judges it against the root user's requests. Its turns carry the
+        /// run's work id: the parent's message, and the continuation of a
+        /// turn it stopped. A turn that carries none is not the parent's, even
+        /// while the run is still installed: the user's prompt that runs after
+        /// the parent's turn, such as an image or `$skill` it handed off to,
+        /// or a report from the subagent's own child.
+        fn parentRunOf(child_run: ?*agents.ChildRun, job: worker_runtime.QueuedPrompt) ?*agents.ChildRun {
+            const run = child_run orelse return null;
+            if (!run.startedByParent()) return null;
+            const work_id = job.work_id orelse return null;
+            return if (std.mem.eql(u8, work_id, run.work_id)) run else null;
+        }
+
         fn buildQueuedPromptConfig(
             app: *App,
             agent: *AppAgent,
@@ -1938,11 +1955,7 @@ pub fn Runtime(comptime App: type) type {
             const prompt_policy = app.promptPolicy(agent);
             const workspace = turnWorkspace(app);
             const child_run = childRun(agent);
-            // Work the parent started runs as a subagent turn, as it does
-            // without a child agent: the parent's steering is labeled as
-            // its feedback, and the reviewer judges it against the root
-            // user's requests.
-            const parent_run: ?*agents.ChildRun = if (child_run) |run| (if (run.startedByParent()) run else null) else null;
+            const parent_run = parentRunOf(child_run, job);
             return .{
                 .system_prompt = if (child_run) |run|
                     if (run.system_prompt.len > 0) run.system_prompt else prompt_policy.system_prompt
@@ -4564,6 +4577,8 @@ test "a subagent's turn its parent started trusts the run's root request, never 
     var job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, job);
     job.author = .parent;
+    // The parent's message carries the run's work id (`startInContext`).
+    job.work_id = try alloc.dupe(u8, "work-1");
     var tool_projection = tool_projection_mod.EffectiveToolProjection{
         .advertised_names = try alloc.alloc([]const u8, 0),
         .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
@@ -4575,6 +4590,57 @@ test "a subagent's turn its parent started trusts the run's root request, never 
 
     try std.testing.expect(config.origin == .subagent);
     try std.testing.expectEqualStrings("current_request: ROOT_REQUEST\n", config.root_user_intent_context);
+}
+
+test "a turn on a subagent that carries no work id of its parent's run is a root turn, though the run stays installed" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .rules = .{},
+    });
+    // The parent's run ended, and the app installs no other run until the
+    // user's own turn needs one, so the parent's stays installed.
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child"),
+        .admission = admission,
+        .authority_resolver = undefined,
+        .root_user_intent_context = try alloc.dupe(u8, "current_request: ROOT_REQUEST\n"),
+        .work_id = try alloc.dupe(u8, "work-1"),
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    var tool_projection = tool_projection_mod.EffectiveToolProjection{
+        .advertised_names = try alloc.alloc([]const u8, 0),
+        .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
+        .custom_guidance = try alloc.dupe(u8, ""),
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
+    };
+    defer tool_projection.deinit(alloc);
+    // The user's prompt that the parent's turn handed off to, and a report
+    // from the subagent's own child, each start a turn of their own.
+    for ([_]types.MessageAuthor{ .user, .child }) |author| {
+        var job = try makeQueuedPrompt(alloc);
+        defer worker_runtime.freeQueuedPrompt(alloc, job);
+        job.author = author;
+        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+        try std.testing.expect(config.origin == .root);
+        try std.testing.expectEqualStrings("", config.root_user_intent_context);
+    }
+    // A turn of another work of the parent's is not this run's either.
+    var other = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, other);
+    other.author = .parent;
+    other.work_id = try alloc.dupe(u8, "work-0");
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    try std.testing.expect(config.origin == .root);
 }
 
 test "app agent runtime highlights shell command rows over the tool text base" {

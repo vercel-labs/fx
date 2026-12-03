@@ -90,6 +90,7 @@ const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
 const tool_presentation = @import("../core/tooling/tool_presentation.zig");
+const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 const tool_runtime = @import("../core/tooling/tool_runtime.zig");
@@ -2010,6 +2011,7 @@ fn handleManualCompact(
             .cancel_flag = &session.cancel_flag,
             .trace_ctx = .{ .turn_id = ctx.user_turn_id },
             .toolbox_menu = toolbox_menu,
+            .toolbox_name = toolbox.call_name,
             .fold_every_turn = refold != null,
         },
     }) catch |err| {

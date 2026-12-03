@@ -27,12 +27,18 @@ pub const built = build_options.builtin_tools;
 /// The name of the tool that opens and runs what the menu lists.
 pub const tool_name = "toolbox";
 
+/// The name a call has when it is the toolbox tool, or null in a build
+/// without it, where a host's own tool may have the name. Code that cannot
+/// import this file, such as the compactor, is handed it; every other reader
+/// of a call's name asks `isCall`.
+pub const call_name: ?[]const u8 = if (built) tool_name else null;
+
 /// Whether a call or tool named `name` is the toolbox tool. Never in a build
 /// without it, where a host's own tool may have the name: there this is false
 /// at compile time, so every toolbox branch after it drops out of the build.
 pub inline fn isCall(name: []const u8) bool {
-    if (comptime !built) return false;
-    return std.mem.eql(u8, name, tool_name);
+    if (comptime call_name == null) return false;
+    return std.mem.eql(u8, name, call_name.?);
 }
 
 /// Whether a request's advertised tools include toolbox.

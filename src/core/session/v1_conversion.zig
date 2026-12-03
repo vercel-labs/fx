@@ -310,7 +310,7 @@ fn parentOf(store: *session_store.Store, alloc: Allocator, id: []const u8) !?[]u
     for ([_][]const u8{ "owner.json", "control.json" }) |name| {
         const bytes = (try readFileIfPresent(a, &subagent, name, child_state.max_state_bytes + 1)) orelse continue;
         const Named = struct { parent_id: ?[]const u8 = null };
-        const named = json_decode.parseFromSliceLeaky(Named, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const named = json_decode.text_only.parseFromSliceLeaky(Named, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
@@ -1532,6 +1532,42 @@ test "an older turn the current event format cannot keep names its file, turn an
     try std.testing.expectEqualStrings("events.jsonl turn 3 has a prompt that is not valid UTF-8, which the current format can't keep", problem.text());
     const fine: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("fine") }, .assistant = @constCast("answer") } };
     try requireKeepable(arena.allocator(), fine, "events.jsonl", 1, &problem);
+}
+
+test "a v1 child's parent is read only from a JSON string" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { id: []const u8, owner: []const u8, parent: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .id = "v1textchild1", .owner = "{\"parent_id\":\"v1parent1\"}", .parent = "v1parent1" },
+        // The same id as an array of numbers, which no fx writes.
+        .{ .id = "v1textchild2", .owner = "{\"parent_id\":[118,49,112,97,114,101,110,116,49]}", .parent = null },
+    };
+    for (cases) |case| {
+        const folder = try alloc.print(".fx/sessions/{s}", .{case.id});
+        defer alloc.free(folder);
+        const subagent = try alloc.print("{s}/subagent", .{folder});
+        defer alloc.free(subagent);
+        try tmp.dir.createDirPath(io, subagent);
+        inline for (.{ .{ "session.json", "{\"subagent_child\":true}" }, .{ "subagent/owner.json", "" } }) |file| {
+            const path = try alloc.print("{s}/{s}", .{ folder, file[0] });
+            defer alloc.free(path);
+            var handle = try tmp.dir.createFile(io, path, .{});
+            defer handle.close(io);
+            try handle.writeStreamingAll(io, if (file[1].len > 0) file[1] else case.owner);
+        }
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    for (cases) |case| {
+        const parent = try parentOf(&store, alloc, case.id);
+        defer if (parent) |value| alloc.free(value);
+        if (case.parent) |want| try std.testing.expectEqualStrings(want, parent.?) else try std.testing.expect(parent == null);
+    }
 }
 
 test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory on parse OOM" {
