@@ -2835,9 +2835,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForText("Calibration bold line.", TIMEOUT);
       held.send(openRun);
       // An open bold run waits for its close, so no raw marker or unstyled word shows.
-      await session.waitForText("Streaming", 5_000);
-      await Bun.sleep(300);
-      const plainOpen = await session.captureFullScrollback();
+      // The screen settles once fx has shown all it will of the open run.
+      const plainOpen = await session.waitForStableScrollback((value) => value.includes("Streaming"), 5_000, 300);
       expect(plainOpen).not.toContain("**");
       expect(plainOpen.split("\n").some((row) => row.includes("Streaming bold"))).toBe(false);
 

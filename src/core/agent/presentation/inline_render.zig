@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const display_width = @import("../../shared/display_width.zig");
 const Allocator = std.mem.Allocator;
 const ansi = @import("ansi.zig");
@@ -46,7 +47,7 @@ pub fn writeInline(
 /// The headless wasm core has no screen, so it never builds a provisional preview, and its open-end code compiles out.
 pub const builds_previews = !(host_target.is_wasm and build_options.wasm_surface == .core);
 
-/// open_end shows an unfinished line as if the stream ended now, so no raw mark shows (tests/tla/assistant_stream/StreamTail.tla NoRawMarkInTail).
+/// open_end shows an unfinished line as if the stream ended now, so no raw mark shows.
 pub const Mode = union(enum) {
     committed,
     /// Set to true when an open-end rule changes the text.
@@ -95,7 +96,7 @@ fn renderInline(
 ) !void {
     var tokens: std.ArrayList(Token) = .empty;
     defer tokens.deinit(alloc);
-    const scan = try tokenize(alloc, text, &tokens, footnotes, options.mode);
+    const scan = try tokenize(alloc, text, &tokens, footnotes, options.mode, null);
 
     var matches: std.ArrayList(Match) = .empty;
     defer matches.deinit(alloc);
@@ -162,16 +163,63 @@ const Matched = struct {
 
 const StackEntry = struct { token: u32, seq: u32 };
 
+/// Bytes `tokenize` has read, in test builds, so a test can check that a
+/// caller reads a line a fixed number of times and not once per word.
+var tokenized_bytes_for_test: usize = 0;
+
+/// The bytes where links stay text: a malformed link, or an escaped `<` or
+/// `[`, claims them up to its end.
+const LinkGate = struct {
+    /// Start of the claim that reaches `until`.
+    start: usize = 0,
+    until: usize = 0,
+
+    fn admits(self: LinkGate, i: usize) bool {
+        return i >= self.until;
+    }
+
+    fn extend(self: *LinkGate, i: usize, end: usize) void {
+        if (end <= self.until) return;
+        if (self.until <= i) self.start = i;
+        self.until = end;
+    }
+};
+
+/// Adds the current claim of `gate` to `turned_off`, or widens the last one when it is the same claim.
+fn noteTurnedOff(alloc: Allocator, turned_off: ?*std.ArrayList(PairSpan), gate: LinkGate) !void {
+    const spans = turned_off orelse return;
+    if (spans.items.len > 0 and spans.items[spans.items.len - 1].start == gate.start) {
+        spans.items[spans.items.len - 1].end = gate.until;
+    } else {
+        try spans.append(alloc, .{ .start = gate.start, .end = gate.until });
+    }
+}
+
+/// True when a link, an image, an autolink, or a bare URL parses at `i`.
+fn linkStartsAt(text: []const u8, i: usize, after_opening_delimiter: bool) bool {
+    return switch (text[i]) {
+        '[' => parseInlineLink(text, i) != null,
+        '!' => parseInlineImage(text, i) != null,
+        '<' => parseAngleAutolink(text, i) != null,
+        else => parseBareUrl(text, i, after_opening_delimiter) != null,
+    };
+}
+
+/// `turned_off`, when given, gets each claim of a `LinkGate` that keeps a link
+/// as text, in order. A cut inside one would drop the claim's end, and the
+/// link would show.
 fn tokenize(
     alloc: Allocator,
     text: []const u8,
     tokens: *std.ArrayList(Token),
     footnotes: ?*const payload.FootnoteSink,
     mode: Mode,
+    turned_off: ?*std.ArrayList(PairSpan),
 ) !Scan {
+    if (builtin.is_test) tokenized_bytes_for_test += text.len;
     var i: usize = 0;
     var literal_start: usize = 0;
-    var link_admission_suppressed_until: usize = 0;
+    var link_gate = LinkGate{};
     var limit = text.len;
     var rule_fired = false;
     var first_unfinished: ?usize = null;
@@ -241,17 +289,22 @@ fn tokenize(
         }
 
         if (c == '\\' and i + 1 < text.len and tu.isEscapedPunctuationAt(text, i + 1)) {
+            // An escaped `[` is no link, but a `](` after it still turns off
+            // the links up to the next `)`, so it waits for its `]` and the byte after it.
+            if (first_unfinished == null and !mode.isOpenEnd() and text[i + 1] == '[' and escapedBracketStillOpen(text, i + 1, next_close_bracket)) {
+                first_unfinished = i;
+            }
             try flushLiteral(alloc, text, tokens, literal_start, i);
             if (text[i + 1] == '<') {
-                link_admission_suppressed_until = @max(
-                    link_admission_suppressed_until,
-                    angleAutolinkCandidateEnd(text, i + 1),
-                );
+                link_gate.extend(i, angleAutolinkCandidateEnd(text, i + 1));
             }
             if (bracket_link_possible and text[i + 1] == '!' and i + 2 < text.len and text[i + 2] == '[') {
                 if (malformedInlineLinkCandidateEnd(text, i + 2)) |candidate_end| {
                     try tokens.append(alloc, .{ .text = text[i + 1 .. candidate_end] });
-                    link_admission_suppressed_until = @max(link_admission_suppressed_until, candidate_end);
+                    link_gate.extend(i, candidate_end);
+                    // The scan skips these bytes, so a link in them is not
+                    // seen; the whole claim counts as one that keeps links as text.
+                    try noteTurnedOff(alloc, turned_off, link_gate);
                     i = candidate_end;
                     literal_start = i;
                     continue;
@@ -259,7 +312,7 @@ fn tokenize(
             }
             if (bracket_link_possible and text[i + 1] == '[') {
                 if (malformedInlineLinkCandidateEnd(text, i + 1)) |candidate_end| {
-                    link_admission_suppressed_until = @max(link_admission_suppressed_until, candidate_end);
+                    link_gate.extend(i, candidate_end);
                 }
             }
             try tokens.append(alloc, .{ .text = text[i + 1 .. i + 2] });
@@ -268,7 +321,7 @@ fn tokenize(
             continue;
         }
 
-        if (bracket_link_possible and i >= link_admission_suppressed_until and c == '!' and i + 1 < text.len and text[i + 1] == '[') {
+        if (bracket_link_possible and link_gate.admits(i) and c == '!' and i + 1 < text.len and text[i + 1] == '[') {
             if (parseInlineImage(text, i)) |image| {
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 try tokens.append(alloc, .{ .link = .{ .link = image, .visible_prefix = "▧ " } });
@@ -277,7 +330,7 @@ fn tokenize(
                 continue;
             }
             if (malformedInlineLinkCandidateEnd(text, i + 1)) |candidate_end| {
-                link_admission_suppressed_until = @max(link_admission_suppressed_until, candidate_end);
+                link_gate.extend(i, candidate_end);
             }
         }
 
@@ -294,7 +347,7 @@ fn tokenize(
             }
         }
 
-        if (bracket_link_possible and i >= link_admission_suppressed_until and c == '[') {
+        if (bracket_link_possible and link_gate.admits(i) and c == '[') {
             if (parseInlineLink(text, i)) |link| {
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 try tokens.append(alloc, .{ .link = .{ .link = link, .visible_prefix = null } });
@@ -303,7 +356,7 @@ fn tokenize(
                 continue;
             }
             if (malformedInlineLinkCandidateEnd(text, i)) |candidate_end| {
-                link_admission_suppressed_until = @max(link_admission_suppressed_until, candidate_end);
+                link_gate.extend(i, candidate_end);
             }
         }
 
@@ -319,7 +372,7 @@ fn tokenize(
             }
         }
 
-        if (i >= link_admission_suppressed_until and c == '<') {
+        if (link_gate.admits(i) and c == '<') {
             if (parseAngleAutolink(text, i)) |link| {
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 try tokens.append(alloc, .{ .link = .{ .link = link, .visible_prefix = null } });
@@ -328,13 +381,14 @@ fn tokenize(
                 continue;
             }
             if (first_unfinished == null and angleBracketStillOpen(text, i)) first_unfinished = i;
-            link_admission_suppressed_until = @max(
-                link_admission_suppressed_until,
-                angleAutolinkCandidateEnd(text, i),
-            );
+            link_gate.extend(i, angleAutolinkCandidateEnd(text, i));
         }
 
-        if (i >= link_admission_suppressed_until) {
+        if (turned_off != null and !link_gate.admits(i) and linkStartsAt(text, i, after_opening_delimiter)) {
+            try noteTurnedOff(alloc, turned_off, link_gate);
+        }
+
+        if (link_gate.admits(i)) {
             if (parseBareUrl(text, i, after_opening_delimiter)) |link| {
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 try tokens.append(alloc, .{ .link = .{ .link = link, .visible_prefix = null } });
@@ -381,26 +435,48 @@ pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     defer matches.deinit(alloc);
     var end_closes: std.ArrayList(u32) = .empty;
     defer end_closes.deinit(alloc);
-    var limit = text.len;
-    var end_is_open = true;
-    while (true) {
-        const prefix = text[0..limit];
-        tokens.clearRetainingCapacity();
-        matches.clearRetainingCapacity();
-        end_closes.clearRetainingCapacity();
-        const scan = try tokenize(alloc, prefix, &tokens, null, .committed);
-        try matchDelimiters(alloc, tokens.items, &matches, &end_closes, .committed);
-        // A shorter prefix ends where the line goes on, so only an emphasis
-        // pair that the cut split can change; links and code spans never
-        // straddle a cut.
-        var cut = if (end_is_open) scan.first_unfinished orelse limit else limit;
-        if (firstUnpairedOpener(tokens.items)) |start| cut = @min(cut, start);
-        if (cut == limit and !end_is_open) return limit;
-        const next = wholeWordsEnd(prefix, cut, tokens.items, end_is_open);
-        if (next == limit) return limit;
-        limit = next;
-        end_is_open = false;
+    // The committed render turns every footnote reference into one marker, so
+    // the label shows as one unit here too, whatever marks it holds.
+    var no_note: u8 = 0;
+    const any_note = anyNoteSink(&no_note);
+    var turned_off: std.ArrayList(PairSpan) = .empty;
+    defer turned_off.deinit(alloc);
+    const scan = try tokenize(alloc, text, &tokens, &any_note, .committed, &turned_off);
+    try matchDelimiters(alloc, tokens.items, &matches, &end_closes, .committed);
+    var cut = scan.first_unfinished orelse text.len;
+    if (firstUnpairedOpener(tokens.items)) |start| cut = @min(cut, start);
+    const pairs = try pairSpans(alloc, tokens.items, matches.items);
+    defer alloc.free(pairs);
+    const spans = try mergeSpans(alloc, pairs, turned_off.items);
+    defer alloc.free(spans);
+    return wholeWordsEnd(text, cut, tokens.items, spans);
+}
+
+/// `a` and `b` in one slice, in order of start, when each is. The caller owns the returned slice.
+fn mergeSpans(alloc: Allocator, a: []const PairSpan, b: []const PairSpan) ![]PairSpan {
+    const merged = try alloc.alloc(PairSpan, a.len + b.len);
+    var ia: usize = 0;
+    var ib: usize = 0;
+    for (merged) |*slot| {
+        const take_a = ib == b.len or (ia < a.len and a[ia].start <= b[ib].start);
+        if (take_a) {
+            slot.* = a[ia];
+            ia += 1;
+        } else {
+            slot.* = b[ib];
+            ib += 1;
+        }
     }
+    return merged;
+}
+
+/// A footnote sink that takes every reference and numbers none.
+fn anyNoteSink(ctx: *u8) payload.FootnoteSink {
+    return .{ .ctx = ctx, .register = registerAnyNote };
+}
+
+fn registerAnyNote(_: *anyopaque, _: Allocator, _: []const u8) anyerror!usize {
+    return 0;
 }
 
 /// Start of the first emphasis run that can open and still holds marks after
@@ -413,12 +489,49 @@ fn firstUnpairedOpener(tokens: []const Token) ?usize {
     return null;
 }
 
-/// End of the whole words in `text[0..cut]`, with no trailing blanks. A word
-/// the cut splits is not whole, nor is a last word with nothing after it while
-/// `end_is_open`. A word end inside a link or a code span is no end, since that
-/// token shows as one.
-fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, end_is_open: bool) usize {
+/// The bytes from the opening run of an emphasis pair to the end of its closing run.
+const PairSpan = struct { start: usize, end: usize };
+
+/// Every matched emphasis pair, in the order of its opening run. The caller
+/// owns the returned slice.
+fn pairSpans(alloc: Allocator, tokens: []const Token, matches: []const Match) ![]PairSpan {
+    const close_end = try alloc.alloc(usize, matches.len);
+    defer alloc.free(close_end);
+    for (tokens) |token| switch (token) {
+        .delimiter => |delimiter| {
+            var next = delimiter.close_head;
+            while (next) |index| : (next = matches[index].next_close) close_end[index] = delimiter.start + delimiter.orig_len;
+        },
+        else => {},
+    };
+    const spans = try alloc.alloc(PairSpan, matches.len);
+    var count: usize = 0;
+    for (tokens) |token| switch (token) {
+        .delimiter => |delimiter| {
+            var next = delimiter.open_head;
+            while (next) |index| : (next = matches[index].next_open) {
+                spans[count] = .{ .start = delimiter.start, .end = close_end[index] };
+                count += 1;
+            }
+        },
+        else => {},
+    };
+    std.debug.assert(count == matches.len);
+    return spans;
+}
+
+/// End of the whole words in `text[0..cut]`, with no trailing blanks. A cut
+/// before the end of a line keeps every token before it as it is: later bytes
+/// only add closers after the cut, so only a pair that spans the cut changes,
+/// and its opener would show as text. So a word end inside a pair's `spans`
+/// is no end, nor is one inside a link or a code span, which shows as one. A
+/// last word with nothing after it is not whole, since later bytes can join
+/// it, nor is a word end that the next code point joins, such as a ZWJ, a
+/// skin tone, or a combining mark (FXC-2779).
+fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, spans: []const PairSpan) usize {
     var atomic = AtomicTokens{ .text = text, .tokens = tokens };
+    var next_span: usize = 0;
+    var spanned_until: usize = 0;
     var shown: usize = 0;
     var pos: usize = 0;
     while (pos < cut) {
@@ -426,7 +539,12 @@ fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, end_is_ope
         if (end <= pos or end > cut) break;
         pos = end;
         const blank_after = text[end - 1] == ' ' or text[end - 1] == '\t';
-        if (end == text.len and !blank_after and end_is_open) break;
+        if (end == text.len and !blank_after) break;
+        if (!blank_after and display_width.joinsPrevious(text, end)) continue;
+        while (next_span < spans.len and spans[next_span].start < end) : (next_span += 1) {
+            spanned_until = @max(spanned_until, spans[next_span].end);
+        }
+        if (spanned_until > end) continue;
         if (!atomic.inside(end)) shown = end;
     }
     while (shown > 0 and (text[shown - 1] == ' ' or text[shown - 1] == '\t')) shown -= 1;
@@ -475,6 +593,13 @@ fn bracketStillOpen(text: []const u8, i: usize, close: ?usize) bool {
     return text[close_at + 1] == '(' and destinationStillOpen(text, close_at + 1);
 }
 
+/// True when later bytes can still decide whether a `(` follows the `]` of the
+/// escaped `[` at `bracket`. `close` is the first `]` at or after it.
+fn escapedBracketStillOpen(text: []const u8, bracket: usize, close: ?usize) bool {
+    const close_at = close orelse return true;
+    return close_at < bracket or close_at + 1 == text.len;
+}
+
 /// True when the `<` at `i` can still become an autolink: no `>` and no blank after it yet.
 fn angleBracketStillOpen(text: []const u8, i: usize) bool {
     return std.mem.findAnyPos(u8, text, i + 1, "> \t") == null;
@@ -504,26 +629,60 @@ fn openEndLinkOpener(text: []const u8, i: usize, close: ?usize) ?OpenEndOpener {
     return .{ .end = end, .limit = close_at };
 }
 
-/// True when no `)` at depth zero closes the `(` at `open_paren`, so the
-/// destination is still being typed. A closing `)` makes the link complete or
-/// invalid, and then the committed rules decide.
+/// True when later bytes can still make the destination after the `(` at
+/// `open_paren` parse: `parseLinkDestination` neither found its `)` nor failed
+/// before the text ran out. A `)` inside a quoted title or a `<...>`
+/// destination does not end it. Once the parse fails, the link stays text,
+/// and the committed rules decide.
 fn destinationStillOpen(text: []const u8, open_paren: usize) bool {
-    var depth: usize = 0;
-    var k = open_paren + 1;
-    while (k < text.len) : (k += 1) {
-        switch (text[k]) {
-            '\\' => {
+    var k = skipInlineSpaces(text, open_paren + 1);
+    if (k >= text.len) return true;
+    if (text[k] == '<') {
+        const close = std.mem.findScalarPos(u8, text, k + 1, '>') orelse
+            return std.mem.findScalarPos(u8, text, k + 1, '<') == null;
+        if (std.mem.findScalar(u8, text[k + 1 .. close], '<') != null) return false;
+        k = close + 1;
+    } else {
+        const url_start = k;
+        var depth: usize = 0;
+        while (k < text.len) : (k += 1) {
+            const byte = text[k];
+            if (byte == '\\') {
+                if (k + 1 == text.len) return true;
                 k += 1;
-            },
-            '(' => depth += 1,
-            ')' => {
-                if (depth == 0) return false;
+                continue;
+            }
+            if (byte <= ' ' or byte == 0x7f) break;
+            if (byte == '(') {
+                depth += 1;
+            } else if (byte == ')') {
+                if (depth == 0) break;
                 depth -= 1;
-            },
-            else => {},
+            }
         }
+        if (k == text.len) return true;
+        if (depth != 0 or k == url_start) return false;
     }
-    return true;
+    const after_url = k;
+    k = skipInlineSpaces(text, k);
+    if (k >= text.len) return true;
+    if (k > after_url and text[k] != ')') {
+        k = titleEndOrOpen(text, k) orelse return false;
+        if (k == text.len) return true;
+        k = skipInlineSpaces(text, k);
+        if (k >= text.len) return true;
+    }
+    return false;
+}
+
+/// Like `linkTitleEnd`, but returns `text.len` when the title is still open
+/// at the end of the text, and null when no title starts at `start`.
+fn titleEndOrOpen(text: []const u8, start: usize) ?usize {
+    switch (text[start]) {
+        '"', '\'', '(' => {},
+        else => return null,
+    }
+    return linkTitleEnd(text, start) orelse text.len;
 }
 
 /// End of the run of `text[i]` bytes starting at `i`.
@@ -1296,6 +1455,19 @@ fn renderMode(alloc: Allocator, text: []const u8, open: bool) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
+test "the decided length of an open line reads the line once, however many spans a cut splits" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    // Each span holds a blank, and the spans touch, so every word end is
+    // inside a span: a cut there splits a pair and exposes the opener before it.
+    for (0..600) |index| try text.appendSlice(alloc, if (index % 2 == 0) "*a b*" else "~~c d~~");
+    try text.appendSlice(alloc, "~~open");
+    tokenized_bytes_for_test = 0;
+    try std.testing.expectEqual(@as(usize, 0), try decidedOpenLength(alloc, text.items));
+    try std.testing.expect(tokenized_bytes_for_test <= 2 * text.items.len);
+}
+
 test "open end closes an open span at the end of the text" {
     const alloc = std.testing.allocator;
     const out = try renderMode(alloc, "Text with **bold", true);
@@ -1423,13 +1595,13 @@ fn fuzzInlineOpenEnd(_: void, smith: *std.testing.Smith) !void {
 fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
     var committed_tokens: std.ArrayList(Token) = .empty;
     defer committed_tokens.deinit(alloc);
-    _ = try tokenize(alloc, text, &committed_tokens, null, .committed);
+    _ = try tokenize(alloc, text, &committed_tokens, null, .committed, null);
     const committed_left_open = try matchesLeaveOpener(alloc, committed_tokens.items, .committed);
 
     var open_tokens: std.ArrayList(Token) = .empty;
     defer open_tokens.deinit(alloc);
     var fired = false;
-    const open_scan = try tokenize(alloc, text, &open_tokens, null, .{ .open_end = &fired });
+    const open_scan = try tokenize(alloc, text, &open_tokens, null, .{ .open_end = &fired }, null);
     if (try matchesLeaveOpener(alloc, open_tokens.items, .{ .open_end = &fired })) return error.OpenerLeftOpen;
 
     const committed_out = try renderMode(alloc, text, false);
@@ -1440,6 +1612,76 @@ fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
     try std.testing.expectEqualStrings(committed_out, open_out);
 }
 
+test "the decided part of an open line shows as the line does when it ends there" {
+    try std.testing.fuzz({}, fuzzDecidedOpenLength, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "two words",
+            "*a b*~~c d~~*e f*~~open",
+            "a \\[see https://fx.sh ](bad) x",
+            "[see https://fx.sh more](x y z) and",
+            "See [docs](https://fx.sh \"a) b\") now",
+            "See [docs](<https://fx.sh/a b>) now",
+            "See [^a **b] text",
+            "A \u{1F468}\u{200D}\u{1F469} \u{304B}\u{3099}\u{304D}",
+        }) ++ @import("fuzz_corpus").decided_open_length.*),
+    });
+}
+
+test "every saved input of the decided_open_length fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").decided_open_length);
+}
+
+fn fuzzDecidedOpenLength(_: void, smith: *std.testing.Smith) !void {
+    var input: [max_fuzz_bytes]u8 = undefined;
+    const len = smith.slice(&input);
+    try expectDecidedIsShownPrefix(std.testing.allocator, input[0..len]);
+}
+
+/// The decided part of an open line shows the same text as the whole line
+/// does if it ends now, which is one way the stream can go on, and finding
+/// it reads the line at most twice.
+fn expectDecidedIsShownPrefix(alloc: Allocator, text: []const u8) !void {
+    tokenized_bytes_for_test = 0;
+    const decided = try decidedOpenLength(alloc, text);
+    if (decided > text.len) return error.DecidedPastEnd;
+    if (tokenized_bytes_for_test > 2 * text.len) return error.DecidedReadsTooMuch;
+    // Every committed line renders with a footnote sink, so these do too.
+    const shown = try renderWithNotes(alloc, text[0..decided]);
+    defer alloc.free(shown);
+    const final = try renderWithNotes(alloc, text);
+    defer alloc.free(final);
+    var shown_text: std.ArrayList(u8) = .empty;
+    defer shown_text.deinit(alloc);
+    var final_text: std.ArrayList(u8) = .empty;
+    defer final_text.deinit(alloc);
+    try appendWithoutEscapes(alloc, &shown_text, shown);
+    try appendWithoutEscapes(alloc, &final_text, final);
+    if (!std.mem.startsWith(u8, final_text.items, shown_text.items)) return error.DecidedTextChanges;
+}
+
+fn renderWithNotes(alloc: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var link_id: u32 = 1;
+    var no_note: u8 = 0;
+    const any_note = anyNoteSink(&no_note);
+    try writeInline(alloc, text, &out, false, &any_note, &link_id, .committed);
+    return out.toOwnedSlice(alloc);
+}
+
+fn appendWithoutEscapes(alloc: Allocator, out: *std.ArrayList(u8), display: []const u8) !void {
+    var i: usize = 0;
+    while (i < display.len) {
+        if (display[i] == 0x1b) {
+            i = @max(display_width.ansiSequenceEnd(display, i), i + 1);
+            continue;
+        }
+        try out.append(alloc, display[i]);
+        i += 1;
+    }
+}
+
 /// Runs the delimiter matcher on `tokens` and reports whether an opener keeps unspent marks.
 fn matchesLeaveOpener(alloc: Allocator, tokens: []Token, mode: Mode) !bool {
     var matches: std.ArrayList(Match) = .empty;
@@ -1447,11 +1689,7 @@ fn matchesLeaveOpener(alloc: Allocator, tokens: []Token, mode: Mode) !bool {
     var end_closes: std.ArrayList(u32) = .empty;
     defer end_closes.deinit(alloc);
     try matchDelimiters(alloc, tokens, &matches, &end_closes, mode);
-    for (tokens) |token| switch (token) {
-        .delimiter => |delimiter| if (delimiter.can_open and delimiter.remaining > 0) return true,
-        else => {},
-    };
-    return false;
+    return firstUnpairedOpener(tokens) != null;
 }
 
 fn finalRunLeftLiteral(tokens: []const Token, end: usize) bool {
