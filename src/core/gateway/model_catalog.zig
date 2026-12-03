@@ -531,8 +531,12 @@ fn modelProviderRank(id: []const u8) u8 {
 }
 
 fn modelTierRank(id: []const u8) u8 {
+    // The lineup leads Google's models, so no Google model's tier puts it
+    // ahead, such as a `pro`.
+    if (geminiLineupRank(id) != null) return 0;
     if (text_utils.containsIgnoreCase(id, "preview") or text_utils.containsIgnoreCase(id, "beta")) return 4;
-    if (text_utils.containsIgnoreCase(id, "haiku") or text_utils.containsIgnoreCase(id, "mini") or text_utils.containsIgnoreCase(id, "lite")) return 3;
+    // `mini` only as a word, as in `gpt-5.4-mini`: it is inside `gemini` and `minimax`.
+    if (text_utils.containsIgnoreCase(id, "haiku") or hasWordIgnoreCase(id, "mini") or text_utils.containsIgnoreCase(id, "lite")) return 3;
     if (text_utils.containsIgnoreCase(id, "flash")) return 2;
     if (text_utils.containsIgnoreCase(id, "opus") or
         text_utils.containsIgnoreCase(id, "sonnet") or
@@ -546,6 +550,18 @@ fn modelTierRank(id: []const u8) u8 {
         return 0;
     }
     return 1;
+}
+
+/// Whether `word` is in `id` with no letter or digit right before or after it.
+fn hasWordIgnoreCase(id: []const u8, word: []const u8) bool {
+    var start: usize = 0;
+    while (std.ascii.findIgnoreCasePos(id, start, word)) |at| : (start = at + 1) {
+        const end = at + word.len;
+        const starts_word = at == 0 or !std.ascii.isAlphanumeric(id[at - 1]);
+        const ends_word = end == id.len or !std.ascii.isAlphanumeric(id[end]);
+        if (starts_word and ends_word) return true;
+    }
+    return false;
 }
 
 const picker_provider_limit: usize = 2;
@@ -577,7 +593,7 @@ const gateway_google_prefix = "google/";
 
 /// Where `id`, bare or as AI Gateway's `google/<id>`, stands in
 /// `gemini_lineup`, or null for any other model.
-pub fn geminiLineupRank(id: []const u8) ?usize {
+fn geminiLineupRank(id: []const u8) ?usize {
     const bare = if (std.mem.startsWith(u8, id, gateway_google_prefix)) id[gateway_google_prefix.len..] else id;
     for (gemini_lineup, 0..) |lineup_id, rank| {
         if (std.mem.eql(u8, bare, lineup_id)) return rank;
@@ -1245,21 +1261,40 @@ test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever t
         .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 200, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
         .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 250, .has_tool_use = true },
+        .{ .id = @constCast("google/gemma-4-31b-it"), .model_type = @constCast("language"), .released = 600, .has_tool_use = true },
     };
 
     sort_utils.sort(ModelCatalogEntry, &entries, {}, compareModelCatalogEntries);
 
+    // The lineup is in the first tier, so no Google model, by tier or by
+    // release date, comes before it.
     const expected = [_][]const u8{
         "openai/gpt-5",
-        "xai/grok-4.7",
         "google/gemini-4-neon",
         "google/gemini-4-carbon",
         "google/gemini-4-hydrogen",
+        "google/gemini-2.5-pro",
+        "xai/grok-4.7",
+        "google/gemma-4-31b-it",
         "google/gemini-4-argon",
         "google/gemini-3.8-flash",
-        "google/gemini-2.5-pro",
     };
     for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
+}
+
+test "a mini tier needs mini as a word of the id, not inside gemini or minimax" {
+    for ([_][]const u8{ "openai/gpt-5.4-mini", "openai/o4-mini", "openai/gpt-4o-mini", "codex-mini-latest", "openai/gpt-5.1-codex-mini" }) |id| {
+        try std.testing.expectEqual(@as(u8, 3), modelTierRank(id));
+    }
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank("minimax/minimax-m3"));
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank("google/gemma-4-31b-it"));
+    try std.testing.expectEqual(@as(u8, 2), modelTierRank("google/gemini-3.8-flash"));
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("google/gemini-2.5-flash-lite"));
+    try std.testing.expectEqual(@as(u8, 0), modelTierRank("google/gemini-2.5-pro"));
+    inline for (gemini_lineup) |id| {
+        try std.testing.expectEqual(@as(u8, 0), modelTierRank(id));
+        try std.testing.expectEqual(@as(u8, 0), modelTierRank("google/" ++ id));
+    }
 }
 
 test "catalog order lists newer gpt and grok releases before older ones" {
