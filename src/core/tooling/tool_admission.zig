@@ -1020,11 +1020,7 @@ fn directGitPushBranch(
         // words after it are not the branch that git pushes.
         if (token.raw.len > 0 and token.raw[0] == '#') return null;
         if (!token.quoted and (command_lex.redirection_kind(token.value) != null or
-            std.mem.eql(u8, token.value, "|") or
-            std.mem.eql(u8, token.value, "||") or
-            std.mem.eql(u8, token.value, "&&") or
-            std.mem.eql(u8, token.value, ";") or
-            std.mem.eql(u8, token.value, "&"))) return null;
+            command_lex.isListOperator(token.value))) return null;
     }
     const branch = argv.tokens[argv.tokens.len - 1];
     if (branch.value.len == 0 or branch.value[0] == '-' or

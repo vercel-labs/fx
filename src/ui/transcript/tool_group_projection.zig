@@ -9254,7 +9254,7 @@ const ShortTextScan = struct {
                         '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
                         else => {},
                     }
-                    word_start = std.mem.findScalar(u8, word_delimiters, byte) != null;
+                    word_start = std.mem.findScalar(u8, command_lex.word_delimiters, byte) != null;
                 },
             }
         }
@@ -9320,7 +9320,7 @@ const ShortTextScan = struct {
                 }
                 continue;
             }
-            if (std.mem.findScalar(u8, word_delimiters, c) != null) break;
+            if (std.mem.findScalar(u8, command_lex.word_delimiters, c) != null) break;
             try delimiter.append(self.scratch, c);
         }
         self.index = scan;
@@ -9362,7 +9362,7 @@ const ShortTextScan = struct {
     /// A `\` that ends a comment or a here-document line joins nothing.
     fn atWordStart(self: *const ShortTextScan) bool {
         const at = self.joinedAt();
-        return at == 0 or std.mem.findScalar(u8, word_delimiters, self.command[at - 1]) != null;
+        return at == 0 or std.mem.findScalar(u8, command_lex.word_delimiters, self.command[at - 1]) != null;
     }
 
     /// The scan's byte, or the start of the line continuations that `escape`
@@ -9372,9 +9372,6 @@ const ShortTextScan = struct {
         return if (self.index == self.joined_until) self.joined_from else self.index;
     }
 
-    /// The bytes after which a new word starts: the shell's blanks and its operators.
-    const word_delimiters = command_lex.whitespace ++ ";&|()<>";
-
     /// Whether the `(` at the scan follows a word with no space, as a zsh
     /// glob qualifier or a ksh pattern does, and is no function's empty `()`.
     /// A line continuation may come before or after the `(`.
@@ -9382,7 +9379,7 @@ const ShortTextScan = struct {
         const at = self.joinedAt();
         const next = command_lex.skipLineContinuations(self.command, self.index + 1);
         if (at == 0 or next >= self.command.len or self.command[next] == ')') return false;
-        return std.mem.findScalar(u8, word_delimiters, self.command[at - 1]) == null;
+        return std.mem.findScalar(u8, command_lex.word_delimiters, self.command[at - 1]) == null;
     }
 
     /// Whether the `(` at the scan opens an array's words, as in
