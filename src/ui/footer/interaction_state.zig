@@ -1,6 +1,6 @@
 const std = @import("std");
 const approval_decision = @import("../../core/permissions/approval_decision.zig");
-const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
+const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
 const types = @import("../../core/shared/types.zig");
 const input_action = @import("../../core/input/input_action.zig");

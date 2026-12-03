@@ -38,7 +38,6 @@ src/core/tooling/
 
 src/core/permissions/
 # The approval prompt is screen code.
-!src/core/permissions/approval_prompt.zig
 
 src/core/hooks/
 src/core/modes/

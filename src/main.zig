@@ -190,7 +190,7 @@ const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
 const resume_projection = @import("ui/transcript/resume_projection.zig");
 const assistant_pacer = @import("ui/assistant/pacer.zig");
-const approval_prompt = @import("core/permissions/approval_prompt.zig");
+const approval_prompt = @import("host/permissions/approval_prompt.zig");
 const permission_request = @import("libfx/lib.zig").permission_request;
 
 const Allocator = std.mem.Allocator;

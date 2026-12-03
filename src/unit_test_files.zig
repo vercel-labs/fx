@@ -372,7 +372,7 @@ test {
     _ = @import("core/output/worker_status.zig");
     _ = @import("core/permissions/approval_amendment.zig");
     _ = @import("core/permissions/approval_decision.zig");
-    _ = @import("core/permissions/approval_prompt.zig");
+    _ = @import("host/permissions/approval_prompt.zig");
     _ = @import("host/permissions/auto_classifier.zig");
     _ = @import("host/permissions/auto_classifier_context.zig");
     _ = @import("core/permissions/command_admission.zig");

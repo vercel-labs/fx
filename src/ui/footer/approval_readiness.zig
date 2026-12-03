@@ -1,5 +1,5 @@
 const permission_request = @import("../../core/permissions/permission_request.zig");
-const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
+const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const interaction_state = @import("interaction_state.zig");
 const resize_runtime = @import("../resize_runtime.zig");
 

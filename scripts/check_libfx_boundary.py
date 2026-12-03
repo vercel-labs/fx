@@ -82,7 +82,7 @@ TUI_BOUND = (
     "src/core/agent/question_prompt.zig",
     "src/core/agent/wait_card.zig",
     "src/core/agent/presentation/",
-    "src/core/permissions/approval_prompt.zig",
+    "src/host/permissions/approval_prompt.zig",
 )
 # Areas whose host imports all go through lib.zig.
 CLOSED_AREAS: tuple[str, ...] = ("compactor", "skills", "MCP core", "subagent", "tool runner", "permissions")
