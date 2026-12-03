@@ -29,6 +29,7 @@ FlowLedger mutant-spin NoBusyFrames
 FlowLedger mutant-partial-counts-plan LedgerExact
 FlowLedger mutant-partial-drops-debt LedgerExact
 FlowLedger mutant-partial-moves-view LiveShown
+FlowLedger mutant-partial-scrolls-screen ScrollbackOrdered
 FlowLedger mutant-no-progress temporal
 FlowLedger mutant-stale-prepare LiveShown
 FlowLedger mutant-pacing-flag temporal

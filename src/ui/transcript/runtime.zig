@@ -512,6 +512,10 @@ const TranscriptRecoveryReceipt = struct {
     /// the terminal took only part of leaves them owed
     /// (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial).
     history_catchup_pending: bool = false,
+    /// The recorded frame wrote owed rows behind the live view. Rows it did
+    /// not scroll out never reached the terminal, because only the frame's
+    /// history append writes them, so the recovery does not scroll for them.
+    history_behind_live_view: bool = false,
 
     fn deinit(self: *TranscriptRecoveryReceipt, alloc: Allocator) void {
         self.retention_identity.deinit(alloc);
@@ -752,6 +756,10 @@ pub const TranscriptScrollFacts = struct {
     recovery_progress_compatible: bool = false,
     recovery_tracks_semantic_progress: bool = false,
     recovery_projection_deferred: bool = false,
+    /// The frame writes owed history rows behind the live view: they reach
+    /// scrollback only through the frame's history append, never by
+    /// scrolling the rows on screen.
+    history_behind_live_view: bool = false,
     /// The finality floor withheld release this frame (mutable rows above
     /// the viewport top), or final rows remain to settle beyond what this
     /// frame planned. Routes into history_catchup_pending at commit so the
@@ -791,6 +799,7 @@ pub const TranscriptTransition = struct {
     recovery_progress_compatible: bool = false,
     recovery_tracks_semantic_progress: bool = false,
     recovery_projection_deferred: bool = false,
+    history_behind_live_view: bool = false,
     body_disposition: TranscriptBodyDisposition = .paint,
     target_flow: []u8,
     // Painter borrows outlive sealing when the receipt keeps only a prefix.
@@ -10278,13 +10287,20 @@ pub const TranscriptRuntime = struct {
                 // drops that debt (`reconcileTranscriptCommitSourceWithRewriteMode`); the history debt
                 // the stable anchor derives settles through replay on a later
                 // frame.
-                const rebase_owes_nothing = receipt.projection_rebase_pending and
-                    !receipt.tracks_semantic_progress;
+                // Rows a frame owed behind the live view are on no screen,
+                // so scrolling cannot write them either: the commit keeps
+                // them owed, and the next frame writes them as a slice
+                // (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial).
+                const rebase_owes_nothing = (receipt.projection_rebase_pending and
+                    !receipt.tracks_semantic_progress) or receipt.history_behind_live_view;
                 if (rebase_owes_nothing and candidate_semantic_rows > 0) {
                     debug_trace.logf(
                         "scroll",
-                        "transcript_recovery_debt_deferred semantic_rows={d} reason=projection_rebase_untracked",
-                        .{candidate_semantic_rows},
+                        "transcript_recovery_debt_deferred semantic_rows={d} reason={s}",
+                        .{
+                            candidate_semantic_rows,
+                            if (receipt.history_behind_live_view) "history_behind_live_view" else "projection_rebase_untracked",
+                        },
                     );
                 }
                 const semantic_rows, const semantic_progress_rows = if (rebase_owes_nothing)
@@ -10595,6 +10611,7 @@ pub const TranscriptRuntime = struct {
             .finality_hold = finality_hold,
             .recovery_progress_compatible = !recovery_rebase,
             .recovery_tracks_semantic_progress = source_compatible or geometry_rebase,
+            .history_behind_live_view = replay_behind_live_view and semantic_rows > 0,
         };
     }
 
@@ -12244,6 +12261,7 @@ pub const TranscriptRuntime = struct {
             .recovery_progress_compatible = scroll_facts.recovery_progress_compatible,
             .recovery_tracks_semantic_progress = scroll_facts.recovery_tracks_semantic_progress,
             .recovery_projection_deferred = scroll_facts.recovery_projection_deferred,
+            .history_behind_live_view = scroll_facts.history_behind_live_view,
             .body_disposition = target.body_disposition,
             .target_flow = target_flow,
             .presentation_flow = presentation_flow,
@@ -12565,6 +12583,7 @@ pub const TranscriptRuntime = struct {
                 .row_provenance = transition.row_provenance,
                 .normal_buffer_recovery_pending = transition.normal_buffer_recovery_pending,
                 .history_catchup_pending = transition.history_catchup_pending,
+                .history_behind_live_view = transition.history_behind_live_view,
             } };
             transition.target_flow = &.{};
             transition.row_provenance = &.{};

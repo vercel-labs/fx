@@ -12359,7 +12359,7 @@ fn expectPartialFrameKeepsOwedRows(partial_frame: usize, cut: PartialFrameSink) 
                 std.debug.print("partial frame test: the partial frame {d} failed: {s}; {any}\n", .{ frames, @errorName(err), h.shell.transcriptCommitDiagnostic() });
                 return err;
             };
-            try std.testing.expect(partial.accepted > 0);
+            try std.testing.expectEqual(.terminal_partial_write, h.last_frame.shadow_state);
             continue;
         }
         if (frames > partial_frame and try fillWritten(&h)) break;
@@ -12382,6 +12382,12 @@ test "a partial frame in the middle of a resumed fill keeps every owed row owed"
     // The terminal takes the history rows and all but the last bytes of the
     // live view behind them.
     try expectPartialFrameKeepsOwedRows(2, .{ .file = undefined, .leave = 16 });
+}
+
+test "a frame the terminal took none of in the middle of a resumed fill keeps every owed row owed" {
+    // Nothing of the frame reaches the terminal, so its history slice never
+    // reached scrollback; scrolling the live view cannot write it.
+    try expectPartialFrameKeepsOwedRows(2, .{ .file = undefined, .accept = 0 });
 }
 
 test "a partial first frame of a resumed fill keeps every row owed" {

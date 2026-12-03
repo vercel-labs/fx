@@ -52,6 +52,9 @@
 \*                                them as written.
 \*   "mutant_partial_moves_view"  the rows a partly written frame wrote move
 \*                                the live view's top too, past the flow.
+\*   "mutant_partial_scrolls_screen" the recovery after a partly written frame
+\*                                scrolls the rows on screen out for the rows
+\*                                the frame still owed, which are on no screen.
 \*   "mutant_spin"                frames whenever any debt is left, even one no
 \*                                frame can move (busy loop).
 \*   "mutant_drop_debt"           a live row's replacement drops the debt.
@@ -248,9 +251,13 @@ FramePartial ==
                 scrolled == Len(res[2]) - Len(sb)
                 p2 == Max(0, pres - scrolled)
                 applied == scrolled - (pres - p2)
-            IN /\ sb' = res[2]
+                \* mutant_partial_scrolls_screen: the recovery scrolls a row
+                \* of the screen out for a row the slice still owed.
+                k == IF Variant = "mutant_partial_scrolls_screen" /\ pub > applied /\ p2 < S
+                     THEN 1 ELSE 0
+            IN /\ sb' = res[2] \o SubSeq(res[1], p2 + 1, p2 + k)
                /\ pres' = p2
-               /\ ledger' = ledger + (CASE Variant = "mutant_partial_counts_plan" -> Max(0, Len(slice) - S)
+               /\ ledger' = ledger + k + (CASE Variant = "mutant_partial_counts_plan" -> Max(0, Len(slice) - S)
                                         [] Variant = "mutant_partial_drops_debt" -> Gap
                                         [] OTHER -> applied)
                /\ screen' = PaintFrom(res[1], p2,
