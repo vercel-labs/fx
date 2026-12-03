@@ -1078,6 +1078,37 @@ test "command risk note sees a removal after a line continuation at the start of
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("echo a;\\\ngit reset --hard").?);
 }
 
+test "command risk note reads line continuations only where the shell removes them" {
+    // Each case runs `rm` in sh, dash, bash, and zsh exactly when it gets a note.
+    for ([_][]const u8{
+        "echo 'a;\\\nrm -rf /tmp/x'",
+        "echo \"a;\\\nrm -rf /tmp/x\"",
+        // The joined word is the assignment `FOO=1rm`, so `-rf` is the program.
+        "FOO=1\\\nrm -rf /tmp/x",
+        // `\\` is a literal backslash, so the joined program is `\rm`.
+        "\\\\\\\nrm -rf /tmp/x",
+        "\\\n",
+        "\\\n\\\n",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+        try std.testing.expect(command_safer_alternative_for(command) == null);
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    for ([_][]const u8{
+        // After `\\` the newline ends the command, so `rm` starts the next one.
+        "\\\\\nrm -rf /tmp/x",
+        "FOO=1 BAR=2 \\\nrm -rf /tmp/x",
+        "FOO=1 \\\nBAR=2 \\\nrm -rf /tmp/x",
+        "FOO=1\\\n BAR=2 rm -rf /tmp/x",
+        "rm -rf /tmp/x \\\n",
+        // A comment ends at its newline, even after a backslash.
+        "# a \\\nrm -rf /tmp/x",
+        "echo a #\\\nrm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+}
+
 test "semantic annotation ignores unknown base command" {
     try std.testing.expect(semantic_exit_annotation("python3 myscript.py", 1, "") == null);
 }
@@ -1089,4 +1120,85 @@ test "semantic annotation ignores default nonzero command" {
 test "semantic annotation handles empty and malformed input" {
     try std.testing.expect(semantic_exit_annotation("", 1, "") == null);
     try std.testing.expect(semantic_exit_annotation("grep 'unterminated", 1, "") == null);
+}
+
+/// Pieces of generated commands: the programs, wrappers, and options the
+/// policy reads, and the quotes, escapes, comments, line continuations, and
+/// operators that decide where a command starts.
+const fuzz_fragments = [_][]const u8{
+    " ",      "\t",    "\n",     "\r",       "\\\n", "\\",     "'",       "\"",
+    "#",      ";",     "|",      "||",       "&",    "&&",     ">",       "<",
+    "2>&1",   "$(",    ")",      "`",        "=",    "-",      "--",      "rm",
+    "-rf",    "rmdir", "unlink", "shred",    "-n",   "/tmp/x", "git",     "reset",
+    "--hard", "clean", "-fd",    "checkout", ".",    "-C",     "sudo",    "doas",
+    "su",     "-c",    "-u",     "root",     "env",  "nice",   "timeout", "5",
+    "CI=1",   "FOO=",  "--help", "grep",     "find", "diff",   "test",    "[",
+    "cat",    "ls",
+};
+
+const fuzz_exit_codes = [_]i64{ 0, 1, 2, 127, -1 };
+
+const fuzz_stderr = [_][]const u8{ "", "find: 'x': Permission denied", "Operation not permitted", "grep: x: No such file" };
+
+fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (0..smith.valueRangeAtMost(u8, 0, 24)) |_| {
+        if (smith.boolWeighted(7, 1)) {
+            try out.writeAll(fuzz_fragments[smith.index(fuzz_fragments.len)]);
+            continue;
+        }
+        var raw: [4]u8 = undefined;
+        try out.writeAll(raw[0..smith.slice(&raw)]);
+    }
+}
+
+/// A command that runs nothing gets no note, no safer path, and no exit note.
+fn expectNoPolicyText(command: []const u8, stderr_text: []const u8) !void {
+    try std.testing.expect(destructive_effect_for(command) == null);
+    try std.testing.expect(command_safer_alternative_for(command) == null);
+    try std.testing.expect(semantic_exit_annotation(command, 1, stderr_text) == null);
+}
+
+fn fuzzPolicy(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    writeFuzzCommand(smith, &writer) catch |err| switch (err) {
+        // A full buffer ends the command early, which is still a command.
+        error.WriteFailed => {},
+    };
+    const command = writer.buffered();
+    const exit_code = fuzz_exit_codes[smith.index(fuzz_exit_codes.len)];
+    const stderr_text = fuzz_stderr[smith.index(fuzz_stderr.len)];
+
+    if (destructive_effect_for(command)) |risk| {
+        try std.testing.expectEqualStrings(risk_note_for(risk), command_risk_note_for(command).?);
+        try std.testing.expectEqualStrings(safer_alternative_for_risk(risk), command_safer_alternative_for(command).?);
+    } else {
+        try std.testing.expect(command_risk_note_for(command) == null);
+    }
+
+    if (semantic_exit_annotation(command, exit_code, stderr_text)) |annotation| {
+        try std.testing.expectEqual(1, exit_code);
+        if (std.mem.eql(u8, annotation, "note: some paths could not be read")) {
+            try std.testing.expect(looks_like_find_access_issue(stderr_text));
+        }
+    }
+
+    // Text in single quotes is one argument, and a comment runs nothing.
+    var wrapped_buffer: [buffer.len + 8]u8 = undefined;
+    if (std.mem.findScalar(u8, command, '\'') == null) {
+        var wrapped: std.Io.Writer = .fixed(&wrapped_buffer);
+        try wrapped.print("echo '{s}'", .{command});
+        try expectNoPolicyText(wrapped.buffered(), stderr_text);
+    }
+    if (std.mem.findScalar(u8, command, '\n') == null) {
+        var wrapped: std.Io.Writer = .fixed(&wrapped_buffer);
+        try wrapped.print("# {s}", .{command});
+        try expectNoPolicyText(wrapped.buffered(), stderr_text);
+    }
+}
+
+test "policy notes on generated commands agree and never come from quoted or comment text" {
+    try std.testing.fuzz({}, fuzzPolicy, .{
+        .corpus = &(.{""} ++ @import("fuzz_corpus").command_policy.*),
+    });
 }
