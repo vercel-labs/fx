@@ -5536,6 +5536,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "file_link_root",
     "saved_calls_root",
     "painting",
+    "history_slice_bytes",
     "footer_viewport",
     "extra_input_rows",
     "footer_reserved_base_rows",
@@ -5764,6 +5765,9 @@ pub const TranscriptRuntime = struct {
     /// every row above it; later frames write those rows a slice at a time
     /// (`tests/tla/flow_ledger/FlowLedger.tla` SessionSwitch).
     installed_flow_unwritten: bool = false,
+    /// The most history bytes one frame writes while rows are owed. Tests
+    /// make it small, so a short history takes many slices.
+    history_slice_bytes: usize = history_bytes_per_frame,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
     footer_reserved_base_rows: u16 = 3,
@@ -10344,7 +10348,7 @@ pub const TranscriptRuntime = struct {
         // FrameBudget). Rows a taller footer displaces join the debt in
         // flow order.
         const owed_slice_end: u32 = if (history_behind_viewport or anchor.normal_buffer_recovery_pending)
-            anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset)
+            anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes)
         else
             std.math.maxInt(u32);
         const geometry_history_end = @min(target_offset, owed_slice_end);
@@ -11226,24 +11230,18 @@ pub const TranscriptRuntime = struct {
     ) ?TransitionHistoryReplay {
         if (!self.committedLayoutMatches(anchor)) return null;
         if (self.resize_history_row_delta != null) return null;
+        // Every byte up to the slice's end must be what the last frame
+        // committed, owed rows included: scrollback cannot change a row once
+        // it is written, so a row that is still changing, such as a tool
+        // group's count, waits until a frame shows it unchanged. Saved rows
+        // owed behind the live view do not change, so they wait for nothing
+        // (`tests/tla/flow_ledger/FlowLedger.tla` Completes).
         const committed_flow = flowPrefixBeforeTail(anchor.flow, anchor.retention_identity.lines);
-        // Rows owed behind the live view were never written, so only the
-        // bytes already in scrollback must match; the replay writes the owed
-        // rows from the current flow (`tests/tla/flow_ledger/FlowLedger.tla`
-        // Completes).
-        const compared_flow = if (historyOwedBehindView(anchor)) written: {
-            const written_end = transcript_painter.preparedTranscriptFlowOffsetForVisualOffset(
-                prepared,
-                self.layout.cols,
-                anchor.history_visual_offset,
-            ) orelse return null;
-            break :written committed_flow[0..@min(written_end, committed_flow.len)];
-        } else committed_flow;
         return compatibleHistoryReplayRange(
             prepared,
             self.layout.cols,
             target_flow,
-            compared_flow,
+            committed_flow,
             anchor.history_visual_offset,
             target_history_visual_offset,
         );
@@ -15747,13 +15745,14 @@ test "a line fx wrote marks the text entry that shows it, and nothing else" {
     try std.testing.expect(copy.assistant_turn.operational);
 }
 
-/// How many rows from visual row `first_row` fit in `history_bytes_per_frame`
-/// of flow bytes: at least one, so a row longer than the budget still moves,
-/// and at most the rows one replay counts (`TransitionHistoryReplay.clear_rows`).
+/// How many rows from visual row `first_row` fit in `budget` flow bytes: at
+/// least one, so a row longer than the budget still moves, and at most the
+/// rows one replay counts (`TransitionHistoryReplay.clear_rows`).
 fn historySliceRows(
     prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
     cols: u16,
     first_row: u32,
+    budget: usize,
 ) u32 {
     const rows_left: u32 = @min(prepared.sourceTotalVisualRows() -| first_row, std.math.maxInt(u16));
     if (rows_left == 0) return 0;
@@ -15763,7 +15762,7 @@ fn historySliceRows(
     while (too_many - fits > 1) {
         const rows = fits + (too_many - fits) / 2;
         const end = flowOffsetBeforeVisualRow(prepared, cols, first_row + rows);
-        if (end -| start <= history_bytes_per_frame) fits = rows else too_many = rows;
+        if (end -| start <= budget) fits = rows else too_many = rows;
     }
     return fits;
 }
@@ -15792,7 +15791,7 @@ fn expectHistorySlices(alloc: Allocator, row_text: []const u8, rows: usize, firs
     var metrics: Metrics = .{};
     var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &source, .{ .top = 1, .bottom = 4 });
     defer prepared.deinit(alloc);
-    try std.testing.expectEqual(expected, historySliceRows(&prepared, 80, first_row));
+    try std.testing.expectEqual(expected, historySliceRows(&prepared, 80, first_row, history_bytes_per_frame));
 }
 
 test "a history slice holds one byte budget of rows, oldest first, and at most the rows one replay counts" {

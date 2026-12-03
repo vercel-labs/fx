@@ -2,6 +2,7 @@
 // and `tests/tla/drivers/flow_ledger/driver.ts`: it seeds a session with a
 // numbered history, resumes it with a live turn, and reads what each frame
 // showed from fx's own terminal tape (`FX_RECORD`).
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +19,7 @@ import {
   heldFakeGatewayFinalText,
   shellQuote,
   startDynamicFakeGateway,
+  tmuxRawPasteFlags,
 } from "./tmux-helpers";
 
 export const TIMEOUT = 30_000;
@@ -42,7 +44,7 @@ export type Scenario = {
   tool?: "read" | "storm";
   /// Runs while the history is still owed, after the prompt is sent. `trace`
   /// reads fx's trace so far.
-  duringFill?: (terminal: TmuxSession, trace: () => string) => Promise<void>;
+  duringFill?: (terminal: TmuxSession, trace: () => string, steps: FillSteps) => Promise<void>;
   /// Sends Esc while the turn's request waits, then a second prompt.
   escThenSecond?: boolean;
   /// Runs once every history row is written, while the turn still waits.
@@ -50,6 +52,16 @@ export type Scenario = {
   /// The fx build to run; the tape is read with this checkout's build.
   bin?: string;
 };
+
+/// Steps that need the session's own tmux server.
+export type FillSteps = {
+  /// The terminal turns light, or dark again on the next call, as a real one
+  /// reports it: tmux answers fx's background query from the pane's style,
+  /// after the theme notification.
+  switchTheme: () => void;
+};
+
+let socketCounter = 0;
 
 export async function waitFor(predicate: () => boolean, what: string, timeout = TIMEOUT * 4) {
   const deadline = Date.now() + timeout;
@@ -186,8 +198,9 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       ? " -r"
       : ` --resume ${shellQuote(sessionId)}${scenario.send === "launch" ? ` ${shellQuote(PROMPT)}` : ""}`;
     const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(bin)}${args}`;
+    const socketName = `fx-resume-fill-${process.pid}-${++socketCounter}-${Date.now()}`;
     terminal = await TmuxSession.create({
-      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true, socketName,
       width: 100, height: 40, startupWaitMs: 0, minimumHistoryLines: scenario.lines * 5 + 5000, stderrPath,
     });
     const trace = () => readFileSync(tracePath, "utf8");
@@ -203,7 +216,19 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       if (historyWritten(trace())) throw new Error("The history was written before the prompt could land in it.");
       await terminal.sendText(PROMPT);
     }
-    await scenario.duringFill?.(terminal, trace);
+    const session = terminal;
+    let light = false;
+    await scenario.duringFill?.(terminal, trace, {
+      switchTheme: () => {
+        light = !light;
+        const tmux = (args: string[], input?: Buffer) =>
+          execFileSync("tmux", ["-L", socketName, ...args], { input, stdio: ["pipe", "pipe", "pipe"] });
+        tmux(["set-option", "-p", "-t", session.name, "window-style", light ? "bg=#ffffff" : "bg=#000000"]);
+        const buffer = `${session.name}-theme`;
+        tmux(["load-buffer", "-b", buffer, "-"], Buffer.from(light ? "\x1b[?997;2n" : "\x1b[?997;1n"));
+        tmux(["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", session.name]);
+      },
+    });
     await waitFor(() => held, "the turn's request");
     if (scenario.escThenSecond) {
       // The first Esc arms the stop and the second stops the turn. Typing

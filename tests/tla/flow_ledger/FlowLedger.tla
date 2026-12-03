@@ -20,7 +20,11 @@
 \*
 \* The flow: history rows <<"h", gen, i>> (immutable), then live rows
 \* <<"l", gen, j, version>>. A live row is final once j <= liveFinal; only
-\* final rows may reach scrollback, because a row there can never change. A
+\* final rows may reach scrollback, because a row there can never change. The
+\* code writes a row behind the live view only when the finality floor allows
+\* it and the row's bytes are what the last frame committed
+\* (`compatibleCommittedHistoryReplayRange`); a row still changing, such as a
+\* growing tool group's count, waits. A
 \* prompt sent but not yet in the store shows as its card, <<"c", gen>>, at
 \* the bottom of the live view; it never reaches scrollback.
 \*

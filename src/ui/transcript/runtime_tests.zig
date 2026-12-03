@@ -15844,9 +15844,10 @@ test "a rewrite inside rows owed behind the live view still gets every row writt
     try std.testing.expect(first.visual_offset > 0);
     try std.testing.expect(first.history_catchup_pending);
 
-    // An owed row changes before any of them is written, as a theme change
-    // rewrites every row's bytes. The rows are on no screen, so the replay
-    // writes the new bytes.
+    // An owed row changes before any of them is written, as a regrouped
+    // tool call rewrites a row's bytes. The frame that sees the change
+    // commits the new bytes and writes nothing, since a row still changing
+    // must not reach scrollback; the next frame writes every row.
     const rewritten = "ROW-00\n" ++ recovered_grown_flow["row-00\n".len..];
     var frames: usize = 0;
     while (frames < 3) : (frames += 1) {
@@ -15856,8 +15857,8 @@ test "a rewrite inside rows owed behind the live view still gets every row writt
     }
     const anchor = runtime.transcript_commit_state.stable;
     try std.testing.expectEqual(anchor.visual_offset, anchor.history_visual_offset);
-    // One frame writes them: the rewrite does not cost a frame of its own.
-    try std.testing.expectEqual(@as(usize, 0), frames);
+    // The rewrite costs one frame, and only one.
+    try std.testing.expectEqual(@as(usize, 1), frames);
 }
 
 // Rows of 19 characters fit 20 columns and wrap to two rows at 12 columns.

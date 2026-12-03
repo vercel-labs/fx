@@ -12,6 +12,8 @@
 //   CtrlOOpen,     Ctrl+O opened and closed;
 //   CtrlOClose
 //   Resize         the terminal made smaller and back;
+//   Theme          the terminal turns light, or dark again, which redraws
+//                  the whole transcript in one frame, as a resize does;
 //   keys           letters typed into the composer and cleared, which the
 //                  model treats as a frame with nothing owed changing;
 //   Esc            the turn stopped with Esc, then a second prompt.
@@ -21,8 +23,9 @@
 // complete frame from its first until the reply, except while Ctrl+O's view
 // covers it), ScrollbackOrdered (every history row once, in order, and each
 // prompt once), and FrameBudget (no frame over one byte budget plus a
-// screen). A resize keeps main's one-frame replay, so FrameBudget is not
-// checked on walks that resize; the model makes the same exception.
+// screen). A resize and a theme change keep main's one-frame replay, so
+// FrameBudget is not checked on walks that resize or change the theme; the
+// model makes the same exception.
 //
 // Runs on request, from the repository root after `zig build`:
 //   bun tests/tla/drivers/flow_ledger/driver.ts
@@ -40,8 +43,9 @@ import { existsSync } from "node:fs";
 import { FX_BIN } from "../../../evals/eval-helpers";
 import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, resetFrames, resumeWithLiveTurn, waitFor, type Scenario } from "../../../e2e/resume-fill-harness";
 import type { TmuxSession } from "../../../e2e/tmux-helpers";
+import type { FillSteps } from "../../../e2e/resume-fill-harness";
 
-type Action = "ctrl_o" | "resize" | "keys";
+type Action = "ctrl_o" | "resize" | "keys" | "theme";
 type Walk = {
   send: Scenario["send"];
   tool: NonNullable<Scenario["tool"]>;
@@ -91,7 +95,7 @@ function pick<T>(next: (n: number) => number, values: readonly T[]): T {
 function planWalk(next: (n: number) => number): Walk {
   const during: Action[] = [];
   const steps = next(4);
-  for (let i = 0; i < steps; i++) during.push(pick(next, ["ctrl_o", "resize", "keys"] as const));
+  for (let i = 0; i < steps; i++) during.push(pick(next, ["ctrl_o", "resize", "keys", "theme"] as const));
   return {
     send: pick(next, ["launch", "typed", "picker"] as const),
     tool: pick(next, ["read", "storm"] as const),
@@ -100,18 +104,22 @@ function planWalk(next: (n: number) => number): Walk {
   };
 }
 
-/// Resizes, then waits for the resize's one-frame replay to commit, so the
-/// next step does not land inside that long frame.
-async function resizeAndSettle(terminal: TmuxSession, trace: () => string, width: number, height: number) {
+/// Runs `change`, then waits for the one-frame replay it causes to commit,
+/// so the next step does not land inside that long frame.
+async function changeAndSettle(trace: () => string, change: () => void | Promise<void>, what: string) {
   const before = resetFrames(trace()).planned;
-  await terminal.resizeWindow(width, height);
+  await change();
   await waitFor(() => {
     const frames = resetFrames(trace());
     return frames.planned > before && frames.committed;
-  }, `the replay after a resize to ${width}x${height}`, TIMEOUT);
+  }, `the replay after ${what}`, TIMEOUT);
 }
 
-async function runAction(terminal: TmuxSession, trace: () => string, action: Action) {
+async function resizeAndSettle(terminal: TmuxSession, trace: () => string, width: number, height: number) {
+  await changeAndSettle(trace, () => terminal.resizeWindow(width, height), `a resize to ${width}x${height}`);
+}
+
+async function runAction(terminal: TmuxSession, trace: () => string, steps: FillSteps, action: Action) {
   await terminal.waitForComposer(TIMEOUT);
   switch (action) {
     case "ctrl_o":
@@ -126,6 +134,9 @@ async function runAction(terminal: TmuxSession, trace: () => string, action: Act
     case "keys":
       await terminal.sendLiteral("abc");
       await terminal.sendKeys("C-u");
+      break;
+    case "theme":
+      await changeAndSettle(trace, steps.switchTheme, "a theme change");
       break;
   }
   await terminal.waitForComposer(TIMEOUT);
@@ -144,8 +155,8 @@ async function checkWalk(walk: Walk, hiddenExpected: number): Promise<string[]> 
     send: walk.send,
     tool: walk.tool,
     escThenSecond: walk.esc,
-    duringFill: walk.during.length === 0 ? undefined : async (terminal, trace) => {
-      for (const action of walk.during) await runAction(terminal, trace, action);
+    duringFill: walk.during.length === 0 ? undefined : async (terminal, trace, steps) => {
+      for (const action of walk.during) await runAction(terminal, trace, steps, action);
     },
   });
   const problems: string[] = [];
@@ -158,7 +169,7 @@ async function checkWalk(walk: Walk, hiddenExpected: number): Promise<string[]> 
   if (!frames.shown || frames.hidden !== hiddenExpected) {
     problems.push(`LiveShown: shown=${frames.shown} hidden=${frames.hidden} first=${frames.first_hidden}`);
   }
-  if (!walk.during.includes("resize") && frames.largest_write > FRAME_BYTES) {
+  if (!walk.during.includes("resize") && !walk.during.includes("theme") && frames.largest_write > FRAME_BYTES) {
     problems.push(`FrameBudget: a frame wrote ${frames.largest_write} bytes`);
   }
   return problems;
