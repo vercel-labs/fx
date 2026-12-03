@@ -15,13 +15,22 @@
 // is red: the TUI holds its session lock with a PID only, so no socket listens and no
 // record is written. The second-process refusals must hold before and after S14a-2.
 // No model call: the fake Gateway answers each request. The TUI gets a fake AI_GATEWAY_API_KEY
-// value, which only the fake Gateway on 127.0.0.1 receives; no real key is read.
+// value, and no real key is read. The TUI needs some key value to start a turn at all: without
+// one it stops at "fx needs access to Vercel AI Gateway". The value is a literal that is not a
+// secret, and the TUI sends it only to the fake Gateway, whose URL this driver pins to 127.0.0.1.
+// Both real keys stay unset in the shell that runs the driver.
+//
+// Each run's observations are also checked by TLC: the trace module tests/tla/acp/
+// AcpTuiLeaderTrace.tla, through trace.ts. Today's run is a behavior of the planted
+// tui-lock-before-listen config with no record. The rules model must accept it once S14a-2 lands.
 import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { binary } from "../../lib/context";
+import { outDir } from "./tlc";
+import { RULES, TODAY, type Observation, validate } from "./trace";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv } from "../../../../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
@@ -192,22 +201,30 @@ async function main(): Promise<void> {
     FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
   });
   const tuiOptions = { cmd: shellQuote(binary), cwd: workspace, env, width: 120, height: 40, isolated: true, remainOnExit: true };
+  // What the driver observed, in order, for the TLC trace check.
+  const seen: Observation[] = [];
 
   try {
     // 1. The first turn starts the session, which goes live and takes its lock.
     const tui = await TmuxSession.create(tuiOptions);
     await tui.waitForComposer(TIMEOUT_MS);
+    seen.push({ op: "start", who: "p1", found: "-" });
     await tui.sendText("first turn");
     await tui.waitForReplyAndTurnEnd("TUI_LEADER_FIRST", TIMEOUT_MS);
     const held = heldLock(home);
     const folders = leaderFolders(tmp);
     check("ListenFirst", held === undefined || folders.length > 0, `lock ${held ? "holds bytes" : "is empty"}, leader folders ${folders.length}`);
     const record = held ? recordOf(held.bytes) : null;
+    if (folders.length > 0) seen.push({ op: "listen", who: "p1", found: "-" });
+    if (held) seen.push({ op: "lock", who: "p1", found: "-" });
+    if (record) seen.push({ op: "record", who: "p1", found: "-" });
     check("RecordFollowsLock", record !== null, record ? "lock holds a record" : `lock holds ${JSON.stringify(held?.bytes ?? "")}`);
 
     // 2. A JSON-RPC test client on the socket the record names.
     const sessionId = held ? basename(dirname(held.path)) : "";
+    seen.push({ op: "read", who: "reader", found: record ? "record" : "none" });
     const probe = record ? await talk(record.socket, [INIT, NOTIFICATION], 99, 1_500) : { connected: false, replies: [] as string[] };
+    if (probe.connected && record) seen.push({ op: "connect", who: "reader", found: "-" });
     check("Connect", probe.connected, record ? (probe.connected ? "socket accepts a connection" : "socket refuses the connection") : "no socket named by the lock");
     const parsed = probe.replies.map((line) => JSON.parse(line));
     const refused = parsed.length === 1 && parsed[0].id === 1 && parsed[0].error?.code === -32601 && parsed[0].result === undefined;
@@ -229,15 +246,24 @@ async function main(): Promise<void> {
     const ended = await paneDead(tui, TIMEOUT_MS);
     const afterQuit = locks(home).map((lock) => lock.bytes).join("");
     const exit = tui.paneStatus().status;
+    if (record) seen.push({ op: "clear", who: "p1", found: "-" });
+    if (held && afterQuit.trim() === "") seen.push({ op: "unlock", who: "p1", found: "-" });
+    if (ended) seen.push({ op: "exit", who: "p1", found: "-" });
     check("NormalExitClears", ended && afterQuit.trim() === "" && leaderFolders(tmp).length === 0 && exit === 0, `ended ${ended}, lock ${JSON.stringify(afterQuit)}, folders ${leaderFolders(tmp).length}, exit ${exit}`);
 
     // 5. A second turn, then kill -9: the record and folder stay on disk.
     const tui2 = await TmuxSession.create(tuiOptions);
     await tui2.waitForComposer(TIMEOUT_MS);
+    seen.push({ op: "start", who: "p2", found: "-" });
     await tui2.sendText("second turn");
     await tui2.waitForReplyAndTurnEnd("TUI_LEADER_SECOND", TIMEOUT_MS);
+    if (leaderFolders(tmp).length > 0) seen.push({ op: "listen", who: "p2", found: "-" });
+    const held2 = heldLock(home);
+    if (held2) seen.push({ op: "lock", who: "p2", found: "-" });
+    if (held2 && recordOf(held2.bytes)) seen.push({ op: "record", who: "p2", found: "-" });
     const pid = tui2.processPid();
     process.kill(pid, "SIGKILL");
+    seen.push({ op: "crash", who: "p2", found: "-" });
     await paneDead(tui2, TIMEOUT_MS);
     const crashed = heldLock(home);
     const crashedRecord = crashed ? recordOf(crashed.bytes) : null;
@@ -264,6 +290,13 @@ async function main(): Promise<void> {
     rmSync(tmp, { recursive: true, force: true });
     rmSync(workspace, { recursive: true, force: true });
   }
+
+  // The run, as TLC checks it. The rules model must accept it: that is S14a-2's rule set.
+  const dir = outDir("acp-tui-leader-trace");
+  const today = await validate(seen, join(dir, "today"), TODAY);
+  const rules = await validate(seen, join(dir, "rules"), RULES);
+  console.log(`trace: ${seen.length} observations; today's model ${today.verdict}, rules model ${rules.verdict}`);
+  check("TraceRules", rules.verdict === "ACCEPTED", rules.firstDivergence ? `the rules model rejects observation ${rules.firstDivergence.step}: ${JSON.stringify(rules.firstDivergence.observation)}` : `rules model ${rules.verdict}`);
 
   const failed = verdicts.filter((v) => !v.ok);
   console.log(`\n${verdicts.length - failed.length} of ${verdicts.length} rules hold`);
