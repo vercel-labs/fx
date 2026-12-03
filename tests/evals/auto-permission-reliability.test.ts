@@ -101,6 +101,7 @@ function createRoot(): Root {
   const root = realpathSync(
     mkdtempSync(join("/tmp", "fx-auto-permission-eval-")),
   );
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const external = join(root, "external");
@@ -117,7 +118,6 @@ function createRoot(): Root {
       permission: {},
     }),
   );
-  roots.push(root);
   return {
     root,
     home,

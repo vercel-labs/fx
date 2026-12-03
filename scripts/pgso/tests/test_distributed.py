@@ -177,6 +177,25 @@ class WorkflowContractTests(unittest.TestCase):
                 for artifact in names:
                     self.assertTrue(artifact.startswith(prefix), artifact)
 
+    def test_linux_unit_tests_are_sharded_three_ways_and_gated_by_aggregate(self) -> None:
+        for name, prefix in (
+            ("pgso-linux-arm64.yml", "pgso-linux-arm64-"),
+            ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-"),
+        ):
+            workflow = (self.workflows / name).read_text()
+            unit_job = _job(workflow, "unit-tests")
+            aggregate = _job(workflow, "aggregate")
+            with self.subTest(workflow=name):
+                self.assertIn("shard: [1, 2, 3]\n", unit_job)
+                self.assertIn("fail-fast: false\n", unit_job)
+                self.assertIn("python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\n", unit_job)
+                self.assertIn('--shard "${{ matrix.shard }}/3"', unit_job)
+                self.assertIn(
+                    f"name: {prefix}unit-tests-${{{{ github.sha }}}}-shard-${{{{ matrix.shard }}}}-attempt-${{{{ github.run_attempt }}}}",
+                    unit_job,
+                )
+                self.assertIn("needs: [unit-tests, candidate, behavior, startup, heavy]", aggregate)
+
     def test_linux_shards_carry_the_startup_profiles_and_the_control_link(self) -> None:
         for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
             workflow = (self.workflows / name).read_text()

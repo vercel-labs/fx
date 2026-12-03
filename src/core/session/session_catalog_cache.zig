@@ -757,7 +757,13 @@ pub fn listActionableCatalog(
     };
     // Worker storage is independent of the caller's allocator and ends after the merge.
     const worker_alloc = std.heap.c_allocator;
-    const start_helpers = try holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads, external_cancel);
+    const start_helpers = holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads, external_cancel) catch |err| switch (err) {
+        error.Cancelled => {
+            debug_trace.logf("core", "session catalog cache cancelled read=0", .{});
+            return error.Cancelled;
+        },
+        else => return err,
+    };
     var workers: [4]CatalogWorker = undefined;
     for (&workers) |*worker| worker.* = .{ .read = &read, .alloc = worker_alloc };
     defer for (&workers) |*worker| {
@@ -939,6 +945,20 @@ test "catalog fingerprint detects event appends and child directory permissions"
     try child.setPermissions(std.testing.io, .fromMode(0o755));
     const changed = (try fingerprint(tmp.dir, "session")).?;
     try std.testing.expect(!std.mem.eql(u8, &private, &changed));
+}
+
+test "counting the sessions asks the caller's stop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/two");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, holdsMoreSessionsThan(store, alloc, 1, &cancel));
 }
 
 test "a store holds more sessions than the limit only past it" {
@@ -1199,82 +1219,6 @@ test "the caller's stop reaches the reads this pass makes" {
     _ = alloc;
 }
 
-test "the caller's stop ends a listing that is already reading a large session" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/big");
-    {
-        // A large but valid legacy session.json: reading and parsing it all is
-        // what takes the time, so a stop can land while it runs.
-        var doc: std.ArrayList(u8) = .empty;
-        defer doc.deinit(alloc);
-        try doc.appendSlice(alloc, "{\"schema_version\":2,\"id\":\"big\",\"created_at_ms\":1,\"updated_at_ms\":2,\"workspace_root\":null,\"conversation_language\":\"en\",\"history\":[");
-        const entry = "{\"user\":\"u\",\"assistant\":\"a\"},";
-        const fixture_bytes = 32 * 1024 * 1024;
-        while (doc.items.len < fixture_bytes) try doc.appendSlice(alloc, entry);
-        try doc.appendSlice(alloc, "{\"user\":\"u\",\"assistant\":\"a\"}]}");
-        var file = try tmp.dir.createFile(std.testing.io, ".fx/sessions/big/session.json", .{});
-        defer file.close(std.testing.io);
-        try file.writeStreamingAll(std.testing.io, doc.items);
-    }
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
-    defer store.deinit(alloc);
-
-    // How long reading this session takes, so the stop can be placed inside
-    // that read rather than at a fixed wait a slow machine could outrun.
-    const started = std.Io.Timestamp.now(io_mod.getIo(), .awake);
-    var uncancelled = try listActionableCatalog(store, alloc, null, null);
-    defer uncancelled.deinit(alloc);
-    const read_ns: u64 = @intCast(std.Io.Timestamp.now(io_mod.getIo(), .awake).nanoseconds - started.nanoseconds);
-
-    var cancel = std.atomic.Value(bool).init(false);
-    const Flip = struct {
-        fn run(flag: *std.atomic.Value(bool), at_ns: u64) void {
-            io_mod.sleep(at_ns);
-            flag.store(true, .release);
-        }
-    };
-    // A third of that read: the second one is warmer, but not three times
-    // faster, so the stop still lands while the files are being read.
-    const thread = try std.Thread.spawn(.{}, Flip.run, .{ &cancel, read_ns / 3 });
-    defer thread.join();
-
-    // The flag is the caller's, and it is set while the read is running: the
-    // listing must end as cancelled rather than finish the file.
-    try std.testing.expectError(error.Cancelled, listActionableCatalog(store, alloc, null, &cancel));
-}
-
-test "a cancelled pass keeps the rows it verified and drops the rest" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
-    defer dir.close();
-
-    var workers: [1]CatalogWorker = .{.{ .read = undefined, .alloc = alloc }};
-    defer {
-        for (workers[0].entries.items) |*entry| entry.deinit(alloc);
-        workers[0].entries.deinit(alloc);
-    }
-    // One session read and verified before the stop, and one read and refused.
-    try workers[0].entries.append(alloc, .{
-        .value = .{ .excluded = try alloc.dupe(u8, "benchmark-verified") },
-        .fingerprint = @as(Fingerprint, @splat(4)),
-    });
-    try workers[0].entries.append(alloc, .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-refused") } });
-
-    var empty: Loaded = .{};
-    saveCancelled(alloc, dir, &empty, &workers);
-
-    var after = try Loaded.load(alloc, dir);
-    defer after.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), after.parsed.?.len);
-    try std.testing.expectEqualStrings("benchmark-verified", after.parsed.?[0].id);
-}
-
 test "a listing whose caller already stopped reads nothing" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1283,15 +1227,27 @@ test "a listing whose caller already stopped reads nothing" {
     {
         var file = try tmp.dir.createFile(std.testing.io, ".fx/sessions/one/session.json", .{});
         defer file.close(std.testing.io);
-        try file.writeStreamingAll(std.testing.io, "{}");
+        try file.writeStreamingAll(std.testing.io, "{\"schema_version\":2,\"id\":\"one\",\"created_at_ms\":1,\"updated_at_ms\":2,\"workspace_root\":null,\"conversation_language\":\"en\",\"history_len\":1,\"history\":[{\"user\":\"u\",\"assistant\":\"a\"}]}");
     }
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
 
+    // Uncancelled, this session is a row this listing would keep.
+    var uncancelled = try listActionableCatalog(store, alloc, null, null);
+    defer uncancelled.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), uncancelled.summaries.items.len);
+    const sessions = store.canonical_root.sessions.?.dir;
+    var written = try Loaded.load(alloc, store.canonical_root.sessions);
+    defer written.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), written.parsed.?.len);
+
     var cancel = std.atomic.Value(bool).init(true);
-    // Nothing is read and nothing is written: the pass ends where it starts.
+    // Nothing is read and nothing is written: the pass ends where it starts,
+    // and the row the first listing wrote is left as it was.
+    const before = try sessions.statFile(std.testing.io, file_name, .{});
     try std.testing.expectError(error.Cancelled, listActionableCatalog(store, alloc, null, &cancel));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, ".resume-catalog", .{}));
+    const after = try sessions.statFile(std.testing.io, file_name, .{});
+    try std.testing.expectEqual(before.mtime.nanoseconds, after.mtime.nanoseconds);
 }

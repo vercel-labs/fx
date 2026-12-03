@@ -467,13 +467,16 @@ pub const Check = union(enum) {
     broken: Broken,
 };
 
-pub fn check(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!Check {
+/// Whether `name` loads for a terminal in `terminal_light` mode, which
+/// reads the file for the other mode too when `name` is for that one, as
+/// the loader does.
+pub fn check(gpa: std.mem.Allocator, name: []const u8, terminal_light: bool) error{OutOfMemory}!Check {
     if (!validThemeName(name)) return .missing;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var source: PinnedSource = .{};
     defer source.deinit(arena.allocator());
-    const resolved = source.resolve(arena.allocator(), arena.allocator(), name, false, .{}) catch |err| switch (err) {
+    const resolved = source.resolve(arena.allocator(), arena.allocator(), name, terminal_light, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .missing,
     };
@@ -570,6 +573,29 @@ fn parseNamed(alloc: std.mem.Allocator, bytes: []const u8, name: []const u8, opt
     var theme = try shared_theme.parse(alloc, bytes, options);
     if (std.mem.eql(u8, theme.name, shared_theme.builtin(theme.light).name)) theme.name = try alloc.dupe(u8, name);
     return theme;
+}
+
+test "a check reads the file for the terminal's mode, the sibling included" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/pair-dark.json", .data = "{\"type\":\"dark\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/pair-light.json", .data = "{\"type\": \"light\", \"colors\": " });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    try std.testing.expect(try check(alloc, "pair-dark", false) == .loads);
+    // A light terminal reads pair-light.json for pair-dark, and it is broken.
+    const light = try check(alloc, "pair-dark", true);
+    try std.testing.expect(light == .broken);
+    try std.testing.expectEqual(Problem.not_json, light.broken.problem);
 }
 
 test "named themes are found by exact name and load without a theme file" {
@@ -740,10 +766,10 @@ test "a pinned source finds each name's own source as /theme switches between th
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
 
-    for ([_][]const u8{ "geist", "userdark", "modocean" }) |name| try std.testing.expect(try check(alloc, name) == .loads);
-    for ([_][]const u8{ "missing", "../userdark", "" }) |name| try std.testing.expect(try check(alloc, name) == .missing);
+    for ([_][]const u8{ "geist", "userdark", "modocean" }) |name| try std.testing.expect(try check(alloc, name, false) == .loads);
+    for ([_][]const u8{ "missing", "../userdark", "" }) |name| try std.testing.expect(try check(alloc, name, false) == .missing);
     try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/half.json", .data = "{" });
-    try std.testing.expectEqual(Problem.not_json, (try check(alloc, "half")).broken.problem);
+    try std.testing.expectEqual(Problem.not_json, (try check(alloc, "half", false)).broken.problem);
 
     var source: PinnedSource = .{};
     defer source.deinit(arena);

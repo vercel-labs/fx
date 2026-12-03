@@ -135,7 +135,7 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
             in_comment = ch == '#' and word_start;
             if (ch == '\'') quote = .single;
             if (ch == '"') quote = .double;
-            word_start = std.mem.findScalar(u8, command_classification.word_start_delimiters, ch) != null;
+            word_start = std.mem.findScalar(u8, command_lex.word_delimiters, ch) != null;
         }
         buffer[len] = ch;
         len += 1;
