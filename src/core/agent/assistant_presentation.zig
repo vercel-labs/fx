@@ -5731,20 +5731,47 @@ const fuzz_preview_pieces = [_][]const u8{
     "\x1b]8;;https://example.test\x1b\\", "\x07",  "\xc2\x9b", "\xff",
 };
 
-/// The document a `fuzzProvisionalPreviews` input names: the number of pieces, then each piece's index.
-fn readPreviewSource(alloc: Allocator, smith: *std.testing.Smith, source: *std.ArrayList(u8)) !void {
-    for (0..smith.valueRangeAtMost(u8, 0, 48)) |_| {
-        try source.appendSlice(alloc, fuzz_preview_pieces[smith.index(fuzz_preview_pieces.len)]);
+/// The most pieces a fuzz document holds.
+const max_fuzz_preview_pieces: u8 = 48;
+
+/// What a `fuzzProvisionalPreviews` input names: the document, the length of each split it is pushed in, and
+/// where the preview is cut.
+const PreviewPlan = struct {
+    source: std.ArrayList(u8) = .empty,
+    splits: std.ArrayList(usize) = .empty,
+    cut: usize = 0,
+
+    fn deinit(plan: *PreviewPlan, alloc: Allocator) void {
+        plan.source.deinit(alloc);
+        plan.splits.deinit(alloc);
     }
+};
+
+/// Reads a `PreviewPlan`: the number of pieces, each piece's index, the length of each split until the
+/// document is pushed whole, then the cut.
+fn readPreviewPlan(alloc: Allocator, smith: *std.testing.Smith) !PreviewPlan {
+    var plan: PreviewPlan = .{};
+    errdefer plan.deinit(alloc);
+    for (0..smith.valueRangeAtMost(u8, 0, max_fuzz_preview_pieces)) |_| {
+        try plan.source.appendSlice(alloc, fuzz_preview_pieces[smith.index(fuzz_preview_pieces.len)]);
+    }
+    var start: usize = 0;
+    while (start < plan.source.items.len) {
+        const len: usize = smith.valueRangeAtMost(u16, 1, @intCast(plan.source.items.len - start));
+        try plan.splits.append(alloc, len);
+        start += len;
+    }
+    plan.cut = smith.valueRangeAtMost(u32, 0, @intCast(plan.source.items.len));
+    return plan;
 }
 
 fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
-    var source: std.ArrayList(u8) = .empty;
-    defer source.deinit(alloc);
-    try readPreviewSource(alloc, smith, &source);
+    var plan = try readPreviewPlan(alloc, smith);
+    defer plan.deinit(alloc);
+    const source = plan.source.items;
     var tally = PreviewTally{};
-    var whole = try runPreviewDocument(alloc, source.items, .whole, .none, &tally);
+    var whole = try runPreviewDocument(alloc, source, .whole, .none, &tally);
     defer deinitEvents(alloc, &whole);
 
     link_id_counter = 1;
@@ -5755,9 +5782,8 @@ fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {
     var preview: std.ArrayList(u8) = .empty;
     defer preview.deinit(alloc);
     var start: usize = 0;
-    while (start < source.items.len) {
-        const len: usize = smith.valueRangeAtMost(u16, 1, @intCast(source.items.len - start));
-        try commitCollect(alloc, &processor, source.items[start..][0..len], &committed);
+    for (plan.splits.items) |len| {
+        try commitCollect(alloc, &processor, source[start..][0..len], &committed);
         preview.clearRetainingCapacity();
         try renderPreviewDisplay(alloc, &processor, &preview);
         start += len;
@@ -5765,8 +5791,7 @@ fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {
     try commitCollect(alloc, &processor, null, &committed);
     try expectSameEvents(alloc, whole.items, committed.items);
     var cuts = CutTally{};
-    const cut: usize = smith.valueRangeAtMost(u32, 0, @intCast(source.items.len));
-    try expectTailMatchesCommit(alloc, source.items, cut, &cuts);
+    try expectTailMatchesCommit(alloc, source, plan.cut, &cuts);
 }
 
 test "an empty fuzz document previews as nothing and matches its commit" {
@@ -5776,13 +5801,13 @@ test "an empty fuzz document previews as nothing and matches its commit" {
 
 /// A saved input as `fuzzProvisionalPreviews` reads it, each value as 8 little-endian bytes: the number of
 /// pieces, each piece's index in `fuzz_preview_pieces`, the length of each split (the last one takes the rest),
-/// and the cut. `source` is the document it names.
-const PreviewSeed = struct { source: []const u8, input: []const u8 };
+/// and the cut. `source`, `splits` and `cut` are what it names, with the last split written out.
+const PreviewSeed = struct { source: []const u8, splits: []const usize, cut: usize, input: []const u8 };
 
 fn previewSeed(comptime pieces: []const []const u8, comptime splits: []const u16, comptime cut: u32) PreviewSeed {
     return comptime encoded: {
         @setEvalBranchQuota(10_000);
-        if (pieces.len > 48) @compileError("a fuzz document has at most 48 pieces");
+        if (pieces.len > max_fuzz_preview_pieces) @compileError("a fuzz document has more than max_fuzz_preview_pieces pieces");
         var source: []const u8 = "";
         var values: []const u64 = &.{pieces.len};
         for (pieces) |piece| {
@@ -5792,20 +5817,23 @@ fn previewSeed(comptime pieces: []const []const u8, comptime splits: []const u16
             values = values ++ [_]u64{at};
             source = source ++ piece;
         }
+        var lengths: []const usize = &.{};
         var start: usize = 0;
         for (splits) |len| {
             if (len == 0 or len > source.len - start) @compileError("a split takes 1 byte up to the rest");
-            values = values ++ [_]u64{len};
+            lengths = lengths ++ [_]usize{len};
             start += len;
         }
-        if (start < source.len) values = values ++ [_]u64{source.len - start};
+        if (start < source.len) lengths = lengths ++ [_]usize{source.len - start};
+        for (lengths) |len| values = values ++ [_]u64{len};
         if (cut > source.len) @compileError("the cut falls inside the document");
         values = values ++ [_]u64{cut};
         var bytes: [values.len * 8]u8 = undefined;
         for (values, 0..) |value, i| std.mem.writeInt(u64, bytes[i * 8 ..][0..8], value, .little);
         const input = bytes;
         const text = source[0..source.len].*;
-        break :encoded .{ .source = &text, .input = &input };
+        const split_lengths = lengths[0..lengths.len].*;
+        break :encoded .{ .source = &text, .splits = &split_lengths, .cut = cut, .input = &input };
     };
 }
 
@@ -5834,14 +5862,16 @@ test "provisional previews keep committed output for fuzzed splits" {
     });
 }
 
-test "each provisional_previews seed replays as the document written for it" {
+test "each provisional_previews seed replays as the document, splits and cut written for it, to its last byte" {
     const alloc = std.testing.allocator;
     for (preview_seeds) |seed| {
         var smith: std.testing.Smith = .{ .in = seed.input };
-        var source: std.ArrayList(u8) = .empty;
-        defer source.deinit(alloc);
-        try readPreviewSource(alloc, &smith, &source);
-        try std.testing.expectEqualStrings(seed.source, source.items);
+        var plan = try readPreviewPlan(alloc, &smith);
+        defer plan.deinit(alloc);
+        try @import("fuzz_seed").expectEqualEscaped(seed.source, plan.source.items);
+        try std.testing.expectEqualSlices(usize, seed.splits, plan.splits.items);
+        try std.testing.expectEqual(seed.cut, plan.cut);
+        try std.testing.expectEqual(0, smith.in.?.len);
     }
 }
 
