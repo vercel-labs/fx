@@ -41,6 +41,7 @@ const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const token_pass = @import("../core/gateway/token_pass.zig");
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
+const catalog_failure_text = @import("../core/gateway/catalog_failure_text.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../core/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
@@ -4936,10 +4937,17 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             });
             var catalog = switch (fetched) {
                 .catalog => |catalog| catalog,
-                .failure => return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Failed to load provider model catalog",
-                }),
+                .failure => |failure| {
+                    const message = try catalog_failure_text.reason(alloc, target, failure, .{
+                        .surface = .acp,
+                        .source = if (state.cfg.auth_mode == .host_managed) .host_managed else staged_credential.?.source,
+                    });
+                    defer alloc.free(message);
+                    return state.writer.writeError(alloc, msg.id, .{
+                        .code = ErrorCode.invalid_request,
+                        .message = message,
+                    });
+                },
             };
             defer model_catalog.freeModelCatalog(alloc, &catalog);
             if (target != .configured and catalog.items.len == 0) {

@@ -26,6 +26,7 @@ const provider_catalog = @import("../auth/provider_catalog.zig");
 const auth_transition = @import("../auth/auth_transition.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
+const catalog_failure_text = @import("../gateway/catalog_failure_text.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
@@ -134,8 +135,6 @@ fn teamUnansweredText(alloc: std.mem.Allocator, team: login_flow.Team, http_stat
     return alloc.print("AI Gateway did not answer for {s} (HTTP {d}). fx switched to it and retries on your next prompt.", .{ team.name, http_status });
 }
 
-/// Why fx kept the team and the provider when a team pick must also switch
-/// to AI Gateway and AI Gateway did not answer. The caller owns the text.
 /// Why a provider switch stopped at the target's model list, and what to do
 /// next. `post_oauth` says a subscription sign-in just finished. The caller
 /// owns the returned text.
@@ -144,35 +143,17 @@ fn providerCatalogFailureText(
     target: model_provider.ProviderId,
     post_oauth: bool,
     failure: model_catalog.Failure,
+    source: ?credentials.Source,
 ) std.mem.Allocator.Error![]u8 {
-    const lead = if (post_oauth) "Subscription sign-in completed, but " else "";
-    const name = provider_catalog.label(target);
-    const unchanged = " The current provider is unchanged.";
-    var status_buf: [16]u8 = undefined;
-    const status: []const u8 = if (failure.http_status) |code|
-        std.mem.print(&status_buf, " (HTTP {d})", .{@backingInt(code)}) catch ""
-    else
-        "";
-    return switch (failure.category) {
-        .cancellation => alloc.dupe(u8, "Provider switching was cancelled." ++ unchanged),
-        .transport => alloc.print("{s}fx couldn't connect to {s} to load {s}. Check your network connection or firewall." ++ unchanged, .{
-            lead,
-            model_catalog.serviceName(target),
-            if (post_oauth) "its model catalog" else "the target provider catalog",
-        }),
-        .authentication => alloc.print("{s}{s} did not accept the sign-in for its model list{s}. Sign in again with /login, then switch again." ++ unchanged, .{ lead, name, status }),
-        .rate_limited => alloc.print("{s}{s} is busy{s}, so fx could not load its model list. Try again in a moment." ++ unchanged, .{ lead, name, status }),
-        .gateway_unavailable => alloc.print("{s}{s} did not answer{s}, so fx could not load its model list. Try again in a moment." ++ unchanged, .{ lead, name, status }),
-        .malformed_response => alloc.print("{s}{s} sent a model list fx could not read{s}. Try again in a moment." ++ unchanged, .{ lead, name, status }),
-        .http_status => alloc.print("{s}{s} refused the model list request{s}." ++ unchanged, .{ lead, name, status }),
-        .resource_exhausted => alloc.print("{s}fx ran out of memory while it loaded the {s} model list." ++ unchanged, .{ lead, name }),
-        .runtime => alloc.print("{s}fx could not load the {s} model list because of an internal error." ++ unchanged, .{ lead, name }),
-    };
+    const reason = try catalog_failure_text.reason(alloc, target, failure, .{ .surface = .tui, .source = source });
+    defer alloc.free(reason);
+    const lead = if (post_oauth and failure.category != .cancellation) "Subscription sign-in completed, but " else "";
+    return alloc.print("{s}{s} The current provider is unchanged.", .{ lead, reason });
 }
 
 test "a provider switch that stops at the model list says why, with the HTTP status" {
     const alloc = std.testing.allocator;
-    const Case = struct { target: model_provider.ProviderId, post_oauth: bool, failure: model_catalog.Failure, want: []const u8 };
+    const Case = struct { target: model_provider.ProviderId, post_oauth: bool, failure: model_catalog.Failure, source: ?credentials.Source = null, want: []const u8 };
     const cases = [_]Case{
         .{ .target = .codex, .post_oauth = false, .failure = .{ .category = .gateway_unavailable, .http_status = @fromBackingInt(@intCast(503)) }, .want = "Codex subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
         .{ .target = .grok, .post_oauth = false, .failure = .{ .category = .rate_limited, .http_status = @fromBackingInt(@intCast(429)) }, .want = "Grok subscription is busy (HTTP 429), so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
@@ -185,14 +166,20 @@ test "a provider switch that stops at the model list says why, with the HTTP sta
         .{ .target = .codex, .post_oauth = false, .failure = .{ .category = .cancellation }, .want = "Provider switching was cancelled. The current provider is unchanged." },
         .{ .target = .grok, .post_oauth = false, .failure = .{ .category = .resource_exhausted }, .want = "fx ran out of memory while it loaded the Grok subscription model list. The current provider is unchanged." },
         .{ .target = .google, .post_oauth = false, .failure = .{ .category = .runtime }, .want = "fx could not load the Google model list because of an internal error. The current provider is unchanged." },
+        // An API key is not fixed by /login, and a 403 is not fixed by a new sign-in.
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(401)) }, .source = .ai_gateway_api_key, .want = "Vercel AI Gateway did not accept the API key for its model list (HTTP 401). Check the API key, then switch again. The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(403)) }, .source = .fx_login, .want = "Vercel AI Gateway refused access to its model list (HTTP 403). Check that this account or team can use Vercel AI Gateway, then switch again. The current provider is unchanged." },
+        .{ .target = .codex, .post_oauth = true, .failure = .{ .category = .cancellation }, .want = "Provider switching was cancelled. The current provider is unchanged." },
     };
     for (cases) |case| {
-        const body = try providerCatalogFailureText(alloc, case.target, case.post_oauth, case.failure);
+        const body = try providerCatalogFailureText(alloc, case.target, case.post_oauth, case.failure, case.source);
         defer alloc.free(body);
         try std.testing.expectEqualStrings(case.want, body);
     }
 }
 
+/// Why fx kept the team and the provider when a team pick must also switch
+/// to AI Gateway and AI Gateway did not answer. The caller owns the text.
 fn teamUnansweredSwitchText(alloc: std.mem.Allocator, team: login_flow.Team, http_status: u16) std.mem.Allocator.Error![]u8 {
     if (http_status == 0) {
         return alloc.print("fx could not reach AI Gateway to check {s}, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.", .{team.name});
@@ -2276,11 +2263,10 @@ pub fn Runtime(comptime App: type) type {
                         .body = body,
                     }, true);
                 } else {
-                    try app.writeDomainNotice(.{
-                        .topic = "provider",
-                        .tone = .@"error",
-                        .body = providerFailureMessage(intent, "Could not load the target provider catalog. The current provider is unchanged.", "Subscription sign-in completed, but its model catalog could not be loaded. The current provider is unchanged."),
-                    }, true);
+                    const failure: model_catalog.Failure = .{ .category = if (err == error.OutOfMemory) .resource_exhausted else .runtime };
+                    const body = try providerCatalogFailureText(app.alloc, target, intent == .post_oauth, failure, null);
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = body }, true);
                 }
                 return false;
             }
@@ -2319,8 +2305,9 @@ pub fn Runtime(comptime App: type) type {
             var catalog = switch (fetched) {
                 .catalog => |catalog| catalog,
                 .failure => |failure| {
-                    debug_trace.logf("provider", "catalog rejected provider={t} category={t}", .{ target, failure.category });
-                    const body = try providerCatalogFailureText(app.alloc, target, intent == .post_oauth, failure);
+                    debug_trace.logf("provider", "catalog rejected provider={t} category={t} http_status={d}", .{ target, failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+                    const source: ?credentials.Source = if (hostManagesAuth(app)) .host_managed else if (task.credential) |credential| credential.source else null;
+                    const body = try providerCatalogFailureText(app.alloc, target, intent == .post_oauth, failure, source);
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = body }, true);
                     return false;
@@ -3770,12 +3757,16 @@ const TestTeamSelection = struct {
         items: []login_flow.Team = &.{},
     } = .{},
     select_count: usize = 0,
+    /// When set, `validationCredential` fails with it, as the real team
+    /// list does when its login is gone or the row is stale.
+    validation_error: ?error{ NoSession, InvalidTeamSelection } = null,
 
     fn validationCredential(
         self: *const TestTeamSelection,
         alloc: std.mem.Allocator,
         index: usize,
     ) !credentials.Credential {
+        if (self.validation_error) |err| return err;
         if (index >= self.teams.items.len) return error.InvalidTeamSelection;
         return .{
             .token = try alloc.dupe(u8, "candidate-token"),
@@ -4871,6 +4862,26 @@ test "team catalog rejection preserves the previous authority before commit" {
         team_readiness.State{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } },
         app.auth.team_selection.rows[0].state,
     );
+}
+
+test "a team pick whose login or row is gone says what to do and keeps the team" {
+    const Case = struct { err: error{ NoSession, InvalidTeamSelection }, want: []const u8 };
+    for ([_]Case{
+        .{ .err = error.NoSession, .want = "The fx login for this team list is no longer available. Run /login to sign in again. The current team is unchanged.\n" },
+        .{ .err = error.InvalidTeamSelection, .want = "That Vercel team is no longer in the team list. Open the team list again and choose a team. The current team is unchanged.\n" },
+    }) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.team_selection.validation_error = case.err;
+
+        try std.testing.expect(!try Runtime(TestApp).applyTeamChoice(&app, (&app).agent(), 0));
+
+        try std.testing.expect(app.auth.picker_closed);
+        try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
+        try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
+        try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+        try std.testing.expectEqualStrings(case.want, app.transcript.items);
+    }
 }
 
 test "a pick of a team fx knows it cannot use says why and sends no request" {
