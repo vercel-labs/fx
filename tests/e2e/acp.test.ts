@@ -17171,6 +17171,44 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an su -c script's note keeps an &> redirection, a process substitution in a word or as a target, and a trailing backslash",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-command-words-note-");
+      // bash and zsh run `git reset --hard` or `rm -rf /tmp/x` in each of the first four. In the last, the `&`
+      // ends `rm -rf`, which then gets no target.
+      const commands = [
+        "su -c 'git reset &>/dev/null --hard'",
+        "su -c 'sudo --prompt=<(pwd) rm -rf /tmp/x'",
+        "su -c 'git reset > >(cat) --hard'",
+        "su -c 'rm -rf /tmp/x \\'",
+        "su -c 'rm -rf & foo'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`su_command_words_${index}`, command)),
+        finalText("all five commands refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the five commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) => String(message.params.toolCall.title).includes("(risk: "));
+        expect(notes).toEqual([true, true, true, true, false]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "an su -c script's removal note reads the line continuation after a process substitution's word",
     async () => {
       const root = createIsolatedRoot("fx-acp-procsub-risk-note-");

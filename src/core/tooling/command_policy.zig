@@ -292,7 +292,9 @@ const CommandPosition = union(enum) { effect: ?DestructiveEffect, su_script: SuS
 
 /// Reads the command at a command position. `sudo` and `doas` run the
 /// command after their options, so the loop reads that one next, and a long
-/// run of them needs no deeper stack.
+/// run of them needs no deeper stack. Its callers give it no command that
+/// opens a here-document: `destructive_effect_in_analysis` refuses every
+/// `<`, and `warning_in_su_script` refuses a first command that opens one.
 fn readCommandPosition(command: []const u8) CommandPosition {
     var current = command;
     while (true) {
@@ -300,8 +302,6 @@ fn readCommandPosition(command: []const u8) CommandPosition {
         while (command_classification.next_token(current, cursor)) |token| {
             if (!command_classification.is_env_assignment(token.text)) break;
             const end = command_classification.word_end(current, token.start) orelse return .{ .effect = null };
-            // `CI=1<<EOF` opens a here-document, whose body is no command.
-            if (command_classification.opensHereDocument(current[token.start..end])) return .{ .effect = null };
             cursor = skipBlanks(current, end);
         }
         const first = command_classification.next_token(current, cursor) orelse return .{ .effect = null };
@@ -373,15 +373,14 @@ noinline fn warning_in_su_script(outer: SuScript) ?DestructiveEffect {
 /// The first command of `script`: past the blanks, newlines, line
 /// continuations, and comments before it, as the shell skips them, up to the
 /// newline, comment, or control operator that ends it outside quotes,
-/// substitutions, and line continuations. A `<( )` or `>( )` is part of its
-/// word, so the `#` of `<(pwd)#2` starts no comment. Null when a word never
+/// substitutions, and line continuations. Its words are read as
+/// `commandWordEnd` reads them, so `&>out` is a redirection, a `<( )` or
+/// `>( )` is part of its word, as the `#` of `<(pwd)#2` starts no comment,
+/// and a `\` at the end is a byte of the last word. Null when a word never
 /// closes, as an unclosed quote or a `>` before a newline does.
 fn firstCommand(script: []const u8) ?[]const u8 {
     const start = firstCommandStart(script);
     var at = start;
-    // Whether the byte at `at` goes on the word before it, as after the `)`
-    // of a process substitution, so a `#` there starts no comment.
-    var in_word = false;
     while (at < script.len) {
         const joined = command_lex.skipLineContinuations(script, at);
         if (joined != at) {
@@ -391,23 +390,16 @@ fn firstCommand(script: []const u8) ?[]const u8 {
         switch (script[at]) {
             ' ', '\t' => {
                 at += 1;
-                in_word = false;
                 continue;
             },
-            '\n', ';', '&', '|', '(', ')' => return script[start..at],
-            '#' => if (!in_word) return script[start..at],
+            '\n', '#' => return script[start..at],
             else => {},
         }
-        if (command_classification.processSubstitutionEnd(script, at)) |end| {
-            at = end;
-            in_word = true;
-            continue;
-        }
-        const end = command_classification.word_end(script, at) orelse return null;
-        // Another control operator, such as a `{`, is a word of no bytes.
+        const end = command_classification.commandWordEnd(script, at) orelse return null;
+        // A control operator, such as the `;` of `rm -rf; foo`, is a word
+        // of no bytes, and it ends the command.
         if (end == at) return script[start..at];
         at = end;
-        in_word = false;
     }
     return script[start..];
 }
@@ -477,8 +469,6 @@ fn sudo_like_command_tail(command: []const u8, start: usize) ?[]const u8 {
         }
         if (command_classification.is_env_assignment(token.text)) {
             const end = command_classification.word_end(command, token.start) orelse return null;
-            // `sudo CI=1<<EOF` opens a here-document, whose body is no command.
-            if (command_classification.opensHereDocument(command[token.start..end])) return null;
             cursor = end;
             continue;
         }
@@ -1549,6 +1539,46 @@ test "an su -c script's first command starts past blank lines and comments, and 
         len += 1;
     }
     try std.testing.expect(command_risk_note_for(deep[0..len]) == null);
+}
+
+test "an su -c script's first command keeps an &> redirection, a process substitution in a word or as a target, and a backslash at its end" {
+    const removal = "note: command may remove files forcefully";
+    const discard = "note: command may discard version-control state";
+    // bash and zsh run `rm` or `git reset --hard` in each: `&>` and `&>>`
+    // redirect, `<( )` and `>( )` are pieces of a word or a redirection's
+    // target, and a `\` at the end of the script is a byte of its last word.
+    for ([_][2][]const u8{
+        .{ "su -c 'rm -rf &>/dev/null /tmp/x'", removal },
+        .{ "su -c 'rm -rf &>>/dev/null /tmp/x'", removal },
+        .{ "su -c 'git reset &>/dev/null --hard'", discard },
+        .{ "su -c 'git reset &> /dev/null --hard'", discard },
+        .{ "su -c 'git reset &>>/dev/null --hard'", discard },
+        .{ "su -c 'git reset &\\\n>/dev/null --hard'", discard },
+        .{ "su -c 'sudo --prompt=<(pwd) rm -rf /tmp/x'", removal },
+        .{ "su -c 'sudo -p x<(pwd) rm -rf /tmp/x'", removal },
+        .{ "su -c 'sudo -p <(pwd)a<(pwd) rm -rf /tmp/x'", removal },
+        .{ "su -c 'sudo -p a<(pwd)#2 rm -rf /tmp/x'", removal },
+        .{ "su -c 'rm -rf a<(echo 1)'", removal },
+        .{ "su -c 'git reset --hard a<(echo 1)'", discard },
+        .{ "su -c 'rm -rf > >(cat) /tmp/x'", removal },
+        .{ "su -c 'git reset > >(cat) --hard'", discard },
+        .{ "su -c 'git reset < <(echo 1) --hard'", discard },
+        .{ "su -c 'git reset 2> >(cat) --hard'", discard },
+        .{ "su -c 'rm -rf /tmp/x \\'", removal },
+        .{ "su -c 'git reset --hard \\'", discard },
+    }) |case| {
+        std.testing.expectEqualStrings(case[1], command_risk_note_for(case[0]) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+    // A lone `&` or `&&` still ends the first command, so `rm` gets no target.
+    for ([_][]const u8{ "su -c 'rm -rf & foo'", "su -c 'rm -rf && foo'" }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
 }
 
 test "timeout's and env's arguments end at a newline" {
