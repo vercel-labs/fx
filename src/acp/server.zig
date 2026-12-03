@@ -14554,6 +14554,241 @@ const DiscardTestFrames = struct {
     fn write(_: ?*anyopaque, _: []const u8) !void {}
 };
 
+/// A libfx host's attachment store for the checkpoint, restore and snapshot
+/// pins: one table with ids from 1, and a switch that fills it.
+const PinAttachments = struct {
+    alloc: Allocator,
+    payloads: std.ArrayList(?[]u8) = .empty,
+    full: bool = false,
+
+    fn store(self: *PinAttachments) host_attachments.Store {
+        return .{ .context = self, .take_fn = take, .put_fn = put };
+    }
+
+    fn take(raw: ?*anyopaque, alloc: Allocator, id: host_attachments.Id, max_bytes: usize) host_attachments.TakeError![]u8 {
+        const self: *PinAttachments = @ptrCast(@alignCast(raw.?));
+        if (id == 0 or id > self.payloads.items.len) return error.AttachmentUnavailable;
+        const bytes = self.payloads.items[id - 1] orelse return error.AttachmentUnavailable;
+        if (bytes.len > max_bytes) return error.AttachmentTooLarge;
+        self.payloads.items[id - 1] = null;
+        defer self.alloc.free(bytes);
+        return alloc.dupe(u8, bytes);
+    }
+
+    fn put(raw: ?*anyopaque, bytes: []const u8) host_attachments.PutError!host_attachments.Id {
+        const self: *PinAttachments = @ptrCast(@alignCast(raw.?));
+        if (self.full) return error.AttachmentStoreFull;
+        const copy = try self.alloc.dupe(u8, bytes);
+        errdefer self.alloc.free(copy);
+        try self.payloads.append(self.alloc, copy);
+        return @intCast(self.payloads.items.len);
+    }
+
+    /// The payload at `id`, which the test reads without taking it.
+    fn peek(self: *const PinAttachments, id: host_attachments.Id) []const u8 {
+        return self.payloads.items[id - 1].?;
+    }
+
+    fn deinit(self: *PinAttachments) void {
+        for (self.payloads.items) |bytes| if (bytes) |held| self.alloc.free(held);
+        self.payloads.deinit(self.alloc);
+    }
+};
+
+const PinFrames = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(raw: ?*anyopaque, line: []const u8) !void {
+        const self: *PinFrames = @ptrCast(@alignCast(raw.?));
+        try self.bytes.appendSlice(std.testing.allocator, line);
+    }
+};
+
+/// A libfx host's server with an attachment store, for the pins of the
+/// journal methods. It points into itself, so it stays where `init` put it.
+const JournalPinFixture = struct {
+    frames: PinFrames = .{},
+    attachments: PinAttachments,
+    host: Host,
+    state: ServerState,
+
+    fn init(self: *JournalPinFixture, alloc: Allocator) void {
+        self.* = .{ .attachments = .{ .alloc = alloc }, .host = testHost(alloc), .state = undefined };
+        self.host.cfg.minimal_kernel = true;
+        self.host.cfg.host_attachments = self.attachments.store();
+        self.state = .{
+            .alloc = alloc,
+            .host = &self.host,
+            .writer = frame_writer.Writer.initCallback(&self.frames, PinFrames.write),
+            .initialized = true,
+        };
+    }
+
+    fn deinit(self: *JournalPinFixture) void {
+        self.state.deinit();
+        self.host.deinit();
+        self.attachments.deinit();
+        self.frames.bytes.deinit(std.testing.allocator);
+    }
+
+    fn open(self: *JournalPinFixture, session_id: []const u8) !*ActiveSessionState {
+        return openSession(&self.state, try acceptedInputTestSession(self.state.alloc, session_id, null), null);
+    }
+
+    /// Sends `method` with `params` through the dispatch, and checks the exact frame it answers with.
+    fn expectAnswer(self: *JournalPinFixture, method: []const u8, params: ?[]const u8, expected: []const u8) !void {
+        defer self.frames.bytes.clearRetainingCapacity();
+        var msg = jsonrpc.Message{ .id = .{ .integer = 9 }, .method = method, .params_raw = params };
+        try dispatch(&self.state, std.testing.allocator, &msg);
+        try std.testing.expectEqualStrings(expected, self.frames.bytes.items);
+    }
+};
+
+/// Appends `count` turns whose answer is `answer_len` bytes to `agent`'s history.
+fn appendPinTurns(alloc: Allocator, agent: anytype, count: usize, answer_len: usize) !void {
+    for (0..count) |_| {
+        const user = try alloc.dupe(u8, "hello");
+        errdefer alloc.free(user);
+        const answer = try alloc.alloc(u8, answer_len);
+        errdefer alloc.free(answer);
+        @memset(answer, 'w');
+        try agent.history.append(alloc, .{ .assistant = .{ .user = .{ .text = user }, .assistant = answer } });
+    }
+}
+
+fn clearPinTurns(alloc: Allocator, agent: anytype) void {
+    for (agent.history.items) |turn| types.freeHistoryTurn(alloc, turn);
+    agent.history.clearRetainingCapacity();
+}
+
+test "_sh.fx/session/checkpoint answers each request with the same bytes" {
+    const alloc = std.testing.allocator;
+    var fixture: JournalPinFixture = undefined;
+    fixture.init(alloc);
+    defer fixture.deinit();
+    const session = try fixture.open("s-pin");
+    try appendPinTurns(alloc, &session.session_rt.agent, 1, 5);
+    const method = sh_fx.method.session_checkpoint;
+
+    try fixture.expectAnswer(method, null, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint params\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"other\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"other\"}}}\n");
+    try fixture.expectAnswer(method, "{}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Unknown session\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointMeta\":5}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint meta\"}}\n");
+    fixture.host.cfg.host_attachments = null;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Checkpoint is unavailable\"}}\n");
+    fixture.host.cfg.host_attachments = fixture.attachments.store();
+    fixture.attachments.full = true;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Checkpoint is unavailable\"}}\n");
+    fixture.attachments.full = false;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointMeta\":{\"libfxVersion\":\"1.2.3\",\"model\":\"m\"}}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"checkpointAttachment\":1}}\n");
+
+    // The attachment holds the session's checkpoint, with the meta it was given.
+    const expected = try agent_checkpoint.encode(alloc, session.session_rt.agent.history.items, session.session_rt.agent.turn_usage, .{ .libfx_version = "1.2.3", .model = "m" });
+    defer alloc.free(expected);
+    try std.testing.expectEqualSlices(u8, expected, fixture.attachments.peek(1));
+}
+
+test "_sh.fx/session/restore answers each request with the same bytes" {
+    const alloc = std.testing.allocator;
+    var fixture: JournalPinFixture = undefined;
+    fixture.init(alloc);
+    defer fixture.deinit();
+    const session = try fixture.open("s-pin");
+    _ = try fixture.open("s-empty-meta");
+    const method = sh_fx.method.session_restore;
+    const history = [_]types.HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("hello") }, .assistant = @constCast("world") } }};
+    const with_meta = try agent_checkpoint.encode(alloc, &history, .{}, .{ .libfx_version = "1.2.3", .tool_schema_hash = "h", .model = "m" });
+    defer alloc.free(with_meta);
+    const without_meta = try agent_checkpoint.encode(alloc, &history, .{}, .{});
+    defer alloc.free(without_meta);
+    const newer = try alloc.dupe(u8, with_meta);
+    defer alloc.free(newer);
+    @memset(newer[4..6], 0xff);
+    const store = fixture.attachments.store();
+
+    try fixture.expectAnswer(method, null, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid restore params\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"other\",\"checkpointAttachment\":1}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"other\"}}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Missing checkpoint\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":\"1\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":99}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint\"}}\n");
+    fixture.host.cfg.host_attachments = null;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":1}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint\"}}\n");
+    fixture.host.cfg.host_attachments = store;
+
+    const too_large = try alloc.alloc(u8, agent_checkpoint.max_checkpoint_bytes + 1);
+    defer alloc.free(too_large);
+    @memset(too_large, 0);
+    try std.testing.expectEqual(@as(host_attachments.Id, 1), try store.put(too_large));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":1}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Checkpoint is too large\"}}\n");
+
+    // A journaled session's history changes only through its journal.
+    session.journal = .{ .writer = &fixture.state.writer };
+    try std.testing.expectEqual(@as(host_attachments.Id, 2), try store.put(with_meta));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":2}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"A journaled session cannot restore a checkpoint\"}}\n");
+    session.journal = null;
+
+    try std.testing.expectEqual(@as(host_attachments.Id, 3), try store.put("not a checkpoint"));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":3}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid or non-fresh checkpoint\"}}\n");
+    try std.testing.expectEqual(@as(host_attachments.Id, 4), try store.put(newer));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":4}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Checkpoint was written by a newer fx\"}}\n");
+
+    try std.testing.expectEqual(@as(host_attachments.Id, 5), try store.put(with_meta));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":5}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"checkpointMeta\":{\"libfxVersion\":\"1.2.3\",\"toolSchemaHash\":\"h\",\"model\":\"m\"}}}\n");
+    try std.testing.expectEqual(@as(usize, 1), session.session_rt.agent.history.items.len);
+    // The session is no longer fresh.
+    try std.testing.expectEqual(@as(host_attachments.Id, 6), try store.put(with_meta));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointAttachment\":6}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid or non-fresh checkpoint\"}}\n");
+
+    try std.testing.expectEqual(@as(host_attachments.Id, 7), try store.put(without_meta));
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-empty-meta\",\"checkpointAttachment\":7}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":null}\n");
+}
+
+test "_sh.fx/journal/snapshot answers each request with the same bytes" {
+    const alloc = std.testing.allocator;
+    var fixture: JournalPinFixture = undefined;
+    fixture.init(alloc);
+    defer fixture.deinit();
+    const session = try fixture.open("s-pin");
+    const agent = &session.session_rt.agent;
+    try appendPinTurns(alloc, agent, 1, 5);
+    const method = sh_fx.method.journal_snapshot;
+    const none = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"snapshotAttachment\":null}}\n";
+
+    try fixture.expectAnswer(method, null, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid snapshot params\"}}\n");
+    try fixture.expectAnswer(method, "{\"sessionId\":\"other\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Unknown session\",\"data\":{\"sessionId\":\"other\"}}}\n");
+    fixture.host.cfg.host_attachments = null;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Snapshot is unavailable\"}}\n");
+    fixture.host.cfg.host_attachments = fixture.attachments.store();
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointMeta\":[]}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid checkpoint meta\"}}\n");
+    // No journal, then a journal with no event yet: not quiet.
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", none);
+    session.journal = .{ .writer = &fixture.state.writer };
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", none);
+    session.journal.?.cursor.next_seq = 4;
+    session.journal.?.progress_open = true;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", none);
+    session.journal.?.progress_open = false;
+
+    fixture.attachments.full = true;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", none);
+    fixture.attachments.full = false;
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\",\"checkpointMeta\":{\"model\":\"m\"}}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"snapshotAttachment\":1,\"atSeq\":3}}\n");
+    const checkpoint = try agent.checkpoint(alloc, .{ .model = "m" });
+    defer alloc.free(checkpoint);
+    const cursor = session.journal.?.cursor;
+    const expected = try journal_events.encodeSnapshot(alloc, 3, cursor.turn, session.journal.?.last_turn_id.slice(), null, checkpoint);
+    defer alloc.free(expected);
+    try std.testing.expectEqualSlices(u8, expected, fixture.attachments.peek(1));
+
+    // A session past a snapshot's bounds gets none, and the answer says why.
+    try appendPinTurns(alloc, agent, agent_checkpoint.max_history_turns, 1);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"snapshotAttachment\":null,\"skipped\":\"too_many_turns\"}}\n");
+    clearPinTurns(alloc, agent);
+    try appendPinTurns(alloc, agent, 1, agent_checkpoint.max_checkpoint_bytes);
+    try fixture.expectAnswer(method, "{\"sessionId\":\"s-pin\"}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"snapshotAttachment\":null,\"skipped\":\"too_large\"}}\n");
+    try std.testing.expectEqual(@as(usize, 1), fixture.attachments.payloads.items.len);
+}
+
 test "eb03: ACP steering records input_accepted unless session journal declares inputs_durable" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
