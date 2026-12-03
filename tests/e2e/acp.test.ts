@@ -27474,3 +27474,112 @@ describe("acp: session state and status", () => {
     }
   }, TIMEOUT);
 });
+
+// List change hints: the "List changes" part of src/protocol/spec/sh-fx.md, which
+// tests/tla/acp/AcpSessionState.tla models (ListFresh).
+describe("acp: session list changes", () => {
+  let client: AcpClient | undefined;
+  afterEach(async () => {
+    await client?.close();
+    client = undefined;
+  });
+
+  /// The client capabilities that list every sh.fx extension AcpClient lists, and sh.fx/listChanges.
+  const listCapabilities = { _meta: { ...fxClientCapabilities._meta, "sh.fx/listChanges": {} } };
+
+  /// The params of each `_sh.fx/session/list_changed` in `lines`, in order.
+  function listHints(lines: any[]): any[] {
+    return lines.filter((m) => m.method === "_sh.fx/session/list_changed").map((m) => m.params);
+  }
+
+  /// Reads `client` until `count` list hints have arrived.
+  async function waitForHints(target: AcpClient, count: number): Promise<void> {
+    while (listHints(parsedLines(target)).length < count) await target.readLine(TIMEOUT);
+  }
+
+  test("a client that listed a folder gets a hint after a session's first save and after its turn, and a list after the hint shows the change", async () => {
+    const root = createIsolatedRoot("fx-acp-list-hint-");
+    const heldReply = deferred<Response>();
+    const gateway = startFakeGateway([() => heldReply.promise]);
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: listCapabilities }, 1);
+      const before = (await client.request("session/list", { cwd: root.workspace }, 2, 5_000)) as any;
+      expect(before.result.sessions).toEqual([]);
+      const created = (await client.request("session/new", { mcpServers: [] }, 3)) as any;
+      const sessionId = created.result.sessionId as string;
+      // A session that holds no turn isn't saved, so it isn't in the list yet and sends no hint.
+      expect(listHints(parsedLines(client))).toEqual([]);
+      sendPrompt(client, 4, "LIST_HINT_PROMPT");
+      await waitForHints(client, 1);
+      expect(listHints(parsedLines(client))).toEqual([{ cwd: root.workspace }]);
+      // The hint comes after the index write, so this list has the session.
+      const saved = (await client.request("session/list", { cwd: root.workspace }, 5, 5_000)) as any;
+      expect(saved.result.sessions.map((row: any) => row.sessionId)).toEqual([sessionId]);
+      heldReply.resolve(finalText("LIST_HINT_DONE"));
+      let answer: any;
+      while (!answer) {
+        const message = (await client.readLine(TIMEOUT)) as any;
+        if (message.id === 4 && message.method === undefined) answer = message;
+      }
+      expect(answer.result.stopReason).toBe("end_turn");
+      // The turn's save is a second change; its hint comes before the prompt's answer.
+      const lines = parsedLines(client);
+      expect(listHints(lines)).toEqual([{ cwd: root.workspace }, { cwd: root.workspace }]);
+      const lastHint = lines.findLastIndex((m) => m.method === "_sh.fx/session/list_changed");
+      expect(lastHint).toBeLessThan(lines.findIndex((m) => m.id === 4 && m.method === undefined));
+      expect(client.stderr).toBe("");
+    } finally {
+      heldReply.resolve(finalText("unused"));
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a client that hasn't listed, or listed another folder, gets no hint", async () => {
+    const root = createIsolatedRoot("fx-acp-list-hint-folders-");
+    const gateway = startFakeGateway([finalText("FOLDERS_ONE"), finalText("FOLDERS_TWO")]);
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: listCapabilities }, 1);
+      await client.request("session/new", { mcpServers: [] }, 2);
+      // Not listed yet: no hint.
+      const first = await runPrompt(client, "FOLDERS_PROMPT_ONE", TIMEOUT);
+      expect(first.promptResult.result.stopReason).toBe("end_turn");
+      expect(listHints(parsedLines(client))).toEqual([]);
+      // Another folder: still no hint.
+      await client.request("session/list", { cwd: join(root.root, "elsewhere") }, 3, 5_000);
+      const second = await runPrompt(client, "FOLDERS_PROMPT_TWO", TIMEOUT);
+      expect(second.promptResult.result.stopReason).toBe("end_turn");
+      expect(listHints(parsedLines(client))).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a client on the leader socket that listed every folder gets the hint of a turn on another connection", async () => {
+    const root = createShortIsolatedRoot("fx-acp-list-hint-leader-");
+    const gateway = startFakeGateway([finalText("LEADER_ONE"), finalText("LEADER_TWO")]);
+    let watcher: LeaderSocketClient | undefined;
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: leaderEnv(root, gateway) });
+      const { sessionId } = await publishLedSession(client, "LEADER_HINT_ONE");
+      const socket = (JSON.parse(sessionLock(root.home, sessionId)) as { socket: string }).socket;
+      watcher = await LeaderSocketClient.connect(socket);
+      await watcher.request("initialize", { protocolVersion: 1, clientCapabilities: listCapabilities });
+      const listed = await watcher.request("session/list", {}, 5_000);
+      expect(listed.answer.result.sessions.map((row: any) => row.sessionId)).toEqual([sessionId]);
+      const { promptResult } = await runPrompt(client, "LEADER_HINT_TWO", TIMEOUT);
+      expect(promptResult.result.stopReason).toBe("end_turn");
+      await waitForCondition("the watcher's hint", () => listHints(watcher!.received).length === 1);
+      expect(listHints(watcher.received)).toEqual([{ cwd: root.workspace }]);
+      // The stdio client didn't list sh.fx/listChanges, so it gets none.
+      expect(listHints(parsedLines(client))).toEqual([]);
+    } finally {
+      watcher?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+});
