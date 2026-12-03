@@ -20,7 +20,7 @@ reaching_in="$({
   saved_imports "$outside_imports" | grep -E '@import\("[^"]*compactor/[a-z_]+\.zig"\)' || true
 } | grep -v 'compactor/compactor\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
-  printf 'Only %s/compactor.zig may be imported from outside the compactor:\n%s\n' "$folder" "$reaching_in" >&2
+  printf 'Only %s/compactor.zig may be imported from outside the compactor:\n%s\n' "$folder" "$reaching_in" | report
   exit 1
 fi
 
@@ -35,6 +35,6 @@ while IFS= read -r line; do
   fi
 done < <(saved_imports "$inside_imports" | grep -E '@import\("\.\./[^"]+"\)$' || true)
 if [[ -n "$reaching_out" ]]; then
-  printf 'The compactor may import only shared basics; hand anything else in through its API:\n%s' "$reaching_out" >&2
+  printf 'The compactor may import only shared basics; hand anything else in through its API:\n%s' "$reaching_out" | report
   exit 1
 fi
