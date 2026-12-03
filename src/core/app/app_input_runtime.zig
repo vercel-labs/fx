@@ -5187,18 +5187,18 @@ test "app_input_runtime slash completion movement works while stream is active" 
     try std.testing.expect(count > 1);
     try std.testing.expect(app.agent().stream.active);
 
-    try std.testing.expect(Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
+    try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
 
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.slash_completion_index);
     try std.testing.expectEqual(app.input_runtime.edit_state.input.items.len, app.input_runtime.edit_state.cursor);
 
-    try std.testing.expect(Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), -1));
+    try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), -1));
 
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.slash_completion_index);
     try std.testing.expectEqual(app.input_runtime.edit_state.input.items.len, app.input_runtime.edit_state.cursor);
 
     app.input_runtime.picker.dismissInlinePicker(.slash);
-    try std.testing.expect(!Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
+    try std.testing.expect(!try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.slash_completion_index);
 }
 
@@ -5212,14 +5212,53 @@ test "app_input_runtime slash completion window moves up before reverse scrollin
 
     var down: usize = 0;
     while (down < 6) : (down += 1) {
-        try std.testing.expect(Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
+        try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
     }
+    // Five commands show above the "↓ N more" row, so the seventh starts the
+    // window at the third.
     try std.testing.expectEqual(@as(usize, 6), app.input_runtime.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.slash_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.slash_completion_window_start);
 
-    try std.testing.expect(Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), -1));
+    try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), -1));
     try std.testing.expectEqual(@as(usize, 5), app.input_runtime.picker.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.slash_completion_window_start);
+}
+
+test "app_input_runtime argument completions scroll only past the six rows they draw" {
+    const alloc = std.testing.allocator;
+    var app = FakeApprovalCancelApp{ .alloc = alloc };
+    defer app.deinit();
+
+    // Argument completions draw as a plain list with no more row.
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "/allowlist add tool ");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try std.testing.expect(command_specs.slashCompletionCount(app.slashRegistry(), app.input_runtime.edit_state.input.items) > 6);
+
+    for (0..5) |_| try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
+    try std.testing.expectEqual(@as(usize, 5), app.input_runtime.picker.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.slash_completion_window_start);
+
+    try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.slash_completion_window_start);
+}
+
+test "app_input_runtime slash menu on a short terminal moves up without jumping" {
+    const alloc = std.testing.allocator;
+    var app = FakeApprovalCancelApp{ .alloc = alloc };
+    defer app.deinit();
+    // 16 rows leave the menu three commands above its more row.
+    app.shell.layout.rows = 16;
+
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "/");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+
+    for (0..4) |_| try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
+    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.slash_completion_window_start);
+
+    try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), -1));
+    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.picker.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.slash_completion_window_start);
 }
 
 test "app_input_runtime one-row session picker keeps reverse scrolling sticky" {
@@ -8009,10 +8048,10 @@ test "app_input_runtime bare model Tab opens on current scrolled selection befor
 
     try std.testing.expectEqual(ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
     try std.testing.expectEqualStrings(current_model, app.input_runtime.picker.model_picker_pending_model.items);
-    // The effort stage lands on the product default rather
-    // than the session's current effort.
+    // The effort stage lands on the level the model runs at for the
+    // session's effort, so Enter keeps it.
     try std.testing.expectEqual(
-        0,
+        1,
         app.input_runtime.picker.model_picker_effort_index,
     );
     try std.testing.expect(app.input_runtime.picker.selectedModelPickerFast());
@@ -16424,7 +16463,7 @@ test "app_input_runtime plain vertical keeps composer precedence over wrapped sl
 
     const cursor_after_plain = app.input_runtime.edit_state.cursor;
     app.input_runtime.picker.slash_completion_index = 7;
-    try std.testing.expect(Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
+    try std.testing.expect(try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
     try std.testing.expectEqual(cursor_after_plain, app.input_runtime.edit_state.cursor);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.slash_completion_index);
 }

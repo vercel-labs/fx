@@ -1568,7 +1568,8 @@ const App = struct {
     fn openUiWaitingForBackground(self: *App) bool {
         const picker = &self.input_runtime.picker.file_completion;
         const file_listing_in_flight = picker.active and !picker.indexed and picker.directory_request != null;
-        const model_loading = self.model_cache.menu.active and self.model_cache.isLoading();
+        // A held `/model <name>` applies as soon as its load ends.
+        const model_loading = (self.model_cache.menu.active or self.model_cache.holdsModelQuery()) and self.model_cache.isLoading();
         const mcp_loading = self.mcp.host_menu.active and self.mcp.host_menu_tools == .loading;
         const session_picker = &self.screenAgent().session_persistence.session_picker;
         const session_loading = session_picker.isLoading() or
@@ -2751,17 +2752,6 @@ const App = struct {
         );
     }
 
-    pub fn fetchModelIds(self: *App) !std.ArrayList([]u8) {
-        return AgentAppRuntime.fetchModelIds(
-            self,
-            if (comptime host_target.is_wasm)
-                js_host_model_catalog.provider
-            else
-                self.providerSet().select(provider_runtime.provider(self)).model_catalog orelse return error.ModelCatalogUnavailable,
-            builtin_gateway.models_path,
-        );
-    }
-
     pub fn startModelCacheWarmup(self: *App) void {
         self.loadModelCatalog(.activity);
         // The same credential's team may have Token Pass; ask once per team.
@@ -2814,11 +2804,30 @@ const App = struct {
     }
 
     /// Keeps a typed `/model <name>` until the catalog loads, and starts a
-    /// load when none runs. `app_commands` `collectHeldModelQueryFacts`
-    /// finishes it when the load ends.
-    pub fn holdModelQueryForCatalog(self: *App, query: []const u8) !void {
-        try self.model_cache.holdModelQuery(query);
+    /// load when none runs. Returns false, holding nothing, when no load runs
+    /// after that, such as in a failed list's retry backoff: the caller
+    /// resolves the name at once. `app_commands` `collectHeldModelQueryFacts`
+    /// finishes a held name when the load ends.
+    pub fn holdModelQueryForCatalog(self: *App, query: []const u8) !bool {
+        // Started first: a load under a new credential resets the catalog,
+        // which would leave a query held before it stale.
         if (!self.isModelCacheLoading()) self.startModelCacheWarmup();
+        if (!self.isModelCacheLoading()) return false;
+        try self.model_cache.holdModelQuery(query);
+        return true;
+    }
+
+    /// Drops a `/model <name>` still waiting for the catalog: a model chosen
+    /// since then wins over it.
+    pub fn dropHeldModelQuery(self: *App, reason: []const u8) void {
+        self.model_cache.dropHeldModelQuery(reason);
+    }
+
+    /// The chat changed, as on `/resume`, `/new`, or `/clear`: a
+    /// `/model <name>` still waiting was for the chat that closed.
+    /// `collectHeldModelQueryFacts` drops it and says so.
+    pub fn markHeldModelQueryStale(self: *App) void {
+        self.model_cache.markHeldModelQueryStale();
     }
 
     /// Drops a typed `/model <name>` still waiting for the catalog when the
@@ -3763,7 +3772,9 @@ const App = struct {
             TokenPassCheckRuntime.observeCatalog(self);
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
-        try app_commands.Handlers(App).collectHeldModelQueryFacts(self, self.screenAgent());
+        if (try app_commands.Handlers(App).collectHeldModelQueryFacts(self, self.screenAgent())) {
+            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        }
         if (try app_commands.Handlers(App).collectUsageDashboardFacts(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -11735,18 +11746,25 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     const session_language = @import("core/session/session.zig").ConversationLanguage;
     const start_test_controls = @import("core/subagent/start_test_controls.zig");
     // A subagent whose turn takes no message and runs until released, so a
-    // second message waits in the host for its next work.
+    // second message waits in the host for its next work. `began` is set
+    // when the first run begins, and `both_ended` when that run and the
+    // second message's have ended.
     const Held = struct {
-        var release: std.atomic.Value(bool) = .init(false);
-        var runs: std.atomic.Value(usize) = .init(0);
+        var release: std.Io.Event = .unset;
+        var began: std.Io.Event = .unset;
+        var ended: std.atomic.Value(usize) = .init(0);
+        var both_ended: std.Io.Event = .unset;
 
         fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
             return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
         }
 
         fn run(_: ?*anyopaque, turn: *subagent_execution.TurnContext, message: subagent_domain.QueuedMessage, _: subagent_domain.AdmissionSnapshot, cancel: *std.atomic.Value(bool)) subagent_execution.ServiceError!subagent_execution.RunOutcome {
-            _ = runs.fetchAdd(1, .seq_cst);
-            while (!release.load(.seq_cst) and !cancel.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+            defer if (ended.fetchAdd(1, .seq_cst) + 1 == 2) both_ended.set(io_mod.getIo());
+            began.set(io_mod.getIo());
+            // The test lets the runs go before it closes the host, so a run
+            // still held after 10 s was never let go: it ends as cancelled.
+            release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch return error.Cancelled;
             if (cancel.load(.seq_cst)) return error.Cancelled;
             turn.commit(turn.active_work_id.?, .{ .assistant = .{
                 .user = .{ .text = message.content },
@@ -11755,8 +11773,10 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
             return .completed;
         }
     };
-    Held.release.store(false, .seq_cst);
-    Held.runs.store(0, .seq_cst);
+    Held.release = .unset;
+    Held.began = .unset;
+    Held.ended.store(0, .seq_cst);
+    Held.both_ended = .unset;
     // The second message meets no turn that takes it, so it queues soon.
     start_test_controls.test_wait_limit_ms = 50;
     defer start_test_controls.test_wait_limit_ms = null;
@@ -11768,7 +11788,7 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     defer parent.deinit();
     const subagent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Held.resolve }, .{ .run_fn = Held.run });
     defer subagent_host.deinit();
-    defer Held.release.store(true, .seq_cst);
+    defer Held.release.set(io_mod.getIo());
     const options: subagent_tool_host.ExecuteOptions = .{
         .caller_id = parent.parent.id(),
         .invocation_id = "main-sub",
@@ -11779,10 +11799,7 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     var first = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "look" } });
     defer first.deinit(alloc);
     _ = try subagent_host.executeManaged(arena, &first, options);
-    for (0..5000) |_| {
-        if (Held.runs.load(.seq_cst) == 1) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    } else return error.Timeout;
+    try Held.began.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     var second = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "and this" } });
     defer second.deinit(alloc);
     var second_options = options;
@@ -11809,11 +11826,8 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("reviewer", app.queuedWorkElsewhere(&buf) orelse "");
 
-    Held.release.store(true, .seq_cst);
-    for (0..5000) |_| {
-        if (subagent_host.quiet()) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    } else return error.Timeout;
+    Held.release.set(io_mod.getIo());
+    try Held.both_ended.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
 }
 
 test "an upgrade's restart waits for a subagent's start that has not reached its worker" {
@@ -13006,6 +13020,56 @@ test "wait card: a hidden first instance's sign-in wait is read from its own slo
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
     _ = app.main_screen.transcript.notebook.worker_status.clear();
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+}
+
+test "wait card: a closed first instance reads no sign-in wait, and the instance on show still does" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    app.instances.first_open = false;
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    defer {
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+    }
+
+    app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+    defer _ = app.shell.worker_status_state().clear();
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+    try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
+}
+
+test "wait card: a closed first instance's sign-in wait stays unread in its own slot" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    app.instances.first_open = false;
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    defer {
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+    }
+
+    app.main_screen.transcript.notebook.worker_status.set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+    defer _ = app.main_screen.transcript.notebook.worker_status.clear();
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
 }
 
 test "wait card: a model change from the card targets the subagent and keeps the screen's mode" {

@@ -486,9 +486,15 @@ fn recordUnsafe(store: *session_store.Store, id: []const u8, role: MemberRole, p
 /// anything but its absence, so a new v2 id never takes a v1 id that could
 /// not be checked (`tests/tla/session_manager/V1Conversion.tla` NoShadow).
 pub fn hasFolder(home: []const u8, id: []const u8) !bool {
+    const io = io_mod.getIo();
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try std.mem.print(&buffer, "{s}/{s}/{s}/{s}", .{ profile_paths.rootParent(home), profile_paths.rootName(), profile_paths.sessions_dir_name, id });
-    _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+    const sessions_path = try std.mem.print(&buffer, "{s}/{s}/{s}", .{ profile_paths.rootParent(home), profile_paths.rootName(), profile_paths.sessions_dir_name });
+    var sessions_dir = std.Io.Dir.cwd().openDir(io, sessions_path, .{}) catch |err| return switch (err) {
+        error.FileNotFound => false,
+        else => err,
+    };
+    defer sessions_dir.close(io);
+    _ = sessions_dir.statFile(io, id, .{ .follow_symlinks = false }) catch |err| return switch (err) {
         error.FileNotFound => false,
         else => err,
     };
@@ -1982,4 +1988,54 @@ test "FXC-2254: strayChildren returns OutOfMemory when parent kindOf fails with 
         }
     }
     try std.testing.expect(saw_oom);
+}
+
+test "hasFolder distinguishes absent v1 folders from non-directory profile paths" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    // Missing `.fx` directory -> false.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectEqual(false, try hasFolder(home, "v1-session-id"));
+    }
+
+    // `.fx` itself replaced by a regular file -> error.NotDir.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(io, ".fx", .{});
+        file.close(io);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectError(error.NotDir, hasFolder(home, "v1-session-id"));
+    }
+
+    // `.fx/sessions` replaced by a regular file -> error.NotDir.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".fx");
+        var file = try tmp.dir.createFile(io, ".fx/sessions", .{});
+        file.close(io);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectError(error.NotDir, hasFolder(home, "v1-session-id"));
+    }
+
+    // `.fx/sessions` present without id -> false; with id -> true.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, ".fx/sessions");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        try std.testing.expectEqual(false, try hasFolder(home, "v1-session-id"));
+
+        try tmp.dir.createDirPath(io, ".fx/sessions/v1-session-id");
+        try std.testing.expectEqual(true, try hasFolder(home, "v1-session-id"));
+    }
 }

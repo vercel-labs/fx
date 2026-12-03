@@ -569,8 +569,11 @@ fn confirmLines(p: Projection, r: menu.Row, width: u16, out: *Confirm) []const C
             while (rest.len > 0 and n < out.lines.len) {
                 var end = @min(rest.len, limit);
                 if (end < rest.len) {
-                    if (std.mem.findScalarLast(u8, rest[0..end], ' ')) |space| {
-                        if (space > 0) end = space;
+                    // A wrap right before a space keeps the whole word before it.
+                    if (rest[end] != ' ') {
+                        if (std.mem.findScalarLast(u8, rest[0..end], ' ')) |space| {
+                            if (space > 0) end = space;
+                        }
                     }
                     // Never inside a character.
                     while (end > 1 and end < rest.len and rest[end] & 0xC0 == 0x80) end -= 1;
@@ -1045,6 +1048,29 @@ test "a confirmation names its target, and an approval shows everything it trust
     try testing.expectEqualStrings("enter confirm     esc cancel", hintVariants(p)[0]);
 }
 
+test "an approval target that wraps right on a space keeps the whole word on its line" {
+    var docs = testStatus("docs", .waiting_for_approval);
+    docs.source = .workspace;
+    docs.transport = .stdio;
+    // The wrap at 44 bytes falls on the space after "./docs1".
+    const rows = [_]menu.Row{.{ .status = docs, .target = "node ./scripts/docs-server.js --root ./docs1 --watch" }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+    const text = try render(p, 48);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\  docs  waiting for approval
+        \\
+        \\  Approve docs for this project? It runs:
+        \\    node ./scripts/docs-server.js --root ./docs1
+        \\    --watch
+        \\
+    , text);
+}
+
 test "Remove asks on its own row, at the same size" {
     var gh = testStatus("github", .ready);
     gh.signed_in = true;
@@ -1192,12 +1218,42 @@ fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     }
 }
 
-test "a waiting address of any bytes stays in its rows and inside its link" {
-    try testing.fuzz({}, fuzzWaitingAddress, .{ .corpus = &.{
+/// A saved input as `fuzzWaitingAddress` reads it: the address as a slice
+/// (`fuzz_seed.slices`), then the width as 8 little-endian bytes.
+fn waitingAddressSeed(comptime url: []const u8, comptime width: u64) []const u8 {
+    return comptime encoded: {
+        var width_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &width_bytes, width, .little);
+        const input = @import("fuzz_seed").slices(.{url})[0][0 .. 4 + url.len].* ++ width_bytes;
+        break :encoded &input;
+    };
+}
+
+/// Each address at a width that wraps it below the heading, one where the
+/// heading links it after a short lead, and one with the whole lead.
+const waiting_address_seeds = seeds: {
+    const urls = [_][]const u8{
         "https://linear.app/oauth/authorize?client_id=abc&state=0123456789abcdef0123456789&x=1",
         "https://h/a\x1b\\\x1b]8;;evil\x07",
         "https://h/\xc3\xa9\xe2\x80\x8b",
-    } });
+    };
+    const widths = [_]u64{ 20, 40, 140 };
+    var out: [urls.len * widths.len][]const u8 = undefined;
+    for (urls, 0..) |url, i| {
+        for (widths, 0..) |width, j| out[i * widths.len + j] = waitingAddressSeed(url, width);
+    }
+    break :seeds out;
+};
+
+test "a waiting address of any bytes stays in its rows and inside its link" {
+    try testing.fuzz({}, fuzzWaitingAddress, .{
+        .corpus = &(waiting_address_seeds ++ @import("fuzz_corpus").mcp_waiting_address.*),
+    });
+}
+
+test "every saved input of the mcp_waiting_address fuzz target starts with the length of the address it holds" {
+    try @import("fuzz_seed").expectSavedSlices(&waiting_address_seeds);
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_waiting_address);
 }
 
 test "a login under way says so until its address comes" {

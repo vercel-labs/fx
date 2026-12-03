@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
-import { logLines, rootSessionIds, storeRoot } from "./saved-sessions";
+import { endedLogLines, logLines, rootSessionIds, storeRoot } from "./saved-sessions";
 import {
   bearer,
   rotateFxLogin,
@@ -81,11 +81,11 @@ function baseEnv(root: FixtureRoot, gateway: { baseUrl: string; chatUrl: string 
   };
 }
 
-/// Each saved session's title: its log's newest title setting.
-function sessionTitles(root: FixtureRoot): string[] {
+/// Each saved session's title: its log's newest title setting. `read` is `endedLogLines` once fx has exited.
+function sessionTitles(root: FixtureRoot, read: typeof logLines = logLines): string[] {
   if (!existsSync(storeRoot(root.home))) return [];
   return rootSessionIds(root.home).flatMap((id) => {
-    const title = (logLines(root.home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").at(-1)?.value;
+    const title = (read(root.home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").at(-1)?.value;
     return typeof title === "string" ? [title] : [];
   });
 }
@@ -112,7 +112,7 @@ test("fx ask generates a model title for a fresh session", async () => {
     expect(titleCalls[0].headers.get("ai-language-model-id")).toBe(TITLE_MODEL);
     expect(titleCalls[0].body).toContain("refactor the renderer loop");
 
-    expect(sessionTitles(root)).toContain(GENERATED_TITLE);
+    expect(sessionTitles(root, endedLogLines)).toContain(GENERATED_TITLE);
 
     const list = await runFx(["sessions", "--json"], {
       cwd: root.workspace,
@@ -139,7 +139,11 @@ test("fx ask keeps the derived title when session_titles is off", async () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(titleRequests(gateway).length).toBe(0);
-    expect(sessionTitles(root)).not.toContain(GENERATED_TITLE);
+    // A torn first line would hide the session from rootSessionIds, so the derived title must be there.
+    const titles = sessionTitles(root, endedLogLines);
+    expect(titles).toHaveLength(1);
+    expect(titles[0]).toContain("refactor the renderer loop");
+    expect(titles).not.toContain(GENERATED_TITLE);
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
@@ -173,7 +177,7 @@ test("fx ask keeps the derived title when the title model output is unusable", a
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(traceHas(tracePath, "event=title_generation_done status=unavailable")).toBe(true);
     expect(traceHas(tracePath, "reason=exit_no_wait")).toBe(false);
-    const titles = sessionTitles(root);
+    const titles = sessionTitles(root, endedLogLines);
     expect(titles.length).toBe(1);
     expect(titles[0]).toContain("refactor the renderer loop");
     expect(titles[0]).not.toBe(GENERATED_TITLE);
@@ -223,7 +227,7 @@ test("fx ask exits soon after its answer while the title request never answers",
     expect(readFileSync(tracePath, "utf8")).toContain("event=title_generation_dropped reason=exit_no_wait");
 
     // The session keeps the title derived from its first prompt.
-    const titles = sessionTitles(root);
+    const titles = sessionTitles(root, endedLogLines);
     expect(titles).toHaveLength(1);
     expect(titles[0]).toContain("refactor the renderer loop");
     const list = await runFx(["sessions", "--json"], {
@@ -313,7 +317,7 @@ test("fx ask keeps a generated title that finishes before the answer without wai
     });
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
-    expect(sessionTitles(root)).toContain(GENERATED_TITLE);
+    expect(sessionTitles(root, endedLogLines)).toContain(GENERATED_TITLE);
     expect(readFileSync(tracePath, "utf8")).not.toContain("event=title_generation_dropped");
 
     const list = await runFx(["sessions", "--json"], {
@@ -560,8 +564,8 @@ function titleTokens(gateway: ReturnType<typeof startDynamicFakeGateway>): strin
   return gateway.titleRequests.map((request) => bearer(request.headers));
 }
 
-function lastTitle(root: FixtureRoot): string | undefined {
-  return sessionTitles(root).at(-1);
+function lastTitle(root: FixtureRoot, read: typeof logLines = logLines): string | undefined {
+  return sessionTitles(root, read).at(-1);
 }
 
 function startLoginGateway(titles: Array<(body: string, headers: Headers) => Response>, waitForTracePath?: string) {
@@ -592,7 +596,7 @@ async function askWithLogin(label: string, titles: (home: string) => Array<(body
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     // A title request never refreshes the login all fx processes share.
     expect(issuer.refreshes).toHaveLength(0);
-    return { tokens: titleTokens(gateway), title: lastTitle(root), stored: storedFxLoginToken(root.home) };
+    return { tokens: titleTokens(gateway), title: lastTitle(root, endedLogLines), stored: storedFxLoginToken(root.home) };
   } finally {
     gateway.stop();
     issuer.stop();
@@ -648,6 +652,7 @@ test("fx ask does not send the title again when the gateway refuses it with 403"
     return forbidden();
   }, forbidden]);
   expect(run.tokens).toEqual(["launch-token"]);
+  expect(run.title).toContain("refactor the renderer loop");
 }, 45_000);
 
 test("fx ask sends a static key's rejected title once", async () => {
@@ -663,7 +668,7 @@ test("fx ask sends a static key's rejected title once", async () => {
     });
     expect(result.code, result.stderr).toBe(0);
     expect(titleTokens(gateway)).toEqual(["synthetic-title"]);
-    expect(lastTitle(root)).toContain("refactor the renderer loop");
+    expect(lastTitle(root, endedLogLines)).toContain("refactor the renderer loop");
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });

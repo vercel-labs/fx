@@ -707,12 +707,23 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Finishes a typed `/model <name>` that waited for the catalog, once
-        /// no load runs: the list loaded, failed, or could not start.
-        pub fn collectHeldModelQueryFacts(app: *App, agent: *AppAgent) !void {
-            if (!app.model_cache.holdsModelQuery() or app.isModelCacheLoading()) return;
-            const query = app.model_cache.takeHeldModelQuery() orelse return;
+        /// no load runs: the list loaded, failed, or could not start. A name
+        /// whose catalog was reset or replaced, or whose chat closed, is
+        /// dropped with a notice instead. Returns whether it did either, so
+        /// the footer repaints.
+        pub fn collectHeldModelQueryFacts(app: *App, agent: *AppAgent) !bool {
+            if (!app.model_cache.holdsModelQuery()) return false;
+            if (app.model_cache.heldModelQueryIsStale()) {
+                const query = app.model_cache.takeHeldModelQuery() orelse return false;
+                defer app.alloc.free(query);
+                try session_commands.Commands(App).dropStaleHeldModelQuery(app, query);
+                return true;
+            }
+            if (app.isModelCacheLoading()) return false;
+            const query = app.model_cache.takeHeldModelQuery() orelse return false;
             defer app.alloc.free(query);
             try session_commands.Commands(App).applyHeldModelQuery(app, agent, query);
+            return true;
         }
 
         /// Rebuilds the open `/status` or `/permissions` panel when a running
@@ -1143,7 +1154,7 @@ pub fn Handlers(comptime App: type) type {
         /// each stdout line as a neutral notice, each stderr line as a warning. `/hook` alone lists the hooks.
         fn runHookVerbs(app: *App, rest: []const u8) !void {
             const alloc = app.alloc;
-            var argv = command_lex.tokenize_argv(alloc, std.mem.trim(u8, rest, " \t")) catch |err| switch (err) {
+            var argv = command_lex.tokenize_argv(alloc, rest) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     try app.writeDomainNotice(.{
@@ -1207,10 +1218,10 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            const command = std.mem.trim(u8, rest, " \t");
             // `/mcp` alone opens the menu, and `/mcp VERB` runs the verbs
-            // `fx mcp` has.
-            if (command.len > 0) return app.runMcpVerbs(command);
+            // `fx mcp` has. The router trimmed `rest` and kept a blank after
+            // a `\`, which is part of the last word.
+            if (rest.len > 0) return app.runMcpVerbs(rest);
             closeFooterMenus(app);
             app.openMcpHostMenu();
             app.shell.render_requests.request(.footer);
@@ -1241,7 +1252,7 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            return app.runModVerbs(std.mem.trim(u8, rest, " \t"));
+            return app.runModVerbs(rest);
         }
 
         noinline fn commandHandleSkills(ctx: *anyopaque, rest: []const u8) !void {
@@ -2376,7 +2387,6 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     const App = @TypeOf(app.*);
     var snapshot: settings_catalog.Snapshot = .{};
     if (comptime provider_runtime.supported(App)) snapshot.model = provider_runtime.model(app);
-    if (comptime agents.hasAgentField(App, "effort")) snapshot.effort = agents.screenAgentOf(app).effort.displayLabel();
     if (comptime @hasField(App, "fast_mode")) snapshot.fast_mode = session_commands.Commands(App).fastModeOf(app, agents.screenAgentOf(app));
     if (comptime agents.hasAgentField(App, "worker") and
         @hasField(@TypeOf(agents.screenAgentOf(app).worker), "agent_turn_settings"))
@@ -2386,6 +2396,12 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     if (comptime @hasDecl(App, "resolvedModelCapabilities") and provider_runtime.supported(App)) {
         const capabilities = screen_capabilities orelse app.resolvedModelCapabilities(provider_runtime.model(app));
         snapshot.reasoning_efforts = capabilities.reasoning_efforts;
+        // The level the model runs at, as Ctrl+T and the status line show it,
+        // so the row selects it and Right steps on from it.
+        if (comptime agents.hasAgentField(App, "effort")) {
+            const runs_at = model_capabilities.effectiveEffortLabel(capabilities, &agents.screenAgentOf(app).effort);
+            snapshot.effort = if (runs_at.len == 0) "default" else runs_at;
+        }
         snapshot.supports_fast_mode = capabilities.supports_fast_mode;
         snapshot.supports_ultrafast_mode = capabilities.supports_ultrafast_mode;
     }

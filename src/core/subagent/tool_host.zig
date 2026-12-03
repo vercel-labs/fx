@@ -5064,11 +5064,19 @@ test "a message waiting for a busy subagent is reported until the subagent start
 
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1", null);
     try std.testing.expect(runtime.hasWaitingMessage(child_id));
+    // The name of the subagent the message waits for, cut to the buffer.
+    var wide: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("reviewer", runtime.waitingMessageAgent(&wide).?);
+    var short: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("revi", runtime.waitingMessageAgent(&short).?);
+    var none: [0]u8 = .{};
+    try std.testing.expectEqualStrings("", runtime.waitingMessageAgent(&none).?);
 
     _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
     try std.testing.expect(!runtime.hasWaitingMessage(child_id));
+    try std.testing.expect(runtime.waitingMessageAgent(&wide) == null);
 }
 
 test "a message to a child whose restart was asked is refused with its text and queues nothing" {

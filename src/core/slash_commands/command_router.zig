@@ -1,4 +1,5 @@
 const std = @import("std");
+const command_lex = @import("../shell_command/command_lex.zig");
 const command_specs = @import("command_specs.zig");
 
 const SlashKind = command_specs.SlashKind;
@@ -163,8 +164,16 @@ pub const CommandHandlers = struct {
     unknown: *const fn (ctx: *anyopaque, cmd: []const u8) anyerror!void,
 };
 
-fn command_payload(cmd: []const u8, prefix: []const u8) []const u8 {
-    return std.mem.trim(u8, cmd[prefix.len..], " \t");
+/// The text after the command's name, without the blanks at its ends. `/mcp`,
+/// `/hook`, and `/mods` read it as shell words, so there a blank after a `\`
+/// is part of the last word and stays: `/mcp add x -- echo a\ ` gives echo
+/// the argument `a `.
+fn command_payload(kind: SlashKind, cmd: []const u8, prefix: []const u8) []const u8 {
+    const text = cmd[prefix.len..];
+    return switch (kind) {
+        .mcp, .hook, .mods => command_lex.trimCommand(text),
+        else => std.mem.trim(u8, text, " \t"),
+    };
 }
 
 fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
@@ -220,7 +229,7 @@ pub fn parse(registry: SlashRegistry, cmd: []const u8) ParsedCommand {
     for (registry.commands) |spec| {
         if (spec.accepts_payload) {
             if (command_specs.matchedSlashPrefix(registry, cmd, spec.kind)) |prefix| {
-                return parsedCommand(spec.kind, command_payload(cmd, prefix));
+                return parsedCommand(spec.kind, command_payload(spec.kind, cmd, prefix));
             }
         } else if (command_specs.matchesSlashExact(registry, cmd, spec.kind)) {
             return parsedCommand(spec.kind, "");
@@ -394,6 +403,34 @@ test "parse routes hook and its alias to the hook command" {
 test "parse extracts mcp command payload" {
     switch (parse(testSlashRegistry(), "/mcp add everything npx -y @modelcontextprotocol/server-everything")) {
         .mcp => |rest| try std.testing.expectEqualStrings("add everything npx -y @modelcontextprotocol/server-everything", rest),
+        else => return error.TestExpectedEqual,
+    }
+}
+
+test "parse keeps a blank after a backslash at the end of a payload that is read as shell words" {
+    const Case = struct { text: []const u8, payload: []const u8 };
+    for ([_]Case{
+        // `/mcp`, `/hook`, and `/mods` read their payload as shell words, so `a\ ` is the word `a `.
+        .{ .text = "/mcp add x -- echo a\\ ", .payload = "add x -- echo a\\ " },
+        .{ .text = "/hook show guard\\ ", .payload = "show guard\\ " },
+        .{ .text = "/mods show m\\\t", .payload = "show m\\\t" },
+        // A blank that no `\` escapes still goes, and so does one after an escaped `\`.
+        .{ .text = "/mcp list  \t", .payload = "list" },
+        .{ .text = "/hooks   trust lint ", .payload = "trust lint" },
+        .{ .text = "/mods show m\\\\ ", .payload = "show m\\\\" },
+    }) |case| {
+        const payload = switch (parse(testSlashRegistry(), case.text)) {
+            .mcp, .hook, .mods => |rest| rest,
+            else => return error.TestExpectedEqual,
+        };
+        std.testing.expectEqualStrings(case.payload, payload) catch |err| {
+            std.debug.print("command: {s}\n", .{case.text});
+            return err;
+        };
+    }
+    // Other payloads are text, not shell words, and keep their old trim.
+    switch (parse(testSlashRegistry(), "/images clear\\ ")) {
+        .images => |rest| try std.testing.expectEqualStrings("clear\\", rest),
         else => return error.TestExpectedEqual,
     }
 }

@@ -980,7 +980,7 @@ pub fn Bindings(comptime App: type) type {
             return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
         }
 
-        fn agentAvailableModelCapabilities(ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
+        pub fn agentAvailableModelCapabilities(ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (comptime @hasDecl(App, "resolvedModelCapabilitiesOf")) {

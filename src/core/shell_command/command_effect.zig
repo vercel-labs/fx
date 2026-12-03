@@ -28,7 +28,9 @@ pub fn knownReversibleAutoCommand(
         return false;
     }
 
-    var argv = command_lex.tokenize_argv(alloc, trimmed) catch |err| switch (err) {
+    // tokenize_argv skips the blanks at the ends itself, and keeps an escaped
+    // one, as in `node\ `, in its word.
+    var argv = command_lex.tokenize_argv(alloc, command) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -287,6 +289,16 @@ const PrintfPolicy = struct {
     executable: []const u8,
     format_language: PrintfFormatLanguage = .portable_literal_newline_percent_string,
 };
+
+test "an escaped blank at the end of a review-free command stays in its last word" {
+    // sh runs `which 'node '`, and fx reads the same words: a trim of the
+    // command's ends would leave a `\` that escapes nothing.
+    for ([_][]const u8{ "which node\\ ", "which node\\\t", "  which node\\  " }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    // A `\` at the very end still escapes nothing.
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "which node\\", false));
+}
 
 test "known reversible auto commands exclude destructive and hidden effects" {
     for ([_][]const u8{
@@ -2162,7 +2174,7 @@ fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const Pa
     var expectations: std.ArrayList(ParityExpectation) = .empty;
     if (try knownReversibleAutoCommand(arena, command, false)) {
         // Splits the way `knownReversibleAutoCommand` does.
-        const argv = try command_lex.tokenize_argv(arena, std.mem.trim(u8, command, " \t"));
+        const argv = try command_lex.tokenize_argv(arena, command);
         var stages: std.ArrayList([]const []const u8) = .empty;
         var start: usize = 0;
         for (0..argv.tokens.len + 1) |index| {
@@ -2443,6 +2455,9 @@ const parity_review_free_commands = [_][]const u8{
     "npm -v",
     "which node",
     "which node npm bun",
+    // An escaped blank at the end is part of the last word.
+    "which node\\ ",
+    "which node\\\t",
     "git status",
     "git status --short --branch",
     "git remote -v",

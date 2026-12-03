@@ -179,14 +179,23 @@ pub fn CompletionRuntime(comptime App: type) type {
             return null;
         }
 
-        fn navigateSlashCompletion(app: *App, delta: i32, count: usize) void {
-            navigatePickerOptions(&app.input_runtime.picker.slash_completion_index, &app.input_runtime.picker.slash_completion_window_start, count, delta);
+        fn navigateSlashCompletion(app: *App, agent: *AppAgent, delta: i32, count: usize) !void {
+            const rows = try slashCompletionVisibleRows(app, agent, count);
+            list_window.advanceSelectionWithin(&app.input_runtime.picker.slash_completion_index, &app.input_runtime.picker.slash_completion_window_start, count, delta, rows);
         }
 
-        pub fn routeSlashCompletionMove(app: *App, agent: *AppAgent, delta: i32) bool {
+        /// The rows the footer shows slash completions in now, so the window
+        /// moves exactly as the drawn one does.
+        fn slashCompletionVisibleRows(app: *App, agent: *AppAgent, count: usize) !u16 {
+            const budget = try footerRowBudget(app, agent);
+            const prefix = command_specs.slashCompletionPrefix(app.slashRegistry(), app.input_runtime.edit_state.input.items) orelse "";
+            return picker_presentation.slashCompletionVisibleRows(prefix, count, app.shell.layout.rows, budget.input_extra, budget.banner_rows);
+        }
+
+        pub fn routeSlashCompletionMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             const count = visibleSlashCompletionCount(app, agent);
             if (count == 0) return false;
-            navigateSlashCompletion(app, delta, count);
+            try navigateSlashCompletion(app, agent, delta, count);
             return true;
         }
 
@@ -234,7 +243,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             const visible_slash_count = if (capped.input_extra == 0) visibleSlashCompletionCount(app, agent) else 0;
             if (visible_slash_count > 0) {
                 app.input_runtime.vertical_navigation.reset();
-                navigateSlashCompletion(app, picker_delta, visible_slash_count);
+                try navigateSlashCompletion(app, agent, picker_delta, visible_slash_count);
                 return;
             }
 
@@ -379,7 +388,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn routeVisiblePickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (try routeNonSlashPickerMove(app, agent, delta)) return true;
-            return routeSlashCompletionMove(app, agent, delta);
+            return try routeSlashCompletionMove(app, agent, delta);
         }
 
         fn routeNonSlashPickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
@@ -1411,7 +1420,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                         try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, model_capabilities.reasoningEffortIndex(capabilities, effort), true, false, .fast);
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, effort, pickerFastMode(app, agent, model), false);
+                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, pickedEffort(app, agent, raw, effort), pickerFastMode(app, agent, model), false);
                     }
                     app.shell.render_requests.request(.footer);
                     return true;
@@ -1427,7 +1436,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     };
                     const effort = model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index);
                     app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                    try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, capabilities, effort, speed.fast_mode, speed.ultrafast_mode);
+                    try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, capabilities, pickedEffort(app, agent, capabilities, effort), speed.fast_mode, speed.ultrafast_mode);
                     app.shell.render_requests.request(.footer);
                     return true;
                 },
@@ -1584,11 +1593,13 @@ pub fn CompletionRuntime(comptime App: type) type {
             } else {
                 try setModelComposerText(app, "/model {s} auto ", .{model});
             }
-            // Preselect the product effort default, and Fast mode when supported.
+            // Preselect the level the model runs at for the saved effort
+            // (`model_capabilities.reasoningEffortIndex`), so Enter keeps it,
+            // and Fast mode when supported.
             try app.input_runtime.picker.beginModelPickerFlow(
                 app.alloc,
                 model,
-                model_capabilities.reasoningEffortIndex(capabilities, .auto),
+                model_capabilities.reasoningEffortIndex(capabilities, pickerTarget(app, agent).effort),
                 supports_fast,
                 false,
                 stage,
@@ -1604,6 +1615,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             var offered = capabilities;
             offered.supports_fast_mode = token_pass.offersFastMode(token_pass_team.paysFor(model), capabilities.supports_fast_mode);
             return offered;
+        }
+
+        /// The effort a pick saves: the saved effort itself when `picked` is the
+        /// level the model runs at for it, as the picker preselects it, so Enter
+        /// keeps the wish for the models that offer it; else `picked`.
+        fn pickedEffort(app: *App, agent: *AppAgent, capabilities: model_capabilities.Capabilities, picked: types.ReasoningEffort) types.ReasoningEffort {
+            const wish = pickerTarget(app, agent).effort;
+            return if (model_capabilities.effectiveEffort(capabilities, wish).eql(picked)) wish else picked;
         }
 
         /// The agent a picker pick applies to: the one a wait card or worker

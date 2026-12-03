@@ -10,6 +10,12 @@
 # and mutant-eof-closes-cancelled keeps a prompt the client cancelled
 # (CancelledNeverLeftOpen).
 # simulate-ideal and simulate-nonideal run random simulation walks.
+#
+# CatalogWait: a request on the reader's thread waits for the model catalog's
+# load while the client sends lines, a cancel, or EOF (src/acp/input_watch.zig).
+# catalog-wait-design must pass; catalog-wait-current is fx before the watch,
+# where EOF and the cancel wait for the load; each catalog-wait-mutant-* must
+# fail its named check.
 set -eu
 
 cd "$(dirname "$0")"
@@ -31,4 +37,12 @@ AcpEof mutant-b-no-loop NoWaitAfterEof
 AcpEof mutant-drop-answered AnsweredNeverEndsCancelled
 AcpEof simulate-ideal simulate $sim
 AcpEof simulate-nonideal simulate $sim
+CatalogWait catalog-wait-current temporal
+CatalogWait catalog-wait-design -
+CatalogWait catalog-wait-mutant-eof-ignored temporal
+CatalogWait catalog-wait-mutant-skip-buffered temporal
+CatalogWait catalog-wait-mutant-no-join OneReader
+CatalogWait catalog-wait-mutant-drop-buffered InOrder
+CatalogWait catalog-wait-mutant-any-cancel OnlyItsCancel
+CatalogWait catalog-wait-mutant-reread-after-end deadlock
 EOF

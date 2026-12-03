@@ -693,7 +693,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "closing the resume menu ends the v1 scan and keeps the rows it read",
+  "closing the resume menu ends the v1 scan before it reads every session",
   async () => {
     const paths = makePaths("cancel-partial");
     mkdirSync(paths.home, { recursive: true });
@@ -715,10 +715,18 @@ test.skipIf(!tmuxAvailable())(
       { encoding: "utf8" },
     );
     expect(fixture.status).toBe(0);
-    const cachePath = join(paths.home, ".fx", "sessions", ".resume-catalog");
-    rmSync(cachePath, { force: true });
     const gateway = startFakeGateway([]);
     let session: TmuxSession | null = null;
+    const traceUntil = async (marker: string, timeoutMs: number): Promise<string | null> => {
+      const deadline = performance.now() + timeoutMs;
+      while (performance.now() < deadline) {
+        const text = existsSync(paths.trace) ? readFileSync(paths.trace, "utf8") : "";
+        const line = text.split("\n").find((entry) => entry.includes(marker));
+        if (line) return line;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return null;
+    };
     try {
       session = await TmuxSession.create({
         cmd: shellQuote(FX_BIN),
@@ -730,33 +738,23 @@ test.skipIf(!tmuxAvailable())(
       });
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/resume");
-      // Escape lands while the v1 folders are still being read: twenty
-      // thousand of them take about a second, and the menu opens first.
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      // The menu paints before the v1 folders are read, so its first part is
+      // the signal that the scan is about to start; close it at once.
+      expect(await traceUntil("session picker first part listed", TIMEOUT)).not.toBeNull();
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
-      // The rows read before the stop are written as soon as the scan ends,
-      // which is at once. A scan that ignored the close is still running, and
-      // a slow end of the session is not what this test is about.
-      const writeDeadline = performance.now() + 1_500;
-      while (!existsSync(cachePath) && performance.now() < writeDeadline) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
+      const cancelled = await traceUntil("session catalog cache cancelled", TIMEOUT * 2);
+      expect(cancelled).not.toBeNull();
+      const read = Number(/read=(\d+)/.exec(cancelled!)![1]);
+      // The scan ended before it read the whole catalog.
+      expect(read).toBeGreaterThan(0);
+      expect(read).toBeLessThan(20000);
       await session.kill();
       session = null;
     } finally {
       if (session) await session.kill();
       gateway.stop();
+      rmSync(paths.root, { recursive: true, force: true });
     }
-    // The scan stopped, so the cache cannot hold every session; and the rows
-    // read before the stop were kept, so a later listing starts ahead.
-    expect(existsSync(cachePath)).toBe(true);
-    const rows = readFileSync(cachePath).readUInt32LE("fx-resume-catalog-v6\n".length + 32);
-    // The scan stopped before the end, which is what a closed menu must do,
-    // and the rows it did read are kept.
-    expect(rows).toBeGreaterThan(0);
-    expect(rows).toBeLessThan(20000);
-    rmSync(paths.root, { recursive: true, force: true });
   },
   180_000,
 );

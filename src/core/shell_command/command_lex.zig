@@ -148,6 +148,12 @@ pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegme
     return segments.toOwnedSlice(alloc);
 }
 
+/// `text` without the blanks, newlines, and line continuations at its ends,
+/// which run no command, as trim_segment cuts a pipe segment.
+pub fn trimCommand(text: []const u8) []const u8 {
+    return trim_segment(text, 0, text.len).text;
+}
+
 /// The segment without the blanks, newlines, and line continuations at its
 /// ends, which run no command. An escaped blank, as in `x\ `, is part of the
 /// last word, and a `\` and newline go together, so the segment never ends
@@ -378,6 +384,10 @@ pub fn redirection_kind(value: []const u8) ?RedirectionKind {
     return null;
 }
 
+/// The control operators that `tokenize_argv` gives as tokens of their own,
+/// the ones control_operator_len reads.
+pub const control_operators = [_][]const u8{ ";", "(", ")", "{", "}", "|", "||", "&", "&&" };
+
 /// How many bytes the control operator at `start` spans: `||` and `&&` can
 /// have line continuations between their two bytes. Null for other bytes.
 fn control_operator_len(input: []const u8, start: usize) ?usize {
@@ -396,146 +406,6 @@ fn control_operator_len(input: []const u8, start: usize) ?usize {
 fn control_operator_value(input: []const u8, start: usize, len: usize) []const u8 {
     if (len == 1) return input[start .. start + 1];
     return if (input[start] == '|') "||" else "&&";
-}
-
-pub fn wrapper_strip_argv(argv: []const ArgvToken) ?[]const ArgvToken {
-    var rest = argv;
-    while (rest.len > 0) {
-        if (is_safe_env_assignment(rest[0].value)) {
-            rest = rest[1..];
-            continue;
-        }
-
-        const command = rest[0].value;
-        if (std.mem.eql(u8, command, "env")) {
-            rest = strip_env(rest) orelse return null;
-            continue;
-        }
-        if (std.mem.eql(u8, command, "nice")) {
-            rest = strip_nice(rest) orelse return null;
-            continue;
-        }
-        if (std.mem.eql(u8, command, "stdbuf")) {
-            rest = strip_stdbuf(rest) orelse return null;
-            continue;
-        }
-        if (std.mem.eql(u8, command, "unbuffer") or std.mem.eql(u8, command, "nohup")) {
-            if (rest.len < 2) return null;
-            rest = rest[1..];
-            continue;
-        }
-        if (std.mem.eql(u8, command, "time")) {
-            rest = strip_time(rest) orelse return null;
-            continue;
-        }
-        if (std.mem.eql(u8, command, "timeout")) {
-            rest = strip_timeout(rest) orelse return null;
-            continue;
-        }
-        return rest;
-    }
-    return rest;
-}
-
-fn strip_env(argv: []const ArgvToken) ?[]const ArgvToken {
-    var index: usize = 1;
-    var saw_assignment = false;
-    while (index < argv.len and is_safe_env_assignment(argv[index].value)) : (index += 1) {
-        saw_assignment = true;
-    }
-    if (!saw_assignment or index >= argv.len) return null;
-    return argv[index..];
-}
-
-fn strip_nice(argv: []const ArgvToken) ?[]const ArgvToken {
-    var index: usize = 1;
-    if (index < argv.len) {
-        const arg = argv[index].value;
-        if (std.mem.eql(u8, arg, "-n") or std.mem.eql(u8, arg, "--adjustment")) {
-            if (index + 1 >= argv.len or !is_signed_integer(argv[index + 1].value)) return null;
-            index += 2;
-        } else if (std.mem.startsWith(u8, arg, "--adjustment=")) {
-            if (!is_signed_integer(arg["--adjustment=".len..])) return null;
-            index += 1;
-        } else if (arg.len > 1 and arg[0] == '-' and is_signed_integer(arg[1..])) {
-            index += 1;
-        }
-    }
-    if (index >= argv.len) return null;
-    return argv[index..];
-}
-
-fn strip_stdbuf(argv: []const ArgvToken) ?[]const ArgvToken {
-    var index: usize = 1;
-    var saw_option = false;
-    while (index < argv.len) {
-        const arg = argv[index].value;
-        if (!std.mem.startsWith(u8, arg, "-")) break;
-        saw_option = true;
-        if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "-e") or
-            std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "--output") or std.mem.eql(u8, arg, "--error"))
-        {
-            if (index + 1 >= argv.len or has_shell_metachar(argv[index + 1].raw)) return null;
-            index += 2;
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "-i") or std.mem.startsWith(u8, arg, "-o") or std.mem.startsWith(u8, arg, "-e") or
-            std.mem.startsWith(u8, arg, "--input=") or std.mem.startsWith(u8, arg, "--output=") or std.mem.startsWith(u8, arg, "--error="))
-        {
-            if (has_shell_metachar(argv[index].raw)) return null;
-            index += 1;
-            continue;
-        }
-        return null;
-    }
-    if (!saw_option or index >= argv.len) return null;
-    return argv[index..];
-}
-
-fn strip_time(argv: []const ArgvToken) ?[]const ArgvToken {
-    var index: usize = 1;
-    while (index < argv.len and std.mem.eql(u8, argv[index].value, "-p")) : (index += 1) {}
-    if (index >= argv.len) return null;
-    return argv[index..];
-}
-
-fn strip_timeout(argv: []const ArgvToken) ?[]const ArgvToken {
-    var index: usize = 1;
-    while (index < argv.len) {
-        const arg = argv[index].value;
-        if (!std.mem.startsWith(u8, arg, "-") or std.mem.eql(u8, arg, "-")) break;
-
-        if (std.mem.eql(u8, arg, "--foreground") or std.mem.eql(u8, arg, "--preserve-status") or std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
-            index += 1;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "-k") or std.mem.eql(u8, arg, "--kill-after")) {
-            if (index + 1 >= argv.len or !is_duration(argv[index + 1].value) or has_shell_metachar(argv[index + 1].raw)) return null;
-            index += 2;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--signal")) {
-            if (index + 1 >= argv.len or !is_signal(argv[index + 1].value) or has_shell_metachar(argv[index + 1].raw)) return null;
-            index += 2;
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "--kill-after=")) {
-            if (!is_duration(arg["--kill-after=".len..]) or has_shell_metachar(argv[index].raw)) return null;
-            index += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "--signal=")) {
-            if (!is_signal(arg["--signal=".len..]) or has_shell_metachar(argv[index].raw)) return null;
-            index += 1;
-            continue;
-        }
-        return null;
-    }
-
-    if (index >= argv.len or !is_duration(argv[index].value) or has_shell_metachar(argv[index].raw)) return null;
-    index += 1;
-    if (index >= argv.len) return null;
-    return argv[index..];
 }
 
 pub fn is_safe_env_assignment(token: []const u8) bool {
@@ -605,53 +475,6 @@ fn check_input(input: []const u8) LexError!void {
 /// Whether `ch` is one of the shell's blanks or a newline, which end a word.
 pub fn is_whitespace(ch: u8) bool {
     return std.mem.findScalar(u8, whitespace, ch) != null;
-}
-
-fn is_signed_integer(value: []const u8) bool {
-    if (value.len == 0) return false;
-    const start: usize = if (value[0] == '+' or value[0] == '-') 1 else 0;
-    if (start >= value.len) return false;
-    for (value[start..]) |ch| {
-        if (!std.ascii.isDigit(ch)) return false;
-    }
-    return true;
-}
-
-fn is_duration(value: []const u8) bool {
-    if (value.len == 0) return false;
-    var saw_digit = false;
-    var saw_dot = false;
-    for (value, 0..) |ch, i| {
-        if (std.ascii.isDigit(ch)) {
-            saw_digit = true;
-            continue;
-        }
-        if (ch == '.' and !saw_dot and i + 1 < value.len) {
-            saw_dot = true;
-            continue;
-        }
-        if (i + 1 == value.len and (ch == 's' or ch == 'm' or ch == 'h' or ch == 'd')) return saw_digit;
-        return false;
-    }
-    return saw_digit;
-}
-
-fn is_signal(value: []const u8) bool {
-    if (value.len == 0) return false;
-    for (value) |ch| {
-        if (!std.ascii.isAlphanumeric(ch)) return false;
-    }
-    return true;
-}
-
-fn has_shell_metachar(value: []const u8) bool {
-    for (value) |ch| {
-        switch (ch) {
-            ';', '&', '|', '(', ')', '{', '}', '<', '>', '$', '`', '\'', '"' => return true,
-            else => {},
-        }
-    }
-    return false;
 }
 
 test "pipe_segments splits unquoted pipes" {
@@ -732,6 +555,7 @@ test "a redirection split by a line continuation is one operator token" {
     const alloc = std.testing.allocator;
     for ([_][2][]const u8{
         .{ "echo a >\\\n&2", "echo a >& 2" },
+        .{ "echo a >\\\n\\\n&2", "echo a >& 2" },
         .{ "printf x >\\\n| out", "printf x >| out" },
         .{ "echo a >\\\n>out", "echo a >> out" },
         .{ "echo a &\\\n>out", "echo a &> out" },
@@ -755,6 +579,12 @@ test "a redirection split by a line continuation is one operator token" {
     defer argv.deinit(alloc);
     // The token's raw text keeps the bytes the shell read, continuation and all.
     try std.testing.expectEqualStrings(">\\\n&", argv.tokens[2].raw);
+
+    // An escaped `\` before a newline is no continuation, so `>` stays alone.
+    var plain = try tokenize_argv(alloc, "echo a >\\\\\n&2");
+    defer plain.deinit(alloc);
+    try std.testing.expectEqualStrings(">", plain.tokens[2].value);
+    try std.testing.expectEqualStrings("\\", plain.tokens[3].value);
 }
 
 test "pipe_segments reports unbalanced quotes" {
@@ -791,6 +621,18 @@ test "pipe segments keep a line continuation and an escaped blank whole at their
         .{ "\\>| grep", &.{ "\\>", "grep" } },
         .{ "printf x\\ | cat", &.{ "printf x\\ ", "cat" } },
         .{ "ls |\\\n grep x", &.{ "ls", "grep x" } },
+        .{ "printf x\\\t| cat", &.{ "printf x\\\t", "cat" } },
+        .{ "printf x\\   | cat", &.{ "printf x\\ ", "cat" } },
+        .{ "ls | \\  | cat", &.{ "ls", "\\ ", "cat" } },
+        // An even run of backslashes quotes no newline or blank after it, and
+        // an odd run quotes the last one.
+        .{ "echo a\\\\\n| cat", &.{ "echo a\\\\", "cat" } },
+        .{ "echo a\\\\\\\n| cat", &.{ "echo a\\\\", "cat" } },
+        .{ "echo a\\\\ | cat", &.{ "echo a\\\\", "cat" } },
+        .{ "echo a\\\\\\ | cat", &.{ "echo a\\\\\\ ", "cat" } },
+        // A segment of only line continuations is empty.
+        .{ "\\\n", &.{""} },
+        .{ "ls | \\\n\\\n", &.{ "ls", "" } },
     }) |case| {
         const segments = try pipe_segments(alloc, case[0]);
         defer alloc.free(segments);
@@ -915,6 +757,25 @@ test "tokenize_argv emits redirection operators as tokens" {
     try std.testing.expectEqualStrings("<&", argv.tokens[16].value);
 }
 
+test "each control operator in the shared list is one token, and no other byte starts one" {
+    const alloc = std.testing.allocator;
+    for (control_operators) |operator| {
+        const command = try std.mem.concat(alloc, u8, &.{ "a ", operator, " b" });
+        defer alloc.free(command);
+        var argv = try tokenize_argv(alloc, command);
+        defer argv.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 3), argv.tokens.len);
+        try std.testing.expectEqualStrings(operator, argv.tokens[1].value);
+    }
+    for (0..256) |byte| {
+        const one = [_]u8{@intCast(byte)};
+        const listed = for (control_operators) |operator| {
+            if (operator[0] == byte) break true;
+        } else false;
+        try std.testing.expectEqual(listed, control_operator_len(&one, 0) != null);
+    }
+}
+
 test "redirection_kind classifies shell redirects" {
     try std.testing.expectEqual(RedirectionKind.read_path, redirection_kind("<").?);
     try std.testing.expectEqual(RedirectionKind.read_write_path, redirection_kind("<>").?);
@@ -962,33 +823,14 @@ test "unsafe_compound_indicator ignores escaped and quoted compound characters" 
     try std.testing.expect(!unsafe_compound_indicator("printf \"$(literal)\""));
 }
 
-test "wrapper_strip_argv strips safe env and process wrappers" {
-    var argv = try tokenize_argv(std.testing.allocator, "env NODE_ENV=prod nice -n 5 timeout --foreground 10s grep x file");
-    defer argv.deinit(std.testing.allocator);
-
-    const stripped = wrapper_strip_argv(argv.tokens).?;
-    try std.testing.expectEqualStrings("grep", stripped[0].value);
-    try std.testing.expectEqualStrings("file", stripped[2].value);
-}
-
-test "wrapper_strip_argv declines ambiguous wrappers" {
-    var env_argv = try tokenize_argv(std.testing.allocator, "env -i grep x");
-    defer env_argv.deinit(std.testing.allocator);
-    try std.testing.expect(wrapper_strip_argv(env_argv.tokens) == null);
-
-    var timeout_argv = try tokenize_argv(std.testing.allocator, "timeout --kill-after '1;rm' 10s grep x");
-    defer timeout_argv.deinit(std.testing.allocator);
-    try std.testing.expect(wrapper_strip_argv(timeout_argv.tokens) == null);
-}
-
 /// Pieces of generated commands, weighted toward the quoting, escapes, and
 /// operators where two readings of a command can disagree.
 const fuzz_fragments = [_][]const u8{
-    " ",    "\t", "a",    "-x", "=",  "'",    "\"",     "\\",
-    "\\ ",  "''", "\"\"", "|",  "||", "&",    "&&",     ";",
-    "(",    ")",  ">",    ">>", "<",  "2>&1", "&>",     "<<<",
-    ">|",   "$",  "`",    "#",  "\n", "\r",   "\u{e9}", "\x00",
-    "\xff",
+    " ",    "\t",   "a",    "-x", "=",  "'",    "\"",     "\\",
+    "\\ ",  "''",   "\"\"", "|",  "||", "&",    "&&",     ";",
+    "(",    ")",    ">",    ">>", "<",  "2>&1", "&>",     "<<<",
+    ">|",   "$",    "`",    "#",  "\n", "\r",   "\u{e9}", "\x00",
+    "\xff", "\\\n", "\\\t",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1018,7 +860,19 @@ fn fuzzTokenize(_: void, smith: *std.testing.Smith) !void {
         return;
     };
     defer argv.deinit(alloc);
-    alloc.free(try pipe_segments(alloc, command));
+
+    // Each pipe segment is the command's bytes between its bounds, in order,
+    // and lexes on its own: it never ends in a `\` that escapes nothing.
+    const segments = try pipe_segments(alloc, command);
+    defer alloc.free(segments);
+    var segment_end: usize = 0;
+    for (segments) |segment| {
+        try std.testing.expect(segment_end <= segment.start and segment.start <= segment.end and segment.end <= command.len);
+        try std.testing.expectEqualStrings(command[segment.start..segment.end], segment.text);
+        var segment_argv = try tokenize_argv(alloc, segment.text);
+        segment_argv.deinit(alloc);
+        segment_end = segment.end;
+    }
 
     var previous_end: usize = 0;
     for (argv.tokens) |token| {
