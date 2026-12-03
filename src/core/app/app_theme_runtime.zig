@@ -10,6 +10,7 @@ const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const themes = @import("../themes/themes.zig");
+const ui_render = @import("../../ui/render.zig");
 const profile_shortcuts = @import("../config/profile_shortcuts.zig");
 const settings_store = @import("../config/settings_store.zig");
 
@@ -76,14 +77,14 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("theme", "theme_setting_changed first_check={s}", .{if (first) "true" else "false"});
 
             if (value == .named) {
-                const found = try themes.check(app.alloc, value.named);
+                const found = try themes.check(app.alloc, value.named, ui_render.themeModeLight());
                 const resolved: ?themes.Resolved = switch (found) {
                     .loads => null,
                     .missing => .missing,
                     .broken => |broken| .{ .broken = broken },
                 };
                 if (resolved) |*result| {
-                    const body = try themes.fallbackNotice(app.alloc, .settings, value.named, result, try themes.shownValue(app.alloc));
+                    const body = try themes.fallbackNotice(app.alloc, .settings, value.named, result, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
                     defer if (body) |text| app.alloc.free(text);
                     if (body) |text| try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = text }, true);
                     return;
@@ -111,7 +112,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (stamp == state.files_stamp) return;
             state.noteFiles(name, stamp);
-            switch (try themes.check(app.alloc, name)) {
+            switch (try themes.check(app.alloc, name, ui_render.themeModeLight())) {
                 .loads => _ = try app.applyThemeSetting(name),
                 .missing => try writeKeptNotice(app, name, null),
                 .broken => |broken| try writeKeptNotice(app, name, &broken),

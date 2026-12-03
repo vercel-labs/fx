@@ -8706,7 +8706,7 @@ const unnamed_command = "command";
 /// does not lex or only sets variables: the first program its lexed `text`
 /// names, such as "python3", or unnamed_command when it names none.
 fn unnamedCommandName(text: []const u8) []const u8 {
-    var words = std.mem.tokenizeAny(u8, text, command_lex.whitespace ++ ";&|(){}<>");
+    var words = std.mem.tokenizeAny(u8, text, command_lex.word_delimiters ++ "{}");
     while (words.next()) |word| {
         const roles = wordRoles(word);
         if (isEnvAssignment(word) or roles.leading_keyword or roles.wrapper) continue;
@@ -9272,7 +9272,7 @@ const ShortTextScan = struct {
                         '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
                         else => {},
                     }
-                    word_start = std.mem.findScalar(u8, word_delimiters, byte) != null;
+                    word_start = std.mem.findScalar(u8, command_lex.word_delimiters, byte) != null;
                 },
             }
         }
@@ -9338,7 +9338,7 @@ const ShortTextScan = struct {
                 }
                 continue;
             }
-            if (std.mem.findScalar(u8, word_delimiters, c) != null) break;
+            if (std.mem.findScalar(u8, command_lex.word_delimiters, c) != null) break;
             try delimiter.append(self.scratch, c);
         }
         self.index = scan;
@@ -9384,7 +9384,7 @@ const ShortTextScan = struct {
         const at = self.joinedAt();
         if (at == 0) return true;
         if (at == self.word_part_end) return false;
-        return std.mem.findScalar(u8, word_delimiters, self.command[at - 1]) != null;
+        return std.mem.findScalar(u8, command_lex.word_delimiters, self.command[at - 1]) != null;
     }
 
     /// The scan's byte, or the start of the line continuations that `escape`
@@ -9394,9 +9394,6 @@ const ShortTextScan = struct {
         return if (self.index == self.joined_until) self.joined_from else self.index;
     }
 
-    /// The bytes after which a new word starts: the shell's blanks and its operators.
-    const word_delimiters = command_lex.whitespace ++ ";&|()<>";
-
     /// Whether the `(` at the scan follows a word with no space, as a zsh
     /// glob qualifier or a ksh pattern does, and is no function's empty `()`.
     /// A line continuation may come before or after the `(`.
@@ -9404,7 +9401,7 @@ const ShortTextScan = struct {
         const at = self.joinedAt();
         const next = command_lex.skipLineContinuations(self.command, self.index + 1);
         if (at == 0 or next >= self.command.len or self.command[next] == ')') return false;
-        return std.mem.findScalar(u8, word_delimiters, self.command[at - 1]) == null;
+        return std.mem.findScalar(u8, command_lex.word_delimiters, self.command[at - 1]) == null;
     }
 
     /// Whether the `(` at the scan opens an array's words, as in

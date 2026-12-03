@@ -280,6 +280,31 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "after /close on the first instance, /rename renames the Rex session from the instance left open",
+  () =>
+    withFixture({}, async (fixture) => {
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(ANSWER));
+      const session = await launchFx(fixture, gateway, " --instances 2");
+      try {
+        await session.waitForPane((pane) => pane.includes("fx 1/2"), TIMEOUT);
+        await session.waitForComposer(15_000);
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 1/2") && !pane.includes("fx 2/2"), TIMEOUT);
+        await session.waitForComposer(15_000);
+        await session.sendText("/rename second-after-close");
+        await waitForTrace(fixture, RENAMED);
+        expect(sessionLabel(fixture)).toBe("second-after-close");
+        expect(renameCalls(fixture)).toEqual([`session rename -- ${BLOCK} second-after-close`]);
+        expect(readText(fixture.stderr)).toBe("");
+      } finally {
+        await session.kill();
+        gateway.stop();
+      }
+    }),
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a missing rex shows no error",
   () =>
     withFixture({ script: null }, async (fixture) => {

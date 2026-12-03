@@ -549,6 +549,10 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .named => |name| {
                     shared_theme.setSource(name, .none);
+                    // Picking a theme finds its source again, so a file
+                    // added, fixed, or removed since the last pick applies.
+                    // Light and dark flips keep the source and its mod pin.
+                    if (comptime @hasField(App, "theme_source")) app.theme_source.deinit(app.alloc);
                     if (was_pinned) watchTerminalMode(app);
                     return redrawInTheme(app, terminalLight(), rgb);
                 },
@@ -565,7 +569,7 @@ pub fn Runtime(comptime App: type) type {
         /// or the applied theme's when fx never detected it (it started
         /// pinned); `watchTerminalMode` then corrects it from the terminal.
         fn terminalLight() bool {
-            return ui_render.terminalModeLight() orelse ui_render.is_light;
+            return ui_render.themeModeLight();
         }
 
         /// Leaving a light/dark pin, asks the terminal to report its mode, as
@@ -580,19 +584,20 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// Resolves the configured theme for a `light` or dark terminal and
-        /// redraws the transcript in it. Returns whether a named theme took
-        /// effect; false means fx's own theme for that mode is showing.
-        /// Frees the themes the session kept. A named theme on screen points
-        /// into them, and the resume line printed after shutdown reads its
-        /// dim style, so fx's own theme for the same mode, whose text is
-        /// static, takes its place first.
+        /// Frees the themes the session kept. The theme on screen can point
+        /// into them, a named theme or one a failed switch put back, and the
+        /// resume line printed after shutdown reads its dim style, so fx's
+        /// own theme for the same mode, whose text is static, takes its
+        /// place first.
         pub fn releaseAppliedThemes(app: *App) void {
             if (comptime !@hasField(App, "applied_themes")) return;
-            if (shared_theme.sourceName() != null) ui_render.initTheme(ui_render.is_light, ui_render.activeTerminalBackground());
+            if (app.applied_themes.holds(shared_theme.current())) ui_render.initTheme(ui_render.is_light, ui_render.activeTerminalBackground());
             app.applied_themes.deinit();
         }
 
+        /// Resolves the configured theme for a `light` or dark terminal and
+        /// redraws the transcript in it. Returns whether a named theme took
+        /// effect; false means fx's own theme for that mode is showing.
         pub fn redrawInTheme(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !bool {
             // Resolve the target first so the retint rewrites the old theme's
             // escapes into the new theme's, custom pairs included.
@@ -640,6 +645,8 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.setCommandOutputRenderPolicy(shellStyles());
                 return false;
             };
+            // `/theme` marks a named theme current only while it shows.
+            shared_theme.noteSourceShown(resolved_target != null);
             app.pacer.retintForTheme(app.alloc, prior_theme, target) catch |err| {
                 debug_trace.logf("theme", "theme_pending_retint_failed err={s} kept=old_colors", .{@errorName(err)});
             };
@@ -2959,6 +2966,57 @@ test "freeing the kept themes leaves the theme globals on fx's own static theme"
     try std.testing.expect(ui_render.dim_style.ptr == static.dim_style.ptr);
     try std.testing.expect(shared_theme.current().dim_style.ptr == static.dim_style.ptr);
     try std.testing.expect(shared_theme.current().hint_style.ptr == static.hint_style.ptr);
+}
+
+test "freeing the kept themes after a failed switch put one back leaves fx's own static theme" {
+    const alloc = std.testing.allocator;
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        applied_themes: shared_theme.AppliedThemes = .{},
+    };
+    var app: FakeApp = .{ .alloc = alloc };
+    defer app.applied_themes.deinit();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    var theme = shared_theme.builtin(false);
+    theme.dim_style = "\x1b[38;5;66m";
+    const kept = try app.applied_themes.keep(alloc, theme);
+    // A switch from a named theme to fx's own records no name before it
+    // redraws; when the redraw fails, the kept theme goes back on screen.
+    shared_theme.setSource(null, .none);
+    ui_render.applyTheme(kept, null);
+
+    Runtime(FakeApp).releaseAppliedThemes(&app);
+    // Pointers only: the kept copy is freed, so its bytes are never read.
+    const static = shared_theme.builtin(false);
+    try std.testing.expect(ui_render.dim_style.ptr == static.dim_style.ptr);
+    try std.testing.expect(shared_theme.current().dim_style.ptr == static.dim_style.ptr);
+}
+
+test "freeing the kept themes leaves a static theme on screen as it is" {
+    const alloc = std.testing.allocator;
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        applied_themes: shared_theme.AppliedThemes = .{},
+    };
+    var app: FakeApp = .{ .alloc = alloc };
+    defer app.applied_themes.deinit();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    var theme = shared_theme.builtin(false);
+    theme.dim_style = "\x1b[38;5;66m";
+    _ = try app.applied_themes.keep(alloc, theme);
+    // `/theme off` after a named theme: the kept theme stays in the store,
+    // and the terminal's own colors are on screen.
+    shared_theme.setSource(null, .off);
+    const terminal_colors = shared_theme.off(false);
+    ui_render.applyTheme(terminal_colors, null);
+
+    Runtime(FakeApp).releaseAppliedThemes(&app);
+    try std.testing.expect(ui_render.dim_style.ptr == terminal_colors.dim_style.ptr);
+    try std.testing.expect(shared_theme.current().dim_style.ptr == terminal_colors.dim_style.ptr);
 }
 
 test "pending prompt projection waits for a paintable terminal width" {

@@ -5999,7 +5999,7 @@ test "FXC-2206: ACP initialize params return OutOfMemory when the parse runs out
     );
 }
 
-test "initialize sent again after a cancel in its catalog wait frees what the first try set" {
+test "initialize sent again after a cancel in its catalog wait frees what the first try set and the sign-in before it" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -6030,6 +6030,14 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     defer home.cleanup();
     const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
     defer alloc.free(home_path);
+    // A rule in the profile's settings, so each try reads permission rules.
+    try home.dir.createDirPath(io, ".fx");
+    try home.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"permission\":{\"bash\":{\"rm -rf *\":\"deny\"}}}" });
+    // A directory beside the workspace, so each try sets workspace access.
+    var extra = std.testing.tmpDir(.{});
+    defer extra.cleanup();
+    const extra_path = try io_mod.dirRealpathAlloc(alloc, extra.dir, ".");
+    defer alloc.free(extra_path);
     var input: Input = .{ .fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) };
     defer _ = std.c.close(input.fds[0]);
     _ = std.c.close(input.fds[1]);
@@ -6041,6 +6049,7 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     var cfg = prompt_handler.testServerConfig();
     cfg.home_override = home_path;
     cfg.workspace_root_override = home_path;
+    cfg.additional_directories = &.{extra_path};
     cfg.auth_mode = .host_managed;
     // `--fast` reads the catalog, so `initialize` waits for its first load.
     cfg.fast_override = true;
@@ -6052,9 +6061,13 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
         .input_reader = &reader,
     };
     // `std.testing.allocator` reports what the first try set and the second
-    // did not free.
+    // did not free, and the sign-in before it that the first did not free.
     defer state.deinit();
     defer catalog.released.set(io);
+    // A sign-in from before, which the host-managed path replaces.
+    state.api_key = try alloc.dupe(u8, "prior-api-key");
+    state.account_id = try alloc.dupe(u8, "prior-account");
+    state.gateway_team = try alloc.dupe(u8, "prior-team");
     var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
     defer jsonrpc.freeMessage(alloc, &msg);
     state.handled_request = &msg;
@@ -6066,6 +6079,11 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     try std.testing.expect(state.workspace_root.len > 0);
     try std.testing.expect(state.selected_model.len > 0);
     try std.testing.expect(state.configured_model.len > 0);
+    try std.testing.expect(state.workspace_access.entries.len > 0);
+    try std.testing.expect(state.permission_rules.rules.len > 0);
+    try std.testing.expectEqual(@as(usize, 0), state.api_key.len);
+    try std.testing.expect(state.account_id == null);
+    try std.testing.expect(state.gateway_team == null);
 
     // The client sends `initialize` again, after the load ended.
     catalog.released.set(io);

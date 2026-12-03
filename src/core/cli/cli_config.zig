@@ -446,7 +446,8 @@ pub fn checkThemeValue(alloc: Allocator, patch: settings_store.UserSettingsPatch
     const raw = patch.theme orelse return null;
     const value = themes.parseValue(raw) orelse return null;
     if (value != .named) return null;
-    const result = try themes.check(alloc, value.named);
+    // No terminal to ask: the setting is checked as a dark terminal reads it.
+    const result = try themes.check(alloc, value.named, false);
     if (result == .loads) return null;
     var message: std.Io.Writer.Allocating = .init(alloc);
     errdefer message.deinit();

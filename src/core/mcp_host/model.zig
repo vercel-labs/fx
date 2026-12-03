@@ -317,6 +317,7 @@ pub const Catalog = struct {
         var matched: std.ArrayList(usize) = .empty;
         defer matched.deinit(alloc);
         var result = try tool_search.rank(alloc, candidates.items, request, limits, if (open) &matched else null);
+        errdefer result.deinit(alloc);
         if (open and matched.items.len == 0) result.model_output = try c.withUnavailableLocked(alloc, result.model_output);
         return result;
     }
@@ -1520,6 +1521,36 @@ test "a search says why a server it names has no tools, and calls that end say h
     const slow_in_editor = try ended(a, "aside", "mcp_aside_repl", .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = true }, 4096, .editor, null);
     try testing.expect(std.mem.find(u8, slow_in_editor.model_output, "fx stopped waiting for MCP server 'aside': it did not answer within its operation timeout.") != null);
     try testing.expect(std.mem.find(u8, slow_in_editor.model_output, "operation_timeout_ms") == null);
+}
+
+fn openSearchNoMatchAllocationFailures(alloc: Allocator, c: *Catalog) !void {
+    const query = try lexical_relevance.prepare("issues");
+    // The page's writer reports a failed allocation as WriteFailed, as in tool_search's searchUnderPressure.
+    var result = c.searchTools(alloc, .{ .query = &query, .kind = .mcp }, .{}, .{}, .unrestricted, null) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        else => err,
+    };
+    defer result.deinit(alloc);
+    try testing.expect(std.mem.find(u8, result.model_output, "MCP server 'keyed' needs FX_MCP_HOST_TEST_UNSET set before fx starts.") != null);
+}
+
+test "an open MCP search that matches nothing reports running out of memory and frees its result" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{
+        .name = "keyed",
+        .transport = .http,
+        .url = "https://example.invalid/mcp",
+        .bearer_token_env = @constCast("FX_MCP_HOST_TEST_UNSET"),
+    }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, openSearchNoMatchAllocationFailures, .{&c});
 }
 
 /// A protocol failure as the host holds it.
