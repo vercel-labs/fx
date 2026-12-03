@@ -26,11 +26,13 @@
 #   post-tool-early        PostToolUse runs before its tool            HookOrder
 #   drop-on-failure        a failed write's lease is no longer tracked  LeaseGivenBack
 #   own-credential         the engine reads the credential store       HostProviderOnly
+#   authority-kept         a call's authority outlives the call        LiveAuthorityPerCall
 #
 # sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
 # every other rule, which must hold: the defect breaks only HookOrder.
 # sockets-mutation-drop-on-failure-others.cfg does the same for LeaseGivenBack,
-# and sockets-mutation-own-credential-others.cfg for HostProviderOnly.
+# sockets-mutation-own-credential-others.cfg for HostProviderOnly, and
+# sockets-mutation-authority-kept-others.cfg for LiveAuthorityPerCall.
 #
 # sockets-lease.cfg and the drop-on-failure configs run the lease part of the
 # model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
@@ -41,6 +43,10 @@
 # warmer's pings, and a refused credential. sockets-creds-today.cfg is the code
 # before L17 PR 9 (history): the cache warmer read the credential store itself
 # after a refused ping, so HostProviderOnly must fail there.
+#
+# sockets-authority.cfg and the authority-kept configs run the authority part
+# (MCSocketsAuthority.tla): two calls, each of which asks the host for its
+# authority before it is asked about or run.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal
@@ -100,6 +106,9 @@ MCSocketsCreds sockets-creds -
 MCSocketsCreds sockets-creds-today HostProviderOnly
 MCSocketsCreds sockets-mutation-own-credential HostProviderOnly
 MCSocketsCreds sockets-mutation-own-credential-others -
+MCSocketsAuthority sockets-authority -
+MCSocketsAuthority sockets-mutation-authority-kept LiveAuthorityPerCall
+MCSocketsAuthority sockets-mutation-authority-kept-others -
 HostSteer host-steer -
 HostSteer host-steer-today NoLoss
 HostSteer host-steer-stuck HeldJoins

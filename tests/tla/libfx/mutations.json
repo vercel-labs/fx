@@ -94,6 +94,14 @@
       "breaks": "After the provider refuses a turn's credential, the engine reads the credential store itself instead of asking the host through the socket.",
       "change": "Renew reads the store as \"engine\" instead of \"host\" for a refused turn (only when Bug is own_credential)",
       "expect": "HostProviderOnly"
+    },
+    {
+      "id": "authority_kept",
+      "config": "sockets-mutation-authority-kept.cfg",
+      "others": "sockets-mutation-authority-kept-others.cfg",
+      "breaks": "The engine keeps a call's authority from the host past the call, and a later call is asked about or runs on it without asking the host.",
+      "change": "Released keeps the ended call in holds, and HasAuthority accepts another call's authority (only when Bug is authority_kept)",
+      "expect": "LiveAuthorityPerCall"
     }
   ]
 }
