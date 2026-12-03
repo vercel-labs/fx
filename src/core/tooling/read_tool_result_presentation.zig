@@ -477,13 +477,12 @@ const naming_arguments = [_]NamingArgument{
 /// call's arguments do. The target lives in `arena`.
 pub fn openedRecord(arena: Allocator, head: []const u8) Allocator.Error!?types.OpenedRecord {
     const call = compactor.recordedToolCall(head) orelse return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    if (parsed != .object) return null;
-    const args = (try tool_args.unwrapRequest(arena, parsed.object)) orelse return null;
-    return namedCall(call.tool, args);
+    // The parse and the unwrapped request stay in the scratch; only the target is copied into `arena`.
+    var parsed = (try parseArguments(call.arguments)) orelse return null;
+    defer parsed.deinit();
+    const args = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse return null;
+    const record = namedCall(call.tool, args) orelse return null;
+    return .{ .kind = record.kind, .target = try arena.dupe(u8, record.target) };
 }
 
 fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
@@ -965,5 +964,15 @@ test "read_tool_result requested handle parses its padded arguments in the scrat
     defer turn.deinit();
     const restored = (try requestedHandle(turn.allocator(), arguments)).?;
     try std.testing.expectEqualStrings("result-shell-abc.txt", restored);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "read_tool_result opened record parses its padded head in the scratch allocator and leaves only the target in the turn" {
+    const head = "T4 read_file: src/cli.zig\nCall ID: call-1\n\nArguments:\n{\"path\":\"src/cli.zig\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}\n\nResult:\n";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const record = (try openedRecord(turn.allocator(), head)) orelse return error.TestExpectedRecord;
+    try std.testing.expectEqual(types.OpenedRecord.Kind.read, record.kind);
+    try std.testing.expectEqualStrings("src/cli.zig", record.target);
     try std.testing.expect(turn.requested_bytes < 4096);
 }

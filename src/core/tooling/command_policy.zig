@@ -96,7 +96,9 @@ const max_joined_command_bytes = 64 * 1024;
 /// `command` without the `\` and newline pairs that the shell removes before
 /// it splits words, so `r\<newline>m` and `sudo \<newline>-u root rm` read
 /// as `rm` and `sudo -u root rm`. A pair stays in single quotes, in a
-/// comment, and after an escaping `\`. The joined command goes to `buffer`.
+/// comment, and after an escaping `\`. A `#` right after the `)` of a `<( )`
+/// or `>( )` is part of its word, as bash reads `<(echo 1)#2`, so it starts
+/// no comment. The joined command goes to `buffer`.
 /// `command` comes back as written when it has no pair, when it does not
 /// fit, or when a `$`, a backquote, or a `<<` comes outside single quotes,
 /// even with a pair between its bytes: a substitution such as `"$(echo '"')"`
@@ -111,9 +113,20 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
     // Whether the next byte starts a word, so a `#` there starts a comment.
     // A removed pair keeps it: `a\<newline>#b` is the word `a#b`.
     var word_start = true;
+    // The parentheses open at the scan, one bit each, the innermost in bit
+    // 0: a 1 for the `(` of a `<(` or `>(`, after whose `)` the word goes on,
+    // as in `<(echo 1)#2`, and a 0 for a subshell's. A deeper nest stays as
+    // written.
+    var parens: u64 = 0;
+    var depth: usize = 0;
+    // Whether the byte before is an unquoted `<` or `>`. A removed pair
+    // keeps it, as bash reads `<\<newline>(` as `<(`.
+    var after_angle = false;
     var i: usize = 0;
     while (i < command.len) : (i += 1) {
         const ch = command[i];
+        const follows_angle = after_angle;
+        after_angle = false;
         if (in_comment) {
             in_comment = ch != '\n';
             word_start = !in_comment;
@@ -121,7 +134,10 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
             if (ch == '\'') quote = .none;
         } else if (ch == '\\' and i + 1 < command.len) {
             i += 1;
-            if (command[i] == '\n') continue;
+            if (command[i] == '\n') {
+                after_angle = follows_angle;
+                continue;
+            }
             buffer[len] = ch;
             buffer[len + 1] = command[i];
             len += 2;
@@ -137,6 +153,20 @@ fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
             if (ch == '\'') quote = .single;
             if (ch == '"') quote = .double;
             word_start = std.mem.findScalar(u8, command_lex.word_delimiters, ch) != null;
+            switch (ch) {
+                '(' => {
+                    if (depth == @bitSizeOf(u64)) return command;
+                    parens = parens << 1 | @intFromBool(follows_angle);
+                    depth += 1;
+                },
+                ')' => if (depth > 0) {
+                    if (parens & 1 == 1) word_start = false;
+                    parens >>= 1;
+                    depth -= 1;
+                },
+                '<', '>' => after_angle = true,
+                else => {},
+            }
         }
         buffer[len] = ch;
         len += 1;
@@ -1728,6 +1758,46 @@ test "command risk note reads line continuations only where the shell removes th
     }) |command| {
         try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
     }
+}
+
+test "the join reads a # right after a process substitution's ) as part of the word" {
+    var buffer: [256]u8 = undefined;
+    // bash reads `<(echo 1)#2` and `>(cat)#2` as one word each, also when a
+    // line continuation splits the `<` and the `(`, and with a subshell
+    // inside, so it removes each pair after the `#`.
+    for ([_][2][]const u8{
+        .{ "cat <(echo 1)#2 \\\n| grep foo", "cat <(echo 1)#2 | grep foo" },
+        .{ "cat >(cat)#2 r\\\nm", "cat >(cat)#2 rm" },
+        .{ "cat <\\\n(echo 1)#2 r\\\nm", "cat <(echo 1)#2 rm" },
+        .{ "cat <( (echo 1) )#2 r\\\nm", "cat <( (echo 1) )#2 rm" },
+    }) |case| {
+        std.testing.expectEqualStrings(case[1], joinLineContinuations(case[0], &buffer)) catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+    // After a subshell's `)` or a blank, the `#` starts a comment, and the
+    // pair in it stays.
+    for ([_][]const u8{ "(echo 1)#2 r\\\nm", "cat <(echo 1) #2 r\\\nm" }) |command| {
+        try std.testing.expectEqualStrings(command, joinLineContinuations(command, &buffer));
+    }
+    // The `#` starts no comment, so a `<<` after it on the line is read, and
+    // the command stays as written.
+    const here_document = "r\\\nm <(echo 1)#2 <<EOF\nx\\\ny\nEOF";
+    try std.testing.expectEqualStrings(here_document, joinLineContinuations(here_document, &buffer));
+    // A pair before one is still removed, so the su -c script runs `rm`.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c 'r\\\nm -rf /tmp/x <(echo 1)#2'").?);
+    // A pair after one is removed too: sudo -p takes `<(pwd)#2` as its
+    // prompt, and the script runs `rm`, as with a plain prompt.
+    for ([_][]const u8{ "su -c 'sudo -p <(pwd)#2 r\\\nm -rf /tmp/x'", "su -c 'sudo -p a#2 r\\\nm -rf /tmp/x'" }) |command| {
+        const note = command_risk_note_for(command) orelse {
+            std.debug.print("command: {s}\n", .{command});
+            return error.TestExpectedNote;
+        };
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", note);
+    }
+    // After a blank, the `#` starts a comment, and the next line runs `m`.
+    try std.testing.expect(command_risk_note_for("su -c 'sudo -p <(pwd) #2 r\\\nm -rf /tmp/x'") == null);
 }
 
 test "semantic annotation ignores unknown base command" {

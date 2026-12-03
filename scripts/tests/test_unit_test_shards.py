@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import pathlib
 import re
 import subprocess
@@ -847,6 +848,45 @@ class UnitTestShardTests(unittest.TestCase):
                     shards._without_comments(text, pattern)
                     elapsed = time.perf_counter() - start
                     self.assertLess(elapsed, 2.0, f"{name} on {label} took {elapsed:.2f} s")
+
+    def test_cli_rejects_oversized_and_long_arguments_without_traceback(self) -> None:
+        cases = [
+            (["check", "9" * 5000], {}),
+            (["check", "9" * 5000], {"PYTHONINTMAXSTRDIGITS": "0"}),
+            (["filters", "0", "9" * 5000], {}),
+            (["filters", "-" + "9" * 5000, "3"], {}),
+            (["check", "10000"], {}),
+            (["check", "9" * 4300 + "a"], {}),
+        ]
+        for args, extra_env in cases:
+            with self.subTest(args=(args[0], len(args[-1]), extra_env)):
+                env = dict(os.environ, **extra_env)
+                cli = subprocess.run(
+                    [sys.executable, "-m", "scripts.unit_test_shards", *args],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertEqual(2, cli.returncode, cli.stdout + cli.stderr)
+                self.assertNotIn("Traceback", cli.stderr)
+                self.assertIn("error:", cli.stderr)
+                self.assertLess(len(cli.stderr), 2048)
+
+    def test_problems_fails_fast_when_shard_count_far_exceeds_groups(self) -> None:
+        # Synthetic large test set matching real-repo scale (150 groups x 120 tests = 18,000 tests)
+        # so scanning 9,999 shards takes >10 s if empty shards are visited per test,
+        # and <1 s when only non-empty shards are scanned.
+        names = {f"core/g{i}/mod": [f"case {j}" for j in range(120)] for i in range(150)}
+        files = {ns: len(tests) for ns, tests in names.items()}
+        start = time.perf_counter()
+        found = shards.problems(files, 9999, names)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 5.0, f"problems(count=9999) took {elapsed:.2f} s")
+        self.assertEqual(9999 - 150, len(found))
+        self.assertEqual("shard 150 has no tests", found[0])
 
 
 if __name__ == "__main__":
