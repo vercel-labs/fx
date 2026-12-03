@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const stream_provider = @import("../core/agent/agent.zig").stream_provider;
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const io_mod = @import("../core/shared/io.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");

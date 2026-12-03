@@ -14,7 +14,7 @@ const compactor = @import("../libfx/compactor/compactor.zig");
 const capability_retrieval = @import("../libfx/tools/tools.zig").capability_retrieval;
 const permission_gate = @import("../libfx/permissions/permissions.zig").permission_gate;
 const ask_user_question_impl = @import("../tools/agent/ask_user_question.zig");
-const question_answer = @import("../core/agent/agent.zig").question_answer;
+const question_answer = @import("../libfx/agent/agent.zig").question_answer;
 const subagent_impl = @import("../tools/agent/subagent.zig");
 const vision_impl = @import("../tools/agent/vision.zig");
 const edit_file_impl = @import("../tools/filesystem/edit_file.zig");
@@ -51,7 +51,7 @@ const read_file_description =
     "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.";
 // A reply that runs out of output tokens is cut off, and fx cannot run a call
 // it cut, so the file tools tell the model to keep each reply small
-// (`src/core/agent/runtime/output_limit.zig`).
+// (`src/libfx/agent/runtime/output_limit.zig`).
 const write_file_description =
     "Create a file, or overwrite one, with the complete content given. One reply has a limited number of output tokens: write a large file in parts, the first with write_file and the rest with edit_file in later replies.";
 const edit_file_description =

@@ -3,7 +3,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const permission_request = @import("../permissions/permissions.zig").permission_request;
 const types = @import("../../core/shared/types.zig");
-const worker_runtime = @import("../../core/agent/agent.zig").worker_runtime;
+const worker_runtime = @import("../agent/agent.zig").worker_runtime;
 
 const Allocator = std.mem.Allocator;
 pub const max_pending: usize = 64;

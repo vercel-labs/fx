@@ -17,7 +17,7 @@ const permission_request = @import("../permissions/permissions.zig").permission_
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const session_codec = @import("../../core/session/session_codec.zig");
 const session_store = @import("../../core/session/session_store.zig");
-const worker_runtime = @import("../../core/agent/agent.zig").worker_runtime;
+const worker_runtime = @import("../agent/agent.zig").worker_runtime;
 const types = @import("../../core/shared/types.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 

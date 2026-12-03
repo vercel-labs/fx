@@ -63,8 +63,8 @@
 # src/core/session_storage/, that model and its check.sh, that driver and its
 # lab,
 # src/libfx/subagent/, its host files in src/host/subagent/, src/core/session/,
-# src/core/agent/worker_runtime.zig,
-# src/core/agent/runtime/parallel_execution.zig,
+# src/libfx/agent/worker_runtime.zig,
+# src/libfx/agent/runtime/parallel_execution.zig,
 # src/core/app/app_session_runtime.zig, those models, their drivers in
 # tests/tla/drivers/subagent/, tests/tla/drivers/session/write.test.ts,
 # tests/tla/drivers/session/live.test.ts, and
@@ -95,7 +95,7 @@
 # the Node addon and fx-core.wasm, which the Model drivers job then builds,
 # only when the change touches the turn's code or its check: sdk/, the
 # Node-API and WebAssembly core entry points, src/libfx/, src/acp/,
-# src/core/agent/, the turn event models in tests/tla/agent_runtime/
+# src/libfx/agent/, the turn event models in tests/tla/agent_runtime/
 # (TurnEvents*, TurnRules.tla, MCTurnEvents.tla, and turn-events*), the
 # driver and its runners (tests/tla/drivers/agent_runtime/turn_events*), the
 # ACP client it loads (tests/tla/drivers/acp/turn_events/), or the shared
@@ -277,7 +277,7 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: shell quiet notice code changed" ;;
     tests/tla/managed_execution/*)
       require_managed_execution "$path: shell quiet notice model changed" ;;
-    src/libfx/subagent/* | src/host/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
+    src/libfx/subagent/* | src/host/subagent/* | src/core/session/* | src/libfx/agent/worker_runtime.zig | src/libfx/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
       require_subagent "$path: subagent, session, or accepted-input code changed" ;;
     tests/tla/subagent/* | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
       require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;
@@ -318,7 +318,7 @@ while IFS= read -r -d '' path; do
   # The turn event driver's libfx surfaces. Many of these paths start other
   # checks in the arms above, so they are checked here on their own.
   case "$path" in
-    sdk/* | src/napi_*.zig | src/wasm_core_main.zig | src/libfx/* | src/acp/* | src/core/agent/*)
+    sdk/* | src/napi_*.zig | src/wasm_core_main.zig | src/libfx/* | src/acp/* | src/libfx/agent/*)
       require_turns "$path: code a turn runs through on libfx changed" ;;
     tests/tla/agent_runtime/TurnEvents* | tests/tla/agent_runtime/TurnRules.tla | tests/tla/agent_runtime/MCTurnEvents.tla | tests/tla/agent_runtime/turn-events*)
       require_turns "$path: turn event model changed" ;;

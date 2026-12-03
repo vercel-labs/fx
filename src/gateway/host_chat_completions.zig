@@ -3,7 +3,7 @@
 //! host. The request, the declared models and the reply parsing are the CLI's
 //! own; only the HTTP client differs. The host adds the API key, if any.
 const std = @import("std");
-const stream_provider = @import("../core/agent/agent.zig").stream_provider;
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const provider_set = @import("../core/gateway/provider_set.zig");
 const definitions = @import("../core/config/configured_provider.zig");
 const chat_completions = @import("chat_completions.zig");

@@ -159,7 +159,7 @@ pub const Runtime = struct {
         self.freed = true;
     }
 
-    pub fn semanticSink(self: *Runtime) @import("../core/agent/agent.zig").agent_runtime.SemanticPresentationSink {
+    pub fn semanticSink(self: *Runtime) @import("../libfx/agent/agent.zig").agent_runtime.SemanticPresentationSink {
         return .{
             .ctx = self,
             .table = pushTable,

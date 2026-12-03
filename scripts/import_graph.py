@@ -51,7 +51,7 @@ CLI_DIRECTORIES = BANNED
 NOT_READ = (f"src/{IMPORTS_FILE}",)
 # Each module folder and its front door: outside code imports only the door.
 DOORS = {
-    "src/core/agent": "src/core/agent/agent.zig",
+    "src/libfx/agent": "src/libfx/agent/agent.zig",
     "src/core/agents": "src/core/agents/agents.zig",
     "src/libfx/hooks": "src/libfx/hooks/hooks.zig",
     "src/libfx/permissions": "src/libfx/permissions/permissions.zig",

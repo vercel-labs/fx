@@ -5,7 +5,7 @@
 //! ChatGPT and Grok adapters share; `configured_transport.zig` sends it.
 const std = @import("std");
 const responses_protocol = @import("responses_protocol.zig");
-const stream_provider = @import("../core/agent/agent.zig").stream_provider;
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const types = @import("../core/shared/types.zig");
 const configured_provider = @import("../core/config/configured_provider.zig");
 const request_fragment = @import("../core/config/request_fragment.zig");

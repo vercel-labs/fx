@@ -85,7 +85,7 @@ pub const provider = context_contract.Provider{
 /// In the session-start instructions whenever fx can read instruction files,
 /// so they do not change when a later tool call reaches a folder's rules
 /// (D93). Those rules ride on the step's last tool result
-/// (`carryContextNotes` in src/core/agent/stream_provider.zig, which escapes
+/// (`carryContextNotes` in src/libfx/agent/stream_provider.zig, which escapes
 /// the tag in the tool output itself).
 const project_instruction_guidance =
     "Direct user instructions take precedence over project instructions. " ++

@@ -1,5 +1,5 @@
 const std = @import("std");
-const observation = @import("../../core/agent/agent.zig").runtime_observation;
+const observation = @import("../agent/agent.zig").runtime_observation;
 const diff_mod = @import("../../core/output/diff.zig");
 const permission_request = @import("permission_request.zig");
 const types = @import("../../core/shared/types.zig");
@@ -71,7 +71,7 @@ test "approval observer pairs actual prompt attempts without changing their deci
             return permission_request.OwnedPermissionResponse.init(alloc, self.decision, null);
         }
     };
-    var capture: @import("../../core/agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "approval-call" };
+    var capture: @import("../agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "approval-call" };
     var observer = capture.observer();
     var fixture: Fixture = .{};
     const prompter = Prompter{ .context = &fixture, .request_fn = Fixture.request, .observer = &observer };

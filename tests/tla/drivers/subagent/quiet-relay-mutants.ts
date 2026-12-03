@@ -34,7 +34,7 @@ const mutants: Mutant[] = [
   },
   {
     name: "memory-drops-crossing",
-    file: "src/core/agent/runtime/execution_memory.zig",
+    file: "src/libfx/agent/runtime/execution_memory.zig",
     from: "    prepared.quiet_crossing = source_memory.quiet_crossing;\n",
     to: "",
   },

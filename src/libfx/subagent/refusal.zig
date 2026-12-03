@@ -27,7 +27,7 @@ pub const Refusal = union(enum) {
     // A call that does not decode or validate.
     /// Not reached by a call a model makes. The agent runtime answers arguments
     /// that are not a JSON object before the decoder runs
-    /// (`argument_integrity` in `src/core/agent/runtime/orchestrator.zig`),
+    /// (`argument_integrity` in `src/libfx/agent/runtime/orchestrator.zig`),
     /// and a toolbox run's arguments are rebuilt from a parsed object
     /// (`carriedCall` in `src/libfx/tools/toolbox.zig`). Only a direct call of
     /// `decode` gets here, so that a parse failure never answers with a bare code.

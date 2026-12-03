@@ -1,6 +1,6 @@
 const std = @import("std");
-const execution_observation = @import("../../core/agent/agent.zig").runtime_observation;
-const runtime_execution_memory = @import("../../core/agent/agent.zig").runtime_execution_memory;
+const execution_observation = @import("../../libfx/agent/agent.zig").runtime_observation;
+const runtime_execution_memory = @import("../../libfx/agent/agent.zig").runtime_execution_memory;
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const approval_registry = @import("../../libfx/subagent/subagent.zig").approval_registry;
 const reports = @import("../../libfx/subagent/subagent.zig").reports;
@@ -15,7 +15,7 @@ const agent_frame = @import("../../core/shared/agent_frame.zig");
 const live_metrics = @import("../../libfx/subagent/subagent.zig").live_metrics;
 const activity_status = @import("../../core/output/activity_status.zig");
 const quiet_notice = @import("../../core/execution/quiet_notice.zig");
-const worker_runtime = @import("../../core/agent/agent.zig").worker_runtime;
+const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
 const model_contract = @import("../../libfx/subagent/subagent.zig").model_contract;
 const refusal = @import("../../libfx/subagent/subagent.zig").refusal;
 const start_test_controls = @import("../../libfx/subagent/subagent.zig").start_test_controls;
@@ -24,7 +24,7 @@ const close_test_controls = @import("../../libfx/subagent/subagent.zig").close_t
 const publish_test_controls = @import("../../libfx/subagent/subagent.zig").publish_test_controls;
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const execution_memory = @import("../../core/agent/agent.zig").execution_memory;
+const execution_memory = @import("../../libfx/agent/agent.zig").execution_memory;
 const io_mod = @import("../../core/shared/io.zig");
 const host_target = @import("../../core/hosts/target.zig");
 const testing_event = @import("../../core/shared/testing_event.zig");
@@ -3001,7 +3001,7 @@ pub const Runtime = struct {
     /// manage them. Null when it has none. The note for the owner's turn
     /// `turn_id` is built once and kept for the rest of that turn, so a
     /// request's runtime context changes only when a turn starts
-    /// (`src/core/agent/runtime/runtime_context.zig`); a report or a new
+    /// (`src/libfx/agent/runtime/runtime_context.zig`); a report or a new
     /// start tells the owner of a change within the turn. A row of the kept
     /// note that waits for the user says so "when this turn started", since
     /// neither the start nor the end of a wait tells the owner

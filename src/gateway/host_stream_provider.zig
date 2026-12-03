@@ -1,5 +1,5 @@
 const std = @import("std");
-const stream_provider = @import("../core/agent/agent.zig").stream_provider;
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const io_mod = @import("../core/shared/io.zig");
 const gateway_client = @import("client.zig");
 const vercel_protocol = @import("vercel_protocol.zig");

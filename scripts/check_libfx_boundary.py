@@ -26,7 +26,7 @@ such as std or node_api, do not count.
 
 The host, src/main.zig and the files under src/core/app/ and src/core/cli/,
 also reaches libfx's engine only through lib.zig (plan row L16). The engine is
-the files the plan sends to libfx/: src/core/agent/, session/, compactor/,
+the files the plan sends to libfx/: src/libfx/agent/, session/, compactor/,
 subagent/, skills/, mcp/, tooling/ and permissions/, less the screen code
 that goes to the TUI. Each
 direct import the host still makes is a line of scripts/libfx-host-baseline.txt,
@@ -63,7 +63,7 @@ DIRECT_PREFIXES = (
 HOST_FILES = ("src/main.zig",)
 HOST_FOLDERS = ("src/core/app/", "src/core/cli/")
 ENGINE_AREAS = (
-    ("agent and worker", ("src/core/agent/",)),
+    ("agent and worker", ("src/libfx/agent/",)),
     ("session", ("src/core/session/",)),
     ("compactor", ("src/libfx/compactor/",)),
     ("subagent", ("src/libfx/subagent/",)),

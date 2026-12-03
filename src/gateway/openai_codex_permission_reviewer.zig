@@ -1,6 +1,6 @@
 const std = @import("std");
 const permission_auto_classifier = @import("../host/permissions/auto_classifier.zig");
-const stream_provider = @import("../core/agent/agent.zig").stream_provider;
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const types = @import("../core/shared/types.zig");
 const openai_codex = @import("openai_codex.zig");
 const openai_codex_models = @import("openai_codex_models.zig");

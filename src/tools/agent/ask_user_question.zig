@@ -1,6 +1,6 @@
 const std = @import("std");
-const observation = @import("../../core/agent/agent.zig").runtime_observation;
-const question_answer = @import("../../core/agent/agent.zig").question_answer;
+const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
+const question_answer = @import("../../libfx/agent/agent.zig").question_answer;
 const question_prompt = @import("../../host/agent/question_prompt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const core_types = @import("../../core/shared/types.zig");
@@ -224,7 +224,7 @@ test "question observer records answers cancellation and failure at the real req
         }
     };
     var fixture: Fixture = .{};
-    var capture: @import("../../core/agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "question-call" };
+    var capture: @import("../../libfx/agent/agent.zig").runtime_observation_testing.Capture = .{ .expected_call = "question-call" };
     var observer = capture.observer();
     for ([_]bool{ false, true }) |cancelled| {
         fixture.cancelled = cancelled;

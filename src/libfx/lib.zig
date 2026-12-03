@@ -8,10 +8,10 @@
 //! host move onto these names one area at a time.
 
 const std = @import("std");
-pub const worker_runtime = @import("../core/agent/agent.zig").worker_runtime;
-const orchestrator = @import("../core/agent/agent.zig").runtime_orchestrator;
-const turn_event = @import("../core/agent/agent.zig").runtime_turn_event;
-pub const agent_deps = @import("../core/agent/agent.zig").runtime_deps;
+pub const worker_runtime = @import("agent/agent.zig").worker_runtime;
+const orchestrator = @import("agent/agent.zig").runtime_orchestrator;
+const turn_event = @import("agent/agent.zig").runtime_turn_event;
+pub const agent_deps = @import("agent/agent.zig").runtime_deps;
 
 /// Runs a session's turns on its own worker thread.
 pub const Engine = worker_runtime.WorkerRuntime;
@@ -38,13 +38,13 @@ pub const Store = session_adapter.Store;
 // Engine modules the libfx roots use today; later slices replace them with the API names above.
 pub const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 pub const provider_set = @import("../core/gateway/provider_set.zig");
-pub const stream_provider = @import("../core/agent/agent.zig").stream_provider;
+pub const stream_provider = @import("agent/agent.zig").stream_provider;
 pub const agent_steps = @import("../core/config/agent_steps.zig");
 pub const context_contract = @import("../core/workspace/context_contract.zig");
 pub const host = @import("../core/hosts/host.zig");
 pub const secret = @import("../core/auth/secret.zig");
 pub const host_attachments = @import("../core/hosts/host_attachments.zig");
-pub const agent_checkpoint = @import("../core/agent/agent.zig").runtime_checkpoint;
+pub const agent_checkpoint = @import("agent/agent.zig").runtime_checkpoint;
 pub const io_mod = @import("../core/shared/io.zig");
 pub const http_config = @import("mcp/mcp.zig").http_config;
 pub const openai_codex = @import("../gateway/openai_codex.zig");
@@ -76,9 +76,9 @@ pub const tool_dispatch = @import("tools/tools.zig").tool_dispatch;
 pub const tool_presentation = @import("tools/tools.zig").tool_presentation;
 pub const tool_result_errors = @import("tools/tools.zig").tool_result_errors;
 pub const toolbox = @import("tools/tools.zig").toolbox;
-pub const observation = @import("../core/agent/agent.zig").runtime_observation;
-pub const journal = @import("../core/agent/agent.zig").runtime_journal;
-pub const execution_memory = @import("../core/agent/agent.zig").execution_memory;
+pub const observation = @import("agent/agent.zig").runtime_observation;
+pub const journal = @import("agent/agent.zig").runtime_journal;
+pub const execution_memory = @import("agent/agent.zig").execution_memory;
 pub const continuation = @import("continuation/continuation.zig");
 pub const quiesce = @import("quiesce/quiesce.zig");
 pub const session = @import("../core/session/session.zig");
@@ -86,7 +86,7 @@ pub const session_codec = @import("../core/session/session_codec.zig");
 pub const session_adapter = @import("../core/session/session_adapter.zig");
 pub const context_limits = @import("../core/config/context_limits.zig");
 pub const model_tool_schema = @import("tools/tools.zig").model_tool_schema;
-pub const agent_runtime = @import("../core/agent/agent.zig").agent_runtime;
+pub const agent_runtime = @import("agent/agent.zig").agent_runtime;
 pub const display_width = @import("../core/shared/display_width.zig");
 pub const compaction_activity = @import("../core/output/compaction_activity.zig");
 pub const command_output_content = @import("tools/tools.zig").command_output_content;
@@ -151,16 +151,16 @@ pub const permission_request = @import("permissions/permissions.zig").permission
 pub const permissions = @import("permissions/permissions.zig");
 pub const review_record = @import("permissions/permissions.zig").review_record;
 pub const session_permission_state = @import("permissions/permissions.zig").session_permission_state;
-pub const agent_execution_memory = @import("../core/agent/agent.zig").runtime_execution_memory;
-pub const agent_lifecycle = @import("../core/agent/agent.zig").runtime_lifecycle;
-pub const agent_tool_admission = @import("../core/agent/agent.zig").runtime_tool_admission;
-pub const agent_tool_presentation = @import("../core/agent/agent.zig").runtime_tool_presentation;
-pub const assistant_stream = @import("../core/agent/agent.zig").runtime_assistant_stream;
-pub const cache_warmer = @import("../core/agent/agent.zig").runtime_cache_warmer;
-pub const effort_anchor = @import("../core/agent/agent.zig").runtime_effort_anchor;
-pub const prompt_context = @import("../core/agent/agent.zig").runtime_prompt_context;
-pub const question_answer = @import("../core/agent/agent.zig").question_answer;
-pub const request_recovery = @import("../core/agent/agent.zig").runtime_request_recovery;
+pub const agent_execution_memory = @import("agent/agent.zig").runtime_execution_memory;
+pub const agent_lifecycle = @import("agent/agent.zig").runtime_lifecycle;
+pub const agent_tool_admission = @import("agent/agent.zig").runtime_tool_admission;
+pub const agent_tool_presentation = @import("agent/agent.zig").runtime_tool_presentation;
+pub const assistant_stream = @import("agent/agent.zig").runtime_assistant_stream;
+pub const cache_warmer = @import("agent/agent.zig").runtime_cache_warmer;
+pub const effort_anchor = @import("agent/agent.zig").runtime_effort_anchor;
+pub const prompt_context = @import("agent/agent.zig").runtime_prompt_context;
+pub const question_answer = @import("agent/agent.zig").question_answer;
+pub const request_recovery = @import("agent/agent.zig").runtime_request_recovery;
 
 /// SIGHUP, SIGTERM, or a terminal that hangs up: saves every model request
 /// in flight, in every session of the process, marked as a clean close, so
@@ -168,11 +168,11 @@ pub const request_recovery = @import("../core/agent/agent.zig").runtime_request_
 /// (`tests/tla/recovery/Resume.tla` NoFalseCrashQuestion). Returns how many
 /// records it wrote.
 pub const closeActiveRequests = request_recovery.RequestRecovery.closeActive;
-pub const runtime_context = @import("../core/agent/agent.zig").runtime_runtime_context;
-pub const tool_preparation = @import("../core/agent/agent.zig").tool_preparation;
-pub const user_hooks = @import("../core/agent/agent.zig").runtime_user_hooks;
+pub const runtime_context = @import("agent/agent.zig").runtime_runtime_context;
+pub const tool_preparation = @import("agent/agent.zig").tool_preparation;
+pub const user_hooks = @import("agent/agent.zig").runtime_user_hooks;
 /// Test helpers for turns; only test code uses it.
-pub const agent_test_support = @import("../core/agent/agent.zig").runtime_tests_support;
+pub const agent_test_support = @import("agent/agent.zig").runtime_tests_support;
 pub const command_replay_store = @import("../core/session/command_replay_store.zig");
 pub const js_host_session_store = @import("../core/session/js_host_session_store.zig");
 pub const result_store = @import("../core/session/result_store.zig");

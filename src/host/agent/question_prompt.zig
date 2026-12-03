@@ -1823,7 +1823,7 @@ test "compact submission allocation failure preserves the unanswered input" {
 }
 
 test "question prompt keeps a full ask batch consistent under seeded random input" {
-    const question_answer = @import("../../core/agent/agent.zig").question_answer;
+    const question_answer = @import("../../libfx/agent/agent.zig").question_answer;
     const batch_len = question_answer.max_questions;
     // Pages are indexed with this type, and the prompt parks at the batch
     // length once every page is answered.

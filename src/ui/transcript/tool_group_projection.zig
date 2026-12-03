@@ -415,7 +415,7 @@ noinline fn writeCount(writer: *std.Io.Writer, before: []const u8, count: usize,
 }
 
 /// Core's label for a shell run that returned while its command ran on
-/// (`still_running_label` in src/core/agent/runtime/tool_presentation.zig).
+/// (`still_running_label` in src/libfx/agent/runtime/tool_presentation.zig).
 const still_running_label = "Still running";
 
 /// Whether a command's row reads "Still running": its call returned before
@@ -1447,7 +1447,7 @@ const SubagentTarget = union(enum) {
 };
 
 /// The subagents a `subagent` call acts on (`agent` or `agents`), matching
-/// `src/core/agent/runtime/parallel_execution.zig`: `agent` and `agents`
+/// `src/libfx/agent/runtime/parallel_execution.zig`: `agent` and `agents`
 /// together count as unknown.
 fn subagentTarget(scratch: std.mem.Allocator, record: *const ToolDetailRecord) SubagentTarget {
     const json = record.arguments_json orelse return .unknown;
@@ -4304,7 +4304,7 @@ fn fetchRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const St
 
 /// Core's live row of a completed fetch of `url`: the final URL, size,
 /// status, time, and cache state after it, dimmed
-/// (`formatWebFetchCompletion` in src/core/agent/runtime/tool_presentation.zig).
+/// (`formatWebFetchCompletion` in src/libfx/agent/runtime/tool_presentation.zig).
 fn liveFetchStatusForTest(comptime url: []const u8) []const u8 {
     return "● Fetched\x1b[0m \x1b[38;5;245m" ++ url ++ "\x1b[0m \x1b[38;5;245m| " ++ url ++ " | 48213 bytes | HTTP 200 | 412ms | fetched | artifact stored\x1b[0m\n";
 }
@@ -5255,7 +5255,7 @@ fn mcpRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const Stor
 }
 
 /// Core's labels for a call that did not run (`permissionDeniedStatusLabel`
-/// in src/core/agent/runtime/tool_admission.zig), and the note an MCP call's
+/// in src/libfx/agent/runtime/tool_admission.zig), and the note an MCP call's
 /// row ends with for each. The longest come first, so "Denied" does not take
 /// "Denied by auto agent".
 const mcp_unrun_labels = [_]struct { core: []const u8, note: []const u8 }{
@@ -8284,7 +8284,7 @@ const known_multiword_labels = [_][]const u8{
 };
 
 /// Core's label for a command the safety review held
-/// (`permissionDeniedStatusLabel` in src/core/agent/runtime/tool_admission.zig).
+/// (`permissionDeniedStatusLabel` in src/libfx/agent/runtime/tool_admission.zig).
 const safety_caution_label = "Safety caution";
 /// Why a held command's row says it was held.
 const safety_caution_note = " · safety caution";
@@ -12524,7 +12524,7 @@ test "a deferred call gets no row and does not count as a run" {
 
 test "commands one after the other share a row, and reads show the file by name" {
     const alloc = std.testing.allocator;
-    const path = "/Users/example/fx worktree/src/core/agent/runtime/orchestrator.zig";
+    const path = "/Users/example/fx worktree/src/libfx/agent/runtime/orchestrator.zig";
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{ .id = 1, .bytes = "● Read " ++ path ++ "\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran rg -n retry src\n", .class = .tool_status } },
@@ -12549,7 +12549,7 @@ test "commands one after the other share a row, and reads show the file by name"
     _ = rows.next();
     // The read names the file and its lines, and links to the whole path.
     try std.testing.expectEqualStrings(
-        "├ Read \x1b]8;;file:///Users/example/fx%20worktree/src/core/agent/runtime/orchestrator.zig\x1b\\orchestrator.zig" ++ link_close ++ " L15-200",
+        "├ Read \x1b]8;;file:///Users/example/fx%20worktree/src/libfx/agent/runtime/orchestrator.zig\x1b\\orchestrator.zig" ++ link_close ++ " L15-200",
         rows.next().?,
     );
     // The passing commands before the failure share one row, each step once,

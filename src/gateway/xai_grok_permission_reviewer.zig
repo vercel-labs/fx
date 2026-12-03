@@ -1,6 +1,6 @@
 const std = @import("std");
 const permission_auto_classifier = @import("../host/permissions/auto_classifier.zig");
-const stream_provider = @import("../core/agent/agent.zig").stream_provider;
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const types = @import("../core/shared/types.zig");
 const xai_grok = @import("xai_grok.zig");
 const grok_session = @import("../core/auth/grok_session.zig");

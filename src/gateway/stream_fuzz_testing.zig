@@ -2,7 +2,7 @@
 //! cuts into events at generated points, written as SSE events, and read back
 //! through a buffer of generated size.
 const std = @import("std");
-const stream_provider = @import("../core/agent/agent.zig").stream_provider;
+const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const types = @import("../core/shared/types.zig");
 const Allocator = std.mem.Allocator;
 

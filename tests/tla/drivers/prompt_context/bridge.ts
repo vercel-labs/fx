@@ -125,7 +125,7 @@ function noteKind(content: string): "note" | "skilltext" | "skillnote" | null {
 /** The note a resumed turn's user message carries when earlier shell handles are gone (src/core/session/session.zig stale_shell_handles_note). */
 export const STALE_SHELL_NOTE = "Runtime context: fx restarted since this session was last active";
 
-/** Opens the note a changed runtime context rides in (src/core/agent/runtime/runtime_context.zig update_open_tag). */
+/** Opens the note a changed runtime context rides in (src/libfx/agent/runtime/runtime_context.zig update_open_tag). */
 export const RUNTIME_UPDATE = "<fx-context-update>";
 
 function text(message: any): string {

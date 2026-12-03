@@ -5,7 +5,7 @@ const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
 const host_target = @import("../../core/hosts/target.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const vision_contracts = @import("../../core/agent/agent.zig").runtime_vision_contracts;
+const vision_contracts = @import("../../libfx/agent/agent.zig").runtime_vision_contracts;
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
@@ -37,7 +37,7 @@ const test_builtin_tools = if (builtin.is_test)
 else
     struct {};
 const types = @import("../../core/shared/types.zig");
-const worker_runtime = @import("../../core/agent/agent.zig").worker_runtime;
+const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
 const context_limits = @import("../../core/config/context_limits.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const current_branch = @import("../../core/workspace/current_branch.zig");

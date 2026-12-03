@@ -86,7 +86,7 @@ pub const ToolDetailRecord = struct {
     subagent_report: bool = false,
     /// Whether the call, a shell check, found its session's command ended,
     /// which its status (`Observed`) does not say when the command passed
-    /// (`checkFoundCommandEnded` in src/core/agent/runtime/tool_presentation.zig).
+    /// (`checkFoundCommandEnded` in src/libfx/agent/runtime/tool_presentation.zig).
     check_found_command_ended: bool = false,
     /// The file a read, edit, or write read or changed, as core resolved it
     /// with symlinks followed, the same for every way the call named the

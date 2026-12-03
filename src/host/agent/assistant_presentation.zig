@@ -1,4 +1,4 @@
-//! Screen code that the engine still reaches (`src/core/agent/worker_runtime.zig` and `src/core/agent/runtime/assistant_stream.zig` import it); it leaves the host when L18g splits it into an engine rule and the front end's formatting (R-L18).
+//! Screen code that the engine still reaches (`src/libfx/agent/worker_runtime.zig` and `src/libfx/agent/runtime/assistant_stream.zig` import it); it leaves the host when L18g splits it into an engine rule and the front end's formatting (R-L18).
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;

@@ -1,6 +1,6 @@
 const std = @import("std");
 const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
-const observation = @import("../../core/agent/agent.zig").runtime_observation;
+const observation = @import("../agent/agent.zig").runtime_observation;
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skills.zig").skill_contract;
 const command_admission = @import("../permissions/permissions.zig").command_admission;
