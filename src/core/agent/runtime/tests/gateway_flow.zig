@@ -6132,7 +6132,7 @@ test "a resumed turn at the crash-loop guard takes no step, whatever waits, and 
         // turn ends the shown text's line first.
         const texts = hooks.texts.items;
         try std.testing.expect(texts.len >= 2);
-        try std.testing.expect(std.mem.indexOf(u8, texts[texts.len - 2], "EARLIER_RUN_TEXT") != null);
+        try std.testing.expect(std.mem.find(u8, texts[texts.len - 2], "EARLIER_RUN_TEXT") != null);
         try std.testing.expectEqualStrings("\n", texts[texts.len - 1]);
         const saved = hooks.history_turns.items[hooks.history_turns.items.len - 1];
         try std.testing.expect(saved == .interrupted);
