@@ -4547,6 +4547,21 @@ test "status says whether hooks run here, and what is wrong, in text" {
     const unchecked = try hooksTestStatus(.not_checked).renderText(alloc);
     defer alloc.free(unchecked);
     try std.testing.expect(std.mem.find(u8, unchecked, "hooks=") == null);
+    try std.testing.expectEqualStrings(
+        \\[status] model=gpt-5.4
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=missing
+        \\[status] auth_refreshable=false
+        \\[status] permission_mode=auto
+        \\[status] workspace=/w
+        \\[status] hooks=unavailable
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , unavailable);
     try expectSnapshotWithout(unavailable, "[status] hooks=unavailable\n", unchecked);
 }
 
@@ -4593,6 +4608,9 @@ test "status JSON carries the hook counts, and null when they could not be read"
     const unchecked = try hooksTestStatus(.not_checked).renderJson(alloc);
     defer alloc.free(unchecked);
     try std.testing.expect(std.mem.find(u8, unchecked, "\"hooks\"") == null);
+    try std.testing.expectEqualStrings(
+        \\{"kind":"status","model":"gpt-5.4","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","workspace":"/w","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false,"hooks":null}
+    , unavailable);
     try expectSnapshotWithout(unavailable, ",\"hooks\":null", unchecked);
 }
 
@@ -4620,6 +4638,9 @@ test "status reports the effort a new session starts with after the model" {
     const plain = try unresolved.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "effort") == null);
+    try std.testing.expectEqualStrings(
+        \\{"kind":"status","model":"provider/model","model_origin":"settings","effort":"xhigh","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
+    , json);
     try expectSnapshotWithout(json, "\"effort\":\"xhigh\",", plain);
 }
 
@@ -4671,6 +4692,24 @@ test "status JSON lists the session modes after the permission mode" {
     try std.testing.expect(std.mem.find(u8, text, "careful") == null);
     try std.testing.expect(std.mem.startsWith(u8, text, "[status] model=provider/model\n"));
 
+    try std.testing.expectEqualStrings(
+        \\{"kind":"status","model":"provider/model","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"full-access","mode":"open","modes":[{"id":"careful","name":"Careful","description":"Asks first"},{"id":"open","name":"Open","description":""}],"workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
+    , json);
+    try std.testing.expectEqualStrings(
+        \\[status] model=provider/model
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=missing
+        \\[status] auth_refreshable=false
+        \\[status] permission_mode=full access
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , text);
+
     snapshot.modes = null;
     const plain = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
@@ -4699,6 +4738,10 @@ test "status JSON lists ACP slash commands when present and omits them when empt
         json,
         "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":",
     ) != null);
+
+    try std.testing.expectEqualStrings(
+        \\{"kind":"status","model":"provider/model","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","commands":[{"name":"compact","description":"Summarize context into a fresh window"}],"workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
+    , json);
 
     snapshot.commands = &.{};
     const plain = try snapshot.renderJson(std.testing.allocator);
