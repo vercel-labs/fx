@@ -95,14 +95,34 @@ pub fn byteAfterContinuations(input: []const u8, i: usize) u8 {
 /// start. A newline after an escaped `\`, as in `a\\` and a newline, is no
 /// continuation, so the backslashes before it are counted.
 pub fn byteBeforeContinuations(input: []const u8, i: usize) u8 {
+    const at = indexBeforeContinuations(input, i) orelse return 0;
+    return input[at];
+}
+
+/// Where the byte that `byteBeforeContinuations` reads is, or null at the start.
+fn indexBeforeContinuations(input: []const u8, i: usize) ?usize {
     var at = i;
     while (at >= 2 and input[at - 1] == '\n' and input[at - 2] == '\\') {
-        var backslashes: usize = 0;
-        while (backslashes < at - 1 and input[at - 2 - backslashes] == '\\') backslashes += 1;
-        if (backslashes % 2 == 0) break;
+        if (escapedAt(input, at - 2)) break;
         at -= 2;
     }
-    return if (at > 0) input[at - 1] else 0;
+    return if (at > 0) at - 1 else null;
+}
+
+/// Whether the byte at `i` follows an odd run of backslashes, so one of
+/// them quotes it.
+fn escapedAt(input: []const u8, i: usize) bool {
+    var backslashes: usize = 0;
+    while (backslashes < i and input[i - 1 - backslashes] == '\\') backslashes += 1;
+    return backslashes % 2 == 1;
+}
+
+/// Whether the `|` or `&` at `i` joins the `>` before it, past line
+/// continuations, into `>|` or `>&`. An escaped `\>` is a plain byte, so
+/// the `|` after it is a pipe and the `&` a background job.
+fn followsRedirect(input: []const u8, i: usize) bool {
+    const at = indexBeforeContinuations(input, i) orelse return false;
+    return input[at] == '>' and !escapedAt(input, at);
 }
 
 pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegment {
@@ -118,7 +138,7 @@ pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegme
         const ch = try scan.unquoted(command, i) orelse continue;
 
         if (ch == '|') {
-            if (byteBeforeContinuations(command, i) == '>') continue;
+            if (followsRedirect(command, i)) continue;
             const next = skipLineContinuations(command, i + 1);
             if (next < command.len and command[next] == '|') {
                 i = next;
@@ -160,7 +180,7 @@ pub fn unsafe_compound_indicator(command: []const u8) bool {
         if (ch == ';' or ch == '\n') return true;
         if (ch == '&') {
             if (byteAfterContinuations(command, i + 1) == '>') continue;
-            if (byteBeforeContinuations(command, i) == '>') continue;
+            if (followsRedirect(command, i)) continue;
             return true;
         }
         if (ch == '|' and byteAfterContinuations(command, i + 1) == '|') return true;
@@ -698,6 +718,22 @@ test "pipe_segments reports unbalanced quotes" {
 
 test "pipe_segments reports malformed trailing escapes" {
     try std.testing.expectError(error.MalformedEscape, pipe_segments(std.testing.allocator, "printf x\\"));
+}
+
+test "an escaped > before | or & is a plain byte, so | is a pipe and & a background job" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "ls \\>| grep", "printf x \\>\\\n| tr x y", "echo a\\\\\\>| cat" }) |command| {
+        const segments = try pipe_segments(alloc, command);
+        defer alloc.free(segments);
+        try std.testing.expectEqual(@as(usize, 2), segments.len);
+    }
+    try std.testing.expect(unsafe_compound_indicator("ls \\>& foo"));
+    try std.testing.expect(unsafe_compound_indicator("echo \\>\\\n& echo AFTER"));
+    // After an escaped `\`, the `>` is an operator again.
+    const clobber = try pipe_segments(alloc, "printf x \\\\>| out");
+    defer alloc.free(clobber);
+    try std.testing.expectEqual(@as(usize, 1), clobber.len);
+    try std.testing.expect(!unsafe_compound_indicator("echo a \\\\>&2"));
 }
 
 test "pipe_segments rejects embedded nul and invalid utf8" {
