@@ -1218,12 +1218,42 @@ fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     }
 }
 
-test "a waiting address of any bytes stays in its rows and inside its link" {
-    try testing.fuzz({}, fuzzWaitingAddress, .{ .corpus = &.{
+/// A saved input as `fuzzWaitingAddress` reads it: the address as a slice
+/// (`fuzz_seed.slices`), then the width as 8 little-endian bytes.
+fn waitingAddressSeed(comptime url: []const u8, comptime width: u64) []const u8 {
+    return comptime encoded: {
+        var width_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &width_bytes, width, .little);
+        const input = @import("fuzz_seed").slices(.{url})[0][0 .. 4 + url.len].* ++ width_bytes;
+        break :encoded &input;
+    };
+}
+
+/// Each address at a width that wraps it below the heading, one where the
+/// heading links it after a short lead, and one with the whole lead.
+const waiting_address_seeds = seeds: {
+    const urls = [_][]const u8{
         "https://linear.app/oauth/authorize?client_id=abc&state=0123456789abcdef0123456789&x=1",
         "https://h/a\x1b\\\x1b]8;;evil\x07",
         "https://h/\xc3\xa9\xe2\x80\x8b",
-    } });
+    };
+    const widths = [_]u64{ 20, 40, 140 };
+    var out: [urls.len * widths.len][]const u8 = undefined;
+    for (urls, 0..) |url, i| {
+        for (widths, 0..) |width, j| out[i * widths.len + j] = waitingAddressSeed(url, width);
+    }
+    break :seeds out;
+};
+
+test "a waiting address of any bytes stays in its rows and inside its link" {
+    try testing.fuzz({}, fuzzWaitingAddress, .{
+        .corpus = &(waiting_address_seeds ++ @import("fuzz_corpus").mcp_waiting_address.*),
+    });
+}
+
+test "every saved input of the mcp_waiting_address fuzz target starts with the length of the address it holds" {
+    try @import("fuzz_seed").expectSavedSlices(&waiting_address_seeds);
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_waiting_address);
 }
 
 test "a login under way says so until its address comes" {
