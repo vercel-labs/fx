@@ -175,10 +175,6 @@ pub fn noteTerminalMode(light: bool) void {
     terminal_light = light;
 }
 
-pub fn terminalModeLight() ?bool {
-    return terminal_light;
-}
-
 /// Test-only: forgets the detected mode, as a process that never asked the
 /// terminal has none.
 pub fn resetTerminalModeForTest() void {

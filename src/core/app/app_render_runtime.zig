@@ -644,6 +644,8 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.setCommandOutputRenderPolicy(shellStyles());
                 return false;
             };
+            // `/theme` marks a named theme current only while it shows.
+            shared_theme.noteSourceShown(resolved_target != null);
             app.pacer.retintForTheme(app.alloc, prior_theme, target) catch |err| {
                 debug_trace.logf("theme", "theme_pending_retint_failed err={s} kept=old_colors", .{@errorName(err)});
             };
