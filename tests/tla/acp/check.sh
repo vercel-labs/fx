@@ -45,6 +45,14 @@
 # the rule it names, and an -others config where every other rule holds. The witness
 # configs must be violated, so the model reaches the states it describes.
 #
+# AcpTuiClient: the TUI as a client of its own session (S14c). Each of a turn's
+# messages comes from one of its hook points, and one delivery puts it on the TUI's
+# in-memory queue and on a joiner's socket, so both read the same messages in the same
+# order; a local host event reaches only the TUI; and the TUI draws each event once,
+# from its worker events in shadow mode and from the messages in protocol mode. Its
+# Today config shows a TUI that builds no messages. Each planted bug has a config that
+# must violate the rule it names, and an -others config where every other rule holds.
+#
 # AcpCompactionAudience: who hears a compaction in a shared session, as
 # MCAcpCompactionAudience. Design a delivers the end and the done line in one
 # audience step; design b sends the done line in a second step, which a joiner
@@ -338,6 +346,16 @@ MCAcpTuiLeader AcpTuiLeader-joiner-dup-others -
 MCAcpTuiLeader AcpTuiLeader-witness-joined WitnessJoined
 MCAcpTuiLeader AcpTuiLeader-witness-crashed-folder WitnessCrashedFolderTaken
 MCAcpTuiLeader AcpTuiLeader-witness-load-after-drop WitnessLoadAfterDrop
+MCAcpTuiClient MCAcpTuiClient -
+MCAcpTuiClient AcpTuiClient-protocol -
+MCAcpTuiClient AcpTuiClientToday SameMessages
+MCAcpTuiClient AcpTuiClient-worker-mapping SameMessages
+MCAcpTuiClient AcpTuiClient-worker-mapping-others -
+MCAcpTuiClient AcpTuiClient-local-leak LocalStaysLocal
+MCAcpTuiClient AcpTuiClient-local-leak-others -
+MCAcpTuiClient AcpTuiClient-draw-both DrawnOnce
+MCAcpTuiClient AcpTuiClient-draw-both-others -
+MCAcpTuiClient AcpTuiClient-witness-done WitnessDone
 AcpTakeover AcpTakeover -
 AcpTakeover AcpTakeover-today temporal
 AcpTakeover AcpTakeover-today-rest -
