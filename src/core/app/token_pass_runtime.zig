@@ -544,6 +544,42 @@ test "token pass check: the start model goes to the first instance while another
     try std.testing.expectEqualStrings(token_pass.default_model_notice, events.items[0].semantic_notice.body);
 }
 
+test "token pass check: the revert notice goes to the first instance while another instance is on show" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{
+        .token_pass_check = .{ .heard = true, .fx_moved_to_default = true, .default_noted = true },
+        .model_cache = .{ .status = .unknown },
+    };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, token_pass.default_model);
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    shown.session_persistence.session_preferences = .{
+        .provider = .gateway,
+        .model = try alloc.dupe(u8, "shown/model"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+    app.screen_owner = &shown;
+
+    try Runtime(ClosedFirstStartFakeApp).applyStartModel(&app);
+
+    // Token Pass is not active, so the first instance goes back to the built-in default and says so in its own transcript.
+    try std.testing.expectEqualStrings(app.instances.seed.configured_model, app.selected_model.items);
+    try std.testing.expectEqualStrings("shown/model", shown.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    try std.testing.expect(!app.token_pass_check.default_noted);
+    var events = app.main_agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 1), events.items.len);
+    try std.testing.expectEqualStrings(
+        "Token Pass is not active, so fx uses test/configured-model. Change it with /model.",
+        events.items[0].semantic_notice.body,
+    );
+}
+
 test "token pass check: a catalog with Token Pass marks answers for a gateway first instance while a Codex instance is on show" {
     const alloc = std.testing.allocator;
     const model_catalog = @import("../gateway/model_catalog.zig");
