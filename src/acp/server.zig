@@ -399,6 +399,43 @@ pub const Member = struct {
     }
 };
 
+/// The running turn's flags and bookkeeping, embedded by value in its session
+/// (`ActiveSessionState.turn`), so it lives and locks as the session does.
+/// `session()` gets back to the session from `&session.turn`.
+pub const SessionTurn = struct {
+    /// The home of the session store while workspace captures are on, set
+    /// when the session opens; null when they are off (D98).
+    capture_home: ?[]const u8 = null,
+    /// The current turn's workspace captures.
+    turn_capture: turn_capture.TurnCapture = .{},
+    /// The summary of the session's latest finished turn, its times and the
+    /// tokens fx counted, for that turn's response. The turn's worker writes
+    /// it and then answers the prompt (`promptWorkerMain`), so both happen on
+    /// one thread.
+    turn_summary: ?types.TurnSummary = null,
+    cancel_flag: std.atomic.Value(bool) = .init(false),
+    /// Set with `cancel_flag` only by a cancel that stops the turn: the
+    /// client's `session/cancel`, its closed steering, or a host tool it
+    /// cancelled. A steer that cuts the reply short sets `cancel_flag` alone,
+    /// so the turn's workspace captures, which watch this, keep running (D98).
+    /// Cleared as each prompt starts.
+    turn_cancel: std.atomic.Value(bool) = .init(false),
+    /// The host asked the running libfx turn to stop at its next safe point
+    /// (`libfx/yield`). Cleared when a prompt starts.
+    yield_requested: std.atomic.Value(bool) = .init(false),
+    pending_prompt_id: ?jsonrpc.RequestId = null,
+
+    /// The session that holds this turn half.
+    pub fn session(self: *SessionTurn) *ActiveSessionState {
+        return @alignCast(@fieldParentPtr("turn", self));
+    }
+};
+
+test "a session's turn half leads back to its session" {
+    var session: ActiveSessionState = undefined;
+    try std.testing.expectEqual(&session, session.turn.session());
+}
+
 pub const ActiveSessionState = struct {
     /// The process host, which outlives the session. `openSession` sets it; a test
     /// session may leave it null.
@@ -450,11 +487,6 @@ pub const ActiveSessionState = struct {
     session_id: []u8,
     /// The saved session; null on the wasm host, which keeps `wasm_state`.
     v2: ?*session_adapter.Session = null,
-    /// The home of the session store while workspace captures are on, set
-    /// when the session opens; null when they are off (D98).
-    capture_home: ?[]const u8 = null,
-    /// The current turn's workspace captures.
-    turn_capture: turn_capture.TurnCapture = .{},
     wasm_state: ?session_codec.DurableSessionState = null,
     wasm_revision: ?[]u8 = null,
     /// A session's locks, in the one order every path takes them; a section that holds one takes
@@ -498,11 +530,6 @@ pub const ActiveSessionState = struct {
     /// context `usage_update` reports; 0 until a completion reports both.
     /// `usize` keeps it atomic on wasm32.
     context_used: std.atomic.Value(usize) = .init(0),
-    /// The summary of the session's latest finished turn, its times and the
-    /// tokens fx counted, for that turn's response. The turn's worker writes
-    /// it and then answers the prompt (`promptWorkerMain`), so both happen on
-    /// one thread.
-    turn_summary: ?types.TurnSummary = null,
     model: []u8,
     provider: model_provider.ProviderId = .gateway,
     mode: []const u8,
@@ -545,17 +572,7 @@ pub const ActiveSessionState = struct {
     /// session's turn records more.
     tool_identities: tool_call_identities.Record = .{},
     tool_identities_mutex: std.Io.Mutex = .init,
-    cancel_flag: std.atomic.Value(bool),
-    /// Set with `cancel_flag` only by a cancel that stops the turn: the
-    /// client's `session/cancel`, its closed steering, or a host tool it
-    /// cancelled. A steer that cuts the reply short sets `cancel_flag` alone,
-    /// so the turn's workspace captures, which watch this, keep running (D98).
-    /// Cleared as each prompt starts.
-    turn_cancel: std.atomic.Value(bool) = .init(false),
-    /// The host asked the running libfx turn to stop at its next safe point
-    /// (`libfx/yield`). Cleared when a prompt starts.
-    yield_requested: std.atomic.Value(bool) = .init(false),
-    pending_prompt_id: ?jsonrpc.RequestId,
+    turn: SessionTurn = .{},
     steering: libfx_steering.Runtime = .{},
     /// The steers for the next turn and the queued prompts, which wait for
     /// the running turn to end. Taken with `lockLine`, before every other lock
@@ -2077,7 +2094,7 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     session.session_titles = state.session_titles;
     session.cache_warming = state.cache_warming;
     session.workspace_capture = state.workspace_capture;
-    session.capture_home = if (!session.workspace_capture)
+    session.turn.capture_home = if (!session.workspace_capture)
         null
     else if (sessionsStore(state.host)) |store|
         store.home
@@ -2997,7 +3014,7 @@ fn destroySession(state: *ServerState, active: *ActiveSessionState) void {
     }
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.
-    active.turn_capture.deinit();
+    active.turn.turn_capture.deinit();
     if (comptime has_v2_session_store) {
         if (active.v2) |v2| v2.close();
     }
@@ -3645,7 +3662,7 @@ fn putOutboundRequest(session: *ActiveSessionState, state: *Member, pending: Pen
     if (state.input_ended) return null;
     // A request that starts after its session was cancelled or closed is refused too, so
     // session/close and session/load never wait on it. The next prompt clears the flag.
-    if (session.cancel_flag.load(.seq_cst)) return null;
+    if (session.turn.cancel_flag.load(.seq_cst)) return null;
     if (state.next_outbound_request_id > @as(u64, @intCast(std.math.maxInt(i64)))) return null;
     session.outbound.mutex.lockUncancelable(io);
     defer session.outbound.mutex.unlock(io);
@@ -4757,7 +4774,7 @@ fn handleKernelHandoff(
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    if (active.steering.requestHandoff(&active.cancel_flag)) {
+    if (active.steering.requestHandoff(&active.turn.cancel_flag)) {
         debug_trace.logf("acp", "libfx handoff interrupts the streaming reply", .{});
     }
     try state.writer.writeResponse(alloc, msg.id, "null");
@@ -4788,7 +4805,7 @@ fn handleKernelYield(
         .code = ErrorCode.invalid_params,
         .message = sh_fx.method.session_yield ++ " needs a journal to keep the turn in",
     });
-    active.yield_requested.store(true, .seq_cst);
+    active.turn.yield_requested.store(true, .seq_cst);
     debug_trace.logf("acp", "libfx yield requested", .{});
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
@@ -5017,8 +5034,8 @@ fn claimTurnLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Me
         .keep_turn = keepsTurns(own_member),
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
-    session.turn_cancel.store(false, .seq_cst);
-    session.cancel_flag.store(false, .seq_cst);
+    session.turn.turn_cancel.store(false, .seq_cst);
+    session.turn.cancel_flag.store(false, .seq_cst);
     clearYieldRequest(session);
     session.steering.open(state.alloc);
     session.waiting_prompts.worker_running = true;
@@ -5125,7 +5142,7 @@ fn deliverSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?js
     // A steer cuts a streaming reply short, as in the fx CLI.
     return .{ .steered = .{
         .bytes = text.len,
-        .interrupts_reply = session.steering.claimInterrupt(&session.cancel_flag),
+        .interrupts_reply = session.steering.claimInterrupt(&session.turn.cancel_flag),
     } };
 }
 
@@ -5835,7 +5852,7 @@ fn handleKernelSteer(
     };
     // While the model streams a reply, the steer cuts it short, as in the fx
     // CLI. The turn shows the steer when a boundary places it.
-    if (active.steering.claimInterrupt(&active.cancel_flag)) {
+    if (active.steering.claimInterrupt(&active.turn.cancel_flag)) {
         debug_trace.logf("acp", "libfx steer interrupts the streaming reply bytes={d}", .{text.string.len});
     }
     try state.writer.writeResponse(alloc, msg.id, "null");
@@ -6113,7 +6130,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     var mode = active.mode;
     var permission_mode = active.permission_mode;
     while (true) {
-        awaitTokenPassForPrompt(host, &session.cancel_flag);
+        awaitTokenPassForPrompt(host, &session.turn.cancel_flag);
         // The turn takes over the input's log record, delivering it or, if it fails before it
         // starts, withdrawing it.
         const input_id = active.input_id;
@@ -6174,8 +6191,8 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             if (hold.taken) |taken| {
                 var waiting = taken;
                 if (startNextTurn(active, session, &waiting)) {
-                    session.turn_cancel.store(false, .seq_cst);
-                    session.cancel_flag.store(false, .seq_cst);
+                    session.turn.turn_cancel.store(false, .seq_cst);
+                    session.turn.cancel_flag.store(false, .seq_cst);
                     clearYieldRequest(session);
                     session.steering.open(host.alloc);
                     mode = session.mode;
@@ -6240,7 +6257,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
 
 /// A new prompt clears a libfx yield request that the turn before it never reached.
 fn clearYieldRequest(session: *ActiveSessionState) void {
-    if (session.yield_requested.swap(false, .seq_cst)) {
+    if (session.turn.yield_requested.swap(false, .seq_cst)) {
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
     }
 }
@@ -6400,13 +6417,13 @@ fn publishStartingSteers(session: *ActiveSessionState, alloc: Allocator, steers:
 /// At a cancel boundary of a libfx turn: whether steering, not the user,
 /// cancelled it, and why. A steer's cancel is spent so the turn goes on.
 pub fn takeSteeringInterrupt(active: *ActiveSessionState) ?libfx_steering.Runtime.Interrupt {
-    return active.steering.takeInterrupt(&active.cancel_flag);
+    return active.steering.takeInterrupt(&active.turn.cancel_flag);
 }
 
 /// Spends a steer's interrupt the running libfx turn no longer needs, so its
 /// cancel flag reports only a user cancel.
 pub fn releaseSteeringInterrupt(active: *ActiveSessionState) void {
-    active.steering.releaseInterrupt(&active.cancel_flag);
+    active.steering.releaseInterrupt(&active.turn.cancel_flag);
 }
 
 /// Records that the running libfx turn's step works on an announced tool call.
@@ -6422,7 +6439,7 @@ pub fn steeringHandoffPending(active: *ActiveSessionState) bool {
 /// Records what the running libfx turn's current step does, which decides
 /// whether a queued steer interrupts it.
 pub fn noteSteeringPhase(active: *ActiveSessionState, step: u64, phase: libfx_steering.Phase) void {
-    if (active.steering.notePhase(step, phase, &active.cancel_flag)) {
+    if (active.steering.notePhase(step, phase, &active.turn.cancel_flag)) {
         debug_trace.logf("acp", "queued libfx steer interrupts the streaming reply step={d}", .{step});
     }
 }
@@ -6430,13 +6447,13 @@ pub fn noteSteeringPhase(active: *ActiveSessionState, step: u64, phase: libfx_st
 /// Whether the `queued` steers a web host holds should interrupt the running
 /// libfx turn's streaming reply now; if so the turn's cancel flag is set.
 pub fn claimHostSteeringInterrupt(active: *ActiveSessionState, queued: usize) bool {
-    return active.steering.claimHostInterrupt(queued, &active.cancel_flag);
+    return active.steering.claimHostInterrupt(queued, &active.turn.cancel_flag);
 }
 
 /// A handoff a web host holds for the running libfx turn: the turn ends at its
 /// next safe point, as with `_sh.fx/session/end_turn_for_steer`.
 pub fn noteHostSteeringHandoff(active: *ActiveSessionState) void {
-    _ = active.steering.requestHandoff(&active.cancel_flag);
+    _ = active.steering.requestHandoff(&active.turn.cancel_flag);
 }
 
 /// A boundary of a libfx turn whose web host keeps the steering queue.
@@ -6591,7 +6608,7 @@ fn stopResponse(active: *ActivePrompt, stop_reason: acp_types.StopReason, usage:
         &response.writer,
         stop_reason,
         active.usage,
-        active.session.turn_summary,
+        active.session.turn.turn_summary,
         usage,
         .of(active.host.cfg.minimalKernel()),
     );
@@ -7104,8 +7121,6 @@ const TokenPassFixture = struct {
             .permission_mode = .ask,
             .permission_rules = .{},
             .session_rt = .{ .max_history_turns = 0 },
-            .cancel_flag = std.atomic.Value(bool).init(false),
-            .pending_prompt_id = null,
         };
         self.session.host = &self.host;
         return &self.session;
@@ -7275,7 +7290,7 @@ test "ACP prompt's Token Pass wait ends as soon as session/cancel arrives, not w
     var reader: ReaderDuringWait = .{ .state = state, .session = session, .input = .session_cancel };
     FakeAwakeClock.releaseAt(3, &reader.due);
     const thread = try std.Thread.spawn(.{}, ReaderDuringWait.run, .{&reader});
-    awaitTokenPassForPrompt(state.host, &session.cancel_flag);
+    awaitTokenPassForPrompt(state.host, &session.turn.cancel_flag);
     thread.join();
 
     try std.testing.expectEqual(@as(i64, 3), FakeAwakeClock.elapsedMs());
@@ -7295,7 +7310,7 @@ test "ACP prompt's Token Pass wait ends as soon as the client's input ends, not 
     var reader: ReaderDuringWait = .{ .state = state, .session = session, .input = .end_of_input };
     FakeAwakeClock.releaseAt(3, &reader.due);
     const thread = try std.Thread.spawn(.{}, ReaderDuringWait.run, .{&reader});
-    awaitTokenPassForPrompt(state.host, &session.cancel_flag);
+    awaitTokenPassForPrompt(state.host, &session.turn.cancel_flag);
     thread.join();
 
     try std.testing.expectEqual(@as(i64, 3), FakeAwakeClock.elapsedMs());
@@ -8209,8 +8224,8 @@ fn handleCancel(session: *ActiveSessionState, notify_client: bool) void {
     // then clears the flag, or after it, which stops that turn. If the flag were
     // set before the lock, a claim could run in between and the cancel would
     // stop the next turn.
-    session.turn_cancel.store(true, .seq_cst);
-    session.steering.cancelForUser(&session.cancel_flag);
+    session.turn.turn_cancel.store(true, .seq_cst);
+    session.steering.cancelForUser(&session.turn.cancel_flag);
     session.waiting_prompts.unlock();
     // A prompt waiting for its subagents' reports stops waiting.
     session.worker.nudgeWaiter();
@@ -9631,8 +9646,6 @@ test "applySessionMode uses registered mode policy and ignores unknown modes" {
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
 
@@ -9839,8 +9852,6 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
     defer session.outbound.pending.deinit(alloc);
@@ -9848,14 +9859,14 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
     defer releaseTestSession(&state, &session);
     session.steering.open(alloc);
     defer session.steering.deinit(alloc);
-    _ = session.steering.notePhase(1, .reply, &session.cancel_flag);
+    _ = session.steering.notePhase(1, .reply, &session.turn.cancel_flag);
     try session.steering.enqueue(alloc, "use tabs");
-    try std.testing.expect(session.steering.claimInterrupt(&session.cancel_flag));
-    try std.testing.expect(session.cancel_flag.load(.seq_cst));
+    try std.testing.expect(session.steering.claimInterrupt(&session.turn.cancel_flag));
+    try std.testing.expect(session.turn.cancel_flag.load(.seq_cst));
     // The turn's workspace captures keep running (D98).
-    try std.testing.expect(!session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!session.turn.turn_cancel.load(.seq_cst));
     handleCancel(&session, false);
-    try std.testing.expect(session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(session.turn.turn_cancel.load(.seq_cst));
 }
 
 test "ACP outbound waiters resolve to deny on cancellation" {
@@ -9959,8 +9970,6 @@ test "ACP session cancel_flag refuses new outbound requests until a new prompt c
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
     session.client_writer = frame_writer.Writer.initCallback(&session, forwardToMain);
     defer session.outbound.pending.deinit(alloc);
@@ -9978,7 +9987,7 @@ test "ACP session cancel_flag refuses new outbound requests until a new prompt c
     try std.testing.expect(cancelled.cancelled);
 
     // The next prompt clears the flag, and its requests reach the client again.
-    session.cancel_flag.store(false, .seq_cst);
+    session.turn.cancel_flag.store(false, .seq_cst);
     const after_reset = (try beginOutboundRequest(&session, .elicitation)).?;
     handleClientResponse(&state, alloc, &.{
         .id = .{ .integer = @intCast(after_reset.id) },
@@ -10188,8 +10197,6 @@ fn openHandOffTestSession(state: *ServerState, session_id: []const u8) !*ActiveS
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 8 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, null);
 }
 
@@ -11269,8 +11276,6 @@ test "a session is in the shared table until it closes, and a follower is droppe
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 8 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, null);
 
     // Open, the session is in the table, where another connection can find it.
@@ -11336,8 +11341,6 @@ fn openAnswerSession(alloc: Allocator, owner: *ServerState, follower: *ServerSta
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 8 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, null);
     try joinMemberForTest(session, follower);
     return session;
@@ -11547,7 +11550,7 @@ const LastLeaveWorker = struct {
     fn run(self: *LastLeaveWorker) void {
         var waited: u64 = 0;
         while (waited < lock_cycle_timeout_ms) : (waited += 1) {
-            if (self.wait_for_cancel and self.session.cancel_flag.load(.acquire)) {
+            if (self.wait_for_cancel and self.session.turn.cancel_flag.load(.acquire)) {
                 self.stopped = true;
                 break;
             }
@@ -12452,7 +12455,7 @@ test "a follower that does not list usage gets its answer without the usage meta
     defer follower.deinit();
     state.extensions = sh_fx.Set.initMany(&.{.usage});
     const session = try openAnswerSession(alloc, &state, &follower);
-    session.turn_summary = .{};
+    session.turn.turn_summary = .{};
 
     var owner_turn = answerTestPrompt(&state, session, 1);
     publishTurnOutcome(&owner_turn, 1, .{ .integer = 7 }, &.{}, .{ .stop_reason = .end_turn }, null);
@@ -13408,7 +13411,7 @@ test "a follower's $/cancel_request with its own running prompt's id stops that 
 
     // The follower cancels request 4, the prompt its own connection started.
     handleRequestCancellation(&follower, alloc, "{\"requestId\":4}");
-    try std.testing.expect(session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(session.turn.turn_cancel.load(.seq_cst));
 
     // The turn ends with the cancelled answer, which goes to the follower and not to the owner.
     publishTurnOutcome(running, 2, .{ .integer = 4 }, &.{}, .{ .stop_reason = .cancelled }, null);
@@ -13464,7 +13467,7 @@ test "a follower's $/cancel_request with the same request id number as the owner
     // The follower cancels request 1, a number its own connection never sent. The owner's
     // turn is not the follower's, so nothing stops, and nothing is answered.
     handleRequestCancellation(&follower, alloc, "{\"requestId\":1}");
-    try std.testing.expect(!session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!session.turn.turn_cancel.load(.seq_cst));
     try std.testing.expect(session.prompt == running);
     try std.testing.expectEqual(owner_before, owner_wire.bytes.items.len);
     try std.testing.expectEqual(follower_before, follower_wire.bytes.items.len);
@@ -13539,7 +13542,7 @@ test "a follower's session/cancel request stops the owner's running turn, and th
         .params_raw = "{\"sessionId\":\"session_answers\"}",
     };
     try dispatch(&pair.follower, alloc, &cancel_msg);
-    try std.testing.expect(pair.session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(pair.session.turn.turn_cancel.load(.seq_cst));
     try std.testing.expect(std.mem.find(u8, pair.follower_wire.bytes.items, "\"id\":9") != null);
     try std.testing.expect(std.mem.find(u8, pair.follower_wire.bytes.items, "\"result\":null") != null);
     try std.testing.expectEqual(owner_before, pair.owner_wire.bytes.items.len);
@@ -13625,7 +13628,7 @@ test "a follower's session/cancel notification stops the owner's running turn, a
         .params_raw = "{\"sessionId\":\"session_answers\"}",
     };
     try dispatchNotification(&pair.follower, alloc, &cancel_note);
-    try std.testing.expect(pair.session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(pair.session.turn.turn_cancel.load(.seq_cst));
     try std.testing.expectEqual(follower_before, pair.follower_wire.bytes.items.len);
     try std.testing.expectEqual(owner_before, pair.owner_wire.bytes.items.len);
 
@@ -13659,7 +13662,7 @@ test "a session/cancel for a session this connection neither owns nor follows ge
     try dispatch(&stranger, alloc, &cancel_msg);
     try std.testing.expect(std.mem.find(u8, stranger_wire.bytes.items, "\"code\":-32002") != null);
     try std.testing.expect(std.mem.find(u8, stranger_wire.bytes.items, "No active session") != null);
-    try std.testing.expect(!pair.session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!pair.session.turn.turn_cancel.load(.seq_cst));
 }
 
 test "a follower's cancel on an idle session does not stop the next turn" {
@@ -13675,7 +13678,7 @@ test "a follower's cancel on an idle session does not stop the next turn" {
         .params_raw = "{\"sessionId\":\"session_answers\"}",
     };
     try dispatch(&pair.follower, alloc, &cancel_msg);
-    try std.testing.expect(pair.session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(pair.session.turn.turn_cancel.load(.seq_cst));
     try std.testing.expect(std.mem.find(u8, pair.follower_wire.bytes.items, "\"id\":9,\"result\":null") != null);
 
     // The owner's next prompt claims the turn. The claim clears both flags, so the cancel does not reach it.
@@ -13687,8 +13690,8 @@ test "a follower's cancel on an idle session does not stop the next turn" {
         else => return error.TestUnexpectedResult,
     }
     const running = turn orelse return error.TestUnexpectedResult;
-    try std.testing.expect(!pair.session.turn_cancel.load(.seq_cst));
-    try std.testing.expect(!pair.session.cancel_flag.load(.seq_cst));
+    try std.testing.expect(!pair.session.turn.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!pair.session.turn.cancel_flag.load(.seq_cst));
 
     // The turn ends normally, and its sender, the owner, gets end_turn.
     publishTurnOutcome(running, 1, .{ .integer = 1 }, &.{}, .{ .stop_reason = .end_turn }, null);
@@ -13727,7 +13730,7 @@ test "a cancel that waits for a claim stops that turn, and both flags agree" {
     // The cancel thread waits for the lock, so after the fix the flag stays unset for the whole
     // wait. Before the fix it is set at once, so 250 ms is enough to see it.
     const deadline = io_mod.milliTimestamp() + 250;
-    while (!pair.session.turn_cancel.load(.seq_cst) and io_mod.milliTimestamp() < deadline) {
+    while (!pair.session.turn.turn_cancel.load(.seq_cst) and io_mod.milliTimestamp() < deadline) {
         io_mod.sleep(std.time.ns_per_ms);
     }
 
@@ -13742,8 +13745,8 @@ test "a cancel that waits for a claim stops that turn, and both flags agree" {
 
     // The claim ran first, so the cancel stops that turn and sets both flags. Before
     // the fix, the claim cleared the early flag and the cancel set only the other one.
-    try std.testing.expect(pair.session.turn_cancel.load(.seq_cst));
-    try std.testing.expect(pair.session.cancel_flag.load(.seq_cst));
+    try std.testing.expect(pair.session.turn.turn_cancel.load(.seq_cst));
+    try std.testing.expect(pair.session.turn.cancel_flag.load(.seq_cst));
 }
 
 test "the owner's prompt reaches the follower's client as its turn starts, and the owner's client gets no copy" {
@@ -14255,8 +14258,6 @@ fn acceptedInputTestSession(alloc: Allocator, session_id: []const u8, v2: ?*sess
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = session_runtime.SessionRuntime.init(10),
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     };
 }
 
@@ -14531,9 +14532,9 @@ test "a session opens with its store's home as its capture home while workspace 
         state.workspace_capture = captures;
         const session = try openSession(&state, try acceptedInputTestSession(alloc, "s-capture", null), null);
         if (captures) {
-            try std.testing.expectEqualStrings(test_host.store.?.home, session.capture_home orelse return error.TestExpectedCaptureHome);
+            try std.testing.expectEqualStrings(test_host.store.?.home, session.turn.capture_home orelse return error.TestExpectedCaptureHome);
         } else {
-            try std.testing.expect(session.capture_home == null);
+            try std.testing.expect(session.turn.capture_home == null);
         }
     }
 }

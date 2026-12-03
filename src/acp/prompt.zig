@@ -665,13 +665,13 @@ const AcpContext = struct {
             .worker = &session.worker,
             .permission_prompter = if (fifth_main_record.initialized) .{
                 .observer = self.observer,
-                .cancel_flag = &session.cancel_flag,
+                .cancel_flag = &session.turn.cancel_flag,
                 .context = @ptrCast(self),
                 .request_fn = requestAcpPermission,
                 .retain_grant_fn = retainAcpGrant,
                 .person_answers = true,
             } else null,
-            .cancel_flag = &session.cancel_flag,
+            .cancel_flag = &session.turn.cancel_flag,
             .session = &session.session_rt,
             .session_allocator = self.alloc,
             .skills_dir = if (!self.host.cfg.minimalKernel()) session.workspace.skills.dir else "",
@@ -914,8 +914,8 @@ const AnswerAndCancel = struct {
     /// request here, without the `$/cancel_request` frame, because this runs inside the writer.
     fn cancel(self: *AnswerAndCancel, request: server.OutboundRequest) void {
         const session = self.session;
-        session.turn_cancel.store(true, .seq_cst);
-        session.cancel_flag.store(true, .seq_cst);
+        session.turn.turn_cancel.store(true, .seq_cst);
+        session.turn.cancel_flag.store(true, .seq_cst);
         const outbound = &session.outbound;
         outbound.mutex.lockUncancelable(io_mod.getIo());
         defer outbound.mutex.unlock(io_mod.getIo());
@@ -936,7 +936,7 @@ test "a host tool answer that came before the cancel is kept, and one that came 
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
     const session = server.firstSession(&state).?;
-    const flag = &session.cancel_flag;
+    const flag = &session.turn.cancel_flag;
     const connection = connection: {
         const main_record = server.holdMain(session);
         defer main_record.drop();
@@ -1111,7 +1111,7 @@ fn callHostTool(
         return .{ .failure = try alloc.dupe(u8, host_tool_gone_text) };
     }
     if (response.cancelled) {
-        session.turn_cancel.store(true, .seq_cst);
+        session.turn.turn_cancel.store(true, .seq_cst);
         if (cancel_flag) |flag| flag.store(true, .seq_cst);
         return error.Cancelled;
     }
@@ -1436,9 +1436,9 @@ pub fn handlePromptWithInputId(
     // delivers their folders' rules as a note on the turn's own message.
     try refreshProjectContext(host, session, alloc);
 
-    session.pending_prompt_id = msg.id;
-    defer session.pending_prompt_id = null;
-    session.turn_summary = null;
+    session.turn.pending_prompt_id = msg.id;
+    defer session.turn.pending_prompt_id = null;
+    session.turn.turn_summary = null;
 
     var ctx = AcpContext{
         .alloc = alloc,
@@ -1466,7 +1466,7 @@ pub fn handlePromptWithInputId(
         hook_bridge.init(alloc, &session.client_writer, session.session_id, turn_id, hook_config);
         if (hook_bridge.enabled) ctx.observer = &hook_bridge.observer;
     }
-    defer if (ctx.observer) |observer| observer.endTurn(if (session.cancel_flag.load(.seq_cst)) .cancelled else .failed, null);
+    defer if (ctx.observer) |observer| observer.endTurn(if (session.turn.cancel_flag.load(.seq_cst)) .cancelled else .failed, null);
 
     var recovery_checkpoint: ?session_codec.RecoveryCheckpoint = null;
     defer if (recovery_checkpoint) |*checkpoint| checkpoint.deinit(alloc);
@@ -1515,7 +1515,7 @@ pub fn handlePromptWithInputId(
             if (ctx.observer) |observer| observer.beginTurn(recovery_checkpoint.?.user.text, true);
             _ = try libfx_journal.rerunCalls(alloc, &recovery_checkpoint.?, step, ResumeRerun{
                 .ctx = &ctx,
-                .cancel_flag = &session.cancel_flag,
+                .cancel_flag = &session.turn.cancel_flag,
                 .max_result_bytes = session.max_tool_result_bytes,
                 .call_ids = prompt_input.rerun_call_ids,
             }, ctx.observer);
@@ -1744,7 +1744,7 @@ pub fn handlePromptWithInputId(
             // in the log, so it is not dropped. Closing the session ends it as
             // closed, and a later continueRecovery asks again.
             return resumeQuestionUnanswered(.crash_loop);
-        } else if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) {
+        } else if (err == error.Cancelled and session.turn.cancel_flag.load(.seq_cst)) {
             // A cancel that arrived while a journal barrier was pending ends
             // the turn as interrupted, as a cancel anywhere else does.
             ctx.stop_reason = .cancelled;
@@ -1786,7 +1786,7 @@ pub fn handlePromptWithInputId(
 
     // A steer's interrupt the turn finished before reaching is not a cancel.
     server.releaseSteeringInterrupt(session);
-    if (session.cancel_flag.load(.seq_cst)) {
+    if (session.turn.cancel_flag.load(.seq_cst)) {
         ctx.stop_reason = .cancelled;
     }
 
@@ -1853,7 +1853,7 @@ fn completeAcpTitleTask(session: *server.ActiveSessionState) void {
     const task = session.title_task orelse return;
     session.title_task = null;
     defer task.destroy();
-    task.joinOrCancel(&session.cancel_flag, session_title_generation.after_turn_grace_ms);
+    task.joinOrCancel(&session.turn.cancel_flag, session_title_generation.after_turn_grace_ms);
     const title = task.takeTitle() orelse return;
     defer std.heap.c_allocator.free(title);
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -2018,7 +2018,7 @@ fn initialDynamicTools(
         permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
         ctx.session.context_limits,
         .unrestricted,
-        &session.cancel_flag,
+        &session.turn.cancel_flag,
     ) else return host_tools;
     if (loaded.notice) |notice| try pushContextNotice(@ptrCast(ctx), notice);
     if (loaded.tools.len == 0) return host_tools;
@@ -2064,7 +2064,7 @@ fn buildAgentConfig(
         .agent_step_limit = session.agent_step_limit,
         .max_tool_result_bytes = session.max_tool_result_bytes,
         .auto_compact_percent = session.auto_compact_percent,
-        .cancel_flag = &session.cancel_flag,
+        .cancel_flag = &session.turn.cancel_flag,
         .fast_mode = turn.fast_mode,
         .ultrafast_mode = turn.ultrafast_mode,
         .effort = turn.effort,
@@ -2710,7 +2710,7 @@ fn askResumeRetry(raw_ctx: *anyopaque, question: []const u8) !agent_runtime.Resu
     var responder_context: AcpElicitationResponderContext = .{
         .acp = ctx,
         .tool_call_id = "",
-        .operation_cancel_flag = &ctx.session.cancel_flag,
+        .operation_cancel_flag = &ctx.session.turn.cancel_flag,
     };
     defer responder_context.deinit();
     const responder = responder_context.responder() orelse return .unanswered;
@@ -2742,7 +2742,7 @@ fn askResumeRetry(raw_ctx: *anyopaque, question: []const u8) !agent_runtime.Resu
         .auth_generation = 0,
         // As the TUI's question, it waits until the person answers or cancels.
         .deadline_ms = std.math.maxInt(i64),
-        .lifecycle_cancel_flag = &ctx.session.cancel_flag,
+        .lifecycle_cancel_flag = &ctx.session.turn.cancel_flag,
     };
     const answer = responder.callback(responder.context, arena, origin, .{ .input_requests_json = input }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2810,8 +2810,8 @@ fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
-        .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) startWorkspaceCapture else null,
-        .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) reachWorkspace else null,
+        .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.turn.capture_home != null) startWorkspaceCapture else null,
+        .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.turn.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .propagate_grant = retainAcpGrant,
         .emit_event = emitEvent,
@@ -2985,8 +2985,8 @@ fn takeSteeringBoundary(
 fn cancelOnHostSteeringClosed(ctx: *AcpContext) void {
     if (!ctx.saw_host_steering_open or ctx.closed_host_steering) return;
     const session = ctx.session;
-    session.turn_cancel.store(true, .seq_cst);
-    if (session.cancel_flag.swap(true, .seq_cst)) return;
+    session.turn.turn_cancel.store(true, .seq_cst);
+    if (session.turn.cancel_flag.swap(true, .seq_cst)) return;
     debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=host_steering_closed", .{});
 }
 
@@ -3123,7 +3123,7 @@ fn resolveModelCapabilities(
                 ctx.turn.account_id,
             ),
             .endpoint = ctx.host.cfg.gateway_models_path,
-            .cancel_flag = &session.cancel_flag,
+            .cancel_flag = &session.turn.cancel_flag,
         },
         model,
         bundle.fallbackModelCapabilities(model),
@@ -3157,7 +3157,7 @@ fn resolveModelOverride(
                 ctx.turn.account_id,
             ),
             .endpoint = ctx.host.cfg.gateway_models_path,
-            .cancel_flag = &session.cancel_flag,
+            .cancel_flag = &session.turn.cancel_flag,
         },
         raw_model,
         bundle.fallbackModelCapabilities(raw_model),
@@ -3212,7 +3212,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentati
     }
     // The core reports no more tool events once a turn finishes, so close
     // what it left open, as the terminal transcript does at the same point.
-    const cancel_requested = ctx.session.cancel_flag.load(.seq_cst);
+    const cancel_requested = ctx.session.turn.cancel_flag.load(.seq_cst);
     ctx.updates.finishOpenToolCalls(unfinishedToolCallText(outcome, cancel_requested));
 }
 
@@ -3416,9 +3416,9 @@ fn requestAcpPermission(
     }
     prompt_test_controls.pauseBeforePermissionInsert();
     // A cancel answers only the questions already pending, so none is asked after it.
-    if (ctx.session.cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (ctx.session.turn.cancel_flag.load(.seq_cst)) return error.Cancelled;
     const question = server.beginPermissionQuestion(ctx.session) orelse {
-        if (ctx.session.cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (ctx.session.turn.cancel_flag.load(.seq_cst)) return error.Cancelled;
         if (!server.noClientCanAnswer(ctx.session)) return error.PermissionRequestAlreadyPending;
         debug_trace.logf("acp", "event=permission_denied reason=client_input_ended tool={s}", .{call.name});
         return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
@@ -3472,7 +3472,7 @@ fn askJsHostPermission(
     call: ToolCall,
     arguments_json: []const u8,
 ) !permission_request.OwnedPermissionResponse {
-    if (ctx.session.cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (ctx.session.turn.cancel_flag.load(.seq_cst)) return error.Cancelled;
     var pending_arena = std.heap.ArenaAllocator.init(alloc);
     defer pending_arena.deinit();
     const tool_call_id = ctx.sendToolCallPending(pending_arena.allocator(), call) catch |err| switch (err) {
@@ -3984,11 +3984,11 @@ fn childCaptureTarget(session: *server.ActiveSessionState) ?turn_capture.Target 
 /// What a workspace capture of `session` needs, or null when captures are
 /// off or the session is not saved. A cancel that stops the turn ends a
 /// capture early; a steer that cuts the reply short does not
-/// (`ActiveSessionState.turn_cancel`).
+/// (`SessionTurn.turn_cancel`).
 fn workspaceCaptureContext(session: *server.ActiveSessionState) ?turn_capture.Context {
     const v2 = session.v2 orelse return null;
-    const home = session.capture_home orelse return null;
-    return .{ .session = v2, .home = home, .path = session.workspace_root, .alloc = std.heap.c_allocator, .cancel = &session.turn_cancel };
+    const home = session.turn.capture_home orelse return null;
+    return .{ .session = v2, .home = home, .path = session.workspace_root, .alloc = std.heap.c_allocator, .cancel = &session.turn.turn_cancel };
 }
 
 test "an ACP session's workspace captures watch its turn cancel, not the flag a steer sets" {
@@ -4006,25 +4006,23 @@ test "an ACP session's workspace captures watch its turn cancel, not the flag a 
         .permission_mode = .ask,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 0 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
         // Only its address is taken.
         .v2 = @ptrFromInt(@alignOf(session_adapter.Session)),
-        .capture_home = "/tmp/home",
+        .turn = .{ .capture_home = "/tmp/home" },
     };
     session.client_writer = frame_writer.Writer.initCallback(&session, server.forwardToMain);
     const context = workspaceCaptureContext(&session).?;
-    try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &session.turn_cancel), context.cancel);
+    try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &session.turn.turn_cancel), context.cancel);
 }
 
 fn startWorkspaceCapture(raw_ctx: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
-    if (step == .settle) return session.turn_capture.settle();
+    if (step == .settle) return session.turn.turn_capture.settle();
     const context = workspaceCaptureContext(session) orelse return;
     switch (step) {
-        .begin => session.turn_capture.begin(context, fresh),
-        .capture => session.turn_capture.start(context, &session.session_write_mutex),
+        .begin => session.turn.turn_capture.begin(context, fresh),
+        .capture => session.turn.turn_capture.start(context, &session.session_write_mutex),
         .settle => unreachable,
     }
 }
@@ -4033,7 +4031,7 @@ fn reachWorkspace(raw_ctx: *anyopaque, dir: []const u8, tool_name: []const u8) v
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
     const context = workspaceCaptureContext(session) orelse return;
-    session.turn_capture.reach(context, dir, tool_name, &session.session_write_mutex);
+    session.turn.turn_capture.reach(context, dir, tool_name, &session.session_write_mutex);
 }
 
 /// `AgentRuntimeDeps.save_prompt_images` on v2: the prompt's images become
@@ -4087,10 +4085,10 @@ fn flushJournal(session: *server.ActiveSessionState, alloc: Allocator) !void {
     if (comptime host_target.is_wasm) return js_host_journal.flush();
     const session_id = session.session_id;
     // A cancel answers only the requests already pending, so none is sent after it.
-    if (session.cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (session.turn.cancel_flag.load(.seq_cst)) return error.Cancelled;
     const outbound_id = (server.beginOutboundRequest(session, .journal) catch
         return error.JournalFlushFailed) orelse
-        return if (session.cancel_flag.load(.seq_cst)) error.Cancelled else error.JournalFlushFailed;
+        return if (session.turn.cancel_flag.load(.seq_cst)) error.Cancelled else error.JournalFlushFailed;
     var awaiting = true;
     errdefer if (awaiting) {
         server.cancelOutboundRequest(session, outbound_id);
@@ -4177,7 +4175,7 @@ fn runReportTurns(
         name.* = tool.name;
     }
     while (true) {
-        switch (tree.awaitMailOrQuiet(&session.worker, &session.cancel_flag)) {
+        switch (tree.awaitMailOrQuiet(&session.worker, &session.turn.cancel_flag)) {
             .quiet, .stopped => return null,
             .mail => {},
             // Main's turn left subagent approvals unanswered: ask the ACP
@@ -4188,13 +4186,13 @@ fn runReportTurns(
                     .root_user_intent_context = base.root_user_intent_context,
                     .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                 };
-                const resolved = tree.askUnansweredApprovals(&session.cancel_flag, .{
+                const resolved = tree.askUnansweredApprovals(&session.turn.cancel_flag, .{
                     .context = &check,
                     .check_fn = AcpUnansweredApprovalCheck.check,
                 });
                 if (resolved == 0) {
                     debug_trace.eventf("mailbox", "approvals_prompt_empty", .{}, "reason=nothing_answered", .{});
-                    if (session.cancel_flag.load(.seq_cst)) return null;
+                    if (session.turn.cancel_flag.load(.seq_cst)) return null;
                     _ = session.worker.waitForPostOrNudgeTimeout(@TypeOf(tree.*).cancel_poll);
                 }
                 continue;
@@ -4290,7 +4288,7 @@ fn runReportTurns(
                 dropRefusedV2Turn(host, session, ctx.stop_reason);
                 return null;
             }
-            if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) return null;
+            if (err == error.Cancelled and session.turn.cancel_flag.load(.seq_cst)) return null;
             dropFailedV2Turn(host, session, err);
             return try promptExecutionFailure(err);
         };
@@ -4421,7 +4419,7 @@ fn persistAcpHistoryTurn(
     // An earlier turn committed as the next prompt starts still holds its
     // own token: the next turn's starts later (D98).
     if (comptime turn_capture.supported) {
-        if (workspaceCaptureContext(session)) |context| _ = session.turn_capture.end(context, &session.session_write_mutex);
+        if (workspaceCaptureContext(session)) |context| _ = session.turn.turn_capture.end(context, &session.session_write_mutex);
     }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -4446,7 +4444,7 @@ fn persistAcpHistoryTurn(
     if (session.v2) |v2| {
         if (testCommitFails()) return error.NoSpaceLeft;
         try v2.prepareTurn(&prepared);
-        const capture_token = session.turn_capture.token();
+        const capture_token = session.turn.turn_capture.token();
         const committed = if (capture_token) |token|
             v2.commitTurnWithCaptures(prepared, session.session_rt.languageSnapshot(), token)
         else
@@ -4458,7 +4456,7 @@ fn persistAcpHistoryTurn(
         };
         // The log holds the turn now, so the copy goes in this same hold.
         if (releases_copy) server.releaseRunningCopy(session, .turn_saved);
-        session.turn_capture.committed(capture_token);
+        session.turn.turn_capture.committed(capture_token);
         session.session_rt.commitPreparedHistoryEntry(alloc, prepared);
         prepared_owned = false;
         if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
@@ -4602,7 +4600,7 @@ fn setJournalProgress(raw_ctx: *anyopaque, checkpoint: session_codec.RecoveryChe
 /// prompt runs, and a native host through `_sh.fx/session/yield`.
 fn hostAskedToYield(session: *const server.ActiveSessionState) bool {
     if (comptime host_target.is_wasm) return js_host_steering.yieldRequested();
-    return session.yield_requested.load(.seq_cst);
+    return session.turn.yield_requested.load(.seq_cst);
 }
 
 fn keepCancelledProgress(session_alloc: Allocator, session: *server.ActiveSessionState, checkpoint: session_codec.RecoveryCheckpoint) !void {
@@ -4692,7 +4690,7 @@ fn pushWorkerEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void
         },
         .model_call => |call| try ctx.updates.sendModelCall(call),
         // The response reports the turn's times and the tokens fx counted.
-        .finish_prompt => |finished| ctx.session.turn_summary = finished.summary,
+        .finish_prompt => |finished| ctx.session.turn.turn_summary = finished.summary,
         // A permission answer's feedback is the user's own words, which the
         // model reads next. ACP's permission answers carry none today.
         .append_user_feedback => |text| {
@@ -7220,8 +7218,6 @@ fn initTestAcpState(proc: *server.Host, state: *server.ServerState, alloc: Alloc
         .permission_mode = mode,
         .permission_rules = .{},
         .session_rt = .{ .max_history_turns = 8 },
-        .cancel_flag = std.atomic.Value(bool).init(false),
-        .pending_prompt_id = null,
     }, null);
 }
 
@@ -7802,7 +7798,7 @@ test "ACP prompt propagates context provider errors before pending prompt state"
             handlePrompt(state.host, server.firstSession(&state).?, alloc, &msg, null, "code", .ask, &usage),
         );
         try std.testing.expectEqual(@as(usize, 1), AcpContextRegistryFixture.gather_calls);
-        try std.testing.expect(server.firstSession(&state).?.pending_prompt_id == null);
+        try std.testing.expect(server.firstSession(&state).?.turn.pending_prompt_id == null);
         try std.testing.expect(server.firstSession(&state).?.workspace.context_snapshot.contribution == null);
     }
 }
@@ -8009,8 +8005,8 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .record_usage = if (session.v2 != null) recordUsage else null,
         .cache_warmer = acpCacheWarmer(ctx.host, session),
         .save_prompt_images = if (session.v2 != null) savePromptImages else null,
-        .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) startWorkspaceCapture else null,
-        .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) reachWorkspace else null,
+        .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.turn.capture_home != null) startWorkspaceCapture else null,
+        .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.turn.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .recovery_checkpoint = if (session.journal != null)
             .{
@@ -8090,8 +8086,8 @@ test "ACP's socket is the shared builder's, field for field, with no saved sessi
     // The comparison sees the session log.
     try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_log, agentRuntimeDeps(&ctx)));
 
-    session.capture_home = home;
-    defer session.capture_home = null;
+    session.turn.capture_home = home;
+    defer session.turn.capture_home = null;
     try expectAcpSocketIsBuilders(&ctx);
 
     session.journal = .{ .writer = &session.client_writer };
