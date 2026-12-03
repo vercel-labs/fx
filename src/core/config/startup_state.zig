@@ -731,9 +731,9 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.agent_step_limit = folder.agent_step_limit;
     state.max_tool_result_bytes = folder.max_tool_result_bytes;
     state.context_enabled = folder.context_enabled;
-    state.auto_compact_percent = compactor.resolvePercent(settings.auto_compact_percent, io_mod.getenv("FX_AUTO_COMPACT_PERCENT"));
-    state.context_limits = config_runtime.resolveContextLimits(settings, &.{});
-    state.tool_placement = settings.tool_placement;
+    state.auto_compact_percent = folder.auto_compact_percent;
+    state.context_limits = folder.context_limits;
+    state.tool_placement = folder.tool_placement;
     const fast_mode = resolveStartupFastMode(
         state.model_source,
         settings.fast_mode,
@@ -754,9 +754,9 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.rex_resume_rule = settings.rex_resume_rule orelse true;
     state.update_channel = settings.update_channel orelse .stable;
     state.theme = if (settings.theme) |value| try alloc.dupe(u8, value) else null;
-    state.effort = settings.effort orelse .auto;
+    state.effort = folder.effort;
     state.review_model = try alloc.dupe(u8, settings.review_model orelse "");
-    state.first_call_tool_choice = settings.first_call_tool_choice orelse .auto;
+    state.first_call_tool_choice = folder.first_call_tool_choice;
     state.provider_strict = settings.provider_strict orelse false;
     if (settings.provider_order) |order| {
         const owned_order = try alloc.alloc([]const u8, order.len);
@@ -774,8 +774,8 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.statusline_context = settings.statusline_context orelse false;
     state.statusline_session = settings.statusline_session orelse false;
     state.statusline_workspace = settings.statusline_workspace orelse false;
-    state.session_title_generation = settings.session_titles orelse true;
-    state.cache_warming = settings.cache_warming orelse true;
+    state.session_title_generation = folder.session_titles;
+    state.cache_warming = folder.cache_warming;
     state.rex_session_rename = settings.rex_session_rename orelse true;
     state.message_background = settings.message_background orelse false;
     state.personal_shortcuts = if (settings.shortcuts) |map| map.* else .{};
@@ -783,14 +783,14 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     const sound_on_override: ?bool = if (sound_override) |level| level != .off else null;
     const max_override: ?bool = if (sound_override) |level| level == .max else null;
     state.notification_turn_end = sound_on_override orelse settings.notification_turn_end orelse notification_sound.default_enabled;
-    state.workspace_capture = settings.experimental_workspace_capture orelse false;
+    state.workspace_capture = folder.workspace_capture;
     state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
     state.monitor = settings.experimental_monitor orelse false;
     state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
     state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
     state.notification_max = max_override orelse settings.notification_max orelse false;
-    state.experimental_hooks = settings.experimental_hooks orelse false;
+    state.experimental_hooks = folder.experimental_hooks;
 }
 
 /// `FX_THEME`, which beats the `theme` setting. An empty value counts as unset.
@@ -804,7 +804,7 @@ const StartupFastMode = struct {
     model_bound: bool,
 };
 
-fn resolveStartupFastMode(
+pub fn resolveStartupFastMode(
     model_source: config_runtime.ModelSource,
     configured_fast_mode: ?bool,
     fast_mode_source: config_runtime.ConfigSource,
@@ -882,25 +882,85 @@ test "loadSavedPermissionMode keeps the FX_PERMISSION_MODE override" {
     try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, null, home_root));
 }
 
-/// What a run takes from the folder it works in: how many model steps a turn
-/// may take, how much of a tool result the model reads, and whether the
-/// project context reaches the model.
+/// What a run takes from the folder it works in, through the folder's
+/// `.fx.json` and the profile's entry for it: how many model steps a turn may
+/// take, how much of a tool result the model reads, whether the project context
+/// reaches the model, and the run's compaction point, context limits, tool
+/// placement, titles, cache warming, workspace captures, hooks, effort and
+/// first tool choice.
 pub const FolderSettings = struct {
     agent_step_limit: usize,
     max_tool_result_bytes: usize,
     context_enabled: bool,
+    auto_compact_percent: u8,
+    context_limits: config_runtime.context_limits.Values,
+    tool_placement: config_runtime.tool_placement.Overrides,
+    session_titles: bool,
+    cache_warming: bool,
+    workspace_capture: bool,
+    experimental_hooks: bool,
+    effort: types.ReasoningEffort,
+    first_call_tool_choice: types.ToolChoice,
 };
 
 /// The folder settings that the merged settings of one workspace give, over
-/// `default_agent_step_limit`, with `FX_MAX_AGENT_STEPS` on top. Startup and
-/// each `fx acp` session, in the folder its client names, read them through it.
-/// `provider_order` and `provider_strict` are left out: ACP sessions apply no
-/// gateway provider routing (`src/builtins/commands.zig` agentRunOptions).
+/// `default_agent_step_limit`, with `FX_MAX_AGENT_STEPS` and
+/// `FX_AUTO_COMPACT_PERCENT` on top. Startup and each `fx acp` session, in the
+/// folder its client names, read them through it. `provider_order` and
+/// `provider_strict` are left out: ACP sessions apply no gateway provider
+/// routing (`src/builtins/commands.zig` agentRunOptions).
 pub fn resolveFolderSettings(default_agent_step_limit: usize, settings: *const config_runtime.Settings) FolderSettings {
     return .{
         .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
         .max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes),
         .context_enabled = settings.context orelse true,
+        .auto_compact_percent = compactor.resolvePercent(settings.auto_compact_percent, io_mod.getenv("FX_AUTO_COMPACT_PERCENT")),
+        .context_limits = config_runtime.resolveContextLimits(settings, &.{}),
+        .tool_placement = settings.tool_placement,
+        .session_titles = settings.session_titles orelse true,
+        .cache_warming = settings.cache_warming orelse true,
+        .workspace_capture = settings.experimental_workspace_capture orelse false,
+        .experimental_hooks = settings.experimental_hooks orelse false,
+        .effort = settings.effort orelse .auto,
+        .first_call_tool_choice = settings.first_call_tool_choice orelse .auto,
+    };
+}
+
+/// The model one folder's settings save for `provider`, where that choice comes
+/// from, and the fast and Ultrafast settings that go with it, as startup
+/// resolves them (`fast_mode` keeps its model-bound rule). `model` is borrowed
+/// from `detailed`. Fails as startup does when the folder saves no model for a
+/// provider that has no default.
+pub const FolderModel = struct {
+    model: []const u8,
+    source: config_runtime.ModelSource,
+    fast_mode: bool,
+    fast_mode_source: config_runtime.ConfigSource,
+    configured_ultrafast_mode: bool,
+};
+
+pub fn resolveFolderModel(
+    default_model: []const u8,
+    detailed: *const config_runtime.DetailedSettings,
+    provider: model_provider.ProviderId,
+    run_model: ?[]const u8,
+) config_runtime.ModelSelectionError!FolderModel {
+    const settings = &detailed.settings;
+    const selection = try config_runtime.selectProviderModel(default_model, settings, provider, run_model);
+    const source = detailed.sources.models.get(model_provider.NameKey.fromProvider(provider));
+    const fast_mode = resolveStartupFastMode(
+        source,
+        settings.fast_mode,
+        detailed.sources.fast_mode,
+        settings.fast_mode_model_bound,
+        detailed.sources.fast_mode_model_bound,
+    );
+    return .{
+        .model = selection.model,
+        .source = source,
+        .fast_mode = fast_mode.enabled,
+        .fast_mode_source = detailed.sources.fast_mode,
+        .configured_ultrafast_mode = settings.ultrafast_mode orelse false,
     };
 }
 

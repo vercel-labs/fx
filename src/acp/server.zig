@@ -324,9 +324,13 @@ pub const Workspace = struct {
     skills: skill_runtime.Runtime = .{},
     /// Gathered again at each turn's start.
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
+    /// A session's own workspace holds its folder's permission rules, which the
+    /// session reads; the launch workspace holds none.
+    permission_rules: types.PermissionRuleSet = .{},
 
     pub fn deinit(self: *Workspace, alloc: Allocator) void {
         self.access.deinit(alloc);
+        self.permission_rules.deinit(alloc);
         if (self.root.len > 0) alloc.free(self.root);
         // libfx's kernel loads no skills, so its build leaves the skill runtime out.
         if (comptime !build_options.libfx_kernel) self.skills.deinit(alloc);
@@ -2215,15 +2219,27 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     session.toolbox_behind = state.toolbox_behind;
     session.auto_compact_percent = state.auto_compact_percent;
     session.context_enabled = state.context_enabled;
-    // A session in its own folder takes that folder's settings, as the TUI and `fx ask` do.
-    if (binding) |staged| {
-        session.agent_step_limit = staged.folder.agent_step_limit;
-        session.max_tool_result_bytes = staged.folder.max_tool_result_bytes;
-        session.context_enabled = staged.folder.context_enabled;
-    }
     session.session_titles = state.session_titles;
     session.cache_warming = state.cache_warming;
     session.workspace_capture = state.workspace_capture;
+    var hooks_enabled = state.experimental_hooks;
+    // A session in its own folder takes that folder's settings, as the TUI and `fx ask` do, under
+    // the same command line overrides as the connection's.
+    if (binding) |staged| {
+        const folder = staged.folder;
+        session.agent_step_limit = folder.agent_step_limit;
+        session.max_tool_result_bytes = folder.max_tool_result_bytes;
+        session.context_enabled = folder.context_enabled;
+        session.auto_compact_percent = folder.auto_compact_percent;
+        session.context_limits = folder.context_limits;
+        session.context_limits.applyCommandLine(state.host.cfg.context_limit_overrides);
+        session.toolbox_behind = config_runtime.tool_placement.behindToolbox(folder.tool_placement, state.host.cfg.tool_placement_overrides);
+        session.first_call_tool_choice = folder.first_call_tool_choice;
+        session.session_titles = folder.session_titles;
+        session.cache_warming = folder.cache_warming;
+        session.workspace_capture = folder.workspace_capture;
+        hooks_enabled = folder.experimental_hooks;
+    }
     session.turn.capture_home = if (!session.workspace_capture)
         null
     else if (sessionsStore(state.host)) |store|
@@ -2235,12 +2251,13 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
         session.own_workspace = .{};
         try workspace_binding.install(state.alloc, &session.own_workspace, staged);
         session.workspace = &session.own_workspace;
+        session.permission_rules = session.own_workspace.permission_rules;
     } else {
         session.workspace = &state.launch;
     }
     session.workspace_root = session.workspace.root;
     errdefer session.own_workspace.deinit(state.alloc);
-    openUserHooks(state, session);
+    openUserHooks(state, session, hooks_enabled);
     errdefer if (comptime !host_target.is_wasm) {
         if (session.user_hooks) |*rt| rt.deinit();
     };
@@ -2267,11 +2284,12 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
 }
 
 /// Opens `session`'s user hooks at the session's own workspace root, so its turns run that
-/// workspace's hooks. A runtime that cannot start leaves the session with no hooks.
-fn openUserHooks(state: *const ServerState, session: *ActiveSessionState) void {
+/// workspace's hooks, when `enabled` (its folder's `experimental.hooks`). A runtime that cannot
+/// start leaves the session with no hooks.
+fn openUserHooks(state: *const ServerState, session: *ActiveSessionState, enabled: bool) void {
     if (comptime host_target.is_wasm) return;
     session.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-        .enabled = state.experimental_hooks and !state.host.cfg.minimalKernel(),
+        .enabled = enabled and !state.host.cfg.minimalKernel(),
         .home = state.host.cfg.home_override orelse io_mod.homeDir(),
         .workspace_root = session.workspace_root,
     }) catch |err| blk: {

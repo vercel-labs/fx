@@ -520,6 +520,57 @@ const V2Start = struct {
     client_system_prompt: *?[]u8,
 };
 
+/// What a new session starts on: its model, effort and speeds. A session in
+/// another folder takes the model that folder saves for the connection's
+/// provider, with the fast and Ultrafast settings that go with it, and that
+/// folder's effort. The connection's own values stay where a process override
+/// (`--model`, `FX_MODEL`, `--effort`, `--fast`, the Ultrafast override) chose
+/// them, for a session in the launch folder, which `initialize` read, and when
+/// the folder saves no model for the provider. Where nothing chose the model,
+/// the session starts on the model the connection's Token Pass answer gives new
+/// sessions, as `initialize` does. The strings are borrowed from `state` and
+/// `workspace`.
+const NewSessionChoice = struct {
+    configured_model: []u8,
+    model: []const u8,
+    effort: types.ReasoningEffort,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+    configured_ultrafast_mode: bool,
+};
+
+fn newSessionChoice(state: *const server.ServerState, workspace: ?*const workspace_binding.Binding) NewSessionChoice {
+    var choice = NewSessionChoice{
+        .configured_model = state.configured_model,
+        .model = state.selected_model,
+        .effort = state.effort,
+        .fast_mode = state.fast_mode,
+        .ultrafast_mode = state.ultrafast_mode,
+        .configured_ultrafast_mode = state.configured_ultrafast_mode,
+    };
+    const binding = workspace orelse return choice;
+    if (std.mem.eql(u8, binding.root, state.launch.root)) return choice;
+    if (state.host.cfg.effort_override == null) choice.effort = binding.folder.effort;
+    if (state.process_model_override) return choice;
+    const folder = binding.model orelse return choice;
+    var fast_mode = folder.fast_mode;
+    var ultrafast_mode = folder.configured_ultrafast_mode;
+    choice.configured_model = folder.model;
+    choice.configured_ultrafast_mode = folder.configured_ultrafast_mode;
+    choice.model = folder.model;
+    if (folder.source == .compiled_default) if (state.token_pass_start) |start| {
+        choice.model = state.selected_model;
+        // Token Pass credit pays only for standard speed (`applyTokenPassStartModel`).
+        if (start.has_pass) {
+            fast_mode = false;
+            ultrafast_mode = false;
+        }
+    };
+    if (state.host.cfg.fast_override == null) choice.fast_mode = fast_mode;
+    if (state.process_ultrafast_override == null) choice.ultrafast_mode = ultrafast_mode;
+    return choice;
+}
+
 /// `session/new` on v2. The session stays in memory until its first prompt,
 /// so one that never gets a prompt leaves no session behind (D24). A client
 /// prompt goes to the side folder at once, as v1 saves it (D27).
@@ -537,13 +588,14 @@ fn startV2Session(
     // The new session copies the selected model below, so it starts on the
     // Token Pass default when the team has one.
     try server.awaitTokenPassForNewSession(state);
+    const choice = newSessionChoice(state, start.workspace);
     const v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
         .preferences = .{
             .provider = state.provider,
-            .model = state.configured_model,
-            .effort = state.effort,
-            .fast_mode = state.fast_mode,
-            .ultrafast_mode = state.configured_ultrafast_mode,
+            .model = choice.configured_model,
+            .effort = choice.effort,
+            .fast_mode = choice.fast_mode,
+            .ultrafast_mode = choice.configured_ultrafast_mode,
         },
         .language = session_runtime.ConversationLanguage.default(),
         .permission_state = .{},
@@ -563,7 +615,7 @@ fn startV2Session(
     const session_id = try alloc.dupe(u8, v2.id());
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
-    const model_copy = try alloc.dupe(u8, state.selected_model);
+    const model_copy = try alloc.dupe(u8, choice.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
     var session_rt = session_runtime.SessionRuntime.init(state.host.cfg.max_history_turns);
@@ -577,9 +629,9 @@ fn startV2Session(
         .v2 = v2,
         .model = model_copy,
         .provider = state.provider,
-        .fast_mode = state.fast_mode,
-        .ultrafast_mode = state.ultrafast_mode,
-        .effort = state.effort,
+        .fast_mode = choice.fast_mode,
+        .ultrafast_mode = choice.ultrafast_mode,
+        .effort = choice.effort,
         .session_rt = session_rt,
         .mcp_host = session_host,
         .client_system_prompt = start.client_system_prompt.*,
