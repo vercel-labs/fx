@@ -44,10 +44,11 @@ CONSTANTS
     Retries,         \* whether the client may send a steer again with its id
     Interrupt,       \* a steer in `gen` cuts the reply short
     HandBack,        \* a cancel hands waiting steers back to run next
+    HostRuns,        \* without HandBack, the host runs the steers a cancel withdraws
     JoinBeforeStart, \* a steer sent while a turn waits to start joins it
     Dedupe           \* a repeated id adds nothing
 
-ASSUME Interrupt \in BOOLEAN /\ HandBack \in BOOLEAN
+ASSUME Interrupt \in BOOLEAN /\ HandBack \in BOOLEAN /\ HostRuns \in BOOLEAN
 ASSUME JoinBeforeStart \in BOOLEAN /\ Dedupe \in BOOLEAN /\ Retries \in BOOLEAN
 
 P == "p"
@@ -69,9 +70,10 @@ VARIABLES
     tools,     \* tool calls so far
     handoffs,  \* deadline handoffs so far
     cancels,   \* cancels so far
+    withdrawn, \* steers a cancel withdrew, which the host runs when HostRuns
     act        \* the step that led here
 
-vars == <<sent, turns, phase, queue, worker, retried, dup, preStart, tools, handoffs, cancels, act>>
+vars == <<sent, turns, phase, queue, worker, retried, dup, preStart, tools, handoffs, cancels, withdrawn, act>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -80,6 +82,7 @@ TypeOK ==
     /\ \A i \in DOMAIN turns : turns[i] \in [owner: Msgs, state: States, ctx: SUBSET Msgs]
     /\ phase \in {"idle", "gen", "args", "tool"}
     /\ queue \in Seq(Steers)
+    /\ withdrawn \in Seq(Steers)
     /\ worker \in BOOLEAN
     /\ retried \subseteq Steers /\ dup \subseteq Steers /\ preStart \subseteq Steers
     /\ tools \in 0..MaxTools /\ handoffs \in 0..MaxHandoffs /\ cancels \in 0..MaxCancels
@@ -92,6 +95,7 @@ Init ==
     /\ turns = <<>>
     /\ phase = "idle"
     /\ queue = <<>>
+    /\ withdrawn = <<>>
     /\ worker = FALSE
     /\ retried = {} /\ dup = {} /\ preStart = {}
     /\ tools = 0 /\ handoffs = 0 /\ cancels = 0
@@ -154,7 +158,7 @@ Send(m) ==
                /\ UNCHANGED <<phase, queue>>
           ELSE /\ turns' = turns \o NewTurns(<<m>>)
                /\ UNCHANGED <<phase, queue, preStart>>
-    /\ UNCHANGED <<worker, retried, dup, tools, handoffs, cancels>>
+    /\ UNCHANGED <<worker, retried, dup, tools, handoffs, cancels, withdrawn>>
     /\ act' = [name |-> "Send", m |-> m]
 
 \* The client sends a steer again with the same id, as a retry after a lost
@@ -165,7 +169,7 @@ Retry(m) ==
     /\ m \in Steers /\ m \in Range(sent) /\ m \notin retried
     /\ retried' = retried \cup {m}
     /\ dup' = IF Dedupe THEN dup ELSE dup \cup {m}
-    /\ UNCHANGED <<sent, turns, phase, queue, worker, preStart, tools, handoffs, cancels>>
+    /\ UNCHANGED <<sent, turns, phase, queue, worker, preStart, tools, handoffs, cancels, withdrawn>>
     /\ act' = [name |-> "Retry", m |-> m]
 
 \* A delivery takes the session and starts the first waiting turn.
@@ -175,7 +179,7 @@ Start ==
     /\ turns' = [turns EXCEPT ![FirstWaiting].state = "running"]
     /\ phase' = "gen"
     /\ worker' = TRUE
-    /\ UNCHANGED <<sent, queue, retried, dup, preStart, tools, handoffs, cancels>>
+    /\ UNCHANGED <<sent, queue, retried, dup, preStart, tools, handoffs, cancels, withdrawn>>
     /\ act' = [name |-> "Start", m |-> None]
 
 \* The model's reply ends with text. Steers waiting on it continue the
@@ -187,7 +191,7 @@ ModelText ==
                /\ UNCHANGED <<phase, worker>>
           ELSE Finish("end", <<>>)
     /\ queue' = <<>>
-    /\ UNCHANGED <<sent, retried, dup, preStart, tools, handoffs, cancels>>
+    /\ UNCHANGED <<sent, retried, dup, preStart, tools, handoffs, cancels, withdrawn>>
     /\ act' = [name |-> "ModelText", m |-> None]
 
 \* The model starts streaming a tool call's arguments.
@@ -195,7 +199,7 @@ ToolArgs ==
     /\ phase = "gen"
     /\ tools < MaxTools
     /\ phase' = "args"
-    /\ UNCHANGED <<sent, turns, queue, worker, retried, dup, preStart, tools, handoffs, cancels>>
+    /\ UNCHANGED <<sent, turns, queue, worker, retried, dup, preStart, tools, handoffs, cancels, withdrawn>>
     /\ act' = [name |-> "ToolArgs", m |-> None]
 
 \* The tool call's arguments end and the tool starts.
@@ -203,7 +207,7 @@ ToolCall ==
     /\ phase = "args"
     /\ phase' = "tool"
     /\ tools' = tools + 1
-    /\ UNCHANGED <<sent, turns, queue, worker, retried, dup, preStart, handoffs, cancels>>
+    /\ UNCHANGED <<sent, turns, queue, worker, retried, dup, preStart, handoffs, cancels, withdrawn>>
     /\ act' = [name |-> "ToolCall", m |-> None]
 
 \* The tool returns; the next request carries its result and every steer
@@ -213,15 +217,20 @@ ToolEnd ==
     /\ turns' = [turns EXCEPT ![Run] = Placed(turns[Run], queue)]
     /\ queue' = <<>>
     /\ phase' = "gen"
-    /\ UNCHANGED <<sent, worker, retried, dup, preStart, tools, handoffs, cancels>>
+    /\ UNCHANGED <<sent, worker, retried, dup, preStart, tools, handoffs, cancels, withdrawn>>
     /\ act' = [name |-> "ToolEnd", m |-> None]
 
-\* The user cancels the running turn. Steers it never placed run next.
+\* The user cancels the running turn. Steers it never placed run next. The
+\* core hands them back, or, when the host runs withdrawn steers, it withdraws
+\* them and the host runs them before it takes a later message, so they run
+\* next as with HandBack. Without either, they are withdrawn with no one to run
+\* them.
 Cancel ==
     /\ Running
     /\ cancels < MaxCancels
-    /\ Finish("cancelled", IF HandBack THEN queue ELSE <<>>)
+    /\ Finish("cancelled", IF HandBack \/ HostRuns THEN queue ELSE <<>>)
     /\ queue' = <<>>
+    /\ withdrawn' = IF HandBack \/ HostRuns THEN withdrawn ELSE withdrawn \o queue
     /\ cancels' = cancels + 1
     /\ UNCHANGED <<sent, retried, dup, preStart, tools, handoffs>>
     /\ act' = [name |-> "Cancel", m |-> None]
@@ -235,7 +244,7 @@ Handoff ==
     /\ queue' = <<>>
     /\ phase' = "gen"
     /\ handoffs' = handoffs + 1
-    /\ UNCHANGED <<sent, worker, retried, dup, preStart, tools, cancels>>
+    /\ UNCHANGED <<sent, worker, retried, dup, preStart, tools, cancels, withdrawn>>
     /\ act' = [name |-> "Handoff", m |-> None]
 
 Next ==
@@ -256,8 +265,11 @@ AtMostOnce == \A m \in Msgs : Times(m) <= 1
 
 \* With nothing running or waiting, every message sent is in exactly one
 \* turn.
-Quiescent == ~Running /\ WaitingAt = {}
+Quiescent == ~Running /\ WaitingAt = {} /\ withdrawn = <<>>
 NothingLost == Quiescent => \A i \in DOMAIN sent : Times(sent[i]) = 1
+
+\* A cancel withdraws steers only for a host that runs them.
+WithdrawOnlyToHost == ~HostRuns => withdrawn = <<>>
 
 \* Turns start in the order their owners were sent.
 SentIndex(m) == CHOOSE i \in DOMAIN sent : sent[i] = m
