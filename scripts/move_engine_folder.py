@@ -93,6 +93,9 @@ PATH_TEXT_FILES = (
 
 Edge = tuple[str, str]
 IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
+# A file read into another at build time, by a path from the reading file, as
+# an import names one. It can name any file, not only Zig.
+EMBED = re.compile(r'@embedFile\(\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
 MODULE_ROOT = re.compile(r'"(src/[^"\s]+\.zig)"')
 
 
@@ -174,10 +177,11 @@ def resolve(source: str, name: str) -> str:
 
 def rewrite_imports(text: str, source_old: str, source_new: str, mapping: Mapping) -> str:
     """`text` of the file that moves from `source_old` to `source_new`, with
-    each import that the move touches written from the importer's new place:
-    an import of a moved file, an import a moved file makes, and an import of
-    an old path under a moved folder. Any other import stays as it is."""
-    if "@import" not in text:
+    each import and @embedFile path that the move touches written from the
+    importer's new place: one that names a moved file, one a moved file makes,
+    and one that names an old path under a moved folder. Any other stays as
+    it is."""
+    if "@import" not in text and "@embedFile" not in text:
         return text
     lines = text.split("\n")
     # code_of keeps the start of each line, so a column in `code` is the
@@ -188,9 +192,12 @@ def rewrite_imports(text: str, source_old: str, source_new: str, mapping: Mappin
     for line in code_lines[:-1]:
         starts.append(starts[-1] + len(line) + 1)
     edits = []
-    for match in IMPORT.finditer(code):
+    paths = [(match, True) for match in IMPORT.finditer(code)] + [(match, False) for match in EMBED.finditer(code)]
+    for match, is_import in sorted(paths, key=lambda found: found[0].start()):
         name = string_value(match.group(1))
-        if not name.endswith(".zig"):
+        # An import of a name without .zig is a module, such as std; a read
+        # file can be of any kind.
+        if is_import and not name.endswith(".zig"):
             continue
         resolved = resolve(source_old, name)
         target = mapping.moved(resolved)

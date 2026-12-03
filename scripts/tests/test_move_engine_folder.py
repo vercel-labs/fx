@@ -117,6 +117,22 @@ class MoveEngineFolderTests(unittest.TestCase):
             (repo / "src/core/agent/x.zig").read_text(encoding="utf-8"),
         )
 
+    def test_a_move_rewrites_embed_file_paths_into_and_out_of_the_folder(self) -> None:
+        # A test that reads a moved file's source, and a moved file that reads
+        # a file it does not move, name those files by path as an import does.
+        files = {
+            **RECOVERY,
+            "src/core/recovery/recovery.zig": RECOVERY["src/core/recovery/recovery.zig"]
+            + 'const notes = @embedFile("../shared/notes.txt");\n',
+            "src/core/shared/notes.txt": "notes\n",
+            "src/core/agent/reads.zig": 'test "reads" {\n    _ = @embedFile("../recovery/own.zig");\n}\n',
+        }
+        repo = make_repo(self.root, files)
+        code, _, err = run_tool(repo, *MOVE)
+        self.assertEqual(0, code, err)
+        self.assertIn('@embedFile("../../libfx/recovery/own.zig")', (repo / "src/core/agent/reads.zig").read_text(encoding="utf-8"))
+        self.assertIn('@embedFile("../../core/shared/notes.txt")', (repo / "src/libfx/recovery/recovery.zig").read_text(encoding="utf-8"))
+
     def test_an_import_the_move_does_not_touch_keeps_its_text(self) -> None:
         # A path longer than it needs to be still names the same file; a move
         # that moves neither end leaves it as it is.
