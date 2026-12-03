@@ -677,7 +677,7 @@ pub const V1Roots = struct {
 
 /// Reads v1's roots, sorted newest first. Caller owns the result.
 pub fn readV1Roots(store: *Store, alloc: Allocator) !V1Roots {
-    const catalog = try v1_conversion.listRoots(alloc, store.home, null);
+    const catalog = try v1_conversion.listRoots(alloc, store.home, null, null);
     session_summary_codec.sortSummariesNewestFirst(catalog.summaries.items);
     return .{ .catalog = catalog };
 }
@@ -7844,7 +7844,7 @@ pub fn listSummariesWith(
     first.v2Listed(list.items);
     // And v1's roots not converted yet (D59), which v2 wins on an id.
     if (cancel.load(.acquire)) return error.Cancelled;
-    var v1_roots = try v1_conversion.listRoots(alloc, store.home, active_id);
+    var v1_roots = try v1_conversion.listRoots(alloc, store.home, active_id, cancel);
     defer v1_roots.deinit(alloc);
     var held: collections.StringArrayMap(void) = .empty;
     try held.ensureTotalCapacity(scratch.allocator(), list.items.len);
@@ -18729,7 +18729,7 @@ test "the listing shows v1 roots, an empty one too, and never a child, by its fl
     }
     const Listing = struct {
         fn run(failing: Allocator, home: []const u8) !void {
-            var roots = try v1_conversion.listRoots(failing, home, null);
+            var roots = try v1_conversion.listRoots(failing, home, null, null);
             defer roots.deinit(failing);
             // The sweep's own oracle is that a failing allocator neither
             // crashes nor leaks; the test above names these three sessions.
