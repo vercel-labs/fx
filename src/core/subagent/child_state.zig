@@ -2782,12 +2782,15 @@ test "a folded child reads its spawn's agent and by, and its finish's by and cau
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fingerprint = std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower);
+    // A work with a permission mode saves an admission, which reads who
+    // started the work from the spawn's `by`.
+    const work: ActiveWork = .{ .id = @constCast("work"), .message = @constCast("m"), .permission_mode = .ask, .created_at_ms = 1 };
     var entry: session_adapter.Child = .{
         .id = try arena.dupe(u8, "1786460757753-0001"),
         .work_id = try arena.dupe(u8, "work"),
         .open = false,
         .outcome = .ok,
-        .spawn_data = try arena.dupe(u8, try spawnData(arena, "reviewer", &fingerprint, null, null, .user, null, null, null)),
+        .spawn_data = try arena.dupe(u8, try spawnData(arena, "reviewer", &fingerprint, null, null, .user, null, null, work)),
         .finish_data = try arena.dupe(u8, (try finishData(arena, null, true, .{ .started_by = .user, .cause = .fx_quit })).?),
         .seq = 1,
     };
@@ -2796,6 +2799,7 @@ test "a folded child reads its spawn's agent and by, and its finish's by and cau
         var child = try childFromFolded(alloc, entry);
         defer child.deinit(alloc);
         try std.testing.expectEqualStrings("reviewer", child.kind.persistent.agent);
+        try std.testing.expectEqual(reports.StartedBy.user, child.last_admission.?.started_by);
         try std.testing.expectEqual(reports.StartedBy.user, child.last_end.started_by);
         try std.testing.expectEqual(@as(?Cause, .fx_quit), child.last_end.cause);
     }
