@@ -7,7 +7,7 @@ const is_whitespace = lex.is_whitespace;
 
 /// The bytes after which a new word starts, so a `#` there starts a comment:
 /// the shell's blanks and its operators.
-const word_start_delimiters = whitespace ++ ";&|()<>";
+pub const word_start_delimiters = whitespace ++ ";&|()<>";
 
 /// The operators that end a top-level word and the command in it. A
 /// redirection, `<` or `>`, also ends a word, but it does not change which
