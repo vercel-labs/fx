@@ -108,7 +108,8 @@ class Move:
 @dataclass
 class Mapping:
     """Where each path goes: under a moved folder to the same place under its
-    new folder, unless the host keeps it."""
+    new folder, unless the host keeps it. A ! line keeps a file while its
+    folder moves; a move that names the file itself moves it."""
 
     moves: list[Move]
     kept: tuple[str, ...] = ()
@@ -122,7 +123,7 @@ class Mapping:
     def moved(self, path: str) -> str:
         for move in self.moves:
             if path == move.old or path.startswith(move.old + "/"):
-                if self.is_kept(path):
+                if path != move.old and self.is_kept(path):
                     return path
                 return move.new + path[len(move.old) :]
         return path
@@ -257,7 +258,8 @@ def rewrite_path_text(text: str, mapping: Mapping) -> str:
 
         def slash(match: re.Match[str], move: Move = move) -> str:
             rest = match.group(1)
-            if mapping.is_kept((move.old + rest).rstrip("/.")):
+            named = (move.old + rest).rstrip("/.")
+            if named != move.old and mapping.is_kept(named):
                 return match.group(0)
             return move.new + rest
 
@@ -383,7 +385,8 @@ def names_folder(line: str, item: Move, mapping: Mapping, rewritten: bool, zig: 
     Zig file, where an import path looks the same."""
     if not rewritten:
         for match in slash_form(item.old).finditer(line):
-            if not mapping.is_kept((item.old + match.group(1)).rstrip("/.")):
+            named = (item.old + match.group(1)).rstrip("/.")
+            if named == item.old or not mapping.is_kept(named):
                 return True
         if parts_form(item.old).search(line):
             return True
@@ -565,6 +568,9 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
     if not to_move and not import_texts and not text_changed:
         print("nothing to move: every file is in place and every path already names it")
     for item in moves:
+        if item.old in to_move:
+            print(f"moved 1 file from {item.old} to {item.new}")
+            continue
         count = sum(1 for path in to_move if path.startswith(item.old + "/"))
         if count:
             print(f"moved {count} {'file' if count == 1 else 'files'} from {item.old}/ to {item.new}/")

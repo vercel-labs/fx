@@ -288,6 +288,24 @@ class MoveEngineFolderTests(unittest.TestCase):
             (repo / "scripts/libfx-folder-pending.txt").read_text(encoding="utf-8"),
         )
 
+    def test_a_move_that_names_a_kept_file_moves_it_in_one_run(self) -> None:
+        # The ! line keeps the file on the host while its folder moves; a move
+        # that names the file itself takes it to the host folder at once.
+        files = {
+            "src/main.zig": 'const runtime = @import("core/tooling/tool_runtime.zig");\n',
+            "src/core/tooling/tool_dispatch.zig": 'const std = @import("std");\n',
+            "src/core/tooling/tool_runtime.zig": 'const dispatch = @import("tool_dispatch.zig");\n',
+            "scripts/libfx-folder-pending.txt": "src/core/tooling/\n!src/core/tooling/tool_runtime.zig\n",
+        }
+        repo = make_repo(self.root, files)
+        code, out, err = run_tool(repo, "src/core/tooling/tool_runtime.zig=src/host/tools/tool_runtime.zig")
+        self.assertEqual(0, code, err)
+        self.assertFalse((repo / "src/core/tooling/tool_runtime.zig").exists())
+        self.assertIn('@import("../../core/tooling/tool_dispatch.zig")', (repo / "src/host/tools/tool_runtime.zig").read_text(encoding="utf-8"))
+        self.assertIn('@import("host/tools/tool_runtime.zig")', (repo / "src/main.zig").read_text(encoding="utf-8"))
+        self.assertEqual("src/core/tooling/\n", (repo / "scripts/libfx-folder-pending.txt").read_text(encoding="utf-8"))
+        self.assertIn("moved 1 file", out)
+
     def test_a_move_out_of_src_or_into_itself_is_a_usage_error(self) -> None:
         repo = make_repo(self.root, RECOVERY)
         for move in ("docs/x=src/libfx/x", "src/core/recovery=src/core/recovery/inner", "src/core/recovery"):
