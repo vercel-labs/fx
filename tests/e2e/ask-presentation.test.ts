@@ -1155,7 +1155,8 @@ describe("fx ask presentation", () => {
       const prompt = "Stream the formatted reply.";
       const calibration = "Calibration **bold** line.\n\n";
       const openRun = "Streaming **bold";
-      const closedRun = " words** and";
+      // The last two words wait: a later word could still move them to another row.
+      const closedRun = " words** and then more";
       const streamedRest = " `code` here.\n\n| a | b |";
       const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
       const fullReply = `${calibration}${openRun}${closedRun}${streamedRest}${ending}`;
