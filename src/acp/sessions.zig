@@ -1356,7 +1356,7 @@ fn setObserverHooks(session: *server.ActiveSessionState, observer_hooks: ?libfx_
     const main_record = server.holdMain(session);
     defer main_record.drop();
     server.lockLine(session);
-    defer session.waiting_prompts.unlock();
+    defer session.turn.waiting_prompts.unlock();
     // The session's subagents read them under the authority lock.
     const state = main_record;
     state.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -2082,7 +2082,7 @@ fn replayHistoryIfIdle(session: *server.ActiveSessionState, alloc: Allocator, so
         return true;
     }
     server.lockLine(session);
-    defer session.waiting_prompts.unlock();
+    defer session.turn.waiting_prompts.unlock();
     if (session.prompt != null) return false;
     try sendActiveHistoryUpdates(main, session, alloc, sources);
     return true;
@@ -3209,7 +3209,7 @@ test "execution replay plan interleaves assistant text and orphan results" {
 fn testReplaySession(state: *server.ServerState, session: *server.ActiveSessionState, session_id: []const u8) void {
     session.* = undefined;
     session.client_writer = frame_writer.Writer.initCallback(session, server.forwardToMain);
-    session.waiting_prompts = .{};
+    session.turn.waiting_prompts = .{};
     server.attachOpenerForTest(session, state) catch unreachable;
     session.session_id = @constCast(session_id);
     session.workspace = &state.launch;

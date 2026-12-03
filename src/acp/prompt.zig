@@ -1475,7 +1475,7 @@ pub fn handlePromptWithInputId(
     // A load of this session can set its hooks while a turn runs.
     const observer_hooks = hooks: {
         server.lockLine(session);
-        defer session.waiting_prompts.unlock();
+        defer session.turn.waiting_prompts.unlock();
         break :hooks session.observer_hooks;
     };
     if (observer_hooks) |hook_config| {
@@ -4140,7 +4140,7 @@ fn flushJournal(session: *server.ActiveSessionState, alloc: Allocator) !void {
 /// they still belong to it. The caller holds `session_write_mutex`.
 /// `backing` owns the queued steering.
 fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *server.ActiveSessionState, journal: *libfx_journal.Journal) !void {
-    const ids = try session.steering.takeUnplacedInputs(backing, alloc);
+    const ids = try session.turn.steering.takeUnplacedInputs(backing, alloc);
     defer {
         for (ids) |id| alloc.free(id);
         if (ids.len > 0) alloc.free(ids);

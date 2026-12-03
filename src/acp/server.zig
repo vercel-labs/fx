@@ -431,6 +431,14 @@ pub const SessionTurn = struct {
     /// (`libfx/yield`). Cleared when a prompt starts.
     yield_requested: std.atomic.Value(bool) = .init(false),
     pending_prompt_id: ?jsonrpc.RequestId = null,
+    steering: libfx_steering.Runtime = .{},
+    /// The steers for the next turn and the queued prompts, which wait for
+    /// the running turn to end. Taken with `lockLine`, before every other lock
+    /// of the session but `settings_mutex` (see `ActiveSessionState.session_write_mutex`).
+    waiting_prompts: prompt_line.Line = .{},
+    /// The connections dropped from the audience whose late steers and queued
+    /// prompts the line may still hold. The next `lockLine` takes them out.
+    left_waiting: LeftWaiting = .{},
 
     /// The session that holds this turn half.
     pub fn session(self: *SessionTurn) *ActiveSessionState {
@@ -505,11 +513,11 @@ pub const ActiveSessionState = struct {
     /// only later ones:
     ///
     ///   1. `settings_mutex`
-    ///   2. the line, `waiting_prompts` (`lockLine`)
+    ///   2. the line, `turn.waiting_prompts` (`lockLine`)
     ///   3. the host's `subagent_authority_mutex`
     ///   4. `session_write_mutex`
     ///   5. `audience_mutex` (`lockAudience`)
-    ///   6. the steering runtime's lock (`steering`), and `left_waiting`'s
+    ///   6. the steering runtime's lock (`turn.steering`), and `turn.left_waiting`'s
     ///
     /// Below all of them: the host's `catalog_mutex`, a member's writer and outbound locks, and the
     /// session log's own locks (`session_adapter.Session`); none of them takes a lock above. So a
@@ -589,14 +597,6 @@ pub const ActiveSessionState = struct {
     tool_identities: tool_call_identities.Record = .{},
     tool_identities_mutex: std.Io.Mutex = .init,
     turn: SessionTurn = .{},
-    steering: libfx_steering.Runtime = .{},
-    /// The steers for the next turn and the queued prompts, which wait for
-    /// the running turn to end. Taken with `lockLine`, before every other lock
-    /// of the session but `settings_mutex` (see `session_write_mutex`).
-    waiting_prompts: prompt_line.Line = .{},
-    /// The connections dropped from the audience whose late steers and queued
-    /// prompts the line may still hold. The next `lockLine` takes them out.
-    left_waiting: LeftWaiting = .{},
     /// Uses of this session that `SharedSessions.retain` took. A close waits for
     /// them to end. Guarded by the shared table's `mutex`.
     uses: usize = 0,
@@ -1725,22 +1725,22 @@ pub const LeftWaiting = struct {
 /// Takes `session`'s line lock (see `session_write_mutex` for the order). The hold first takes out
 /// of the line the late steers and queued prompts of the connections dropped from the audience
 /// since the last hold, so no hold sees them. The caller holds none of the session's locks but
-/// `settings_mutex`; it unlocks with `session.waiting_prompts.unlock()`.
+/// `settings_mutex`; it unlocks with `session.turn.waiting_prompts.unlock()`.
 pub fn lockLine(session: *ActiveSessionState) void {
-    session.waiting_prompts.lock();
+    session.turn.waiting_prompts.lock();
     if (comptime follow_supported) settleLeftWaitingLocked(session);
 }
 
 /// Withdraws, as `finishFollowerWithdrawal` does for a follower that `left`, the input the line holds
 /// for each connection in `left_waiting`. The caller holds the line lock.
 fn settleLeftWaitingLocked(session: *ActiveSessionState) void {
-    if (!session.left_waiting.pending.load(.acquire)) return;
+    if (!session.turn.left_waiting.pending.load(.acquire)) return;
     var batch: [8]LeftWaiting.Left = undefined;
     while (true) {
-        const count = session.left_waiting.take(&batch);
+        const count = session.turn.left_waiting.take(&batch);
         if (count == 0) return;
         for (batch[0..count]) |left| {
-            var taken = session.waiting_prompts.takeFromLocked(left.alloc, left.connection_id) catch |err| {
+            var taken = session.turn.waiting_prompts.takeFromLocked(left.alloc, left.connection_id) catch |err| {
                 debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
                 continue;
             };
@@ -2205,7 +2205,7 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     session.* = value;
     session.host = state.host;
     try reserveMemberLocked(session, state.host.alloc);
-    errdefer session.left_waiting.deinit(state.host.alloc);
+    errdefer session.turn.left_waiting.deinit(state.host.alloc);
     const opener = try takePendingMember(state);
     errdefer opener.drop();
     session.client_writer = frame_writer.Writer.initCallback(session, forwardToMain);
@@ -2496,7 +2496,7 @@ pub fn newMember(alloc: Allocator, state: *ServerState) !*Member {
 pub fn reserveMemberLocked(session: *ActiveSessionState, alloc: Allocator) Allocator.Error!void {
     try session.members.ensureUnusedCapacity(alloc, 1);
     // Each listed member may be dropped once, so the drop has its place in `left_waiting`.
-    try session.left_waiting.reserve(alloc, session.members.items.len);
+    try session.turn.left_waiting.reserve(alloc, session.members.items.len);
 }
 
 /// Lists `member` as the newest member of `session`, and takes over the list's reference to it.
@@ -2549,7 +2549,7 @@ pub fn attachOpenerForTest(session: *ActiveSessionState, state: *ServerState) !v
     session.last_main = null;
     session.holders = 0;
     session.closed = false;
-    session.left_waiting = .{};
+    session.turn.left_waiting = .{};
     try reserveMemberLocked(session, state.host.alloc);
     try state.memberships.ensureUnusedCapacity(state.alloc, 1);
     const opener = try newMember(state.host.alloc, state);
@@ -2684,7 +2684,7 @@ fn leaveWithInput(
 ) bool {
     lockLine(session);
     var line_held = true;
-    defer if (line_held) session.waiting_prompts.unlock();
+    defer if (line_held) session.turn.waiting_prompts.unlock();
     var audience = lockAudience(session);
     defer audience.unlock();
     const listed = findMemberLocked(session, member.connection_id);
@@ -2702,7 +2702,7 @@ fn leaveWithInput(
     const remains = removeMemberLocked(session, member.connection_id);
     if (close_when_last and !remains) session.close_decided = true;
     // The line goes first: the audience's unlock may write the list of clients.
-    session.waiting_prompts.unlock();
+    session.turn.waiting_prompts.unlock();
     line_held = false;
     return remains;
 }
@@ -2712,11 +2712,11 @@ fn leaveWithInput(
 /// anything, so a failure leaves that part of the input where it was, and it is traced. The caller holds
 /// the line lock.
 fn takeLeaverInputLocked(member: *Member, session: *ActiveSessionState, taken: *prompt_line.Drained) void {
-    taken.* = session.waiting_prompts.takeFromLocked(member.alloc, member.connection_id) catch |err| {
+    taken.* = session.turn.waiting_prompts.takeFromLocked(member.alloc, member.connection_id) catch |err| {
         debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
         return;
     };
-    session.steering.takeRequestsFrom(member.alloc, member.connection_id, &taken.late) catch |err| {
+    session.turn.steering.takeRequestsFrom(member.alloc, member.connection_id, &taken.late) catch |err| {
         debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
     };
 }
@@ -2956,8 +2956,8 @@ pub fn findMemberLocked(session: *ActiveSessionState, connection_id: ConnectionI
 pub fn freeMembers(session: *ActiveSessionState, alloc: Allocator) void {
     for (session.members.items) |member| member.drop();
     session.members.deinit(alloc);
-    session.left_waiting.deinit(alloc);
-    session.left_waiting = .{};
+    session.turn.left_waiting.deinit(alloc);
+    session.turn.left_waiting = .{};
     if (session.last_main) |last| last.drop();
     session.last_main = null;
 }
@@ -2994,12 +2994,12 @@ fn dropFollowerInputLocked(member: *Member, session: *ActiveSessionState) void {
         libfx_steering.freeSteers(member.alloc, steers.items);
         steers.deinit(member.alloc);
     }
-    session.steering.takeRequestsFrom(member.alloc, member.connection_id, &steers) catch |err| {
+    session.turn.steering.takeRequestsFrom(member.alloc, member.connection_id, &steers) catch |err| {
         debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
     };
     withdrawLeavingInputs(session, steers.items, &.{});
     for (steers.items) |steer| traceWaitingInputDropped(session, steer.request_id, .left);
-    if (!session.left_waiting.add(.{ .connection_id = member.connection_id, .alloc = member.alloc })) {
+    if (!session.turn.left_waiting.add(.{ .connection_id = member.connection_id, .alloc = member.alloc })) {
         debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=no_room", .{session.session_id});
     }
 }
@@ -3121,19 +3121,19 @@ fn destroySession(state: *ServerState, active: *ActiveSessionState) void {
     state.alloc.free(active.model);
     if (active.client_system_prompt.len > 0) state.alloc.free(active.client_system_prompt);
     active.tool_identities.deinit(state.alloc);
-    active.steering.deinit(state.alloc);
+    active.turn.steering.deinit(state.alloc);
     {
         // Closing answers what waits first, so anything left here is lost.
-        active.waiting_prompts.lock();
-        const late = active.waiting_prompts.late.items.len;
-        const queued = active.waiting_prompts.queue.items.len;
-        active.waiting_prompts.unlock();
+        active.turn.waiting_prompts.lock();
+        const late = active.turn.waiting_prompts.late.items.len;
+        const queued = active.turn.waiting_prompts.queue.items.len;
+        active.turn.waiting_prompts.unlock();
         if (late + queued > 0) {
             debug_trace.logf("acp", "dropped waiting prompts steers={d} queued={d} reason=session_release", .{ late, queued });
         }
     }
-    active.waiting_prompts.deinit(state.alloc);
-    active.left_waiting.deinit(state.host.alloc);
+    active.turn.waiting_prompts.deinit(state.alloc);
+    active.turn.left_waiting.deinit(state.host.alloc);
     if (active.journal) |*journal| journal.deinit(state.alloc);
     active.staged_images.deinit(state.alloc);
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
@@ -4762,7 +4762,7 @@ fn withdrawSessionRequest(
         // AcpSessionReaders WithdrawLocked: the slot and the turn it holds are read
         // under the line lock, so a reap cannot free the turn while this reads it.
         lockLine(session);
-        defer session.waiting_prompts.unlock();
+        defer session.turn.waiting_prompts.unlock();
         const active = session.prompt orelse break :outcome .none;
         if (active.group_ids.len == 0) {
             if (active.msg.id) |active_id| {
@@ -4799,7 +4799,7 @@ fn withdrawQueuedSteer(state: *ServerState, session: *ActiveSessionState, from: 
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     if (comptime has_v2_session_store) {
-        const queued = session.steering.findQueuedRequest(from, requested) orelse return false;
+        const queued = session.turn.steering.findQueuedRequest(from, requested) orelse return false;
         if (queued.v2_input_id) |input_id| {
             if (session.v2) |v2| {
                 v2.recordInputWithdrawn(input_id) catch |err| {
@@ -4809,7 +4809,7 @@ fn withdrawQueuedSteer(state: *ServerState, session: *ActiveSessionState, from: 
             }
         }
     }
-    return session.steering.withdrawRequest(state.alloc, from, requested);
+    return session.turn.steering.withdrawRequest(state.alloc, from, requested);
 }
 
 /// Withdraws the late steer or queued prompt that `from` sent as `requested` from the line, and
@@ -4818,7 +4818,7 @@ fn withdrawQueuedSteer(state: *ServerState, session: *ActiveSessionState, from: 
 /// turn while the record is written, so no other lock is taken.
 fn withdrawWaitingLocked(state: *ServerState, session: *ActiveSessionState, from: ConnectionId, requested: jsonrpc.RequestId) bool {
     if (comptime has_v2_session_store) {
-        if (session.waiting_prompts.waitingInputIdLocked(from, requested)) |input_id| {
+        if (session.turn.waiting_prompts.waitingInputIdLocked(from, requested)) |input_id| {
             if (session.v2) |v2| {
                 v2.recordInputWithdrawn(input_id) catch |err| {
                     debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
@@ -4827,7 +4827,7 @@ fn withdrawWaitingLocked(state: *ServerState, session: *ActiveSessionState, from
             }
         }
     }
-    return session.waiting_prompts.withdrawLocked(state.alloc, from, requested);
+    return session.turn.waiting_prompts.withdrawLocked(state.alloc, from, requested);
 }
 
 fn libfxSessionId(alloc: Allocator, msg: *const jsonrpc.Message) !std.json.Parsed(std.json.Value) {
@@ -4860,13 +4860,13 @@ fn queueLibfxSteering(
     text: []const u8,
     input_id: ?[]const u8,
 ) !void {
-    const id = input_id orelse return active.steering.enqueue(state.alloc, text);
+    const id = input_id orelse return active.turn.steering.enqueue(state.alloc, text);
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    try active.steering.enqueueInput(state.alloc, text, id);
+    try active.turn.steering.enqueueInput(state.alloc, text, id);
     const journal = if (active.journal) |*value| value else return;
     journal.append(alloc, active.session_id, .{ .input_accepted = .{ .id = id, .text = text } }) catch |err| {
-        _ = active.steering.withdraw(state.alloc, id);
+        _ = active.turn.steering.withdraw(state.alloc, id);
         return err;
     };
 }
@@ -4898,9 +4898,9 @@ fn handleKernelWithdraw(
         active.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer active.session_write_mutex.unlock(io_mod.getIo());
         // The journal records the withdraw before the steer leaves memory, so a failed append keeps it queued.
-        if (!active.steering.hasInput(id.string)) break :withdrawn false;
+        if (!active.turn.steering.hasInput(id.string)) break :withdrawn false;
         if (active.journal) |*journal| try journal.append(alloc, active.session_id, .{ .input_withdrawn = id.string });
-        break :withdrawn active.steering.withdraw(state.alloc, id.string);
+        break :withdrawn active.turn.steering.withdraw(state.alloc, id.string);
     };
     try state.writer.writeResponse(alloc, msg.id, if (withdrawn) "{\"result\":\"withdrawn\"}" else "{\"result\":\"already_placed\"}");
 }
@@ -4919,7 +4919,7 @@ fn handleKernelHandoff(
     defer parsed.deinit();
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, unknownLibfxSession(parsed.value));
-    if (active.steering.requestHandoff(&active.turn.cancel_flag)) {
+    if (active.turn.steering.requestHandoff(&active.turn.cancel_flag)) {
         debug_trace.logf("acp", "libfx handoff interrupts the streaming reply", .{});
     }
     try state.writer.writeResponse(alloc, msg.id, "null");
@@ -4965,7 +4965,7 @@ pub fn takeSteering(
     // Under the session's write lock, as a withdraw is, so a steer is taken or withdrawn, never both.
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    return session.steering.takeAll(main_record.alloc, result_alloc, close_if_empty);
+    return session.turn.steering.takeAll(main_record.alloc, result_alloc, close_if_empty);
 }
 
 fn writePromptInProgress(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId) !void {
@@ -5086,7 +5086,7 @@ fn answerSessionRefused(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Requ
 /// then the decision is made again.
 fn decideSessionPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message, session: *ActiveSessionState) !PromptDecision {
     while (true) {
-        const line = &session.waiting_prompts;
+        const line = &session.turn.waiting_prompts;
         prompt_test_controls.noteDecisionCheck();
         lockLine(session);
         const decided = decideLocked(state, alloc, msg, session) catch |err| {
@@ -5103,7 +5103,7 @@ fn decideSessionPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrp
 /// The decision of `decideSessionPrompt`, made with the line lock held. Null when
 /// the slot holds a finished turn: the caller reaps it and decides again.
 fn decideLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message, session: *ActiveSessionState) !?PromptDecision {
-    const line = &session.waiting_prompts;
+    const line = &session.turn.waiting_prompts;
     // A claim, a delivery and a reap wait while a taken turn is being joined. A
     // closing session stops waiting, and refuses.
     const was_joining = line.joining;
@@ -5184,8 +5184,8 @@ fn claimTurnLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Me
     session.turn.turn_cancel.store(false, .seq_cst);
     session.turn.cancel_flag.store(false, .seq_cst);
     clearYieldRequest(session);
-    session.steering.open(state.alloc);
-    session.waiting_prompts.worker_running = true;
+    session.turn.steering.open(state.alloc);
+    session.turn.waiting_prompts.worker_running = true;
     // WebAssembly has no thread: `startClaimedTurn` runs the turn inline, and the
     // slot stays empty there.
     if (comptime !host_target.is_wasm) session.prompt = active;
@@ -5210,11 +5210,11 @@ fn startClaimedTurn(session: *ActiveSessionState, active: *ActivePrompt) !void {
         const alloc = active.alloc;
         const collected: ?libfx_steering.Finished = collected: {
             lockLine(session);
-            defer session.waiting_prompts.unlock();
+            defer session.turn.waiting_prompts.unlock();
             session.prompt = null;
-            session.waiting_prompts.worker_running = false;
-            session.waiting_prompts.wakeWaitersLocked();
-            break :collected session.steering.finishTurn(alloc, alloc, "spawn_failed") catch |finish_err| {
+            session.turn.waiting_prompts.worker_running = false;
+            session.turn.waiting_prompts.wakeWaitersLocked();
+            break :collected session.turn.steering.finishTurn(alloc, alloc, "spawn_failed") catch |finish_err| {
                 // The steers stay in the runtime when collection fails, so this failure is traced.
                 debug_trace.logf("acp", "failed to collect the steers of a turn that did not start err={s}", .{@errorName(finish_err)});
                 break :collected null;
@@ -5266,7 +5266,7 @@ fn answerDelivery(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Mes
 fn deliverSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?jsonrpc.RequestId, text: []const u8) !DeliveryOutcome {
     const own_member = ownMember(state, session);
     // AcpSessionReaders Deliver: the steer touches the session, not a turn it holds.
-    session.steering.validateEnqueue(text.len) catch |err| switch (err) {
+    session.turn.steering.validateEnqueue(text.len) catch |err| switch (err) {
         error.SteeringNotActive => return deliverLateSteerLocked(state, session, id, text),
         else => return steeringEnqueueFailure(err),
     };
@@ -5276,7 +5276,7 @@ fn deliverSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?js
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
         const accepted_id = recordSteerAcceptedLocked(session, text);
-        session.steering.enqueueRequestWithV2Id(state.alloc, text, id, own_member.connection_id, keepsTurns(own_member), accepted_id) catch |err| {
+        session.turn.steering.enqueueRequestWithV2Id(state.alloc, text, id, own_member.connection_id, keepsTurns(own_member), accepted_id) catch |err| {
             if (accepted_id) |input_id| recordInputWithdrawnLocked(session, input_id);
             break :enqueued err;
         };
@@ -5289,7 +5289,7 @@ fn deliverSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?js
     // A steer cuts a streaming reply short, as in the fx CLI.
     return .{ .steered = .{
         .bytes = text.len,
-        .interrupts_reply = session.steering.claimInterrupt(&session.turn.cancel_flag),
+        .interrupts_reply = session.turn.steering.claimInterrupt(&session.turn.cancel_flag),
     } };
 }
 
@@ -5299,7 +5299,7 @@ fn deliverSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?js
 fn deliverLateSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?jsonrpc.RequestId, text: []const u8) !DeliveryOutcome {
     const own_member = ownMember(state, session);
     const accepted_id = recordWaitingAcceptedLocked(session, "late_steer", text);
-    session.waiting_prompts.addLateLocked(state.alloc, text, id.?, own_member.connection_id, keepsTurns(own_member), accepted_id) catch |late_err| {
+    session.turn.waiting_prompts.addLateLocked(state.alloc, text, id.?, own_member.connection_id, keepsTurns(own_member), accepted_id) catch |late_err| {
         if (accepted_id) |input_id| recordInputWithdrawnLocked(session, input_id);
         switch (late_err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -5381,7 +5381,7 @@ fn deliverQueueLocked(state: *ServerState, session: *ActiveSessionState, queued:
     // AcpSessionReaders Deliver: the queued prompt touches the session, not a turn it holds.
     const own_member = ownMember(state, session);
     const accepted_id = recordWaitingAcceptedLocked(session, "queued_prompt", text);
-    session.waiting_prompts.addQueuedLocked(state.alloc, queued.*.?, own_member.connection_id, keepsTurns(own_member), accepted_id) catch |err| {
+    session.turn.waiting_prompts.addQueuedLocked(state.alloc, queued.*.?, own_member.connection_id, keepsTurns(own_member), accepted_id) catch |err| {
         if (accepted_id) |input_id| recordInputWithdrawnLocked(session, input_id);
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -5999,7 +5999,7 @@ fn handleKernelSteer(
     };
     // While the model streams a reply, the steer cuts it short, as in the fx
     // CLI. The turn shows the steer when a boundary places it.
-    if (active.steering.claimInterrupt(&active.turn.cancel_flag)) {
+    if (active.turn.steering.claimInterrupt(&active.turn.cancel_flag)) {
         debug_trace.logf("acp", "libfx steer interrupts the streaming reply bytes={d}", .{text.string.len});
     }
     try state.writer.writeResponse(alloc, msg.id, "null");
@@ -6022,7 +6022,7 @@ fn parsedSessionTarget(state: *ServerState, root: std.json.Value) ?*ActiveSessio
 /// more than once checks again under the lock.
 pub fn sessionPromptRunning(session: *ActiveSessionState) bool {
     lockLine(session);
-    defer session.waiting_prompts.unlock();
+    defer session.turn.waiting_prompts.unlock();
     return session.prompt != null;
 }
 
@@ -6047,15 +6047,15 @@ pub fn claimTurnForTest(state: *ServerState, alloc: Allocator, session: *ActiveS
 /// Test only: gives back the claim that `claimTurnForTest` made.
 pub fn releaseTurnForTest(session: *ActiveSessionState) void {
     if (comptime !builtin.is_test) return;
-    session.waiting_prompts.lock();
+    session.turn.waiting_prompts.lock();
     const turn = session.prompt orelse {
-        session.waiting_prompts.unlock();
+        session.turn.waiting_prompts.unlock();
         return;
     };
     session.prompt = null;
-    session.waiting_prompts.worker_running = false;
-    session.waiting_prompts.wakeWaitersLocked();
-    session.waiting_prompts.unlock();
+    session.turn.waiting_prompts.worker_running = false;
+    session.turn.waiting_prompts.wakeWaitersLocked();
+    session.turn.waiting_prompts.unlock();
     freeActivePrompt(turn);
 }
 
@@ -6245,7 +6245,7 @@ const TurnEndHold = struct {
 /// here, so its steer never runs as the next turn. The caller holds the line lock. A steer the line takes
 /// back is owned by the line, which clears `finished.untaken`.
 fn handBackAndTakeNextLocked(alloc: Allocator, session: *ActiveSessionState, finished: *?libfx_steering.Finished) TurnEndHold {
-    const line = &session.waiting_prompts;
+    const line = &session.turn.waiting_prompts;
     var cancelled_steers: []const libfx_steering.Steer = &.{};
     if (finished.*) |*value| handBack: {
         if (line.closing) {
@@ -6310,7 +6310,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             // turn's save delivers them (`tests/tla/session/AcceptedInput.tla` HandBack).
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
-            break :finished session.steering.finishTurn(host.alloc, host.alloc, "turn_finished") catch |err| {
+            break :finished session.turn.steering.finishTurn(host.alloc, host.alloc, "turn_finished") catch |err| {
                 debug_trace.logf("acp", "failed to collect steering prompts at turn end err={s}", .{@errorName(err)});
                 break :finished null;
             };
@@ -6328,7 +6328,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         var cancelled_steers: []const libfx_steering.Steer = &.{};
         var dropped_waiting: ?DroppedWaiting = null;
         const next = next: {
-            const line = &session.waiting_prompts;
+            const line = &session.turn.waiting_prompts;
             // Not `lockLine`: that settles the dropped followers before the turn's untaken steers are
             // handed back. `handBackAndTakeNextLocked` does the hand-back first.
             line.lock();
@@ -6341,7 +6341,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                     session.turn.turn_cancel.store(false, .seq_cst);
                     session.turn.cancel_flag.store(false, .seq_cst);
                     clearYieldRequest(session);
-                    session.steering.open(host.alloc);
+                    session.turn.steering.open(host.alloc);
                     const live = liveSessionMode(host, session);
                     mode = live.id;
                     permission_mode = live.permission_mode;
@@ -6570,29 +6570,29 @@ fn publishStartingSteers(session: *ActiveSessionState, alloc: Allocator, steers:
 /// At a cancel boundary of a libfx turn: whether steering, not the user,
 /// cancelled it, and why. A steer's cancel is spent so the turn goes on.
 pub fn takeSteeringInterrupt(active: *ActiveSessionState) ?libfx_steering.Runtime.Interrupt {
-    return active.steering.takeInterrupt(&active.turn.cancel_flag);
+    return active.turn.steering.takeInterrupt(&active.turn.cancel_flag);
 }
 
 /// Spends a steer's interrupt the running libfx turn no longer needs, so its
 /// cancel flag reports only a user cancel.
 pub fn releaseSteeringInterrupt(active: *ActiveSessionState) void {
-    active.steering.releaseInterrupt(&active.turn.cancel_flag);
+    active.turn.steering.releaseInterrupt(&active.turn.cancel_flag);
 }
 
 /// Records that the running libfx turn's step works on an announced tool call.
 pub fn noteSteeringToolsPhase(active: *ActiveSessionState) void {
-    active.steering.noteToolsPhase();
+    active.turn.steering.noteToolsPhase();
 }
 
 /// Whether the running libfx turn ends at this boundary for a handoff.
 pub fn steeringHandoffPending(active: *ActiveSessionState) bool {
-    return active.steering.handoffPending();
+    return active.turn.steering.handoffPending();
 }
 
 /// Records what the running libfx turn's current step does, which decides
 /// whether a queued steer interrupts it.
 pub fn noteSteeringPhase(active: *ActiveSessionState, step: u64, phase: libfx_steering.Phase) void {
-    if (active.steering.notePhase(step, phase, &active.turn.cancel_flag)) {
+    if (active.turn.steering.notePhase(step, phase, &active.turn.cancel_flag)) {
         debug_trace.logf("acp", "queued libfx steer interrupts the streaming reply step={d}", .{step});
     }
 }
@@ -6600,18 +6600,18 @@ pub fn noteSteeringPhase(active: *ActiveSessionState, step: u64, phase: libfx_st
 /// Whether the `queued` steers a web host holds should interrupt the running
 /// libfx turn's streaming reply now; if so the turn's cancel flag is set.
 pub fn claimHostSteeringInterrupt(active: *ActiveSessionState, queued: usize) bool {
-    return active.steering.claimHostInterrupt(queued, &active.turn.cancel_flag);
+    return active.turn.steering.claimHostInterrupt(queued, &active.turn.cancel_flag);
 }
 
 /// A handoff a web host holds for the running libfx turn: the turn ends at its
 /// next safe point, as with `_sh.fx/session/end_turn_for_steer`.
 pub fn noteHostSteeringHandoff(active: *ActiveSessionState) void {
-    _ = active.steering.requestHandoff(&active.turn.cancel_flag);
+    _ = active.turn.steering.requestHandoff(&active.turn.cancel_flag);
 }
 
 /// A boundary of a libfx turn whose web host keeps the steering queue.
 pub fn noteSteeringBoundary(active: *ActiveSessionState) void {
-    active.steering.noteBoundary();
+    active.turn.steering.noteBoundary();
 }
 
 /// Records a libfx turn's tool call `call_id` starting or ending.
@@ -6619,11 +6619,11 @@ pub fn noteSteeringTool(active: *ActiveSessionState, call_id: []const u8, starte
     if (started) {
         const main_record = holdMain(active);
         defer main_record.drop();
-        active.steering.noteToolStarted(main_record.alloc, call_id);
+        active.turn.steering.noteToolStarted(main_record.alloc, call_id);
     } else {
         const second_main_record = holdMain(active);
         defer second_main_record.drop();
-        active.steering.noteToolEnded(second_main_record.alloc, call_id);
+        active.turn.steering.noteToolEnded(second_main_record.alloc, call_id);
     }
 }
 
@@ -6666,7 +6666,7 @@ fn answerClosingTurn(state: *ServerState, session: *ActiveSessionState) void {
     // stay valid.
     lockLine(session);
     var line_held = true;
-    defer if (line_held) session.waiting_prompts.unlock();
+    defer if (line_held) session.turn.waiting_prompts.unlock();
     var audience = lockAudience(session);
     defer audience.unlock();
     if (session.members.items.len <= 1) return;
@@ -6678,7 +6678,7 @@ fn answerClosingTurn(state: *ServerState, session: *ActiveSessionState) void {
     var started: std.ArrayList(jsonrpc.RequestId) = .empty;
     defer started.deinit(state.alloc);
     const owed: ?jsonrpc.RequestId = blk: {
-        session.steering.takeAbsorbedFrom(state.alloc, state.connection_id, &taken) catch |err|
+        session.turn.steering.takeAbsorbedFrom(state.alloc, state.connection_id, &taken) catch |err|
             debug_trace.logf("acp", "failed to take the closing client's taken steers err={s}", .{@errorName(err)});
         const active = session.prompt orelse break :blk null;
         if (active.group_ids.len != 0) {
@@ -6691,7 +6691,7 @@ fn answerClosingTurn(state: *ServerState, session: *ActiveSessionState) void {
         active.answered = true;
         break :blk request_id;
     };
-    session.waiting_prompts.unlock();
+    session.turn.waiting_prompts.unlock();
     line_held = false;
     if (owed == null and taken.items.len == 0 and started.items.len == 0) return;
     var body: std.Io.Writer.Allocating = .init(state.alloc);
@@ -6842,7 +6842,7 @@ fn steerResponse(active: *ActivePrompt, stop_reason: acp_types.StopReason, deliv
 /// turn runs. The wait releases the line lock while it sleeps.
 fn reapSessionPrompt(session: *ActiveSessionState, wait: bool) void {
     if (comptime host_target.is_wasm) return;
-    const line = &session.waiting_prompts;
+    const line = &session.turn.waiting_prompts;
     var reached = false;
     const active = taken: {
         lockLine(session);
@@ -8406,8 +8406,8 @@ fn handleCancel(session: *ActiveSessionState, notify_client: bool) void {
     // set before the lock, a claim could run in between and the cancel would
     // stop the next turn.
     session.turn.turn_cancel.store(true, .seq_cst);
-    session.steering.cancelForUser(&session.turn.cancel_flag);
-    session.waiting_prompts.unlock();
+    session.turn.steering.cancelForUser(&session.turn.cancel_flag);
+    session.turn.waiting_prompts.unlock();
     // A prompt waiting for its subagents' reports stops waiting.
     session.worker.nudgeWaiter();
     // So does a prompt waiting for the Token Pass answer.
@@ -8461,15 +8461,15 @@ pub fn closingSessionRefused(session_id: []const u8) jsonrpc.RpcError {
 /// Whether the session's close has begun (`beginClose`). Takes the line lock.
 fn closeBegun(session: *ActiveSessionState) bool {
     lockLine(session);
-    defer session.waiting_prompts.unlock();
-    return session.waiting_prompts.closing;
+    defer session.turn.waiting_prompts.unlock();
+    return session.turn.waiting_prompts.closing;
 }
 
 fn beginClose(session: *ActiveSessionState) void {
     lockLine(session);
-    defer session.waiting_prompts.unlock();
-    session.waiting_prompts.closing = true;
-    session.waiting_prompts.wakeWaitersLocked();
+    defer session.turn.waiting_prompts.unlock();
+    session.turn.waiting_prompts.closing = true;
+    session.turn.waiting_prompts.wakeWaitersLocked();
 }
 
 /// Stops the running turn and waits for it, answering every steer and queued
@@ -8479,8 +8479,8 @@ pub fn cancelAndReapPrompt(state: *ServerState, session: *ActiveSessionState) vo
     {
         var drained = drained: {
             lockLine(session);
-            defer session.waiting_prompts.unlock();
-            break :drained session.waiting_prompts.drainLocked();
+            defer session.turn.waiting_prompts.unlock();
+            break :drained session.turn.waiting_prompts.drainLocked();
         };
         defer drained.deinit(state.alloc);
         withdrawLeavingInputs(session, drained.late.items, drained.queue.items);
@@ -10046,11 +10046,11 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
     defer session.outbound.pending.deinit(alloc);
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
-    session.steering.open(alloc);
-    defer session.steering.deinit(alloc);
-    _ = session.steering.notePhase(1, .reply, &session.turn.cancel_flag);
-    try session.steering.enqueue(alloc, "use tabs");
-    try std.testing.expect(session.steering.claimInterrupt(&session.turn.cancel_flag));
+    session.turn.steering.open(alloc);
+    defer session.turn.steering.deinit(alloc);
+    _ = session.turn.steering.notePhase(1, .reply, &session.turn.cancel_flag);
+    try session.turn.steering.enqueue(alloc, "use tabs");
+    try std.testing.expect(session.turn.steering.claimInterrupt(&session.turn.cancel_flag));
     try std.testing.expect(session.turn.cancel_flag.load(.seq_cst));
     // The turn's workspace captures keep running (D98).
     try std.testing.expect(!session.turn.turn_cancel.load(.seq_cst));
@@ -11747,7 +11747,7 @@ const LastLeaveWorker = struct {
             if (self.release.load(.acquire)) break;
             io_mod.sleep(std.time.ns_per_ms);
         }
-        const line = &self.session.waiting_prompts;
+        const line = &self.session.turn.waiting_prompts;
         line.lock();
         defer line.unlock();
         if (!line.closing) if (line.takeNextLocked()) |next| {
@@ -11807,8 +11807,8 @@ test "a last member that leaves as a follower after a stale read still runs its 
     var worker = LastLeaveWorker{ .session = session, .wait_for_cancel = true };
     session.prompt.?.thread = try std.Thread.spawn(.{}, LastLeaveWorker.run, .{&worker});
     {
-        session.waiting_prompts.lock();
-        defer session.waiting_prompts.unlock();
+        session.turn.waiting_prompts.lock();
+        defer session.turn.waiting_prompts.unlock();
         var queued: ?jsonrpc.Message = .{
             .method = try follower.alloc.dupe(u8, "session/prompt"),
             .id = .{ .integer = 7 },
@@ -12854,11 +12854,11 @@ fn joinIfStarted(thread: *?std.Thread) void {
 
 /// Gives back a turn that a test's claim took. The test starts no thread for it.
 fn giveBackClaim(session: *ActiveSessionState, turn: *ActivePrompt) void {
-    session.waiting_prompts.lock();
+    session.turn.waiting_prompts.lock();
     if (session.prompt == turn) session.prompt = null;
-    session.waiting_prompts.worker_running = false;
-    session.waiting_prompts.wakeWaitersLocked();
-    session.waiting_prompts.unlock();
+    session.turn.waiting_prompts.worker_running = false;
+    session.turn.waiting_prompts.wakeWaitersLocked();
+    session.turn.waiting_prompts.unlock();
     freeActivePrompt(turn);
 }
 
@@ -12902,7 +12902,7 @@ test "a prompt that arrives after the close has begun is refused, and starts no 
     }
 
     try std.testing.expect(session.prompt == null);
-    try std.testing.expect(!session.waiting_prompts.worker_running);
+    try std.testing.expect(!session.turn.waiting_prompts.worker_running);
     try std.testing.expect(std.mem.find(u8, owner_wire.bytes.items, "\"code\":-32002") != null);
 }
 
@@ -12931,7 +12931,7 @@ test "a claim waits while a finished turn is being joined, and claims the slot o
     };
     defer follower.deinit();
     const session = try openAnswerSession(alloc, &state, &follower);
-    const line = &session.waiting_prompts;
+    const line = &session.turn.waiting_prompts;
 
     var tail_gate = prompt_test_controls.Gate{};
     var reap_gate = prompt_test_controls.Gate{};
@@ -13057,7 +13057,7 @@ test "a reap that finds a join under way waits for it, and joins nothing once th
     };
     defer follower.deinit();
     const session = try openAnswerSession(alloc, &state, &follower);
-    const line = &session.waiting_prompts;
+    const line = &session.turn.waiting_prompts;
 
     var reap_gate = prompt_test_controls.Gate{};
     var ready = prompt_test_controls.Gate{};
@@ -13383,7 +13383,7 @@ test "a follower's queued prompt and steer, sent while the owner's turn runs, ar
     // Neither prompt reaches the owner, and the queued prompt waits under the follower's connection.
     try std.testing.expectEqual(owner_before, owner_wire.bytes.items.len);
     {
-        const line = &session.waiting_prompts;
+        const line = &session.turn.waiting_prompts;
         line.lock();
         defer line.unlock();
         try std.testing.expectEqual(@as(usize, 1), line.queue.items.len);
@@ -13464,7 +13464,7 @@ test "a follower's $/cancel_request withdraws its own queued prompt, and not the
 
     // Only the owner's queued prompt remains, and the follower alone got the cancel answer.
     {
-        const line = &session.waiting_prompts;
+        const line = &session.turn.waiting_prompts;
         line.lock();
         defer line.unlock();
         try std.testing.expectEqual(@as(usize, 1), line.queue.items.len);
@@ -13911,7 +13911,7 @@ test "a cancel that waits for a claim stops that turn, and both flags agree" {
     // A claim works under the line lock, so this test takes the lock too, and the
     // cancel starts on another thread and waits for it.
     const owner_msg = sessionPromptTestMessage(1);
-    pair.session.waiting_prompts.lock();
+    pair.session.turn.waiting_prompts.lock();
     var call = CancelCall{ .state = &pair.state, .session = pair.session };
     const thread = try std.Thread.spawn(.{}, CancelCall.run, .{&call});
 
@@ -13925,11 +13925,11 @@ test "a cancel that waits for a claim stops that turn, and both flags agree" {
     }
 
     const claimed = claimTurnLocked(&pair.state, alloc, &owner_msg, pair.session) catch |err| {
-        pair.session.waiting_prompts.unlock();
+        pair.session.turn.waiting_prompts.unlock();
         thread.join();
         return err;
     };
-    pair.session.waiting_prompts.unlock();
+    pair.session.turn.waiting_prompts.unlock();
     thread.join();
     defer giveBackClaim(pair.session, claimed);
 
@@ -13977,12 +13977,12 @@ test "a claim reads the session's mode under the lock that session/set_mode writ
     }
     const msg = sessionPromptTestMessage(1);
     for (0..200) |_| {
-        pair.session.waiting_prompts.lock();
+        pair.session.turn.waiting_prompts.lock();
         const claimed = claimTurnLocked(&pair.state, alloc, &msg, pair.session) catch |err| {
-            pair.session.waiting_prompts.unlock();
+            pair.session.turn.waiting_prompts.unlock();
             return err;
         };
-        pair.session.waiting_prompts.unlock();
+        pair.session.turn.waiting_prompts.unlock();
         defer giveBackClaim(pair.session, claimed);
         // The turn starts in one mode: its id and its permission mode come from the same change.
         const expected: types.PermissionMode = if (std.mem.eql(u8, claimed.mode, "ask")) .ask else .auto;
@@ -14067,9 +14067,9 @@ test "a follower's prompt queued behind the owner's turn reaches the owner's cli
 
     // The owner's turn ends, and the queued prompt is taken to run next, as the worker does.
     var taken = blk: {
-        pair.session.waiting_prompts.lock();
-        defer pair.session.waiting_prompts.unlock();
-        break :blk pair.session.waiting_prompts.takeNextLocked() orelse return error.TestUnexpectedResult;
+        pair.session.turn.waiting_prompts.lock();
+        defer pair.session.turn.waiting_prompts.unlock();
+        break :blk pair.session.turn.waiting_prompts.takeNextLocked() orelse return error.TestUnexpectedResult;
     };
     defer taken.deinit(alloc);
     var ended = running.msg;
@@ -14125,9 +14125,9 @@ test "a queued prompt's turn keeps by its own sender's keep, not by the keep of 
 
         // The owner's turn ends, and the follower's queued prompt is taken to run next, as the worker does.
         var taken = blk: {
-            pair.session.waiting_prompts.lock();
-            defer pair.session.waiting_prompts.unlock();
-            break :blk pair.session.waiting_prompts.takeNextLocked() orelse return error.TestUnexpectedResult;
+            pair.session.turn.waiting_prompts.lock();
+            defer pair.session.turn.waiting_prompts.unlock();
+            break :blk pair.session.turn.waiting_prompts.takeNextLocked() orelse return error.TestUnexpectedResult;
         };
         defer taken.deinit(alloc);
         var ended = running.msg;
@@ -14227,7 +14227,7 @@ test "a follower's session/close withdraws its waiting input, answers it cancell
 
     // The turn stops taking input, as `finishTurn` leaves the runtime. The follower's next
     // steer waits on the line as a late steer.
-    pair.session.steering.accepting = false;
+    pair.session.turn.steering.accepting = false;
     const late_msg = jsonrpc.Message{ .id = .{ .integer = 7 }, .method = "session/prompt", .params_raw = steer_session_prompt_params };
     switch (try decideSessionPrompt(&pair.follower, alloc, &late_msg, pair.session)) {
         .delivered => |outcome| switch (outcome) {
@@ -14261,13 +14261,13 @@ test "a follower's session/close withdraws its waiting input, answers it cancell
     try handleCloseSession(&pair.follower, alloc, &close_msg);
 
     // The owner's queued prompt stays, with its sender and request id. The owner hears nothing.
-    pair.session.waiting_prompts.lock();
-    defer pair.session.waiting_prompts.unlock();
-    try std.testing.expectEqual(@as(usize, 1), pair.session.waiting_prompts.queue.items.len);
-    try std.testing.expectEqual(pair.state.connection_id, pair.session.waiting_prompts.queue.items[0].from);
-    try std.testing.expectEqual(@as(i64, 4), pair.session.waiting_prompts.queue.items[0].msg.id.?.integer);
-    try std.testing.expectEqual(@as(usize, 0), pair.session.waiting_prompts.late.items.len);
-    try std.testing.expectEqual(@as(usize, 0), pair.session.steering.messages.items.len);
+    pair.session.turn.waiting_prompts.lock();
+    defer pair.session.turn.waiting_prompts.unlock();
+    try std.testing.expectEqual(@as(usize, 1), pair.session.turn.waiting_prompts.queue.items.len);
+    try std.testing.expectEqual(pair.state.connection_id, pair.session.turn.waiting_prompts.queue.items[0].from);
+    try std.testing.expectEqual(@as(i64, 4), pair.session.turn.waiting_prompts.queue.items[0].msg.id.?.integer);
+    try std.testing.expectEqual(@as(usize, 0), pair.session.turn.waiting_prompts.late.items.len);
+    try std.testing.expectEqual(@as(usize, 0), pair.session.turn.steering.messages.items.len);
     try std.testing.expect(std.mem.find(u8, pair.owner_wire.bytes.items, "Request cancelled") == null);
     try std.testing.expect(!followsSession(&pair.follower, "session_answers"));
 
@@ -14328,9 +14328,9 @@ test "a follower's disconnect withdraws its queued prompt with no write, and the
 
     // Nothing reaches the follower, and its queued prompt is gone.
     try std.testing.expectEqual(@as(usize, 0), pair.follower_wire.bytes.items.len);
-    pair.session.waiting_prompts.lock();
-    const queued_after = pair.session.waiting_prompts.queue.items.len;
-    pair.session.waiting_prompts.unlock();
+    pair.session.turn.waiting_prompts.lock();
+    const queued_after = pair.session.turn.waiting_prompts.queue.items.len;
+    pair.session.turn.waiting_prompts.unlock();
     try std.testing.expectEqual(@as(usize, 0), queued_after);
 
     const trace = try readTraceFile(alloc, trace_path);
@@ -14371,9 +14371,9 @@ test "a follower that closes while its own prompt's turn runs: it is answered ca
     try std.testing.expect(std.mem.find(u8, pair.follower_wire.bytes.items, "\"stopReason\":\"cancelled\"") != null);
 
     // The turn goes on: it still holds the slot, and its worker still runs.
-    pair.session.waiting_prompts.lock();
-    const still_running = pair.session.prompt == running and pair.session.waiting_prompts.worker_running;
-    pair.session.waiting_prompts.unlock();
+    pair.session.turn.waiting_prompts.lock();
+    const still_running = pair.session.prompt == running and pair.session.turn.waiting_prompts.worker_running;
+    pair.session.turn.waiting_prompts.unlock();
     try std.testing.expect(still_running);
 
     // The turn ends. The close already answered the prompt, so the turn's answer is dropped and
@@ -14429,11 +14429,11 @@ test "a steer that waits for a turn whose worker cannot start is answered to its
     try std.testing.expectError(error.SystemResources, startClaimedTurn(pair.session, claim));
 
     // The claim is given back, and the runtime holds no steer.
-    pair.session.waiting_prompts.lock();
-    const given_back = pair.session.prompt == null and !pair.session.waiting_prompts.worker_running;
-    pair.session.waiting_prompts.unlock();
+    pair.session.turn.waiting_prompts.lock();
+    const given_back = pair.session.prompt == null and !pair.session.turn.waiting_prompts.worker_running;
+    pair.session.turn.waiting_prompts.unlock();
     try std.testing.expect(given_back);
-    try std.testing.expectEqual(@as(usize, 0), pair.session.steering.messages.items.len);
+    try std.testing.expectEqual(@as(usize, 0), pair.session.turn.steering.messages.items.len);
 
     // The follower gets the spawn error for its steer, once. The owner's writer gets nothing
     // from this path, and the trace names the steer.
@@ -14504,8 +14504,8 @@ fn acceptedInputTestSession(alloc: Allocator, session_id: []const u8, v2: ?*sess
 
 /// Delivers `text` as a steer from `state` to the running turn of `session`, as `session/prompt` does.
 fn deliverSteerForTest(state: *ServerState, session: *ActiveSessionState, id: i64, text: []const u8) !DeliveryOutcome {
-    session.waiting_prompts.lock();
-    defer session.waiting_prompts.unlock();
+    session.turn.waiting_prompts.lock();
+    defer session.turn.waiting_prompts.unlock();
     return deliverSteerLocked(state, session, .{ .integer = id }, text);
 }
 
@@ -14541,7 +14541,7 @@ test "eb03: ACP steering records input_accepted unless session journal declares 
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, v2.id(), v2), null);
     try v2.beginTurn();
-    session.steering.open(alloc);
+    session.turn.steering.open(alloc);
 
     // Case 1: no libfx journal -> writes input_accepted.
     _ = try deliverSteerForTest(&state, session, 1, "no journal steer");
@@ -14559,8 +14559,8 @@ test "eb03: ACP steering records input_accepted unless session journal declares 
     try std.testing.expectEqualStrings("non-durable journal steer", pending.texts[1]);
 
     const from = ownMember(&state, session).connection_id;
-    try std.testing.expect(session.steering.findQueuedRequest(from, .{ .integer = 3 }) != null);
-    try std.testing.expectEqual(@as(?u64, null), session.steering.findQueuedRequest(from, .{ .integer = 3 }).?.v2_input_id);
+    try std.testing.expect(session.turn.steering.findQueuedRequest(from, .{ .integer = 3 }) != null);
+    try std.testing.expectEqual(@as(?u64, null), session.turn.steering.findQueuedRequest(from, .{ .integer = 3 }).?.v2_input_id);
 }
 
 test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory" {
@@ -14597,8 +14597,8 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
     var value = try acceptedInputTestSession(alloc, "s-withdraw", null);
     value.journal = .{ .writer = &state.writer };
     const session = try openSession(&state, value, null);
-    session.steering.open(alloc);
-    try session.steering.enqueueInput(alloc, "keep until written", "in_1");
+    session.turn.steering.open(alloc);
+    try session.turn.steering.enqueueInput(alloc, "keep until written", "in_1");
 
     var withdraw_msg = jsonrpc.Message{
         .id = .{ .integer = 7 },
@@ -14607,12 +14607,12 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
     };
     // Journal append fails: memory must remain unchanged.
     try std.testing.expectError(error.InputOutput, handleKernelWithdraw(&state, arena, &withdraw_msg));
-    try std.testing.expect(session.steering.hasInput("in_1"));
+    try std.testing.expect(session.turn.steering.hasInput("in_1"));
 
     // Journal append succeeds: input_withdrawn is written and memory is removed.
     capture.fail_writes = false;
     try handleKernelWithdraw(&state, arena, &withdraw_msg);
-    try std.testing.expect(!session.steering.hasInput("in_1"));
+    try std.testing.expect(!session.turn.steering.hasInput("in_1"));
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "input_withdrawn") != null);
     try std.testing.expect(std.mem.find(u8, capture.frames.items, "\"result\":\"withdrawn\"") != null);
 }
@@ -14650,20 +14650,20 @@ test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, an
     const from = ownMember(&state, session).connection_id;
     // A steer is queued only while a turn runs, and `$/cancel_request` looks for it while one does.
     var running = answerTestPrompt(&state, session, from);
-    session.waiting_prompts.lock();
+    session.turn.waiting_prompts.lock();
     session.prompt = &running;
-    session.waiting_prompts.unlock();
+    session.turn.waiting_prompts.unlock();
     defer {
-        session.waiting_prompts.lock();
+        session.turn.waiting_prompts.lock();
         session.prompt = null;
-        session.waiting_prompts.unlock();
+        session.turn.waiting_prompts.unlock();
     }
-    session.steering.open(alloc);
+    session.turn.steering.open(alloc);
     _ = try deliverSteerForTest(&state, session, 99, "cancel me");
-    try std.testing.expect(session.steering.findQueuedRequest(from, .{ .integer = 99 }).?.v2_input_id != null);
+    try std.testing.expect(session.turn.steering.findQueuedRequest(from, .{ .integer = 99 }).?.v2_input_id != null);
 
     handleRequestCancellation(&state, alloc, "{\"requestId\":99}");
-    try std.testing.expect(session.steering.findQueuedRequest(from, .{ .integer = 99 }) == null);
+    try std.testing.expect(session.turn.steering.findQueuedRequest(from, .{ .integer = 99 }) == null);
 
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
@@ -14706,7 +14706,7 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, v2.id(), v2), null);
     try v2.beginTurn();
-    session.steering.open(alloc);
+    session.turn.steering.open(alloc);
 
     // More steers than one chunk of `withdrawLeavingInputs` holds.
     const queued_count: usize = 40;
@@ -14721,7 +14721,7 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     const finished = finished: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        break :finished try session.steering.finishTurn(alloc, alloc, "turn_finished");
+        break :finished try session.turn.steering.finishTurn(alloc, alloc, "turn_finished");
     };
     defer finished.deinit(alloc);
     try std.testing.expectEqual(queued_count, finished.untaken.len);
@@ -14847,7 +14847,7 @@ test "a follower's leave withdraws its waiting steer while session_write_mutex i
     const session = try openSession(&state, try acceptedInputTestSession(alloc, log.v2.id(), log.v2), null);
     try joinMemberForTest(session, &follower);
     try log.v2.beginTurn();
-    session.steering.open(alloc);
+    session.turn.steering.open(alloc);
     _ = try deliverSteerForTest(&follower, session, 7, "follower steer");
     try std.testing.expectEqual(@as(usize, 1), try log.pendingCount(alloc));
 
@@ -14857,7 +14857,7 @@ test "a follower's leave withdraws its waiting steer while session_write_mutex i
         try std.testing.expect(leaveMember(&follower, session, .left));
     }
     try std.testing.expectEqual(@as(usize, 0), try log.pendingCount(alloc));
-    try std.testing.expect(session.steering.findQueuedRequest(follower.connection_id, .{ .integer = 7 }) == null);
+    try std.testing.expect(session.turn.steering.findQueuedRequest(follower.connection_id, .{ .integer = 7 }) == null);
 }
 
 // `$/cancel_request` for a late steer writes its withdrawal under the line lock alone. The
@@ -14881,14 +14881,14 @@ test "$/cancel_request withdraws a late steer's record without session_write_mut
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, log.v2.id(), log.v2), null);
     try log.v2.beginTurn();
-    session.steering.open(alloc);
+    session.turn.steering.open(alloc);
     _ = try deliverSteerForTest(&state, session, 9, "late steer");
 
     // The turn ends without taking it, and the line holds it, with its record, for the next turn.
     const finished = finished: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        break :finished try session.steering.finishTurn(alloc, alloc, "turn_finished");
+        break :finished try session.turn.steering.finishTurn(alloc, alloc, "turn_finished");
     };
     defer {
         libfx_steering.freeSenders(alloc, finished.absorbed);
@@ -14896,9 +14896,9 @@ test "$/cancel_request withdraws a late steer's record without session_write_mut
         alloc.free(finished.untaken);
     }
     {
-        session.waiting_prompts.lock();
-        defer session.waiting_prompts.unlock();
-        try session.waiting_prompts.handBackLocked(alloc, finished.untaken);
+        session.turn.waiting_prompts.lock();
+        defer session.turn.waiting_prompts.unlock();
+        try session.turn.waiting_prompts.handBackLocked(alloc, finished.untaken);
     }
     try std.testing.expectEqual(@as(usize, 1), try log.pendingCount(alloc));
 
@@ -14906,8 +14906,8 @@ test "$/cancel_request withdraws a late steer's record without session_write_mut
     {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        session.waiting_prompts.lock();
-        defer session.waiting_prompts.unlock();
+        session.turn.waiting_prompts.lock();
+        defer session.turn.waiting_prompts.unlock();
         try std.testing.expect(withdrawWaitingLocked(&state, session, from, .{ .integer = 9 }));
     }
     try std.testing.expectEqual(@as(usize, 0), try log.pendingCount(alloc));
@@ -14944,8 +14944,8 @@ test "a late steer and a queued prompt get accepted records as they arrive, and 
     // The turn takes no steering, so a steer goes to the line as a late one.
     try std.testing.expect(try deliverSteerForTest(&follower, session, 5, "late steer") == .late);
     {
-        session.waiting_prompts.lock();
-        defer session.waiting_prompts.unlock();
+        session.turn.waiting_prompts.lock();
+        defer session.turn.waiting_prompts.unlock();
         var queued: ?jsonrpc.Message = .{
             .method = try follower.alloc.dupe(u8, "session/prompt"),
             .id = .{ .integer = 6 },
@@ -15100,7 +15100,7 @@ test "a follower dropped during a load's replay does not wait for the line a ste
     const session = fixture.session;
     // The follower's steer arrives while the turn takes none, so it waits on the line.
     try std.testing.expect(try deliverSteerForTest(&fixture.follower, session, 7, "FOLLOWER_LATE") == .late);
-    session.steering.open(alloc);
+    session.turn.steering.open(alloc);
 
     var flags: LockCycleFlags = .{};
     const Load = struct {
@@ -15109,7 +15109,7 @@ test "a follower dropped during a load's replay does not wait for the line a ste
             f.session.session_write_mutex.lockUncancelable(io);
             fl.a_started.store(true, .release);
             // The steer holds the line now, and waits for this lock.
-            _ = waitHeld(&f.session.waiting_prompts.mutex, lock_cycle_timeout_ms);
+            _ = waitHeld(&f.session.turn.waiting_prompts.mutex, lock_cycle_timeout_ms);
             f.session.audience_mutex.lockUncancelable(io);
             f.failFollowerLocked();
             flushClientsListLocked(f.session);
@@ -15158,7 +15158,7 @@ test "a follower dropped by a turn's update does not wait for the line that setO
             var audience = lockAudience(f.session);
             fl.b_started.store(true, .release);
             // Until the hooks change holds the line, or a short while when it waits for this lock first.
-            _ = waitHeld(&f.session.waiting_prompts.mutex, 300);
+            _ = waitHeld(&f.session.turn.waiting_prompts.mutex, 300);
             f.fail.store(true, .release);
             if (findMemberLocked(f.session, f.follower.connection_id)) |member| {
                 // The notice goes to the member the drop just failed. The test checks that the drop finishes, not this write.
@@ -15239,7 +15239,7 @@ test "eb03: $/cancel_request traces unqueued steering cancellation" {
     };
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, "s-trace", null), null);
-    session.steering.open(alloc);
+    session.turn.steering.open(alloc);
 
     handleRequestCancellation(&state, alloc, "{\"requestId\":404}");
     debug_trace.shutdown();
@@ -15345,21 +15345,21 @@ test "a follower dropped after a turn ends does not run its untaken steer as the
     defer fixture.destroy(alloc);
     const session = fixture.session;
     const io = io_mod.getIo();
-    session.steering.open(alloc);
+    session.turn.steering.open(alloc);
     try std.testing.expect(try deliverSteerForTest(&fixture.follower, session, 7, "FOLLOWER_STEER") == .steered);
     var finished: ?libfx_steering.Finished = blk: {
         session.session_write_mutex.lockUncancelable(io);
         defer session.session_write_mutex.unlock(io);
-        break :blk try session.steering.finishTurn(alloc, alloc, "turn_finished");
+        break :blk try session.turn.steering.finishTurn(alloc, alloc, "turn_finished");
     };
     defer if (finished) |*value| value.deinit(alloc);
     session.audience_mutex.lockUncancelable(io);
     fixture.failFollowerLocked();
     flushClientsListLocked(session);
     session.audience_mutex.unlock(io);
-    session.waiting_prompts.lock();
+    session.turn.waiting_prompts.lock();
     const hold = handBackAndTakeNextLocked(alloc, session, &finished);
-    session.waiting_prompts.unlock();
+    session.turn.waiting_prompts.unlock();
     var next = hold.taken;
     defer if (next) |*taken| taken.deinit(alloc);
     var follower_steers: usize = 0;
@@ -15408,9 +15408,9 @@ test "a late steer of a member that leaves while another client joins does not w
     try std.testing.expect(remains);
     lockLine(session);
     var leaver_late: usize = 0;
-    for (session.waiting_prompts.late.items) |steer| {
+    for (session.turn.waiting_prompts.late.items) |steer| {
         if (sameConnection(steer.from, leaver.connection_id)) leaver_late += 1;
     }
-    session.waiting_prompts.unlock();
+    session.turn.waiting_prompts.unlock();
     try std.testing.expectEqual(@as(usize, 0), leaver_late);
 }
