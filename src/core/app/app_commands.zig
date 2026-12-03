@@ -40,7 +40,7 @@ const skill_commands = @import("../../libfx/lib.zig").skill_commands;
 const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
 const text_utils = @import("../shared/text_utils.zig");
 const trace_report = @import("trace_report.zig");
-const session_commands = @import("../session/session_commands.zig");
+const session_commands = @import("session_commands.zig");
 // The on/off helpers the settings menu, the statusline, and the typed commands share (app_agent_runtime.zig).
 const onOffText = setting_change.onOffText;
 const previousOnOff = setting_change.previousOnOff;

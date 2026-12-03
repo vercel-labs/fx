@@ -6299,7 +6299,7 @@ test {
     _ = @import("core/config/prompt_policy.zig");
     _ = @import("core/workspace/record_tape.zig");
     _ = @import("core/session/session.zig");
-    _ = @import("core/session/session_commands.zig");
+    _ = @import("core/app/session_commands.zig");
     _ = @import("core/session/session_json.zig");
     _ = @import("core/session/session_store.zig");
     _ = @import("core/session/session_adapter.zig");
@@ -13707,7 +13707,7 @@ test "wait card: a draft survives the Change model picker, through the pick and 
     try app.openModelPickerFor(&refuser.agent);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     app.input_runtime.inputResetState().clearCurrent(app.alloc);
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+    try @import("core/app/session_commands.zig").Commands(App).selectModelFromPicker(
         &app,
         &app.main_agent,
         "openai/gpt-5-mini",
@@ -14038,7 +14038,7 @@ test "wait card: a model chosen for a subagent in the view is kept in its sessio
 
     // The view picked this model for the subagent that waits.
     app.model_choice_target = &payer.agent;
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+    try @import("core/app/session_commands.zig").Commands(App).selectModelFromPicker(
         &app,
         &app.main_agent,
         "openai/gpt-5-mini",
@@ -14147,7 +14147,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
 
     app.model_choice_target = &payer.agent;
     const picked_effort = types.ReasoningEffort.literal("high");
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+    try @import("core/app/session_commands.zig").Commands(App).selectModelFromPicker(
         &app,
         &app.main_agent,
         "openai/gpt-5-mini",
@@ -14204,7 +14204,7 @@ test "wait card: a subagent's own model choice on its screen is kept in its sess
     // after `/model` there: the same commit (`handleModel` reaches
     // `setResolvedModel`, then `persistPreferenceTargets` for that agent).
     try std.testing.expect(app.model_choice_target == null);
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+    try @import("core/app/session_commands.zig").Commands(App).selectModelFromPicker(
         &app,
         &payer.agent,
         "openai/gpt-5-mini",
@@ -14242,7 +14242,7 @@ test "wait card: the screen's own model choice still writes the user settings" {
     };
 
     // Main's own choice, with no subagent involved.
-    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(
+    try @import("core/app/session_commands.zig").Commands(App).selectModelFromPicker(
         &app,
         &app.main_agent,
         "openai/gpt-5-mini",

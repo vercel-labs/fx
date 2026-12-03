@@ -9,7 +9,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const permissions = @import("../../libfx/lib.zig").permissions;
 const render_request = @import("../../ui/render_request.zig");
-const session_commands = @import("../session/session_commands.zig");
+const session_commands = @import("session_commands.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 

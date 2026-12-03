@@ -436,7 +436,7 @@ test {
     _ = @import("core/session/session_catalog_cache.zig");
     _ = @import("core/session/session_child_store.zig");
     _ = @import("core/session/session_codec.zig");
-    _ = @import("core/session/session_commands.zig");
+    _ = @import("core/app/session_commands.zig");
     _ = @import("core/session/session_discovery.zig");
     _ = @import("core/session/session_display_metadata.zig");
     _ = @import("core/session/session_event.zig");
