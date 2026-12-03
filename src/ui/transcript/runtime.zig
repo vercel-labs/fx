@@ -12250,10 +12250,13 @@ pub const TranscriptRuntime = struct {
                         scroll_facts.target_visual_offset,
                     ) > target.history_visual_offset) or
                     // Rows are still owed above the live view: the next frame
-                    // writes the next slice. Only a frame that moved history
-                    // asks, so a debt no frame can move waits for a change
-                    // (`tests/tla/flow_ledger/FlowLedger.tla` NoBusyFrames).
-                    (target.history_catchup_pending and scroll_facts.semantic_rows > 0)),
+                    // writes the next slice. Only a frame that moved history,
+                    // or one that recovers from a frame the terminal took
+                    // part of, asks, so a debt no frame can move waits for a
+                    // change (`tests/tla/flow_ledger/FlowLedger.tla`
+                    // NoBusyFrames, Completes).
+                    (target.history_catchup_pending and
+                        (scroll_facts.semantic_rows > 0 or self.transcript_commit_state == .recovering))),
             .resize_reflow_rows = scroll_facts.resize_reflow_rows,
             .semantic_rows = scroll_facts.semantic_rows,
             .semantic_progress_rows = scroll_facts.semantic_progress_rows,

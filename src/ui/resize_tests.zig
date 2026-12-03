@@ -12335,7 +12335,11 @@ fn installNumberedHistoryForTest(h: *Harness, lines: usize) !void {
     projection.install(&h.shell);
 }
 
-fn expectPartialFrameKeepsOwedRows(partial_frame: usize, cut: PartialFrameSink) !void {
+/// Runs a resumed fill the way fx's event loop does: after the first frame,
+/// a frame runs only when one is asked for. After a frame the terminal took
+/// only part of, the frame coordinator keeps the frame's requests, so the
+/// next frame runs anyway. `partial_frame` names that frame, if any.
+fn expectPartialFrameKeepsOwedRows(partial_frame: ?usize, cut: PartialFrameSink) !void {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();
@@ -12349,7 +12353,16 @@ fn expectPartialFrameKeepsOwedRows(partial_frame: usize, cut: PartialFrameSink) 
     try h.shell.initViewport(&h.metrics, 1);
     try installNumberedHistoryForTest(&h, 400);
     var frames: usize = 0;
+    var frame_due = true;
     while (frames < 200) : (frames += 1) {
+        if (frames > (partial_frame orelse 0) and try fillWritten(&h)) break;
+        if (!frame_due and !h.shell.render_requests.hasPending()) {
+            std.debug.print("partial frame test: no frame asked for after frame {d}; {any}\n", .{ frames, h.shell.transcriptCommitDiagnostic() });
+            return error.TestFillStalled;
+        }
+        frame_due = false;
+        h.shell.render_requests.pending_reasons = .empty;
+        h.shell.render_requests.clearPendingInvalidations();
         if (frames == partial_frame) {
             var partial = cut;
             partial.file = h.file;
@@ -12360,15 +12373,15 @@ fn expectPartialFrameKeepsOwedRows(partial_frame: usize, cut: PartialFrameSink) 
                 return err;
             };
             try std.testing.expectEqual(.terminal_partial_write, h.last_frame.shadow_state);
+            frame_due = true;
             continue;
         }
-        if (frames > partial_frame and try fillWritten(&h)) break;
         fillFrame(&h, &screen, &input, &approval) catch |err| {
             std.debug.print("partial frame test: frame {d} failed: {s}; {any}\n", .{ frames, @errorName(err), h.shell.transcriptCommitDiagnostic() });
             return err;
         };
     }
-    if (frames >= 200) std.debug.print("partial frame test {d}: rows still owed: {any}\n", .{ partial_frame, h.shell.transcriptCommitDiagnostic() });
+    if (frames >= 200) std.debug.print("partial frame test {?d}: rows still owed: {any}\n", .{ partial_frame, h.shell.transcriptCommitDiagnostic() });
     try std.testing.expect(frames < 200);
     try expectFillScrollbackIsStore(&h, &screen, &.{});
     var markers: usize = 0;
@@ -12376,6 +12389,13 @@ fn expectPartialFrameKeepsOwedRows(partial_frame: usize, cut: PartialFrameSink) 
         if (std.mem.startsWith(u8, row, "history row 00000")) markers += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), markers);
+}
+
+test "a resumed fill asks for every frame it needs, from the first" {
+    // The first frame paints the live view and writes no history row, so it
+    // must ask for the frame that writes the first slice; an idle terminal
+    // has no other event that would draw it.
+    try expectPartialFrameKeepsOwedRows(null, .{ .file = undefined });
 }
 
 test "a partial frame in the middle of a resumed fill keeps every owed row owed" {
