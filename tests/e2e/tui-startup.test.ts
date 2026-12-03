@@ -17,6 +17,7 @@ import {
   createIsolatedTestHome,
   FX_BIN,
   HAS_API_KEY,
+  runFx,
 } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
@@ -1521,6 +1522,85 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
       TIMEOUT,
     );
   }
+
+  test(
+    "a running fx follows the theme another surface chooses, and edits to the active theme's file",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-live-")));
+      const home = join(root, "home");
+      const settingsPath = join(home, ".fx", "settings.json");
+      const minePath = join(home, ".fx", "themes", "mine.json");
+      // Wrapping can break a line after a slash, with no space to keep.
+      const flat = (text: string) => text.replace(/\s+/g, "");
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_THEME: undefined,
+      };
+      const waitForEscapes = async (check: (escapes: string) => boolean) => {
+        const deadline = Date.now() + 8_000;
+        let escapes = await session!.capturePaneEscapes();
+        while (!check(escapes) && Date.now() < deadline) {
+          await Bun.sleep(100);
+          escapes = await session!.capturePaneEscapes();
+        }
+        return escapes;
+      };
+      try {
+        // Exact 256-color cube colors: #D7AF5F is 179 and #5FAFD7 is 74.
+        const { escapes } = await startThemedSession(
+          root,
+          { "mine.json": { type: "dark", colors: { hint: "#D7AF5F" } } },
+          { settingsTheme: "mine", colorFgBg: "15;0" },
+        );
+        expect(escapes).toContain("38;5;179");
+
+        // fx config set in another shell reaches the running fx.
+        const set = await runFx(["config", "set", "theme", "dotmatrix"], { cwd: root, env });
+        expect(set.code).toBe(0);
+        await session!.waitForText("theme: dotmatrix · from settings.json", 8_000);
+
+        // So does a hand edit of settings.json, off included.
+        writeFileSync(settingsPath, JSON.stringify({ theme: "off" }));
+        await session!.waitForText("theme: off · from settings.json", 8_000);
+        expect(await waitForEscapes((current) => !/\x1b\[[0-9;]*[34]8;[25];/.test(current))).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+
+        // A name this fx does not have says so once, and the theme stays.
+        writeFileSync(settingsPath, JSON.stringify({ theme: "nope" }));
+        const kept = "settings.json names nope, which this fx doesn't have, so fx keeps off · pick one with /theme, or run fx config set theme fx";
+        await session!.waitForPane((pane) => flat(pane).includes(flat(kept)), 8_000);
+        await Bun.sleep(2_500);
+        expect(flat(await session!.capturePane()).split(flat(kept)).length - 1).toBe(1);
+        expect(await session!.capturePaneEscapes()).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+
+        expect((await runFx(["config", "set", "theme", "mine"], { cwd: root, env })).code).toBe(0);
+        await session!.waitForText("theme: mine · from settings.json", 8_000);
+        expect(await waitForEscapes((current) => current.includes("38;5;179"))).toContain("38;5;179");
+
+        // An edit to the active theme's file recolors fx.
+        writeFileSync(minePath, JSON.stringify({ type: "dark", colors: { hint: "#5FAFD7" } }));
+        expect(await waitForEscapes((current) => current.includes("38;5;74"))).toContain("38;5;74");
+
+        // An edit that breaks it keeps its colors and says why.
+        writeFileSync(minePath, '{ "type": "dark", "colors": ');
+        await session!.waitForPane(
+          (pane) => flat(pane).includes(flat("~/.fx/themes/mine.json is not valid JSON, so fx keeps mine's colors · fix the file, or pick another with /theme")),
+          8_000,
+        );
+        expect(await session!.capturePaneEscapes()).toContain("38;5;74");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
 
   test(
     "settings-pinned variant ignores live terminal mode flips",

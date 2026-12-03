@@ -67,6 +67,7 @@ const app_agents_runtime = @import("core/app/app_agents_runtime.zig");
 const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
 const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
+const app_theme_runtime = @import("core/app/app_theme_runtime.zig");
 const app_instances_runtime = @import("core/app/app_instances_runtime.zig");
 const profiles = @import("core/profiles/profiles.zig");
 const app_workspace_runtime = @import("core/app/app_workspace_runtime.zig");
@@ -741,6 +742,8 @@ const App = struct {
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
     /// The themes `/theme` lists and completes.
     theme_catalog: @import("core/themes/themes.zig").Live = .{},
+    /// What the live check last saw of the profile's theme.
+    theme_sync: app_theme_runtime.State = .{},
     skills: skill_runtime.Runtime = .{},
     file_index: file_index_mod.FileIndex = .{},
     context_enabled: bool = true,
@@ -3620,6 +3623,9 @@ const App = struct {
     fn collectThemeFacts(self: *App) !void {
         const now_ms = io_mod.milliTimestamp();
         self.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+        // A theme another surface chose, or an edit to the active theme's
+        // file, pins included.
+        if (!self.sessionPickerOpenHoldsTheme()) app_theme_runtime.Runtime(App).collect(self, now_ms);
 
         // A configured light|dark pin (FX_THEME or the settings "theme" key)
         // locks the variant; keep owning protocol bytes (monitor started) but

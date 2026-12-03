@@ -552,12 +552,14 @@ var source_name_len: usize = 0;
 var source_name_set: bool = false;
 var source_pin: Pin = .none;
 
+/// `name` may be `sourceName()` itself, as when a running fx loads the
+/// active theme again, so the copy allows the overlap.
 pub fn setSource(name: ?[]const u8, pin: Pin) void {
     source_name_set = false;
     source_name_len = 0;
     if (name) |value| {
         if (value.len <= source_name_buf.len) {
-            @memcpy(source_name_buf[0..value.len], value);
+            @memmove(source_name_buf[0..value.len], value);
             source_name_len = value.len;
             source_name_set = true;
         } else {
@@ -1830,6 +1832,11 @@ test "theme source copies the configured name and pin for live re-resolution" {
     try std.testing.expect(sourceName() == null);
     try std.testing.expect(variantPinned());
     try std.testing.expectEqual(Pin.off, sourcePin());
+
+    // The name it already holds, as a reload of the active theme passes.
+    setSource("cursor-dark", .none);
+    setSource(sourceName().?, .none);
+    try std.testing.expectEqualStrings("cursor-dark", sourceName().?);
 
     const too_long = text_utils.repeat("x", 65);
     setSource(too_long, .none);

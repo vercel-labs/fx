@@ -357,7 +357,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
             } else {
                 ui_render.initTheme(detected.light, detected.rgb);
             }
-            if (resolved) |*result| state.theme_notice = try themes.fallbackNotice(cfg.alloc, theme_origin, name, result);
+            if (resolved) |*result| state.theme_notice = try themes.fallbackNotice(cfg.alloc, theme_origin, name, result, null);
         },
         .fx => {
             shared_theme.setSource(null, .none);

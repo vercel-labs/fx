@@ -122,11 +122,12 @@ pub fn activeValue() []const u8 {
 /// Where a configured theme name came from.
 pub const Origin = enum { settings, env };
 
-/// Writes why fx shows its own colors in place of the theme `origin` names,
-/// with how to fix it. Writes nothing and returns false when `resolved` is a
-/// theme fx shows, or one for the other light/dark mode, which fx stands in
-/// for with its own colors by design.
-pub fn writeFallbackNotice(writer: *std.Io.Writer, origin: Origin, name: []const u8, resolved: *const Resolved) std.Io.Writer.Error!bool {
+/// Writes why fx does not show the theme `origin` names, with how to fix
+/// it: at startup fx shows its own colors, and a running fx keeps the theme
+/// `kept` names. Writes nothing and returns false when `resolved` is a theme
+/// fx shows, or one for the other light/dark mode, which fx stands in for
+/// with its own colors by design.
+pub fn writeFallbackNotice(writer: *std.Io.Writer, origin: Origin, name: []const u8, resolved: *const Resolved, kept: ?[]const u8) std.Io.Writer.Error!bool {
     const origin_text = switch (origin) {
         .settings => "settings.json",
         .env => "FX_THEME",
@@ -134,7 +135,9 @@ pub fn writeFallbackNotice(writer: *std.Io.Writer, origin: Origin, name: []const
     switch (resolved.*) {
         .theme, .other_mode => return false,
         .missing => {
-            try writer.print("{s} names {f}, which this fx doesn't have, so fx uses its own colors · ", .{ origin_text, text_utils.terminalSafe(name) });
+            try writer.print("{s} names {f}, which this fx doesn't have, so ", .{ origin_text, text_utils.terminalSafe(name) });
+            try writeOutcome(writer, kept);
+            try writer.writeAll(" · ");
             try writer.writeAll(switch (origin) {
                 .settings => "pick one with /theme, or run fx config set theme fx",
                 .env => "unset FX_THEME, or set it to a theme /theme lists",
@@ -143,7 +146,9 @@ pub fn writeFallbackNotice(writer: *std.Io.Writer, origin: Origin, name: []const
         .broken => |*broken| {
             try writer.print("{s} names {f}, but ", .{ origin_text, text_utils.terminalSafe(name) });
             try writeBroken(writer, broken);
-            try writer.writeAll(", so fx uses its own colors · ");
+            try writer.writeAll(", so ");
+            try writeOutcome(writer, kept);
+            try writer.writeAll(" · ");
             const fix_file = broken.problem != .in_two_mods;
             try writer.writeAll(switch (origin) {
                 .settings => if (fix_file) "fix the file, or pick another with /theme" else "pick another with /theme",
@@ -152,6 +157,11 @@ pub fn writeFallbackNotice(writer: *std.Io.Writer, origin: Origin, name: []const
         },
     }
     return true;
+}
+
+fn writeOutcome(writer: *std.Io.Writer, kept: ?[]const u8) std.Io.Writer.Error!void {
+    if (kept) |theme| return writer.print("fx keeps {f}", .{text_utils.terminalSafe(theme)});
+    try writer.writeAll("fx uses its own colors");
 }
 
 /// Writes where a broken theme is and what is wrong with it, as
@@ -174,10 +184,10 @@ pub fn brokenOf(entry: *const Entry) ?Broken {
 
 /// `writeFallbackNotice` into memory the caller owns, or null when there is
 /// nothing to say.
-pub fn fallbackNotice(alloc: std.mem.Allocator, origin: Origin, name: []const u8, resolved: *const Resolved) error{OutOfMemory}!?[]u8 {
+pub fn fallbackNotice(alloc: std.mem.Allocator, origin: Origin, name: []const u8, resolved: *const Resolved, kept: ?[]const u8) error{OutOfMemory}!?[]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    const wrote = writeFallbackNotice(&out.writer, origin, name, resolved) catch return error.OutOfMemory;
+    const wrote = writeFallbackNotice(&out.writer, origin, name, resolved, kept) catch return error.OutOfMemory;
     if (!wrote) return null;
     return try out.toOwnedSlice();
 }
@@ -210,8 +220,11 @@ test "a theme fx cannot show says why and how to fix it, by where its name came 
         .{ .origin = .settings, .name = "\x1b]0;x\x07", .resolved = .missing, .want = "settings.json names \\x1b]0;x\\x07, which this fx doesn't have, so fx uses its own colors · pick one with /theme, or run fx config set theme fx" },
         .{ .origin = .settings, .name = "geist", .resolved = .other_mode, .want = null },
     };
+    const kept = try fallbackNotice(alloc, .settings, "geist", &.missing, "cursor-dark");
+    defer alloc.free(kept.?);
+    try std.testing.expectEqualStrings("settings.json names geist, which this fx doesn't have, so fx keeps cursor-dark · pick one with /theme, or run fx config set theme fx", kept.?);
     for (cases) |case| {
-        const got = try fallbackNotice(alloc, case.origin, case.name, &case.resolved);
+        const got = try fallbackNotice(alloc, case.origin, case.name, &case.resolved, null);
         defer if (got) |text| alloc.free(text);
         if (case.want) |want| {
             try std.testing.expectEqualStrings(want, got.?);

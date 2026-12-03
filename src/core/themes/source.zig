@@ -136,6 +136,10 @@ pub const PinnedSource = if (build_options.libfx) struct {
     ) LoadError!Resolved {
         return resolveStateless(theme_alloc, name, terminal_light, options);
     }
+
+    pub fn filesStamp(_: *const @This(), _: []const u8) ?u64 {
+        return null;
+    }
 } else struct {
     kind: enum { uninitialized, none, user, mod, clash } = .uninitialized,
     pin: ?mods_mod.Pin = null,
@@ -226,6 +230,43 @@ pub const PinnedSource = if (build_options.libfx) struct {
 
         self.kind = .none;
         return resolveShipped(theme_alloc, name, terminal_light, options);
+    }
+
+    /// One number for the files `name` loads from in the folder this source
+    /// found: the theme's own file and its light and dark siblings, so an
+    /// edit to any of them changes it. Null when `name` is not the name this
+    /// source was found for, or when fx ships the theme.
+    pub fn filesStamp(self: *const @This(), name: []const u8) ?u64 {
+        if (self.kind != .user and self.kind != .mod) return null;
+        if (!std.mem.eql(u8, self.bound_name_buf[0..self.bound_name_len], name)) return null;
+        const dir_path = self.themes_dir orelse return null;
+        const io = io_mod.getIo();
+        var hasher = std.hash.Wyhash.init(0);
+        var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return hasher.final();
+        defer dir.close(io);
+        var names_buf: [4 * (max_file_name_bytes + ".json".len)]u8 = undefined;
+        var names: std.heap.FixedBufferAllocator = .init(&names_buf);
+        const alloc = names.allocator();
+        const candidates = [_]?[]const u8{
+            name,
+            siblingName(alloc, name, true) catch null,
+            siblingName(alloc, name, false) catch null,
+        };
+        for (candidates) |candidate| {
+            const stem = candidate orelse continue;
+            var file_buf: [max_file_name_bytes + ".json".len + 1]u8 = undefined;
+            const file_name = std.mem.print(&file_buf, "{s}.json", .{stem}) catch continue;
+            hasher.update(file_name);
+            const stat = dir.statFile(io, file_name, .{ .follow_symlinks = true }) catch |err| {
+                hasher.update(@errorName(err));
+                continue;
+            };
+            hasher.update(std.mem.asBytes(&stat.inode));
+            hasher.update(std.mem.asBytes(&stat.size));
+            hasher.update(std.mem.asBytes(&stat.mtime.nanoseconds));
+            hasher.update(std.mem.asBytes(&stat.ctime.nanoseconds));
+        }
+        return hasher.final();
     }
 
     fn modName(self: *const @This()) ?[]const u8 {
