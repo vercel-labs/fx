@@ -56,6 +56,9 @@ pub const Pending = struct {
     work_id: []const u8,
     outcome: child_state.Outcome,
     end: child_state.EndFacts = .{},
+    /// What the finish saved about why the work failed, so its report says
+    /// what the one posted when the work ended said.
+    failure: ?types.ModelFailureDiagnostic = null,
 };
 
 /// Folds a parent's report lines, oldest first, into the reports it is
@@ -105,6 +108,7 @@ pub const PendingFold = struct {
                     .work_id = finished.work_id,
                     .outcome = child_state.fxOutcome(finished.outcome),
                     .end = end,
+                    .failure = child_state.finishFailure(finished.data),
                 });
             },
             .taken => |taken| if (self.findPending(taken.child, taken.work_id)) |index| {

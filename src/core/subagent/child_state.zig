@@ -66,6 +66,10 @@ pub const Cause = enum { user_stop, fx_quit, user_close };
 pub const EndFacts = struct {
     started_by: reports.StartedBy = .parent,
     cause: ?Cause = null,
+    /// How many of the parent's messages the work carried when its turn
+    /// never began, as for a start that failed or that the child's worker
+    /// refused; null for a work whose turn began.
+    unrun_messages: ?usize = null,
 };
 
 pub const ActiveWork = struct {
@@ -1125,6 +1129,8 @@ const FinishData = struct {
     report: ?bool = null,
     by: ?json_decode.Text = null,
     cause: ?json_decode.Text = null,
+    /// `EndFacts.unrun_messages`. Older fx ignores it.
+    unrun: ?usize = null,
     /// The child is closed for good (`closeLines`). Older fx ignores it.
     closed: ?bool = null,
 };
@@ -1246,9 +1252,26 @@ pub fn finishEndFacts(data: ?[]const u8) EndFacts {
     const bytes = data orelse return .{};
     var buf: [256]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null };
+    const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null };
     const wire = json_decode.text_only.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return .{};
-    return endFactsOf(wire.by, wire.cause);
+    var end = endFactsOf(wire.by, wire.cause);
+    end.unrun_messages = wire.unrun;
+    return end;
+}
+
+/// Pure: the failure a `child_finished` line's `data` saved for its work,
+/// so a report posted after a restart says why the work failed, as the one
+/// posted when it ended does. Null for none, or for data this fx can't read.
+/// The failure is any text, as `forkCopy` reads it.
+pub fn finishFailure(data: ?[]const u8) ?types.ModelFailureDiagnostic {
+    const bytes = data orelse return null;
+    // A saved failure is at most `max_bytes`, and each of its bytes takes at
+    // most six in JSON.
+    var buf: [types.ModelFailureDiagnostic.max_bytes * 8]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const Wire = struct { failure: ?[]const u8 = null };
+    const wire = json_decode.parseFromSliceLeaky(Wire, fba.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return null;
+    return types.ModelFailureDiagnostic.init(wire.failure orelse return null);
 }
 
 /// Pure: whether a fork can take a copy of folded child `entry` (D97):
@@ -1301,11 +1324,34 @@ fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: En
             .report = if (report_owed) true else null,
             .by = if (report_owed and end.started_by != .parent) .{ .text = @tagName(end.started_by) } else null,
             .cause = if (!report_owed) null else if (end.cause) |cause| .{ .text = @tagName(cause) } else null,
+            .unrun = if (report_owed) end.unrun_messages else null,
         },
         .{ .emit_null_optional_fields = false },
         &out.writer,
     ) catch return error.OutOfMemory;
     return out.written();
+}
+
+test "a finish whose work never began saves its failure and how many messages never ran, for a report after a restart" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const end: EndFacts = .{ .unrun_messages = 2 };
+    const data = (try finishData(arena, "start_failed: ReceiverRestarting", true, end)).?;
+    try std.testing.expectEqual(end, finishEndFacts(data));
+    try std.testing.expectEqualStrings("start_failed: ReceiverRestarting", finishFailure(data).?.view());
+    // A continuation carries none, and says so.
+    try std.testing.expectEqual(@as(?usize, 0), finishEndFacts((try finishData(arena, null, true, .{ .unrun_messages = 0 })).?).unrun_messages);
+    // A finish that owes no report saves no count; an older fx's line has
+    // none, and a line with no failure gives none.
+    try std.testing.expectEqual(@as(?usize, null), finishEndFacts((try finishData(arena, "boom", false, end)).?).unrun_messages);
+    try std.testing.expectEqual(@as(?usize, null), finishEndFacts("{\"report\":true}").unrun_messages);
+    try std.testing.expect(finishFailure("{\"report\":true}") == null);
+    try std.testing.expect(finishFailure(null) == null);
+    // The longest failure fx saves, all of it escaped, still reads back.
+    const longest: [types.ModelFailureDiagnostic.max_bytes]u8 = @splat(0x01);
+    const escaped = (try finishData(arena, &longest, true, .{})).?;
+    try std.testing.expectEqual(longest.len, finishFailure(escaped).?.view().len);
 }
 
 test "a finish that owes a report saves who started its work and why it was cancelled" {

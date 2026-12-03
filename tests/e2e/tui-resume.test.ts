@@ -9809,6 +9809,236 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 2,
 );
 
+// Main's message starts subagent `solo`, and the start is held until Ctrl+G
+// asks the turns to stop (FX_TEST_SUBAGENT_START_HELD). The held start then
+// reaches the subagent's worker, which refuses it for the restart: the
+// subagent never runs, and main hears the upgrade cause after the relaunch,
+// not a failure whose reason is lost.
+test.skipIf(!tmuxAvailable())(
+  "upgrade ctrl-g refuses a subagent start the restart overtook, and main hears the upgrade cause after the relaunch",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-start-overtaken-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const startHeld = join(root, "start-held");
+    const startRelease = join(root, "start-release");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const workspaceRoot = realpathSync(workspace);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    let active: TmuxSession | null = null;
+    let soloRequests = 0;
+    let reportBody = "";
+    const mainAsked = signal();
+    const reportSeen = signal();
+    let releaseMain = () => {};
+    const mainReleased = new Promise<void>((resolve) => { releaseMain = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (isSoloSubagentRequest(body)) {
+        soloRequests += 1;
+        return fakeGatewayFinalText("SOLO_DONE");
+      }
+      if (body.includes("Subagent report (untrusted")) {
+        reportBody = body;
+        reportSeen.fire();
+        return fakeGatewayFinalText("MAIN_HEARD");
+      }
+      if (body.includes('"main_solo"')) {
+        // Main's request after the message answered: it waits, so Ctrl+G asks while its turn runs.
+        mainAsked.fire();
+        await mainReleased;
+        return fakeGatewayFinalText("MAIN_CONTINUED");
+      }
+      return fakeGatewayToolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
+    });
+    const release = startUpgradeServer(root, argvLogPath);
+
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: shellQuote(installedFx),
+        cwd: workspaceRoot,
+        env: {
+          ...manualUpgradeEnv(home, gateway, release),
+          FX_PERMISSION_MODE: "full-access",
+          FX_TEST_SUBAGENT_START_HELD: startHeld,
+          FX_TEST_SUBAGENT_START_RELEASE: startRelease,
+          FX_TRACE_LOG: join(root, "trace.log"),
+          FX_TRACE_SCOPES: "mailbox,subagent,tool,worker,host,prompt",
+        },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+
+      await active.sendText("UPGRADE_MAIN start solo");
+      await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
+      await mainAsked.fired;
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+
+      // The restart now waits for the held start, which the restart refuses once it is released.
+      writeFileSync(startRelease, "");
+      releaseMain();
+      const version = (await runFx(["--version"])).stdout.trim();
+      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await reportSeen.fired;
+      expect(reportBody).toContain("could not start the work your message made: fx is restarting for an upgrade. It never ran.");
+      expect(reportBody).not.toContain("failure reason unavailable");
+      expect(soloRequests).toBe(0);
+      expect(relaunchCount(argvLogPath)).toBe(1);
+      expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+    } finally {
+      releaseMain();
+      if (active) {
+        try {
+          await active.sendText("/quit");
+        } catch {}
+        await active.kill();
+      }
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+// Main's message starts subagent `solo`, whose start is held before it
+// reaches the subagent's worker (FX_TEST_SUBAGENT_START_HELD). Ctrl+G asks,
+// and main's turn holds at its step boundary while the start is still held:
+// no worker runs a turn then, but the restart waits for the start, so it is
+// not cancelled by the quit. Once released, the worker refuses it, and main
+// hears the upgrade cause after the relaunch, not "fx quit before it
+// finished".
+test.skipIf(!tmuxAvailable())(
+  "upgrade ctrl-g waits for a subagent start that has not reached its worker, and main hears the upgrade cause after the relaunch",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-start-in-flight-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const startHeld = join(root, "start-held");
+    const startRelease = join(root, "start-release");
+    const tracePath = join(root, "trace.log");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const workspaceRoot = realpathSync(workspace);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    let active: TmuxSession | null = null;
+    let soloRequests = 0;
+    let reportBody = "";
+    const mainAsked = signal();
+    const reportSeen = signal();
+    let releaseMain = () => {};
+    const mainReleased = new Promise<void>((resolve) => { releaseMain = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (isSoloSubagentRequest(body)) {
+        soloRequests += 1;
+        return fakeGatewayFinalText("SOLO_DONE");
+      }
+      if (body.includes("Subagent report (untrusted")) {
+        reportBody = body;
+        reportSeen.fire();
+        return fakeGatewayFinalText("MAIN_HEARD");
+      }
+      if (body.includes('"main_status"')) return fakeGatewayFinalText("MAIN_DONE");
+      if (body.includes('"main_solo"')) {
+        // Main's request after the message answered: it waits, so Ctrl+G asks
+        // while its turn runs, and then asks for one more step, so the turn
+        // holds at that step's boundary.
+        mainAsked.fire();
+        await mainReleased;
+        return fakeGatewayToolCall("main_status", "subagent", { request: { action: "status", agent: "solo" } });
+      }
+      return fakeGatewayToolCall("main_solo", "subagent", { request: { action: "message", agent: "solo", message: "SOLO_TASK" } });
+    });
+    const release = startUpgradeServer(root, argvLogPath);
+    const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: shellQuote(installedFx),
+        cwd: workspaceRoot,
+        env: {
+          ...manualUpgradeEnv(home, gateway, release),
+          FX_PERMISSION_MODE: "full-access",
+          FX_TEST_SUBAGENT_START_HELD: startHeld,
+          FX_TEST_SUBAGENT_START_RELEASE: startRelease,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "mailbox,subagent,worker,host,upgrade",
+        },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+
+      await active.sendText("UPGRADE_MAIN start solo");
+      await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
+      await mainAsked.fired;
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("update ready · restarts when the turn stops", TIMEOUT);
+
+      // Main's turn holds for the restart while solo's start is still held.
+      releaseMain();
+      await waitForCondition(() => trace().includes("event=turn_held_for_restart"), "main's turn held for the restart");
+      writeFileSync(startRelease, "");
+      const version = (await runFx(["--version"])).stdout.trim();
+      await active.waitForText(`✓ fx has been updated to v${version} (notes)`, UPGRADE_TIMEOUT);
+      await reportSeen.fired;
+      expect(reportBody).toContain("could not start the work your message made: fx is restarting for an upgrade. It never ran.");
+      expect(reportBody).not.toContain("fx quit before it finished");
+      expect(soloRequests).toBe(0);
+      expect(relaunchCount(argvLogPath)).toBe(1);
+      // The worker refused the start before the restart let the held turn go.
+      const log = trace();
+      const refused = log.indexOf("start_refused");
+      expect(refused).toBeGreaterThan(-1);
+      expect(refused).toBeLessThan(log.indexOf("event=restart_releases_held_turns"));
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+    } finally {
+      releaseMain();
+      if (active) {
+        try {
+          await active.sendText("/quit");
+        } catch {}
+        await active.kill();
+      }
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
 // A subagent's request carries its task and not main's call.
 function isSoloSubagentRequest(body: string): boolean {
   return body.includes("SOLO_TASK") && !body.includes('"main_solo"');

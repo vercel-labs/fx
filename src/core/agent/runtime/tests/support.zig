@@ -820,7 +820,7 @@ pub const FakeAgentRuntimeDeps = struct {
     /// How many times a turn held for a restart.
     restart_holds: usize = 0,
     /// The stop request a `go_on` or `cancelled` hold clears, as a cancelled
-    /// restart does (`WorkerRuntime.cancelYield`). A prompt sent while the
+    /// restart does (`RestartPhase.takeBack`). A prompt sent while the
     /// restart waits cancels it and then the turn, so a turn can see either.
     restart_yield_flag: ?*std.atomic.Value(bool) = null,
     /// `recovery_record_writes` when the turn held, so a test can see the
