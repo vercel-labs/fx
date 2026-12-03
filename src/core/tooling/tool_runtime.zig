@@ -1351,6 +1351,8 @@ fn runBridgeCall(
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
+    // A call cancelled before it starts shows no row.
+    if (cancel.load(.acquire)) return bridge_call_cancelled;
     const row = BridgeCallRow.start(state.runtime, arena, request_id, tool, arguments_json);
     const outcome = callBridgeTool(state.runtime, arena, request_id, tool, arguments_json, allowed, cancel) catch |err| {
         if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else .failed);
@@ -1428,6 +1430,8 @@ const BridgeCallRow = struct {
     }
 };
 
+const bridge_call_cancelled: mcp_call_capability.CallOutcome = .{ .status = .failed, .bytes = "The call was cancelled before it was sent. Nothing ran." };
+
 /// The first pause before a call whose MCP server had no room goes again.
 /// Each pause doubles, up to `max_server_room_pause_ms`.
 const server_room_pause_ms: u32 = 250;
@@ -1465,6 +1469,8 @@ fn callBridgeToolWithin(
     const started_ms = io_mod.awakeMilliTimestamp();
     var pause_ms = server_room_pause_ms;
     const answer = while (true) {
+        // A cancelled call is never sent: the runtime posts a call before it reads the cancel.
+        if (cancel.load(.acquire)) return bridge_call_cancelled;
         break call_tool(runtime, arena, tool, arguments_json, mcp_call_capability.max_result_bytes, .{
             .observer = ctx.observer,
             .call_id = request_id,
@@ -1625,10 +1631,46 @@ test "a bridge call its MCP server has no room for goes again once there is room
     try std.testing.expect(std.mem.find(u8, busy.bytes, "waited 600 ms for room. Nothing ran") != null);
     try std.testing.expect(always.sends >= 2 and always.sends <= 4);
 
-    // A cancel ends the wait at once.
+    // A cancel ends the wait at once, and sends nothing more.
+    const sends_before_cancel = always.sends;
     cancel.store(true, .release);
     const cancelled = try callBridgeToolWithin(full_runtime.context(), arena, "fx-mcp-call-3", "mcp_fs_read", "{}", .{}, &cancel, 60_000);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, cancelled.status);
+    try std.testing.expectEqual(sends_before_cancel, always.sends);
+}
+
+test "a bridge call cancelled before it starts sends nothing and shows no row" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Rows = struct {
+        events: usize = 0,
+
+        fn push(raw: *anyopaque, _: types.ToolLifecycleEvent) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.events += 1;
+        }
+
+        fn save(raw: *anyopaque, _: types.BridgeCallRecord) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.events += 1;
+        }
+    };
+    var rows: Rows = .{};
+    var room: McpFixture.FullContext = .{ .full_sends = 0 };
+    var runtime = TestRuntime{ .mcp_ctx = @ptrCast(&room), .mcp_call_tool = McpFixture.callWhenRoom };
+    defer runtime.deinit(std.testing.allocator);
+    var ctx = runtime.context();
+    ctx.nested_tool_lifecycle = .{ .context = @ptrCast(&rows), .push_fn = Rows.push, .save_bridge_call_fn = Rows.save };
+    ctx.output_chunk_lifecycle_id = .{ .turn_id = 4, .call_id = "shell-call-1" };
+    var state = McpCallBridgeState{ .runtime = ctx };
+    var cancel: std.atomic.Value(bool) = .init(true);
+
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-1", "mcp_fs_read", "{}", .{}, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "Nothing ran.") != null);
+    try std.testing.expectEqual(@as(usize, 0), room.sends);
+    try std.testing.expectEqual(@as(usize, 0), rows.events);
 }
 
 test "a subagent's bridge capability names the same agent on each of its turns, and never its parent or another subagent" {
