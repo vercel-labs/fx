@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { endedJsonlLineTexts, endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   composerContains,
@@ -2235,11 +2235,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         });
         expect(reportTurns).toBe(0);
         // slowpoke's work ended cancelled, and owes the closed tree nothing.
-        const log = readFileSync(join(home, ".fx", "sessions", "v2", closedId, "log.jsonl"), "utf8");
-        const finishes = endedJsonlLineTexts(log).filter((line) => line.includes("child_finished"));
-        expect(finishes.length).toBe(1);
-        expect(finishes[0]).toContain("cancelled");
-        expect(finishes[0]).not.toMatch(/report\\?"\s*:\s*true/);
+        const finishes = (endedLogLines(home, closedId) as any[]).filter((line) => line.kind === "child_finished");
+        expect(finishes.map((line) => line.outcome)).toEqual(["cancelled"]);
+        expect(JSON.stringify(finishes[0])).not.toMatch(/report\\?"\s*:\s*true/);
 
         // Reopening the closed session by hand brings back its turns and
         // runs no report turn.
