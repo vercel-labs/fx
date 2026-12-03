@@ -687,9 +687,10 @@ fn isPickerCandidate(candidate: ModelCatalogEntry) bool {
     if (candidate.fast_variant_of != null) return false;
     if (isGlmFastVariant(candidate.id)) return false;
 
-    const excluded_variants = [_][]const u8{ "-mini", "-nano", "-oss", "-safeguard" };
+    // Each only as a word of the id, as the tiers read `mini`.
+    const excluded_variants = [_][]const u8{ "mini", "nano", "oss", "safeguard" };
     inline for (excluded_variants) |variant| {
-        if (text_utils.containsIgnoreCase(candidate.id, variant)) return false;
+        if (text_utils.hasWordIgnoreCase(candidate.id, variant)) return false;
     }
     return true;
 }
@@ -1289,6 +1290,16 @@ test "a mini tier needs mini as a word of the id, not inside gemini or minimax" 
     inline for (gemini_lineup) |id| {
         try std.testing.expectEqual(@as(u8, 0), modelTierRank(id));
         try std.testing.expectEqual(@as(u8, 0), modelTierRank("google/" ++ id));
+    }
+}
+
+test "a picker highlight leaves out mini, nano, oss, and safeguard variants only as words of the id" {
+    for ([_][]const u8{ "openai/gpt-5.4-mini", "openai/gpt-5-nano", "openai/gpt-oss-120b", "openai/gpt-oss-safeguard-20b" }) |id| {
+        try std.testing.expect(!isPickerCandidate(.{ .id = @constCast(id), .model_type = @constCast("language") }));
+    }
+    // Test names with each variant inside a longer word.
+    for ([_][]const u8{ "acme/test-minimal", "acme/test-nanoid", "acme/test-ossified", "acme/test-safeguarded" }) |id| {
+        try std.testing.expect(isPickerCandidate(.{ .id = @constCast(id), .model_type = @constCast("language") }));
     }
 }
 
