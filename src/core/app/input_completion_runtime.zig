@@ -1342,11 +1342,22 @@ pub fn CompletionRuntime(comptime App: type) type {
                     const effort = model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index);
                     const effort_index = model_capabilities.reasoningEffortIndex(capabilities, effort);
                     const speed = selectedSpeedCompletion(app, capabilities) orelse return;
+                    // Read before the composer changes, which can reset the flow.
+                    const carried = app.input_runtime.picker.model_picker_effort_preselect;
                     try setModelComposerText(app, "/model {s} {s} {s}", .{ model, effort.label(), speed.label });
                     try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, speed.fast_mode, speed.ultrafast_mode, .fast);
+                    carryEffortPreselect(app, carried, effort_index);
                 },
             }
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Keeps the effort step's untouched mark (`model_picker_effort_preselect`)
+        /// across a step that keeps its level, such as Tab on the Fast step or
+        /// Left back to the effort step: the person still typed no level.
+        fn carryEffortPreselect(app: *App, carried: ?usize, effort_index: usize) void {
+            const preselect = carried orelse return;
+            if (preselect == effort_index) app.input_runtime.picker.model_picker_effort_preselect = preselect;
         }
 
         pub fn advanceModelPickerOnSpace(app: *App, agent: *AppAgent) !bool {
@@ -1687,8 +1698,11 @@ pub fn CompletionRuntime(comptime App: type) type {
                     if (capabilities.reasoning_efforts.len > 0) {
                         const effort_index = model_capabilities.reasoningEffortIndex(capabilities, model_capabilities.reasoningEffortAtIndex(capabilities, app.input_runtime.picker.model_picker_effort_index));
                         const target = pickerTarget(app, agent);
+                        // Read before the composer changes, which can reset the flow.
+                        const carried = app.input_runtime.picker.model_picker_effort_preselect;
                         try setModelComposerText(app, "/model {s} ", .{model});
                         try app.input_runtime.picker.beginModelPickerFlow(app.alloc, model, effort_index, session_commands.Commands(App).fastModeOf(app, target), target.worker.agent_turn_settings.ultrafast_mode, .effort);
+                        carryEffortPreselect(app, carried, effort_index);
                     } else {
                         try restoreModelPickerModelStage(app, model);
                     }
