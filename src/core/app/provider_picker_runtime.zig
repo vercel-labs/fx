@@ -15,6 +15,7 @@ const agents = @import("../agents/agents.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const configured_provider = @import("../config/configured_provider.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const credentials = @import("../auth/credentials.zig");
 const mod_manifest = @import("../mods/manifest.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
@@ -529,8 +530,8 @@ pub fn Runtime(comptime App: type) type {
                 app.input_runtime.picker.clearProviderPickerFlow();
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
                 const body = try app.alloc.print(
-                    "No model is saved or declared for {s}; choose one with /model.",
-                    .{definition.id},
+                    "{s} declares no models; save one under \"models\" in {s}, or add models to the connection.",
+                    .{ definition.id, profile_paths.displayText("~/.fx/settings.json") },
                 );
                 defer app.alloc.free(body);
                 try writeProviderNotice(app, .{

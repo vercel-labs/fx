@@ -2334,7 +2334,7 @@ describe("mod connections in fx models and fx provider", () => {
     }
   }, 60000);
 
-  test.skipIf(!tmuxAvailable())("/provider keeps the active provider and hints /model when a connection declares no models", async () => {
+  test.skipIf(!tmuxAvailable())("/provider keeps the active provider and names settings.json when a connection declares no models", async () => {
     const f = fixture(() => completion("local-model", "LOCAL_STILL_ACTIVE"));
     let session: TmuxSession | null = null;
     try {
@@ -2366,7 +2366,8 @@ describe("mod connections in fx models and fx provider", () => {
 
       for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
       await session.sendKeys("Enter");
-      await session.waitForText("/model", TIMEOUT_MS);
+      await session.waitForText("gw-quiet declares no models", TIMEOUT_MS);
+      await session.waitForText("settings.json", TIMEOUT_MS);
 
       const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
       expect(saved.provider).toBe("local");
