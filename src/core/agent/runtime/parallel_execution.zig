@@ -12,6 +12,10 @@ const runtime_tool_contracts = @import("tool_contracts.zig");
 
 const Allocator = std.mem.Allocator;
 const json_decode = @import("../../shared/json_decode.zig");
+const test_builtin_tools = if (builtin.is_test)
+    @import("../../../builtins/tools.zig")
+else
+    struct {};
 const ChatMessage = types.ChatMessage;
 const PermissionGrant = types.PermissionGrant;
 const ToolCall = types.ToolCall;
@@ -1159,8 +1163,7 @@ test "every saved input of the subagent_parallel_groups fuzz target starts with 
 /// call whose agent can't be read runs alone, so calls to one subagent run
 /// in the order written (`tests/tla/subagent/StopMessage.tla` StopRunsFirst).
 fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
-    const builtin_tools = @import("../../../builtins/tools.zig");
-    const tools = [_]tool_dispatch.Tool{ builtin_tools.subagent, builtin_tools.read_file };
+    const tools = [_]tool_dispatch.Tool{ test_builtin_tools.subagent, test_builtin_tools.read_file };
     const registry = tool_dispatch.Registry{ .tools = &tools };
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
