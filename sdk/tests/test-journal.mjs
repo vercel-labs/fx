@@ -2491,6 +2491,38 @@ test("a resumed turn of a host that stores inputs first sends its request only a
   assertContiguous(crashed.events);
 });
 
+test("a resumed turn cancelled while its turn_resumed is stored ends as interrupted and is not resumed again", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  const crashed = eventJournal(crashDuringRequest(journal.events));
+  const hold = holdResumeCount(crashed);
+  const resumed = await createFxEngine(options(targetBackend, undefined, { persistence: hold.persistence, inputsDurable: true }));
+  const before = requests.length;
+  const turn = resumed.resume();
+  const drained = (async () => { for await (const _ of turn) {} })();
+  await hold.holding;
+  // The cancel reaches the core before the store's answer does, so the native
+  // core's wait for the store ends at the cancel. The turn's end then waits
+  // for the host to store its commit, behind the held record.
+  turn.cancel();
+  hold.release();
+  await drained;
+  assert.equal((await turn.result).stopReason, "cancelled");
+  assert.equal(resumed.resume(), null, "the cancelled turn is not resumed again");
+  await resumed.close();
+  assert.equal(requests.length - before, 0, "the cancelled turn sends no model request");
+  assert.deepEqual(resumeCounts(crashed.events), [1]);
+  const last = crashed.events.at(-1);
+  assert.equal(last.type, "turn_committed", `the cancel ends the open turn; ${crashed.events.map((event) => event.type).join(",")}`);
+  // The web core reads the cancel only at its request, which it stops before
+  // it goes out, so only the native core ends the turn before its first step.
+  if (targetBackend === "native") assert.equal(last.data.kind, "interrupted");
+  assertContiguous(crashed.events);
+});
+
 test("an old journal with no turn_resumed resumes with count 1", async () => {
   const journal = eventJournal();
   const agent = await createFxEngine(options(sourceBackend, journal));

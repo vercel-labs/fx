@@ -2288,12 +2288,22 @@ pub fn handlePromptWithInputId(
             break :resumed try journal.noteResumed(state.alloc, session.session_id, crashes);
         };
         // Stored before a rerun or a send, so a death after it still counts.
-        try storeJournal(state, alloc, session.session_id, resumed_mark);
+        // A cancel refuses the store. The turn then reruns nothing and ends
+        // at its first cancel check, saved as interrupted; one that steering
+        // takes on stores the count with the progress before its request.
+        const resumed_stored = if (storeJournal(state, alloc, session.session_id, resumed_mark)) true else |err| stored: {
+            if (err != error.Cancelled) return err;
+            debug_trace.logf("session", "event=libfx_journal_resume_store_cancelled session={s} seq={d} next=progress_barrier", .{ session.session_id, resumed_mark.seq });
+            session.session_write_mutex.lockUncancelable(io_mod.getIo());
+            defer session.session_write_mutex.unlock(io_mod.getIo());
+            journal.storeResumedWithNextProgress();
+            break :stored false;
+        };
         journal.dropPendingResume(state.alloc);
         recovery_resume = .{ .crashes = crashes };
         continued_turn = if (yielded_turn) .yielded else .interrupted;
         // At the crash-loop guard the turn ends with no rerun and no send.
-        const rerun_step = if (recovery_rules.stopsTurn(crashes)) null else answered_step;
+        const rerun_step = if (recovery_rules.stopsTurn(crashes) or !resumed_stored) null else answered_step;
         // Calls the crash left running that the host asked to run again do
         // so before the turn continues, and their results replace the answer
         // that they may have partly run.

@@ -496,6 +496,13 @@ pub const Journal = struct {
         self.open_crashes = crashes;
         return unstored;
     }
+
+    /// A cancel came before the host stored the `turn_resumed` count. The
+    /// turn's next progress, the save before its first request, is a barrier,
+    /// so a turn that steering takes on stores the count before it sends.
+    pub fn storeResumedWithNextProgress(self: *Journal) void {
+        self.barrier_next_progress = true;
+    }
 };
 
 /// A barrier event sent to the host and not yet stored. The step that
