@@ -1109,6 +1109,107 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "/theme with 200 theme files echoes typing at once and lists them all once the scan lands",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-many-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const themesDir = join(home, ".fx", "themes");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      // VS Code themes of about 40 KB each, so the scan has real parsing to do.
+      const tokenColors = Array.from({ length: 300 }, (_, i) => ({
+        scope: [`source.example.scope-${i}`, `meta.example.part-${i}`],
+        settings: { foreground: "#A0B0C0", fontStyle: i % 2 ? "bold" : "" },
+      }));
+      for (let i = 0; i < 200; i++) {
+        const name = `theme-${String(i).padStart(3, "0")}`;
+        writeFileSync(join(themesDir, `${name}.json`), JSON.stringify({ name, type: "dark", colors: { "editor.foreground": "#C0C0C0" }, tokenColors }));
+      }
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-many-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+
+      const typed = Date.now();
+      await s.sendLiteralText("/theme theme-199");
+      await s.waitForPane((pane) => composerContains(pane, "/theme theme-199"), 2_000);
+      expect(Date.now() - typed).toBeLessThan(2_000);
+      // The one match is the last file the scan finds.
+      await s.waitForPane((pane) => pane.includes("your file, dark"), 10_000);
+      const scanned = Date.now() - typed;
+      await clearRenameComposer(s);
+      await s.sendLiteralText("/theme theme-000");
+      await s.waitForText("your file, dark", 5_000);
+      console.log(`theme scan of 200 files listed in ${scanned} ms`);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme says NO_COLOR hides every theme's colors, and saves the choice for later",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-no-color-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-no-color-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: "1",
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendText("/theme geist");
+      await s.waitForText("NO_COLOR is set, so fx shows no colors until it is unset", 5_000);
+      expect(await s.capturePaneEscapes()).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("geist");
+      await s.sendText("/theme");
+      await s.waitForPane((pane) => pane.replace(/\s+/g, "").includes("·NO_COLORisset,sofxshowsnocolors"), 5_000);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "a /rename title that matches a skill stays a title",
     async () => {
       const { tracePath, stderrPath } = await startRenameMenuSession();

@@ -1057,6 +1057,50 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
+  for (const scenario of [
+    {
+      name: "a theme fx ask cannot load is named on stderr, and the reply shows in fx's own colors",
+      theme: "nope",
+      stderr: "fx: theme: FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists\n",
+    },
+    { name: "theme off draws fx ask in the terminal's own colors", theme: "off", stderr: "" },
+  ]) {
+    test.skipIf(!tmuxAvailable())(
+      scenario.name,
+      async () => {
+        const root = createRoot();
+        const gateway = startFakeGateway([fakeGatewayFinalText(MARKDOWN)]);
+        gateways.push(gateway);
+        const stderrPath = join(root.root, "stderr.log");
+        writeFileSync(stderrPath, "");
+
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--no-save", "Render the theme fixture."]),
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root.home, gateway), FX_THEME: scenario.theme, NO_COLOR: undefined },
+          width: 120,
+          height: 40,
+          remainOnExit: true,
+          stderrPath,
+        });
+        sessions.push(session);
+
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+        const escaped = await session.captureFullScrollbackEscapes();
+        expect(escaped).toContain("answer");
+        if (scenario.theme === "off") {
+          expect(escaped).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+        } else {
+          // fx's own keyword color, dark or light by the terminal.
+          expect(escaped).toMatch(/\x1b\[38;5;(252|238)mconst\x1b\[39m/);
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe(scenario.stderr);
+      },
+      TIMEOUT,
+    );
+  }
+
   test.skipIf(!tmuxAvailable())(
     "TTY tables wider than the pane wrap cells inside the grid",
     async () => {

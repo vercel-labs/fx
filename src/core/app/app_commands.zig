@@ -43,6 +43,7 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const skill_commands = @import("../skills/skill_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
 // The on/off helpers the settings menu, the statusline, and the typed commands share (app_agent_runtime.zig).
@@ -2344,6 +2345,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         const active = themes.activeValue();
         try body.writer.print("{f}{s} · choose ", .{ text_utils.terminalSafe(active), if (std.mem.eql(u8, active, "fx")) " (follows the terminal)" else "" });
         try themes.writeChoices(&body.writer, try themeCatalog(app, &held));
+        if (terminal_env.noColor()) try body.writer.writeAll(" · NO_COLOR is set, so fx shows no colors");
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body.written() }, true);
         return;
     };
@@ -2384,6 +2386,10 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
             .failure => |failure| try session_commands.reportUserSettingsFailure(app, "theme", failure.err, failure.cleanup, true),
             .outcome => |outcome| _ = try session_commands.reportUserSettingsCommit(app, "theme", patch, outcome, null, false),
         }
+    }
+
+    if (terminal_env.noColor()) {
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = "NO_COLOR is set, so fx shows no colors until it is unset" }, true);
     }
 
     // FX_THEME wins over the setting at startup; say so, or the next launch

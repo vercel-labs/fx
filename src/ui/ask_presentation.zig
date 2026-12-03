@@ -648,11 +648,32 @@ fn probeTerminal(
             } else {
                 ui_render.initTheme(theme.light, theme.rgb);
             }
+            if (resolved) |*result| writeThemeFallback(name, result);
         } else {
             ui_render.initTheme(theme.light, theme.rgb);
         }
     }
     return terminal.queryCursorPosition() catch fallback;
+}
+
+/// Tells the person on stderr why `fx ask` shows fx's own colors in place
+/// of the configured theme, as a session's first notice does.
+fn writeThemeFallback(name: []const u8, resolved: *const themes.Resolved) void {
+    const env_theme = io_mod.getenv("FX_THEME");
+    const origin: themes.Origin = if (env_theme != null and env_theme.?.len > 0) .env else .settings;
+    var buf: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    writer.writeAll("fx: theme: ") catch return;
+    const wrote = themes.writeFallbackNotice(&writer, origin, name, resolved, null) catch |err| {
+        // The notice only explains the colors; the reply still prints.
+        debug_trace.logf("theme", "ask_theme_notice_dropped err={s}", .{@errorName(err)});
+        return;
+    };
+    if (!wrote) return;
+    writer.writeAll("\n") catch return;
+    std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), writer.buffered()) catch |err| {
+        debug_trace.logf("theme", "ask_theme_notice_dropped err={s}", .{@errorName(err)});
+    };
 }
 
 fn zeroFooterLayout(layout: types.Layout) types.Layout {

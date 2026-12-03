@@ -317,6 +317,9 @@ pub const Live = struct {
     rows_current_len: usize = 0,
     rows_stale: bool = true,
     on_theme: bool = false,
+    /// The first `collect` starts a scan, so the folders are read before
+    /// the person first types `/theme`.
+    scanned: bool = false,
 
     pub fn deinit(self: *Live, gpa: Allocator) void {
         if (self.task) |task| task.finish(gpa);
@@ -379,7 +382,8 @@ pub const Live = struct {
         const command = std.mem.trimStart(u8, input, " \t");
         const on = std.mem.startsWith(u8, command, "/theme") and
             (command.len == "/theme".len or command["/theme".len] == ' ');
-        if (on and !self.on_theme) self.requestScan(gpa);
+        if (!self.scanned or (on and !self.on_theme)) self.requestScan(gpa);
+        self.scanned = true;
         self.on_theme = on;
         var changed = self.poll(gpa);
         if (self.markCurrent(gpa, marked)) changed = true;
@@ -626,7 +630,7 @@ test "mod themes follow the person's files, and a name two mods have is listed w
     try std.testing.expectEqualStrings("mod alpha, dark", try describe(arena, snapshot.find("ocean").?));
 }
 
-test "the live catalog lists files only after a scan, which typing /theme starts" {
+test "the live catalog scans once at the start, and again each time /theme is typed" {
     if (comptime build_options.libfx) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -644,16 +648,29 @@ test "the live catalog lists files only after a scan, which typing /theme starts
 
     var live: Live = .{};
     defer live.deinit(gpa);
+    const waitForScan = struct {
+        fn run(list: *Live) void {
+            if (list.task) |task| {
+                while (!task.done.load(.acquire)) std.Thread.yield() catch {};
+            }
+        }
+    }.run;
+    const builtin_rows = 2 + shared_theme.named_themes.len;
+    // The first tick lists the themes that need no file and starts a scan.
     try std.testing.expect(live.collect(gpa, "", "fx"));
-    const shipped_rows = live.completions().len;
-    try std.testing.expectEqual(2 + shared_theme.named_themes.len, shipped_rows);
+    try std.testing.expectEqual(builtin_rows, live.completions().len);
+    try std.testing.expect(live.task != null);
+    waitForScan(&live);
+    try std.testing.expect(live.collect(gpa, "", "fx"));
+    try std.testing.expectEqualStrings("/theme mine", live.completions()[builtin_rows].full);
+
+    // A file added later shows after /theme is typed, not before.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/later.json", .data = "{\"type\":\"light\"}" });
     _ = live.collect(gpa, "/the", "fx");
     try std.testing.expect(live.task == null);
     _ = live.collect(gpa, "/theme ", "fx");
-    if (live.task) |task| {
-        while (!task.done.load(.acquire)) std.Thread.yield() catch {};
-    }
+    waitForScan(&live);
     try std.testing.expect(live.collect(gpa, "/theme ", "fx"));
-    try std.testing.expectEqual(shipped_rows + 1, live.completions().len);
-    try std.testing.expectEqualStrings("/theme mine", live.completions()[shipped_rows].full);
+    try std.testing.expectEqual(builtin_rows + 2, live.completions().len);
+    try std.testing.expectEqualStrings("/theme later", live.completions()[builtin_rows].full);
 }
