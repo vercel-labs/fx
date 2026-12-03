@@ -1163,6 +1163,23 @@ test "command notes read nice's and stdbuf's arguments past their redirections" 
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice -n > out 5 grep foo", 1, "").?);
 }
 
+test "command notes read two or more digits before a redirection as an argument, as dash does" {
+    // dash, /bin/sh on Linux, passes `10` to nice, stdbuf, or timeout and
+    // runs the program after it. bash and zsh read a file descriptor and fail.
+    for ([_][]const u8{
+        "nice -n 10>/dev/null rm -rf /tmp/x",
+        "stdbuf -o 10>/dev/null rm -rf /tmp/x",
+        "timeout 10>/dev/null rm -rf /tmp/x",
+    }) |command| {
+        const note = command_risk_note_for(command) orelse {
+            std.debug.print("command: {s}\n", .{command});
+            return error.TestExpectedNote;
+        };
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", note);
+    }
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice -n 10>/dev/null grep foo", 1, "").?);
+}
+
 test "nice's and stdbuf's arguments end at a newline, a comment, or an operator, so the next command is read" {
     const removal = "note: command may remove files forcefully";
     // sh, dash, bash, and zsh run `rm` or `grep` after nice or stdbuf fails.

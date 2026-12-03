@@ -2,6 +2,7 @@ const std = @import("std");
 const build_checkpoint = @import("build_checkpoint.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
+const ansi = @import("../../core/agent/presentation/ansi.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
 
 const Allocator = std.mem.Allocator;
@@ -799,7 +800,7 @@ fn appendAssistantContinuation(
                 .blockquote => |blockquote| {
                     try out.appendNTimes(alloc, ' ', blockquote.indent);
                     for (0..blockquote.depth) |_| {
-                        try out.appendSlice(alloc, "\x1b[2m\xe2\x94\x82 \x1b[22m");
+                        try ansi.writeMarked(alloc, out, shared_theme.current().quote_open, ansi.vertical_rule_prefix, .dim);
                     }
                 },
             }
@@ -1122,47 +1123,41 @@ fn dimCloseEnd(text: []const u8, start: usize) ?usize {
 }
 
 fn blockquoteMarkerEnd(text: []const u8, start: usize) ?usize {
-    const dim_open = "\x1b[2m";
-    const dim_close = "\x1b[22m";
+    const themed = shared_theme.current().quote_open;
     const vertical_rule = "\xe2\x94\x82";
 
-    var i = start;
-    if (!std.mem.startsWith(u8, text[i..], dim_open)) return null;
-    i += dim_open.len;
-    i = skipPacerDimReassertions(text, i);
+    var i = markerOpenEnd(text, start, themed) orelse return null;
+    i = skipPacerMarkerReassertions(text, i);
     if (!std.mem.startsWith(u8, text[i..], vertical_rule)) return null;
     i += vertical_rule.len;
-    i = skipPacerDimReassertions(text, i);
+    i = skipPacerMarkerReassertions(text, i);
     if (i >= text.len or text[i] != ' ') return null;
     i += 1;
-    i = skipPacerDimReassertions(text, i);
-    if (!std.mem.startsWith(u8, text[i..], dim_close)) return null;
-    return i + dim_close.len;
+    i = skipPacerMarkerReassertions(text, i);
+    return markerCloseEnd(text, i, themed);
 }
 
-/// Recognizes MarkdownProcessor's list prefix and pacer dim reassertions.
+/// Recognizes MarkdownProcessor's list prefix and pacer reassertions.
 fn listContinuationIndentWidth(text: []const u8, line_start: usize) ?usize {
-    const dim_open = "\x1b[2m";
-    const dim_close = "\x1b[22m";
+    const themed = shared_theme.current().list_marker_open;
     const bullet = "\xe2\x80\xa2";
 
     var i = line_start;
     while (i < text.len and text[i] == ' ') : (i += 1) {}
     const indent = i - line_start;
     if (taskMarkerWidth(text, i)) |task_width| return indent + task_width;
-    if (!std.mem.startsWith(u8, text[i..], dim_open)) return null;
-    i += dim_open.len;
-    i = skipPacerDimReassertions(text, i);
+    i = markerOpenEnd(text, i, themed) orelse return null;
+    i = skipPacerMarkerReassertions(text, i);
 
     if (dimTaskMarkerWidth(text, i)) |task_width| return indent + task_width;
 
     if (std.mem.startsWith(u8, text[i..], bullet)) {
         i += bullet.len;
-        i = skipPacerDimReassertions(text, i);
+        i = skipPacerMarkerReassertions(text, i);
         if (i >= text.len or text[i] != ' ') return null;
         i += 1;
-        i = skipPacerDimReassertions(text, i);
-        if (!std.mem.startsWith(u8, text[i..], dim_close)) return null;
+        i = skipPacerMarkerReassertions(text, i);
+        _ = markerCloseEnd(text, i, themed) orelse return null;
         return indent + 2;
     }
 
@@ -1170,14 +1165,13 @@ fn listContinuationIndentWidth(text: []const u8, line_start: usize) ?usize {
     while (i < text.len and text[i] >= '0' and text[i] <= '9') {
         i += 1;
         marker_width += 1;
-        i = skipPacerDimReassertions(text, i);
+        i = skipPacerMarkerReassertions(text, i);
     }
     if (marker_width == 0 or i >= text.len or (text[i] != '.' and text[i] != ')')) return null;
     i += 1;
     marker_width += 1;
-    i = skipPacerDimReassertions(text, i);
-    if (!std.mem.startsWith(u8, text[i..], dim_close)) return null;
-    i += dim_close.len;
+    i = skipPacerMarkerReassertions(text, i);
+    i = markerCloseEnd(text, i, themed) orelse return null;
     if (i >= text.len or text[i] != ' ') return null;
     i += 1;
 
@@ -1240,6 +1234,56 @@ fn skipPacerDimReassertions(text: []const u8, start: usize) usize {
     var i = start;
     while (std.mem.startsWith(u8, text[i..], reassert)) : (i += reassert.len) {}
     return i;
+}
+
+/// The end of a list or quote marker's open at `start`: dim, as the builtin
+/// themes draw it, or `themed`, the theme's color for the marker
+/// (`block_render.zig` `writeListLine` and `writeBlockquoteLine`).
+fn markerOpenEnd(text: []const u8, start: usize, themed: []const u8) ?usize {
+    const dim_open = "\x1b[2m";
+    if (std.mem.startsWith(u8, text[start..], dim_open)) return start + dim_open.len;
+    if (themed.len != 0 and std.mem.startsWith(u8, text[start..], themed)) return start + themed.len;
+    return null;
+}
+
+/// The end of the close that matches `markerOpenEnd`'s open.
+fn markerCloseEnd(text: []const u8, start: usize, themed: []const u8) ?usize {
+    const dim_close = "\x1b[22m";
+    if (std.mem.startsWith(u8, text[start..], dim_close)) return start + dim_close.len;
+    if (themed.len == 0) return null;
+    const close = shared_theme.closingFor(themed);
+    if (std.mem.startsWith(u8, text[start..], close)) return start + close.len;
+    return null;
+}
+
+/// Skips the pacer's restores inside a marker: a reset, then the opens it
+/// writes back (`pacer.zig` `SgrState.writeOpens`), which for a themed marker
+/// are its color and attributes rather than dim.
+fn skipPacerMarkerReassertions(text: []const u8, start: usize) usize {
+    const reset = "\x1b[0m";
+    var i = start;
+    while (std.mem.startsWith(u8, text[i..], reset)) {
+        i += reset.len;
+        while (sgrOpenEnd(text, i)) |end| i = end;
+    }
+    return i;
+}
+
+/// The end of an SGR at `start` that turns a style or a color on, never one
+/// that turns it off, so a marker's close is never skipped.
+fn sgrOpenEnd(text: []const u8, start: usize) ?usize {
+    if (!std.mem.startsWith(u8, text[start..], "\x1b[")) return null;
+    var i = start + 2;
+    while (i < text.len and (std.ascii.isDigit(text[i]) or text[i] == ';')) : (i += 1) {}
+    if (i >= text.len or text[i] != 'm') return null;
+    const body = text[start + 2 .. i];
+    const first = body[0 .. std.mem.findScalar(u8, body, ';') orelse body.len];
+    const param = std.fmt.parseInt(u8, first, 10) catch return null;
+    const opens = switch (param) {
+        1, 2, 3, 4, 9, 38, 48, 30...37, 90...97 => true,
+        else => false,
+    };
+    return if (opens) i + 1 else null;
 }
 
 test "wrapAssistantText preserves explicit paragraph indentation" {
@@ -1529,6 +1573,33 @@ test "wrapAssistantText recognizes paced list markers" {
     );
     defer alloc.free(blockquote);
     try std.testing.expectEqualStrings("\x1b[2m\xe2\x94\x82\x1b[0m\x1b[2m \x1b[0m\x1b[2m\x1b[22mabcde\n\x1b[2m\xe2\x94\x82 \x1b[22mfghij", blockquote);
+}
+
+test "wrapAssistantText recognizes paced list and quote markers in a theme's colors" {
+    const alloc = std.testing.allocator;
+    var theme = shared_theme.fx_dark;
+    theme.list_marker_open = "\x1b[1;38;5;2m";
+    theme.quote_open = "\x1b[38;2;240;240;240m";
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+
+    // The pacer restores a bold color as a reset, bold, and the color.
+    const list_restore = "\x1b[0m\x1b[1m\x1b[1;38;5;2m";
+    const unordered_marker = "\x1b[1;38;5;2m\xe2\x80\xa2" ++ list_restore ++ " " ++ list_restore ++ "\x1b[39m\x1b[22m";
+    const unordered = try wrapAssistantText(alloc, unordered_marker ++ "abcdefghij", 7);
+    defer alloc.free(unordered);
+    try std.testing.expectEqualStrings(unordered_marker ++ "abcde\n  fghij", unordered);
+
+    const ordered_marker = "\x1b[1;38;5;2m1" ++ list_restore ++ "2" ++ list_restore ++ "." ++ list_restore ++ "\x1b[39m\x1b[22m";
+    const ordered = try wrapAssistantText(alloc, ordered_marker ++ " abcdefgh", 10);
+    defer alloc.free(ordered);
+    try std.testing.expectEqualStrings(ordered_marker ++ " abcdef\n    gh", ordered);
+
+    const quote_restore = "\x1b[0m\x1b[38;2;240;240;240m";
+    const rail = "\x1b[38;2;240;240;240m\xe2\x94\x82" ++ quote_restore ++ " " ++ quote_restore ++ "\x1b[39m";
+    const blockquote = try wrapAssistantText(alloc, rail ++ "abcdefghij", 7);
+    defer alloc.free(blockquote);
+    try std.testing.expectEqualStrings(rail ++ "abcde\n\x1b[38;2;240;240;240m\xe2\x94\x82 \x1b[39mfghij", blockquote);
 }
 
 test "wrapAssistantText indents paren-style ordered list continuations" {

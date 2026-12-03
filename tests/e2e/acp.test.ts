@@ -17166,6 +17166,41 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a removal after nice -n 10>/dev/null gets its note, as dash runs it",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-digits-risk-note-");
+      // dash, /bin/sh on Linux, passes `10` to nice and runs `rm`; bash reads a file descriptor and fails. With
+      // one digit, every shell passes `rm` as the value of `-n`, so nothing is removed.
+      const gateway = startFakeGateway([
+        fakeShellRun("digits_note_1", "nice -n 10>/dev/null rm -rf /tmp/x"),
+        fakeShellRun("digits_note_2", "nice -n 2>/dev/null rm -rf /tmp/x"),
+        finalText("both commands refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the two commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const titles = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) => message.params.toolCall.title);
+        expect(titles).toEqual([
+          "shell.run nice -n 10>/dev/null rm -rf /tmp/x (risk: command may remove files forcefully; safer: inspect targets first)",
+          "shell.run nice -n 2>/dev/null rm -rf /tmp/x",
+        ]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "explicit rejection blocks execution with a failed terminal status",
     async () => {
       const root = createIsolatedRoot("fx-acp-permission-reject-");
