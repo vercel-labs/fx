@@ -334,6 +334,38 @@ class ZigImportsTests(unittest.TestCase):
             result.stderr,
         )
 
+    def test_the_agents_check_finds_a_crossing_with_cdpath_exported(self) -> None:
+        # With CDPATH set, cd on a relative folder prints the folder it enters,
+        # which doubled the captured path, so the check skipped the import.
+        shutil.copy(ROOT / "scripts" / "check-agents-boundary.sh", self.repo / "scripts" / "check-agents-boundary.sh")
+        self.write("src/core/agents/agents.zig", 'const helper = @import("../../helper.zig");\n')
+        self.write("src/helper.zig", 'const view = @import("ui/view.zig");\n')
+        self.write("src/ui/view.zig", "")
+        git(self.repo, "add", "-A")
+        elsewhere = pathlib.Path(self.temp.name) / "elsewhere"
+        (elsewhere / "src").mkdir(parents=True)
+        for cdpath in (None, ".", f".:{elsewhere}"):
+            env = {k: v for k, v in os.environ.items() if k != "CDPATH"}
+            if cdpath is not None:
+                env["CDPATH"] = cdpath
+            with self.subTest(cdpath=cdpath):
+                result = subprocess.run(
+                    ["bash", "scripts/check-agents-boundary.sh"], cwd=self.repo, capture_output=True, text=True, env=env
+                )
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn('leads to src/helper.zig:1:@import("ui/view.zig")', result.stderr)
+
+    def test_every_captured_cd_in_a_shell_script_clears_cdpath(self) -> None:
+        # A cd inside $(...) on a relative path prints the folder when CDPATH
+        # is set, and that text becomes part of what the script captured.
+        files = subprocess.run(["git", "ls-files", "*.sh"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
+        for name in files:
+            for number, line in enumerate((ROOT / name).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+                for match in re.finditer(r"\$\(\s*(CDPATH='' )?cd\b", code):
+                    with self.subTest(file=name, line=number):
+                        self.assertIsNotNone(match.group(1), line.strip())
+
     def test_the_agents_check_reads_a_target_that_holds_the_text_an_import_line_has(self) -> None:
         # The target holds ":1:@import(", which the line's own split is made
         # of; only the line's own has a quote after it, so the file name and

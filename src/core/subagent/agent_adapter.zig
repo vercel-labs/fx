@@ -337,6 +337,7 @@ pub fn run(
             .outcome_allocator = turn.alloc,
             .user_hooks = config.user_hooks,
             .trust_required = config.hooks_trust_required,
+            .parent_session_id = admission.parent_id,
         },
         .{
             .system_prompt = child_system_prompt,

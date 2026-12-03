@@ -261,6 +261,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_HISTORY_SLICE_BYTES": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_INPUT_LOOP_NETWORK_GUARD": {
       "job": "test",
       "stability": "internal"

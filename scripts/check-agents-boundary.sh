@@ -53,7 +53,7 @@ while read_import; do
   if [[ "$import_file" == */* ]]; then source_dir="${import_file%/*}"; fi
   target_dir="."
   if [[ "$import_target" == */* ]]; then target_dir="${import_target%/*}"; fi
-  target_dir="$(cd -- "$source_dir/$target_dir" 2>/dev/null && pwd -P)" || continue
+  target_dir="$(CDPATH='' cd -- "$source_dir/$target_dir" 2>/dev/null && pwd -P)" || continue
   target="$target_dir/${import_target##*/}"
   [[ -f "$target" ]] || continue
   case "$target" in "$repo_root/$folder/"*) continue ;; esac

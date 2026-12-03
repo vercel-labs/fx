@@ -137,26 +137,31 @@ export function cleanupIsolatedTestHome(home: string): void {
   rmSync(home, { recursive: true, force: true });
 }
 
-function createEvalHome(): string {
+export function createEvalHome(): string {
   // Keep eval homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const home = mkdtempSync(join("/tmp", HOME_PREFIX));
-  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(
-    join(home, ".fx", "settings.json"),
-    JSON.stringify({
-      permission_mode: "auto",
-      permission: {
-        bash: "allow",
-        edit: "allow",
-        read: "allow",
-      },
-    }) + "\n",
-    { mode: 0o600 },
-  );
-  return home;
+  try {
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({
+        permission_mode: "auto",
+        permission: {
+          bash: "allow",
+          edit: "allow",
+          read: "allow",
+        },
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    return home;
+  } catch (err) {
+    cleanupEvalHome(home);
+    throw err;
+  }
 }
 
-function cleanupEvalHome(home: string): void {
+export function cleanupEvalHome(home: string): void {
   rmSync(home, { recursive: true, force: true });
 }
 
@@ -197,9 +202,10 @@ export async function runEval(
   const { timeoutSec = 300, model = EVAL_MODEL, setup } = opts;
 
   const workDir = opts.cwd ?? createWorkDir();
-  const home = createEvalHome();
+  let home: string | undefined;
 
   try {
+    home = createEvalHome();
     if (setup) {
       await setup(workDir);
     }
@@ -296,7 +302,7 @@ export async function runEval(
       workDir,
     };
   } finally {
-    cleanupEvalHome(home);
+    if (home) cleanupEvalHome(home);
   }
 }
 
@@ -628,6 +634,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_WEB_FETCH_DNS_READY",
   "FX_TEST_WEB_FETCH_DNS_RELEASE",
   "FX_TEST_GREP_RELEASE",
+  "FX_TEST_HISTORY_SLICE_BYTES",
   "FX_TEST_ACP_PROMPT_TERMINAL_READY",
   "FX_TEST_ACP_PROMPT_REAP_READY",
   "FX_TEST_ACP_PROMPT_RELEASE",

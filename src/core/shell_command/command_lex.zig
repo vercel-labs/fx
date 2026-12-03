@@ -384,9 +384,35 @@ pub fn redirection_kind(value: []const u8) ?RedirectionKind {
     return null;
 }
 
+/// The control operators that end a command in a list or a pipeline.
+const list_operators = [_][]const u8{ ";", "|", "||", "&", "&&" };
+
 /// The control operators that `tokenize_argv` gives as tokens of their own,
-/// the ones control_operator_len reads.
-pub const control_operators = [_][]const u8{ ";", "(", ")", "{", "}", "|", "||", "&", "&&" };
+/// the ones control_operator_len reads: the list operators and the ones
+/// that group commands.
+pub const control_operators = list_operators ++ [_][]const u8{ "(", ")", "{", "}" };
+
+/// Whether `value` is one of `list_operators`.
+pub fn isListOperator(value: []const u8) bool {
+    return isOneOf(&list_operators, value);
+}
+
+/// Whether `value` is one of `control_operators`.
+pub fn isControlOperator(value: []const u8) bool {
+    return isOneOf(&control_operators, value);
+}
+
+fn isOneOf(operators: []const []const u8, value: []const u8) bool {
+    for (operators) |operator| {
+        if (std.mem.eql(u8, operator, value)) return true;
+    }
+    return false;
+}
+
+/// The bytes after which a new word starts, so a `#` there starts a
+/// comment: the shell's blanks and newline, and the bytes of its operators
+/// and redirections.
+pub const word_delimiters = whitespace ++ ";&|()<>";
 
 /// How many bytes the control operator at `start` spans: `||` and `&&` can
 /// have line continuations between their two bytes. Null for other bytes.
@@ -755,6 +781,20 @@ test "tokenize_argv emits redirection operators as tokens" {
     try std.testing.expectEqualStrings("<<", argv.tokens[12].value);
     try std.testing.expectEqualStrings("<<<", argv.tokens[14].value);
     try std.testing.expectEqualStrings("<&", argv.tokens[16].value);
+}
+
+test "the list operators are the control operators that end a command" {
+    for (list_operators) |operator| {
+        try std.testing.expect(isListOperator(operator));
+        try std.testing.expect(isControlOperator(operator));
+    }
+    for ([_][]const u8{ "(", ")", "{", "}" }) |operator| {
+        try std.testing.expect(!isListOperator(operator));
+        try std.testing.expect(isControlOperator(operator));
+    }
+    for ([_][]const u8{ "", ">", "2>&1", ";;", "|&", "&>" }) |text| {
+        try std.testing.expect(!isControlOperator(text));
+    }
 }
 
 test "each control operator in the shared list is one token, and no other byte starts one" {

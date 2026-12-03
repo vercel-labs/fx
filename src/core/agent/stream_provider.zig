@@ -496,6 +496,15 @@ test "the messages lane takes no system message" {
     }, &.{.{ .role = .user, .content = "question" }}));
 }
 
+/// Which agent of a session sends a request, for the provider's trace headers.
+pub const AgentTrace = struct {
+    kind: Kind,
+    /// A subagent's parent session id, borrowed for the request.
+    parent_session_id: ?[]const u8 = null,
+
+    pub const Kind = enum { main, subagent };
+};
+
 /// Borrowed typed request. Providers own validation, wire serialization,
 /// endpoint selection, headers, HTTP, and stream reduction.
 pub const ModelRequest = struct {
@@ -504,6 +513,8 @@ pub const ModelRequest = struct {
     purpose: observation.ModelPurpose = .agent,
     credential: types.CredentialLease,
     session_id: ?[]const u8 = null,
+    /// Null when the sending agent is unknown.
+    agent_trace: ?AgentTrace = null,
     model: []const u8,
     retry_count: usize,
     instructions: []const types.ChatMessage = &.{},

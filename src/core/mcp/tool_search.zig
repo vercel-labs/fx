@@ -945,13 +945,36 @@ fn expectConsistentSearchPage(
     try std.testing.expect(schema_bytes <= limits.mcp_selected_schema_bytes.effectiveBytes());
 }
 
+/// The reads of `fuzzText` that make a text of `piece` said `repeats` times.
+fn fuzzTextSeed(comptime piece: []const u8, comptime repeats: u16) [3]@import("fuzz_seed").Read {
+    const at = for (fuzz_text_pieces, 0..) |known, i| {
+        if (std.mem.eql(u8, known, piece)) break i;
+    } else @compileError("not a fuzz text piece: " ++ piece);
+    return .{ .{ .int = piece.len * repeats }, .{ .int = at }, .{ .int = repeats } };
+}
+
 test "MCP search pages agree with the schemas they load under fuzzed tools and limits" {
+    const fuzz_seed = @import("fuzz_seed");
+    const Read = fuzz_seed.Read;
+    // A limit is its kind (0 off, 1 the default, 3 a byte count) and, for a byte count, the bytes.
+    const default_limit = [_]Read{.{ .int = 1 }};
+    const wide_tool = comptime [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("\x01", 1);
     try std.testing.fuzz({}, fuzzSearchPage, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &([_][]const u8{
             "",
-            "\x03\x01\x08\x00\x00\x08\x00\x00\x08\x00\x00",
-            "\x06\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        }) ++ @import("fuzz_corpus").mcp_search_page.*),
+            // Three tools under server instructions: the schema budget loads the first, whose
+            // description is past the description limit, and the others are cut.
+            fuzz_seed.encode(&([_]Read{ .{ .int = 3 }, .{ .int = 1 } } ++ fuzzTextSeed("</tool>", 3) ++
+                [_]Read{.{ .int = 0 }} ++ fuzzTextSeed("\u{1f600}", 30) ++
+                [_]Read{.{ .int = 500 }} ++ fuzzTextSeed("word ", 40) ++
+                [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("&amp;", 200) ++
+                [_]Read{ .{ .int = 3 }, .{ .int = 64 } } ++ default_limit ++ [_]Read{ .{ .int = 3 }, .{ .int = 300 }, .{ .int = 0 }, .{ .int = 3 } })),
+            // Six tools with no instructions and the widest schemas, under budgets that load none: each
+            // one-byte description, encoded as \u0001, is one byte past the description limit.
+            fuzz_seed.encode(&([_]Read{ .{ .int = 6 }, .{ .int = 0 } } ++
+                wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++
+                [_]Read{ .{ .int = 3 }, .{ .int = 5 }, .{ .int = 3 }, .{ .int = 2000 }, .{ .int = 3 }, .{ .int = 0 } } ++ default_limit ++ [_]Read{.{ .int = 20 }})),
+        } ++ @import("fuzz_corpus").mcp_search_page.*),
     });
 }
 

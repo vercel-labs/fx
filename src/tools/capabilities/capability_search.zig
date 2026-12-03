@@ -1,4 +1,5 @@
 const std = @import("std");
+const io_mod = @import("../../core/shared/io.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const result_store = @import("../../core/session/result_store.zig");
@@ -341,6 +342,42 @@ test "capability search reads a padded MCP result in the scratch allocator and l
     const result = try search(ctx, .{ .query = &query, .kind = .mcp });
     switch (result) {
         .success => |output| try std.testing.expect(std.mem.find(u8, output, "\"state\":\"no_match\"") != null),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "capability search reads a skill with a 62 KiB description in the scratch allocator and leaves only its output in the turn" {
+    // The frontmatter of a skill may hold up to 64 KiB, so this description is as long as one can be.
+    const skill_text = "---\nname: long\ndescription: " ++ text_utils.repeat("x", 62 * 1024) ++ "\n---\nBODY\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "skills/long");
+    var file = try tmp.dir.createFile(io_mod.getIo(), "skills/long/SKILL.md", .{});
+    defer file.close(io_mod.getIo());
+    try file.writeStreamingAll(io_mod.getIo(), skill_text);
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const skills_dir = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "skills");
+    defer std.testing.allocator.free(skills_dir);
+
+    // The query matches only this skill, so the skills the environment adds stay out of the result.
+    const query = try lexical_relevance.prepare("long");
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = turn.allocator(),
+        .scratch_allocator = std.testing.allocator,
+        .workspace_root = root,
+        .skills_dir = skills_dir,
+    };
+    const result = try search(ctx, .{ .query = &query, .kind = .skill });
+    switch (result) {
+        .success => |output| {
+            try std.testing.expect(std.mem.find(u8, output, "\"name\":\"long\"") != null);
+            // The skill search shows 1 KiB of a description, not the 62 KiB in the file.
+            try std.testing.expect(std.mem.find(u8, output, text_utils.repeat("x", 1025)) == null);
+        },
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expect(turn.requested_bytes < 4096);
