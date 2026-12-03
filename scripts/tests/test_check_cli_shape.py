@@ -178,6 +178,12 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual(check, problems[0].check)
         self.assertIn(fragment, problems[0].message)
 
+    def test_the_real_config_option_file_writes_the_config_options(self) -> None:
+        # A move that leaves the check naming a file that no longer writes them makes every run option look stale.
+        root = pathlib.Path(__file__).resolve().parents[2]
+        text = (root / check_cli_shape.ACP_SESSIONS).read_text(encoding="utf-8")
+        self.assertGreaterEqual(len(set(check_cli_shape.ACP_CONFIG_ID.findall(text))), 3)
+
     def test_clean_tree_passes_and_test_blocks_are_ignored(self) -> None:
         self.assertEqual([], self.run_check())
 
