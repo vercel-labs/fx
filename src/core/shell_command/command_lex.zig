@@ -148,6 +148,12 @@ pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegme
     return segments.toOwnedSlice(alloc);
 }
 
+/// `text` without the blanks, newlines, and line continuations at its ends,
+/// which run no command, as trim_segment cuts a pipe segment.
+pub fn trimCommand(text: []const u8) []const u8 {
+    return trim_segment(text, 0, text.len).text;
+}
+
 /// The segment without the blanks, newlines, and line continuations at its
 /// ends, which run no command. An escaped blank, as in `x\ `, is part of the
 /// last word, and a `\` and newline go together, so the segment never ends
@@ -732,6 +738,7 @@ test "a redirection split by a line continuation is one operator token" {
     const alloc = std.testing.allocator;
     for ([_][2][]const u8{
         .{ "echo a >\\\n&2", "echo a >& 2" },
+        .{ "echo a >\\\n\\\n&2", "echo a >& 2" },
         .{ "printf x >\\\n| out", "printf x >| out" },
         .{ "echo a >\\\n>out", "echo a >> out" },
         .{ "echo a &\\\n>out", "echo a &> out" },
@@ -755,6 +762,12 @@ test "a redirection split by a line continuation is one operator token" {
     defer argv.deinit(alloc);
     // The token's raw text keeps the bytes the shell read, continuation and all.
     try std.testing.expectEqualStrings(">\\\n&", argv.tokens[2].raw);
+
+    // An escaped `\` before a newline is no continuation, so `>` stays alone.
+    var plain = try tokenize_argv(alloc, "echo a >\\\\\n&2");
+    defer plain.deinit(alloc);
+    try std.testing.expectEqualStrings(">", plain.tokens[2].value);
+    try std.testing.expectEqualStrings("\\", plain.tokens[3].value);
 }
 
 test "pipe_segments reports unbalanced quotes" {
@@ -791,6 +804,18 @@ test "pipe segments keep a line continuation and an escaped blank whole at their
         .{ "\\>| grep", &.{ "\\>", "grep" } },
         .{ "printf x\\ | cat", &.{ "printf x\\ ", "cat" } },
         .{ "ls |\\\n grep x", &.{ "ls", "grep x" } },
+        .{ "printf x\\\t| cat", &.{ "printf x\\\t", "cat" } },
+        .{ "printf x\\   | cat", &.{ "printf x\\ ", "cat" } },
+        .{ "ls | \\  | cat", &.{ "ls", "\\ ", "cat" } },
+        // An even run of backslashes quotes no newline or blank after it, and
+        // an odd run quotes the last one.
+        .{ "echo a\\\\\n| cat", &.{ "echo a\\\\", "cat" } },
+        .{ "echo a\\\\\\\n| cat", &.{ "echo a\\\\", "cat" } },
+        .{ "echo a\\\\ | cat", &.{ "echo a\\\\", "cat" } },
+        .{ "echo a\\\\\\ | cat", &.{ "echo a\\\\\\ ", "cat" } },
+        // A segment of only line continuations is empty.
+        .{ "\\\n", &.{""} },
+        .{ "ls | \\\n\\\n", &.{ "ls", "" } },
     }) |case| {
         const segments = try pipe_segments(alloc, case[0]);
         defer alloc.free(segments);
@@ -984,11 +1009,11 @@ test "wrapper_strip_argv declines ambiguous wrappers" {
 /// Pieces of generated commands, weighted toward the quoting, escapes, and
 /// operators where two readings of a command can disagree.
 const fuzz_fragments = [_][]const u8{
-    " ",    "\t", "a",    "-x", "=",  "'",    "\"",     "\\",
-    "\\ ",  "''", "\"\"", "|",  "||", "&",    "&&",     ";",
-    "(",    ")",  ">",    ">>", "<",  "2>&1", "&>",     "<<<",
-    ">|",   "$",  "`",    "#",  "\n", "\r",   "\u{e9}", "\x00",
-    "\xff",
+    " ",    "\t",   "a",    "-x", "=",  "'",    "\"",     "\\",
+    "\\ ",  "''",   "\"\"", "|",  "||", "&",    "&&",     ";",
+    "(",    ")",    ">",    ">>", "<",  "2>&1", "&>",     "<<<",
+    ">|",   "$",    "`",    "#",  "\n", "\r",   "\u{e9}", "\x00",
+    "\xff", "\\\n", "\\\t",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1018,7 +1043,19 @@ fn fuzzTokenize(_: void, smith: *std.testing.Smith) !void {
         return;
     };
     defer argv.deinit(alloc);
-    alloc.free(try pipe_segments(alloc, command));
+
+    // Each pipe segment is the command's bytes between its bounds, in order,
+    // and lexes on its own: it never ends in a `\` that escapes nothing.
+    const segments = try pipe_segments(alloc, command);
+    defer alloc.free(segments);
+    var segment_end: usize = 0;
+    for (segments) |segment| {
+        try std.testing.expect(segment_end <= segment.start and segment.start <= segment.end and segment.end <= command.len);
+        try std.testing.expectEqualStrings(command[segment.start..segment.end], segment.text);
+        var segment_argv = try tokenize_argv(alloc, segment.text);
+        segment_argv.deinit(alloc);
+        segment_end = segment.end;
+    }
 
     var previous_end: usize = 0;
     for (argv.tokens) |token| {
