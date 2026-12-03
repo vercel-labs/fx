@@ -2804,6 +2804,31 @@ const App = struct {
         self.startModelCacheWarmup();
     }
 
+    /// Keeps a typed `/model <name>` until the catalog loads, and starts a
+    /// load when none runs. `app_commands` `collectHeldModelQueryFacts`
+    /// finishes it when the load ends.
+    pub fn holdModelQueryForCatalog(self: *App, query: []const u8) !void {
+        try self.model_cache.holdModelQuery(query);
+        if (!self.isModelCacheLoading()) self.startModelCacheWarmup();
+    }
+
+    /// Drops a typed `/model <name>` still waiting for the catalog when the
+    /// screen moves to another agent: the name was for the agent leaving, and
+    /// the notice goes on its screen, which is still shown. Never fails.
+    pub fn dropHeldModelQueryForScreenChange(self: *App) void {
+        const query = self.model_cache.takeHeldModelQuery() orelse return;
+        defer self.alloc.free(query);
+        debug_trace.logf("catalog", "held model query dropped reason=screen_changed bytes={d}", .{query.len});
+        const message = self.alloc.print("Model not changed: you left this chat before the model list loaded. Run /model {f} again.", .{text_utils.terminalSafe(query)}) catch |err| {
+            debug_trace.logf("catalog", "held model query notice dropped err={s}", .{@errorName(err)});
+            return;
+        };
+        defer self.alloc.free(message);
+        self.writeDomainNotice(.{ .topic = "model", .tone = .warning, .body = message }, true) catch |err| {
+            debug_trace.logf("catalog", "held model query notice dropped err={s}", .{@errorName(err)});
+        };
+    }
+
     pub fn isModelCacheLoading(self: *App) bool {
         // The catalog load waits for a deferred launch credential.
         return self.model_cache.isLoading() or AuthAppRuntime.startupCredentialPending(self);
@@ -3729,6 +3754,7 @@ const App = struct {
             TokenPassCheckRuntime.observeCatalog(self);
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
+        try app_commands.Handlers(App).collectHeldModelQueryFacts(self, self.screenAgent());
         if (try app_commands.Handlers(App).collectUsageDashboardFacts(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }

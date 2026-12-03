@@ -442,7 +442,26 @@ pub fn Commands(comptime App: type) type {
                 return;
             }
 
-            const resolved = try resolveModelQuery(app, query);
+            const resolved = (try resolveModelQuery(app, query)) orelse {
+                // No catalog is loaded yet: the query waits for the load off
+                // the input loop, and `applyHeldModelQuery` finishes it.
+                if (comptime @hasDecl(App, "holdModelQueryForCatalog")) {
+                    try app.holdModelQueryForCatalog(query);
+                    const message = try app.alloc.print("Loading the model list to find {f}.", .{text_utils.terminalSafe(query)});
+                    defer app.alloc.free(message);
+                    try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = message }, true);
+                }
+                return;
+            };
+            defer app.alloc.free(resolved);
+            try setResolvedModel(app, agent, resolved, true);
+        }
+
+        /// Finishes a `/model <name>` that waited for the catalog, once the
+        /// load has ended: the name resolves against the loaded list, or goes
+        /// as typed when the load failed, as a typed name no model matches does.
+        pub fn applyHeldModelQuery(app: *App, agent: *AppAgent, query: []const u8) !void {
+            const resolved = (try resolveModelQueryFromCache(app, query)) orelse try app.alloc.dupe(u8, query);
             defer app.alloc.free(resolved);
             try setResolvedModel(app, agent, resolved, true);
         }
@@ -1507,7 +1526,20 @@ pub fn Commands(comptime App: type) type {
             return app.fetchModelIds();
         }
 
-        fn resolveModelQuery(app: *App, query: []const u8) ![]u8 {
+        /// The model `query` names in the loaded catalog, the query as typed
+        /// when the catalog matches nothing, or null when no catalog is loaded.
+        /// Caller owns the returned text.
+        fn resolveModelQueryFromCache(app: *App, query: []const u8) !?[]u8 {
+            var ids = (try app.snapshotCachedModelIds(app.alloc)) orelse return null;
+            defer freeStringList(app.alloc, &ids);
+            return (try resolveModelQueryFromIds(app.alloc, ids.items, query)) orelse try app.alloc.dupe(u8, query);
+        }
+
+        /// The model `query` names, or null when it must wait for the catalog
+        /// to load. An app that can hold the query never fetches the list here,
+        /// on the input loop (RULES.md R2.1). Caller owns the returned text.
+        fn resolveModelQuery(app: *App, query: []const u8) !?[]u8 {
+            if (comptime @hasDecl(App, "holdModelQueryForCatalog")) return resolveModelQueryFromCache(app, query);
             if (try app.snapshotCachedModelIds(app.alloc)) |snapshot| {
                 var ids = snapshot;
                 defer freeStringList(app.alloc, &ids);
@@ -1517,7 +1549,7 @@ pub fn Commands(comptime App: type) type {
             }
 
             var ids = fetchModelIds(app) catch {
-                return app.alloc.dupe(u8, query);
+                return try app.alloc.dupe(u8, query);
             };
             defer freeStringList(app.alloc, &ids);
 
@@ -1525,7 +1557,7 @@ pub fn Commands(comptime App: type) type {
                 return resolved;
             }
 
-            return app.alloc.dupe(u8, query);
+            return try app.alloc.dupe(u8, query);
         }
 
         fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool) !void {

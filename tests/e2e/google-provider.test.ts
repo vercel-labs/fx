@@ -152,7 +152,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) cleanupIsolatedTestHome(root);
 });
 
-function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: object } = {}) {
+function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: object; holdModelList?: Promise<void>; refuseModelList?: boolean } = {}) {
   const root = realpathSync(createIsolatedTestHome());
   roots.push(root);
   const home = join(root, "home");
@@ -193,6 +193,8 @@ function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: 
       allRequests.push(recorded);
       if (request.method === "GET" && url.pathname === "/v1beta/models") {
         modelListRequests.push(recorded);
+        if (options.holdModelList) await options.holdModelList;
+        if (options.refuseModelList) return Response.json({ error: { code: 500, message: "list down" } }, { status: 500 });
         return Response.json(options.modelList ?? FAKE_MODEL_LIST);
       }
       if (isTitleGenerationRequest(body)) {
@@ -712,6 +714,120 @@ describe("Google provider (Gemini API key)", () => {
       proxy.close();
       rmSync(caDir, { recursive: true, force: true });
     }
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI /model <name> typed before the model list loads waits for it off the input loop, then switches", async () => {
+    let releaseList!: () => void;
+    const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
+    const f = createGeminiFixture(() => textTurnResponse("CARBON_OK"), { holdModelList: listHeld });
+    const stderrPath = join(f.root, "model-query-stderr.log");
+    writeFileSync(stderrPath, "");
+    // TmuxSession sets FX_TEST_INPUT_LOOP_NETWORK_GUARD=1, so a request on the
+    // input loop ends fx with a panic.
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google" },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      // "carbon" names no model id, so fx needs Google's list to resolve it.
+      await session.sendText("/model carbon");
+      await session.sendLiteral("still typing");
+      await session.waitForText("still typing", 5_000);
+      releaseList();
+      await session.waitForText("Switched to gemini-4-carbon", TIMEOUT);
+      await session.sendKeys("C-u");
+      await session.sendText("Answer on carbon.");
+      await session.waitForReplyAndTurnEnd("CARBON_OK", TIMEOUT);
+      expect(f.requests.at(-1)!.body.model).toBe("gemini-4-carbon");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd()).toBe(true);
+    } finally {
+      releaseList();
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI /model <name> still waiting for the model list is dropped, with a notice, when the person switches to another instance", async () => {
+    let releaseList!: () => void;
+    const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
+    const f = createGeminiFixture(() => textTurnResponse("ANSWER_OK"), { holdModelList: listHeld });
+    const stderrPath = join(f.root, "model-query-switch-stderr.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --instances 2`,
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google" },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    const switchTo = async (key: "Up" | "Down", shown: string) => {
+      await session.sendKeys("C-x");
+      await session.waitForText("enter switch", 10_000);
+      await session.sendKeys(key);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes(shown) && !pane.includes("enter switch"), 15_000);
+      await session.waitForComposer(15_000);
+    };
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/model carbon");
+      await session.waitForText("Loading the model list to find carbon.", 5_000);
+      // The query was typed for instance 1, so it must not switch instance 2.
+      await switchTo("Down", "fx 2/2");
+      releaseList();
+      await switchTo("Up", "fx 1/2");
+      await session.waitForText("Model not changed: you left this chat before the model list loaded. Run /model carbon again.", 5_000);
+      await session.sendText("Answer on the first instance.");
+      await session.waitForReplyAndTurnEnd("ANSWER_OK", TIMEOUT);
+      await switchTo("Down", "fx 2/2");
+      await session.sendText("Answer on the second instance.");
+      await session.waitForPane(() => f.requests.length === 2, TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      expect(f.requests.map((request) => request.body.model)).not.toContain("gemini-4-carbon");
+      expect(await session.captureFullScrollback()).not.toContain("Switched to gemini-4-carbon");
+    } finally {
+      releaseList();
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI /model <name> typed while Google's list fails resolves against the built-in list once the load ends", async () => {
+    let releaseList!: () => void;
+    const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
+    const f = createGeminiFixture(() => textTurnResponse("CARBON_OK"), { holdModelList: listHeld, refuseModelList: true });
+    const stderrPath = join(f.root, "model-query-refused-stderr.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google" },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/model carbon");
+      releaseList();
+      await session.waitForText("Switched to gemini-4-carbon", TIMEOUT);
+      await session.sendText("Answer on carbon.");
+      await session.waitForReplyAndTurnEnd("CARBON_OK", TIMEOUT);
+      expect(f.requests.at(-1)!.body.model).toBe("gemini-4-carbon");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd()).toBe(true);
+    } finally {
+      releaseList();
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
 
   test.skipIf(!tmuxAvailable())("TUI trace names google as each call's provider and keeps the gateway kind", async () => {
