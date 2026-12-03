@@ -1508,6 +1508,7 @@ pub fn doctorWith(store: *Store, alloc: Allocator, options: DoctorOptions) !Doct
     for (to_check.items, 0..) |id, done| {
         options.tell(done, to_check.items.len);
         if (options.stopRequested()) {
+            debug_trace.logf("session", "event=sessions_v2_doctor_skipped session={s}", .{id});
             report.unfinished += 1;
             continue;
         }
@@ -1564,6 +1565,7 @@ fn doctorV1(store: *Store, alloc: Allocator, report: *Doctor, limit: usize, stop
     }
     for (roots) |root| {
         if (sm.Stop.now(stop)) {
+            debug_trace.logf("session", "event=doctor_v1_stopped session={s}", .{root.id});
             complete = false;
             break;
         }
@@ -6555,6 +6557,11 @@ fn keptChildrenUntil(store: *Store, alloc: Allocator, stop: ?sm.Stop, complete: 
     }
     try kept.ensureTotalCapacity(alloc, strays.len);
     for (strays) |stray| {
+        if (sm.Stop.now(stop)) {
+            debug_trace.logf("convert", "action=KeptChildrenCancelled session={s}", .{stray.id});
+            complete.* = false;
+            break;
+        }
         const verdict = try strayReason(store, alloc, stray);
         errdefer alloc.free(verdict.reason);
         debug_trace.logf("convert", "action=KeptChild session={s} reason=\"{s}\"", .{ stray.id, verdict.reason });
