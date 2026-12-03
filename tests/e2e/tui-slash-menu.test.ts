@@ -1335,6 +1335,57 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   }
 
   test(
+    "the /model highlights skip mini, nano, oss, and safeguard variants only when the word stands alone",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      // Test names hold each variant inside a longer word; the openai ids
+      // are real variants, newer than openai/gpt-5.4.
+      const catalog = [
+        ["openai/gpt-5.4-mini", 600], ["openai/gpt-5-nano", 590], ["openai/gpt-oss-120b", 580], ["openai/gpt-oss-safeguard-20b", 570],
+        ["openai/gpt-5.4", 500], ["acme/test-minimal", 500], ["acme/test-ossified", 490], ["acme/test-plain-1", 100], ["acme/test-plain-2", 90],
+        ["zeta/test-nanoid", 500], ["zeta/test-safeguarded", 490], ["zeta/test-plain-1", 100], ["zeta/test-plain-2", 90],
+      ].map(([id, released]) => ({ id, type: "language", released, tags: ["tool-use"] }));
+      gateway = startFakeGateway([], { models: catalog });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-picker-variants-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 45,
+        stderrPath: fixture.stderrPath,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("/model");
+      // Each model is a row of its own; a row's index is its place in the list.
+      const rows = (value: string) => value.split("\n").map((line) => line.trim());
+      const pane = await session.waitForPane((value) => ["acme/test-minimal", "zeta/test-plain-2", "openai/gpt-5.4"].every((id) => rows(value).includes(id)), 15_000);
+      const at = (id: string) => {
+        const index = rows(pane).indexOf(id);
+        expect(index, `${id} in:\n${pane}`).toBeGreaterThanOrEqual(0);
+        return index;
+      };
+      // The highlights come first: openai/gpt-5.4 before the standalone variants.
+      for (const variant of ["openai/gpt-5.4-mini", "openai/gpt-5-nano", "openai/gpt-oss-120b", "openai/gpt-oss-safeguard-20b"]) {
+        expect(at("openai/gpt-5.4"), variant).toBeLessThan(at(variant));
+      }
+      // A variant inside a longer word takes a highlight ahead of the older plain model.
+      expect(at("acme/test-minimal")).toBeLessThan(at("acme/test-plain-1"));
+      expect(at("acme/test-ossified")).toBeLessThan(at("acme/test-plain-1"));
+      expect(at("zeta/test-nanoid")).toBeLessThan(at("zeta/test-plain-1"));
+      expect(at("zeta/test-safeguarded")).toBeLessThan(at("zeta/test-plain-1"));
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "the turn context names the turn's provider, effort, and speed in every request of the turn",
     async () => {
       const fixture = createModelsMenuFixture();
