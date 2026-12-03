@@ -430,9 +430,11 @@ pub const Store = struct {
         return ids.items;
     }
 
-    /// Whether the store holds session `id`: false for an id it can't read or doesn't have.
+    /// Whether the store holds session `id`, as `session/list` shows it and a load opens it: a v2
+    /// session, or a v1 root, which a load converts. It reads only: nothing converts and nothing
+    /// is written. False for an id neither holds.
     pub fn holds(store: *Store, alloc: Allocator, id: []const u8) bool {
-        var peeked = store.manager.peek(alloc, id) catch return false;
+        var peeked = store.manager.peek(alloc, id) catch return v1_conversion.listsRoot(alloc, store.home, id);
         peeked.deinit(alloc);
         return true;
     }

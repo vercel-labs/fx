@@ -27473,6 +27473,26 @@ describe("acp: session state and status", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT);
+
+  test("session/status answers saved for a session an older fx saved, which session/list shows, and converts nothing", async () => {
+    const root = createIsolatedRoot("fx-acp-status-v1-");
+    const gateway = startFakeGateway([]);
+    try {
+      const [sessionId] = copyV1Fixture(root.home, "plain", 1, root.workspace) as [string];
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: stateCapabilities }, 1);
+      const listed = (await client.request("session/list", { cwd: root.workspace }, 2, 5_000)) as any;
+      expect(listed.result.sessions.map((row: any) => row.sessionId)).toContain(sessionId);
+      const status = (await client.request("session/status", { sessionId }, 3, 5_000)) as any;
+      expect(status.result).toEqual({ status: "saved" });
+      // The status read converted nothing: the session has no v2 folder yet.
+      expect(existsSync(sessionDir(root.home, sessionId))).toBe(false);
+      expect(client.stderr).toBe("");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
 });
 
 // List change hints: the "List changes" part of src/protocol/spec/sh-fx.md, which
