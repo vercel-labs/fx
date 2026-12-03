@@ -587,9 +587,11 @@ const ShellCommand = struct {
     /// Whether the `(` at `line[open]` opens a pattern: it follows a word
     /// with no blank, as in `@(a|b)`, `test(N)`, or zsh's `'a'(N)`, and opens
     /// no array, as `files=(a b)` does, nor a function's empty `()`, as in
-    /// `f( )`.
+    /// `f( )`. After a ksh pattern's operator, bash with extglob reads `( )`
+    /// and `()` as a pattern too, as in `@( )`.
     fn opensPattern(self: *const ShellCommand, line: []const u8, open: usize) bool {
         if (self.word_start or command_lex.opensArrayAt(line, open)) return false;
+        if (open > 0 and std.mem.findScalar(u8, command_lex.ksh_pattern_operators, line[open - 1]) != null) return true;
         const after = std.mem.trimStart(u8, line[open + 1 ..], " \t");
         return after.len == 0 or after[0] != ')';
     }
@@ -1696,9 +1698,12 @@ test "a # in a pattern or right after its ) starts no comment, and a newline in 
     // after each `#` opens a quote that the next line closes. A `#` in a
     // pattern starts no comment, a newline in one is part of the word, a
     // line continuation may come before the `(`, and in `$(...)` the `)`
-    // after `#2 | wc -c` closes the substitution. The other lines are output.
+    // after `#2 | wc -c` closes the substitution. bash with extglob reads
+    // `@( )` and `*()` as patterns too. The other lines are output.
     try expectPromptedCommands(
-        "$ echo @(a|b)#'multi\nline'\n@(a|b)#multi\nline\n" ++
+        "$ echo @( )#'q\nr'\n@( )#q\nr\n" ++
+            "$ echo *()#'q\nr'\n*()#q\nr\n" ++
+            "$ echo @(a|b)#'multi\nline'\n@(a|b)#multi\nline\n" ++
             "$ echo test(N)#'multi\nline'\ntest(N)#multi\nline\n" ++
             "$ echo $(printf %s @(a|b)#2 | wc -c)\n8\n" ++
             "$ echo @(a|\nb)#2\n@(a|\nb)#2\n" ++
@@ -1706,7 +1711,9 @@ test "a # in a pattern or right after its ) starts no comment, and a newline in 
             "$ echo 'a'(N)#'q\nr'\na(N)#q\nr\n" ++
             "$ echo @\\\n(a|b)#'q\nr'\n@(a|b)#q\nr\n" ++
             "$ echo next\nnext\n",
-        "echo @(a|b)#'multi\nline'\n" ++
+        "echo @( )#'q\nr'\n" ++
+            "echo *()#'q\nr'\n" ++
+            "echo @(a|b)#'multi\nline'\n" ++
             "echo test(N)#'multi\nline'\n" ++
             "echo $(printf %s @(a|b)#2 | wc -c)\n" ++
             "echo @(a|\nb)#2\n" ++
