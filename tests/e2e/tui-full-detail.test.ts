@@ -460,7 +460,7 @@ describe("Ctrl+O full detail", () => {
       await session.waitForText("What can fx do differently?", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
-      await session.waitForText("Skills", TIMEOUT);
+      await session.waitForText(/^skills\s/m, TIMEOUT);
       await session.sendKeys("Escape");
       await session.waitForComposer(TIMEOUT);
       const live = await fullDetail(session);

@@ -1097,7 +1097,7 @@ test "an approval target that wraps right on a space keeps the whole word on its
     const text = try render(p, 48);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\  docs  waiting for approval
+        \\docs · waiting for approval
         \\
         \\  Approve docs for this project? It runs:
         \\    node ./scripts/docs-server.js --root ./docs1
