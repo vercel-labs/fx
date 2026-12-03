@@ -20,7 +20,7 @@ const Io = std.Io;
 pub const hooks = build_options.hooks;
 pub const Fault = if (hooks) @import("storage_fault.zig").Fault else void;
 
-pub const folder_mode: std.posix.mode_t = 0o700;
+const folder_mode: std.posix.mode_t = 0o700;
 pub const file_mode: std.posix.mode_t = 0o600;
 /// A blob never changes once written, and a tool may open it by path (D49).
 pub const blob_mode: std.posix.mode_t = 0o400;
@@ -70,7 +70,7 @@ pub const Access = enum { read_only, read_write };
 
 pub const Kind = enum { file, directory, other };
 
-pub const Stat = struct {
+const Stat = struct {
     size: u64,
     kind: Kind,
     /// Permission bits only (`0o777` mask).
@@ -450,7 +450,7 @@ const lock_pid_max_bytes: usize = 32;
 
 /// The PID a lock file's writer recorded: digits only, with surrounding
 /// whitespace allowed, naming a positive process. Anything else is null.
-pub fn parseLockPid(bytes: []const u8) ?i64 {
+fn parseLockPid(bytes: []const u8) ?i64 {
     const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
     if (trimmed.len == 0) return null;
     for (trimmed) |byte| if (!std.ascii.isDigit(byte)) return null;
@@ -459,7 +459,7 @@ pub fn parseLockPid(bytes: []const u8) ?i64 {
     return pid;
 }
 
-pub const Listing = struct {
+const Listing = struct {
     io: Io,
     iterator: Io.Dir.Iterator,
 
