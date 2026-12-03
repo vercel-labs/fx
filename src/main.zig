@@ -11735,18 +11735,25 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     const session_language = @import("core/session/session.zig").ConversationLanguage;
     const start_test_controls = @import("core/subagent/start_test_controls.zig");
     // A subagent whose turn takes no message and runs until released, so a
-    // second message waits in the host for its next work.
+    // second message waits in the host for its next work. `began` is set
+    // when the first run begins, and `both_ended` when that run and the
+    // second message's have ended.
     const Held = struct {
-        var release: std.atomic.Value(bool) = .init(false);
-        var runs: std.atomic.Value(usize) = .init(0);
+        var release: std.Io.Event = .unset;
+        var began: std.Io.Event = .unset;
+        var ended: std.atomic.Value(usize) = .init(0);
+        var both_ended: std.Io.Event = .unset;
 
         fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
             return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
         }
 
         fn run(_: ?*anyopaque, turn: *subagent_execution.TurnContext, message: subagent_domain.QueuedMessage, _: subagent_domain.AdmissionSnapshot, cancel: *std.atomic.Value(bool)) subagent_execution.ServiceError!subagent_execution.RunOutcome {
-            _ = runs.fetchAdd(1, .seq_cst);
-            while (!release.load(.seq_cst) and !cancel.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+            defer if (ended.fetchAdd(1, .seq_cst) + 1 == 2) both_ended.set(io_mod.getIo());
+            began.set(io_mod.getIo());
+            // The test lets the runs go before it closes the host, so a run
+            // still held after 10 s was never let go: it ends as cancelled.
+            release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch return error.Cancelled;
             if (cancel.load(.seq_cst)) return error.Cancelled;
             turn.commit(turn.active_work_id.?, .{ .assistant = .{
                 .user = .{ .text = message.content },
@@ -11755,8 +11762,10 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
             return .completed;
         }
     };
-    Held.release.store(false, .seq_cst);
-    Held.runs.store(0, .seq_cst);
+    Held.release = .unset;
+    Held.began = .unset;
+    Held.ended.store(0, .seq_cst);
+    Held.both_ended = .unset;
     // The second message meets no turn that takes it, so it queues soon.
     start_test_controls.test_wait_limit_ms = 50;
     defer start_test_controls.test_wait_limit_ms = null;
@@ -11768,7 +11777,7 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     defer parent.deinit();
     const subagent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Held.resolve }, .{ .run_fn = Held.run });
     defer subagent_host.deinit();
-    defer Held.release.store(true, .seq_cst);
+    defer Held.release.set(io_mod.getIo());
     const options: subagent_tool_host.ExecuteOptions = .{
         .caller_id = parent.parent.id(),
         .invocation_id = "main-sub",
@@ -11779,10 +11788,7 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     var first = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "look" } });
     defer first.deinit(alloc);
     _ = try subagent_host.executeManaged(arena, &first, options);
-    for (0..5000) |_| {
-        if (Held.runs.load(.seq_cst) == 1) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    } else return error.Timeout;
+    try Held.began.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     var second = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "and this" } });
     defer second.deinit(alloc);
     var second_options = options;
@@ -11809,11 +11815,8 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("reviewer", app.queuedWorkElsewhere(&buf) orelse "");
 
-    Held.release.store(true, .seq_cst);
-    for (0..5000) |_| {
-        if (subagent_host.quiet()) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    } else return error.Timeout;
+    Held.release.set(io_mod.getIo());
+    try Held.both_ended.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
 }
 
 test "an upgrade's restart waits for a subagent's start that has not reached its worker" {
