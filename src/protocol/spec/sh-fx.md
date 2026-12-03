@@ -174,7 +174,7 @@ A host that keeps the session's journal itself, such as fx's SDK, steers through
 
 | Method | Params | What it does | Result |
 | --- | --- | --- | --- |
-| `_sh.fx/session/steer` | `sessionId`, `text`, and an optional input `id` | Adds the text to the running turn. The text limits of a steer apply. A steer that arrives after the turn stopped taking input, such as after a cancel, is kept for the session's next turn, as a steer that no turn took is; it is refused with `-32600`, "No prompt is running", only before the session's first turn | `null` |
+| `_sh.fx/session/steer` | `sessionId`, `text`, and an optional input `id` | Adds the text to the running turn. The text limits of a steer apply. A steer that arrives when no turn takes input, such as after a cancel, is kept for the session's next turn, as a steer that no turn took is | `null` |
 | `_sh.fx/session/withdraw_steer` | `sessionId` and the input `id` | Takes back a steer that no turn has taken | `{ "result": "withdrawn" }`, or `{ "result": "already_placed" }` when a turn has taken it |
 | `_sh.fx/session/end_turn_for_steer` | `sessionId` | Ends the running turn at its next safe point, so that a steer that can't join it, such as one with images, runs next | `null` |
 | `_sh.fx/session/follow_up` | `sessionId`, the input `id`, and 1 byte to 64 KiB of `text` | Records in the journal a prompt that the host queued behind the running turn. The host runs the prompt itself | `null` |

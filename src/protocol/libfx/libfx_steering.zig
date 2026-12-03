@@ -165,8 +165,6 @@ pub const Runtime = struct {
     absorbed: std.ArrayList(Sender) = .empty,
     queued_bytes: usize = 0,
     accepting: bool = false,
-    /// A turn has opened on this runtime, so a steer that comes after it stopped may be kept for its next turn.
-    turn_seen: bool = false,
     /// The current step and what it does; null before the first one.
     step: ?u64 = null,
     phase: Phase = .reply,
@@ -190,7 +188,6 @@ pub const Runtime = struct {
         self.clearLocked(alloc, "new_turn");
         self.joinHeldLocked(alloc);
         self.accepting = true;
-        self.turn_seen = true;
         self.step = null;
         self.phase = .reply;
         self.clearToolCallsLocked(alloc);
@@ -396,9 +393,8 @@ pub const Runtime = struct {
         return ids;
     }
 
-    /// Keeps a libfx input that came after the turn stopped taking input, for the next turn, as a host steer
-    /// no turn took is kept (`holdHostSteersLocked`). It refuses before the first turn opens and while a turn
-    /// takes input, where `enqueueInput` accepts it.
+    /// Keeps a libfx input that came after no turn took input, for the next turn, as a host steer no turn took
+    /// is kept (`holdHostSteersLocked`). While a turn takes input, `enqueueInput` accepts it instead.
     pub fn holdLateInput(self: *Runtime, alloc: Allocator, text: []const u8, input_id: []const u8) InputError!void {
         if (!validInputId(input_id)) return error.InvalidInputId;
         if (text.len == 0) return error.EmptySteeringMessage;
@@ -406,7 +402,7 @@ pub const Runtime = struct {
 
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (!self.turn_seen or self.accepting) return error.SteeringNotActive;
+        if (self.accepting) return error.SteeringNotActive;
         if (self.held.items.len >= max_messages) return error.SteeringQueueFull;
         for (self.held.items) |entry| {
             if (entry.input_id) |queued| if (std.mem.eql(u8, queued, input_id)) return error.InvalidInputId;
@@ -1084,7 +1080,7 @@ test "a libfx input that comes after the turn stopped runs in the next turn" {
     defer runtime.deinit(alloc);
     var cancel_flag = std.atomic.Value(bool).init(false);
 
-    try std.testing.expectError(error.SteeringNotActive, runtime.holdLateInput(alloc, "before any turn", "in_0"));
+    try runtime.holdLateInput(alloc, "early", "in_0");
     runtime.open(alloc);
     _ = runtime.notePhase(1, .reply, &cancel_flag);
     runtime.cancelForUser(&cancel_flag);
@@ -1097,8 +1093,9 @@ test "a libfx input that comes after the turn stopped runs in the next turn" {
     runtime.open(alloc);
     const drained = try runtime.takeAll(alloc, alloc, false);
     defer freeDrained(alloc, drained);
-    try std.testing.expectEqual(@as(usize, 1), drained.texts.len);
-    try std.testing.expectEqualStrings("late", drained.texts[0]);
+    try std.testing.expectEqual(@as(usize, 2), drained.texts.len);
+    try std.testing.expectEqualStrings("early", drained.texts[0]);
+    try std.testing.expectEqualStrings("late", drained.texts[1]);
 }
 
 test "steering a web host keeps interrupts the reply under the same rule" {
