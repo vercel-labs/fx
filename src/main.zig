@@ -739,6 +739,9 @@ const App = struct {
     hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
     theme_source: @import("core/shared/theme.zig").PinnedSource = .{},
+    /// Every theme `/theme` and live mode flips applied, kept until exit
+    /// (app_render_runtime.zig `redrawInTheme`).
+    applied_themes: @import("core/shared/theme.zig").AppliedThemes = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
     skills: skill_runtime.Runtime = .{},
@@ -990,6 +993,12 @@ const App = struct {
         });
     }
 
+    /// Applies a `theme` setting value now; see `applyThemeSetting` in
+    /// app_render_runtime.zig.
+    pub fn applyThemeSetting(self: *App, value: ?[]const u8) !bool {
+        return RenderAppRuntime.applyThemeSetting(self, value);
+    }
+
     pub fn notificationPreferences(self: *const App) app_notification_runtime.Preferences {
         return NotificationAppRuntime.preferences(self);
     }
@@ -1234,6 +1243,7 @@ const App = struct {
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
         }
+        self.applied_themes.deinit();
         shutdown_trace.mark("mcp_children_terminated");
         self.hook_gate.deinit();
         if (comptime !host_target.is_wasm) {
@@ -1348,6 +1358,7 @@ const App = struct {
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
         }
+        self.applied_themes.deinit();
         shutdown_trace.mark("mcp_deinit");
         self.launch_completion.deinit();
         self.skills.deinit(std.heap.c_allocator);
@@ -3324,6 +3335,8 @@ const App = struct {
             .context_fg = ui_render.dim_style,
             .added_marker_fg = ui_render.diff_added_marker_style,
             .removed_marker_fg = ui_render.diff_removed_marker_style,
+            .added_word = ui_render.diff_added_word_style,
+            .removed_word = ui_render.diff_removed_word_style,
             .reset = ui_render.reset_style,
         };
     }

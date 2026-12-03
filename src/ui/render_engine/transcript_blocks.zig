@@ -4,6 +4,7 @@ const build_checkpoint = @import("build_checkpoint.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
+const ansi = @import("../../core/agent/presentation/ansi.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -546,10 +547,11 @@ fn renderThematicRuleForTranscript(alloc: Allocator, cols: u16) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.appendNTimes(alloc, ' ', gutter);
-    try out.appendSlice(alloc, "\x1b[2m");
+    const rule = ansi.mark(shared_theme.current().rule_open, .dim);
+    try out.appendSlice(alloc, rule.open);
     var i: u16 = 0;
     while (i < rule_width) : (i += 1) try out.appendSlice(alloc, "\xe2\x94\x80");
-    try out.appendSlice(alloc, "\x1b[22m");
+    try out.appendSlice(alloc, rule.close);
     return out.toOwnedSlice(alloc);
 }
 
@@ -1256,12 +1258,15 @@ fn appendCodePanelHeader(
     const label = if (label_prefix.len > 0) label_prefix else "?";
     const label_width = display_width.visibleWidth(label);
 
-    try out.appendSlice(alloc, "\x1b[2m─ ");
+    const rule = ansi.mark(shared_theme.current().rule_open, .dim);
+    try out.appendSlice(alloc, rule.open);
+    try out.appendSlice(alloc, "─ ");
     try out.appendSlice(alloc, label);
     try out.append(alloc, ' ');
     var edge: usize = 0;
     while (edge < panel_width - 3 - label_width) : (edge += 1) try out.appendSlice(alloc, "─");
-    try out.appendSlice(alloc, "\x1b[22m\n");
+    try out.appendSlice(alloc, rule.close);
+    try out.append(alloc, '\n');
 }
 
 fn appendCodePanelRule(
@@ -1269,10 +1274,12 @@ fn appendCodePanelRule(
     out: *std.ArrayList(u8),
     panel_width: usize,
 ) !void {
-    try out.appendSlice(alloc, "\x1b[2m");
+    const rule = ansi.mark(shared_theme.current().rule_open, .dim);
+    try out.appendSlice(alloc, rule.open);
     var edge: usize = 0;
     while (edge < panel_width) : (edge += 1) try out.appendSlice(alloc, "─");
-    try out.appendSlice(alloc, "\x1b[22m\n");
+    try out.appendSlice(alloc, rule.close);
+    try out.append(alloc, '\n');
 }
 
 fn appendCodePanelLine(
@@ -1396,6 +1403,8 @@ fn renderUnboxedCode(
 }
 
 fn appendTableBorder(alloc: Allocator, out: *std.ArrayList(u8), left: []const u8, middle: []const u8, right: []const u8, widths: []const usize) !void {
+    const rule = ansi.mark(shared_theme.current().rule_open, .plain);
+    try out.appendSlice(alloc, rule.open);
     try out.appendSlice(alloc, left);
     for (widths, 0..) |width, index| {
         if (index > 0) try out.appendSlice(alloc, middle);
@@ -1403,6 +1412,7 @@ fn appendTableBorder(alloc: Allocator, out: *std.ArrayList(u8), left: []const u8
         while (count < width + 2) : (count += 1) try out.appendSlice(alloc, "─");
     }
     try out.appendSlice(alloc, right);
+    try out.appendSlice(alloc, rule.close);
     try out.append(alloc, '\n');
 }
 
@@ -1414,11 +1424,12 @@ fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload,
     for (table.rows, 0..) |row, row_index| {
         const row_height = try wrapTableRow(alloc, row, widths, cell_lines);
         for (0..row_height) |line_index| {
-            try out.appendSlice(alloc, "│");
+            try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, "│", .plain);
             for (widths, cell_lines, 0..) |width, lines, col| {
                 try out.append(alloc, ' ');
                 try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, .padded);
-                try out.appendSlice(alloc, " │");
+                try out.append(alloc, ' ');
+                try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, "│", .plain);
             }
             try out.append(alloc, '\n');
         }
@@ -1484,12 +1495,14 @@ fn appendBorderlessRow(
 }
 
 fn appendBorderlessRule(alloc: Allocator, out: *std.ArrayList(u8), widths: []const usize) !void {
-    try out.appendSlice(alloc, "\x1b[2m");
+    const rule = ansi.mark(shared_theme.current().rule_open, .dim);
+    try out.appendSlice(alloc, rule.open);
     for (widths, 0..) |width, col| {
         if (col > 0) try out.appendSlice(alloc, borderless_gap);
         for (0..width) |_| try out.appendSlice(alloc, "─");
     }
-    try out.appendSlice(alloc, "\x1b[22m\n");
+    try out.appendSlice(alloc, rule.close);
+    try out.append(alloc, '\n');
 }
 
 fn allocCellLines(alloc: Allocator, count: usize) ![]std.ArrayList(TableCellLine) {
@@ -1818,9 +1831,11 @@ fn appendWrappedLines(
 }
 
 fn appendCardRule(alloc: Allocator, out: *std.ArrayList(u8), width: usize) !void {
-    try out.appendSlice(alloc, "\x1b[2m");
+    const rule = ansi.mark(shared_theme.current().rule_open, .dim);
+    try out.appendSlice(alloc, rule.open);
     for (0..width) |_| try out.appendSlice(alloc, "─");
-    try out.appendSlice(alloc, "\x1b[22m\n");
+    try out.appendSlice(alloc, rule.close);
+    try out.append(alloc, '\n');
 }
 
 /// A screen of one or two columns: each field as `Label: value` cut to the
@@ -6656,4 +6671,26 @@ test "a preparation resumed after any prefix equals the full preparation" {
         try std.testing.expectEqual(full.trailing_boundary_blank_rows, resumed.trailing_boundary_blank_rows);
         try std.testing.expectEqualSlices(?usize, &full_floors, &floors);
     }
+}
+
+test "markdown rules and table edges take the theme's rule color" {
+    const alloc = std.testing.allocator;
+    var theme = shared_theme.fx_dark;
+    theme.rule_open = "\x1b[38;5;4m";
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+
+    const rule = try renderThematicRuleForTranscript(alloc, 20);
+    defer alloc.free(rule);
+    try std.testing.expect(std.mem.find(u8, rule, "\x1b[38;5;4m─") != null);
+    try std.testing.expect(std.mem.find(u8, rule, "\x1b[2m") == null);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendTableBorder(alloc, &out, "┌", "┬", "┐", &.{ 3, 4 });
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b[38;5;4m┌"));
+
+    out.clearRetainingCapacity();
+    try ansi.writeMarked(alloc, &out, shared_theme.current().rule_open, "│", .plain);
+    try std.testing.expectEqualStrings("\x1b[38;5;4m│\x1b[39m", out.items);
 }

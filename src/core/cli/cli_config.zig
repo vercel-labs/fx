@@ -275,7 +275,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
 
-const theme_values = "light, dark, or the name of a theme file in ~/.fx/themes";
+const theme_values = "light, dark, a theme fx ships (see /theme), or the name of a theme file in ~/.fx/themes or an enabled mod";
 const resource_name_values = "1 to 100 letters, digits, -, _, or .";
 
 fn invalid(problem: *WriteProblem, expected: []const u8) error{InvalidConfigValue} {

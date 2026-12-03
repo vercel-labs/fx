@@ -316,6 +316,9 @@ pub const Grid = struct {
     cursor_visible: bool = true,
     cursor_shape: contracts.CursorShape = .block,
     cursor_blinking: bool = true,
+    /// The default text color OSC 10 gave the terminal, as 0xRRGGBB. Null is
+    /// the terminal's own color, which OSC 110 and RIS bring back.
+    default_foreground: ?u24 = null,
     scroll_top: u16,
     scroll_bottom: u16,
     origin_mode: bool = false,
@@ -934,10 +937,24 @@ pub const Grid = struct {
         try self.dispatchOsc();
     }
 
-    /// Handles terminated OSC 8 payloads and ignores other OSC codes.
-    /// Empty URIs close the active link; non-empty URIs open one.
+    /// Handles terminated OSC 8 payloads and the default text color of OSC
+    /// 10 and 110, and ignores other OSC codes. Empty URIs close the active
+    /// link; non-empty URIs open one.
     fn dispatchOsc(self: *Grid) !void {
         const payload = self.osc_buffer.items;
+        if (std.mem.eql(u8, payload, "110")) {
+            self.default_foreground = null;
+            return;
+        }
+        if (std.mem.startsWith(u8, payload, "10;")) {
+            // Only `#rrggbb` sets a color here; a query (`?`) or another
+            // color form leaves the record as it was.
+            const spec = payload["10;".len..];
+            if (spec.len == 7 and spec[0] == '#') {
+                self.default_foreground = std.fmt.parseInt(u24, spec[1..], 16) catch self.default_foreground;
+            }
+            return;
+        }
         if (payload.len < 2 or payload[0] != '8' or payload[1] != ';') return;
         // Skip params section (between the two `;`).
         var i: usize = 2;
@@ -1183,6 +1200,7 @@ pub const Grid = struct {
             &.{};
         self.replaceActiveHyperlinkParams(params);
         self.current_style = source.current_style;
+        self.default_foreground = source.default_foreground;
     }
 
     /// Preserve the normal terminal buffer saved by DECSET ?1049 when
@@ -2048,6 +2066,7 @@ pub const Grid = struct {
     fn resetTerminal(self: *Grid) void {
         if (self.saved_normal_screen != null) self.leaveAlternateScreen();
         @memset(self.cells, .{});
+        self.default_foreground = null;
         self.row_origin = 0;
         self.cursor_row = 1;
         self.cursor_col = 1;
@@ -5884,4 +5903,23 @@ test "bounded deterministic corrupt checkpoint fuzz" {
         ) catch continue;
         restored.deinit();
     }
+}
+
+test "OSC 10 sets the default text color the grid records, and OSC 110 and RIS clear it" {
+    var grid = try Grid.init(testing.allocator, 10, 2);
+    defer grid.deinit();
+    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try grid.feed("\x1b]10;#c80df5\x1b\\");
+    try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
+    // A query or a color form fx never writes keeps the record.
+    try grid.feed("\x1b]10;?\x1b\\\x1b]10;rgb:ff/ff/ff\x07\x1b]10;#zzzzzz\x07");
+    try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
+    var copy = try Grid.init(testing.allocator, 10, 2);
+    defer copy.deinit();
+    try copy.copyPresentationStateFrom(grid);
+    try testing.expectEqual(@as(?u24, 0xc80df5), copy.default_foreground);
+    try grid.feed("\x1b]110\x1b\\");
+    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try grid.feed("\x1b]10;#010203\x07\x1bc");
+    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
 }
