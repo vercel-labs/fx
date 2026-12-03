@@ -2,9 +2,9 @@
 //! `key=value` format, and set or unset the plain preferences in the profile.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
-const command_router = @import("../slash_commands/command_router.zig");
 const startup_state = @import("../config/startup_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const env_settings = @import("../config/env_settings.zig");
@@ -334,12 +334,13 @@ fn shortcutChange(options: Options, entry: []const u8, problem: *WriteProblem) e
         const patch: settings_store.ShortcutPatch = .{ .chord = chord, .action_json = raw, .check = checkShortcutMap };
         return .{ .patch = .{ .shortcut = patch }, .value = .{ .string = raw } };
     }
-    _ = shortcut_rules.parseAction(.{ .string = raw }) catch return invalid(problem, shortcut_value_expected);
-    const parsed = command_router.parse(builtin_commands.slash_registry, raw);
-    if (command_router.chordCommandRoute(parsed) == .refuse) {
-        problem.* = .{ .refused = "this command is not available from shortcuts; type it yourself if you intend to run it" };
-        return error.RefusedConfigSetting;
-    }
+    shortcut_rules.validateAction(.{ .string = raw }, builtin_commands.shortcutMayBind) catch |err| switch (err) {
+        error.RefusedCommand => {
+            problem.* = .{ .refused = "this command is not available from shortcuts; type it yourself if you intend to run it" };
+            return error.RefusedConfigSetting;
+        },
+        else => return invalid(problem, shortcut_value_expected),
+    };
     const patch: settings_store.ShortcutPatch = .{ .chord = chord, .action_json = null, .command = raw, .check = checkShortcutMap };
     return .{ .patch = .{ .shortcut = patch }, .value = .{ .string = raw } };
 }
@@ -373,13 +374,13 @@ fn validatePresetText(raw: []const u8, problem: *WriteProblem) error{InvalidConf
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     const value = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), raw, .{}) catch
         return invalid(problem, shortcut_value_expected);
-    _ = shortcut_rules.parseAction(value) catch return invalid(problem, shortcut_value_expected);
+    shortcut_rules.validateAction(value, builtin_commands.shortcutMayBind) catch return invalid(problem, shortcut_value_expected);
 }
 
 /// The check the settings store runs on the whole `shortcuts` object after a
-/// write: the same grammar `parseJsonObject` applies at load time.
+/// write: the same grammar `parseJsonObjectInto` applies at load time.
 fn checkShortcutMap(shortcuts: std.json.Value) bool {
-    _ = shortcut_rules.parseJsonObject(shortcuts) catch return false;
+    shortcut_rules.validateJsonObject(shortcuts, builtin_commands.shortcutMayBind) catch return false;
     return true;
 }
 
@@ -475,11 +476,8 @@ pub fn formatWriteProblem(alloc: Allocator, key: []const u8, value: ?[]const u8,
     };
 }
 
-/// The longest reserved explanation: a chord name plus the chord module's reason.
-const max_reserved_message_bytes = 256;
-
 fn formatReserved(alloc: Allocator, key: []const u8, via: []const u8, entry: shortcut_rules.Reserved) ![]u8 {
-    var buffer: [max_reserved_message_bytes]u8 = undefined;
+    var buffer: [shortcut_rules.max_reason_bytes]u8 = undefined;
     const why = entry.chord.reservedMessage(&buffer) orelse "that key is reserved for fx";
     return alloc.print("can't change {f} with {s}; {s}", .{ text_utils.terminalSafe(key), via, why });
 }
@@ -730,7 +728,7 @@ pub fn effectiveValue(
         // The file's lines show only for a chord a run uses; an entry fx ignores
         // shows nothing, and `fx doctor` names it.
         const split = splitShortcutEntry(entry) orelse return .none;
-        return if (state.personal_shortcuts.find(split.chord) != null) .unresolved else .none;
+        return if (state.personal_shortcuts) |map| (if (map.find(split.chord) != null) .unresolved else .none) else .none;
     }
     return .unresolved;
 }
@@ -822,7 +820,7 @@ pub fn effectiveEntries(
     set: []const settings_entries.Entry,
 ) ![]settings_entries.Entry {
     var out: std.ArrayList(settings_entries.Entry) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: collections.StringArrayMap(void) = .empty;
     for (set) |entry| {
         if (seen.contains(entry.key)) continue;
         try seen.put(arena, entry.key, {});
@@ -1289,8 +1287,8 @@ test "fx config set writes each key with the type the settings list gives it" {
         var buffer: [32]u8 = undefined;
         const sample: []const u8 = switch (kind) {
             .boolean => "true",
-            .integer => try std.mem.print(&buffer, "{d}", .{key.minimum orelse 0}),
-            .string => if (key.values.len > 0) key.values[0] else "dark",
+            .integer => try std.mem.print(&buffer, "{d}", .{key.minimum() orelse 0}),
+            .string => if (key.values().len > 0) key.values()[0] else "dark",
             .string_or_null => "auto",
             else => return error.TestUnexpectedResult,
         };
@@ -1420,7 +1418,7 @@ test "every plain setting is resolved or deliberately shown from the files" {
         }
         if (key.kind == .refused) continue;
         if (key.kind == .switches) {
-            for (key.children) |child| {
+            for (key.children()) |child| {
                 var buf: [96]u8 = undefined;
                 const path = try std.mem.print(&buf, "{s}.{s}", .{ key.name, child });
                 try std.testing.expect(inList(&resolved_keys, path) or inList(&files_only_keys, key.name));

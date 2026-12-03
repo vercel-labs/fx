@@ -11,8 +11,10 @@
 //! when a session starts, and from a response that names `token-pass` as the
 //! provider that served it. Until then, and for a team without Token Pass, fx
 //! shows nothing about Token Pass. This file imports only the standard
-//! library; `token_pass_team.zig` holds what the process knows of its team.
+//! library and `durable_model.zig`; `token_pass_team.zig` holds what the
+//! process knows of its team.
 const std = @import("std");
+const durable_model = @import("../shared/durable_model.zig");
 
 /// The model an AI Gateway session starts on when the team has Token Pass
 /// and nothing else chose the model.
@@ -21,34 +23,48 @@ pub const default_model = "deepseek/deepseek-v4.1-flash";
 /// What fx says when it starts a session on `default_model`.
 pub const default_model_notice = "Token Pass is active, so fx uses " ++ default_model ++ ". Change it with /model.";
 
-/// The most Token Pass models fx keeps for a team, and the longest model ID.
-/// A team's pass pays for a handful of models; a mark past either limit is
-/// dropped, and the trace says so.
+/// The most Token Pass models fx keeps for a team, and the bytes their IDs
+/// share. A team's pass pays for a handful of models; one ID may be as long as
+/// any saved model ID (`durable_model.max_bytes`), and a mark past either
+/// limit is dropped, and the trace says so.
 pub const max_team_models = 64;
-pub const max_model_id_len = 128;
+pub const max_team_model_bytes = 8 * 1024;
 
 /// The models AI Gateway marks as paid by a team's Token Pass, in a fixed
-/// buffer so any thread can take a copy without allocating.
+/// buffer so any thread can take a copy without allocating. The IDs share
+/// one pool, so a copy stays small however long one ID is.
 pub const TeamModels = struct {
-    ids: [max_team_models][max_model_id_len]u8 = undefined,
-    lens: [max_team_models]u8 = @splat(0),
+    bytes: [max_team_model_bytes]u8 = undefined,
+    ends: [max_team_models]u16 = @splat(0),
     count: u8 = 0,
 
-    /// Adds `id`. Returns false when the set is full or `id` is too long.
+    /// Adds `id`. Returns false when the set is full, the pool has no room,
+    /// or `id` is empty or longer than a saved model ID.
     pub fn add(self: *TeamModels, id: []const u8) bool {
         if (self.contains(id)) return true;
-        if (self.count == max_team_models or id.len == 0 or id.len > max_model_id_len) return false;
-        @memcpy(self.ids[self.count][0..id.len], id);
-        self.lens[self.count] = @intCast(id.len);
+        if (self.count == max_team_models or id.len == 0 or id.len > durable_model.max_bytes) return false;
+        const start = self.used();
+        if (id.len > self.bytes.len - start) return false;
+        @memcpy(self.bytes[start..][0..id.len], id);
+        self.ends[self.count] = @intCast(start + id.len);
         self.count += 1;
         return true;
     }
 
     pub fn contains(self: *const TeamModels, id: []const u8) bool {
         for (0..self.count) |index| {
-            if (std.ascii.eqlIgnoreCase(self.ids[index][0..self.lens[index]], id)) return true;
+            if (std.ascii.eqlIgnoreCase(self.idAt(index), id)) return true;
         }
         return false;
+    }
+
+    fn used(self: *const TeamModels) usize {
+        return if (self.count == 0) 0 else self.ends[self.count - 1];
+    }
+
+    fn idAt(self: *const TeamModels, index: usize) []const u8 {
+        const start: usize = if (index == 0) 0 else self.ends[index - 1];
+        return self.bytes[start..self.ends[index]];
     }
 };
 
@@ -390,7 +406,7 @@ test "token pass: a team's models match exactly, ignore case, and need the pass"
     try std.testing.expect(models.add("ZAI/GLM-5.3"));
     try std.testing.expectEqual(@as(u8, 1), models.count);
     try std.testing.expect(!models.add(""));
-    const too_long: [max_model_id_len + 1]u8 = @splat('x');
+    const too_long: [durable_model.max_bytes + 1]u8 = @splat('x');
     try std.testing.expect(!models.add(&too_long));
     var index: usize = 1;
     while (index < max_team_models) : (index += 1) {
@@ -398,6 +414,30 @@ test "token pass: a team's models match exactly, ignore case, and need the pass"
         try std.testing.expect(models.add(try std.mem.print(&buf, "acme/m{d}", .{index})));
     }
     try std.testing.expect(!models.add("acme/one-too-many"));
+}
+
+test "token pass: the set keeps a model ID of 300 and 1024 bytes and refuses 1025" {
+    var models: TeamModels = .{};
+    const mid: [300]u8 = @splat('m');
+    const bound: [1024]u8 = @splat('b');
+    const too_long: [1025]u8 = @splat('t');
+    try std.testing.expect(models.add(&mid));
+    try std.testing.expect(models.add(&bound));
+    try std.testing.expect(!models.add(&too_long));
+    try std.testing.expect(models.contains(&mid));
+    try std.testing.expect(models.contains(&bound));
+    try std.testing.expect(!models.contains(&too_long));
+
+    // Eight IDs of 1024 bytes fill the shared pool, so a ninth is refused.
+    var full: TeamModels = .{};
+    for (0..max_team_model_bytes / 1024) |index| {
+        var id: [1024]u8 = @splat('f');
+        id[0] = 'a' + @as(u8, @intCast(index));
+        try std.testing.expect(full.add(&id));
+    }
+    const ninth: [1024]u8 = @splat('z');
+    try std.testing.expect(!full.add(&ninth));
+    try std.testing.expect(!full.add("a"));
 }
 
 test "token pass: side calls stay on Token Pass models in a Token Pass session" {
@@ -437,7 +477,7 @@ test "token pass: a compaction retry uses another Token Pass family" {
 }
 
 test "token pass: a team with Token Pass starts on the Token Pass default" {
-    const builtin_default = "spacexai/grok-4.7";
+    const builtin_default = "google/gemini-4-neon";
     try std.testing.expectEqualStrings(default_model, startModel(builtin_default, true));
     try std.testing.expectEqualStrings(builtin_default, startModel(builtin_default, false));
 

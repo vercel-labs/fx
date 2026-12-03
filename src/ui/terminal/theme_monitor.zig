@@ -224,7 +224,19 @@ pub const Monitor = struct {
         return self.forwardCandidate();
     }
 
+    /// Whether `poll` acts at `now_ms`: a held reply start or a query has
+    /// reached its deadline.
+    pub fn due(self: *const Monitor, now_ms: i64) bool {
+        if (self.candidate_len > 0 and now_ms >= self.candidate_deadline_ms) return true;
+        return switch (self.query_state) {
+            .awaiting_response_fence => |deadline_ms| now_ms >= deadline_ms,
+            .awaiting_background => |query| now_ms >= query.deadline_ms,
+            .idle, .background_ready => false,
+        };
+    }
+
     pub fn poll(self: *Monitor, now_ms: i64) void {
+        if (!self.due(now_ms)) return;
         if (self.candidate_len > 0 and now_ms >= self.candidate_deadline_ms) {
             const candidate = self.candidate[0..self.candidate_len];
             if (std.mem.startsWith(u8, candidate, osc11_prefix)) {
@@ -421,6 +433,19 @@ fn beginBackgroundSampleForTest(monitor: *Monitor, now_ms: i64) !void {
     try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(now_ms).?);
     for (response_fence) |byte| _ = monitor.feed(byte, now_ms + 1);
     try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(now_ms + 2).?);
+}
+
+test "theme monitor is due when a held reply start reaches its deadline" {
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expect(!monitor.due(std.math.maxInt(i64)));
+    _ = monitor.feed(0x1b, 0);
+    try std.testing.expect(!monitor.due(response_idle_timeout_ms - 1));
+    monitor.poll(response_idle_timeout_ms - 1);
+    try std.testing.expectEqual(@as(usize, 1), monitor.candidate_len);
+    try std.testing.expect(monitor.due(response_idle_timeout_ms));
+    monitor.poll(response_idle_timeout_ms);
+    try std.testing.expectEqual(@as(usize, 0), monitor.candidate_len);
 }
 
 test "theme monitor queues a fenced background sample for a theme notification" {

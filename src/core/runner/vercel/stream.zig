@@ -642,6 +642,12 @@ fn boundTask(ns: u64) void {
 fn boundedFiller(io: std.Io, address: *const std.Io.net.IpAddress) !?std.Io.net.Stream {
     var buffer: [2]FillerEvent = undefined;
     var select: std.Io.Select(FillerEvent) = .init(io, &buffer);
+    // The tasks borrow `address` and this stack: a start that fails after the
+    // first one leaves nothing running against them.
+    errdefer while (select.cancel()) |item| switch (item) {
+        .connected => |late| if (late) |s| s.close(io) else |_| {},
+        .bound => {},
+    };
     try select.concurrent(.connected, connectTask, .{ io, address });
     try select.concurrent(.bound, boundTask, .{filler_bound_ns});
     const first = try select.await();

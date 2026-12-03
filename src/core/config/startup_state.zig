@@ -112,7 +112,10 @@ pub const StartupState = struct {
     theme_monitor_enabled: bool = false,
     theme: ?[]const u8 = null,
     /// `shortcuts` from the profile, read by the same settings load as the rest.
-    personal_shortcuts: shortcut_rules.Map = .{},
+    /// Heap-allocated only when the profile defines shortcuts so `StartupState`
+    /// stays ~1 KiB instead of embedding a 38 KiB map. Owned by `StartupState`
+    /// and freed in `deinit`.
+    personal_shortcuts: ?*shortcut_rules.Map = null,
     theme_source: themes.Source = .{},
     /// Why fx shows its own colors in place of the configured theme, for the
     /// first frame's notices. Null when the theme shows.
@@ -140,6 +143,7 @@ pub const StartupState = struct {
         }
         if (self.theme) |value| alloc.free(value);
         if (self.theme_notice) |text| alloc.free(text);
+        if (self.personal_shortcuts) |map| alloc.destroy(map);
         self.* = .{ .agent_step_limit = self.agent_step_limit };
     }
 
@@ -784,7 +788,15 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.cache_warming = settings.cache_warming orelse true;
     state.rex_session_rename = settings.rex_session_rename orelse true;
     state.message_background = settings.message_background orelse false;
-    state.personal_shortcuts = if (settings.shortcuts) |map| map.* else .{};
+    if (state.personal_shortcuts) |old| {
+        alloc.destroy(old);
+        state.personal_shortcuts = null;
+    }
+    if (settings.shortcuts) |map| {
+        const owned = try alloc.create(shortcut_rules.Map);
+        owned.* = map.*;
+        state.personal_shortcuts = owned;
+    }
     const sound_override = soundEnvOverride();
     const sound_on_override: ?bool = if (sound_override) |level| level != .off else null;
     const max_override: ?bool = if (sound_override) |level| level == .max else null;

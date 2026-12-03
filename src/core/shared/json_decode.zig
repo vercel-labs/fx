@@ -15,6 +15,12 @@
 //! `jsonParse` method still parse through that method, and the few shapes
 //! without byte-addressable fields (tuples, packed structs, sentinel arrays
 //! and slices) parse through `std.json`.
+//!
+//! `text_only` holds the same three functions with one difference: a byte
+//! slice or array reads only from a JSON string, never from an array of
+//! numbers, at any depth this parser reaches. A type with its own
+//! `jsonParse`, and a shape that parses through `std.json`, reads its own
+//! text, so use `Text` in it.
 
 const std = @import("std");
 
@@ -33,6 +39,78 @@ pub fn parseFromSlice(
     s: []const u8,
     options: json.ParseOptions,
 ) Error!json.Parsed(T) {
+    return parseSliceWith(T, allocator, s, .{ .std_options = options });
+}
+
+/// Same contract as `std.json.parseFromSliceLeaky`.
+pub fn parseFromSliceLeaky(
+    comptime T: type,
+    allocator: Allocator,
+    s: []const u8,
+    options: json.ParseOptions,
+) Error!T {
+    return parseSliceLeakyWith(T, allocator, s, .{ .std_options = options });
+}
+
+/// Same contract as `std.json.innerParse` with a `*std.json.Scanner` source:
+/// `options` must have no null fields, as in a `jsonParse` method.
+pub fn innerParse(
+    comptime T: type,
+    allocator: Allocator,
+    source: *Scanner,
+    options: json.ParseOptions,
+) Error!T {
+    return innerParseWith(T, allocator, source, &.{ .std_options = options });
+}
+
+/// The functions above for text that fx wrote as JSON strings and reads
+/// back from a file or a host another writer can reach: a byte slice or
+/// array reads only from a JSON string, and an array of numbers there fails
+/// with `error.UnexpectedToken`. A typed parse of text otherwise takes such
+/// an array as its bytes, which can be invalid UTF-8 or a terminal's escape
+/// sequence. Everything else parses as the functions above parse it.
+pub const text_only = struct {
+    pub fn parseFromSlice(
+        comptime T: type,
+        allocator: Allocator,
+        s: []const u8,
+        options: json.ParseOptions,
+    ) Error!json.Parsed(T) {
+        return parseSliceWith(T, allocator, s, .{ .std_options = options, .text_only = true });
+    }
+
+    pub fn parseFromSliceLeaky(
+        comptime T: type,
+        allocator: Allocator,
+        s: []const u8,
+        options: json.ParseOptions,
+    ) Error!T {
+        return parseSliceLeakyWith(T, allocator, s, .{ .std_options = options, .text_only = true });
+    }
+
+    pub fn innerParse(
+        comptime T: type,
+        allocator: Allocator,
+        source: *Scanner,
+        options: json.ParseOptions,
+    ) Error!T {
+        return innerParseWith(T, allocator, source, &.{ .std_options = options, .text_only = true });
+    }
+};
+
+/// What one parse follows: `std.json`'s options, and whether a byte slice
+/// or array reads only from a JSON string (`text_only`).
+const Options = struct {
+    std_options: json.ParseOptions,
+    text_only: bool = false,
+};
+
+fn parseSliceWith(
+    comptime T: type,
+    allocator: Allocator,
+    s: []const u8,
+    options: Options,
+) Error!json.Parsed(T) {
     var scanner = Scanner.initCompleteInput(allocator, s);
     defer scanner.deinit();
 
@@ -48,12 +126,11 @@ pub fn parseFromSlice(
     return parsed;
 }
 
-/// Same contract as `std.json.parseFromSliceLeaky`.
-pub fn parseFromSliceLeaky(
+fn parseSliceLeakyWith(
     comptime T: type,
     allocator: Allocator,
     s: []const u8,
-    options: json.ParseOptions,
+    options: Options,
 ) Error!T {
     var scanner = Scanner.initCompleteInput(allocator, s);
     defer scanner.deinit();
@@ -65,29 +142,28 @@ fn parseFromScannerLeaky(
     comptime T: type,
     allocator: Allocator,
     scanner: *Scanner,
-    options: json.ParseOptions,
+    options: Options,
 ) Error!T {
     std.debug.assert(scanner.is_end_of_input);
     var resolved = options;
-    if (resolved.max_value_len == null) resolved.max_value_len = scanner.input.len;
-    if (resolved.allocate == null) resolved.allocate = .alloc_if_needed;
+    if (resolved.std_options.max_value_len == null) resolved.std_options.max_value_len = scanner.input.len;
+    if (resolved.std_options.allocate == null) resolved.std_options.allocate = .alloc_if_needed;
 
-    const value = try innerParse(T, allocator, scanner, resolved);
+    const value = try innerParseWith(T, allocator, scanner, &resolved);
 
     std.debug.assert(.end_of_document == try scanner.next());
     return value;
 }
 
-/// Same contract as `std.json.innerParse` with a `*std.json.Scanner` source:
-/// `options` must have no null fields, as in a `jsonParse` method.
-pub fn innerParse(
+/// `options.std_options` must have no null fields.
+fn innerParseWith(
     comptime T: type,
     allocator: Allocator,
     source: *Scanner,
-    options: json.ParseOptions,
+    options: *const Options,
 ) Error!T {
     var value: T = undefined;
-    try parseInto(allocator, source, &options, describe(T), @ptrCast(&value));
+    try parseInto(allocator, source, options, describe(T), @ptrCast(&value));
     return value;
 }
 
@@ -98,6 +174,28 @@ const max_fields = 256;
 /// A duplicate field under `.use_first` parses into this much stack before
 /// falling back to the allocator, as `std.json` parses it into a temporary.
 const scratch_bytes = 256;
+
+/// Text that parses only from a JSON string, and writes as one. A typed
+/// parse of `[]const u8` also takes an array of numbers as its bytes, which
+/// can be invalid UTF-8 or a terminal's escape sequence; a JSON string's text
+/// is valid UTF-8. `text_only` reads every byte slice this way; use `Text`
+/// where it does not reach, such as a value in a type with its own
+/// `jsonParse` (`std.json.ArrayHashMap`), or for a field that must be text
+/// whichever parse reads it.
+pub const Text = struct {
+    text: []const u8,
+
+    pub fn jsonParse(allocator: Allocator, source: anytype, options: json.ParseOptions) !Text {
+        return switch (try source.nextAllocMax(allocator, options.allocate.?, options.max_value_len.?)) {
+            inline .string, .allocated_string => |text| .{ .text = text },
+            else => error.UnexpectedToken,
+        };
+    }
+
+    pub fn jsonStringify(self: Text, writer: anytype) !void {
+        try writer.write(self.text);
+    }
+};
 
 const ParseScalar = *const fn (slice: []const u8, out: *anyopaque) Error!void;
 const ParseCustom = *const fn (Allocator, *Scanner, json.ParseOptions, *anyopaque) Error!void;
@@ -117,7 +215,7 @@ const Desc = union(enum) {
     custom: ParseCustom,
 };
 
-const ParseChild = *const fn (Allocator, *Scanner, *const json.ParseOptions, *const Desc, *anyopaque) Error!void;
+const ParseChild = *const fn (Allocator, *Scanner, *const Options, *const Desc, *anyopaque) Error!void;
 
 const Optional = struct {
     child: *const Desc,
@@ -359,7 +457,7 @@ fn Helpers(comptime T: type) type {
         fn parseSome(
             allocator: Allocator,
             source: *Scanner,
-            options: *const json.ParseOptions,
+            options: *const Options,
             child: *const Desc,
             out: *anyopaque,
         ) Error!void {
@@ -410,7 +508,7 @@ fn Helpers(comptime T: type) type {
 fn parseInto(
     allocator: Allocator,
     source: *Scanner,
-    options: *const json.ParseOptions,
+    options: *const Options,
     desc: *const Desc,
     out: *anyopaque,
 ) Error!void {
@@ -424,7 +522,7 @@ fn parseInto(
             };
         },
         .scalar => |parse| {
-            const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+            const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.std_options.max_value_len.?);
             defer freeAllocated(allocator, token);
             const slice = switch (token) {
                 inline .number, .allocated_number, .string, .allocated_string => |slice| slice,
@@ -448,14 +546,14 @@ fn parseInto(
             seq.set(out, item, 1);
         },
         .tagged => |tagged| try parseTagged(allocator, source, options, tagged, out),
-        .custom => |parse| try parse(allocator, source, options.*, out),
+        .custom => |parse| try parse(allocator, source, options.std_options, out),
     }
 }
 
 fn parseObject(
     allocator: Allocator,
     source: *Scanner,
-    options: *const json.ParseOptions,
+    options: *const Options,
     object: Object,
     base: [*]u8,
 ) Error!void {
@@ -467,7 +565,7 @@ fn parseObject(
     // field after the last one matched; try it before scanning.
     var expected: usize = 0;
     while (true) {
-        var name_token: ?Token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+        var name_token: ?Token = try source.nextAllocMax(allocator, .alloc_if_needed, options.std_options.max_value_len.?);
         const field_name = switch (name_token.?) {
             inline .string, .allocated_string => |slice| slice,
             .object_end => break,
@@ -482,7 +580,7 @@ fn parseObject(
             // Free the name before parsing the value, as `std.json` does.
             freeAllocated(allocator, name_token.?);
             name_token = null;
-            if (seen.isSet(i)) switch (options.duplicate_field_behavior) {
+            if (seen.isSet(i)) switch (options.std_options.duplicate_field_behavior) {
                 .use_first => {
                     // Parse and ignore the redundant value, keeping type checks.
                     var scratch: [scratch_bytes]u8 align(16) = undefined;
@@ -502,7 +600,7 @@ fn parseObject(
             break;
         } else {
             freeAllocated(allocator, name_token.?);
-            if (options.ignore_unknown_fields) {
+            if (options.std_options.ignore_unknown_fields) {
                 try source.skipValue();
             } else {
                 return error.UnknownField;
@@ -524,13 +622,13 @@ fn parseObject(
 inline fn parseLeaf(
     allocator: Allocator,
     source: *Scanner,
-    options: *const json.ParseOptions,
+    options: *const Options,
     desc: *const Desc,
     out: *anyopaque,
 ) Error!void {
     switch (desc.*) {
         .scalar => |parse| {
-            const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+            const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.std_options.max_value_len.?);
             defer freeAllocated(allocator, token);
             const slice = switch (token) {
                 inline .number, .allocated_number, .string, .allocated_string => |slice| slice,
@@ -541,8 +639,8 @@ inline fn parseLeaf(
         .slice => |seq| {
             if (seq.shape.bytes and try source.peekNextTokenType() == .string) {
                 // A mutable slice always gets its own copy.
-                const when: json.AllocWhen = if (seq.shape.mutable) .alloc_always else options.allocate.?;
-                const slice = switch (try source.nextAllocMax(allocator, when, options.max_value_len.?)) {
+                const when: json.AllocWhen = if (seq.shape.mutable) .alloc_always else options.std_options.allocate.?;
+                const slice = switch (try source.nextAllocMax(allocator, when, options.std_options.max_value_len.?)) {
                     inline .string, .allocated_string => |slice| slice,
                     else => unreachable,
                 };
@@ -592,12 +690,14 @@ inline fn nameEql(a: []const u8, b: []const u8) bool {
 fn parseSlice(
     allocator: Allocator,
     source: *Scanner,
-    options: *const json.ParseOptions,
+    options: *const Options,
     seq: Sequence,
     out: *anyopaque,
 ) Error!void {
     switch (try source.peekNextTokenType()) {
         .array_begin => {
+            // Text reads only from a JSON string (`text_only`).
+            if (seq.shape.bytes and options.text_only) return error.UnexpectedToken;
             _ = try source.next();
             var list: RawList = .{ .elem_size = seq.elem_size, .alignment = seq.alignment() };
             while (true) {
@@ -617,8 +717,8 @@ fn parseSlice(
         .string => {
             if (!seq.shape.bytes) return error.UnexpectedToken;
             // A mutable slice always gets its own copy.
-            const when: json.AllocWhen = if (seq.shape.mutable) .alloc_always else options.allocate.?;
-            const slice = switch (try source.nextAllocMax(allocator, when, options.max_value_len.?)) {
+            const when: json.AllocWhen = if (seq.shape.mutable) .alloc_always else options.std_options.allocate.?;
+            const slice = switch (try source.nextAllocMax(allocator, when, options.std_options.max_value_len.?)) {
                 inline .string, .allocated_string => |slice| slice,
                 else => unreachable,
             };
@@ -631,12 +731,13 @@ fn parseSlice(
 fn parseArray(
     allocator: Allocator,
     source: *Scanner,
-    options: *const json.ParseOptions,
+    options: *const Options,
     seq: Sequence,
     base: [*]u8,
 ) Error!void {
     switch (try source.peekNextTokenType()) {
         .array_begin => {
+            if (seq.shape.bytes and options.text_only) return error.UnexpectedToken;
             std.debug.assert(.array_begin == try source.next());
             for (0..seq.shape.len) |i| {
                 try parseInto(allocator, source, options, seq.child, base + i * seq.elem_size);
@@ -680,13 +781,13 @@ fn parseArray(
 fn parseTagged(
     allocator: Allocator,
     source: *Scanner,
-    options: *const json.ParseOptions,
+    options: *const Options,
     tagged: Tagged,
     out: *anyopaque,
 ) Error!void {
     if (.object_begin != try source.next()) return error.UnexpectedToken;
 
-    var name_token: ?Token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
+    var name_token: ?Token = try source.nextAllocMax(allocator, .alloc_if_needed, options.std_options.max_value_len.?);
     const field_name = switch (name_token.?) {
         inline .string, .allocated_string => |slice| slice,
         else => return error.UnexpectedToken,
@@ -1030,6 +1131,83 @@ fn expectSameParse(comptime T: type, input: []const u8, options: json.ParseOptio
             try testing.expectEqual(@as(anyerror, expected_err), @as(anyerror, actual_err));
         }
     }
+}
+
+test "text_only reads text only from a JSON string, at any depth, and parses the rest as the drop-ins do" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Inner = struct { name: []const u8, code: [2]u8 = "ab".*, counts: []const u16 = &.{} };
+    const Wire = struct { id: []const u8, note: ?[]const u8 = null, tags: []const []const u8 = &.{}, inner: ?Inner = null, mutable: []u8 = &.{} };
+    // Text as JSON strings, and numbers where the type holds numbers.
+    const good = "{\"id\":\"x\",\"note\":\"n\",\"tags\":[\"t\"],\"inner\":{\"name\":\"y\",\"code\":\"cd\",\"counts\":[1,2]},\"mutable\":\"m\"}";
+    const read = try text_only.parseFromSliceLeaky(Wire, a, good, .{});
+    const plain = try parseFromSliceLeaky(Wire, a, good, .{});
+    try std.testing.expectEqualStrings(plain.inner.?.name, read.inner.?.name);
+    try std.testing.expectEqualSlices(u16, &.{ 1, 2 }, read.inner.?.counts);
+    try std.testing.expectEqualStrings("cd", &read.inner.?.code);
+    // An array of numbers in each byte slice or array, even of bytes that
+    // are UTF-8: the drop-ins take it as bytes, and `text_only` refuses it.
+    for ([_][]const u8{
+        "{\"id\":[27,91,50,74]}",
+        "{\"id\":\"x\",\"note\":[110]}",
+        "{\"id\":\"x\",\"tags\":[[116]]}",
+        "{\"id\":\"x\",\"inner\":{\"name\":[121]}}",
+        "{\"id\":\"x\",\"inner\":{\"name\":\"y\",\"code\":[99,100]}}",
+        "{\"id\":\"x\",\"mutable\":[109]}",
+    }) |raw| {
+        _ = try parseFromSliceLeaky(Wire, a, raw, .{});
+        try std.testing.expectError(error.UnexpectedToken, text_only.parseFromSliceLeaky(Wire, a, raw, .{}));
+        const parsed = text_only.parseFromSlice(Wire, std.testing.allocator, raw, .{});
+        try std.testing.expectError(error.UnexpectedToken, parsed);
+    }
+}
+
+test "text_only reaches an inner parse, a duplicate field it skips, and a union's payload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const resolved: json.ParseOptions = .{ .allocate = .alloc_always, .max_value_len = 1024 };
+    // `innerParse`, as a type's own `jsonParse` calls it.
+    const Inner = struct { name: []const u8 };
+    var good = Scanner.initCompleteInput(a, "{\"name\":\"x\"}");
+    try std.testing.expectEqualStrings("x", (try text_only.innerParse(Inner, a, &good, resolved)).name);
+    var bytes = Scanner.initCompleteInput(a, "{\"name\":[120]}");
+    try std.testing.expectError(error.UnexpectedToken, text_only.innerParse(Inner, a, &bytes, resolved));
+    // A repeated field under `.use_first` is still parsed and type checked,
+    // so its text reads only from a JSON string too.
+    const first: json.ParseOptions = .{ .duplicate_field_behavior = .use_first };
+    try std.testing.expectEqualStrings("x", (try parseFromSliceLeaky(Inner, a, "{\"name\":\"x\",\"name\":[121]}", first)).name);
+    try std.testing.expectError(error.UnexpectedToken, text_only.parseFromSliceLeaky(Inner, a, "{\"name\":\"x\",\"name\":[121]}", first));
+    try std.testing.expectEqualStrings("x", (try text_only.parseFromSliceLeaky(Inner, a, "{\"name\":\"x\",\"name\":\"y\"}", first)).name);
+    // A tagged union's payload.
+    const Choice = union(enum) { name: []const u8, count: u32 };
+    try std.testing.expectEqualStrings("x", (try text_only.parseFromSliceLeaky(Choice, a, "{\"name\":\"x\"}", .{})).name);
+    try std.testing.expectEqual(@as(u32, 3), (try text_only.parseFromSliceLeaky(Choice, a, "{\"count\":3}", .{})).count);
+    _ = try parseFromSliceLeaky(Choice, a, "{\"name\":[120]}", .{});
+    try std.testing.expectError(error.UnexpectedToken, text_only.parseFromSliceLeaky(Choice, a, "{\"name\":[120]}", .{}));
+}
+
+test "Text reads only a JSON string, at any depth, and writes one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("a\"b", (try parseFromSliceLeaky(Text, a, " \"a\\\"b\" ", .{})).text);
+    // Bytes that are not UTF-8, a terminal's escape sequence, and values
+    // that are no text at all.
+    for ([_][]const u8{ "[255]", "[27,91,50,74]", "7", "null", "{}" }) |raw| {
+        try std.testing.expectError(error.UnexpectedToken, parseFromSliceLeaky(Text, a, raw, .{}));
+        try std.testing.expectError(error.UnexpectedToken, json.parseFromSliceLeaky(Text, a, raw, .{}));
+    }
+    // In a list, an object's field, and a map's value.
+    const Wire = struct { names: []const Text, map: json.ArrayHashMap(Text) };
+    try std.testing.expectError(error.UnexpectedToken, parseFromSliceLeaky(Wire, a, "{\"names\":[[72,105]],\"map\":{}}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, parseFromSliceLeaky(Wire, a, "{\"names\":[],\"map\":{\"k\":[72,105]}}", .{}));
+    const wire = try parseFromSliceLeaky(Wire, a, "{\"names\":[\"x\"],\"map\":{\"k\":\"v\"}}", .{});
+    try std.testing.expectEqualStrings("v", wire.map.map.get("k").?.text);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try json.Stringify.value(wire, .{}, &out.writer);
+    try std.testing.expectEqualStrings("{\"names\":[\"x\"],\"map\":{\"k\":\"v\"}}", out.written());
 }
 
 test "every document parses to the same value or error as std.json" {

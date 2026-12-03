@@ -43,6 +43,7 @@ test {
     _ = @import("core/agent/runtime/cache_warmer.zig");
     _ = @import("core/agent/runtime/cache_warming.zig");
     _ = @import("core/agent/runtime/checkpoint.zig");
+    _ = @import("core/agent/runtime/compaction_note.zig");
     _ = @import("core/agent/runtime/deps.zig");
     _ = @import("core/agent/runtime/effort_anchor.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
@@ -202,6 +203,7 @@ test {
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");
+    _ = @import("core/execution/darwin_pidinfo.zig");
     _ = @import("core/execution/local_executor.zig");
     _ = @import("core/execution/managed_execution.zig");
     _ = @import("core/execution/managed_execution_contract.zig");

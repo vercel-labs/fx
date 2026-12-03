@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
 const chatgpt_session = @import("chatgpt_session.zig");
@@ -442,7 +443,7 @@ pub fn resolveForProvider(
         if (preferred) |explicit| {
             if (model_provider.authorizesCredential(.google, explicit) and explicit != .host_managed) {
                 const chosen = loadPreferredSource(alloc, transport, secret_store, mode, explicit) catch |err| {
-                    if (err == error.OutOfMemory) return err;
+                    if (err == error.OutOfMemory or err == error.Cancelled) return err;
                     debug_trace.logf("auth", "provider source load failed source={t} err={s}", .{ explicit, @errorName(err) });
                     return .{ .failure = .{ .source = explicit, .err = err } };
                 };
@@ -452,14 +453,14 @@ pub fn resolveForProvider(
         // Prefer the Google AI Ultra plan login over a Gemini API key when both exist,
         // and never fall back between sources once the plan login fails (SEC-31).
         const plan = loadPreferredSource(alloc, transport, secret_store, mode, .google_subscription) catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
             debug_trace.logf("auth", "provider source load failed source=google_subscription err={s}", .{@errorName(err)});
             return .{ .failure = .{ .source = .google_subscription, .err = err } };
         };
         if (plan) |credential| return .{ .credential = credential };
 
         const api_key = loadPreferredSource(alloc, transport, secret_store, mode, .gemini_api_key) catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
             debug_trace.logf("auth", "provider source load failed source=gemini_api_key err={s}", .{@errorName(err)});
             return .{ .failure = .{ .source = .gemini_api_key, .err = err } };
         };
@@ -468,7 +469,7 @@ pub fn resolveForProvider(
     if (provider != .gateway) {
         const source = provider_catalog.find(provider).login_source;
         const credential = loadPreferredSource(alloc, transport, secret_store, mode, source) catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
             debug_trace.logf("auth", "provider source load failed source={t} err={s}", .{ source, @errorName(err) });
             return .{ .failure = .{ .source = source, .err = err } };
         };
@@ -976,8 +977,10 @@ fn refreshFxLoginCredentialLocked(
     const started = io_mod.awakeMilliTimestamp();
     var step: FxLoginRefreshStep = .storage;
     return refreshFxLoginCredentialSteps(alloc, transport, mode, started, &step) catch |err| {
-        sign_in_trace.record(.refresh, true, "mode={t} outcome=failed step={t} err={s} ms={d}", .{
+        const cancelled = err == error.Cancelled;
+        sign_in_trace.record(.refresh, !cancelled, "mode={t} outcome={s} step={t} err={s} ms={d}", .{
             mode,
+            if (cancelled) "cancelled" else "failed",
             step,
             @errorName(err),
             io_mod.awakeMilliTimestamp() - started,
@@ -1051,7 +1054,9 @@ pub fn refreshFxSession(
     const started = io_mod.awakeMilliTimestamp();
     var progress: IssuerProgress = .{};
     refreshFxSessionSteps(alloc, transport, mutation, session, &progress) catch |err| {
-        sign_in_trace.record(.issuer, true, "outcome=failed step={t} err={s} ms={d} login_deleted={}", .{
+        const cancelled = err == error.Cancelled;
+        sign_in_trace.record(.issuer, !cancelled, "outcome={s} step={t} err={s} ms={d} login_deleted={}", .{
+            if (cancelled) "cancelled" else "failed",
             progress.step,
             @errorName(err),
             io_mod.awakeMilliTimestamp() - started,
@@ -1896,7 +1901,7 @@ const SavedLoginFixture = struct {
 
         var body: std.Io.Writer.Allocating = .init(alloc);
         defer body.deinit();
-        try std.json.Stringify.value(login, .{}, &body.writer);
+        try text_utils.writeJsonCompact(login, &body.writer);
         var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), auth_path, .{
             .truncate = true,
             .permissions = std.Io.File.Permissions.fromMode(0o600),
@@ -2410,6 +2415,39 @@ test "a cancel before the fx login refresh sends ends resolution without reading
     try std.testing.expectEqualStrings(before, after);
 }
 
+test "a cancel before the fx login issuer sends records outcome=cancelled at both levels, not a failure" {
+    const alloc = std.testing.allocator;
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    var cancel = std.atomic.Value(bool).init(false);
+    var issuer: CancelBeforeFxLoginSend = .{ .cancel = &cancel };
+    var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
+    try std.testing.expectError(error.Cancelled, refreshFxLoginCredential(alloc, cancellable.provider(), null));
+
+    var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
+    const count = sign_in_trace.snapshot(&events);
+    var issuer_events: usize = 0;
+    var refresh_events: usize = 0;
+    for (events[0..count]) |event| {
+        switch (event.kind) {
+            .issuer => {
+                issuer_events += 1;
+                try std.testing.expectEqual(true, std.mem.startsWith(u8, event.detail(), "outcome=cancelled "));
+            },
+            .refresh => {
+                refresh_events += 1;
+                try std.testing.expectEqual(true, std.mem.find(u8, event.detail(), " outcome=cancelled ") != null);
+            },
+            else => continue,
+        }
+        try std.testing.expectEqual(false, event.failed);
+    }
+    try std.testing.expectEqual(@as(usize, 1), issuer_events);
+    try std.testing.expectEqual(@as(usize, 1), refresh_events);
+}
+
 test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolated from gateway" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2458,6 +2496,80 @@ test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolat
         try std.testing.expect(access.teamContext() == null);
         try std.testing.expect(access.accountId() == null);
         try std.testing.expect(access.publicFallbackAfterRejection() == null);
+    }
+}
+
+/// A transport that a cancel already stopped: every request ends as a cancel.
+const CancelledTransport = struct {
+    fn execute(_: ?*anyopaque, _: std.mem.Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        return error.Cancelled;
+    }
+
+    const provider: oauth_transport.Provider = .{ .context = null, .execute_fn = execute };
+};
+
+test "a cancel during a Codex or Grok login refresh ends resolveForProvider as a cancel" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { which: Subscription, provider: model_provider.ProviderId }{
+        .{ .which = .codex, .provider = .codex },
+        .{ .which = .grok, .provider = .grok },
+    }) |case| {
+        var fixture = try savedSubscriptionLogin(alloc, case.which, "expired-access", 1);
+        defer fixture.deinit();
+        try std.testing.expectError(
+            error.Cancelled,
+            resolveForProvider(alloc, CancelledTransport.provider, host.unavailable_secret_store, .refresh_if_needed, case.provider, null),
+        );
+    }
+}
+
+test "a cancel during a Google plan login refresh ends resolveForProvider as a cancel" {
+    const dpop = @import("dpop.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "GEMINI_API_KEY", "env-gemini-key" },
+        .{ "FX_TEST_GOOGLE_TOKEN_URL", "http://127.0.0.1:1/token" },
+        .{ "FX_TEST_GOOGLE_CLIENT_ID", "test-client-id" },
+        .{ "FX_TEST_GOOGLE_CLIENT_SECRET", "test-client-secret" },
+    });
+    defer env.deinit();
+
+    const now_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+    const kp = try dpop.keyPairFromSeed(seed);
+    const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
+    defer secret.zeroAndFree(alloc, dpop_key);
+    // The access token has expired and the refresh token has not, so the load refreshes.
+    {
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        try record.upsertAccount(alloc, .{
+            .subject = "10769150350006150715113082367",
+            .email = "user@example.com",
+            .client_id = "test-client-id",
+            .refresh_token = "1//refresh-token",
+            .refresh_token_expires_at_s = now_s + 7 * std.time.s_per_day,
+            .access_token = "ya29.old",
+            .access_token_expires_at_s = now_s - 10,
+            .dpop_private_key = dpop_key,
+            .granted_scopes = &.{google_oauth.required_scope},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+
+    // Automatic precedence, then the plan login chosen in the hub.
+    for ([_]?Source{ null, .google_subscription }) |preferred| {
+        try std.testing.expectError(
+            error.Cancelled,
+            resolveForProvider(alloc, CancelledTransport.provider, host.unavailable_secret_store, .refresh_if_needed, .google, preferred),
+        );
     }
 }
 

@@ -50,6 +50,9 @@ pub const FileApprovalScreenRowKind = union(enum) {
     divider,
     header,
     question,
+    /// Why fx asks, such as a safety review that gave no decision. The screen
+    /// has this row only when the request carries an explanation.
+    reason,
     choice: u8,
     hint,
 };
@@ -96,6 +99,14 @@ pub fn composeFileApprovalScreenRow(
                 alloc,
                 request,
                 projectFileApprovalHeader(request, width),
+                width,
+            ),
+            .complete = true,
+        },
+        .reason => .{
+            .text = try composeFileApprovalReasonRow(
+                alloc,
+                if (amendment) |projection| projection.request.explanation else null,
                 width,
             ),
             .complete = true,
@@ -1398,6 +1409,31 @@ fn file_approval_hint_variants_for(
         &file_approval_navigation_hint_variants;
 }
 
+fn composeFileApprovalReasonRow(
+    alloc: Allocator,
+    explanation: ?[]const u8,
+    width: u16,
+) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    const text = explanation orelse return row;
+    // `appendTerminalSafeClipped` takes encoded text, as a preview's path
+    // is; an explanation is not encoded until here (R4.6).
+    const encoded = try alloc.print("{f}", .{text_utils.terminalSafe(text)});
+    defer alloc.free(encoded);
+    var remaining: usize = width;
+    try appendSpacesWithinWidth(
+        alloc,
+        &row,
+        file_approval_left_inset,
+        &remaining,
+    );
+    try row.appendSlice(alloc, ui_render.dim_style);
+    _ = try appendTerminalSafeClipped(alloc, &row, encoded, remaining);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
 fn composeFileApprovalHintRowWithText(
     alloc: Allocator,
     width: u16,
@@ -1999,8 +2035,16 @@ fn approvalReasonLine(
 ) []const u8 {
     const dim = ui_render.dim_style;
     const r = ui_render.reset_style;
+    // An explanation is drawn as text: its controls show as escapes (R4.6).
+    // Escapes can make it longer than `buf`, so it is cut between whole
+    // escapes and keeps its start.
     if (explanation) |text| {
-        return std.mem.print(buf, "  {s}{s}{s}", .{ dim, text, r }) catch "  Auto agent couldn’t approve because this request needs your review.";
+        const lead = std.mem.print(buf, "  {s}", .{dim}) catch return "";
+        if (buf.len - lead.len < r.len) return "";
+        const shown = text_utils.writeTerminalSafePrefix(buf[lead.len .. buf.len - r.len], text);
+        const end = lead.len + shown.len;
+        @memcpy(buf[end..][0..r.len], r);
+        return buf[0 .. end + r.len];
     }
     if (approvalAnnotation(target)) |annotation| {
         return std.mem.print(buf, "  {s}Reason:{s} {s}", .{ dim, r, annotation }) catch "  Reason: permission required";
@@ -2527,6 +2571,56 @@ test "scrollable file approval hint keeps the wheel notice and Esc at 80 columns
     try std.testing.expect(std.mem.find(u8, row.text.items, "wheel scroll") != null);
     try std.testing.expect(std.mem.find(u8, row.text.items, "esc cancel") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.text.items) <= 80);
+}
+
+test "approval panel shows control bytes in an explanation as text" {
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try std.testing.expect(try prompt.syncRequest(std.testing.allocator, .{
+        .label = "shell.run touch marker.txt",
+        .explanation = "Safety review unavailable: \x1b]0;PLANTED\x07\x1b[5i(HTTP 400).",
+    }));
+    var reason_buf: [512]u8 = undefined;
+    const reason = buildApprovalPanelLine(
+        &reason_buf,
+        prompt.projection().?,
+        3,
+        interaction_state.approval_panel_rows_spacious,
+        120,
+    );
+    try std.testing.expect(std.mem.find(u8, reason, "\x1b]") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "\x07") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "\x1b[5i") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "PLANTED") != null);
+    try std.testing.expect(std.mem.find(u8, reason, "(HTTP 400).") != null);
+}
+
+test "approval panel keeps the start of an explanation whose escapes outgrow the row" {
+    // 200 control bytes encode to 800 bytes, past the 512-byte row buffer.
+    var explanation: [227]u8 = undefined;
+    const start = "Safety review unavailable: ";
+    @memcpy(explanation[0..start.len], start);
+    @memset(explanation[start.len..], 0x1b);
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try std.testing.expect(try prompt.syncRequest(std.testing.allocator, .{
+        .label = "shell.run touch marker.txt",
+        .explanation = &explanation,
+    }));
+    var reason_buf: [row_text.max_top_row_len]u8 = undefined;
+    const reason = buildApprovalPanelLine(
+        &reason_buf,
+        prompt.projection().?,
+        3,
+        interaction_state.approval_panel_rows_spacious,
+        120,
+    );
+    try std.testing.expect(std.mem.find(u8, reason, start ++ "\\x1b\\x1b") != null);
+    try std.testing.expect(std.mem.find(u8, reason, "\x1b\x1b") == null);
+    try std.testing.expect(std.mem.endsWith(u8, reason, ui_render.reset_style));
+    // The cut falls between whole escapes.
+    const shown = reason[0 .. reason.len - ui_render.reset_style.len];
+    try std.testing.expect(std.mem.endsWith(u8, shown, "\\x1b"));
 }
 
 test "approval panel renders the shared auto-permission explanation as its reason row" {

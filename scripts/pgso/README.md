@@ -186,7 +186,11 @@ bytes become "destination unchanged", a refinement of copying undefined
 bytes; explicit values, including zeros, are still stored. A constant with too
 many defined bytes for that, such as the default value of a large struct
 whose fields are almost all zero, is copied instead as a zero fill of the
-copied bytes followed by stores of its nonzero leaves, up to 64 of them.
+copied bytes followed by stores of its nonzero leaves, up to 128 of them
+(and 512 nonzero bytes). Contiguous nonzero runs inside `[N x i8]` byte
+arrays are coalesced into unaligned 8-, 4-, 2-, and 1-byte integer stores
+in the module's byte order so embedded default strings stay within the leaf
+limit.
 Most of them hold a few pointers, which would otherwise keep their mostly
 zero bytes in relocated data. The constants it cannot rewrite, because a load, a PHI, or a call still
 reads them, go to
@@ -207,14 +211,23 @@ every error name through one function: Zig's `__zig_error_name_table` holds a
 16-byte pointer and length per error, about 26 KB of relocated data, and each
 `@errorName` reads it in place. The function returns the same pointer and
 length from 16-bit offsets into one blob of the same NUL-terminated names.
-Where a PHI merges an entry with another pointer, or a call passes it to a
-function that only reads it, such as a pair copy the IR outliner made, the
-pair goes to a stack slot laid out like the entry. Any entry or use the pass
-does not recognize leaves
-the table unchanged. `globaldce,verify` then drops the dead constants. Benchmark artifacts receive every pass so their candidates keep
-the production code shape. The candidate link passes
+Where a scalar `select`, a non-clobbering PHI, or a read-only call carries an
+entry or its `+8` length field, the pair goes to a stack slot laid out and
+aligned like the entry, and valid instruction-only constant GEPs into the table
+are lowered to entry reads first. Any entry or use the pass does not recognize
+leaves the table unchanged and records the skip reason, function, and user
+kind; unexpected skips in `zero-fill-globals` or `compact-error-names` fail the
+shipped `fx` build and log a warning while continuing on non-`fx` artifacts. For
+the `fx` candidate only, `cold-memops` then rewrites non-volatile,
+constant-length (`> 16` bytes) `llvm.memcpy`, `llvm.memmove`, and `llvm.memset`
+intrinsics inside `minsize` functions into `nobuiltin` libc calls, leaving hot
+functions inline. `globaldce,verify` then drops the dead constants. Benchmark
+artifacts receive the other size passes (excluding `fx`-only `cold-memops`) so
+their candidates keep the production code shape. The macOS candidate link passes
 `-no_compact_unwind`: fx builds without unwind tables, and newer Apple linkers
-otherwise emit about 160 KB of compact unwind data.
+otherwise emit about 160 KB of compact unwind data. The Linux candidate link
+emits `-data-sections` and `--addrsig` on `fx` objects and links with
+`--icf=safe`.
 
 `python3 -m scripts.pgso.distributed plan` emits deterministic, non-empty
 GitHub Actions matrices. The remaining distributed subcommands are workflow

@@ -315,6 +315,9 @@ pub const Error = Allocator.Error || error{
     TerminalHungUp,
     /// The engine refused the request; the trace says why.
     Failed,
+    /// The server already runs as many calls as its engine takes at once, so
+    /// the call was not sent and can go again once one ends.
+    ServerFull,
     /// The saved sign-ins can't be read, damaged or saved by a newer fx, so a
     /// sign-in or sign-out changes nothing.
     CredentialStoreUnreadable,
@@ -1434,7 +1437,11 @@ pub const Runtime = struct {
                 }
                 r.handle(req) catch |err| {
                     debug_trace.logf("mcp", "MCP request failed kind={s} err={s}", .{ @tagName(req.kind), @errorName(err) });
-                    r.finish(req, .{ .failed = if (err == error.OutOfMemory) error.OutOfMemory else error.Failed });
+                    r.finish(req, .{ .failed = switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.TooManyCalls => error.ServerFull,
+                        else => error.Failed,
+                    } });
                 };
             }
             if (stopping or !after_reload) return stopping;
@@ -3474,14 +3481,18 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
         .internal_endpoint => "its sign-in server points at an internal address fx won't contact",
         .metadata_not_json => "its sign-in metadata isn't JSON",
     };
-    var said = std.mem.trimEnd(u8, message orelse return what, ". \t\r\n");
-    if (said.len == 0) return what;
+    // Every byte the terminal-safe encoding turns into a space, at either end,
+    // and dots at the end, cut again after the 300-byte cut, so the words
+    // never start with "( " or end in " )".
+    const ends = "." ++ std.ascii.whitespace;
+    var said = std.mem.trimEnd(u8, std.mem.trimStart(u8, message orelse return what, &std.ascii.whitespace), ends);
     // At most 300 bytes of it, never inside a character.
     if (said.len > 300) {
         var end: usize = 300;
         while (end > 0 and said[end] & 0xC0 == 0x80) end -= 1;
-        said = said[0..end];
+        said = std.mem.trimEnd(u8, said[0..end], ends);
     }
+    if (said.len == 0) return what;
     return std.mem.print(buffer, "{s} ({s})", .{ what, said }) catch what;
 }
 
@@ -3582,6 +3593,19 @@ test "a failed sign-in says why in words, with the server's own" {
     try std.testing.expectEqualStrings("the sign-in was cancelled", signInFailure(&buffer, .cancelled, null));
     try std.testing.expectEqualStrings("it didn't register fx as a client; set oauth.client_id for it in mcp.json", signInFailure(&buffer, .registration, null));
     try std.testing.expectEqualStrings("the sign-in page returned an error", signInFailure(&buffer, .response, " . "));
+    // A vertical tab or form feed shows as a space, so it is cut like one.
+    try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant: expired)", signInFailure(&buffer, .redemption, "invalid_grant: expired\x0b."));
+    try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant: expired)", signInFailure(&buffer, .redemption, "invalid_grant: expired\x0c."));
+    try std.testing.expectEqualStrings("the sign-in page returned an error", signInFailure(&buffer, .response, "\x0b"));
+    // The 300-byte cut can end on a space too.
+    const kept = text_utils.repeat("a", 299);
+    inline for (.{ " ", "\x0b" }) |space| {
+        try std.testing.expectEqualStrings("it didn't accept the sign-in (" ++ kept ++ ")", signInFailure(&buffer, .redemption, kept ++ space ++ "more words"));
+    }
+    // So can the start, and the words after it are kept.
+    try std.testing.expectEqualStrings("it didn't accept the sign-in (x)", signInFailure(&buffer, .redemption, text_utils.repeat(" ", 300) ++ "x"));
+    try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant)", signInFailure(&buffer, .redemption, " invalid_grant"));
+    try std.testing.expectEqualStrings("the sign-in page returned an error (access_denied)", signInFailure(&buffer, .response, "\x0baccess_denied"));
     try std.testing.expectEqualStrings("the answer that came back wasn't for this sign-in", signInFailure(&buffer, .mismatch, null));
     const long = text_utils.repeat("\xc3\xa9", 200);
     const said = signInFailure(&buffer, .redemption, long);
@@ -3815,9 +3839,9 @@ fn compactText(a: Allocator, raw: []const u8, buffer: []u8) Allocator.Error!?Com
         else => return null,
     };
     var counted: std.Io.Writer.Discarding = .init(&.{});
-    std.json.Stringify.value(value, .{}, &counted.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &counted.writer) catch return error.OutOfMemory;
     var held: std.Io.Writer = .fixed(buffer);
-    std.json.Stringify.value(value, .{}, &held) catch |err| switch (err) {
+    text_utils.writeJsonCompact(value, &held) catch |err| switch (err) {
         error.WriteFailed => {}, // `buffer` is full: the rest is only counted
     };
     return .{ .head = held.buffered(), .len = @intCast(counted.fullCount()) };
@@ -3906,6 +3930,7 @@ test {
 }
 
 const testing = std.testing;
+const testing_pid = @import("../shared/testing_pid.zig");
 
 const Fixture = @import("fake_server.zig").Fixture;
 const owner = @import("owner.zig");
@@ -4574,13 +4599,20 @@ fn pidOf(r: *Runtime, a: Allocator, name: []const u8) ![]const u8 {
 }
 
 /// Whether process `pid` still runs; the engine reaps its servers, so an
-/// exited one is gone.
+/// exited one is gone. A pid that does not name one process fails before the
+/// probe: signal 0 to 0 or -1 would probe a whole group.
 fn running(pid: std.posix.pid_t) !bool {
-    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+    std.posix.kill(try testing_pid.check(pid), @fromBackingInt(@intCast(0))) catch |err| switch (err) {
         error.ProcessNotFound => return false,
         else => return err,
     };
     return true;
+}
+
+test "running refuses a pid that names no one process before it probes" {
+    try testing.expectError(error.NotOneProcess, running(1));
+    try testing.expectError(error.NotOneProcess, running(0));
+    try testing.expectError(error.NotOneProcess, running(-1));
 }
 
 test "an idle server stops, a tool list comes from the kept list, and the next call starts it again" {
@@ -4598,7 +4630,7 @@ test "an idle server stops, a tool list comes from the kept list, and the next c
     const a = arena.allocator();
 
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
-    const first = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "fake"), 10);
+    const first = try testing_pid.parse(try pidOf(&r, a, "fake"));
     // Idle for 300 ms, then the stop: stdin closes and the fake exits.
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 5_000;
     while (try running(first)) {
@@ -4614,7 +4646,7 @@ test "an idle server stops, a tool list comes from the kept list, and the next c
     try testing.expectEqual(State.idle, (try r.statuses(a))[0].state);
 
     // The next call starts a new process and gets its answer.
-    const second = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "fake"), 10);
+    const second = try testing_pid.parse(try pidOf(&r, a, "fake"));
     try testing.expect(second != first);
     try testing.expectEqual(State.ready, (try r.statuses(a))[0].state);
 }
@@ -4632,7 +4664,7 @@ test "a call in flight keeps an idle server up" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const pid = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "fake"), 10);
+    const pid = try testing_pid.parse(try pidOf(&r, a, "fake"));
 
     // The fake never answers a call that mentions "slow".
     const Caller = struct {
@@ -4656,6 +4688,50 @@ test "a call in flight keeps an idle server up" {
     cancel.store(true, .release);
     caller.join();
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
+}
+
+test "a call past the most calls its server's engine takes fails at once as ServerFull" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    // The fake never answers a call that mentions "slow", so a call holds its
+    // place until it is cancelled.
+    const Full = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        first: std.Io.Event = .unset,
+    };
+    const Caller = struct {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), full: *Full) void {
+            var ca: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer ca.deinit();
+            _ = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch |err| {
+                if (err != error.ServerFull) return;
+                _ = full.count.fetchAdd(1, .acq_rel);
+                full.first.set(testing.io);
+            };
+        }
+    };
+    // One more call than the engine takes for one server.
+    const calls = mcp.core.engine.max_calls + 1;
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var full: Full = .{};
+    var callers: [calls]std.Thread = undefined;
+    for (&callers) |*caller| caller.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &full });
+    defer {
+        cancel.store(true, .release);
+        for (callers) |caller| caller.join();
+    }
+
+    try full.first.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    // Only the one past the limit ends; the others still hold their places.
+    // A fixed window is the point: no event announces a refusal that never comes.
+    try testing.io.sleep(.fromMilliseconds(200), .awake);
+    try testing.expectEqual(@as(u32, 1), full.count.load(.acquire));
 }
 
 test "a reload keeps a server whose config is the same on its process, and restarts the changed ones" {
@@ -4785,12 +4861,12 @@ test "a changed server's new process starts only once the old one is gone" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const old = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "slow-exit"), 10);
+    const old = try testing_pid.parse(try pidOf(&r, a, "slow-exit"));
 
     const after = [_]mcp_contract.McpServerConfig{.{ .name = "slow-exit", .command = f.server, .args = &.{ "linger", "again" } }};
     const reloaded_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     _ = try r.reload(&after, &f.inherited);
-    const new = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "slow-exit"), 10);
+    const new = try testing_pid.parse(try pidOf(&r, a, "slow-exit"));
     try testing.expect(new != old);
     // The old one lingers a second after its stdin ends; the new one waited.
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - reloaded_ms >= 900);
@@ -6233,6 +6309,10 @@ test "a failed call's error data is kept whole or cut at a character, within the
     });
 }
 
+test "every saved input of the mcp_error_data fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_error_data);
+}
+
 test "a session past the owner's key limit runs the extra server itself" {
     var f: Fixture = undefined;
     try f.init();
@@ -6539,7 +6619,7 @@ test "two runtimes share one server through one owner, and one leaving keeps the
     const first_pid = try pidOf(&first, a, "fake");
     const second_pid = try pidOf(&second, a, "fake");
     try testing.expectEqualStrings(first_pid, second_pid);
-    const pid = try std.fmt.parseInt(std.posix.pid_t, first_pid, 10);
+    const pid = try testing_pid.parse(first_pid);
 
     const Caller = struct {
         fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), out: *?engine.Outcome) void {

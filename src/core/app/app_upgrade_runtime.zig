@@ -11,6 +11,7 @@ const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
 const composer_stash = @import("../input/composer_stash.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const ui_input_runtime = @import("../../ui/input/runtime.zig");
+const shell_runtime = @import("../../ui/shell_runtime.zig");
 
 pub const ApplyOutcome = enum {
     not_ready,
@@ -70,6 +71,16 @@ fn supportsYield(comptime App: type) bool {
         @hasDecl(App, "cancelResumeHandoffForUpgrade") and
         @hasField(App, "upgrader") and @hasField(@FieldType(App, "upgrader"), "restart");
 }
+
+/// What a prompt does with the restart's held turns (`restartWhenIdleForPrompt`).
+pub const PromptRestart = enum {
+    /// The prompt goes out, and no held turn waits for it.
+    go,
+    /// The prompt goes out, and the held turns go on once it is queued.
+    go_release_held_turns,
+    /// The held turns were let go for the relaunch, so the prompt stays in the composer.
+    stay,
+};
 
 pub fn Runtime(comptime App: type) type {
     return struct {
@@ -158,21 +169,22 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// A prompt sent while the restart waits goes out at once, so a
-        /// pending restart never holds it: the held turns go on, and fx
-        /// restarts at the next idle moment (`finishWaitingRestart`) with the
-        /// relaunch and handoffs Ctrl+G prepared. Returns false only once the
-        /// held turns were let go, since they stopped for the relaunch
+        /// pending restart never holds it: fx restarts at the next idle moment
+        /// (`finishWaitingRestart`) with the relaunch and handoffs Ctrl+G
+        /// prepared. The caller queues the prompt first and lets the held turns
+        /// go on after it (`cancelTurnYields` for `go_release_held_turns`), so
+        /// a held turn sees the prompt's steering cancel before its restart
+        /// cancel. `stay` once the held turns were let go for the relaunch
         /// (`tests/tla/recovery/RestartWait.tla` Submit).
-        pub fn restartWhenIdleForPrompt(app: *App) bool {
+        pub fn restartWhenIdleForPrompt(app: *App) PromptRestart {
             switch (app.upgrader.restart) {
-                .none, .when_idle => return true,
-                .releasing => return false,
+                .none, .when_idle => return .go,
+                .releasing => return .stay,
                 .waiting => {
-                    if (comptime @hasDecl(App, "cancelTurnYields")) app.cancelTurnYields();
                     app.upgrader.restart = .when_idle;
                     debug_trace.logf("upgrade", "event=restart_waits_for_idle reason=prompt_sent", .{});
                     requestFooterRender(app);
-                    return true;
+                    return .go_release_held_turns;
                 },
             }
         }
@@ -214,7 +226,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime")) {
                 if (app.terminal_input_runtime.hasPendingTerminalInput()) return true;
             }
-            const state = app.terminal.pollInput(0) catch |err| {
+            const state = app.terminal.peekInput() catch |err| {
                 debug_trace.logf("upgrade", "event=restart_input_poll_failed err={s}", .{@errorName(err)});
                 return false;
             };
@@ -938,7 +950,7 @@ const TestTerminal = struct {
         return self.full_transcript_active;
     }
 
-    fn pollInput(self: TestTerminal, _: i32) !PollResult {
+    fn peekInput(self: TestTerminal) !PollResult {
         return .{ .readable = self.readable, .hung_up = self.hung_up };
     }
 };
@@ -1161,6 +1173,30 @@ fn currentExecutablePathForTest(
     if (executable_path.len > executable_buf.len) return error.PathTooLong;
     @memcpy(executable_buf[0..executable_path.len], executable_path);
     return executable_buf[0..executable_path.len];
+}
+
+const WakeKeepingUpgradeTestApp = struct {
+    terminal: shell_runtime.TerminalState = .{},
+};
+
+test "app_upgrade_runtime's typed-input check leaves a resize wake for the event loop" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const wake_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (wake_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const wake = [_]u8{1};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(wake_pipe[1], &wake, 1));
+    var app = WakeKeepingUpgradeTestApp{ .terminal = .{ .stdin_fd = stdin_pipe[0], .resize_wake_pipe = wake_pipe } };
+
+    try std.testing.expect(!Runtime(WakeKeepingUpgradeTestApp).terminalInputWaiting(&app));
+
+    var fds = [_]std.posix.pollfd{.{ .fd = wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 0));
 }
 
 test "app_upgrade_runtime waits for idle while another agent needs the user, and never refuses" {
@@ -1572,7 +1608,7 @@ test "app_upgrade_runtime says its notices again once a later restart lets its h
     try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
     try std.testing.expect(!app.upgrader.held_prompt_noted);
     try std.testing.expect(!app.upgrader.releasing_noted);
-    try std.testing.expect(!Runtime(TestApp).restartWhenIdleForPrompt(&app));
+    try std.testing.expectEqual(PromptRestart.stay, Runtime(TestApp).restartWhenIdleForPrompt(&app));
     try Runtime(TestApp).writeHeldPromptNotice(&app);
     try Runtime(TestApp).writeHeldPromptNotice(&app);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.notices.items, restart_held_submit_notice));
@@ -1659,7 +1695,7 @@ test "app_upgrade_runtime leaves a hung-up terminal to the input loop instead of
                 app.turn_held = true;
                 Runtime(TestApp).collectUpgradeFacts(&app);
             },
-            .when_idle => try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app)),
+            .when_idle => try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app) != .stay),
             else => unreachable,
         }
         try std.testing.expectEqual(wait, app.upgrader.restart);
@@ -2579,10 +2615,10 @@ test "app_upgrade_runtime auto-restart holds while any stashed or off-screen dra
         var app = TestApp{ .alloc = alloc };
         defer app.deinit();
         app.upgrader.state = .ready;
-        app.input_runtime.model_picker_draft = try captureStashText(alloc, "ctrl+p draft");
+        app.input_runtime.model_picker_draft = .{ .picker = .ctrl_p, .draft = try captureStashText(alloc, "ctrl+p draft") };
         try expectAutoRestartHeldUntilCleared(&app, struct {
             fn clear(a: *TestApp) void {
-                if (a.input_runtime.model_picker_draft) |*d| d.deinit(a.alloc);
+                if (a.input_runtime.model_picker_draft) |*d| d.draft.deinit(a.alloc);
                 a.input_runtime.model_picker_draft = null;
             }
         }.clear);
@@ -2591,11 +2627,11 @@ test "app_upgrade_runtime auto-restart holds while any stashed or off-screen dra
         var app = TestApp{ .alloc = alloc };
         defer app.deinit();
         app.upgrader.state = .ready;
-        app.input_runtime.card_model_picker_draft = try captureStashText(alloc, "card picker draft");
+        app.input_runtime.model_picker_draft = .{ .picker = .agent_choice, .draft = try captureStashText(alloc, "card picker draft") };
         try expectAutoRestartHeldUntilCleared(&app, struct {
             fn clear(a: *TestApp) void {
-                if (a.input_runtime.card_model_picker_draft) |*d| d.deinit(a.alloc);
-                a.input_runtime.card_model_picker_draft = null;
+                if (a.input_runtime.model_picker_draft) |*d| d.draft.deinit(a.alloc);
+                a.input_runtime.model_picker_draft = null;
             }
         }.clear);
     }
@@ -2751,7 +2787,7 @@ test "app_upgrade_runtime ctrl+g waits for idle while input_runtime keeps a stas
     var app = TestApp{ .alloc = alloc };
     defer app.deinit();
     app.upgrader.state = .ready;
-    app.input_runtime.card_model_picker_draft = try captureStashBrowsedDraft(alloc, "browsed-away draft");
+    app.input_runtime.model_picker_draft = .{ .picker = .agent_choice, .draft = try captureStashBrowsedDraft(alloc, "browsed-away draft") };
 
     // Ctrl+G never refuses: the browsed-away draft holds the restart until it is cleared.
     var deps_state = TestDepsState{};
@@ -2762,8 +2798,8 @@ test "app_upgrade_runtime ctrl+g waits for idle while input_runtime keeps a stas
     Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(!app.should_exit);
 
-    if (app.input_runtime.card_model_picker_draft) |*draft| draft.deinit(alloc);
-    app.input_runtime.card_model_picker_draft = null;
+    if (app.input_runtime.model_picker_draft) |*set_aside| set_aside.draft.deinit(alloc);
+    app.input_runtime.model_picker_draft = null;
     Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(app.should_exit);
 }
@@ -2965,15 +3001,16 @@ test "app_upgrade_runtime lets a prompt sent while the restart waits go on, and 
     _ = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
     try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, app.upgrader.restart);
 
-    // The prompt goes out: the held turns go on, and the relaunch and the
-    // handoff Ctrl+G prepared stay.
-    try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app));
+    // The prompt goes out: the held turns are let go once it is queued, and
+    // the relaunch and the handoff Ctrl+G prepared stay. The yields are not
+    // cancelled here, so the queued steering cancels them first.
+    try std.testing.expectEqual(PromptRestart.go_release_held_turns, Runtime(TestApp).restartWhenIdleForPrompt(&app));
     try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
-    try std.testing.expectEqual(@as(usize, 1), app.cancel_yield_count);
+    try std.testing.expectEqual(@as(usize, 0), app.cancel_yield_count);
     try std.testing.expectEqual(@as(usize, 0), app.cancel_handoff_count);
     try std.testing.expect(app.agent().upgrade_handoff);
-    try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app));
-    try std.testing.expectEqual(@as(usize, 1), app.cancel_yield_count);
+    try std.testing.expectEqual(PromptRestart.go, Runtime(TestApp).restartWhenIdleForPrompt(&app));
+    try std.testing.expectEqual(@as(usize, 0), app.cancel_yield_count);
 
     // Nothing is released while it waits for idle, and each thing Ctrl+G
     // refuses for holds the restart.
@@ -3029,7 +3066,7 @@ test "app_upgrade_runtime asks the agent on screen for the handoff again when a 
     app.turn_running = true;
     var deps_state = TestDepsState{};
     _ = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
-    try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app));
+    try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app) != .stay);
 
     // `/new` closed the session Ctrl+G asked, which drops its handoff.
     app.turn_running = false;
@@ -3048,7 +3085,7 @@ test "app_upgrade_runtime cancels a restart put off until idle when the session 
     app.turn_running = true;
     var deps_state = TestDepsState{};
     _ = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
-    try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app));
+    try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app) != .stay);
 
     // A session switch while it waited, such as `/new`, closed the session
     // Ctrl+G asked; the one on screen now cannot hand off.
@@ -3070,7 +3107,7 @@ test "app_upgrade_runtime cancels a restart put off until idle on Ctrl+G, and ke
     app.turn_running = true;
     var deps_state = TestDepsState{};
     _ = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
-    try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app));
+    try std.testing.expect(Runtime(TestApp).restartWhenIdleForPrompt(&app) != .stay);
 
     const cancelled = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
     try std.testing.expectEqual(ApplyOutcome.restart_cancelled, cancelled);
@@ -3081,6 +3118,6 @@ test "app_upgrade_runtime cancels a restart put off until idle on Ctrl+G, and ke
     try std.testing.expect(!app.should_exit);
 
     app.upgrader.restart = .releasing;
-    try std.testing.expect(!Runtime(TestApp).restartWhenIdleForPrompt(&app));
+    try std.testing.expectEqual(PromptRestart.stay, Runtime(TestApp).restartWhenIdleForPrompt(&app));
     try std.testing.expectEqual(auto_upgrade.RestartWait.releasing, app.upgrader.restart);
 }

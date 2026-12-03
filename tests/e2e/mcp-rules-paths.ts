@@ -6,8 +6,7 @@
 // run saves the session, which subagents need).
 // Shared by tests/e2e/mcp-stdio.test.ts and the TLA+ driver
 // tests/tla/drivers/mcp_host/mcp-rules.test.ts.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { contentText } from "./conditional-guidance-oracle";
 import { startManyMcpHttpServers } from "./fixtures/mcp-many";
@@ -126,7 +125,8 @@ const MODEL = "openai/gpt-5";
 
 export async function runPaths(options: PathsOptions): Promise<PathsRun> {
   const agent = options.agent ?? "main";
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-mcp-rules-${options.label ?? options.mode}-`)));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-mcp-rules-${options.label ?? options.mode}-`)));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const wireLog = join(root, "mcp-wire.jsonl");
@@ -249,6 +249,7 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
     gateway.stop();
     many.stop();
     locked?.stop(true);
+    rmSync(root, { recursive: true, force: true });
   }
 }
 

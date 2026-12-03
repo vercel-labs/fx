@@ -42,10 +42,11 @@ fn nameStoredImages(alloc: Allocator, images: []types.ToolImage, values: []const
     var named: usize = 0;
     for (images) |*image| {
         if (image.data.len == 0) continue;
-        const size = std.base64.standard.Decoder.calcSizeForSlice(image.data) catch continue;
+        const decoder = @import("../shared/base64_decode.zig").standard;
+        const size = decoder.calcSizeForSlice(image.data) catch continue;
         const bytes = try alloc.alloc(u8, size);
         defer alloc.free(bytes);
-        std.base64.standard.Decoder.decode(bytes, image.data) catch continue;
+        decoder.decode(bytes, image.data) catch continue;
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         const name = std.fmt.bytesToHex(digest, .lower);
@@ -94,7 +95,7 @@ test "a host tool image is named only when its stored mark is the digest of its 
     const alloc = std.testing.allocator;
     const png = "\x89PNG\r\n\x1a\nhost-tool-shot";
     var encoded: [64]u8 = undefined;
-    const data = std.base64.standard.Encoder.encode(&encoded, png);
+    const data = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&encoded, png);
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(png, &digest, .{});
     const name = std.fmt.bytesToHex(digest, .lower);

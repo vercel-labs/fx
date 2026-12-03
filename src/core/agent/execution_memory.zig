@@ -4,6 +4,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -666,13 +667,18 @@ const ArgumentRedactionPolicy = struct {
     web_fetch: bool = false,
 };
 
-/// Client-facing display projection of tool-call arguments (ACP replay).
-/// Persisted history keeps arguments verbatim; only display surfaces mask.
+/// Client-facing display projection of tool-call arguments: a call's start
+/// for every host, and ACP replay. Persisted history keeps arguments
+/// verbatim; only display surfaces mask. Each string is masked on its own,
+/// so valid JSON stays valid. Text deeper than any JSON fx writes
+/// (`json_depth.stringify_max_depth`) is masked as text, so the walk stays
+/// shallow.
 pub fn redactToolArgumentsJson(
     alloc: Allocator,
     tool_name: []const u8,
     arguments_json: []const u8,
 ) Allocator.Error![]u8 {
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return maskTextForDisplay(alloc, arguments_json);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return maskTextForDisplay(alloc, arguments_json),
@@ -698,7 +704,7 @@ fn writeRedactedJsonValue(
     redact_value: bool,
 ) !void {
     if (redact_value) {
-        try std.json.Stringify.value("[REDACTED]", .{}, writer);
+        try text_utils.writeJsonCompact("[REDACTED]", writer);
         return;
     }
 
@@ -710,7 +716,7 @@ fn writeRedactedJsonValue(
             while (iter.next()) |entry| {
                 if (!first) try writer.writeByte(',');
                 first = false;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 if (policy.web_fetch and
                     std.mem.eql(u8, entry.key_ptr.*, "url") and
@@ -743,7 +749,7 @@ fn writeRedactedJsonValue(
             try writer.writeByte(']');
         },
         .string => |text| try writeMaskedJsonString(alloc, writer, text),
-        else => try std.json.Stringify.value(value, .{}, writer),
+        else => try text_utils.writeJsonCompact(value, writer),
     }
 }
 
@@ -754,7 +760,7 @@ fn writeMaskedJsonString(
 ) !void {
     const masked = try text_utils.maskSecrets(alloc, text);
     defer if (masked.ptr != text.ptr) alloc.free(@constCast(masked));
-    try std.json.Stringify.value(masked, .{}, writer);
+    try text_utils.writeJsonCompact(masked, writer);
 }
 
 fn shouldRedactArgumentValue(key: []const u8) bool {
@@ -1008,6 +1014,18 @@ test "display masking preserves benign secret-like words" {
     try std.testing.expectEqualStrings(input, masked);
 }
 
+test "redactToolArgumentsJson hides a web_fetch user name before a later ://" {
+    const alloc = std.testing.allocator;
+    const redacted = try redactToolArgumentsJson(
+        alloc,
+        "web_fetch",
+        "{\"url\":\"user:SECRET@example.com/v1?cb=https://other.com\"}",
+    );
+    defer alloc.free(redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "SECRET") == null);
+    try std.testing.expect(std.mem.find(u8, redacted, "[redacted]@example.com/v1") != null);
+}
+
 test "redactToolArgumentsJson redacts credential keys without hiding benign metadata" {
     const alloc = std.testing.allocator;
     const arguments_json =
@@ -1119,6 +1137,52 @@ test "FXC-2231: redactToolArgumentsJson allocation sweep returns OutOfMemory and
     const malformed = try redactToolArgumentsJson(std.testing.allocator, "web_fetch", "{not json");
     defer std.testing.allocator.free(malformed);
     try std.testing.expectEqualStrings("{not json", malformed);
+}
+
+test "redactToolArgumentsJson masks arguments deeper than fx writes as text, without walking them" {
+    const alloc = std.testing.allocator;
+    // Text keeps its spaces, which a walk of the parsed value would drop.
+    const depth = json_depth.stringify_max_depth + 1;
+    const deep = text_utils.repeat("[ ", depth) ++ "\"API_KEY=FAKEVALUE55555\"" ++ text_utils.repeat(" ]", depth);
+    const redacted = try redactToolArgumentsJson(alloc, "shell", deep);
+    defer alloc.free(redacted);
+    const want = try maskTextForDisplay(alloc, deep);
+    defer alloc.free(want);
+    try std.testing.expectEqualStrings(want, redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "FAKEVALUE55555") == null);
+    // One level less is a value fx can write, so its strings are masked one
+    // by one and its spaces go.
+    const shallow = text_utils.repeat("[ ", depth - 1) ++ "\"API_KEY=FAKEVALUE55555\"" ++ text_utils.repeat(" ]", depth - 1);
+    const walked = try redactToolArgumentsJson(alloc, "shell", shallow);
+    defer alloc.free(walked);
+    try std.testing.expect(std.mem.find(u8, walked, " ") == null);
+}
+
+/// Fuzzed bytes as a call's arguments: no error but running out of the fixed
+/// buffer, and valid JSON that fx can write stays valid once masked, so a
+/// host can read the call's start.
+fn fuzzRedactToolArguments(_: void, smith: *std.testing.Smith) !void {
+    var input_buf: [1024]u8 = undefined;
+    const input = input_buf[0..smith.slice(&input_buf)];
+    var storage: [256 * 1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&storage);
+    const alloc = fba.allocator();
+    const tool_name = if (input.len > 0 and input[0] & 1 == 1) "web_fetch" else "shell";
+    const redacted = redactToolArgumentsJson(alloc, tool_name, input) catch return;
+    if (json_depth.exceedsDepth(input, json_depth.stringify_max_depth)) return;
+    if (!(std.json.validate(alloc, input) catch return)) return;
+    try std.testing.expect(std.json.validate(alloc, redacted) catch return);
+}
+
+test "redactToolArgumentsJson keeps fuzzed arguments valid JSON" {
+    try std.testing.fuzz({}, fuzzRedactToolArguments, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"action\":\"run\",\"command\":\"echo ok\\nAPI_KEY=\\\"FAKEVALUE11111\\\" ./deploy.sh\"}",
+            "{\"command\":\"send 925 \\\"(for example API_KEY=\\\\\\\"...\\\\\\\") now\\\" | tail -1;\"}",
+            "{\"url\":\"https://user:pass@example.com/?token=abc\",\"token\":\"ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}",
+            "[[[[\"password=hunter2\"]]]]",
+        }) ++ @import("fuzz_corpus").tool_arguments_redaction.*),
+    });
 }
 
 test "FXC-2296: appendFileEvidenceForTool returns OutOfMemory on parse OOM and keeps malformed JSON empty" {

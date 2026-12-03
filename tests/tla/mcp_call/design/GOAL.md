@@ -31,9 +31,9 @@ This workspace designs and verifies the bridge's pure core, `src/core/mcp_host/m
 - **G1** A shell command in the session can run any MCP tool the session may use, and the result reaches the command's standard output in full, up to the configured limit. None of it enters the model's context unless the agent prints it.
 - **G2** A bridge call gets the same permission check, the same auto-mode review, and, for a subagent, the same scoped access as a direct MCP call by the same agent. No bridge call runs without one (L4, L8, L9).
 - **G3** Each admitted request runs at most one MCP call and gets at most one reply, under duplicated, late, and garbage answers, disconnects, stops, subagent ends, and crashes (L3 to L7, L11).
-- **G4** A request from a process without a token in force, from another protocol version, or beyond capacity is refused with one reason and changes nothing (L1, L2, L13).
+- **G4** A request from a process without a token in force, or from another protocol version, is refused with one reason and changes nothing. An allowed request past the calls in flight waits its turn, first in first out, and is refused only when its wait runs out (L1, L2, L13, L19, L20).
 - **G5** Every result or reply the bridge drops is logged with its request id (L12).
-- **G6** Every request the bridge admits leaves its table once the shell gives the answers it owes (L15), and the table never holds more than its capacity (L13).
+- **G6** Every request the bridge admits leaves its table once the shell gives the answers it owes (L15), and the table never holds more than its bounds (L13).
 - **G7** The core is checked against a model: TLC proves every law over the model's whole state space, every distinct model transition is replayed against the real core, traces of the real core with faults are checked by TLC, and every planted bug is caught.
 
 ## Non-goals

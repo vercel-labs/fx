@@ -10,6 +10,7 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
 pub const LoadError = error{ InvalidName, ThemeNotFound, InvalidTheme, OutOfMemory };
@@ -353,6 +354,29 @@ fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []con
         else => true,
     };
     return true;
+}
+
+test "FXC-2627: a FIFO theme file counts as present and reads as not a file, without blocking" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "pipe.json" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const found = try hasThemeFileInDir(alloc, root, "pipe");
+    const inspection = try inspectFile(alloc, root, "pipe", .follow);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(found);
+    try std.testing.expectEqual(Inspection{ .broken = .not_a_file }, inspection);
+    try std.testing.expect(!try hasThemeFileInDir(alloc, root, "missing"));
 }
 
 /// What `name`'s file in `dir_path` gives a terminal of that mode: the file

@@ -1,6 +1,8 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const artifact_digest = @import("artifact_digest.zig");
 
 const Allocator = std.mem.Allocator;
@@ -594,8 +596,8 @@ pub const MemoryBlobsForTesting = struct {
     alloc: Allocator,
     dir: ?[]const u8 = null,
     mutex: std.Io.Mutex = .init,
-    bodies: std.StringHashMapUnmanaged([]u8) = .empty,
-    records: std.array_hash_map.String(Blobs.Hash) = .empty,
+    bodies: collections.StringArrayMap([]u8) = .empty,
+    records: collections.StringArrayMap(Blobs.Hash) = .empty,
     refs: usize = 0,
     closed: bool = false,
     puts: usize = 0,
@@ -837,7 +839,7 @@ pub const SessionChildCapability = struct {
         const hash = try blobs.vtable.resolve(blobs.ctx, kind, name);
         const file_path = try blobs.vtable.path(blobs.ctx, alloc, &hash);
         defer alloc.free(file_path);
-        return std.Io.Dir.openFileAbsolute(io_mod.getIo(), file_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        return io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .no_follow) catch |err| switch (err) {
             error.FileNotFound => error.BlobNotFound,
             error.AccessDenied, error.PermissionDenied => error.AccessDenied,
             else => error.BlobStoreFailed,
@@ -1616,6 +1618,56 @@ fn countEntries(dir: std.Io.Dir) !usize {
     var iter = dir.iterate();
     while (try iter.next(io_mod.getIo()) != null) count += 1;
     return count;
+}
+
+test "FXC-2762: a FIFO blob is refused at once as a store failure, and the blob open never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blob_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(blob_dir);
+    var memory = MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+    defer memory.deinit();
+    var capability = try SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const hash = try capability.putBlob("blob body");
+    const name = try alloc.print("artifact-{s}.bin", .{hash[0..]});
+    defer alloc.free(name);
+    const path = try std.Io.Dir.path.join(alloc, &.{ blob_dir, hash[0..] });
+    defer alloc.free(path);
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    try tmp.dir.deleteFile(io_mod.getIo(), hash[0..]);
+    try testing_fifo.makeFifo(path_z.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(path_z.ptr);
+    defer guard.finish();
+    const opened = capability.openBlobFile(alloc, .command_artifacts, name);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.BlobStoreFailed, opened);
+}
+
+test "FXC-2762: a regular blob opens read-only through the regular-file helper" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blob_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(blob_dir);
+    var memory = MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+    defer memory.deinit();
+    var capability = try SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const hash = try capability.putBlob("blob body");
+    const name = try alloc.print("artifact-{s}.bin", .{hash[0..]});
+    defer alloc.free(name);
+
+    var file = try capability.openBlobFile(alloc, .command_artifacts, name);
+    defer file.close(io_mod.getIo());
+    var buffer: [32]u8 = undefined;
+    const len = try file.readPositionalAll(io_mod.getIo(), &buffer, 0);
+    try std.testing.expectEqualStrings("blob body", buffer[0..len]);
 }
 
 test "private read-only file remains valid after atomic replacement unlinks it" {

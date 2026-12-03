@@ -4,10 +4,11 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, binary, repetitions, targetHelpers, worktree } from "../lib/context";
+import { artifacts, binary, repetitions, targetHelpers, targetModule, worktree } from "../lib/context";
 import { inspectRuntime, requireAccepted, type Model, type RuntimeEvidence } from "./bridge";
 
 const { startDynamicFakeGateway, fakeGatewayFinalText, fakeGatewayToolCall, FAKE_GATEWAY_MODEL } = await targetHelpers();
+const { parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 type Outcome = { pid: number; exitCode: number | null; signal: string | null; stdout: string; stderr: string; args: string[] };
 
 function fixture(label: string) {
@@ -51,7 +52,10 @@ function fixture(label: string) {
     assert(!/panic|aborted/i.test(outcome.stderr), outcome.stderr);
     return { outcome, json: JSON.parse(outcome.stdout) };
   };
-  const lines = (id: string) => readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+  // While fx may still run, or after a kill, a half-written last line is left out.
+  const lines = (id: string): any[] => parseCompleteJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
+  // After `ask`, which checks that fx exited 0 on its own: a torn last line is a bug.
+  const endedLines = (id: string): any[] => parseEndedJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
   const evidence = (ids: string[], models: Model[]): RuntimeEvidence => ({
     version: 1, sessionsRoot, sessionIds: ids, wiringTrace: trace,
     processes: outcomes.map(({ pid, exitCode, signal }) => ({ pid, exitCode, signal })), requiredModels: models,
@@ -64,7 +68,7 @@ function fixture(label: string) {
     writeFileSync(join(root, "gateway-requests.json"), JSON.stringify(gateway.requests.map((request: any) => request.body), null, 2));
     gateway.stop();
   }
-  return { root, trace, sessionsRoot, outcomes, start, ask, lines, evidence, finish };
+  return { root, trace, sessionsRoot, outcomes, start, ask, lines, endedLines, evidence, finish };
 }
 
 async function waitFor(check: () => boolean, description: string) {
@@ -95,13 +99,13 @@ test("TLC accepts actual committed/resumed logs and rejects corrupted or incompl
       const second = await run.ask(gateway, ["--resume", id, "TLC_SECOND_PROMPT"]);
       expect(second.json.session_id).toBe(id); expect(second.json.output).toBe("TLC_SECOND_ANSWER");
       expect(gateway.requests.at(-1).body).toContain("TLC_FIRST_ANSWER");
-      expect(run.lines(id).filter(line => line.kind === "turn_committed")).toHaveLength(2);
+      expect(run.endedLines(id).filter(line => line.kind === "turn_committed")).toHaveLength(2);
       const evidence = run.evidence([id], ["turns", "wiring"]);
       requireAccepted(await inspectRuntime(evidence, join(run.root, "positive")));
 
       const badRoot = join(run.root, "synthetic-invalid-log"); mkdirSync(badRoot);
       cpSync(join(run.sessionsRoot, id), join(badRoot, id), { recursive: true });
-      const invalid = run.lines(id); invalid[1].kind = "turn_committed";
+      const invalid = run.endedLines(id); invalid[1].kind = "turn_committed";
       writeFileSync(join(badRoot, id, "log.jsonl"), invalid.map(frame).join(""));
       const rejected = await inspectRuntime({ ...evidence, sessionsRoot: badRoot, requiredModels: ["turns"] }, join(run.root, "negative-log"));
       expect(rejected.verdict).toBe("REJECTED"); expect(() => requireAccepted(rejected)).toThrow();
@@ -157,7 +161,7 @@ test("TLC accepts real owned-process crash followed by interrupted recovery and 
       const resumed = await run.ask(gateway, ["--resume", id, "TLC_RECOVERY_PROMPT"]);
       expect(resumed.json.output).toBe("TLC_RECOVERED_ANSWER"); expect(resumed.json.session_id).toBe(id);
       expect(gateway.requests.at(-1).body).toContain("TLC_CRASH_PROMPT");
-      expect(run.lines(id).some(line => line.kind === "turn_interrupted" && line.reason === "crash")).toBe(true);
+      expect(run.endedLines(id).some(line => line.kind === "turn_interrupted" && line.reason === "crash")).toBe(true);
       requireAccepted(await inspectRuntime(run.evidence([id], ["turns", "wiring"]), join(run.root, "proof")));
     } finally { await run.finish(gateway); }
   }
@@ -179,11 +183,11 @@ test("TLC accepts actual parent/child work and retains every expected child log"
       // The child's report starts the parent's last turn.
       expect(result.json.final_output).toBe("TLC_PARENT_DONE");
       const parent = result.json.session_id;
-      const childEvents = run.lines(parent).filter(line => line.kind === "child_spawned" || line.kind === "child_finished");
+      const childEvents = run.endedLines(parent).filter(line => line.kind === "child_spawned" || line.kind === "child_finished");
       expect(childEvents.map(line => [line.kind, line.outcome ?? null])).toEqual([["child_spawned", null], ["child_finished", "ok"]]);
       const child = childEvents[0].child;
       expect(childEvents[1].child).toBe(child); expect(childEvents[1].work_id).toBe(childEvents[0].work_id);
-      expect(run.lines(child)[0].parent).toBe(parent); expect(JSON.stringify(run.lines(child))).toContain("TLC_CHILD_ANSWER");
+      expect(run.endedLines(child)[0].parent).toBe(parent); expect(JSON.stringify(run.endedLines(child))).toContain("TLC_CHILD_ANSWER");
       const resultProof = await inspectRuntime(run.evidence([parent, child], ["turns", "children", "wiring"]), join(run.root, "proof"));
       requireAccepted(resultProof);
       expect(resultProof.checks.filter(check => check.kind === "children")).toHaveLength(1);

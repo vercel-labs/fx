@@ -13,7 +13,6 @@
 const std = @import("std");
 const io_mod = @import("core/shared/io.zig");
 const mods = @import("core/mods/mods.zig");
-const mcp_host = @import("core/mcp_host/host.zig");
 const mcp_runtime = @import("core/mcp_host/runtime.zig");
 
 const store = mods.store;

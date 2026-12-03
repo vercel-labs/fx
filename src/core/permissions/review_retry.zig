@@ -104,6 +104,17 @@ pub const Failure = struct {
         return failure;
     }
 
+    /// The failure for a completion that finished with `reason`, or null
+    /// when its tool calls decide. A content filter refuses the same review
+    /// again; a provider error is the server's own failure.
+    pub fn ofFinishReason(reason: ?types.ProviderFinishReason) ?Failure {
+        return switch (reason orelse return null) {
+            .content_filter => .{ .kind = .content_filter, .error_name = "content_filter" },
+            .provider_error => .{ .kind = .server, .error_name = "provider_error" },
+            .stop, .length, .tool_calls, .other => null,
+        };
+    }
+
     /// The failure for a send that ended on `err`. `network` is how fx's
     /// network code classes it (`gateway_client.networkFailureCause`), or
     /// null when it is no network failure, such as a refused certificate.
@@ -279,6 +290,19 @@ test "transport errors map to the failure kinds the main chat uses" {
     try testing.expectEqual(@as(?u32, null), Failure.ofHttpStatus(401, 3).retry_after_ms);
     for ([_]Failure.Kind{ .offline, .dropped, .timed_out, .server, .rate_limited }) |kind| {
         try testing.expect((Failure{ .kind = kind }).temporary());
+    }
+}
+
+test "a completion that a filter or the provider ended is a failure, and only the provider's is sent again" {
+    const filtered = Failure.ofFinishReason(.content_filter).?;
+    try testing.expectEqual(Failure.Kind.content_filter, filtered.kind);
+    try testing.expect(!filtered.temporary());
+    const provider = Failure.ofFinishReason(.provider_error).?;
+    try testing.expectEqual(Failure.Kind.server, provider.kind);
+    try testing.expectEqualStrings("provider_error", provider.error_name);
+    try testing.expect(provider.temporary());
+    for ([_]?types.ProviderFinishReason{ null, .stop, .length, .tool_calls, .other }) |reason| {
+        try testing.expectEqual(@as(?Failure, null), Failure.ofFinishReason(reason));
     }
 }
 

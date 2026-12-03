@@ -31,6 +31,7 @@ import { parseBehavior, type State } from "./behavior";
 
 const helpers = await targetHelpers();
 const chat = await targetModule("fixtures/chat-completions.ts");
+const { parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 const SPECS = join(TLA_ROOT, "compaction");
 const PROMPT = "CANCEL_DRIVER_PROMPT continue";
 const LONG_REPLY = "alpha beta gamma ".repeat(14_000);
@@ -149,10 +150,10 @@ async function until(check: () => boolean, ms: number): Promise<boolean> {
 /// that a transport ends before it connects reaches nothing, but the log
 /// still records the turn's call, so a turn call past the `before` requests
 /// the turn sent before its compaction counts as sent too.
-function observe(home: string, id: string, reached: boolean, before: number, copy: string): End {
+function observe(home: string, id: string, reached: boolean, before: number, copy: string, killed: boolean): End {
   const text = readFileSync(join(home, ".fx", "sessions", "v2", id, "log.jsonl"), "utf8");
   writeFileSync(copy, text);
-  const lines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines: any[] = (killed ? parseCompleteJsonlLines : parseEndedJsonlLines)(text);
   const promptAt = lines.findIndex((line) => line.kind === "item" && JSON.stringify(line).includes(PROMPT));
   const after = promptAt < 0 ? [] : lines.slice(promptAt);
   const turnCalls = after.filter((line) => line.kind === "item" && line.type === "model_call" && line.data?.purpose === "turn").length;
@@ -243,14 +244,14 @@ async function drive(file: string, out: string): Promise<{ status: "pass" | "fai
     const turn = ask(steps.retried ? 80 : 10, ["--resume", id], PROMPT);
     if (steps.stop) {
       const at = steps.stop.at;
+      // The server holds the whole request it received, so fx waits for its
+      // reply, and the stop comes during that wait.
       if (!(await until(() => seen[at] > 0, 20_000))) reasons.push(`fx never sent the ${at} request`);
-      // fx reads the held request's stream by now.
-      await Bun.sleep(200);
       turn.kill(steps.stop.signal);
     }
     await turn.exited;
     if (seen.followup > 0 !== steps.followUp && steps.stop?.at !== "notes") reasons.push(`follow-ups: ${seen.followup}, the behavior asks ${steps.followUp ? "one" : "none"}`);
-    const observed = observe(route.home, id, seen.sent > 0, turnRequests, join(root, "log.jsonl"));
+    const observed = observe(route.home, id, seen.sent > 0, turnRequests, join(root, "log.jsonl"), steps.stop?.signal === "SIGKILL");
     writeFileSync(join(root, "observed.json"), JSON.stringify({ plan: steps, observed, seen, turnRequests }, null, 1));
     if (JSON.stringify(observed) !== JSON.stringify(steps.end)) reasons.push(`log ${JSON.stringify(observed)}, the model ends ${JSON.stringify(steps.end)}`);
     // Binary to spec: the model must reach the end state fx left.
@@ -259,7 +260,7 @@ async function drive(file: string, out: string): Promise<{ status: "pass" | "fai
     const tla = (value: boolean) => (value ? "TRUE" : "FALSE");
     const recoveries = observed.recovery === "shown" ? `{"shown", "cancelled"}` : `{"${observed.recovery}"}`;
     writeFileSync(join(dir, "CompactionCancelObserved.tla"), `---- MODULE CompactionCancelObserved ----\nEXTENDS CompactionCancel\nUnseen == ~(phase \\in {"ended", "crashed"} /\\ logPrompt = ${tla(observed.logPrompt)} /\\ logSummary = ${tla(observed.logSummary)} /\\ ending = "${observed.ending}" /\\ provider = "${steps.provider}" /\\ recovery \\in ${recoveries})\n====\n`);
-    writeFileSync(join(dir, "observed.cfg"), "SPECIFICATION Spec\nCONSTANTS\n  SavesAtStart = TRUE\n  KeepsFinished = TRUE\n  CancelsEndInterrupted = TRUE\n  ChecksEachAttempt = TRUE\n  CancelEndsRecovery = TRUE\nINVARIANTS\n  Unseen\n");
+    writeFileSync(join(dir, "observed.cfg"), "SPECIFICATION Spec\nCONSTANTS\n  SavesAtStart = TRUE\n  KeepsFinished = TRUE\n  ChecksEachAttempt = TRUE\nINVARIANTS\n  Unseen\n");
     const run = await runTlc(dir, "CompactionCancelObserved", "observed.cfg", ["CompactionCancel.tla"], SPECS, ["-deadlock"]);
     if (run.violated !== "Unseen") reasons.push(`TLC: the model never ends as fx did (see ${join(dir, "tlc.log")})`);
   } finally {

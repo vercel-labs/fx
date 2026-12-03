@@ -8,6 +8,7 @@ const testing_fifo = @import("../../core/shared/testing_fifo.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
@@ -55,7 +56,7 @@ pub const Input = struct {
 
 /// Decodes grep_files JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "grep_files" };
+    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "grep_files" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const object = parsed.value.object;
@@ -452,14 +453,14 @@ fn formatFilesWithMatches(
     offset: usize,
     max_list_entries: usize,
 ) tool_dispatch.DispatchError![]u8 {
-    var seen = std.StringHashMap(void).init(arena);
-    defer seen.deinit();
+    var seen: std.array_hash_map.String(void) = .empty;
+    defer seen.deinit(arena);
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(arena);
 
     for (result.matches) |match| {
         if (seen.contains(match.absolute_path)) continue;
-        try seen.put(match.absolute_path, {});
+        try seen.put(arena, match.absolute_path, {});
         const display_path = displayPath(arena, workspace_root, match.absolute_path) catch |err| fallback: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             break :fallback match.absolute_path;
@@ -633,14 +634,14 @@ fn grepArgsJson(
     defer out.deinit();
 
     try out.writer.writeAll("{\"pattern\":");
-    try std.json.Stringify.value(pattern, .{}, &out.writer);
+    try text_utils.writeJsonCompact(pattern, &out.writer);
     if (maybe_path) |path| {
         try out.writer.writeAll(",\"path\":");
-        try std.json.Stringify.value(path, .{}, &out.writer);
+        try text_utils.writeJsonCompact(path, &out.writer);
     }
     if (maybe_include) |include| {
         try out.writer.writeAll(",\"include\":");
-        try std.json.Stringify.value(include, .{}, &out.writer);
+        try text_utils.writeJsonCompact(include, &out.writer);
     }
     if (case_insensitive) |value| {
         try out.writer.print(",\"case_insensitive\":{}", .{value});
@@ -683,6 +684,18 @@ fn dispatchGrepFilesRaw(alloc: Allocator, workspace_root: []const u8, args_json:
         .name = "grep_files",
         .arguments_json = args_json,
     });
+}
+
+test "grep_files decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments = "{\"pattern\":\"needle\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("needle", input.pattern);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "grep_files keeps only its result in the turn's allocator" {

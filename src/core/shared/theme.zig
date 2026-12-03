@@ -11,7 +11,6 @@
 
 const std = @import("std");
 const debug_trace = @import("debug_trace.zig");
-const io_mod = @import("io.zig");
 const text_utils = @import("text_utils.zig");
 
 pub const Rgb = struct { r: u8, g: u8, b: u8 };

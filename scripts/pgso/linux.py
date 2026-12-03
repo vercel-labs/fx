@@ -243,9 +243,21 @@ def _readelf(toolchain: Toolchain, binary: pathlib.Path, log_path: pathlib.Path,
     ).stdout
 
 
+# A row of the `readelf --sections --wide` table: `[Nr] Name Type ...`.
+_SECTION_ROW = re.compile(r"^[ \t]*\[[ \t]*\d+\][ \t]+(\S+)", re.MULTILINE)
+
+
+def _section_names(sections: str) -> set[str]:
+    """The whole section names in a `readelf --sections --wide` table. A row
+    with no name, such as the null section in row 0, gives its type instead,
+    and no type starts with `__llvm_prf_`."""
+    return set(_SECTION_ROW.findall(sections))
+
+
 def parse_elf_layout(headers: str, notes: str, sections: str) -> dict[str, object]:
     def field(label: str) -> str | None:
-        match = re.search(rf"^\s*{label}:\s+(.+)$", headers, re.MULTILINE)
+        # A label and its value stay on one line, as readelf prints them.
+        match = re.search(rf"^[ \t]*{label}:[ \t]+(.+)$", headers, re.MULTILINE)
         return match.group(1).strip() if match else None
 
     segments = []
@@ -274,7 +286,7 @@ def parse_elf_layout(headers: str, notes: str, sections: str) -> dict[str, objec
         "has_dynamic": any(s["type"] == "DYNAMIC" for s in segments),
         "has_tls": any(s["type"] == "TLS" for s in segments),
         "has_notes": bool(notes.strip()),
-        "profile_sections": sorted(set(re.findall(r"__llvm_prf_[a-z]+", sections))),
+        "profile_sections": sorted(name for name in _section_names(sections) if name.startswith("__llvm_prf_")),
     }
 
 
@@ -346,7 +358,8 @@ def link_instrumented(
         "--sections",
         "--wide",
     )
-    missing = [section for section in PROFILE_SECTIONS if section not in sections]
+    names = _section_names(sections)
+    missing = [section for section in PROFILE_SECTIONS if section not in names]
     if missing:
         raise PgsoError(f"instrumented executable lacks profile sections: {missing}")
 
@@ -384,8 +397,9 @@ def prepare_candidate_bitcode(toolchain: Toolchain, paths: PipelinePaths) -> Non
 
 
 def candidate_object_flags(paths: PipelinePaths) -> tuple[str, ...]:
-    # lld orders whole sections, so each fx function needs its own.
-    return ("-function-sections",) if paths.selector == "fx" else ()
+    # lld orders whole sections and folds safe duplicates, so each fx function
+    # and data object gets its own section with an address-significance table.
+    return ("-function-sections", "-data-sections", "--addrsig") if paths.selector == "fx" else ()
 
 
 def parse_function_symbols(text: str) -> dict[str, tuple[str, int, int]]:
@@ -516,6 +530,22 @@ def unnamed_function_sections(link_map: str, obj: pathlib.Path) -> list[str]:
     return unnamed
 
 
+_CRT1_ADDRSIG_WARNING = re.compile(
+    r".*warning: .*/crt1\.o: --icf=safe conservatively ignores SHT_LLVM_ADDRSIG \[index \d+\] with sh_link=0.*"
+)
+
+
+def check_candidate_link_stderr(stderr: str) -> None:
+    """Allow only lld's expected crt1.o SHT_LLVM_ADDRSIG warning under --icf=safe."""
+    unexpected = [
+        line.strip()
+        for line in stderr.splitlines()
+        if line.strip() and _CRT1_ADDRSIG_WARNING.fullmatch(line.strip()) is None
+    ]
+    if unexpected:
+        raise PgsoError(f"unexpected candidate linker stderr: {unexpected[0]}")
+
+
 def check_applied_order(
     ordered: Sequence[str],
     found: Mapping[str, int],
@@ -529,8 +559,19 @@ def check_applied_order(
     ]
     if unexplained:
         raise PgsoError(f"ordered symbols absent from the link map and not removed: {unexplained[:5]}")
-    locations = [found[name] for name in ordered if name in found]
-    if not locations or locations != sorted(locations) or len(set(locations)) != len(locations):
+    # Safe ICF folds identical functions onto the earliest ordered copy, so a
+    # later ordered name can reuse an address placed earlier. The first
+    # occurrence of each distinct address must still strictly rise.
+    locations: list[int] = []
+    seen: set[int] = set()
+    for name in ordered:
+        if name not in found:
+            continue
+        address = found[name]
+        if address not in seen:
+            locations.append(address)
+            seen.add(address)
+    if not locations or locations != sorted(locations):
         raise PgsoError("linker did not apply the profile function order")
     return missing
 
@@ -580,7 +621,7 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
         paths.candidate_binary,
         flags=(
             f"--symbol-ordering-file={order_file}",
-            "--icf=none",
+            "--icf=safe",
             f"-Map={link_map}",
             # lld warns about every ordered symbol it removed; the map check
             # below accounts for each one instead.
@@ -594,9 +635,12 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / "link-candidate.json",
-        require_empty_stderr=True,
+        require_empty_stderr=False,
         max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if result.stderr_truncated:
+        raise PgsoError("candidate linker stderr exceeded the capture limit")
+    check_candidate_link_stderr(result.stderr)
     if result.stdout_truncated:
         raise PgsoError("candidate linker output exceeded the capture limit")
     removed = removed_sections(result.stdout, paths.profile_use_object)

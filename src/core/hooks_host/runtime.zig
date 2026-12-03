@@ -2,6 +2,7 @@
 //! they change, and the one call every fx event makes.
 
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const loader = @import("loader.zig");
 const NativeHost = @import("native.zig").NativeHost;
@@ -13,6 +14,7 @@ const process = @import("process.zig");
 const live_groups = @import("live_groups.zig");
 const test_signal = @import("test_signal.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 pub const Options = struct {
     /// The `experimental.hooks` setting. When false, fx reads no hook file and only builtins run.
@@ -375,6 +377,10 @@ pub const Runtime = struct {
         appendRunLog(self.alloc, home, line) catch |err| {
             if (err == error.TrustFileBusy) {
                 debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=busy", .{line.len});
+                return;
+            }
+            if (err == error.DurablePathUnsafe) {
+                debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=not a regular file", .{line.len});
                 return;
             }
             debug_trace.logf("hooks", "dropped hook run log line: {s}", .{@errorName(err)});
@@ -854,16 +860,21 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
     defer out.deinit();
     const w = &out.writer;
     try w.print("{{\"time_ms\":{d},\"event\":", .{io_mod.milliTimestamp()});
-    try std.json.Stringify.value(ev.name.fileName(), .{}, w);
+    try text_utils.writeJsonCompact(ev.name.fileName(), w);
     try w.writeAll(",\"match\":");
     try writeOptionalJsonText(w, ev.match_value);
     try w.print(",\"surface\":\"{s}\",\"session_id\":", .{@tagName(ev.scope.surface)});
     try writeOptionalJsonText(w, ev.scope.session_id);
-    try w.print(",\"ran\":{d},\"decision\":\"{s}\",\"decided_by\":", .{ outcome.ran, outcome.decisionName() });
-    try writeOptionalJsonText(w, outcome.decided_by);
+    // A cancelled run has no decision of its own: fx stopped its hooks, and a block on failure is not a deny.
+    const decided = !outcome.cancelled;
+    const decision: []const u8 = if (decided) outcome.decisionName() else "cancelled";
+    const decider: ?[]const u8 = if (decided) outcome.decided_by else null;
+    const reason: ?[]const u8 = if (decided) outcome.reason else null;
+    try w.print(",\"ran\":{d},\"decision\":\"{s}\",\"decided_by\":", .{ outcome.ran, decision });
+    try writeOptionalJsonText(w, decider);
     try w.writeAll(",\"reason\":");
-    if (outcome.reason) |reason| {
-        try std.json.Stringify.value(hooks.limits.cutChars(reason, run_log_reason_chars).text, .{}, w);
+    if (reason) |text| {
+        try text_utils.writeJsonCompact(hooks.limits.cutChars(text, run_log_reason_chars).text, w);
     } else {
         try w.writeAll("null");
     }
@@ -873,7 +884,7 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
         if (notice.kind != .changed) continue;
         if (!first_changed) try w.writeAll(",");
         first_changed = false;
-        try std.json.Stringify.value(notice.hook_id, .{}, w);
+        try text_utils.writeJsonCompact(notice.hook_id, w);
     }
     try w.print("],\"notices\":{d}}}\n", .{outcome.notices.len});
     return try out.toOwnedSlice();
@@ -882,7 +893,7 @@ fn runLogLine(alloc: std.mem.Allocator, ev: hooks.Event, outcome: *const hooks.O
 /// Writes a string as JSON, or `null` when it is absent.
 fn writeOptionalJsonText(writer: *std.Io.Writer, text: ?[]const u8) !void {
     if (text) |value| {
-        try std.json.Stringify.value(value, .{}, writer);
+        try text_utils.writeJsonCompact(value, writer);
     } else {
         try writer.writeAll("null");
     }
@@ -909,10 +920,8 @@ fn appendRunLog(alloc: std.mem.Allocator, home: []const u8, line: []const u8) !v
         defer alloc.free(old_path);
         try std.Io.Dir.renameAbsolute(log_path, old_path, io);
     }
-    var file = try std.Io.Dir.createFileAbsolute(io, log_path, .{
-        .truncate = false,
-        .permissions = std.Io.File.Permissions.fromMode(trust.private_file_mode),
-    });
+    // The append open never waits on a FIFO. A log that is not a regular file fails with DurablePathUnsafe.
+    var file = try io_mod.openRegularFileForAppendAbsolute(log_path, .follow);
     defer file.close(io);
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
     try file.writeStreamingAll(io, line);
@@ -1610,6 +1619,42 @@ test "a hook run writes one log line" {
     try std.testing.expectEqual(@as(i64, 0), object.get("notices").?.integer);
 }
 
+test "a run log line for a cancelled run has decision cancelled and no decider or reason" {
+    const alloc = std.testing.allocator;
+    const event = testEvent(".", &.{});
+    // A block on failure that fx cancelled: merge still sets the deny, but the log must not report it as one.
+    var cancelled: hooks.Outcome = .{
+        .decision = .deny,
+        .reason = @constCast("slow-block failed and is set to block on failure: was cancelled"),
+        .decided_by = @constCast("slow-block"),
+        .ran = 1,
+        .cancelled = true,
+    };
+    const cancelled_line = try runLogLine(alloc, event, &cancelled);
+    defer alloc.free(cancelled_line);
+    const cancelled_at = std.mem.find(u8, cancelled_line, ",\"event\"").?;
+    try std.testing.expectEqualStrings(
+        ",\"event\":\"PreToolUse\",\"match\":\"shell\",\"surface\":\"interactive\",\"session_id\":null,\"ran\":1," ++
+            "\"decision\":\"cancelled\",\"decided_by\":null,\"reason\":null,\"changed\":[],\"notices\":0}\n",
+        cancelled_line[cancelled_at..],
+    );
+
+    var ordinary: hooks.Outcome = .{
+        .decision = .deny,
+        .reason = @constCast("no rm"),
+        .decided_by = @constCast("guard"),
+        .ran = 1,
+    };
+    const ordinary_line = try runLogLine(alloc, event, &ordinary);
+    defer alloc.free(ordinary_line);
+    const ordinary_at = std.mem.find(u8, ordinary_line, ",\"event\"").?;
+    try std.testing.expectEqualStrings(
+        ",\"event\":\"PreToolUse\",\"match\":\"shell\",\"surface\":\"interactive\",\"session_id\":null,\"ran\":1," ++
+            "\"decision\":\"deny\",\"decided_by\":\"guard\",\"reason\":\"no rm\",\"changed\":[],\"notices\":0}\n",
+        ordinary_line[ordinary_at..],
+    );
+}
+
 test "no hook run writes no log line" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
@@ -1645,6 +1690,52 @@ test "a run log line is not written while another writer holds the log lock" {
     defer held.release();
     try std.testing.expectError(error.TrustFileBusy, appendRunLog(alloc, home, "line\n"));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, log, .{}));
+}
+
+test "FXC-2627: a FIFO run log fails the append at once, and the lock is still released" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const log = try logPath(alloc, home);
+    defer alloc.free(log);
+    try io_mod.makeDirRecursive(std.Io.Dir.path.dirname(log) orelse return error.TestUnexpectedResult);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{log});
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.ReaderGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const appended = appendRunLog(alloc, home, "line\n");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, appended);
+    const again = try trust.lockWriters(alloc, log, 0);
+    again.release();
+}
+
+test "FXC-2627: a regular run log takes each appended line in order, and its lock is released after each" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try appendRunLog(alloc, home, "first\n");
+    try appendRunLog(alloc, home, "second\n");
+
+    const log = try logPath(alloc, home);
+    defer alloc.free(log);
+    var file = try std.Io.Dir.openFileAbsolute(io, log, .{});
+    defer file.close(io);
+    const bytes = try io_mod.readFileToEnd(alloc, &file, 64);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("first\nsecond\n", bytes);
+    const again = try trust.lockWriters(alloc, log, 0);
+    again.release();
 }
 
 test "a run log append holds a lock beside the log, so two processes never rotate at once" {
@@ -2218,7 +2309,7 @@ fn waitForHookPid(signal: *test_signal.Signal) !std.posix.pid_t {
         error.Timeout => return error.HookDidNotStart,
         else => return err,
     };
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line, " \n"), 10);
+    return testing_pid.parse(line);
 }
 
 /// Writes a SessionEnd hook that records its pid in `pid_path` and then sleeps 30 s.

@@ -303,3 +303,7 @@ test "doctor child status parser tolerates arbitrary bytes" {
         }) ++ @import("fuzz_corpus").doctor_child_status.*),
     });
 }
+
+test "every saved input of the doctor_child_status fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").doctor_child_status);
+}

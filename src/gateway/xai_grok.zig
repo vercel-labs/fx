@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const grok_session = @import("../core/auth/grok_session.zig");
@@ -7,6 +8,7 @@ const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const types = @import("../core/shared/types.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const gateway_client = @import("client.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const responses_protocol = @import("responses_protocol.zig");
@@ -38,6 +40,7 @@ pub const agent_stream_provider = stream_provider.Provider{
     // Grok's own replies bind nothing, but a session can keep Claude's or
     // GPT's from before a switch, and fx's own summary here keeps none of them.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+    .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
 };
 
 test "Grok replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
@@ -53,10 +56,17 @@ test "Grok replies bind no reasoning, but the kept replies of Claude 4.6 and GPT
 
 /// Rejects a model id that could not travel in a request header.
 pub fn validateModel(model: []const u8) !void {
-    if (model.len == 0 or model.len > 256) return error.InvalidXaiGrokModel;
+    if (model.len == 0 or model.len > durable_model.max_bytes) return error.InvalidXaiGrokModel;
     for (model) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidXaiGrokModel;
     }
+}
+
+test "validateModel accepts a model id up to the durable model bound and refuses a longer one" {
+    const accepted: [1024]u8 = @splat('m');
+    try validateModel(&accepted);
+    const refused: [1025]u8 = @splat('m');
+    try std.testing.expectError(error.InvalidXaiGrokModel, validateModel(&refused));
 }
 
 pub fn buildRequest(
@@ -88,9 +98,9 @@ pub fn buildRequest(
     errdefer out.deinit();
     const writer = &out.writer;
     try writer.writeAll("{\"model\":");
-    try std.json.Stringify.value(request.model, .{}, writer);
+    try text_utils.writeJsonCompact(request.model, writer);
     try writer.writeAll(",\"store\":false,\"stream\":true,\"instructions\":");
-    try std.json.Stringify.value(instructions.written(), .{}, writer);
+    try text_utils.writeJsonCompact(instructions.written(), writer);
     try writer.writeAll(",\"input\":[");
     try writeResponsesInput(writer, std.heap.c_allocator, projected orelse request.messages, request.verified_images, budget);
     try writer.writeByte(']');
@@ -98,7 +108,7 @@ pub fn buildRequest(
     const tool_count = try responses_protocol.writeTools(writer, alloc, request.tools);
     if (tool_count > 0) {
         try writer.writeAll(",\"tool_choice\":");
-        try std.json.Stringify.value(request.tool_choice.label(), .{}, writer);
+        try text_utils.writeJsonCompact(request.tool_choice.label(), writer);
         try writer.writeAll(",\"parallel_tool_calls\":true");
     }
     try writer.writeAll(",\"include\":[\"reasoning.encrypted_content\"]");
@@ -106,18 +116,18 @@ pub fn buildRequest(
     if (request.response_format) |format| {
         if (format.schema != .object) return error.InvalidStructuredResponseSchema;
         try writer.writeAll(",\"format\":{\"type\":\"json_schema\",\"name\":");
-        try std.json.Stringify.value(format.name, .{}, writer);
+        try text_utils.writeJsonCompact(format.name, writer);
         try writer.writeAll(",\"description\":");
-        try std.json.Stringify.value(format.description, .{}, writer);
+        try text_utils.writeJsonCompact(format.description, writer);
         try writer.writeAll(",\"schema\":");
-        try std.json.Stringify.value(format.schema, .{}, writer);
+        try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeAll(",\"strict\":true}");
     }
     try writer.writeByte('}');
 
     if (request.provider_options.reasoning) |effort| {
         try writer.writeAll(",\"reasoning\":{\"effort\":");
-        try std.json.Stringify.value(effort.label(), .{}, writer);
+        try text_utils.writeJsonCompact(effort.label(), writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
     }
     // xAI exposes Fast mode as its priority service tier; the subscription

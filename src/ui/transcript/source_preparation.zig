@@ -12,7 +12,6 @@ const user_message_card = @import("../assistant/user_message_card.zig");
 const ui_render = @import("../render.zig");
 const types = @import("../../core/shared/types.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const io_mod = @import("../../core/shared/io.zig");
 const builtin = @import("builtin");
 const frozen_prefix = @import("frozen_prefix.zig");
 

@@ -2696,7 +2696,7 @@ pub const Grid = struct {
                 if (cell.codepoint == '│') try out.print("\x1b[{d}G", .{col});
                 // Regional indicators written back to back join into one flag,
                 // so the second one moves the cursor onto its own cell first.
-                if (after_regional_indicator and isRegionalIndicator(cell.codepoint)) {
+                if (after_regional_indicator and display_width.isRegionalIndicator(cell.codepoint)) {
                     try out.print("\x1b[{d}G", .{col});
                 }
                 const suffix = next.combiningSuffix(cell.combining_suffix_id);
@@ -2712,7 +2712,7 @@ pub const Grid = struct {
                 // its second cell, so clear both first.
                 if (disputed_width and cell.width == 2) try out.writeAll("\x1b[2X");
                 try emitCodepoint(out, cell.codepoint);
-                after_regional_indicator = isRegionalIndicator(cell.codepoint);
+                after_regional_indicator = display_width.isRegionalIndicator(cell.codepoint);
                 if (suffix) |bytes| {
                     try out.writeAll(bytes);
                 }
@@ -3503,10 +3503,6 @@ fn cellsEqual(a_grid: Grid, a: Cell, b_grid: Grid, b: Cell) bool {
     const a_params = a_grid.hyperlinkParams(a.style.hyperlink_id) orelse return false;
     const b_params = b_grid.hyperlinkParams(b.style.hyperlink_id) orelse return false;
     return std.mem.eql(u8, a_url, b_url) and std.mem.eql(u8, a_params, b_params);
-}
-
-fn isRegionalIndicator(codepoint: u21) bool {
-    return codepoint >= 0x1F1E6 and codepoint <= 0x1F1FF;
 }
 
 /// Whether a cell's combining suffix holds VS15 or VS16, which terminals

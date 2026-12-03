@@ -182,6 +182,10 @@ test "a subagent's call label stays bounded, one line, and terminal-safe on fuzz
     });
 }
 
+test "every saved input of the subagent_call_label fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_call_label);
+}
+
 /// 200 four-byte characters, past the raw limit, so the cut lands inside one.
 const long_label_seed: [800]u8 = blk: {
     var bytes: [800]u8 = undefined;

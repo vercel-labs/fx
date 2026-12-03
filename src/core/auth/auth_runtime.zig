@@ -244,9 +244,9 @@ pub const FailureSnapshot = struct {
 
     pub fn writeJson(self: FailureSnapshot, writer: *std.Io.Writer) !void {
         try writer.writeAll("{\"source\":");
-        try std.json.Stringify.value(credentials.sourceLabel(self.source), .{}, writer);
+        try text_utils.writeJsonCompact(credentials.sourceLabel(self.source), writer);
         try writer.writeAll(",\"reason\":");
-        try std.json.Stringify.value(@tagName(self.reason), .{}, writer);
+        try text_utils.writeJsonCompact(@tagName(self.reason), writer);
         if (self.http_status) |status| {
             try writer.print(",\"http_status\":{d}", .{@backingInt(status)});
         }
@@ -326,6 +326,8 @@ pub fn refreshCredentialForAccount(
     }
 
     var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token) catch |err| {
+        // A cancel ends the refresh quietly: it is not a failure (see prepareCredential).
+        if (err == error.Cancelled) return error.Cancelled;
         debug_trace.logf(
             "auth",
             "credential refresh provider failed source={t} mode={t} err={s}",
@@ -464,6 +466,9 @@ pub const CredentialPreparationError = Allocator.Error || error{
     CredentialAuthorityChanged,
     GoogleSignInRequired,
     GoogleSessionDamaged,
+    /// A cancel stopped the credential load. It is not a failure, so callers
+    /// end their work as a cancel and show no credential notice.
+    Cancelled,
     /// A saved session's custom connection no longer has the protocol,
     /// base_url, or auth it was saved with (`model_provider.ProviderId.bind`).
     /// Its history may go only to that connection, so nothing is sent
@@ -494,6 +499,7 @@ pub fn prepareCredential(
         preferred,
     ) catch |err| failure: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.Cancelled) return error.Cancelled;
         if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) {
             debug_trace.logf("auth", "credential preparation stopped provider={t} err={s}: the session's connection changed or was removed in settings", .{ provider, @errorName(err) });
             return if (err == error.ConfiguredProviderChanged) error.ConfiguredProviderChanged else error.ConfiguredProviderRemoved;
@@ -528,6 +534,7 @@ fn prepareResolvedCredential(
 ) CredentialPreparationError!?credentials.Credential {
     var credential = resolution.credential orelse {
         if (resolution.failure) |failure| {
+            if (failure.err == error.Cancelled) return error.Cancelled;
             if (failure.err == error.GoogleSignInRequired) return error.GoogleSignInRequired;
             if (failure.source == .google_subscription and isGoogleSessionDamagedError(failure.err)) {
                 return error.GoogleSessionDamaged;
@@ -740,6 +747,85 @@ test "credential preparation preserves failure categories across providers" {
         credentials.google_session_damaged_message,
         preparationFailureNotice(error.GoogleSessionDamaged).?,
     );
+}
+
+/// Every request ends as a cancel, as after a Ctrl-C that stopped the refresh.
+const CancelledCredentialTransport = struct {
+    fn execute(_: ?*anyopaque, _: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        return error.Cancelled;
+    }
+
+    const provider: oauth_transport.Provider = .{ .context = null, .execute_fn = execute };
+};
+
+test "a cancel during an expired Codex login refresh stays a cancel through prepareCredential" {
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    try std.testing.expectError(error.Cancelled, prepareCredential(
+        alloc,
+        CancelledCredentialTransport.provider,
+        host.unavailable_secret_store,
+        .codex,
+        null,
+    ));
+    const trace = try traceText(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "credential preparation failed") == null);
+}
+
+test "a cancel during an expired login refresh logs no refresh failure" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("expired-access", "team_fixture", 1);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    try std.testing.expectError(error.Cancelled, refreshCredentialForAccount(
+        CancelledCredentialTransport.provider,
+        alloc,
+        .fx_login,
+        .if_needed,
+        null,
+        null,
+    ));
+    const trace = try traceText(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "credential refresh provider failed") == null);
+}
+
+/// The trace log's text, or empty when nothing was written to it.
+fn traceText(alloc: Allocator, path: []const u8) ![]u8 {
+    const zio = io_mod.getIo();
+    var file = std.Io.Dir.openFileAbsolute(zio, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return alloc.dupe(u8, ""),
+        else => return err,
+    };
+    defer file.close(zio);
+    return io_mod.readFileToEnd(alloc, &file, 8192);
+}
+
+test "a cancelled credential load is never a failure in prepareResolvedCredential" {
+    var resolution: credentials.Resolution = .{ .failure = .{ .source = .chatgpt_subscription, .err = error.Cancelled } };
+    try std.testing.expectError(error.Cancelled, prepareResolvedCredential(std.testing.allocator, .codex, 100, &resolution));
 }
 
 pub const ApiKeyTarget = enum {
@@ -2067,7 +2153,7 @@ pub const PickerView = struct {
             else
                 4,
             .connections => connectionChoiceCount(),
-            .provider => if (comptime host_target.is_wasm) 2 else 4,
+            .provider => provider_picker_catalog.visible_providers.len,
             .sign_in, .api_key => 0,
             .change_team => teamFilter(self.teams, self.team_query).count(),
             .switch_credential => gatewaySourceCount(self.available_sources) + 1,
@@ -2091,13 +2177,10 @@ pub const PickerView = struct {
                 else => null,
             },
             .connections => connectionChoiceAt(index),
-            .provider => switch (index) {
-                0 => .{ .provider = .gateway },
-                1 => .{ .provider = .codex },
-                2 => if (comptime host_target.is_wasm) null else .{ .provider = .grok },
-                3 => if (comptime host_target.is_wasm) null else .{ .provider = .google },
-                else => null,
-            },
+            .provider => if (index < provider_picker_catalog.visible_providers.len)
+                .{ .provider = provider_picker_catalog.visible_providers[index] }
+            else
+                null,
             .sign_in, .api_key => null,
             .change_team => if (teamFilter(self.teams, self.team_query).at(index)) |team_index| .{ .team = team_index } else null,
             .switch_credential => if (index < gatewaySourceCount(self.available_sources))
@@ -2187,27 +2270,34 @@ pub const PickerView = struct {
     }
 };
 
+/// The sign-in rows a provider adds to the Welcome and Connections lists.
+/// The WASM terminal signs in only to Vercel, through its host's device
+/// login, so its other providers add none.
+fn connectionActions(id: model_provider.ProviderId) []const AcquisitionAction {
+    if (comptime host_target.is_wasm) return if (id == .gateway) &.{.login} else &.{};
+    return switch (id) {
+        .gateway => &.{.login},
+        .google => &.{ .google_login, .gemini_api_key },
+        .codex => &.{.chatgpt_login},
+        .grok => &.{.grok_login},
+        .configured => &.{},
+    };
+}
+
+/// Each visible provider's sign-in rows in catalog order, then the AI Gateway
+/// key row.
+const connection_actions: []const AcquisitionAction = blk: {
+    var actions: []const AcquisitionAction = &.{};
+    for (provider_picker_catalog.visible_providers) |id| actions = actions ++ connectionActions(id);
+    break :blk actions ++ [_]AcquisitionAction{.setup};
+};
+
 fn connectionChoiceCount() usize {
-    return if (comptime host_target.is_wasm) 2 else 6;
+    return connection_actions.len;
 }
 
 fn connectionChoiceAt(index: usize) ?Choice {
-    if (comptime host_target.is_wasm) {
-        return switch (index) {
-            0 => .{ .action = .login },
-            1 => .{ .action = .setup },
-            else => null,
-        };
-    }
-    return switch (index) {
-        0 => .{ .action = .login },
-        1 => .{ .action = .chatgpt_login },
-        2 => .{ .action = .grok_login },
-        3 => .{ .action = .google_login },
-        4 => .{ .action = .gemini_api_key },
-        5 => .{ .action = .setup },
-        else => null,
-    };
+    return if (index < connection_actions.len) .{ .action = connection_actions[index] } else null;
 }
 
 /// Teams match by name or slug, and keep their order, as every fx menu
@@ -2505,6 +2595,11 @@ pub const ProviderCredentialSelection = union(enum) {
     failed: credentials.LoadFailure,
 };
 
+pub const PickerOpening = struct {
+    context: *anyopaque,
+    run: *const fn (context: *anyopaque) void,
+};
+
 pub const Runtime = struct {
     const Self = @This();
 
@@ -2525,6 +2620,11 @@ pub const Runtime = struct {
     fx_login_status: credentials.FxLoginReadStatus = .not_attempted,
     onboarding_skipped: bool = false,
     picker_active: bool = false,
+    /// Runs each time the picker opens from closed, before it shows, so the
+    /// app closes what the picker takes the footer from: the menus that
+    /// search with the composer, the session picker and its open too. The
+    /// app sets it once it has its final address (`App.rebindAfterInit`).
+    picker_opening: ?PickerOpening = null,
     picker_selection: ?Choice = null,
     picker_include_skip: bool = false,
     picker_stage: PickerStage = .root,
@@ -2611,7 +2711,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 43) {
+            if (@typeInfo(Self).@"struct".field_names.len != 44) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -2628,6 +2728,7 @@ pub const Runtime = struct {
         storage.fx_login_status = .not_attempted;
         storage.onboarding_skipped = false;
         storage.picker_active = false;
+        storage.picker_opening = null;
         storage.picker_selection = null;
         storage.picker_include_skip = false;
         storage.picker_stage = .root;
@@ -3178,6 +3279,14 @@ pub const Runtime = struct {
         }
     }
 
+    /// Every way the picker opens goes through here.
+    fn activatePicker(self: *Self) void {
+        if (!self.picker_active) {
+            if (self.picker_opening) |opening| opening.run(opening.context);
+        }
+        self.picker_active = true;
+    }
+
     pub fn openPicker(self: *Self, alloc: Allocator) void {
         self.openPickerForProvider(alloc, .gateway);
     }
@@ -3199,7 +3308,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
-        self.picker_active = true;
+        self.activatePicker();
         self.picker_include_skip = include_skip;
         self.picker_stage = .root;
         self.picker_selection = self.pickerView().choiceAt(0);
@@ -3291,7 +3400,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
-        self.picker_active = true;
+        self.activatePicker();
         self.picker_stage = .connections;
         self.picker_selection = self.pickerView().choiceAt(0);
     }
@@ -3304,7 +3413,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
-        self.picker_active = true;
+        self.activatePicker();
         self.picker_include_skip = false;
         self.picker_stage = .provider;
         self.provider_picker_active = active_provider;
@@ -3389,7 +3498,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
-        self.picker_active = true;
+        self.activatePicker();
         self.picker_stage = .api_key;
         self.picker_selection = null;
         self.api_key_returns_to_root = returns_to_root;
@@ -3468,7 +3577,7 @@ pub const Runtime = struct {
         if (!started) return false;
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
-        self.picker_active = true;
+        self.activatePicker();
         self.picker_stage = .sign_in;
         self.picker_selection = null;
         self.sign_in_source = source;
@@ -3624,7 +3733,7 @@ pub const Runtime = struct {
         const target = deps.target;
         const action: AcquisitionAction = if (target == .google) .gemini_api_key else .setup;
         self.exitApiKeyStage(alloc, .saved);
-        self.picker_active = returns_to_root;
+        if (returns_to_root) self.activatePicker() else self.picker_active = false;
         if (!returns_to_root or self.picker_include_skip) {
             self.picker_stage = .root;
             self.picker_selection = if (returns_to_root) .{ .action = action } else null;
@@ -5993,12 +6102,12 @@ test "auth onboarding picker exposes the setup paths" {
     try std.testing.expect(picker.include_skip);
     try std.testing.expectEqual(@as(usize, 6), picker.choiceCount());
     try std.testing.expect((Choice{ .action = .login }).eql(picker.choiceAt(0).?));
-    try std.testing.expect((Choice{ .action = .chatgpt_login }).eql(picker.choiceAt(1).?));
-    try std.testing.expect((Choice{ .action = .grok_login }).eql(picker.choiceAt(2).?));
-    try std.testing.expect((Choice{ .action = .google_login }).eql(picker.choiceAt(3).?));
-    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", picker.choiceLabel(picker.choiceAt(3).?));
-    try std.testing.expect((Choice{ .action = .gemini_api_key }).eql(picker.choiceAt(4).?));
-    try std.testing.expectEqualStrings("Gemini API key", picker.choiceLabel(picker.choiceAt(4).?));
+    try std.testing.expect((Choice{ .action = .google_login }).eql(picker.choiceAt(1).?));
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", picker.choiceLabel(picker.choiceAt(1).?));
+    try std.testing.expect((Choice{ .action = .gemini_api_key }).eql(picker.choiceAt(2).?));
+    try std.testing.expectEqualStrings("Gemini API key", picker.choiceLabel(picker.choiceAt(2).?));
+    try std.testing.expect((Choice{ .action = .chatgpt_login }).eql(picker.choiceAt(3).?));
+    try std.testing.expect((Choice{ .action = .grok_login }).eql(picker.choiceAt(4).?));
     try std.testing.expect((Choice{ .action = .setup }).eql(picker.choiceAt(5).?));
     try std.testing.expectEqualStrings("Add an API key", picker.choiceLabel(picker.choiceAt(5).?));
     try std.testing.expect(picker.choiceAt(6) == null);
@@ -6028,7 +6137,7 @@ test "setup provider and connections pickers expose Google on native builds" {
     const providers = runtime.pickerView();
     try std.testing.expectEqual(PickerStage.provider, providers.stage);
     try std.testing.expectEqual(@as(usize, 4), providers.choiceCount());
-    try std.testing.expect((Choice{ .provider = .google }).eql(providers.choiceAt(3).?));
+    try std.testing.expect((Choice{ .provider = .google }).eql(providers.choiceAt(1).?));
     try std.testing.expectEqualStrings("current", providers.choiceDescription(.{ .provider = .google }));
 }
 
@@ -6271,7 +6380,7 @@ test "api key save from setup returns to the selected Connections row" {
     const picker = runtime.pickerView();
     try std.testing.expectEqual(PickerStage.connections, picker.stage);
     try std.testing.expect((Choice{ .action = .setup }).eql(picker.selected_choice.?));
-    try std.testing.expect((Choice{ .action = .gemini_api_key }).eql(picker.choiceAt(4).?));
+    try std.testing.expect((Choice{ .action = .grok_login }).eql(picker.choiceAt(4).?));
     try std.testing.expect(picker.choiceIsSelected(picker.choiceAt(5).?));
 }
 
@@ -7022,4 +7131,15 @@ test "reconcileAfterGoogleLogout clears active gemini_api_key credential" {
     const changed = try runtime.reconcileAfterGoogleLogout(alloc);
     try std.testing.expect(changed);
     try std.testing.expect(runtime.credentialSource() == null);
+}
+
+test "auth provider stage lists Vercel, Google, Codex, then Grok" {
+    var picker: Runtime = .{};
+    var view = picker.pickerView();
+    view.stage = .provider;
+    const expected = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok };
+    try std.testing.expectEqual(expected.len, view.choiceCount());
+    for (expected, 0..) |id, index| {
+        try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));
+    }
 }

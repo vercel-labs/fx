@@ -7,6 +7,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const settings_store = @import("settings_store.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
+const builtin_commands = @import("../../builtins/commands.zig");
 
 /// The identity of the profile's settings file. Atomic saves replace the
 /// inode; an in-place edit changes the size or the times.
@@ -17,34 +18,51 @@ pub const Stamp = struct {
     ctime: std.Io.Timestamp,
 };
 
-/// Why a readable profile gave no valid map. The chord is copied out of the
-/// parsed JSON and sanitized to printable ASCII, so it is safe to show.
+/// Why a readable profile gave no valid map. The chord and the reason are copied
+/// out of the parsed JSON and sanitized to printable ASCII, so they are safe to show.
 pub const Invalid = struct {
     chord_bytes: [shortcut_rules.max_key_bytes]u8 = undefined,
     chord_len: u8 = 0,
+    reason_bytes: [shortcut_rules.max_reason_bytes]u8 = undefined,
+    reason_len: u16 = 0,
 
     /// The failing chord as written in the profile; empty when none is known.
     pub fn chord(self: *const Invalid) []const u8 {
         return self.chord_bytes[0..self.chord_len];
+    }
+
+    /// Why the chord is rejected, in words; empty when the parser gave no reason.
+    pub fn reason(self: *const Invalid) []const u8 {
+        return self.reason_bytes[0..self.reason_len];
     }
 };
 
 pub const Load = union(enum) {
     /// The profile sets no `shortcuts` key, or has no settings file.
     absent,
-    loaded: shortcut_rules.Map,
-    /// The file exists but cannot give a valid map: the caller keeps its last one.
+    /// `out` was updated in place with the profile's valid shortcut map.
+    loaded,
+    /// The file exists but cannot give a valid map: `out` is unchanged.
     invalid: Invalid,
 };
 
-fn invalidFrom(problem: shortcut_rules.Problem) Invalid {
+/// The profile's problem, copied out of the parsed JSON so it outlives the parse.
+pub fn invalidFor(problem: shortcut_rules.Problem) Invalid {
     var invalid: Invalid = .{};
-    const len = @min(problem.chord.len, invalid.chord_bytes.len);
-    for (problem.chord[0..len], 0..) |byte, index| {
-        invalid.chord_bytes[index] = if (byte >= 0x20 and byte < 0x7f) byte else '?';
-    }
-    invalid.chord_len = @intCast(len);
+    invalid.chord_len = @intCast(copyPrintable(&invalid.chord_bytes, problem.chord));
+    var reason_buffer: [shortcut_rules.max_reason_bytes]u8 = undefined;
+    const why = shortcut_rules.problemReason(problem, &reason_buffer) orelse "";
+    invalid.reason_len = @intCast(copyPrintable(&invalid.reason_bytes, why));
     return invalid;
+}
+
+/// Copies as much of `text` as fits, each byte printable ASCII or `?`.
+fn copyPrintable(dest: []u8, text: []const u8) usize {
+    const len = @min(text.len, dest.len);
+    for (text[0..len], 0..) |byte, index| {
+        dest[index] = if (byte >= 0x20 and byte < 0x7f) byte else '?';
+    }
+    return len;
 }
 
 /// The stamp of the settings file, or null when the profile has none. An error
@@ -60,9 +78,10 @@ pub fn stampOf(alloc: std.mem.Allocator, home_dir: []const u8) !?Stamp {
     return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime, .ctime = stat.ctime };
 }
 
-/// Parses only the `shortcuts` key. An I/O error is returned; a readable file
-/// whose content is malformed, oversized, or not a valid map is `invalid`.
-pub fn read(alloc: std.mem.Allocator, home_dir: []const u8) !Load {
+/// Parses only the `shortcuts` key into `out` in place. An I/O error is
+/// returned; a readable file whose content is malformed, oversized, or not a
+/// valid map returns `.invalid` and leaves `out` unchanged.
+pub fn readInto(alloc: std.mem.Allocator, home_dir: []const u8, out: *shortcut_rules.Map) !Load {
     var store = try settings_store.Store.initFromHome(alloc, home_dir, .read_only);
     defer store.deinit(alloc);
     var primary = try store.loadPrimary(alloc);
@@ -77,8 +96,8 @@ pub fn read(alloc: std.mem.Allocator, home_dir: []const u8) !Load {
     if (parsed.value != .object) return .{ .invalid = .{} };
     const value = parsed.value.object.get("shortcuts") orelse return .absent;
     var problem: shortcut_rules.Problem = .{};
-    const map = shortcut_rules.parseJsonObjectChecked(value, &problem) catch return .{ .invalid = invalidFrom(problem) };
-    return .{ .loaded = map };
+    shortcut_rules.parseJsonObjectCheckedInto(value, &problem, builtin_commands.shortcutMayBind, out) catch return .{ .invalid = invalidFor(problem) };
+    return .loaded;
 }
 
 fn writeProfile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !void {
@@ -98,11 +117,12 @@ test "profile shortcuts are absent without a settings file or key" {
     const home = try tempHome(&tmp);
     defer std.testing.allocator.free(home);
 
+    var map: shortcut_rules.Map = .{};
     try std.testing.expectEqual(@as(?Stamp, null), try stampOf(std.testing.allocator, home));
-    try std.testing.expectEqual(std.meta.Tag(Load).absent, std.meta.activeTag(try read(std.testing.allocator, home)));
+    try std.testing.expectEqual(std.meta.Tag(Load).absent, std.meta.activeTag(try readInto(std.testing.allocator, home, &map)));
 
     try writeProfile(tmp.dir, "home/.fx/settings.json", "{\"theme\":\"dark\"}");
-    try std.testing.expectEqual(std.meta.Tag(Load).absent, std.meta.activeTag(try read(std.testing.allocator, home)));
+    try std.testing.expectEqual(std.meta.Tag(Load).absent, std.meta.activeTag(try readInto(std.testing.allocator, home, &map)));
 }
 
 test "profile shortcuts load the valid map and report malformed content as invalid" {
@@ -111,25 +131,28 @@ test "profile shortcuts load the valid map and report malformed content as inval
     const home = try tempHome(&tmp);
     defer std.testing.allocator.free(home);
 
+    var map: shortcut_rules.Map = .{};
     try writeProfile(tmp.dir, "home/.fx/settings.json",
         \\{"shortcuts":{"ctrl+1":"/model"}}
     );
-    const loaded = try read(std.testing.allocator, home);
+    const loaded = try readInto(std.testing.allocator, home, &map);
     try std.testing.expectEqual(std.meta.Tag(Load).loaded, std.meta.activeTag(loaded));
-    try std.testing.expect(loaded.loaded.find(shortcut_rules.Chord.parse("ctrl+1").?) != null);
-    try std.testing.expect(loaded.loaded.find(shortcut_rules.Chord.parse("alt+m").?) == null);
+    try std.testing.expect(map.find(shortcut_rules.Chord.parse("ctrl+1").?) != null);
+    try std.testing.expect(map.find(shortcut_rules.Chord.parse("alt+m").?) == null);
 
     try writeProfile(tmp.dir, "home/.fx/settings.json", "{\"shortcuts\":");
-    const malformed = try read(std.testing.allocator, home);
+    const malformed = try readInto(std.testing.allocator, home, &map);
     try std.testing.expectEqual(std.meta.Tag(Load).invalid, std.meta.activeTag(malformed));
     try std.testing.expectEqualStrings("", malformed.invalid.chord());
+    try std.testing.expect(map.find(shortcut_rules.Chord.parse("ctrl+1").?) != null);
 
     try writeProfile(tmp.dir, "home/.fx/settings.json",
         \\{"shortcuts":{"ctrl+not-a-key":"/model"}}
     );
-    const bad_chord = try read(std.testing.allocator, home);
+    const bad_chord = try readInto(std.testing.allocator, home, &map);
     try std.testing.expectEqual(std.meta.Tag(Load).invalid, std.meta.activeTag(bad_chord));
     try std.testing.expectEqualStrings("ctrl+not-a-key", bad_chord.invalid.chord());
+    try std.testing.expect(map.find(shortcut_rules.Chord.parse("ctrl+1").?) != null);
 }
 
 test "profile stamp changes on atomic replace and on a resized edit" {
@@ -149,4 +172,20 @@ test "profile stamp changes on atomic replace and on a resized edit" {
     try writeProfile(tmp.dir, "home/.fx/settings.json", "{\"shortcuts\":{\"alt+m\":\"/model\"}}");
     const edited = (try stampOf(std.testing.allocator, home)).?;
     try std.testing.expect(edited.size != replaced.size);
+}
+
+test "profile shortcuts name a refused command and keep the last map" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tempHome(&tmp);
+    defer std.testing.allocator.free(home);
+
+    var map: shortcut_rules.Map = .{};
+    try writeProfile(tmp.dir, "home/.fx/settings.json",
+        \\{"shortcuts":{"ctrl+u":"/permissions ask"}}
+    );
+    const loaded = try readInto(std.testing.allocator, home, &map);
+    try std.testing.expectEqual(std.meta.Tag(Load).invalid, std.meta.activeTag(loaded));
+    try std.testing.expectEqualStrings("ctrl+u", loaded.invalid.chord());
+    try std.testing.expectEqualStrings("/permissions ask is not available from shortcuts", loaded.invalid.reason());
 }
