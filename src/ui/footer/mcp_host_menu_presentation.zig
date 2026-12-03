@@ -573,7 +573,9 @@ fn confirmLines(p: Projection, r: menu.Row, width: u16, out: *Confirm) []const C
                     // Never inside a character.
                     while (end > 1 and end < rest.len and rest[end] & 0xC0 == 0x80) end -= 1;
                 }
-                out.lines[n] = .{ .text = rest[0..end], .style = .target };
+                // A line never ends in the spaces of its wrap point.
+                const line = std.mem.trimEnd(u8, rest[0..end], " ");
+                out.lines[n] = .{ .text = if (line.len > 0) line else rest[0..end], .style = .target };
                 n += 1;
                 rest = std.mem.trimStart(u8, rest[end..], " ");
             }
@@ -1104,6 +1106,33 @@ test "an approval target that wraps right on a space keeps the whole word on its
         \\    --watch
         \\
     , text);
+}
+
+test "an approval target line never ends in the spaces of its wrap point" {
+    var docs = testStatus("docs", .waiting_for_approval);
+    docs.source = .workspace;
+    docs.transport = .stdio;
+    // At width 48 a target line holds 44 bytes. The first target's run of 2
+    // spaces crosses that cut; the second's run comes before its last space
+    // that fits.
+    const Case = struct { target: []const u8, first: []const u8, second: []const u8 };
+    const cases = [_]Case{
+        .{ .target = text_utils.repeat("a", 43) ++ "  bbbbb", .first = text_utils.repeat("a", 43), .second = "bbbbb" },
+        .{ .target = "aaaaaaaaaa  " ++ text_utils.repeat("b", 40), .first = "aaaaaaaaaa", .second = text_utils.repeat("b", 40) },
+    };
+    for (cases) |case| {
+        const rows = [_]menu.Row{.{ .status = docs, .target = case.target }};
+        var p: Projection = .{ .rows = &rows };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+        try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+        var confirm: Confirm = undefined;
+        const lines = confirmLines(p, rows[0], 48, &confirm);
+        try testing.expectEqual(@as(usize, 4), lines.len);
+        try testing.expectEqualStrings(case.first, lines[2].text);
+        try testing.expectEqualStrings(case.second, lines[3].text);
+    }
 }
 
 test "Remove asks on its own row, at the same size" {
