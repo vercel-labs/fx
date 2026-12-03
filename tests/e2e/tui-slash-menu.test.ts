@@ -29,6 +29,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  tmuxRawPasteFlags,
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
@@ -1169,6 +1170,113 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("geist");
 
       expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme marks the theme in use current only while it shows in the terminal's mode",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-shown-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const themesDir = join(home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(themesDir, "pair-dark.json"), JSON.stringify({ type: "dark", colors: { hint: "#00FF00" } }));
+      writeFileSync(join(themesDir, "pair-light.json"), '{"type": "light", "colors": ');
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {}, theme: "pair-dark" }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-shown-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "0;15",
+        },
+        width: 110,
+        height: 40,
+        stderrPath,
+      });
+      const s = session;
+      const pairDarkRow = (pane: string) => pane.split("\n").find((line) => /^\s*pair-dark\s/.test(line)) ?? "";
+      const reportMode = (light: boolean) => {
+        execFileSync("tmux", ["set-option", "-p", "-t", s.name, "window-style", light ? "bg=#ffffff" : "bg=#000000"]);
+        const buffer = `${s.name}-mode`;
+        execFileSync("tmux", ["load-buffer", "-b", buffer, "-"], {
+          input: Buffer.from(light ? "\x1b[?997;2n" : "\x1b[?997;1n"),
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        execFileSync("tmux", ["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", s.name]);
+      };
+      await s.waitForComposer(10_000);
+
+      // On a light terminal fx shows its own colors: pair-dark's light file
+      // is broken, so its row is not current.
+      await s.sendLiteralText("/theme pair");
+      const pane = await s.waitForText("your file, dark", 5_000);
+      expect(pairDarkRow(pane)).not.toContain("· current");
+
+      // Dark, pair-dark itself shows, and its row says so.
+      reportMode(false);
+      await s.waitForPane((current) => pairDarkRow(current).includes("your file, dark · current"), 10_000);
+
+      // Light again: fx's own colors are back, and the mark goes.
+      reportMode(true);
+      await s.waitForPane((current) => pairDarkRow(current).includes("your file, dark") && !pairDarkRow(current).includes("· current"), 10_000);
+
+      expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/theme marks the theme fx started with current when it loads",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-started-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const themesDir = join(home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(themesDir, "pair-dark.json"), JSON.stringify({ type: "dark", colors: { hint: "#00FF00" } }));
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {}, theme: "pair-dark" }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-started-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: undefined,
+          COLORTERM: "truecolor",
+          COLORFGBG: "15;0",
+        },
+        width: 110,
+        height: 40,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendLiteralText("/theme pair");
+      await s.waitForText("your file, dark · current", 5_000);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TEST_TIMEOUT,

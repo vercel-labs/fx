@@ -550,12 +550,17 @@ var source_name_buf: [64]u8 = undefined;
 var source_name_len: usize = 0;
 var source_name_set: bool = false;
 var source_pin: Pin = .none;
+/// Whether the theme on screen came from the named source, or is fx's own
+/// shown in its place because the source did not load for the terminal's
+/// mode. Whoever applies the theme records it with `noteSourceShown`.
+var source_shown: bool = false;
 
 /// `name` may be `sourceName()` itself, as when a running fx loads the
 /// active theme again, so the copy allows the overlap.
 pub fn setSource(name: ?[]const u8, pin: Pin) void {
     source_name_set = false;
     source_name_len = 0;
+    source_shown = false;
     if (name) |value| {
         if (value.len <= source_name_buf.len) {
             @memmove(source_name_buf[0..value.len], value);
@@ -575,6 +580,17 @@ pub fn sourceName() ?[]const u8 {
 
 pub fn sourcePin() Pin {
     return source_pin;
+}
+
+/// Records whether the theme just applied is the named source's own.
+pub fn noteSourceShown(shown: bool) void {
+    source_shown = shown;
+}
+
+/// Whether a named source's theme is on screen. False with no named source,
+/// and until the theme applied for the source is recorded.
+pub fn sourceShown() bool {
+    return source_name_set and source_shown;
 }
 
 pub fn variantPinned() bool {
@@ -1812,6 +1828,25 @@ test "closingFor resets exactly what the open set" {
     try std.testing.expectEqualStrings("\x1b[39m\x1b[22m\x1b[23m", closingFor("\x1b[1;3;38;2;1;2;3m"));
     try std.testing.expectEqualStrings("\x1b[39m\x1b[49m\x1b[22m", closingFor("\x1b[48;5;255m\x1b[38;5;235m\x1b[1m"));
     try std.testing.expectEqualStrings("\x1b[39m\x1b[49m", closingFor(fx_dark.approval_button_inactive_style));
+}
+
+test "a named source shows only once the theme applied for it is recorded as its own" {
+    defer setSource(null, .none);
+    setSource("pair-dark", .none);
+    try std.testing.expect(!sourceShown());
+    noteSourceShown(true);
+    try std.testing.expect(sourceShown());
+    // fx's own theme in its place, as when the file for this mode is broken.
+    noteSourceShown(false);
+    try std.testing.expect(!sourceShown());
+    // A new source starts unshown, the same name too.
+    noteSourceShown(true);
+    setSource("pair-dark", .none);
+    try std.testing.expect(!sourceShown());
+    // With no name, nothing named shows.
+    setSource(null, .none);
+    noteSourceShown(true);
+    try std.testing.expect(!sourceShown());
 }
 
 test "theme source copies the configured name and pin for live re-resolution" {
