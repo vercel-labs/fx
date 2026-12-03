@@ -7495,7 +7495,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2K_DRAFT"), 10_000);
           // Ctrl+P sets the draft aside, and its catalog searches "mini".
           await session.sendKeys("C-p");
-          await session.waitForPane((pane) => pane.includes("Models") && pane.includes(secondModel), 10_000);
+          await session.waitForPane((pane) => pane.includes("models") && pane.includes(secondModel), 10_000);
           await session.sendLiteral("mini");
           await session.waitForPane((pane) => composerContains(pane, "mini"), 10_000);
           childWaits.release();
@@ -7505,7 +7505,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
           );
           await session.sendKeys(cardDigit(picker, "Switch to another model"));
           // The Ctrl+P catalog gives way to the subagent's own picker.
-          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("Models "), 15_000);
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("models "), 15_000);
           await session.sendKeys("Down");
           await session.sendKeys("Enter");
           await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
