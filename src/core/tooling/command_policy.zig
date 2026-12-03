@@ -900,6 +900,33 @@ test "command notes skip a command after a redirection the shell rejects, and ke
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("diff a b |\ngrep foo", 1, "").?);
 }
 
+test "command notes skip a command after a redirection that a comment, the end, or <<- leaves without a target" {
+    // sh, dash, bash, and zsh run no command for any of these.
+    for ([_][]const u8{
+        "CI=a>#note\nrm -rf /tmp/x",
+        "CI=a>&#note\nrm -rf /tmp/x",
+        "CI=a>#note rm -rf /tmp/x",
+        "CI=a<<-; rm -rf /tmp/x",
+        "CI=a<<-\nrm -rf /tmp/x",
+        "CI=a<<->out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+    }
+    for ([_][]const u8{
+        "CI=a>#note\ngrep foo",
+        "diff a b <<-; grep foo",
+        "grep foo <<-",
+        "diff a b <<-# note\ngrep foo",
+        "diff a b <<-); grep foo",
+    }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    // An escaped or quoted `#` is the redirection's target, so `rm` runs.
+    for ([_][]const u8{ "CI=a>\\#note rm -rf /tmp/x", "CI=a>\"#note\" rm -rf /tmp/x" }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+}
+
 test "command risk note sees a removal after a skipped word with a substitution" {
     for ([_][]const u8{
         "CI=$(echo a); rm -rf /tmp/x",
