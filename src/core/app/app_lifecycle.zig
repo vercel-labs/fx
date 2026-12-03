@@ -8,7 +8,7 @@ const host = @import("../hosts/host.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
-const request_recovery = @import("../../libfx/lib.zig").request_recovery;
+const close_active_requests = @import("../../libfx/lib.zig").closeActiveRequests;
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -105,7 +105,7 @@ fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
 /// a logout, or a reboot. The handler only wakes `closerMain`, which saves
 /// the model request in flight outside signal context, marked as a clean
 /// close, so the next launch
-/// resumes it without counting a crash (`RequestRecovery.closeActive`,
+/// resumes it without counting a crash (`libfx.closeActiveRequests`,
 /// `tests/tla/recovery/Resume.tla` NoFalseCrashQuestion). It then restores
 /// the terminal and re-raises as the handler did before. Without that
 /// thread, the handler restores and re-raises itself. A terminal that hangs
@@ -131,7 +131,7 @@ fn closerMain() void {
         return;
     }
     const sig: std.posix.SIG = @fromBackingInt(@intCast(close_signal.load(.seq_cst)));
-    const saved = request_recovery.RequestRecovery.closeActive();
+    const saved = close_active_requests();
     debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ close_signal.load(.seq_cst), saved });
     // After the save, so a helper killed here cannot change the saved
     // request (`tests/tla/process_group/ProcessGroup.tla` `OwnerStop`).
@@ -162,7 +162,7 @@ pub fn closeOnHangup(turn_running: bool) void {
         process_group.stopAll();
         return;
     }
-    const saved = request_recovery.RequestRecovery.closeActive();
+    const saved = close_active_requests();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
     process_group.stopAll();
     if (io_mod.getenv("TMUX") != null) {

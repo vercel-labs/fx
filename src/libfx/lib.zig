@@ -161,6 +161,13 @@ pub const effort_anchor = @import("../core/agent/runtime/effort_anchor.zig");
 pub const prompt_context = @import("../core/agent/runtime/prompt_context.zig");
 pub const question_answer = @import("../core/agent/question_answer.zig");
 pub const request_recovery = @import("../core/agent/runtime/request_recovery.zig");
+
+/// SIGHUP, SIGTERM, or a terminal that hangs up: saves every model request
+/// in flight, in every session of the process, marked as a clean close, so
+/// the next launch resumes it without counting a crash
+/// (`tests/tla/recovery/Resume.tla` NoFalseCrashQuestion). Returns how many
+/// records it wrote.
+pub const closeActiveRequests = request_recovery.RequestRecovery.closeActive;
 pub const runtime_context = @import("../core/agent/runtime/runtime_context.zig");
 pub const tool_preparation = @import("../core/agent/tool_preparation.zig");
 pub const user_hooks = @import("../core/agent/runtime/user_hooks.zig");
