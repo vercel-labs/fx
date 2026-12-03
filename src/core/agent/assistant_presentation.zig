@@ -354,6 +354,18 @@ pub const MarkdownProcessor = struct {
     }
 
     /// The mode for a line: a finished line commits as it is, and the open line of the preview is open text.
+    /// True when a held pipe block takes `line` as one more row: a pipe line
+    /// that fits under the pipe buffer cap. Any other line ends the block first.
+    fn pipeBlockTakes(self: *const MarkdownProcessor, line: []const u8) bool {
+        return bp.isPipeLine(line) and self.pipe_buf.items.len + line.len + 1 <= ansi.max_pipe_buffer_bytes;
+    }
+
+    /// True when `line` goes on the footnote body being read, which the line
+    /// handler checks before any pipe line or other block.
+    fn continuesFootnote(self: *const MarkdownProcessor, line: []const u8) bool {
+        return self.active_footnote != null and bp.footnoteContinuationBody(line) != null;
+    }
+
     fn inlineMode(self: *const MarkdownProcessor, line_has_lf: bool) inline_render.Mode {
         return if (line_has_lf) .committed else self.open_line_mode;
     }
@@ -505,7 +517,7 @@ pub const MarkdownProcessor = struct {
 
         if (self.in_pipe_block) {
             self.active_definition = false;
-            if (bp.isPipeLine(line) and self.pipe_buf.items.len + line.len + 1 <= ansi.max_pipe_buffer_bytes) {
+            if (self.pipeBlockTakes(line)) {
                 try self.pipe_buf.appendSlice(alloc, line);
                 try self.pipe_buf.append(alloc, '\n');
                 self.pipe_last_line_has_lf = line_has_lf;
@@ -1045,16 +1057,18 @@ fn isSingleHeaderLine(pipe_buf: []const u8) bool {
     return pipe_buf.len > 0 and std.mem.findScalar(u8, pipe_buf, '\n') == pipe_buf.len - 1;
 }
 
-/// True when the open line is a table row, which keeps the table preview. With
-/// no held pipe rows, a row that starts with a pipe may be a header. With held
-/// rows, it joins a table only when they already form one, or when they are one
-/// header row and the open line can still be its delimiter row. Any other line
-/// ends as prose with the held rows, as the commit renders it, so the open-line
-/// rules decide it, even when it holds a `|` (`finalizePipeBlock`).
+/// True when the open line is a table row, which keeps the table preview. It
+/// follows the order of `handleModelLine`. With no held pipe rows, a row that
+/// starts with a pipe may be a header, unless the footnote body being read
+/// takes it first. With held rows, it joins a table only when the block takes
+/// it (it fits under the pipe buffer cap) and the rows already form a table,
+/// or they are one header row and the open line can still be its delimiter
+/// row. Any other line ends as prose, as the commit renders it, so the
+/// open-line rules decide it, even when it holds a `|` (`finalizePipeBlock`).
 fn opensTableRow(p: *const MarkdownProcessor) bool {
     const line = p.line_buf.items;
-    if (!p.in_pipe_block) return startsWithPipe(line);
-    if (!bp.isPipeLine(line)) return false;
+    if (!p.in_pipe_block) return startsWithPipe(line) and !p.continuesFootnote(line);
+    if (!p.pipeBlockTakes(line)) return false;
     if (bp.isValidTable(p.pipe_buf.items)) return true;
     return isSingleHeaderLine(p.pipe_buf.items) and hasOnlyDelimiterBytes(line);
 }
@@ -5065,6 +5079,7 @@ const open_line_documents = [_]PreviewDoc{
     .{ .name = "headings-quote", .source = "# Title here\n\n## Section two\n\n> quoted **line** with `code`\n" },
     .{ .name = "tasks", .source = "- [ ] open task\n- [x] done task\n" },
     .{ .name = "after-pipe-prose", .source = "Use `a | b` for OR.\nThis is **bold text** here.\n10. Ship it now\n" },
+    .{ .name = "footnote-pipe-body", .source = "A claim[^1] here.\n\n[^1]: first line\n  | note **bold** here\n" },
     .{ .name = "consecutive-pipe-prose", .source = "Use `a | b` for OR.\nUse `c | d` and **bold text** here.\nThen `e | f` with *em* and 10. more\n" },
     .{ .name = "quote-ordered", .source = "> 1. first item here\n> 2. second item\n" },
     .{ .name = "literal-bullet", .source = "• first item here\n• second item\n" },
@@ -5230,32 +5245,59 @@ const decided_cases = [_]DecidedCase{
 };
 
 test "an open line shows only the words whose final form is known" {
-    const alloc = std.testing.allocator;
     for (decided_cases) |case| {
-        link_id_counter = 1;
-        var processor = MarkdownProcessor{};
-        defer processor.deinit(alloc);
-        var pushed: std.ArrayList(Event) = .empty;
-        defer deinitEvents(alloc, &pushed);
-        try commitCollect(alloc, &processor, case.open, &pushed);
-        var preview: std.ArrayList(u8) = .empty;
-        defer preview.deinit(alloc);
-        try renderPreviewDisplay(alloc, &processor, &preview);
-
-        link_id_counter = 1;
-        var reference = MarkdownProcessor{};
-        defer reference.deinit(alloc);
-        var expected_events: std.ArrayList(Event) = .empty;
-        defer deinitEvents(alloc, &expected_events);
-        try commitCollect(alloc, &reference, case.shows, &expected_events);
-        try commitCollect(alloc, &reference, null, &expected_events);
-        const expected = try displayOf(alloc, expected_events.items);
-        defer alloc.free(expected);
-        std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), std.mem.trimEnd(u8, preview.items, "\n")) catch |err| {
+        expectPreviewShows(std.testing.allocator, case) catch |err| {
             std.debug.print("open line {f}\n", .{std.zig.fmtString(case.open)});
             return err;
         };
     }
+}
+
+/// Checks that the tail of `case.open` shows what committing `case.shows` shows.
+fn expectPreviewShows(alloc: Allocator, case: DecidedCase) !void {
+    link_id_counter = 1;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var pushed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &pushed);
+    try commitCollect(alloc, &processor, case.open, &pushed);
+    var preview: std.ArrayList(u8) = .empty;
+    defer preview.deinit(alloc);
+    try renderPreviewDisplay(alloc, &processor, &preview);
+
+    link_id_counter = 1;
+    var reference = MarkdownProcessor{};
+    defer reference.deinit(alloc);
+    var expected_events: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &expected_events);
+    try commitCollect(alloc, &reference, case.shows, &expected_events);
+    try commitCollect(alloc, &reference, null, &expected_events);
+    const expected = try displayOf(alloc, expected_events.items);
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), std.mem.trimEnd(u8, preview.items, "\n"));
+}
+
+test "a pipe line that the held table cannot take shows only its decided words" {
+    const alloc = std.testing.allocator;
+    const open_line = "Use `c | d` and **bo";
+    const decided_line = "Use `c | d` and";
+    var table: std.ArrayList(u8) = .empty;
+    defer table.deinit(alloc);
+    try table.appendSlice(alloc, "| A | B |\n| --- | --- |\n");
+    // Leave less room than even the decided line needs, so the commit ends
+    // the table before that line, as it does for the whole open line.
+    const held_bytes = ansi.max_pipe_buffer_bytes - decided_line.len;
+    while (table.items.len + 32 < held_bytes) try table.appendSlice(alloc, "| x | y |\n");
+    try table.appendSlice(alloc, "| ");
+    try table.appendNTimes(alloc, 'p', held_bytes - table.items.len - 3);
+    try table.appendSlice(alloc, " |\n");
+    try std.testing.expectEqual(held_bytes, table.items.len);
+
+    const open = try std.mem.concat(alloc, u8, &.{ table.items, open_line });
+    defer alloc.free(open);
+    const shows = try std.mem.concat(alloc, u8, &.{ table.items, decided_line });
+    defer alloc.free(shows);
+    try expectPreviewShows(alloc, .{ .open = open, .shows = shows });
 }
 
 /// Counts what the cut-point check compared and skipped.
