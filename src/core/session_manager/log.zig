@@ -255,8 +255,10 @@ fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { scann
 
 const Status = enum { open, writing, down };
 
-/// Test hooks, compiled only with `-Dhooks=true`.
-const Hook = if (hooks) struct {
+/// Test hooks, compiled only with `-Dhooks=true`. Kept `pub` for the
+/// standalone trace driver and crash matrix outside this repo
+/// (`tests/tla/session_manager/trace/README.md`).
+pub const Hook = if (hooks) struct {
     tracer: ?*trace.SessionLogTracer = null,
     planted: trace.Planted = .none,
 } else struct {};
@@ -362,8 +364,10 @@ pub const Log = struct {
         log.next_seq += line_count;
     }
 
-    /// A durability point: every line appended so far survives a crash.
-    fn sync(log: *Log) AppendError!void {
+    /// A durability point: every line appended so far survives a crash. Kept
+    /// `pub` for the standalone trace driver (`SessionLog.tla` `Fsync`,
+    /// `tests/tla/session_manager/trace/README.md`).
+    pub fn sync(log: *Log) AppendError!void {
         if (log.status != .open or log.access != .read_write) return error.NotWritable;
         log.s.sync(log.file) catch |err| {
             log.status = .down;
