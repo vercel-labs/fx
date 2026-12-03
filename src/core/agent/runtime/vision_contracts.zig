@@ -220,7 +220,17 @@ pub fn parse_vision_request(
     alloc: Allocator,
     json: []const u8,
 ) (Allocator.Error || VisionRequestError)!VisionRequest {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{}) catch |err| switch (err) {
+    return parse_vision_request_with_scratch(alloc, alloc, json);
+}
+
+/// Parses `json` into a request whose slices `alloc` owns. The JSON parse tree
+/// lives in `scratch` and is freed before this returns.
+pub fn parse_vision_request_with_scratch(
+    alloc: Allocator,
+    scratch: Allocator,
+    json: []const u8,
+) (Allocator.Error || VisionRequestError)!VisionRequest {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidVisionJson,
     };
@@ -1204,6 +1214,19 @@ test "Vision request parsing enforces nonempty ids and focus bounds" {
             "{\"image_ids\":[1],\"focus\":\"" ++ text_utils.repeat("x", max_focus_bytes + 1) ++ "\"}",
         ),
     );
+}
+
+test "Vision request with scratch keeps its slices after the parse tree is freed" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const request = try parse_vision_request_with_scratch(
+        std.testing.allocator,
+        scratch_state.allocator(),
+        "{\"paths\":[\"~/Desktop/test.png\"],\"focus\":\"Read the error\"}",
+    );
+    scratch_state.deinit();
+    defer request.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("~/Desktop/test.png", request.paths().?[0]);
+    try std.testing.expectEqualStrings("Read the error", request.focus);
 }
 
 test "Vision request parsing requires exactly one nonempty source" {

@@ -19,6 +19,7 @@ const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 /// records and notices compile out of all wasm builds under that shared rule.
 pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("jsonrpc.zig");
+const input_watch = @import("input_watch.zig");
 const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
 const prompt_handler = @import("prompt.zig");
@@ -353,14 +354,25 @@ const ActivePrompt = struct {
 
 const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
 
+/// A startup note from config, such as a refused `FX_GATEWAY_BASE_URL`, owned by `ServerState` until a session shows it.
+pub const StartupNote = struct {
+    text: []u8,
+    warning: bool,
+};
+
 pub const ServerState = struct {
     configured_providers: @import("../core/config/configured_provider.zig").Registry = .{},
     alloc: Allocator,
     cfg: Config,
     writer: jsonrpc.Writer,
+    /// The client's input while `runWithTransport` reads it, and the request
+    /// it handles, so a wait on the reader's thread can watch the input
+    /// (`inputWatch`).
+    input_reader: ?*jsonrpc.Reader = null,
+    handled_request: ?*const jsonrpc.Message = null,
     initialized: bool = false,
-    /// The refused `FX_GATEWAY_BASE_URL` warning, owned here, until the first session shows it.
-    gateway_base_url_warning: ?[]u8 = null,
+    /// The startup notes, owned here, until the first session shows them.
+    startup_notes: std.ArrayList(StartupNote) = .empty,
     /// Selects fx's terminal or embedded base prompt for this connection.
     terminal_ui: bool = true,
     client_fs_read: bool = false,
@@ -464,10 +476,15 @@ pub const ServerState = struct {
         }
     }
 
+    /// Frees the startup notes that no session has shown yet.
+    pub fn clearStartupNotes(self: *ServerState) void {
+        for (self.startup_notes.items) |note| self.alloc.free(note.text);
+        self.startup_notes.clearAndFree(self.alloc);
+    }
+
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
-        if (self.gateway_base_url_warning) |text| self.alloc.free(text);
-        self.gateway_base_url_warning = null;
+        self.clearStartupNotes();
         // Terminals end with this process. Ending them first also releases
         // an active prompt waiting on one.
         if (self.cfg.allowsNativeTools()) self.terminal_client.closeOwnedTerminals();
@@ -1298,6 +1315,10 @@ fn serve(
     }
 
     var reader = reader_value;
+    // Frees a buffer a read ahead grew when the input ends before its lines
+    // are taken.
+    defer reader.deinit();
+    state.input_reader = &reader;
     while (!state.terminate_connection) {
         reapActivePrompt(&state, false);
         const line_result = reader.readLine(alloc) catch break;
@@ -1343,13 +1364,18 @@ fn serve(
             continue;
         }
 
+        state.handled_request = &msg;
         dispatch(&state, alloc, &msg) catch |err| {
             const auth_notice = auth_runtime.preparationFailureNotice(err);
-            state.writer.writeError(alloc, msg.id, .{
+            state.writer.writeError(alloc, msg.id, if (err == error.Cancelled) .{
+                .code = ErrorCode.request_cancelled,
+                .message = "Request cancelled",
+            } else .{
                 .code = if (auth_notice != null) ErrorCode.invalid_request else ErrorCode.internal_error,
                 .message = auth_notice orelse @errorName(err),
             }) catch break;
         };
+        state.handled_request = null;
         if (state.terminate_connection) break;
     }
     endOfInput(&state);
@@ -3938,13 +3964,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             state.cfg.saved_directories_suppressed,
         );
     }
+    state.clearStartupNotes();
     for (startup.config_diagnostics) |diagnostic| {
-        if (diagnostic.cause == .refused_gateway_base_url) {
-            if (diagnostic.message) |text| {
-                const copy = try state.alloc.dupe(u8, text);
-                if (state.gateway_base_url_warning) |old| state.alloc.free(old);
-                state.gateway_base_url_warning = copy;
-            }
+        if (diagnostic.note()) |text| {
+            const copy = try state.alloc.dupe(u8, text);
+            errdefer state.alloc.free(copy);
+            try state.startup_notes.append(state.alloc, .{ .text = copy, .warning = diagnostic.isWarning() });
         }
         if (diagnostic.recovery_path != null) {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s} recovery_available=true", .{
@@ -3959,7 +3984,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         }
     }
 
+    // An `initialize` that a cancel or an error reply ended before
+    // `state.initialized` left its values in the state, and the client can
+    // send it again: each value below frees the one it replaces.
+    if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = startup.takeWorkspaceRoot();
+    state.workspace_access.deinit(state.alloc);
     state.workspace_access = startup.takeWorkspaceAccess();
 
     if (comptime !host_target.is_wasm) {
@@ -3974,6 +4004,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         };
     }
 
+    if (state.selected_model.len > 0) state.alloc.free(state.selected_model);
+    state.selected_model = &.{};
     if (state.cfg.model_override) |override| {
         state.selected_model = try alloc.dupe(u8, override);
         alloc.free(startup.takeSelectedModel());
@@ -3994,9 +4026,16 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     startup.configured_providers = .{};
     state.cfg.provider_set.definitions = state.configured_providers.definitions;
     state.gateway_source_preference = startup.credential_source_preference;
+    if (state.configured_model.len > 0) state.alloc.free(state.configured_model);
+    state.configured_model = &.{};
     state.configured_model = try alloc.dupe(u8, startup.configured_model);
 
     if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
+        // No session exists before `initialize` succeeds, so nothing borrows
+        // a sign-in an earlier try adopted.
+        if (state.api_key.len > 0) secret.zeroAndFree(state.alloc, state.api_key);
+        if (state.account_id) |account_id| state.alloc.free(account_id);
+        if (state.gateway_team) |team| state.alloc.free(team);
         state.api_key = &.{};
         state.credential_source = .host_managed;
         state.credential_refresh_after_ms = null;
@@ -4060,6 +4099,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
 
     state.permission_mode = startup.permission_mode;
+    state.permission_rules.deinit(state.alloc);
     state.permission_rules = startup.takePermissionRules();
     state.agent_step_limit = startup.agent_step_limit;
     state.max_tool_result_bytes = startup.max_tool_result_bytes;
@@ -4163,19 +4203,30 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 /// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
 /// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
 /// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
+/// EOF or a cancel of the request ends the wait with `error.Cancelled`.
 fn resolveSelectedModelCapabilities(
     state: *ServerState,
     provider: model_catalog.Provider,
 ) model_capabilities.ResolveError!model_capabilities.Capabilities {
-    var cancel_flag = std.atomic.Value(bool).init(false);
+    var watch = inputWatch(state);
+    // Only a catalog that has not loaded waits (`resolveWithin`).
+    if (state.capability_resolver.state == .idle) watch.start();
+    defer watch.stop();
     return state.capability_resolver.resolveWithin(
         state.alloc,
         provider,
-        serverCatalogInput(state, &cancel_flag),
+        serverCatalogInput(state, &watch.cancelled),
         state.selected_model,
         state.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
+}
+
+/// Watches the client's input while the reader's thread waits for the
+/// request it handles, so EOF or a cancel of that request ends the wait. A
+/// wait outside the read loop gets a watch that starts nothing.
+fn inputWatch(state: *const ServerState) input_watch.Watch {
+    return .{ .alloc = state.alloc, .reader = state.input_reader, .request = state.handled_request };
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
@@ -4206,17 +4257,20 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 
 /// Takes the catalog's first load once it ends, or loads the catalog when
 /// none ran, for the server's own provider and credential, as `initialize`
-/// did before it stopped waiting. Bounded as
+/// did before it stopped waiting. Bounded, and ended by EOF or a cancel, as
 /// `resolveSelectedModelCapabilities` says. Replies that list models wait on
 /// the same load through `refreshModelCatalogForOptions`. A libfx core loads
 /// no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(state, state.provider) orelse return;
-    const input = serverCatalogInput(state, null);
+    var watch = inputWatch(state);
+    const input = serverCatalogInput(state, &watch.cancelled);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
     if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
+    watch.start();
+    defer watch.stop();
     try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
 }
 
@@ -5053,7 +5107,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
 /// `gateway_provider.catalog_connect_wait_ms` and keeps the catalog fx
 /// already has (`CapabilityResolver.refreshWithin`), so a dead network does
 /// not hold up the reply, or the prompt sent after it, for the 20 to 30
-/// seconds its DNS lookup or connect takes to fail.
+/// seconds its DNS lookup or connect takes to fail. EOF or a cancel of the
+/// request gives up the wait the same way: the request has done its work,
+/// such as opening a chat, so its reply goes out with the catalog fx has.
 pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
@@ -5072,9 +5128,10 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
         debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
         return;
     };
-    // Restoring the same session can leave its previous cancellation flag set.
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    try state.capability_resolver.refreshWithin(state.alloc, provider, .{
+    // Not the session's own cancel flag: restoring the same session can leave
+    // it set.
+    var watch = inputWatch(state);
+    const input: model_catalog.FetchInput = .{
         .access = if (state.cfg.auth_mode == .host_managed)
             .host_managed
         else
@@ -5085,8 +5142,13 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
                 active.account_id,
             ),
         .endpoint = state.cfg.gateway_models_path,
-        .cancel_flag = &cancel_flag,
-    }, gateway_provider.catalog_connect_wait_ms);
+        .cancel_flag = &watch.cancelled,
+    };
+    if (state.capability_resolver.refreshDue(provider, input.access)) watch.start();
+    defer watch.stop();
+    state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms) catch |err| switch (err) {
+        error.Cancelled => debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s}", .{active.session_id}),
+    };
 }
 
 fn commitActiveSessionProvider(
@@ -5935,6 +5997,79 @@ test "FXC-2206: ACP initialize params return OutOfMemory when the parse runs out
         error.InvalidInitializeParams,
         parseInitializeRequest(std.testing.allocator, "{", false),
     );
+}
+
+test "initialize sent again after a cancel in its catalog wait frees what the first try set" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // The catalog's first load holds until the test lets it go, so the first
+    // `initialize`, which waits for it, ends only by the end of the input.
+    const HeldCatalog = struct {
+        released: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.released.waitUncancelable(io_mod.getIo());
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    const Discard = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    // The client's input, a pipe that ends before the first try.
+    const Input = struct {
+        fds: [2]std.posix.fd_t,
+
+        fn read(raw: ?*anyopaque, destination: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return std.posix.read(self.fds[0], destination) catch 0;
+        }
+    };
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
+    defer alloc.free(home_path);
+    var input: Input = .{ .fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) };
+    defer _ = std.c.close(input.fds[0]);
+    _ = std.c.close(input.fds[1]);
+    var reader = jsonrpc.Reader.initCallback(&input, Input.read);
+    defer reader.deinit();
+    reader.fd = input.fds[0];
+    var catalog: HeldCatalog = .{};
+
+    var cfg = prompt_handler.testServerConfig();
+    cfg.home_override = home_path;
+    cfg.workspace_root_override = home_path;
+    cfg.auth_mode = .host_managed;
+    // `--fast` reads the catalog, so `initialize` waits for its first load.
+    cfg.fast_override = true;
+    cfg.provider_set.gateway.model_catalog = .{ .context = &catalog, .fetch_fn = HeldCatalog.fetch, .reports_connection = true };
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = cfg,
+        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+        .input_reader = &reader,
+    };
+    // `std.testing.allocator` reports what the first try set and the second
+    // did not free.
+    defer state.deinit();
+    defer catalog.released.set(io);
+    var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    defer jsonrpc.freeMessage(alloc, &msg);
+    state.handled_request = &msg;
+    defer state.handled_request = null;
+
+    try std.testing.expectError(error.Cancelled, handleInitialize(&state, alloc, &msg));
+    try std.testing.expect(!state.initialized);
+    // The first try changed the state before its wait.
+    try std.testing.expect(state.workspace_root.len > 0);
+    try std.testing.expect(state.selected_model.len > 0);
+    try std.testing.expect(state.configured_model.len > 0);
+
+    // The client sends `initialize` again, after the load ended.
+    catalog.released.set(io);
+    handleInitialize(&state, alloc, &msg) catch |err| try std.testing.expectEqual(error.Cancelled, err);
 }
 
 test "ACP initialize reads session.notices as advertised only for an object" {
@@ -7063,6 +7198,9 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
         }
     };
     state.cfg.auth_mode = .local;
+    // `cfg` starts undefined, so the provider switch must not find a
+    // host-managed route in whatever bytes the stack held (`hostManagesRoute`).
+    state.cfg.provider_auth_mode = .local;
     state.cfg.credential_override = null;
     state.cfg.minimal_kernel = false;
     state.cfg.gateway_provider = .{

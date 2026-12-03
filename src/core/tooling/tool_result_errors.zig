@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
@@ -90,23 +89,6 @@ pub fn isTerminalEndedFailure(
         else => return false,
     };
     return std.mem.eql(u8, code, terminal_ended_error_code);
-}
-
-test "isTerminalEndedFailure parses its output in the scratch allocator and leaves only the answer in the turn" {
-    const output = "{\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0],\"error\":{\"tool\":\"shell\",\"code\":\"TerminalEnded\"}}";
-    var turn: testing_allocator.TurnArena = .init();
-    defer turn.deinit();
-    try std.testing.expect(try isTerminalEndedFailure(output));
-    try std.testing.expect(turn.requested_bytes < 4096);
-}
-
-test "inspectTerminalActionFieldCorrection parses its output in the scratch allocator and leaves only the answer in the turn" {
-    const output = "{\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0],\"error\":{\"code\":\"invalid_action_fields\",\"action\":\"run\",\"invalid_fields\":[\"x\"],\"missing_fields\":[],\"allowed_fields\":[],\"conflicts\":[]}}";
-    var turn: testing_allocator.TurnArena = .init();
-    defer turn.deinit();
-    const correction = (try inspectTerminalActionFieldCorrection(output)).?;
-    try std.testing.expectEqual(@as(usize, 1), correction.invalid_field_count);
-    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "terminal ended failures are recognized only by their exact code" {

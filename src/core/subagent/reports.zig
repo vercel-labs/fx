@@ -56,6 +56,9 @@ pub const Pending = struct {
     work_id: []const u8,
     outcome: child_state.Outcome,
     end: child_state.EndFacts = .{},
+    /// What the finish saved about why the work failed, so its report says
+    /// what the one posted when the work ended said.
+    failure: ?types.ModelFailureDiagnostic = null,
 };
 
 /// Folds a parent's report lines, oldest first, into the reports it is
@@ -105,6 +108,7 @@ pub const PendingFold = struct {
                     .work_id = finished.work_id,
                     .outcome = child_state.fxOutcome(finished.outcome),
                     .end = end,
+                    .failure = child_state.finishFailure(finished.data),
                 });
             },
             .taken => |taken| if (self.findPending(taken.child, taken.work_id)) |index| {
@@ -408,7 +412,10 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
     const Fields = struct { agent: []const u8 = "", outcome: []const u8 = "", output: []const u8 = "", message: []const u8 = "" };
-    const fields = json_decode.parseFromSliceLeaky(Fields, scratch, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    // fx writes each as a JSON string (`message`, `messageText`, and
+    // `monitor/event.zig`'s `frame`), so a frame with one as an array of
+    // numbers is not fx's, and draws as no row.
+    const fields = json_decode.text_only.parseFromSliceLeaky(Fields, scratch, json_line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -431,6 +438,27 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
         .failed, .interrupted, .lost => true,
     } else false;
     return .{ .outcome = if (failed) .failed else .completed, .status = status, .text = try alloc.dupe(u8, body) };
+}
+
+test "a frame whose agent, outcome, output or message is an array of numbers draws as no row" {
+    const alloc = std.testing.allocator;
+    const report = header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"done\"}\n";
+    var shown = (try row(alloc, .{ .text = @constCast(report), .author = .child })).?;
+    shown.deinit(alloc);
+    // fx writes each as a JSON string; these are "reviewer", "completed"
+    // and the escape ESC [2J as bytes.
+    for ([_][]const u8{
+        header ++ "{\"agent\":[114,101,118,105,101,119,101,114],\"outcome\":\"completed\",\"output\":\"done\"}\n",
+        header ++ "{\"agent\":\"reviewer\",\"outcome\":[99,111,109,112,108,101,116,101,100],\"output\":\"done\"}\n",
+        header ++ "{\"agent\":\"reviewer\",\"outcome\":\"completed\",\"output\":[27,91,50,74]}\n",
+        message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":[27,91,50,74]}\n",
+        agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":[27,91,50,74]}\n",
+    }) |frame| try std.testing.expect(try row(alloc, .{ .text = @constCast(frame), .author = .child }) == null);
+    // A report's sender reads the same way.
+    const sender = (try agent_frame.reportSender(alloc, header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n")).?;
+    sender.deinit();
+    try std.testing.expect(try agent_frame.reportSender(alloc, header ++ "{\"child_id\":[99,49],\"work_id\":\"w1\"}\n") == null);
+    try std.testing.expect(try agent_frame.reportSender(alloc, header ++ "{\"child_id\":\"c1\",\"work_id\":[119,49]}\n") == null);
 }
 
 test "a monitor's event draws as a message from the monitor" {

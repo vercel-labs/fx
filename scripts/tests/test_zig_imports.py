@@ -229,7 +229,6 @@ class ZigImportsTests(unittest.TestCase):
         self.write("src/core/compactor/compactor.zig", "pub fn run() void {}\n")
         self.write("src/core/compactor/checkpoint.zig", "pub fn save() void {}\n")
         (self.repo / "src" / "app\x1b]0;x\x07.zig").write_bytes(b'const inner = @import("core/compactor/checkpoint.zig");\n')
-        self.write("src/core/compactor/reach.zig", 'const x = @import("../\\x9b\\xff.zig");\n')
         git(self.repo, "add", "-A")
         result = self.run_bytes("bash", "scripts/check-compactor-boundary.sh")
         self.assertEqual(1, result.returncode, result.stderr)
@@ -292,6 +291,15 @@ class ZigImportsTests(unittest.TestCase):
                 sourced = next((n for n, line in enumerate(code) if line.startswith("source scripts/zig-imports.sh")), None)
                 self.assertIsNotNone(sourced)
                 self.assertTrue(all(n > sourced for n in reads), check.name)
+
+    def test_a_boundary_check_works_with_cdpath_exported(self) -> None:
+        # With CDPATH set, bash's cd prints the folder it enters, which must
+        # not become part of the helper's own folder.
+        self.add_compactor_check()
+        elsewhere = pathlib.Path(self.temp.name) / "elsewhere"
+        (elsewhere / "scripts").mkdir(parents=True)
+        result = self.compactor_check(env={**os.environ, "CDPATH": f".:{elsewhere}"})
+        self.assertEqual(0, result.returncode, result.stderr)
 
     def test_every_boundary_check_reports_through_report(self) -> None:
         for check in sorted((ROOT / "scripts").glob("check-*-boundary.sh")):

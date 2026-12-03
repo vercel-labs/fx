@@ -1390,6 +1390,11 @@ pub fn Runtime(comptime App: type) type {
                 try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
                 beginLiveSessionCancellation(app, agent);
             }
+            // The switch goes ahead now: a `/model <name>` still waiting for
+            // the catalog was for the chat that closes, and the facts loop
+            // drops it with a notice. A deferred or cancelled handoff above
+            // keeps the chat, and the name with it.
+            if (comptime @hasDecl(App, "markHeldModelQueryStale")) app.markHeldModelQueryStale();
             carryUnpaintedSaveFailure(agent, unpainted_save_failure);
             errdefer noteSwitchSaveFailure(app, agent);
             retireLiveSessionCompaction(agent);

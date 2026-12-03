@@ -140,6 +140,15 @@ pub const ModelMetadata = struct {
     }
 };
 
+/// The first declared model's id, or null when the connection declares none.
+/// Borrows from the definition.
+pub fn firstDeclaredModel(def: *const Definition) ?[]const u8 {
+    for (def.model_metadata) |metadata| {
+        if (metadata.id.len > 0) return metadata.id;
+    }
+    return null;
+}
+
 /// Registry owns all slices. Treat definitions as immutable while borrowed by
 /// requests; destroying the registry invalidates every definition and lookup.
 pub const Definition = struct {
@@ -933,6 +942,23 @@ const test_json =
     \\{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}},
     \\"router":{"protocol":"openai-chat-completions","base_url":"https://openrouter.ai/api/v1","auth":{"type":"bearer","env":"OPENROUTER_API_KEY"},"tool_choice_mode":"send","reviewer_model":"openai/review","model_metadata":{"openai/gpt-4.1":{"context_window":8192,"max_output_tokens":1024,"supports_tool_use":true,"supports_vision":false},"unknown":{}}}}
 ;
+
+test "first declared model is the first entry's id, and null when none is declared" {
+    const with_models = [_]ModelMetadata{ .{ .id = "openai/gpt-4.1-mini" }, .{ .id = "second" } };
+    const models_def: Definition = .{ .id = "gw-demo", .protocol = .@"openai-chat-completions", .base_url = "http://127.0.0.1:1/v1", .auth = .none, .model_metadata = &with_models };
+    try std.testing.expectEqualStrings("openai/gpt-4.1-mini", firstDeclaredModel(&models_def).?);
+
+    const none_def: Definition = .{ .id = "bare", .protocol = .@"openai-chat-completions", .base_url = "http://127.0.0.1:1/v1", .auth = .none };
+    try std.testing.expect(firstDeclaredModel(&none_def) == null);
+
+    const empty_id = [_]ModelMetadata{ .{ .id = "" }, .{ .id = "after-empty" } };
+    const empty_def: Definition = .{ .id = "blank", .protocol = .@"openai-chat-completions", .base_url = "http://127.0.0.1:1/v1", .auth = .none, .model_metadata = &empty_id };
+    try std.testing.expectEqualStrings("after-empty", firstDeclaredModel(&empty_def).?);
+
+    const only_empty = [_]ModelMetadata{.{ .id = "" }};
+    const only_empty_def: Definition = .{ .id = "blank2", .protocol = .@"openai-chat-completions", .base_url = "http://127.0.0.1:1/v1", .auth = .none, .model_metadata = &only_empty };
+    try std.testing.expect(firstDeclaredModel(&only_empty_def) == null);
+}
 
 test "configured provider owns definitions and preserves unknown metadata" {
     const alloc = std.testing.allocator;

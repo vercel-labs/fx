@@ -7,8 +7,9 @@
 //
 // A held line whose newline has come shows its final cells. The open line (no
 // newline yet) shows only its decided prefix, in its final cells: its last word
-// waits, and so does everything from an "o" that has no "c" yet. Rule A: a decided
-// prefix whose tokens are only "o" and "c" shows nothing.
+// waits, and so does everything from an "o" that has no "c" yet. The wrap then
+// holds each of the last two words that another word comes before on its row.
+// Rule A: a decided prefix whose tokens are only "o" and "c" shows nothing.
 
 export const TOKENS = ["w", "o", "c", "nl", "u"] as const;
 export type Tok = (typeof TOKENS)[number];
@@ -175,6 +176,24 @@ function decided(line: readonly Token[]): readonly Token[] {
   return settle(line.slice(0, wordOf(line, line.length - 1)));
 }
 
+// The model's WrapShown: each of the open line's last two words waits when another
+// word comes before it on its row (src/ui/render_engine/assistant_wrap.zig
+// OpenLineWords). A word is a group of tokens between blanks that shows a cell; the
+// driver's rows are wide, so the open line is one row.
+function wrapShown(line: readonly Token[], cells: Row): Row {
+  const posOf = (n: number) => line.findIndex((t) => t.n === n);
+  const starts = [...new Set(cells.map((cell) => wordOf(line, posOf(cell.n))))].sort((a, b) => a - b);
+  const k = starts.length;
+  const cut = k >= 3 ? starts[k - 2]! : k === 2 ? starts[1]! : line.length;
+  return cells.filter((cell) => posOf(cell.n) < cut);
+}
+
+// The model's OpenCells: the decided prefix in final cells, less what the wrap holds.
+function openCells(line: readonly Token[], heading: boolean): Row {
+  const kept = decided(line);
+  return marksOnly(kept) ? [] : wrapShown(kept, cellsOf(kept, heading));
+}
+
 type LineState = { final: boolean; ended: boolean; skip: boolean; shown: Row; pending: Row };
 
 function linesState(seq: Sequence, end: boolean): LineState[] {
@@ -185,7 +204,7 @@ function linesState(seq: Sequence, end: boolean): LineState[] {
     ended: i < last,
     skip: isUnderline(line) || (i === last && line.length === 0),
     shown: cellsOf(line, headingAt(i, lines)),
-    pending: i === last && marksOnly(decided(line)) ? [] : cellsOf(decided(line), headingAt(i, lines)),
+    pending: openCells(line, headingAt(i, lines)),
   }));
 }
 

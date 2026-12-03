@@ -61,13 +61,14 @@ pub const Trace = struct {
 
     /// Opens an existing trace to continue it, as the driver does after a
     /// worker process was killed.
-    fn append(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
+    pub fn append(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
         const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        errdefer file.close(io);
         return .{ .gpa = gpa, .io = io, .file = file, .offset = try file.length(io) };
     }
 
     /// Creates or replaces a trace at an explicit path.
-    fn createAt(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
+    pub fn createAt(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
         const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
         return .{ .gpa = gpa, .io = io, .file = file };
     }
@@ -107,7 +108,7 @@ pub const SessionLogTracer = struct {
     /// crashes, like the callers who were told.
     acked: u64 = 0,
 
-    const Status = enum { open, writing, down };
+    pub const Status = enum { open, writing, down };
 
     pub fn step(t: *SessionLogTracer, event: []const u8, durable: u64, status: Status) void {
         const disk = readDisk(t.trace.gpa, t.trace.io, t.dir, t.name) catch |err| {
@@ -235,13 +236,13 @@ pub const TurnTraces = struct {
     }
 
     /// The trace path for a session (caller frees).
-    fn pathFor(gpa: std.mem.Allocator, dir: []const u8, case: []const u8, id: []const u8) ![]u8 {
+    pub fn pathFor(gpa: std.mem.Allocator, dir: []const u8, case: []const u8, id: []const u8) ![]u8 {
         return gpa.print("{s}/TurnLifecycle--{s}-{s}.ndjson", .{ dir, case, id });
     }
 
     /// Continues a trace written by a process that was killed: restores
     /// the tracer's state from its last line, then records the crash.
-    fn adoptAfterKill(t: *TurnTraces, id: []const u8) !void {
+    pub fn adoptAfterKill(t: *TurnTraces, id: []const u8) !void {
         const path = try pathFor(t.gpa, t.dir, t.case, id);
         errdefer t.gpa.free(path);
         const bytes = Io.Dir.cwd().readFileAlloc(t.io, path, t.gpa, .limited(16 << 20)) catch |err| switch (err) {
@@ -263,10 +264,15 @@ pub const TurnTraces = struct {
             status = statusName(parsed.value.status);
             fresh = parsed.value.fresh;
         }
-        try t.sessions.append(t.gpa, .{
-            .id = try t.gpa.dupe(u8, id),
+        const owned_id = try t.gpa.dupe(u8, id);
+        errdefer t.gpa.free(owned_id);
+        try t.sessions.ensureUnusedCapacity(t.gpa, 1);
+        const trace = try Trace.append(t.gpa, t.io, path);
+        errdefer trace.file.close(t.io);
+        t.sessions.appendAssumeCapacity(.{
+            .id = owned_id,
             .path = path,
-            .trace = try Trace.append(t.gpa, t.io, path),
+            .trace = trace,
             .status = status,
             .fresh = fresh,
         });
@@ -407,4 +413,34 @@ test "specKind leaves input records out of TurnLifecycle trace kinds" {
     try std.testing.expectEqual(@as(?[]const u8, null), TurnTraces.specKind(.input_delivered));
     try std.testing.expectEqual(@as(?[]const u8, null), TurnTraces.specKind(.input_withdrawn));
     try std.testing.expectEqualStrings("item", TurnTraces.specKind(.item).?);
+}
+
+test "TurnTraces.adoptAfterKill frees owned memory and closes its trace on allocation failure" {
+    const testing_allocator = @import("testing_allocator.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+
+    const Case = struct {
+        fn run(alloc: std.mem.Allocator, run_io: Io, root: Io.Dir, dir: []const u8) !void {
+            try root.writeFile(run_io, .{
+                .sub_path = "TurnLifecycle--adopt-s1.ndjson",
+                .data = "{\"event\":\"Create\",\"log\":[\"created\"],\"status\":\"open\",\"fresh\":false}\n",
+            });
+            var tracer: TurnTraces = .{
+                .gpa = alloc,
+                .io = run_io,
+                .root = root,
+                .dir = dir,
+                .case = "adopt",
+            };
+            defer tracer.deinit();
+            try tracer.adoptAfterKill("s1");
+            try tracer.finish();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{ io, tmp.dir, dir_path });
 }

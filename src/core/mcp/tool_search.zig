@@ -918,8 +918,6 @@ fn expectConsistentSearchPage(
         var line_buffer: [64]u8 = undefined;
         const line = try std.mem.print(&line_buffer, "MCP description for \"{s}\"", .{name});
         const in_notice = if (result.notice) |notice| std.mem.find(u8, notice, line) != null else false;
-        const encoded = try encodeScalarAlloc(alloc, tool.description);
-        defer alloc.free(encoded);
         if (object.get("schema_loaded")) |flag| {
             try std.testing.expect(flag.bool);
             try std.testing.expect(object.get("context_limit") == null);
@@ -936,6 +934,8 @@ fn expectConsistentSearchPage(
             schema_bytes += selected.schema_json.len;
             loaded += 1;
         } else {
+            const encoded = try encodeScalarAlloc(alloc, tool.description);
+            defer alloc.free(encoded);
             const truncated = encoded.len > limits.mcp_description_bytes.effectiveBytes();
             try std.testing.expectEqual(truncated, object.get("context_limit") != null);
             try std.testing.expectEqual(truncated, in_notice);

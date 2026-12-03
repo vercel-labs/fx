@@ -60,6 +60,10 @@ var test_follow_wait_ms: if (builtin.is_test) std.atomic.Value(u32) else void = 
 /// While set, a waiting request that wakes holds before it checks again, so a
 /// test can make a follower return first, as a zero-wait `interact` can.
 var test_hold_recheck: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {};
+/// While set, a request whose call the core started holds before it runs the
+/// call, so a test can let the request go first, as a client that leaves just
+/// as room frees can.
+var test_park_started_calls: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {};
 /// A test's queue wait and reply stall limits in milliseconds, or 0 for none.
 var test_room_wait_ms: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
 var test_reply_stall_ms: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
@@ -165,6 +169,10 @@ const Bridge = struct {
     phase: Phase = .idle,
     dir_path: ?[]u8 = null,
     socket_path: ?[]u8 = null,
+    /// The live file beside the socket and its open handle, which holds the
+    /// file's exclusive lock while the bridge runs (`wire.live_file`).
+    live_path: ?[]u8 = null,
+    live_file: ?std.Io.File = null,
     listener: ?std.Io.net.Server = null,
     /// The accept loop, awaited when the bridge stops.
     accept_task: ?std.Io.Future(void) = null,
@@ -407,6 +415,14 @@ fn startLocked(io: std.Io) !void {
     errdefer gpa.free(socket_path);
     try std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
     errdefer std.Io.Dir.cwd().deleteDir(io, dir_path) catch {};
+    var live_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const live_path = try gpa.dupe(u8, wire.livePath(&live_buffer, socket_path) orelse return error.NameTooLong);
+    errdefer gpa.free(live_path);
+    // Locked before the socket exists, so a client never meets a socket without it (`wire.live_file`).
+    const live_file = try std.Io.Dir.cwd().createFile(io, live_path, .{ .exclusive = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = .fromMode(0o600) });
+    errdefer live_file.close(io);
+    // Ignored: the start already fails with its own error.
+    errdefer std.Io.Dir.cwd().deleteFile(io, live_path) catch {};
     const address = try std.Io.net.UnixAddress.init(socket_path);
     // Ignored: listen may fail before the file exists, and the start already fails with its own error.
     errdefer std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
@@ -430,6 +446,8 @@ fn startLocked(io: std.Io) !void {
     };
     bridge.dir_path = dir_path;
     bridge.socket_path = socket_path;
+    bridge.live_path = live_path;
+    bridge.live_file = live_file;
     var main_token: mcp_call.Token = undefined;
     io.random(&main_token);
     // The bridge's own registration: no command ever receives this token.
@@ -467,6 +485,14 @@ fn closeListenerLocked(io: std.Io) void {
         std.Io.Dir.cwd().deleteFile(io, path) catch |err| debug_trace.logf("mcp-call", "bridge socket not removed err={s}", .{@errorName(err)});
         gpa.free(path);
     }
+    // After the socket, so a refused client that checks the lock meets no socket next.
+    if (bridge.live_file) |file| file.close(io);
+    bridge.live_file = null;
+    if (bridge.live_path) |path| {
+        std.Io.Dir.cwd().deleteFile(io, path) catch |err| debug_trace.logf("mcp-call", "bridge live file not removed err={s}", .{@errorName(err)});
+        gpa.free(path);
+    }
+    bridge.live_path = null;
     if (bridge.dir_path) |path| {
         std.Io.Dir.cwd().deleteDir(io, path) catch |err| debug_trace.logf("mcp-call", "bridge directory not removed err={s}", .{@errorName(err)});
         gpa.free(path);
@@ -1058,6 +1084,14 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     while (live.reply == null) {
         if (live.call) {
             live.call = false;
+            if (builtin.is_test) while (test_park_started_calls.load(.acquire)) bridge.changed.waitUncancelable(io, &bridge.mutex);
+            // Another task's step started this call, and a later step let it go
+            // before this task woke: nothing has run, so nothing is sent.
+            if (mcp_call.stageOf(&bridge_state, work.id) != .calling) {
+                debug_trace.logf("mcp-call", "request={d} call not started: its client, command, follower, or session ended first; nothing ran", .{@backingInt(work.id)});
+                _ = step(.{ .call_finished = .{ .id = work.id, .outcome = .failed } });
+                break;
+            }
             bridge.mutex.unlock(io);
             kept = runKeepingOutcome(capability, request_id, request.operation, authorization.allow, &live.cancel);
             bridge.mutex.lockUncancelable(io);
@@ -2312,6 +2346,75 @@ test "a queued request whose client leaves gives up its place and never runs" {
     for (&calls) |*pending| try waitFor(&pending.done);
     try waitForConnections(io, 0);
     try std.testing.expectEqual(@as(u32, mcp_call.default_capacity), tool.calls.load(.acquire));
+}
+
+fn parkStartedCalls(park: bool) void {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    test_park_started_calls.store(park, .release);
+    bridge.changed.broadcast(io);
+}
+
+test "a queued call let go after the core starts it, but before its task runs it, sends nothing" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tool: FakeTool = .{};
+    tool.hold.store(true, .release);
+    const registration = try register(tool.capability());
+    defer endCommandAndUnfollow(registration);
+    var calls: [mcp_call.default_capacity]PendingCall = undefined;
+    var threads: [calls.len]std.Thread = undefined;
+    try startCalls(&calls, &threads, registration);
+    defer finishCalls(&calls, &threads);
+    defer releaseHold(&tool);
+    try waitForAtLeast(&tool.calls, mcp_call.default_capacity);
+
+    const variables = registration.environment();
+    const address = try std.Io.net.UnixAddress.init(variables[0].value);
+    const stream = try address.connect(io);
+    var open = true;
+    defer if (open) stream.close(io);
+    var buffer: [512]u8 = undefined;
+    var writer = stream.writer(io, &buffer);
+    try wire.writeRequest(&writer.interface, wire.parseToken(variables[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+    try writer.interface.flush();
+    try waitForEntriesIn(.queued, 1);
+
+    // Room frees: the core starts the seventeenth call, and its task holds before it runs it.
+    parkStartedCalls(true);
+    defer parkStartedCalls(false);
+    releaseHold(&tool);
+    for (&calls) |*pending| try waitFor(&pending.done);
+    try waitForEntriesIn(.calling, 1);
+    // Its client leaves first, so the core lets the call go.
+    stream.close(io);
+    open = false;
+    try waitForEntriesIn(.abandoned_call, 1);
+
+    parkStartedCalls(false);
+    try waitForConnections(io, 0);
+    try std.testing.expectEqual(@as(u32, mcp_call.default_capacity), tool.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), mcp_call.abstract(&bridge_state).entries().len);
+}
+
+test "the bridge holds the lock on its live file while it runs, and removes the file when it stops" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tool: FakeTool = .{};
+    const registration = try register(tool.capability());
+    var ended = false;
+    defer if (!ended) endCommandAndUnfollow(registration);
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const live_path = wire.livePath(&path_buffer, registration.environment()[0].value).?;
+    const live = try std.Io.Dir.cwd().openFile(io, live_path, .{});
+    defer live.close(io);
+    // A client's shared lock fails while fx runs.
+    try std.testing.expect(!(try live.tryLock(io, .shared)));
+
+    endCommandAndUnfollow(registration);
+    ended = true;
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, live_path, .{}));
 }
 
 fn stepsNow() u64 {

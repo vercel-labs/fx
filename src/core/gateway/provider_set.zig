@@ -30,9 +30,6 @@ pub const Bundle = struct {
         /// Only then is a subagent model override checked against the catalog
         /// before the child starts; otherwise the override passes through.
         authoritative_model_catalog: bool = false,
-        /// Whether the provider's catalog declares each model's effort levels
-        /// so unsupported `--effort` should emit a session notice when known.
-        declares_effort_levels: bool = false,
     };
 
     capabilities: Capabilities = .{},

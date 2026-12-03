@@ -13,7 +13,7 @@ import {
   watch,
   writeFileSync,
 } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
@@ -87,7 +87,8 @@ afterEach(async () => {
 });
 
 function createRoot() {
-  const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-presentation-"));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-e2e-ask-presentation-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
@@ -302,6 +303,36 @@ describe("fx ask presentation", () => {
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toEqual([
       "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+    ]);
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  test("an ignored proxy variable warns on stderr as a warning and the ask still answers", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: {
+          ...envWithBaseUrl(root.home, gateway, undefined),
+          HTTPS_PROXY: "socks5://127.0.0.1:1080",
+          https_proxy: undefined,
+          HTTP_PROXY: undefined,
+          http_proxy: undefined,
+          ALL_PROXY: undefined,
+          all_proxy: undefined,
+        },
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("names a socks5 proxy"));
+    expect(warnings).toEqual([
+      "fx ask: warning: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.",
     ]);
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
@@ -1124,7 +1155,8 @@ describe("fx ask presentation", () => {
       const prompt = "Stream the formatted reply.";
       const calibration = "Calibration **bold** line.\n\n";
       const openRun = "Streaming **bold";
-      const closedRun = " words** and";
+      // The last two words wait: a later word could still move them to another row.
+      const closedRun = " words** and then more";
       const streamedRest = " `code` here.\n\n| a | b |";
       const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
       const fullReply = `${calibration}${openRun}${closedRun}${streamedRest}${ending}`;
@@ -1350,6 +1382,54 @@ describe("fx ask presentation", () => {
     },
     TIMEOUT,
   );
+
+  for (const scenario of [
+    {
+      name: "a theme fx ask cannot load is named in a notice, and the reply shows in fx's own colors",
+      theme: "nope",
+      notice: "theme: FX_THEME names nope, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists",
+    },
+    { name: "theme off draws fx ask in the terminal's own colors", theme: "off", notice: "" },
+  ]) {
+    test.skipIf(!tmuxAvailable())(
+      scenario.name,
+      async () => {
+        const root = createRoot();
+        const gateway = startFakeGateway([fakeGatewayFinalText(MARKDOWN)]);
+        gateways.push(gateway);
+        const stderrPath = join(root.root, "stderr.log");
+        writeFileSync(stderrPath, "");
+
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--no-save", "Render the theme fixture."]),
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root.home, gateway), FX_THEME: scenario.theme, NO_COLOR: undefined },
+          width: 120,
+          height: 40,
+          remainOnExit: true,
+          stderrPath,
+        });
+        sessions.push(session);
+
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+        const escaped = await session.captureFullScrollbackEscapes();
+        expect(escaped).toContain("answer");
+        // Wrapping can break a line with no space to keep.
+        const flat = escaped.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+/g, "");
+        if (scenario.theme === "off") {
+          expect(escaped).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+          expect(flat).not.toContain("theme:");
+        } else {
+          // fx's own keyword color, dark or light by the terminal.
+          expect(escaped).toMatch(/\x1b\[38;5;(252|238)mconst\x1b\[39m/);
+          expect(flat.split(scenario.notice.replace(/\s+/g, "")).length - 1).toBe(1);
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      },
+      TIMEOUT,
+    );
+  }
 
   test.skipIf(!tmuxAvailable())(
     "TTY tables wider than the pane wrap cells inside the grid",
@@ -1922,9 +2002,10 @@ describe("fx ask presentation", () => {
       expect(scrollback).toContain("Header verified.");
       expect(scrollback).not.toContain("Run /help for commands");
       expect(scrollback).not.toContain("Secret prompt text that must not echo.");
-      // Version carries bright/white hint style and model metadata carries dim style.
+      // The mark is bold in the terminal's own color, as on the welcome line;
+      // the version carries the bright hint style and model metadata the dim style.
       expect(escaped).toMatch(
-        /\x1b\[1m\x1b\[38;5;255m𝒇x\x1b\[0m \x1b\[38;5;255mv[^\x1b]+\x1b\[38;5;245m · anthropic\/claude-sonnet-5\.5 · high · fast · fx ask --help/,
+        /\x1b\[1m𝒇x\x1b\[0m \x1b\[38;5;255mv[^\x1b]+\x1b\[38;5;245m · anthropic\/claude-sonnet-5\.5 · high · fast · fx ask --help/,
       );
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },

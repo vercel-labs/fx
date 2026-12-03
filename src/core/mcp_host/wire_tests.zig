@@ -1096,21 +1096,116 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
     }
 }
 
-test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses" {
-    try testing.fuzz({}, fuzzOauthAnswers, .{
+/// A saved credential of any shape: `restore` takes it or returns false, and
+/// a false keeps the credential in use.
+fn fuzzAuthRestore(_: void, smith: *testing.Smith) !void {
+    var client: mcp.http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: mcp.auth.client.Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    try testing.expect(try a.restore("{\"access\":\"at1\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}"));
+    var buffer: [1024]u8 = undefined;
+    const len = smith.sliceWeightedBytes(&buffer, &.{
+        .rangeAtMost(u8, 0x20, 0x7e, 8),
+        .rangeAtMost(u8, 0x00, 0xff, 1),
+        .value(u8, '{', 3),
+        .value(u8, '}', 3),
+        .value(u8, '"', 5),
+        .value(u8, '\\', 2),
+        .value(u8, ':', 3),
+        .value(u8, ',', 3),
+    });
+    const taken = a.restore(buffer[0..len]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.TestUnexpectedResult,
+    };
+    if (taken) {
+        try testing.expect(mcp.auth.oauth.validToken(a.access.?));
+        try testing.expect(a.cred != null);
+        // Whatever expiry and skew it saved, the next request asks for a
+        // refresh or goes out: the check never aborts.
+        a.actions.clearRetainingCapacity();
+        a.beforeSend(1) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expect(a.actions.items.len > 0);
+    } else {
+        try testing.expectEqualStrings("at1", a.access.?);
+        try testing.expectEqualStrings("http://127.0.0.1:9/token", a.cred.?.token_endpoint);
+    }
+}
+
+test "a saved credential of any shape is taken whole or not at all" {
+    try testing.fuzz({}, fuzzAuthRestore, .{
+        // Its first read is a slice, so each seed is saved with its length.
         .corpus = &(@import("fuzz_seed").slices(.{
-            "{\"error\":\"invalid_grant\"}",
-            "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"none\"}",
+            "",
+            "{}",
             "not json",
-        }) ++ @import("fuzz_corpus").mcp_oauth_answers.*),
+            "{\"access\":\"at2\"}",
+            "{\"access\":\"at\\r\\n2\",\"method\":\"none\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\"}",
+            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":\"soon\",\"skew_ms\":-1,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"r\",\"client_id\":\"c\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\",7],\"step_up\":{}}",
+            "{\"access\":\"at2\",\"token_endpoint\":\"https://0.0.0.0:1/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"dpop\"}",
+            // The expiry and skew at the edges of i64, which the next request adds to the clock.
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":9223372036854775807,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":-9223372036854775808,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":4102444800000,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+        }) ++ @import("fuzz_corpus").mcp_auth_restore.*),
     });
 }
 
-test "every saved input of the OAuth answers target holds the length of the body it names, and the status that follows" {
+test "every saved input of the mcp_auth_restore fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_auth_restore);
+}
+
+/// The statuses `fuzzOauthAnswers` gives a token endpoint's answer, by the index it reads.
+const oauth_answer_statuses = [_]u16{ 200, 302, 400, 401, 429, 500, 503 };
+
+/// The longest body `fuzzOauthAnswers` reads. A saved body longer than this reads as empty.
+const oauth_answer_body_cap = 1024;
+
+/// An input as `fuzzOauthAnswers` reads it: the body as a slice (`fuzz_seed.slices`), then the index of its status
+/// in `oauth_answer_statuses` as 8 little-endian bytes.
+fn oauthAnswerSeed(comptime body: []const u8, comptime status: u16) []const u8 {
+    return comptime encoded: {
+        if (body.len > oauth_answer_body_cap) @compileError("a seed body is longer than oauth_answer_body_cap");
+        const at = for (oauth_answer_statuses, 0..) |known, i| {
+            if (known == status) break i;
+        } else @compileError("not a fuzzed status");
+        var index_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &index_bytes, at, .little);
+        const input = @import("fuzz_seed").slices(.{body})[0][0 .. 4 + body.len].* ++ index_bytes;
+        break :encoded &input;
+    };
+}
+
+/// A refusal at each status that can refuse a refresh and at two that can't, and other answers at other statuses.
+const oauth_answer_seeds = [_][]const u8{
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 200),
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 400),
+    oauthAnswerSeed("{\"error\":\"invalid_client\",\"error_description\":\"try again\"}", 401),
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 429),
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 503),
+    oauthAnswerSeed("{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"none\"}", 200),
+    oauthAnswerSeed("not json", 302),
+    oauthAnswerSeed("not json", 500),
+};
+
+test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses" {
+    try testing.fuzz({}, fuzzOauthAnswers, .{
+        .corpus = &(oauth_answer_seeds ++ @import("fuzz_corpus").mcp_oauth_answers.*),
+    });
+}
+
+test "every saved input of the OAuth answers target holds the length of a body that fits its buffer, and the status that follows" {
     // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), and its
     // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
-    for (@import("fuzz_corpus").mcp_oauth_answers) |input| {
-        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < 7) catch |err| {
+    for (oauth_answer_seeds ++ @import("fuzz_corpus").mcp_oauth_answers.*) |input| {
+        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and input.len - 12 <= oauth_answer_body_cap and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < oauth_answer_statuses.len) catch |err| {
             std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
             return err;
         };
@@ -1125,10 +1220,9 @@ test "every saved input of the OAuth answers target holds the length of the body
 /// server sent it, because every surface that shows it escapes it.
 fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     const oauth = mcp.auth.oauth;
-    var buffer: [1024]u8 = undefined;
+    var buffer: [oauth_answer_body_cap]u8 = undefined;
     const body = buffer[0..smith.slice(&buffer)];
-    const statuses = [_]u16{ 200, 302, 400, 401, 429, 500, 503 };
-    const status = statuses[smith.valueRangeLessThan(u8, 0, statuses.len)];
+    const status = oauth_answer_statuses[smith.valueRangeLessThan(u8, 0, oauth_answer_statuses.len)];
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

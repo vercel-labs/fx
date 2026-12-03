@@ -14,6 +14,7 @@ const token_pass_check = @import("../gateway/token_pass_check.zig");
 const token_pass_memory = @import("../gateway/token_pass_memory.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const output_contracts = @import("../output/output_contracts.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const session_commands = @import("../session/session_commands.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
@@ -116,7 +117,7 @@ pub fn Runtime(comptime App: type) type {
             catalog_has_marks: bool,
         ) !void {
             if (comptime !@hasField(App, "model_cache") or !@hasDecl(@FieldType(App, "model_cache"), "observeTokenPassAnswer")) return;
-            if (provider_runtime.provider(app) != .gateway) return;
+            if (provider_runtime.providerOf(app, &app.main_agent) != .gateway) return;
 
             if (credits_answer) |fresh| {
                 if (comptime @hasField(App, "token_pass_check")) {
@@ -208,9 +209,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "token_pass_check")) return .current;
             const state = &app.token_pass_check;
             if (state.start_settled) return .current;
-            if (agent != &app.main_agent or agent.session.agent.history.items.len != 0 or
-                state.start_model_source != .compiled_default)
-            {
+            // Another instance's prompt never settles the first instance's start model.
+            if (agent != &app.main_agent) return .current;
+            if (agent.session.agent.history.items.len != 0 or state.start_model_source != .compiled_default) {
                 state.start_settled = true;
                 return .current;
             }
@@ -368,10 +369,35 @@ const TokenPassTrace = struct {
     }
 };
 
+const FakeCredential = struct {
+    source: credentials.Source,
+    api_key: []const u8,
+    account: ?[]const u8 = null,
+    gateway_team: ?[]const u8 = null,
+};
+
+const FakeAuth = struct {
+    credential: ?FakeCredential = null,
+    needs_refresh: bool = false,
+
+    pub fn queuedPromptCredential(self: *const FakeAuth) ?FakeCredential {
+        return self.credential;
+    }
+
+    pub fn credentialNeedsRefresh(self: *const FakeAuth) bool {
+        return self.needs_refresh;
+    }
+
+    pub fn accountId(_: *const FakeAuth) ?[]const u8 {
+        return null;
+    }
+};
+
 const ClosedFirstStartFakeApp = struct {
     alloc: std.mem.Allocator = std.testing.allocator,
     workspace_root: []const u8 = "/Users/example/project",
     fast_mode: bool = false,
+    auth: FakeAuth = .{},
     shell: struct {
         render_requests: struct {
             pub fn request(_: *@This(), _: anytype) void {}
@@ -400,11 +426,21 @@ const ClosedFirstStartFakeApp = struct {
         pub fn observeTokenPassAnswer(self: *@This(), _: token_pass.Answer, _: []const u8) void {
             self.observed += 1;
         }
+
+        pub fn adoptSavedTokenPass(_: *@This(), _: ?token_pass.Answer) void {}
     } = .{},
     notices: usize = 0,
 
     pub fn writeDomainNotice(self: *@This(), _: anytype, _: bool) !void {
         self.notices += 1;
+    }
+
+    pub fn creditsProvider(_: *@This()) gateway_provider.CreditsProvider {
+        return .{ .fetch_fn = unusedCreditsFetch };
+    }
+
+    fn unusedCreditsFetch(_: ?*anyopaque, _: std.mem.Allocator, _: gateway_provider.CreditsLookupInput) output_contracts.CreditsSnapshot {
+        @panic("the credits check must not start in this test");
     }
 };
 
@@ -524,6 +560,87 @@ test "token pass check: a catalog with Token Pass marks answers for a gateway fi
     // The first instance runs on AI Gateway, so the marks answer for its team, whatever the instance on show runs on.
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.observed);
     try std.testing.expect(app.token_pass_check.heard);
+}
+
+test "token pass check: a prompt on another instance leaves the first instance's start model open" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{ .token_pass_check = .{ .started_ms = io_mod.awakeMilliTimestamp() } };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, app.instances.seed.configured_model);
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    shown.session_persistence.session_preferences = .{
+        .provider = .gateway,
+        .model = try alloc.dupe(u8, "shown/model"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+    app.screen_owner = &shown;
+
+    try std.testing.expectEqual(Readiness.current, Runtime(ClosedFirstStartFakeApp).collectPendingPrompt(&app, &shown));
+    try std.testing.expect(!app.token_pass_check.start_settled);
+
+    // The check answers has_pass after that prompt: the first instance still takes its start model.
+    try Runtime(ClosedFirstStartFakeApp).applyStartModel(&app);
+    try std.testing.expectEqualStrings(token_pass.default_model, app.selected_model.items);
+    var events = app.main_agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+}
+
+test "token pass check: a credits answer from team preparation reaches the first instance while a Codex instance is on show" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{};
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, app.instances.seed.configured_model);
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    shown.session_persistence.session_preferences = .{
+        .provider = .codex,
+        .model = try alloc.dupe(u8, "gpt-5.4-mini"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+    app.screen_owner = &shown;
+
+    try Runtime(ClosedFirstStartFakeApp).adoptPrepared(&app, .has_pass, false);
+
+    try std.testing.expectEqual(@as(usize, 1), app.model_cache.observed);
+    try std.testing.expectEqualStrings(token_pass.default_model, app.selected_model.items);
+    var events = app.main_agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+}
+
+test "token pass check: start checks the first instance's credential while a Codex instance is on show" {
+    const alloc = std.testing.allocator;
+    // A login due for renewal stops the check before its lookup starts, so
+    // the trace shows that the start gate passed without a network call.
+    var app: ClosedFirstStartFakeApp = .{ .auth = .{
+        .credential = .{ .source = .fx_login, .api_key = "key" },
+        .needs_refresh = true,
+    } };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    shown.session_persistence.session_preferences = .{
+        .provider = .codex,
+        .model = try alloc.dupe(u8, "gpt-5.4-mini"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+    app.screen_owner = &shown;
+
+    var capture = try TokenPassTrace.start(alloc);
+    defer capture.deinit(alloc);
+    Runtime(ClosedFirstStartFakeApp).start(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expect(std.mem.find(u8, trace, "check deferred reason=credential_refresh_required") != null);
 }
 
 test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {

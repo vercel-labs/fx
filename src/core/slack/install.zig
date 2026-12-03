@@ -74,7 +74,9 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
     // Checked before the config request, so a hung-up terminal ends the install with no request.
     if (action == .install) try failIfTerminalsHungUp();
     const config_url = try alloc.print("{s}/api/slack/install/config", .{origin});
-    const config = (try json_decode.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
+    // fx.sh answers with JSON strings, which `validate_config` then checks,
+    // so a field as an array of numbers is refused.
+    const config = (try json_decode.text_only.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
     try validate_config(config);
     const token_url = if (test_origin(origin)) try alloc.print("{s}/api/oauth.v2.access", .{origin}) else "https://slack.com/api/oauth.v2.access";
     const identity_url = if (test_origin(origin)) try alloc.print("{s}/api/auth.test", .{origin}) else "https://slack.com/api/auth.test";
@@ -291,7 +293,9 @@ fn load(alloc: Allocator, dir: *io.VerifiedDir) !?Installation {
     const stat = try file.stat(io.getIo());
     if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o777 != 0o600) return error.UnsafeSlackCredentialFile;
     const bytes = try io.readFileToEnd(alloc, &file, 65536);
-    const record = (try json_decode.parseFromSlice(Installation, alloc, bytes, .{ .allocate = .alloc_always })).value;
+    // Every text fx saves here is visible ASCII (`string`, `validate_config`),
+    // written as a JSON string, so one saved as an array of numbers is not fx's.
+    const record = (try json_decode.text_only.parseFromSlice(Installation, alloc, bytes, .{ .allocate = .alloc_always })).value;
     if (record.version != 1 or !valid_id(record.app_id, "A") or !valid_id(record.team_id, "T") or !valid_id(record.bot_user_id, "UW") or !valid_id(record.bot_id, "B") or !valid_id(record.installed_by, "UW") or !std.mem.eql(u8, record.scope, bot_scope) or record.access_token.len == 0 or
         (record.refresh_token != null) != (record.expires_at_ms != null) or (record.refresh_token != null) != (record.refresh_expires_at_ms != null)) return error.InvalidSlackCredentialFile;
     return record;

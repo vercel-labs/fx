@@ -55,9 +55,10 @@ pub const State = struct {
     /// The first level shown when they do not all fit.
     window_start: usize = 0,
 
-    /// Opens the menu on `model`'s levels with `current` highlighted. A level
-    /// the model does not offer highlights `default`. Leaves the state as it
-    /// was when the copy of `model` fails.
+    /// Opens the menu on `model`'s levels with the level the model runs at for
+    /// `current` highlighted (`model_capabilities.effectiveEffort`), or
+    /// `default` when none fits. Leaves the state as it was when the copy of
+    /// `model` fails.
     pub fn open(
         self: *State,
         alloc: Allocator,

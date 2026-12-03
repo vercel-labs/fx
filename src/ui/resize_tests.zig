@@ -2547,7 +2547,9 @@ test "a provisional tail draws an open bold run only once it closes, formatted b
     const open_row = try findRowContaining(&h, "Streaming");
     try expectRowTrimmedEquals(&h, open_row, "  Streaming");
 
-    try processor.push(h.alloc, "** run", &committed);
+    // The last word can still grow, and a later word could still move the
+    // two before it, so those three wait.
+    try processor.push(h.alloc, "** run and more", &committed);
     try std.testing.expectEqual(@as(usize, 0), committed.items.len);
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
@@ -2575,7 +2577,7 @@ test "a cancelled tail freezes into the same bold row it showed" {
     defer processor.deinit(h.alloc);
     var committed: std.ArrayList(u8) = .empty;
     defer committed.deinit(h.alloc);
-    try processor.push(h.alloc, "Streaming **bold** run", &committed);
+    try processor.push(h.alloc, "Streaming **bold** run and more", &committed);
 
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
@@ -2595,7 +2597,10 @@ test "a cancelled tail freezes into the same bold row it showed" {
     var frozen: std.ArrayList(u8) = .empty;
     defer frozen.deinit(h.alloc);
     try h.vt.rowText(frozen_row, &frozen);
-    try std.testing.expectEqualStrings(shown.items, frozen.items);
+    // The frozen line has ended, so the words the open line held show after
+    // the ones it showed, which stay where they were.
+    try std.testing.expect(std.mem.startsWith(u8, frozen.items, std.mem.trimEnd(u8, shown.items, " ")));
+    try std.testing.expect(std.mem.find(u8, frozen.items, "run and") != null);
     const bold_index = std.mem.find(u8, frozen.items, "bold") orelse return error.TestMissingBoldWord;
     const bold_cell = h.vt.cellAt(frozen_row, @intCast(bold_index + 1)) orelse return error.TestMissingCell;
     try std.testing.expect(bold_cell.codepoint == 'b' and bold_cell.style.flags.bold);
@@ -2610,9 +2615,9 @@ test "an open line with control bytes draws the row its committed line draws" {
     defer open_processor.deinit(open.alloc);
     var open_committed: std.ArrayList(u8) = .empty;
     defer open_committed.deinit(open.alloc);
-    // The space after the last word shows that word ends, so the open line
-    // draws all of it.
-    try open_processor.push(open.alloc, line ++ " ", &open_committed);
+    // The space after the last word shows that word ends, and the wrap holds
+    // only the two words after the line, so the open line draws all of it.
+    try open_processor.push(open.alloc, line ++ " and more ", &open_committed);
     try applyProvisionalTail(&open, &open_processor);
     try open.renderTranscriptFrame();
     try open.flush();
@@ -2697,8 +2702,9 @@ test "a long open tail never enters native history and its line commits once" {
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
     try h.flush();
-    // The tail draws every word but the last, which can still grow.
-    _ = try findRowContaining(&h, "victor whiskey xray yankee zulu");
+    // The tail draws every word but the last, which can still grow, and the
+    // two before it, which a later word could still move.
+    _ = try findRowContaining(&h, "victor whiskey xray");
     try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "TAIL_END"));
     try std.testing.expectEqual(early_rows, h.shell.transcriptCommitDiagnostic().history_visual_offset);
 
@@ -2750,8 +2756,9 @@ test "a provisional tail continues the committed text of its turn without a seco
     try processor.push(h.alloc, "Committed line\nsecond line\n", &committed);
     _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, committed.items);
     committed.clearRetainingCapacity();
-    // The last word can still grow, so the tail draws the two before it.
-    try processor.push(h.alloc, "third words more", &committed);
+    // The last word can still grow, and a later word could still move the two
+    // before it, so the tail draws the first two words.
+    try processor.push(h.alloc, "third words more and then", &committed);
 
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
@@ -2818,8 +2825,9 @@ test "a provisional tail after a user prompt keeps the footer gap of its committ
     defer processor.deinit(h.alloc);
     var committed: std.ArrayList(u8) = .empty;
     defer committed.deinit(h.alloc);
-    // The space ends the last word, so the tail draws both words.
-    try processor.push(h.alloc, "Tail answer ", &committed);
+    // The space ends the last word, and the wrap holds the last two, so the
+    // tail draws the first two words.
+    try processor.push(h.alloc, "Tail answer here now ", &committed);
     try applyProvisionalTail(&h, &processor);
 
     h.frame_redraw = true;
@@ -7885,7 +7893,7 @@ test "picker growth advances history while shrink and dismissal do not" {
     try expectGridRowCount(&h, "70.", 1);
 }
 
-test "slash main page renders header categories selection range and contextual controls" {
+test "slash main page renders title categories selection and a more row" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 24, 4);
     defer h.deinit();
@@ -7902,8 +7910,10 @@ test "slash main page renders header categories selection range and contextual c
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridContains(&h, "Commands 44 · type to filter");
-    try expectGridContains(&h, "1–6");
+    try expectGridNotContains(&h, "Commands ");
+    try expectGridContains(&h, "commands");
+    try expectGridNotContains(&h, "type to filter");
+    try expectGridContains(&h, "↓ 40 more");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
     try expectGridContains(&h, "↑↓ navigate     enter use     esc close");
@@ -7912,7 +7922,7 @@ test "slash main page renders header categories selection range and contextual c
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
-    try expectGridContains(&h, "2–7");
+    try expectGridContains(&h, "↓ 38 more");
 
     input.inputResetState().clearCurrent(alloc);
     try input.edit_state.input.appendSlice(alloc, "/permissions ");
@@ -7923,11 +7933,11 @@ test "slash main page renders header categories selection range and contextual c
 
     try expectGridContains(&h, "ask");
     try expectGridContains(&h, "test-model");
-    try expectGridNotContains(&h, "Commands 44");
+    try expectGridNotContains(&h, "↓ 3");
     try expectGridNotContains(&h, "↑↓ navigate");
 }
 
-test "slash main page drops categories and ellipsizes descriptions when narrow" {
+test "slash main page keeps categories and ellipsizes descriptions when narrow" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 42, 18, 4);
     defer h.deinit();
@@ -7944,10 +7954,10 @@ test "slash main page drops categories and ellipsizes descriptions when narrow" 
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridContains(&h, "Commands 2");
+    try expectGridContains(&h, "commands");
     try expectGridContains(&h, "/model");
     try expectGridContains(&h, "…");
-    try expectGridNotContains(&h, "Model");
+    try expectGridContains(&h, "Model");
 }
 
 test "footer renders slash completions while stream is active" {
