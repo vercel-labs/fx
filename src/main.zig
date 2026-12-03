@@ -8206,7 +8206,7 @@ test "open file approval alternate screen keeps later pending text paused out of
     try std.testing.expectEqual(@as(usize, 0), app.shell.notebook.entries.items.len);
 }
 
-test "a transcript keeps its resume handoff through a visit and drops it when another agent's takes the screen" {
+test "a transcript's owed resumed rows stay with it through a visit and while another agent's is on screen" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -8216,30 +8216,29 @@ test "a transcript keeps its resume handoff through a visit and drops it when an
     defer app.input_runtime.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
-    // Main's resume handed its flow to the commit anchor, and the next frame
-    // has not repainted it yet.
-    app.shell.resume_handoff_repaint_pending = true;
+    // Main's resume installed its flow, and no frame has written it yet.
+    app.shell.installed_flow_unwritten = true;
 
     // A hidden agent's work swaps main's transcript out only until it
-    // returns, so main's rows are still on screen.
+    // returns; the fact belongs to main's transcript, not the child's.
     const Body = struct {
         fn run(_: void, a: *App, _: *agents.Agent) anyerror!void {
-            try std.testing.expect(!a.shell.resume_handoff_repaint_pending);
+            try std.testing.expect(!a.shell.installed_flow_unwritten);
         }
     };
     try App.AgentsAppRuntime.visit(&app, child, {}, Body.run);
-    try std.testing.expect(app.shell.resume_handoff_repaint_pending);
+    try std.testing.expect(app.shell.installed_flow_unwritten);
 
-    // Showing the subagent takes main's rows off the screen. Main comes back
-    // before the checks, so a failed check never leaves the subagent on
-    // screen for the cleanup.
+    // Showing the subagent takes main's rows off the screen; they are still
+    // owed when main comes back. Main comes back before the checks, so a
+    // failed check never leaves the subagent on screen for the cleanup.
     try App.AgentsAppRuntime.show(&app, child);
     const shown = app.agent_on_screen;
-    const held_off_screen = app.main_screen.transcript.resume_handoff_repaint_pending;
+    const owed_off_screen = app.main_screen.transcript.installed_flow_unwritten;
     try App.AgentsAppRuntime.show(&app, null);
     try std.testing.expect(shown == child);
-    try std.testing.expect(!held_off_screen);
-    try std.testing.expect(!app.shell.resume_handoff_repaint_pending);
+    try std.testing.expect(owed_off_screen);
+    try std.testing.expect(app.shell.installed_flow_unwritten);
 }
 
 test "the tick visits only the child agents with work waiting" {
@@ -12433,7 +12432,7 @@ test "a subagent's view is rebuilt from its saved conversation without touching 
     };
     try std.testing.expect(saw_task);
     try std.testing.expect(saw_answer);
-    try std.testing.expect(view.pending_resume_source != null);
+    try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
     try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
     try std.testing.expectEqualStrings("SCREEN_DIM", app.shell.command_output_render.styles.dim_style);
 }
@@ -12459,39 +12458,27 @@ fn buildFirstRunChild(alloc: std.mem.Allocator, app: *App, on_screen: bool) !*ap
     return child;
 }
 
-test "a hidden subagent's first run builds its view without a stale resume flow" {
+test "a subagent's first run builds its view and owes its rows until its first paint, hidden or on screen" {
     const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
-    defer app.shell.deinit(alloc);
-    defer app.pacer.deinit(alloc);
-    defer App.AgentsAppRuntime.deinitChildren(&app);
-    const child = try buildFirstRunChild(alloc, &app, false);
-    defer child.agent.session.agent.history.deinit(alloc);
+    for ([_]bool{ false, true }) |on_screen| {
+        var app = App{ .alloc = alloc };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        const child = try buildFirstRunChild(alloc, &app, on_screen);
+        defer child.agent.session.agent.history.deinit(alloc);
 
-    const view = &child.screen.transcript.notebook;
-    var saw_task = false;
-    for (view.entries.items) |entry| switch (entry) {
-        .user_turn => |user| saw_task = saw_task or std.mem.eql(u8, user.turn.text, "EARLIER_TASK"),
-        else => {},
-    };
-    try std.testing.expect(saw_task);
-    try std.testing.expect(view.pending_resume_source == null);
-    try std.testing.expect(child.view_built);
-    try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
-}
-
-test "a subagent on screen keeps its resume flow for its first paint" {
-    const alloc = std.testing.allocator;
-    var app = App{ .alloc = alloc };
-    defer app.shell.deinit(alloc);
-    defer app.pacer.deinit(alloc);
-    defer App.AgentsAppRuntime.deinitChildren(&app);
-    const child = try buildFirstRunChild(alloc, &app, true);
-    defer child.agent.session.agent.history.deinit(alloc);
-
-    const view = &child.screen.transcript.notebook;
-    try std.testing.expect(view.pending_resume_source != null);
-    try std.testing.expect(child.view_built);
+        const view = &child.screen.transcript.notebook;
+        var saw_task = false;
+        for (view.entries.items) |entry| switch (entry) {
+            .user_turn => |user| saw_task = saw_task or std.mem.eql(u8, user.turn.text, "EARLIER_TASK"),
+            else => {},
+        };
+        try std.testing.expect(saw_task);
+        try std.testing.expect(child.screen.transcript.installed_flow_unwritten);
+        try std.testing.expect(child.view_built);
+        try std.testing.expectEqualStrings("main text\n", app.shell.notebook.transcript.items);
+    }
 }
 
 test "a theme change rewrites hidden agents' transcripts and paced text" {

@@ -93,6 +93,7 @@
     {"name": "model_reasoning_binding", "module": "fx", "test": "a model id binds its reasoning the same way in every form on fuzzed bytes", "iterations": 1000000},
     {"name": "terminal_grid", "module": "fx", "test": "terminal grid state survives fragmented feeds, checkpoints, and repaints", "iterations": 50000},
     {"name": "transcript_paint", "module": "fx", "test": "transcript painting keeps the shadow terminal in step with the screen", "iterations": 8000},
+    {"name": "resumed_history_fill", "module": "fx", "test": "a resumed history fill keeps its laws for fuzzed histories and steps", "iterations": 20},
     {"name": "markdown_lists", "module": "fx", "test": "Markdown lists render the same however assistant text is split", "iterations": 900000},
     {"name": "copy_targets", "module": "fx", "test": "copy targets keep safe unique names and bounded text for fuzzed replies", "iterations": 200000},
     {"name": "inline_open_end", "module": "fx", "test": "inline open end matches committed text when no open-end rule applies", "iterations": 500000},
