@@ -5992,6 +5992,28 @@ test "steering before a resumed turn's first step follows the text its earlier r
     }
 }
 
+test "a resumed turn the crash-loop guard stops keeps the text its earlier run wrote" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var gateway = FakeGateway.init(alloc, &.{});
+    defer gateway.deinit();
+    var job = fixture.job();
+    job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
+    job.recovery_resume = .{ .crashes = recovery.crash_loop_after };
+
+    try std.testing.expectError(error.CrashLoop, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+
+    // The step showed the text as it started, so the failed turn keeps it.
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expect(test_support.textContains(&hooks, "EARLIER_RUN_TEXT"));
+    const failed = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+    try std.testing.expect(failed == .interrupted);
+    try std.testing.expectEqual(types.InterruptedTerminalReason.failed, failed.interrupted.terminal_reason);
+    try std.testing.expectEqualStrings("EARLIER_RUN_TEXT", failed.interrupted.assistant orelse "");
+}
+
 test "a steer that hands off as a resumed turn's first step starts keeps the text its earlier run wrote" {
     const alloc = std.testing.allocator;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
