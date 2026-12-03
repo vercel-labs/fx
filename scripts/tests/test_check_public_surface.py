@@ -250,6 +250,34 @@ class CheckPublicSurfaceTests(unittest.TestCase):
                 f"{shell}: {output}",
             )
 
+    def test_no_temporary_folder_is_left_behind(self) -> None:
+        # zig-imports.sh makes a folder and a trap that removes it; the audit's
+        # own trap replaces that one, so it must remove both folders.
+        tools = tempfile.TemporaryDirectory()
+        self.addCleanup(tools.cleanup)
+        if os.pathsep in tools.name:
+            self.skipTest(f"a PATH entry cannot hold {os.pathsep!r}, so the stand-in cannot go on PATH")
+        made = pathlib.Path(tools.name) / "made"
+        made.mkdir()
+        bin_dir = pathlib.Path(tools.name) / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "mktemp"
+        stand_in.write_text(
+            "#!/bin/sh\n"
+            f"path={shlex.quote(str(made))}/t$$.$(ls {shlex.quote(str(made))} | wc -l | tr -d ' ')\n"
+            'if [ "$1" = -d ]; then mkdir "$path"; else : > "$path"; fi\n'
+            "printf '%s\\n' \"$path\"\n"
+        )
+        stand_in.chmod(0o755)
+        self.write("notes.md", f"see {PERSONAL_PATH}\n".encode())
+        code, output = self.check(PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}")
+        self.assertEqual(1, code, output)
+        self.assertEqual([], sorted(made.iterdir()), output)
+        self.write("notes.md", b"fx\n")
+        code, output = self.check(PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}")
+        self.assertEqual(0, code, output)
+        self.assertEqual([], sorted(made.iterdir()), output)
+
     def test_archive_paths_are_the_same_with_the_system_bash(self) -> None:
         # macOS ships Bash 3.2 as /bin/bash, and a developer may run the audit with it.
         self.archive({

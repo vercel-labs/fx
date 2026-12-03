@@ -63,7 +63,8 @@ if grep -Eq '/\._' <<<"$archive_listing"; then
 fi
 
 extract_dir="$(mktemp -d)"
-trap 'rm -rf "$extract_dir"' EXIT
+# This trap replaces the one zig-imports.sh set, so it removes that folder too.
+trap 'rm -rf "$extract_dir" "$zig_imports_dir"' EXIT
 tar -xzf "$capture" -C "$extract_dir"
 
 # As above, one match per line. The filter needs -a too: without it, GNU grep
