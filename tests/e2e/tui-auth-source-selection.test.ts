@@ -12768,6 +12768,71 @@ tmuxTest("a team page larger than 1 MiB still lists its teams", async () => {
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
+tmuxTest("/login opens on a saved team past the first 128 teams and keeps it on Enter", async () => {
+  const teams: FakeTeam[] = Array.from({ length: 150 }, (_, i) => ({ id: `team_${i + 1}`, slug: `team-${i + 1}`, name: `Team ${i + 1}` }));
+  const { authPath } = await startTeamReadiness({}, teams, "team_140", { teamsPageSize: 20 });
+  await openTeamColumnFromLogin("team-140");
+  await session!.sendKeys("Enter");
+  await session!.waitForText("Changed Vercel team to Team 140 (team-140).", TIMEOUT);
+  expect(savedTeamId(authPath)).toBe("team_140");
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}, 60_000);
+
+/** `fx teams` on a saved team that AI Gateway answers 503 for. */
+async function runTeamsOnBusyTeam(provider: "gateway" | "codex") {
+  home = mkdtempSync(join(tmpdir(), "fx-cli-teams-busy-"));
+  gateway = startFakeGateway([], {
+    models: (request) => new URL(request.url).searchParams.get("teamId") === "team_busy"
+      ? new Response("unavailable", { status: 503 })
+      : [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+  });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+    teams: [{ id: "team_busy", slug: "busy-team", name: "Busy Team" }, { id: "team_ok", slug: "ok-team", name: "Ok Team" }],
+  });
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_busy");
+  const settingsPath = join(home, ".fx", "settings.json");
+  writeFileSync(settingsPath, JSON.stringify({ provider, models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }));
+  const authPath = join(home, ".fx", "auth.json");
+  const beforeAuth = readFileSync(authPath, "utf8");
+  const result = await runFx(["teams"], {
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: ENV_TOKEN,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+      FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
+      FX_MODEL: undefined,
+      FX_SOUND: "0",
+    },
+    // Enter takes the default row: the saved team, which AI Gateway may serve.
+    stdin: "\n",
+    timeoutMs: TIMEOUT,
+  });
+  return { result, authPath, beforeAuth, settingsPath };
+}
+
+test("fx teams switches to a team AI Gateway is only busy for, with a warning", async () => {
+  const { result, authPath } = await runTeamsOnBusyTeam("gateway");
+  expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+  expect(result.stdout).toContain("Busy Team (busy-team) (AI Gateway busy)");
+  expect(result.stdout).toContain("Selected Vercel team: Busy Team (busy-team).");
+  expect(result.stderr).toContain("AI Gateway did not answer for busy-team (HTTP 503). fx switched to it and retries on your next prompt.");
+  expect(savedTeamId(authPath)).toBe("team_busy");
+  expect(savedCredentialSource(home!)).toBe("fx_login");
+}, 60_000);
+
+test("fx teams keeps the team and the provider when the switch to AI Gateway gets no answer", async () => {
+  const { result, authPath, beforeAuth, settingsPath } = await runTeamsOnBusyTeam("codex");
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("fx teams: AI Gateway did not answer for busy-team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.");
+  expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
+}, 60_000);
+
 tmuxTest("a 401 on one team marks that team and never says to sign in again", async () => {
   const { authPath } = await startTeamReadiness({ team_saved: [401], team_next: ["ok"] });
   await openTeamColumnFromLogin("next-team");
