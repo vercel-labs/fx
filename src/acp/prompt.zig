@@ -2695,7 +2695,7 @@ fn localFileTargetPath(alloc: Allocator, uri_text: []const u8) Allocator.Error!?
 fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@import("../core/agent/runtime/cache_warmer.zig").Warmer {
     if (comptime @import("builtin").is_test or host_target.is_wasm) return null;
     if (proc.cfg.minimalKernel() or !session.cache_warming) return null;
-    return session.session_rt.cacheWarmer();
+    return session.session_rt.cacheWarmer(.{ .read_fn = auth_runtime.readStoredReplacementToken });
 }
 
 /// Whether the session's main client takes fx's form questions, which the

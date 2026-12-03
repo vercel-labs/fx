@@ -1474,7 +1474,7 @@ pub fn Runtime(comptime App: type) type {
         fn cacheWarmerFor(app: *App, agent: *AppAgent) ?*@import("../../libfx/lib.zig").cache_warmer.Warmer {
             if (comptime @import("builtin").is_test or !@hasField(App, "cache_warming")) return null;
             if (!app.cache_warming) return null;
-            return agent.session.cacheWarmer();
+            return agent.session.cacheWarmer(.{ .read_fn = auth_runtime.readStoredReplacementToken });
         }
 
         pub fn processContextCompaction(

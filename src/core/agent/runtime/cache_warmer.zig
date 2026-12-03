@@ -13,8 +13,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cache_warming = @import("cache_warming.zig");
 const gateway_step = @import("gateway_step.zig");
-const auth_runtime = @import("../../auth/auth_runtime.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
+const credentials = @import("../../auth/credentials.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -138,12 +138,14 @@ pub const Warmer = struct {
     usage: ?types.Usage = null,
     cancel: std.atomic.Value(bool) = .init(false),
     /// The host's reader for a refused ping; null keeps no resend.
-    stored_credential: ?StoredCredentialReader = null,
+    stored_credential: ?StoredCredentialReader,
 
     /// Uses c_allocator: the warmer and its task outlive any caller scope.
-    pub fn create() !*Warmer {
+    /// `stored_credential` is the host's reader for a refused ping, which
+    /// must stay valid until `destroy` returns; null keeps no resend.
+    pub fn create(stored_credential: ?StoredCredentialReader) !*Warmer {
         const warmer = try std.heap.c_allocator.create(Warmer);
-        warmer.* = .{ .timing = timingFromEnvironment() };
+        warmer.* = .{ .timing = timingFromEnvironment(), .stored_credential = stored_credential };
         return warmer;
     }
 
@@ -299,8 +301,9 @@ pub const Warmer = struct {
 
     /// Sends a ping without the mutex, and when the gateway refuses its
     /// credential, sends it once more with the login another fx stored after
-    /// renewing it. The ping only reads the store, as a session title does,
-    /// and never calls the issuer: only the main turn renews the login every
+    /// renewing it, which the host's reader reads (`stored_credential`). The
+    /// ping only reads the store, as a session title does, and never calls
+    /// the issuer: only the main turn renews the login every
     /// fx shares, so a login that expired with no fx to renew it stops
     /// warming. The stored token replaces the snapshot's, so later pings send
     /// it. The planner allows the resend only for the request it still holds
@@ -310,7 +313,7 @@ pub const Warmer = struct {
     fn sendPingWithStoredCredential(self: *Warmer, snapshot: *Snapshot, generation: u64) Answer {
         const first = sendPing(snapshot, &self.cancel);
         if (!first.unauthorized or !self.mayResend(generation, .check)) return first;
-        if (!adoptStoredCredential(snapshot)) return first;
+        if (!adoptStoredCredential(self, snapshot)) return first;
         if (!self.mayResend(generation, .commit)) return first;
         return sendPing(snapshot, &self.cancel);
     }
@@ -389,24 +392,23 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
 }
 
 /// Replaces the snapshot's token with the stored one of the same sign-in:
-/// the same source, account, and team. False when the store holds none, the
-/// refused token, or another team's sign-in.
-fn adoptStoredCredential(snapshot: *Snapshot) bool {
+/// the same source, account, and team, as the host's reader reads it. False
+/// when the sign-in is not one fx processes share, the warmer has no reader,
+/// or the store holds none, the refused token, or another team's sign-in.
+/// Only the ping task calls it, and it adopts the token into the snapshot
+/// alone.
+fn adoptStoredCredential(self: *Warmer, snapshot: *Snapshot) bool {
     const alloc = std.heap.c_allocator;
-    const sign_in = auth_runtime.SharedSignIn.forSource(snapshot.credential_source, snapshot.account_id, snapshot.gateway_team) orelse {
+    const shared = if (snapshot.credential_source) |source| credentials.sourceRefreshable(source) else false;
+    const reader = (if (shared) self.stored_credential else null) orelse {
         debug_trace.logf("cache_warming", "event=credential_not_renewed reason=not_shared", .{});
         return false;
     };
-    var stored = (auth_runtime.storedReplacement(alloc, sign_in, snapshot.api_key) catch |err| {
+    const api_key = (reader.read_fn(reader.context, alloc, snapshot.credential_source, snapshot.account_id, snapshot.gateway_team, snapshot.api_key) catch |err| {
         debug_trace.logf("cache_warming", "event=credential_not_renewed reason={s}", .{@errorName(err)});
         return false;
     }) orelse {
         debug_trace.logf("cache_warming", "event=credential_not_renewed reason=no_stored_replacement", .{});
-        return false;
-    };
-    defer stored.deinit(alloc);
-    const api_key = alloc.dupe(u8, stored.token) catch {
-        debug_trace.logf("cache_warming", "event=credential_not_renewed reason=OutOfMemory", .{});
         return false;
     };
     std.crypto.secureZero(u8, snapshot.api_key);
@@ -676,7 +678,7 @@ const test_body =
 
 /// A warmer with a two-second lifetime whose first ping is due at once.
 fn armedForTest(fake: *FakeProvider) !*Warmer {
-    const warmer = try Warmer.create();
+    const warmer = try Warmer.create(null);
     warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
     warmer.arm(.{
         .provider = fake.provider(),
@@ -755,9 +757,8 @@ test "a refused ping reads the renewed login once through the host's reader and 
     var fake: FakeProvider = .{ .refuse_key = "key" };
     defer fake.deinit();
     var spy: SpyReader = .{};
-    const warmer = try Warmer.create();
+    const warmer = try Warmer.create(spy.reader());
     defer warmer.destroy();
-    warmer.stored_credential = spy.reader();
     warmer.timing = .{ .ttl_ms = 2_000, .cap_ms = 12_000 };
     warmer.arm(.{
         .provider = fake.provider(),
@@ -828,7 +829,7 @@ test "closing cancels a ping on the wire and joins at once" {
 test "closing while waiting for the next ping does not wait for it" {
     var fake: FakeProvider = .{};
     defer fake.deinit();
-    const warmer = try Warmer.create();
+    const warmer = try Warmer.create(null);
     warmer.arm(.{
         .provider = fake.provider(),
         .model = "anthropic/claude-opus-5.5",
@@ -851,7 +852,7 @@ test "closing while waiting for the next ping does not wait for it" {
 test "a request whose body is not a JSON object is not armed" {
     var fake: FakeProvider = .{};
     defer fake.deinit();
-    const warmer = try Warmer.create();
+    const warmer = try Warmer.create(null);
     defer warmer.destroy();
     warmer.arm(.{
         .provider = fake.provider(),

@@ -1563,12 +1563,14 @@ pub const SessionRuntime = struct {
         debug_trace.logf("session", "stale shell handles note returned from dropped prompt turn_id={d}", .{turn_id});
     }
 
-    /// The conversation's cache warmer, created on first use. Null on
-    /// WebAssembly, which has no threads, or when it cannot be created.
-    pub fn cacheWarmer(self: *SessionRuntime) ?*cache_warmer.Warmer {
+    /// The conversation's cache warmer, created on first use with the host's
+    /// `stored_credential` reader, which must stay valid until the warmer
+    /// stops (`closeCacheWarmer`). Null on WebAssembly, which has no
+    /// threads, or when it cannot be created.
+    pub fn cacheWarmer(self: *SessionRuntime, stored_credential: cache_warmer.StoredCredentialReader) ?*cache_warmer.Warmer {
         if (comptime host_target.is_wasm) return null;
         if (self.cache_warmer == null) {
-            self.cache_warmer = cache_warmer.Warmer.create() catch |err| {
+            self.cache_warmer = cache_warmer.Warmer.create(stored_credential) catch |err| {
                 debug_trace.logf("cache_warming", "event=unavailable err={s}", .{@errorName(err)});
                 return null;
             };

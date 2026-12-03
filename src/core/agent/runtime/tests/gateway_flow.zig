@@ -227,7 +227,7 @@ fn runWarmedTurn(
     config: runtime_config.Config,
     job: worker_runtime.QueuedPrompt,
 ) !*cache_warmer.Warmer {
-    const warmer = try cache_warmer.Warmer.create();
+    const warmer = try cache_warmer.Warmer.create(null);
     errdefer warmer.destroy();
     hooks.cache_warmer = warmer;
     var lifecycle = test_support.testLifecycleContext(
@@ -274,7 +274,7 @@ test "the next request disarms cache warming and saves the usage of its pings" {
     defer hooks.deinit();
     hooks.record_usages = true;
     var fixture = PromptFixture{};
-    const warmer = try cache_warmer.Warmer.create();
+    const warmer = try cache_warmer.Warmer.create(null);
     defer warmer.destroy();
     // Pings since the last request read 777 cached tokens.
     warmer.usage = .{ .cache_read_tokens = 777, .output_tokens = 2 };
