@@ -1617,9 +1617,11 @@ test.skipIf(!tmuxAvailable())(
   "FXC-2321: turnSettled stays false on live wrapped cause_text rows from the built fx and settles once the turn ends",
   async () => {
     const cases = [
-      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· next try in\s+\d+s · attempt \d+/ },
-      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a\s*$/m },
-      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a\s*$/m },
+      // Each width breaks the cause row inside its words. A word that ends
+      // right at the width stays on its row.
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· next try in\s+\d+s ·\s+attempt \d+/ },
+      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a first\s*$/m },
+      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a first\s*$/m },
     ];
     const results: Array<{ name: string; liveSettled: boolean; doneSettled: boolean }> = [];
     for (const c of cases) {
