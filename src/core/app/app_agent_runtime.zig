@@ -609,6 +609,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_status_renderer = app_callbacks.Bindings(App).subagentStatusRenderer(agent),
                 .lifecycle_view = app.lifecycle_view,
                 .lifecycle_scope = lifecycleContext(app, agent).scope,
+                .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .user_turn_id = agent.worker.activeTurnId(),
             };
             if (comptime @hasField(App, "web_fetch_runtime")) {
