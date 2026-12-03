@@ -11,6 +11,7 @@ const runtime_telemetry = @import("telemetry.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const observation = @import("observation.zig");
+const request_recovery = @import("request_recovery.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
@@ -50,11 +51,20 @@ const InvocationAdmission = struct {
     }
 };
 
+/// Every model request of the agent runtime passes here: the turn's
+/// requests, the same request sent again after a refreshed sign-in,
+/// compaction, and the requests beside a turn, such as titles and cache
+/// warming. A safety review sends from inside a tool's start, which
+/// `AgentRuntimeDeps.executeToolCall` holds before.
 pub fn streamModelCompletion(
     provider: agent_stream_provider.Provider,
     alloc: Allocator,
     request_value: agent_stream_provider.ModelRequest,
 ) !StreamResult {
+    // No model request leaves once a close has saved the turns
+    // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose). First, so
+    // a cancel that came with the close does not end the turn either.
+    request_recovery.RequestRecovery.holdWhileClosing();
     if (request_value.cancel_flag.load(.seq_cst)) {
         return agent_stream_provider.failResult(error.Cancelled);
     }

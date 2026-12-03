@@ -5338,6 +5338,50 @@ test "a cancel at the next attempt keeps the reply text an attempt wrote before 
     }
 }
 
+test "steering that joins after a compaction goes out as its own first try, not as the cut-off attempt's retry" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const partial = [_][]const u8{"PARTIAL_BEFORE_DROP"};
+    const steering = [_][]const u8{"STEER_AFTER_COMPACTION"};
+    // The first attempt writes part of its reply and loses its connection,
+    // and its resend is refused for its size. Steering typed while the
+    // compaction and its follow-up run joins at the boundary after them.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed },
+        size_refusal,
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.steering_messages = &steering;
+    hooks.steering_take_at = 2;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.prompt = @constCast("CUT_ATTEMPT_PROMPT");
+    job.history = &turns.history;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 5), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 4, &.{ "PARTIAL_BEFORE_DROP", "STEER_AFTER_COMPACTION" });
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    // The steering is the person's new request, so it is its own first try
+    // and carries none of the cut-off attempt's retries.
+    const steered_call = hooks.model_calls.items[hooks.model_calls.items.len - 1];
+    try std.testing.expectEqual(@as(?u32, null), steered_call.recovered_on_try);
+}
+
 test "steering at the next attempt drops the resend that a cut-off tool start asked for" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6016,6 +6060,28 @@ test "steering before a resumed turn's first step follows the text its earlier r
     }
 }
 
+test "a resumed turn the crash-loop guard stops keeps the text its earlier run wrote" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var gateway = FakeGateway.init(alloc, &.{});
+    defer gateway.deinit();
+    var job = fixture.job();
+    job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
+    job.recovery_resume = .{ .crashes = recovery.crash_loop_after };
+
+    try std.testing.expectError(error.CrashLoop, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+
+    // The step showed the text as it started, so the failed turn keeps it.
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expect(test_support.textContains(&hooks, "EARLIER_RUN_TEXT"));
+    const failed = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+    try std.testing.expect(failed == .interrupted);
+    try std.testing.expectEqual(types.InterruptedTerminalReason.failed, failed.interrupted.terminal_reason);
+    try std.testing.expectEqualStrings("EARLIER_RUN_TEXT", failed.interrupted.assistant orelse "");
+}
+
 test "a steer that hands off as a resumed turn's first step starts keeps the text its earlier run wrote" {
     const alloc = std.testing.allocator;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -6099,6 +6165,30 @@ test "a cancel while a resumed turn's first step reads its runtime context keeps
         var fixture = PromptFixture{};
         hooks.cancel_on_need_user = &fixture.cancel_flag;
         hooks.cancel_on_runtime_context = &fixture.cancel_flag;
+        var gateway = FakeGateway.init(alloc, &.{});
+        defer gateway.deinit();
+        var job = fixture.job();
+        job.recovery_checkpoint = earlierRunCheckpoint(job, action, .none);
+        job.recovery_resume = .{ .record = quotaWaitRecord() };
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try expectSavedWithEarlierText(&hooks, &gateway, "EARLIER_RUN_TEXT");
+        try std.testing.expect(!test_support.textContains(&hooks, "Restarted the answer"));
+    }
+}
+
+test "a cancel that ends a resumed turn's first step with an error keeps the text its earlier run wrote" {
+    const alloc = std.testing.allocator;
+    for ([_]types.ModelRecoveryAction{ .retrying_request, .delivering_response }) |action| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        hooks.cancel_on_need_user = &fixture.cancel_flag;
+        // The cancel lands as the step reads its runtime context, and the
+        // read ends with it, so the turn leaves its steps as an error.
+        hooks.cancel_on_runtime_context = &fixture.cancel_flag;
+        hooks.runtime_context_error = error.Cancelled;
         var gateway = FakeGateway.init(alloc, &.{});
         defer gateway.deinit();
         var job = fixture.job();
@@ -12586,11 +12676,15 @@ const ClosingPrompt = struct {
     gateway: *FakeGateway,
     hooks: *FakeAgentRuntimeDeps,
     fixture: PromptFixture = .{},
+    /// Signs in with fx login, whose refused token a refresh replaces.
+    fx_login: bool = false,
     done: std.atomic.Value(bool) = .init(false),
     failure: ?anyerror = null,
 
     fn run(self: *ClosingPrompt) void {
-        runFakePrompt(self.gateway, self.hooks, self.fixture.config(), self.fixture.job()) catch |err| {
+        var job = self.fixture.job();
+        if (self.fx_login) job.credential_source = .fx_login;
+        runFakePrompt(self.gateway, self.hooks, self.fixture.config(), job) catch |err| {
             self.failure = err;
         };
         self.done.store(true, .seq_cst);
@@ -12693,6 +12787,46 @@ test "a closed window holds the turn before a tool its reply asks for" {
     // NoStepAfterClose: the reply arrived after the close, and its tool
     // never started.
     try std.testing.expectEqual(@as(usize, 0), started);
+    try std.testing.expectEqual(@as(usize, 1), requests);
+    try std.testing.expectEqual(@as(?anyerror, null), prompt.failure);
+}
+
+test "a closed window holds the request a refreshed sign-in sends again, which never reaches the provider" {
+    defer RequestRecovery.resetClosingForTest();
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"expired\"}}" },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    // The window closes while the first request is on the wire, before the
+    // gateway refuses its login.
+    const CloseOnFirstRequest = struct {
+        var requests: usize = 0;
+        fn observe(_: agent_stream_provider.ModelRequest) !void {
+            requests += 1;
+            if (requests == 1) _ = RequestRecovery.closeActive();
+        }
+    };
+    CloseOnFirstRequest.requests = 0;
+    gateway.observe_request = CloseOnFirstRequest.observe;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_recovery_record = true;
+    // Another fx process stored a new token, so the request is sent again
+    // with it.
+    hooks.credential_refresh_tokens = &.{ "read-before-401", "stored-by-other-fx", "must-not-use" };
+    var prompt = ClosingPrompt{ .gateway = &gateway, .hooks = &hooks, .fx_login = true };
+    const thread = try std.Thread.spawn(.{}, ClosingPrompt.run, .{&prompt});
+    prompt.waitHeldOrDone();
+    const requests = gateway.request_bodies.items.len;
+    RequestRecovery.resetClosingForTest();
+    thread.join();
+
+    // NoStepAfterClose: the refreshed sign-in's second send never reached
+    // the provider.
     try std.testing.expectEqual(@as(usize, 1), requests);
     try std.testing.expectEqual(@as(?anyerror, null), prompt.failure);
 }

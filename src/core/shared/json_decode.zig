@@ -1163,6 +1163,31 @@ test "text_only reads text only from a JSON string, at any depth, and parses the
     }
 }
 
+test "text_only reaches an inner parse, a duplicate field it skips, and a union's payload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const resolved: json.ParseOptions = .{ .allocate = .alloc_always, .max_value_len = 1024 };
+    // `innerParse`, as a type's own `jsonParse` calls it.
+    const Inner = struct { name: []const u8 };
+    var good = Scanner.initCompleteInput(a, "{\"name\":\"x\"}");
+    try std.testing.expectEqualStrings("x", (try text_only.innerParse(Inner, a, &good, resolved)).name);
+    var bytes = Scanner.initCompleteInput(a, "{\"name\":[120]}");
+    try std.testing.expectError(error.UnexpectedToken, text_only.innerParse(Inner, a, &bytes, resolved));
+    // A repeated field under `.use_first` is still parsed and type checked,
+    // so its text reads only from a JSON string too.
+    const first: json.ParseOptions = .{ .duplicate_field_behavior = .use_first };
+    try std.testing.expectEqualStrings("x", (try parseFromSliceLeaky(Inner, a, "{\"name\":\"x\",\"name\":[121]}", first)).name);
+    try std.testing.expectError(error.UnexpectedToken, text_only.parseFromSliceLeaky(Inner, a, "{\"name\":\"x\",\"name\":[121]}", first));
+    try std.testing.expectEqualStrings("x", (try text_only.parseFromSliceLeaky(Inner, a, "{\"name\":\"x\",\"name\":\"y\"}", first)).name);
+    // A tagged union's payload.
+    const Choice = union(enum) { name: []const u8, count: u32 };
+    try std.testing.expectEqualStrings("x", (try text_only.parseFromSliceLeaky(Choice, a, "{\"name\":\"x\"}", .{})).name);
+    try std.testing.expectEqual(@as(u32, 3), (try text_only.parseFromSliceLeaky(Choice, a, "{\"count\":3}", .{})).count);
+    _ = try parseFromSliceLeaky(Choice, a, "{\"name\":[120]}", .{});
+    try std.testing.expectError(error.UnexpectedToken, text_only.parseFromSliceLeaky(Choice, a, "{\"name\":[120]}", .{}));
+}
+
 test "Text reads only a JSON string, at any depth, and writes one" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

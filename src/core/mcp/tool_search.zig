@@ -885,13 +885,21 @@ fn fuzzSearchPage(_: void, smith: *std.testing.Smith) !void {
         else => return error.TestUnexpectedError,
     };
     defer result.deinit(alloc);
-    try expectConsistentSearchPage(alloc, result, tools[0..count], limits);
+    try expectConsistentSearchPage(alloc, result, tools[0..count], instructions, limits);
 }
 
 /// The page, its notice, and its loaded schemas agree: each tool the page
 /// marks loaded is the next loaded schema, which carries the tool's whole
-/// description, and only a tool left unloaded is called truncated.
-fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchResult, tools: []const McpTool, limits: context_limits.Values) !void {
+/// description, and only a tool left unloaded is called truncated. With the
+/// server's instructions after it, the schema's description drops its
+/// trailing whitespace, as `selected_schema.project` writes it.
+fn expectConsistentSearchPage(
+    alloc: Allocator,
+    result: tool_mcp_runtime.SearchResult,
+    tools: []const McpTool,
+    instructions: ?[]const u8,
+    limits: context_limits.Values,
+) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
     defer parsed.deinit();
     const shown = parsed.value.object.get("tools").?.array.items;
@@ -921,7 +929,10 @@ fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchR
             try std.testing.expectEqualStrings(name, selected.name);
             var schema = try std.json.parseFromSlice(std.json.Value, alloc, selected.schema_json, .{});
             defer schema.deinit();
-            try std.testing.expect(std.mem.startsWith(u8, schema.value.object.get("description").?.string, encoded));
+            const described = if (instructions != null) std.mem.trimEnd(u8, tool.description, &std.ascii.whitespace) else tool.description;
+            const encoded_described = try encodeScalarAlloc(alloc, described);
+            defer alloc.free(encoded_described);
+            try std.testing.expect(std.mem.startsWith(u8, schema.value.object.get("description").?.string, encoded_described));
             schema_bytes += selected.schema_json.len;
             loaded += 1;
         } else {

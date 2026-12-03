@@ -8534,7 +8534,11 @@ fn processQueuedPromptInner(
             finalization.state == .open and !stop_state.terminal_materializing)
         {
             runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
-            try persistCancelledTurn(deps, finalization, job, "", .turn, completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            // Before the first step restores a resumed turn's earlier text,
+            // only `earlier_run` holds it, so the turn keeps it as a cancel
+            // before that step does (`interruptBeforeFirstStep`).
+            try earlier_run.show(deps, semantic_presentation, turn_id, 0);
+            try persistCancelledTurn(deps, finalization, job, earlier_run.text(), .turn, completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");
             return;
         }
@@ -10396,14 +10400,15 @@ fn processQueuedPromptLoop(
         // unfinished, unless steering took the earlier run's place.
         const first_send = try request_recovery.start(route_fast_mode, earlier_run.takeResume());
         // A turn at the crash-loop guard sends nothing and is saved as failed
-        // before the error returns (`tests/tla/recovery/Resume.tla` CrashLoopStops).
+        // before the error returns (`tests/tla/recovery/Resume.tla` CrashLoopStops),
+        // with the text its earlier run wrote, which the step restored.
         if (request_recovery.stoppedByCrashLoop()) {
             try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
             try runtime_interruption.persistFailedTurnOnce(
                 deps,
                 finalization,
                 job,
-                "",
+                stream_ctx.interruption_source_or(""),
                 &interrupted_persisted,
                 step_ctx,
                 within_turn_suffix.items,
@@ -11126,6 +11131,14 @@ fn processQueuedPromptLoop(
                                 &finish_trace,
                             );
                             return;
+                        }
+                        // Steering that joined is the person's new request,
+                        // so the step starts again in place, with it: a first
+                        // try with no retries of the cut-off attempt, checked
+                        // again for its size, which the steering adds to.
+                        if (post_compaction_action == .continued) {
+                            steering_joins_step = true;
+                            continue :agent_steps_loop;
                         }
                         continue;
                     }
