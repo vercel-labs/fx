@@ -38,6 +38,17 @@ pub fn expectSavedSlices(inputs: []const []const u8) !void {
     }
 }
 
+/// `expectSavedSlices` for a fuzz test whose first `smith.slice` reads into a buffer of `max_len`
+/// bytes. Smith reads a longer length as an empty slice, so an input whose length is past the
+/// buffer fails too.
+pub fn expectSavedSlicesWithin(inputs: []const []const u8, max_len: usize) !void {
+    for (inputs) |input| {
+        if (startsWithLength(input) and std.mem.readInt(u32, input[0..4], .little) <= max_len) continue;
+        std.debug.print("a saved input has no length in front, or one past {d} bytes: \"{f}\"\n", .{ max_len, preview(input) });
+        return error.TestUnexpectedResult;
+    }
+}
+
 fn startsWithLength(input: []const u8) bool {
     return input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4;
 }
@@ -106,6 +117,12 @@ test "a saved input needs a length in front that fits the bytes after it" {
         try std.testing.expect(!startsWithLength(input));
     }
     try std.testing.expect(startsWithLength("\x02\x00\x00\x00abcd"));
+}
+
+test "a saved input whose length is past the buffer it is read into is refused" {
+    try expectSavedSlicesWithin(&slices(.{ "", "four" }), 4);
+    try std.testing.expectError(error.TestUnexpectedResult, expectSavedSlicesWithin(&slices(.{ "", "five!" }), 4));
+    try std.testing.expectError(error.TestUnexpectedResult, expectSavedSlicesWithin(&.{"plain text"}, 64));
 }
 
 test "a seed reads back through the fuzz input reader" {
