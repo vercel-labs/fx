@@ -1058,6 +1058,74 @@ test "command notes read nice's and stdbuf's arguments past their redirections" 
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("nice -n > out 5 grep foo", 1, "").?);
 }
 
+test "nice's and stdbuf's arguments end at a newline, a comment, or an operator, so the next command is read" {
+    const removal = "note: command may remove files forcefully";
+    // sh, dash, bash, and zsh run `rm` or `grep` after nice or stdbuf fails.
+    for ([_][]const u8{
+        "nice -n > out\nrm -rf /tmp/x",
+        "stdbuf -o\nrm -rf /tmp/x",
+        "stdbuf -o> out\nrm -rf /tmp/x",
+        "stdbuf -i\nrm -rf /tmp/x",
+        "stdbuf -e\nrm -rf /tmp/x",
+        "stdbuf --output\nrm -rf /tmp/x",
+        "stdbuf -o # -o\nrm -rf /tmp/x",
+        "nice -n # c\nrm -rf /tmp/x",
+        // With no value before an operator, nice fails there.
+        "nice -n > out; rm -rf /tmp/x",
+        "nice -n 2> out; rm -rf /tmp/x",
+        "nice -n 2>&1; rm -rf /tmp/x",
+        "nice -n &> out; rm -rf /tmp/x",
+        "nice -n < /dev/null; rm -rf /tmp/x",
+        "nice -n > out || rm -rf /tmp/x",
+        // stdbuf's redirections end at the operator, too.
+        "stdbuf -oL > out; rm -rf /tmp/x",
+        "stdbuf > out; rm -rf /tmp/x",
+        "stdbuf -o L > out; rm -rf /tmp/x",
+        "stdbuf -oL > out || rm -rf /tmp/x",
+    }) |command| {
+        const note = command_risk_note_for(command) orelse {
+            std.debug.print("no note for: {s}\n", .{command});
+            return error.TestExpectedRiskNote;
+        };
+        try std.testing.expectEqualStrings(removal, note);
+    }
+    for ([_][]const u8{ "nice -n > out\ngrep foo", "stdbuf -o\ngrep foo", "stdbuf -o > out\ngrep foo" }) |command| {
+        try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation(command, 1, "").?);
+    }
+}
+
+test "command notes read no command in the here-document of a nice or stdbuf redirection" {
+    // The body is data: sh, bash, and zsh run only `stdbuf` or `nice` and `cat`.
+    for ([_][]const u8{
+        "stdbuf -oL << EOF\nrm -rf /tmp/x\nEOF",
+        "stdbuf << EOF\nrm -rf /tmp/x\nEOF",
+        "stdbuf -o L << EOF\ngit reset --hard\nEOF",
+        "stdbuf -oL <<- EOF\n\trm -rf /tmp/x\nEOF",
+        "stdbuf -oL << EOF cat\nrm -rf /tmp/x\nEOF",
+        "stdbuf -oL<<EOF cat\nrm -rf /tmp/x\nEOF",
+        "nice -n << EOF 5 cat\nrm -rf /tmp/x\nEOF",
+    }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // A here-string opens no document, so the program after it runs.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("stdbuf -oL <<< x rm -rf /tmp/x").?);
+}
+
+test "command notes read nice's and stdbuf's arguments past line continuations the join leaves" {
+    // A `$` keeps the join from running, so the pairs stay: sh, bash, and zsh
+    // still read `2\<newline>>` as `2>` and `-o\<newline>>` as `-o>`.
+    for ([_][]const u8{ "CI=$(echo 1) nice -n 2\\\n> out rm -rf /tmp/x", "CI=$(echo 1) stdbuf -o\\\n> out rm -rf /tmp/x" }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+    }
+    for ([_][]const u8{ "nice -n 2\\\n> out grep $HOME", "stdbuf -o\\\n> out grep $HOME" }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$(echo 1) nice -n\\\n > out 5 rm -rf /tmp/x").?);
+}
+
 test "command notes read the word after a redirection and its blanks as the target" {
     // sh, bash, and zsh run no command for these: the redirection has no target,
     // or, in the last one, `rm` is the target and `-rf` is the program.
