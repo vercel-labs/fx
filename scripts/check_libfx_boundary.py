@@ -94,6 +94,7 @@ CLOSED_AREAS: tuple[str, ...] = (
     "tool runner",
     "permissions",
     "agent and worker",
+    "session",
 )
 HOST_BASELINE = "scripts/libfx-host-baseline.txt"
 
