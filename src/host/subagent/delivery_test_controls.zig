@@ -20,7 +20,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../../core/shared/io.zig");
-const end_test_controls = @import("../../core/subagent/end_test_controls.zig");
+const end_test_controls = @import("../../core/subagent/subagent.zig").end_test_controls;
 const hold_marker = @import("../../core/shared/hold_marker.zig");
 
 /// The hold that now defers the delivery. Only the main loop calls

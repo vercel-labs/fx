@@ -13,7 +13,7 @@ const session_log = @import("session_log.zig");
 const session_replay = @import("session_replay.zig");
 const session_projection = @import("session_projection.zig");
 const session_display_metadata = @import("session_display_metadata.zig");
-const subagent_child_state = @import("../subagent/child_state.zig");
+const subagent_child_state = @import("../subagent/subagent.zig").child_state;
 const Allocator = std.mem.Allocator;
 
 const authority_module = @import("session_authority.zig");

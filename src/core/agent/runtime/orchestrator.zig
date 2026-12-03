@@ -52,8 +52,8 @@ const tool_preparation = @import("../tool_preparation.zig");
 const command_admission = @import("../../../libfx/permissions/permissions.zig").command_admission;
 const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
 const auto_classifier_context = @import("../../../host/permissions/auto_classifier_context.zig");
-const subagent_model_contract = @import("../../subagent/model_contract.zig");
-const subagent_reports = @import("../../subagent/reports.zig");
+const subagent_model_contract = @import("../../subagent/subagent.zig").model_contract;
+const subagent_reports = @import("../../subagent/subagent.zig").reports;
 
 const runtime_config = @import("config.zig");
 const cache_warming = @import("cache_warming.zig");

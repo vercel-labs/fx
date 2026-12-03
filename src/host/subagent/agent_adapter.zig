@@ -30,13 +30,13 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const io_mod = @import("../../core/shared/io.zig");
-const domain = @import("../../core/subagent/domain.zig");
-const execution = @import("../../core/subagent/execution.zig");
+const domain = @import("../../core/subagent/subagent.zig").domain;
+const execution = @import("../../core/subagent/subagent.zig").execution;
 const profiles = @import("../../core/profiles/profiles.zig");
-const authority_mod = @import("../../core/subagent/authority.zig");
+const authority_mod = @import("../../core/subagent/subagent.zig").authority;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_host = @import("tool_host.zig");
-const child_state = @import("../../core/subagent/child_state.zig");
+const child_state = @import("../../core/subagent/subagent.zig").child_state;
 const turn_capture = @import("../../core/workspace/turn_capture.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const libfx = @import("../../libfx/lib.zig");
@@ -629,7 +629,7 @@ fn resolveModelCapabilities(raw: *anyopaque, arena: Allocator, model: []const u8
 
 test "child runtime capability callbacks preserve fallback and child cancellation" {
     const catalog = @import("../../core/gateway/model_catalog.zig");
-    const authority = @import("../../core/subagent/authority.zig");
+    const authority = @import("../../core/subagent/subagent.zig").authority;
     const Fixture = struct {
         fetches: usize = 0,
         lookups: usize = 0,

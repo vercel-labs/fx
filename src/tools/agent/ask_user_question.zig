@@ -4,7 +4,7 @@ const question_answer = @import("../../core/agent/question_answer.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const core_types = @import("../../core/shared/types.zig");
-const subagent_model_contract = @import("../../core/subagent/model_contract.zig");
+const subagent_model_contract = @import("../../core/subagent/subagent.zig").model_contract;
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
@@ -1330,7 +1330,7 @@ const ParentRouteFixture = struct {
     no_provider: bool = false,
     asked_user: bool = false,
 
-    fn execute(raw: ?*anyopaque, alloc: Allocator, request: *subagent_model_contract.Request, _: []const u8) @import("../../core/subagent/tool_provider.zig").ExecuteError!@import("../../core/subagent/tool_provider.zig").Result {
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: *subagent_model_contract.Request, _: []const u8) @import("../../core/subagent/subagent.zig").tool_provider.ExecuteError!@import("../../core/subagent/subagent.zig").tool_provider.Result {
         const self: *ParentRouteFixture = @ptrCast(@alignCast(raw.?));
         self.agent = try std.testing.allocator.dupe(u8, request.message.agent);
         self.sent = try std.testing.allocator.dupe(u8, request.message.message);

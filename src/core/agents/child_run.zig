@@ -3,10 +3,10 @@
 //! those turns read. Main's agent never has one.
 
 const std = @import("std");
-const subagent_domain = @import("../subagent/domain.zig");
-const subagent_authority = @import("../subagent/authority.zig");
+const subagent_domain = @import("../subagent/subagent.zig").domain;
+const subagent_authority = @import("../subagent/subagent.zig").authority;
 const credentials = @import("../auth/credentials.zig");
-const subagent_execution = @import("../subagent/execution.zig");
+const subagent_execution = @import("../subagent/subagent.zig").execution;
 const io_mod = @import("../shared/io.zig");
 const types = @import("../shared/types.zig");
 

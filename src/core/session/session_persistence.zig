@@ -24,7 +24,7 @@ const session_store = @import("session_store.zig");
 const session_catalog_cache = @import("session_catalog_cache.zig");
 const session_summary_codec = @import("session_summary_codec.zig");
 const subagent_tool_host = @import("../../host/subagent/tool_host.zig");
-const subagent_child_state = @import("../subagent/child_state.zig");
+const subagent_child_state = @import("../subagent/subagent.zig").child_state;
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
