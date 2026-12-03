@@ -52,6 +52,8 @@ NOT_READ = (f"src/{IMPORTS_FILE}",)
 # Each module folder and its front door: outside code imports only the door.
 DOORS = {
     "src/core/agents": "src/core/agents/agents.zig",
+    "src/core/hooks": "src/core/hooks/hooks.zig",
+    "src/core/permissions": "src/core/permissions/permissions.zig",
     "src/libfx/compactor": "src/libfx/compactor/compactor.zig",
     "src/libfx/continuation": "src/libfx/continuation/continuation.zig",
     "src/core/indexer": "src/core/indexer/indexer.zig",
