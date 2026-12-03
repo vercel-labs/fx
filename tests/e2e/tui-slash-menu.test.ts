@@ -2504,6 +2504,74 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "after the terminal shrinks, Up moves the /settings highlight within the rows it draws",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-settings-shrink-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: { HOME: home, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0" },
+        width: 100,
+        height: 40,
+      });
+      const s = session;
+      // The setting rows between the menu's title and its hint, each with
+      // whether it is the highlighted one, which draws its label bold. A
+      // row's current value is bold too, so only the label's own style counts.
+      const settingRows = (escapes: string) => {
+        const lines = escapes.split("\n");
+        const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+        const top = plain.findIndex((line) => line.startsWith("Settings "));
+        const bottom = plain.findIndex((line, index) => index > top && line.includes("←→ change"));
+        const rows: Array<{ label: string; selected: boolean }> = [];
+        for (let index = top + 1; top >= 0 && index < (bottom < 0 ? lines.length : bottom); index += 1) {
+          const row = /^ {2}(\S(?:.*?\S)?) {2,}\S/.exec(plain[index]!);
+          if (!row) continue;
+          const raw = lines[index]!;
+          const beforeLabel = raw.slice(0, raw.indexOf(row[1]!.split(" ")[0]!));
+          rows.push({ label: row[1]!, selected: /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/.test(beforeLabel) });
+        }
+        return rows;
+      };
+      const waitForRows = async (check: (rows: Array<{ label: string; selected: boolean }>) => boolean) => {
+        const deadline = Date.now() + 10_000;
+        for (;;) {
+          const rows = settingRows(await s.capturePaneEscapes());
+          if (check(rows)) return rows;
+          if (Date.now() > deadline) throw new Error(`/settings never drew the rows wanted: ${JSON.stringify(rows)}`);
+          await Bun.sleep(25);
+        }
+      };
+
+      await s.waitForComposer(10_000);
+      await s.sendText("/settings");
+      await waitForSettingsMenu(s);
+      const tall = await waitForRows((rows) => rows.length >= 6 && rows[0]!.selected);
+      const labels = tall.map((row) => row.label);
+      for (let step = 1; step <= 4; step += 1) {
+        await s.sendKeys("Down");
+        await waitForRows((rows) => rows.find((row) => row.selected)?.label === labels[step]);
+      }
+
+      // A short terminal draws only the rows up to the highlighted one.
+      await s.resizeWindow(100, 15);
+      const short = await waitForRows((rows) => rows.length >= 2 && rows.length < 5 && rows.at(-1)?.label === labels[4] && rows.at(-1)!.selected);
+      expect(short.map((row) => row.label)).not.toContain(labels[0]);
+
+      // Up highlights the row above among the same rows: the list does not scroll.
+      await s.sendKeys("Up");
+      const after = await waitForRows((rows) => rows.find((row) => row.selected)?.label === labels[3]);
+      expect(after.map((row) => row.label)).toEqual(short.map((row) => row.label));
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "settings can hide slash menu metadata and persist the choice",
     async () => {
       const { home, workspace } = createSkillsMenuFixture();

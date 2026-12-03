@@ -2861,6 +2861,9 @@ pub fn Runtime(comptime App: type) type {
             try switchList(app, &order);
             if (order.items.len == 0) return true;
             const menu = &app.instances.agents_menu;
+            // The move starts from the agents the terminal draws, which
+            // differ from `window_start` after it shrinks.
+            menu.window_start = agents_menu_presentation.windowStart(menuProjection(app), row_budget);
             const current = @min(menu.selected, order.items.len - 1);
             if (delta < 0 and current == 0) {
                 endMenu(app);

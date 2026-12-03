@@ -3351,6 +3351,38 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "after the terminal shrinks, Up moves the agent list's highlight within the rows it draws",
+    async () => {
+      await withHost(answerByLetter, { instances: 6 }, async ({ session }) => {
+        await session.waitForPane((pane) => pane.includes("fx 1/6"), 30_000);
+        await session.sendKeys("C-x");
+        await waitForSelected(session, "fx 1");
+        for (let step = 2; step <= 5; step += 1) {
+          await session.sendKeys("Down");
+          await waitForSelected(session, `fx ${step}`);
+        }
+
+        // A short terminal draws only the rows up to the highlighted one.
+        await session.resizeWindow(120, 15);
+        await session.waitForPane((pane) => !instanceRow(1).test(pane) && instanceRow(5).test(pane), 10_000);
+        await waitForSelected(session, "fx 5");
+        const short = agentRows(await session.capturePaneEscapes());
+        expect(short.length).toBeGreaterThanOrEqual(2);
+        expect(short.length).toBeLessThan(6);
+        expect(short.at(-1)).toEqual({ name: "fx 5", selected: true });
+
+        // Up highlights fx 4 among the same rows: the list does not scroll.
+        // The list draws the move and its window in one frame.
+        await session.sendKeys("Up");
+        await waitForSelected(session, "fx 4");
+        const after = agentRows(await session.capturePaneEscapes());
+        expect(after.map((row) => row.name)).toEqual(short.map((row) => row.name));
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
     "Up on the agent list's first row closes it and keeps the agent shown, and Down on the last row stays there",
     async () => {
       await withHost(answerByLetter, { instances: 3 }, async ({ session }) => {

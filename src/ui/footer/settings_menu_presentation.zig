@@ -90,7 +90,7 @@ pub fn composeSettingsMenuRow(
     return switch (browseBodyRowAt(projection, layout, row_index - layout.body_start_row)) {
         .none => empty,
         .item => |body| composeItemRow(alloc, projection.snapshot, body.item, body.selected, width, value_col),
-        .model => |display_index| composeModelRow(alloc, projection, display_index, width, value_col),
+        .model => |display_index| composeModelRow(alloc, projection, display_index, visibleModelItemsForBudget(projection, width, row_count), width, value_col),
     };
 }
 
@@ -276,10 +276,13 @@ fn composeItemRow(
     return row;
 }
 
+/// `visible_rows` is how many model rows the layout draws, the count a move
+/// steps through (`visibleModelItemsForBudget`).
 fn composeModelRow(
     alloc: Allocator,
     projection: SettingsMenuProjection,
     visible_offset: usize,
+    visible_rows: u16,
     width: u16,
     value_col: usize,
 ) !std.ArrayList(u8) {
@@ -294,7 +297,7 @@ fn composeModelRow(
 
     const match_count = projection.models.filteredItemCount();
     const selected = projection.models.selected_index % match_count;
-    const visible_count: usize = @min(match_count, 6);
+    const visible_count: usize = @min(match_count, @max(visible_rows, 1));
     var window_start = projection.models.window_start;
     if (selected < window_start) window_start = selected;
     if (selected >= window_start + visible_count) window_start = selected + 1 - visible_count;
@@ -460,6 +463,44 @@ test "settings model choices remain visible within the inline row budget" {
         if (std.mem.find(u8, row.items, "provider/one") != null) found_model = true;
     }
     try std.testing.expect(found_model);
+}
+
+test "settings model choices on a short terminal draw the highlighted model" {
+    const alloc = std.testing.allocator;
+    const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
+    const models = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("provider/m0"), .provider = "provider", .capabilities = .{} },
+        .{ .id = @constCast("provider/m1"), .provider = "provider", .capabilities = .{} },
+        .{ .id = @constCast("provider/m2"), .provider = "provider", .capabilities = .{} },
+        .{ .id = @constCast("provider/m3"), .provider = "provider", .capabilities = .{} },
+        .{ .id = @constCast("provider/m4"), .provider = "provider", .capabilities = .{} },
+        .{ .id = @constCast("provider/m5"), .provider = "provider", .capabilities = .{} },
+        .{ .id = @constCast("provider/m6"), .provider = "provider", .capabilities = .{} },
+        .{ .id = @constCast("provider/m7"), .provider = "provider", .capabilities = .{} },
+    };
+    // A tall terminal left the fifth model highlighted with the list at its
+    // first; this one has room for fewer model rows than that.
+    const projection: render_input.SettingsMenuProjection = .{
+        .active = true,
+        .selected_index = 4,
+        .snapshot = test_snapshot,
+        .models = .{ .active = true, .load_state = .ready, .items = &models, .selected_index = 4 },
+    };
+    const rows = menuRowCount(projection, 100, 5);
+    const drawn = visibleModelItemsForBudget(projection, 100, rows);
+    try std.testing.expect(drawn > 0 and drawn < 5);
+
+    var model_rows: u16 = 0;
+    var found_selected = false;
+    var row_index: u16 = 0;
+    while (row_index < rows) : (row_index += 1) {
+        var row = try composeSettingsMenuRow(alloc, projection, row_index, 100, rows);
+        defer row.deinit(alloc);
+        if (std.mem.find(u8, row.items, "provider/m") != null) model_rows += 1;
+        if (std.mem.find(u8, row.items, "provider/m4") != null) found_selected = true;
+    }
+    try std.testing.expectEqual(drawn, model_rows);
+    try std.testing.expect(found_selected);
 }
 
 test "the settings Model row draws the active model's escape bytes as text" {
