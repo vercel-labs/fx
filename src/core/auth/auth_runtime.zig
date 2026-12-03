@@ -2059,15 +2059,52 @@ fn freeBoxedTeamCheck(raw: ?*anyopaque, alloc: Allocator) void {
     alloc.destroy(box);
 }
 
-/// The answer a failed model list request gives a team check.
+/// The answer a failed model list request gives a team check. Only a
+/// status AI Gateway sent as its answer counts: a reply cut off or not
+/// readable, even after a 200, is no answer, so it never refuses a team
+/// (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
 pub fn answerOfCatalogFailure(failure: model_catalog.Failure) team_readiness.Answer {
-    if (failure.http_status) |status| return .{ .http_status = @backingInt(status) };
+    switch (failure.category) {
+        .transport, .cancellation, .malformed_response, .runtime => return .no_answer,
+        .authentication, .rate_limited, .gateway_unavailable, .resource_exhausted, .http_status => {},
+    }
+    if (failure.http_status) |status| {
+        const code: u16 = @backingInt(status);
+        if (code >= 200 and code < 300) return .no_answer;
+        return .{ .http_status = code };
+    }
     return switch (failure.category) {
         .authentication => .{ .http_status = 401 },
         .rate_limited => .{ .http_status = 429 },
         .gateway_unavailable => .{ .http_status = 503 },
-        .transport, .cancellation, .malformed_response, .resource_exhausted, .runtime, .http_status => .no_answer,
+        .resource_exhausted, .http_status, .transport, .cancellation, .malformed_response, .runtime => .no_answer,
     };
+}
+
+test "only a status AI Gateway answered with refuses a team; a reply fx could not read is no answer" {
+    const Case = struct { failure: model_catalog.Failure, want: team_readiness.Answer };
+    const cases = [_]Case{
+        // A 200 whose body is not JSON, or is cut off after the headers.
+        .{ .failure = .{ .category = .malformed_response, .http_status = @fromBackingInt(@intCast(200)) }, .want = .no_answer },
+        .{ .failure = .{ .category = .transport, .http_status = @fromBackingInt(@intCast(200)) }, .want = .no_answer },
+        .{ .failure = .{ .category = .malformed_response }, .want = .no_answer },
+        .{ .failure = .{ .category = .transport }, .want = .no_answer },
+        .{ .failure = .{ .category = .cancellation }, .want = .no_answer },
+        .{ .failure = .{ .category = .runtime, .http_status = @fromBackingInt(@intCast(500)) }, .want = .no_answer },
+        .{ .failure = .{ .category = .http_status, .http_status = @fromBackingInt(@intCast(204)) }, .want = .no_answer },
+        // Answers AI Gateway sent keep their status.
+        .{ .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(403)) }, .want = .{ .http_status = 403 } },
+        .{ .failure = .{ .category = .authentication }, .want = .{ .http_status = 401 } },
+        .{ .failure = .{ .category = .rate_limited, .http_status = @fromBackingInt(@intCast(429)) }, .want = .{ .http_status = 429 } },
+        .{ .failure = .{ .category = .gateway_unavailable }, .want = .{ .http_status = 503 } },
+        .{ .failure = .{ .category = .http_status, .http_status = @fromBackingInt(@intCast(402)) }, .want = .{ .http_status = 402 } },
+    };
+    for (cases) |case| try std.testing.expectEqualDeep(case.want, answerOfCatalogFailure(case.failure));
+    // The pick path refuses none of the unreadable answers.
+    for (cases[0..7]) |case| {
+        const next = team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, answerOfCatalogFailure(case.failure));
+        try std.testing.expectEqualDeep(team_readiness.Next{ .settled = .{ .busy = .{ .http_status = 0 } } }, next);
+    }
 }
 
 /// Lists the fx login's Vercel teams off the input loop, then checks each

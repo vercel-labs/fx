@@ -28,9 +28,12 @@ else
 
 const Allocator = std.mem.Allocator;
 const teams_endpoint = "https://api.vercel.com/v2/teams";
-/// A team list returns full team objects, so it can far exceed the OAuth
-/// transport's default response limit.
-const teams_response_max_bytes: usize = 4 * 1024 * 1024;
+/// A team list page returns full team objects, so it can far exceed the
+/// OAuth transport's default response limit. The transport reserves and
+/// zeroes this many bytes for each page, and fx reads up to
+/// `max_team_pages` pages, so the cap stays near what one page of 20 full
+/// team objects needs: about 52 KiB a team.
+const teams_response_max_bytes: usize = 1024 * 1024;
 /// Pages of `/v2/teams` fx reads, at the default 20 teams a page.
 const max_team_pages: usize = 10;
 const poll_wait_slice_ms: u64 = 100;

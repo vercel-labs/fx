@@ -12305,7 +12305,8 @@ tmuxTest(
 // Team readiness (tests/tla/team_readiness/TeamPick.tla): fx checks each team
 // when the team list loads, never offers a team it knows AI Gateway refuses,
 // refuses a team only for a lasting reason, and records each refusal.
-type TeamAnswer = number | "ok" | "empty" | Promise<number | "ok" | "empty">;
+/** "garbled" is a 200 whose body is cut off, not a model list. */
+type TeamAnswer = number | "ok" | "empty" | "garbled" | Promise<number | "ok" | "empty">;
 /** A fixed sequence of answers, or one answer chosen by the bearer token. */
 type TeamAnswers = TeamAnswer[] | ((authorization: string | null) => TeamAnswer);
 
@@ -12322,6 +12323,7 @@ function teamReadinessGateway(answers: Record<string, TeamAnswers>) {
       : list[Math.min(asked[team]! - 1, list.length - 1)]!);
     if (answer === "ok") return models;
     if (answer === "empty") return [];
+    if (answer === "garbled") return new Response('{"object":"list","data":[{"id":', { status: 200, headers: { "content-type": "application/json" } });
     return new Response(JSON.stringify({ error: { message: "refused" } }), { status: answer });
   } });
   return { fake, asked };
@@ -12337,6 +12339,7 @@ async function startTeamReadiness(
   oauthOptions: Parameters<typeof startFakeOAuth>[4] = {},
   launchArgs: string[] = [],
   envOverrides: Record<string, string | undefined> = {},
+  tracePath?: (testHome: string) => string,
 ) {
   home = mkdtempSync(join(tmpdir(), "fx-team-readiness-"));
   stderrPath = join(home, "stderr.log");
@@ -12353,7 +12356,7 @@ async function startTeamReadiness(
   const beforeAuth = readFileSync(authPath, "utf8");
   // Without the models URL override fx builds the URL from the base URL, so
   // the fake sees each request's `?teamId=`.
-  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath?.(home), {
     FX_SOUND: "0",
     TMPDIR: traceDir,
     FX_TEST_GATEWAY_MODELS_URL: undefined,
@@ -12480,7 +12483,10 @@ tmuxTest("/login finds the saved team on the second page of teams", async () => 
 tmuxTest("Esc while fx checks the teams drops the late answers and changes nothing", async () => {
   let answer!: (value: number | "ok" | "empty") => void;
   const held = new Promise<number | "ok" | "empty">((resolve) => { answer = resolve; });
-  const { asked, authPath, beforeAuth } = await startTeamReadiness({ team_saved: [held], team_next: [held] });
+  const debugTrace = (testHome: string) => join(testHome, "debug-trace.log");
+  const { asked, authPath, beforeAuth } = await startTeamReadiness(
+    { team_saved: [held], team_next: [held] }, undefined, undefined, {}, [], { FX_TRACE_SCOPES: "auth,provider" }, debugTrace,
+  );
   await session!.waitForComposer(TIMEOUT);
   await session!.sendText("/login");
   await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), TIMEOUT);
@@ -12494,8 +12500,8 @@ tmuxTest("Esc while fx checks the teams drops the late answers and changes nothi
   await session!.sendKeys("Escape");
   await session!.waitForPane((pane) => !pane.includes("loading teams..."), TIMEOUT);
   answer(403);
-  // Past the late answers, no team list may open and no notice may show.
-  await Bun.sleep(1_500);
+  // fx drops the late list once both answers reach it; only then look.
+  await session!.waitForPane(() => existsSync(debugTrace(home!)) && readFileSync(debugTrace(home!), "utf8").includes("team list dropped reason=picker_moved"), TIMEOUT);
   const pane = collapsedText(await session!.capturePane());
   expect(pane).not.toContain("saved-team");
   expect(pane).not.toContain("cannot use AI Gateway");
@@ -12664,6 +12670,23 @@ tmuxTest("Esc during the SSO sign-in stops it, and a late approval changes nothi
   } finally {
     rmSync(tempHome, { recursive: true, force: true });
   }
+}, 60_000);
+
+tmuxTest("a team whose model list comes back unreadable is busy, not refused", async () => {
+  const { authPath } = await startTeamReadiness({ team_saved: ["garbled"], team_next: ["ok"] });
+  await openTeamColumnFromLogin("next-team");
+  // A 200 that fx cannot read is no answer: the team is asked again, then marked busy.
+  await session!.waitForPane((pane) => /saved-team.*AI Gateway busy/.test(pane), TIMEOUT);
+  const transcript = collapsedText(await session!.captureFullScrollback());
+  expect(transcript).not.toContain("refused by AI Gateway");
+  expect(transcript).not.toContain("cannot use AI Gateway");
+  // The saved team stays the default, so Enter keeps it.
+  await session!.sendKeys("Enter");
+  await session!.waitForText("Changed Vercel team to Saved Team", TIMEOUT);
+  // The pick's own request is unreadable too, so fx switches and warns.
+  await session!.waitForPane((pane) => collapsedText(pane).includes("fx could not reach AI Gateway to check Saved Team."), TIMEOUT);
+  expect(savedTeamId(authPath)).toBe("team_saved");
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
 tmuxTest("a 401 on one team marks that team and never says to sign in again", async () => {
