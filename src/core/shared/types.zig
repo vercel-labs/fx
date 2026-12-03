@@ -312,7 +312,7 @@ pub const ToolLifecycleEvent = union(enum) {
         /// Borrowed for this push only.
         arguments_json: ?[]const u8 = null,
         /// The MCP tool the call runs, from the session's MCP catalog or its
-        /// record of the tools it called (src/core/mcp/tool_call_identities.zig);
+        /// record of the tools it called (src/libfx/mcp/tool_call_identities.zig);
         /// null for any other call, or one neither knows. Borrowed for this
         /// push only. Only the transcript's compact rows read it.
         mcp_tool: ?McpToolName = null,
@@ -1165,7 +1165,7 @@ pub const ToolCall = struct {
 };
 
 /// The prefix of every MCP tool name fx gives the model, which
-/// `src/core/mcp/tool_names.zig` builds.
+/// `src/libfx/mcp/tool_names.zig` builds.
 pub const mcp_tool_prefix = "mcp_";
 
 /// Whether `name` has the shape of an MCP tool name fx gives the model.

@@ -6,7 +6,7 @@ const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
 
 const wire = mcp.wire;
-const core_mrtr = @import("../mcp/mcp.zig").mrtr;
+const core_mrtr = @import("../../libfx/mcp/mcp.zig").mrtr;
 const url_authority = @import("../shared/url_authority.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -973,7 +973,7 @@ test "the engine's equality and length limits of a form's strings and an answer'
 
 // ---- the grace for a refused line that names no request ----
 //
-// `src/mcp/core/request.zig` holds the rules, and `tests/tla/mcp/Request.tla` states them.
+// `src/libfx/mcp/core/request.zig` holds the rules, and `tests/tla/mcp/Request.tla` states them.
 
 test "a fuzzed run of requests, lines that name no request, replies, progress and timers ends each request once and ends only a silent request that has a grace as malformed" {
     try testing.fuzz({}, fuzzGrace, .{

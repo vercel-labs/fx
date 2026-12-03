@@ -47,10 +47,10 @@ const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig
 const server = @import("server.zig");
 const secret_test = @import("../core/auth/secret.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
-const mcp_contract = @import("../core/mcp/mcp.zig").mcp_contract;
+const mcp_contract = @import("../libfx/mcp/mcp.zig").mcp_contract;
 const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
-const tool_call_identities = @import("../core/mcp/mcp.zig").tool_call_identities;
+const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
 const libfx = @import("../libfx/lib.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
@@ -58,10 +58,10 @@ const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const file_mutation = @import("../core/tooling/file_mutation.zig");
 const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
-const catalog_state = @import("../core/mcp/mcp.zig").catalog_state;
-const mcp_elicitation = @import("../core/mcp/mcp.zig").elicitation;
-const mrtr = @import("../core/mcp/mcp.zig").mrtr;
-const mcp_tools = @import("../core/mcp/mcp.zig").features_tools;
+const catalog_state = @import("../libfx/mcp/mcp.zig").catalog_state;
+const mcp_elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
+const mrtr = @import("../libfx/mcp/mcp.zig").mrtr;
+const mcp_tools = @import("../libfx/mcp/mcp.zig").features_tools;
 const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
 const auto_classifier_context = @import("../core/permissions/auto_classifier_context.zig");
 const permission_gate = @import("../core/permissions/permission_gate.zig");
@@ -9630,7 +9630,7 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                 server.firstSession(&state).?.permission_rules = .{};
             };
             if (case.use_mcp_tool) {
-                const configs = [_]@import("../core/mcp/mcp.zig").mcp_contract.McpServerConfig{.{
+                const configs = [_]@import("../libfx/mcp/mcp.zig").mcp_contract.McpServerConfig{.{
                     .name = "fake",
                     .command = fixture.server,
                     .always_loaded = true,

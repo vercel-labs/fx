@@ -30,27 +30,27 @@
 //! `call`, `cancel`, `next` or `poll`, and `close`; `engine.zig` does.
 
 const std = @import("std");
-const era = @import("core/core.zig").era;
-const catalog = @import("core/core.zig").catalog;
-const request = @import("core/core.zig").request;
-const http_modern = @import("core/core.zig").http_modern;
-const http_legacy = @import("core/core.zig").http_legacy;
-const mrtr_core = @import("core/core.zig").mrtr;
-const mrtr = @import("protocol/protocol.zig").mrtr;
+const era = @import("../libfx/mcp/core/core.zig").era;
+const catalog = @import("../libfx/mcp/core/core.zig").catalog;
+const request = @import("../libfx/mcp/core/core.zig").request;
+const http_modern = @import("../libfx/mcp/core/core.zig").http_modern;
+const http_legacy = @import("../libfx/mcp/core/core.zig").http_legacy;
+const mrtr_core = @import("../libfx/mcp/core/core.zig").mrtr;
+const mrtr = @import("../libfx/mcp/protocol/protocol.zig").mrtr;
 const http = @import("io/http.zig");
 const process = @import("io/process.zig");
-const stdio_conn = @import("core/core.zig").stdio_conn;
-const http_headers = @import("protocol/protocol.zig").http_headers;
-const tools = @import("protocol/protocol.zig").tools;
+const stdio_conn = @import("../libfx/mcp/core/core.zig").stdio_conn;
+const http_headers = @import("../libfx/mcp/protocol/protocol.zig").http_headers;
+const tools = @import("../libfx/mcp/protocol/protocol.zig").tools;
 const trace = @import("io/trace.zig");
-const wire = @import("protocol/protocol.zig").wire;
+const wire = @import("../libfx/mcp/protocol/protocol.zig").wire;
 const auth_client = @import("auth/client.zig");
 const oauth = @import("auth/oauth.zig");
-const elicitation = @import("protocol/protocol.zig").elicitation;
-const elicit_core = @import("core/core.zig").elicitation;
-const auth_core = @import("core/core.zig").auth;
-const subscription = @import("core/core.zig").subscription;
-const subscriptions = @import("protocol/protocol.zig").subscriptions;
+const elicitation = @import("../libfx/mcp/protocol/protocol.zig").elicitation;
+const elicit_core = @import("../libfx/mcp/core/core.zig").elicitation;
+const auth_core = @import("../libfx/mcp/core/core.zig").auth;
+const subscription = @import("../libfx/mcp/core/core.zig").subscription;
+const subscriptions = @import("../libfx/mcp/protocol/protocol.zig").subscriptions;
 
 /// Bytes of a line an excerpt keeps, before "...".
 const excerpt_max = 80;

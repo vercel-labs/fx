@@ -6,19 +6,19 @@
 const std = @import("std");
 
 /// JSON-RPC message decoding and encoding.
-pub const wire = @import("protocol/protocol.zig").wire;
+pub const wire = @import("../libfx/mcp/protocol/protocol.zig").wire;
 
 /// Tool list pages, the per-server tool store, and tool calls.
-pub const tools = @import("protocol/protocol.zig").tools;
+pub const tools = @import("../libfx/mcp/protocol/protocol.zig").tools;
 
 /// Multi round-trip requests: input_required rounds and retries.
-pub const mrtr = @import("protocol/protocol.zig").mrtr;
+pub const mrtr = @import("../libfx/mcp/protocol/protocol.zig").mrtr;
 
 /// Subscriptions: the listen request and what comes back on it.
-pub const subscriptions = @import("protocol/protocol.zig").subscriptions;
-pub const elicitation = @import("protocol/protocol.zig").elicitation;
+pub const subscriptions = @import("../libfx/mcp/protocol/protocol.zig").subscriptions;
+pub const elicitation = @import("../libfx/mcp/protocol/protocol.zig").elicitation;
 /// The one rule for the URL of an elicitation, which the host shares (`protocol/elicitation_url.zig`).
-pub const elicitation_url = @import("protocol/protocol.zig").elicitation_url;
+pub const elicitation_url = @import("../libfx/mcp/protocol/protocol.zig").elicitation_url;
 
 /// OAuth: discovery and the authorization code flow (pure), and the
 /// client `server` uses for one HTTP server.
@@ -29,7 +29,7 @@ pub const auth = struct {
 };
 
 /// Streamable HTTP request headers and x-mcp-header checks.
-pub const http_headers = @import("protocol/protocol.zig").http_headers;
+pub const http_headers = @import("../libfx/mcp/protocol/protocol.zig").http_headers;
 
 /// Runs one stdio server process.
 pub const stdio = @import("io/process.zig");
@@ -57,17 +57,17 @@ pub const trace = @import("io/trace.zig");
 /// Pure protocol machines, one per unit. Public so the dev labs and the
 /// Bun driver can exercise them directly; fx itself uses the engine API.
 pub const core = struct {
-    pub const request = @import("core/core.zig").request;
-    pub const stdio_conn = @import("core/core.zig").stdio_conn;
-    pub const era = @import("core/core.zig").era;
-    pub const catalog = @import("core/core.zig").catalog;
-    pub const http_modern = @import("core/core.zig").http_modern;
-    pub const http_legacy = @import("core/core.zig").http_legacy;
-    pub const mrtr = @import("core/core.zig").mrtr;
-    pub const auth = @import("core/core.zig").auth;
-    pub const subscription = @import("core/core.zig").subscription;
-    pub const elicitation = @import("core/core.zig").elicitation;
-    pub const engine = @import("core/core.zig").engine;
+    pub const request = @import("../libfx/mcp/core/core.zig").request;
+    pub const stdio_conn = @import("../libfx/mcp/core/core.zig").stdio_conn;
+    pub const era = @import("../libfx/mcp/core/core.zig").era;
+    pub const catalog = @import("../libfx/mcp/core/core.zig").catalog;
+    pub const http_modern = @import("../libfx/mcp/core/core.zig").http_modern;
+    pub const http_legacy = @import("../libfx/mcp/core/core.zig").http_legacy;
+    pub const mrtr = @import("../libfx/mcp/core/core.zig").mrtr;
+    pub const auth = @import("../libfx/mcp/core/core.zig").auth;
+    pub const subscription = @import("../libfx/mcp/core/core.zig").subscription;
+    pub const elicitation = @import("../libfx/mcp/core/core.zig").elicitation;
+    pub const engine = @import("../libfx/mcp/core/core.zig").engine;
 };
 
 test {
@@ -83,7 +83,7 @@ test {
     _ = auth.oauth;
     _ = auth.client;
     _ = http_headers;
-    _ = @import("protocol/protocol.zig").sse;
+    _ = @import("../libfx/mcp/protocol/protocol.zig").sse;
     _ = trace;
     _ = stdio;
     _ = http;

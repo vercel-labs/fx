@@ -5,7 +5,7 @@
 const std = @import("std");
 const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
-const mcp_contract = @import("../mcp/mcp.zig").mcp_contract;
+const mcp_contract = @import("../../libfx/mcp/mcp.zig").mcp_contract;
 const slack = @import("slack.zig");
 
 const Allocator = std.mem.Allocator;

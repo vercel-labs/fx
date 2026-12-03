@@ -19,8 +19,8 @@
 //! helper process stops what is left once the program is gone (`helper`).
 
 const std = @import("std");
-const core = @import("../core/core.zig").stdio_conn;
-const wire = @import("../protocol/protocol.zig").wire;
+const core = @import("../../libfx/mcp/core/core.zig").stdio_conn;
+const wire = @import("../../libfx/mcp/protocol/protocol.zig").wire;
 const lines = @import("lines.zig");
 const Budget = @import("budget.zig").Budget;
 const trace = @import("trace.zig");

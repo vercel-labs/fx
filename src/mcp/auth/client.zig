@@ -9,12 +9,12 @@
 //! to); the module never opens a browser.
 
 const std = @import("std");
-const core = @import("../core/core.zig").auth;
+const core = @import("../../libfx/mcp/core/core.zig").auth;
 const discovery = @import("discovery.zig");
 const oauth = @import("oauth.zig");
 const http = @import("../io/http.zig");
 const trace = @import("../io/trace.zig");
-const wire = @import("../protocol/protocol.zig").wire;
+const wire = @import("../../libfx/mcp/protocol/protocol.zig").wire;
 
 const Allocator = std.mem.Allocator;
 

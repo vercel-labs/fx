@@ -51,12 +51,12 @@ test {
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_data.zig");
     _ = @import("core/images/image_route.zig");
-    _ = @import("core/mcp/mcp.zig").elicitation;
-    _ = @import("core/mcp/mcp.zig").features_tools;
+    _ = @import("libfx/mcp/mcp.zig").elicitation;
+    _ = @import("libfx/mcp/mcp.zig").features_tools;
     _ = @import("core/tooling/toolbox.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");
-    _ = @import("core/mcp/mcp.zig").tool_result;
-    _ = @import("core/mcp/mcp.zig").tool_search;
+    _ = @import("libfx/mcp/mcp.zig").tool_result;
+    _ = @import("libfx/mcp/mcp.zig").tool_search;
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/output/diff.zig");
     _ = @import("core/mcp_host/config_file.zig");

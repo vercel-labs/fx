@@ -19,7 +19,7 @@
 # drivers), model-check tests/tla/mcp/ and tests/tla/mcp_host/ and drive the
 # MCP engine and fx along them. They run in parallel and take 7 to 28 minutes.
 # A pull request runs them only when it touches src/mcp/,
-# src/core/mcp_host/, src/core/mcp/, src/core/shared/net_connect.zig (the
+# src/core/mcp_host/, src/libfx/mcp/, src/core/shared/net_connect.zig (the
 # connect its model Connect.tla checks), those models, their drivers in
 # tests/tla/drivers/mcp/, tests/tla/drivers/mcp_host/, and
 # tests/tla/drivers/lib/, the shared TLC code in tests/tla/lib/ (the MCP
@@ -259,7 +259,7 @@ while IFS= read -r -d '' path; do
       require_subagent "$path: the session format or its storage, which the storage socket driver runs, changed" ;;
     src/core/hosts/*)
       require_libfx "$path: code libfx owns changed" ;;
-    src/mcp/* | src/core/mcp_host/* | src/core/mcp/* | src/core/shared/net_connect.zig)
+    src/mcp/* | src/core/mcp_host/* | src/libfx/mcp/* | src/core/shared/net_connect.zig)
       require_mcp "$path: MCP code changed" ;;
     # Each on a line of its own, so that a change to the list above never meets one to this.
     src/core/app/app_mcp_runtime.zig)

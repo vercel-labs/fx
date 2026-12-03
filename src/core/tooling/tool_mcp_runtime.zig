@@ -4,10 +4,10 @@ const capability_retrieval = @import("capability_retrieval.zig");
 const types = @import("../shared/types.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const context_limits = @import("../config/context_limits.zig");
-const elicitation = @import("../mcp/mcp.zig").elicitation;
-const mrtr = @import("../mcp/mcp.zig").mrtr;
-const mcp_contract = @import("../mcp/mcp.zig").mcp_contract;
-const access_policy = @import("../mcp/mcp.zig").access_policy;
+const elicitation = @import("../../libfx/mcp/mcp.zig").elicitation;
+const mrtr = @import("../../libfx/mcp/mcp.zig").mrtr;
+const mcp_contract = @import("../../libfx/mcp/mcp.zig").mcp_contract;
+const access_policy = @import("../../libfx/mcp/mcp.zig").access_policy;
 
 const Allocator = std.mem.Allocator;
 
@@ -64,11 +64,11 @@ pub const Binding = types.McpToolBinding;
 /// Who reads a call's result.
 pub const ResultView = enum {
     /// A command, through `fx mcp call`: not an envelope but the data itself,
-    /// from every content item the server sent (`src/core/mcp/tool_result.zig`
+    /// from every content item the server sent (`src/libfx/mcp/tool_result.zig`
     /// `commandData`).
     as_sent,
     /// The model: a text item that only repeats `structuredContent` goes when the
-    /// structured copy reaches the model whole (`src/core/mcp/tool_result.zig`).
+    /// structured copy reaches the model whole (`src/libfx/mcp/tool_result.zig`).
     model,
 };
 
