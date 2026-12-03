@@ -2060,6 +2060,67 @@ else:
                 expected_contract=self.good_link_contract(),
             )
 
+    def test_architecture_is_read_from_the_mach_header_row(self) -> None:
+        def header(path: str, cputype: str) -> str:
+            return (
+                f"{path}:\nMach header\n"
+                "      magic  cputype cpusubtype  caps    filetype ncmds sizeofcmds      flags\n"
+                f"MH_MAGIC_64   {cputype}        ALL  0x00     EXECUTE    15        728   NOUNDEFS DYLDLINK TWOLEVEL PIE\n"
+            )
+        self.assertEqual("arm64", macos._parse_architecture(header("/tmp/fx", "ARM64")))
+        # The binary's own path on the first line does not count.
+        self.assertEqual("x86_64", macos._parse_architecture(header("/tmp/macos-arm64/candidate", "X86_64")))
+        for invalid in (
+            header("/tmp/fx", "ARM64_32"),
+            # The candidate is 64-bit, so a 32-bit header row does not count.
+            header("/tmp/fx", "ARM64").replace("MH_MAGIC_64", "MH_MAGIC   "),
+            "/tmp/arm64/fx:\nMach header\n",
+            # A universal binary has a header row for each architecture.
+            header("/tmp/fx (architecture x86_64)", "X86_64") + header("/tmp/fx (architecture arm64)", "ARM64"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "architecture"):
+                macos._parse_architecture(invalid)
+
+    def test_a_profile_section_is_found_by_its_sectname_line(self) -> None:
+        metadata = self.good_candidate_metadata()
+        # A path that holds __llvm_prf_ is not a section.
+        validate_candidate_metadata(
+            dataclasses.replace(metadata, load_commands=metadata.load_commands + "Load command 3\ncmd LC_RPATH\npath /tmp/__llvm_prf_x (offset 12)\n"),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
+        for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_names", "__llvm_prf_bits"):
+            section = f"Load command 3\ncmd LC_SEGMENT_64\nsegname __DATA\nSection\n  sectname {name}\n   segname __DATA\n"
+            with self.subTest(name=name), self.assertRaisesRegex(PgsoError, "retains an LLVM profile section"):
+                validate_candidate_metadata(
+                    dataclasses.replace(metadata, load_commands=metadata.load_commands + section),
+                    expected_minos="13.0", expected_contract=self.good_link_contract(),
+                )
+
+    def test_a_profile_runtime_is_found_by_its_dependency_row(self) -> None:
+        metadata = self.good_candidate_metadata()
+        # The binary's own path on the first line is no dependency.
+        rows = metadata.dependencies.split("\n", 1)[1]
+        validate_candidate_metadata(
+            dataclasses.replace(metadata, dependencies="/tmp/libclang_rt.profile_dir/fx:\n" + rows),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
+        with self.assertRaisesRegex(PgsoError, "profile runtime dependency"):
+            validate_candidate_metadata(
+                dataclasses.replace(
+                    metadata,
+                    dependencies=metadata.dependencies + "\n\t/usr/local/lib/libclang_rt.profile_osx.dylib (compatibility version 1.0.0, current version 1.0.0)",
+                ),
+                expected_minos="13.0", expected_contract=self.good_link_contract(),
+            )
+        # Only a library's file name counts, not a folder above it.
+        validate_candidate_metadata(
+            dataclasses.replace(
+                metadata,
+                dependencies=metadata.dependencies + "\n\t/opt/libclang_rt.profile_dir/libfoo.dylib (compatibility version 1.0.0, current version 1.0.0)",
+            ),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
+
     def test_candidate_metadata_rejects_wrong_architecture_or_minos(self) -> None:
         cases = (
             ("architecture", "x86_64", "architecture"),
@@ -2081,7 +2142,7 @@ else:
         cases = (
             (
                 "dependencies",
-                "/tmp/libclang_rt.profile_osx.dylib",
+                "fx:\n\t@rpath/libclang_rt.profile_osx.dylib (compatibility version 1.0.0, current version 1.0.0)\n",
                 "profile runtime dependency",
             ),
             (

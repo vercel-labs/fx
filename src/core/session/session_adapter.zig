@@ -8878,6 +8878,13 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "",
             "{}",
             "{\"text\":\"ok\"}",
+            // Text as an array of numbers, which fx never writes: "ok", the
+            // escape ESC [2J, a byte that is not UTF-8, and nested text.
+            "{\"text\":[111,107]}",
+            "{\"text\":[27,91,50,74]}",
+            "{\"text\":[255]}",
+            "{\"messages\":[[27,91,50,74]]}",
+            "{\"call_id\":[99]}",
             // A context note (D93) and a saved runtime context (D94), as v2 writes them.
             "{\"text\":\"<scoped-rules from=\\\"sub/AGENTS.md\\\" scope=\\\"sub\\\">\\nR\\n</scoped-rules>\",\"sources\":[{\"path\":\"/w/sub/AGENTS.md\",\"stamp\":7}]}",
             "{\"text\":\"n\",\"sources\":[{\"path\":\"\",\"stamp\":0}]}",
@@ -8921,6 +8928,7 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"by\":\"someone_new\"}",
             "{\"by\":\"user\",\"by\":\"parent\"}",
             "{\"by\":\"\\u0075ser\"}",
+            "{\"by\":[117,115,101,114]}",
             // A request's recovery record, in upper case, cleared, and one
             // that is not hex.
             "{\"record\":\"abababababababababababababababababababababababababababababababab\"}",

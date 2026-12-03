@@ -1873,6 +1873,35 @@ fn manualCompactFailureMessage(err: anyerror) []const u8 {
     };
 }
 
+/// What `/compact` does once the compactor has found turns to compact, before
+/// any request: a `/compact` that finds none drops nothing, so it notes nothing.
+const ManualCompactStart = struct {
+    arena: Allocator,
+    ctx: *AcpContext,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    model: []const u8,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *const ManualCompactStart = @ptrCast(@alignCast(raw));
+        sendManualCompactionNote(self.arena, self.ctx, self.deps.agent_stream_provider, self.model);
+        try disarmManualCompactWarmer(@ptrCast(@constCast(self.deps)));
+    }
+};
+
+/// Sent before the compaction sends anything, so the client's stop, which
+/// sends `session/cancel`, still cancels it with nothing lost. A client that
+/// set `session.notices` gets an `info` Session Notice; any other gets agent
+/// text inside the `/compact` prompt. The model never reads it.
+fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_stream_provider.Provider, model: []const u8) void {
+    const note = agent_runtime.manualCompactionNote(arena, route, model, .stop_prompt) catch |err| {
+        debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
+        return;
+    } orelse return;
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, note) else ctx.sendAgentText(ctx.operationalMessageId(), note);
+    // A closed client or no memory drops the note; the compaction still answers its prompt.
+    sent catch |err| debug_trace.logf("acp", "dropped the manual compaction note: bytes={d}: {s}", .{ note.len, @errorName(err) });
+}
+
 fn handleManualCompact(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1926,6 +1955,7 @@ fn handleManualCompact(
     defer types.freeHistoryTurnSlice(alloc, history);
 
     const deps = agentRuntimeDeps(&ctx);
+    var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
     const provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities;
     const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
     var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, session.effort, session.fast_mode);
@@ -2000,7 +2030,7 @@ fn handleManualCompact(
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
         .activity_origin = .manual,
-        .before_summary = .{ .context = @ptrCast(@constCast(&deps)), .run_fn = disarmManualCompactWarmer },
+        .before_summary = .{ .context = &start, .run_fn = ManualCompactStart.run },
         .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,

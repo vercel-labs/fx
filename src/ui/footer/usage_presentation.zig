@@ -1887,7 +1887,8 @@ const month_models = [_]ModelRow{
     testRow("anthropic/claude-opus-5.5", 6551.12, 43312, 14_500_000_000),
     testRow("openai/gpt-5.6-luna", 14.10, 5396, 41_000_000),
     testRow("openai/gpt-6.1-sol", 11.02, 640, 29_000_000),
-    testRow("google/gemini-3.1-flash-lite-image-preview", 9.80, 212, 3_900_000),
+    // A test name, as long as a real long id, for the width checks.
+    testRow("google/test-model-with-a-long-id-for-width", 9.80, 212, 3_900_000),
     testRow("anthropic/claude-haiku-4.5", 6.12, 363, 9_100_000),
 };
 
@@ -2030,7 +2031,7 @@ test "the df view lines its numbers up under the headers at every width" {
         try testing.expect(std.mem.startsWith(u8, screen.row(header + 1), "  anthropi"));
         try testing.expect(std.mem.startsWith(u8, screen.row(header + 2), "  openai/g"));
         // Names stay whole once the longest fits beside spent and requests.
-        try testing.expectEqual(width >= gutter + 42 + modelColumnsWidth(.small), screen.find("google/gemini-3.1-flash-lite-image-preview") != null);
+        try testing.expectEqual(width >= gutter + 42 + modelColumnsWidth(.small), screen.find("google/test-model-with-a-long-id-for-width") != null);
         const model_spent = endColumn(screen.row(header), "spent").?;
         try testing.expectEqual(model_spent, endColumn(screen.row(header + 1), "$6,551.12").?);
         try testing.expectEqual(model_spent, endColumn(screen.row(header + 2), "$14.10").?);
@@ -2061,16 +2062,16 @@ test "the df view stays content-sized on wide terminals and drops columns on nar
     defer at_80.deinit();
     const h80 = at_80.row(at_80.find("  model").?);
     try testing.expect(std.mem.find(u8, h80, "share") == null and std.mem.find(u8, h80, "tokens") != null);
-    try testing.expect(at_80.find("google/gemini-3.1-flash-lite-image-preview") != null);
+    try testing.expect(at_80.find("google/test-model-with-a-long-id-for-width") != null);
     var at_72 = try draw(p, 72, 40);
     defer at_72.deinit();
     const h72 = at_72.row(at_72.find("  model").?);
     try testing.expect(std.mem.find(u8, h72, "tokens") == null and std.mem.find(u8, h72, "requests") != null);
-    try testing.expect(at_72.find("google/gemini-3.1-flash-lite-image-preview") != null);
+    try testing.expect(at_72.find("google/test-model-with-a-long-id-for-width") != null);
     // 40 columns: the long name is clipped in the middle, never wrapped.
     var at_40 = try draw(p, 40, 40);
     defer at_40.deinit();
-    try testing.expect(at_40.find("google/gemini-3.1-flash-lite-image-preview") == null);
+    try testing.expect(at_40.find("google/test-model-with-a-long-id-for-width") == null);
     try testing.expect(at_40.find("google") != null);
     try testing.expect(at_40.widest() <= 40);
 }

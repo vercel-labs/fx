@@ -4467,7 +4467,7 @@ test "embedded system prompt drops only terminal identity and rendering claims" 
 
 test "model prompt overlay is opt-in and transient guidance stays out of the base prompt" {
     try std.testing.expect(modelPromptOverlay("gpt-5.1") == null);
-    try std.testing.expect(modelPromptOverlay("claude-4.7-sonnet") == null);
+    try std.testing.expect(modelPromptOverlay("claude-sonnet-4-6") == null);
     try std.testing.expect(prompt_policy.modelPromptOverlay("gpt-5.1") == null);
     try expectDefaultPromptDoesNotContain("# Model-specific guidance");
     try expectDefaultPromptDoesNotContain("direct status, meta, or explanation question");
