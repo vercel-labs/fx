@@ -17201,6 +17201,52 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a removal after two digits and a redirection gets its note where bash runs it, and after a joined duration",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-bash-digits-risk-note-");
+      // bash reads `10>/dev/null` as a redirection only, so each of the first eight runs `rm`. dash reads
+      // `1\<newline>0` as `10` and passes it to timeout, also after a `$`.
+      const commands = [
+        "nice -n 5 10>/dev/null rm -rf /tmp/x",
+        "nice 10>/dev/null rm -rf /tmp/x",
+        "nice 10>/dev/null -n 5 rm -rf /tmp/x",
+        "nice -n 10>/dev/null 5 rm -rf /tmp/x",
+        "stdbuf -oL 10>/dev/null rm -rf /tmp/x",
+        "stdbuf -o 10>/dev/null L rm -rf /tmp/x",
+        "timeout 10>/dev/null 5 rm -rf /tmp/x",
+        "env 10>/dev/null CI=1 rm -rf /tmp/x",
+        "CI=$(echo 1) timeout 1\\\n0>/dev/null rm -rf /tmp/x",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`bash_digits_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "explicit rejection blocks execution with a failed terminal status",
     async () => {
       const root = createIsolatedRoot("fx-acp-permission-reject-");

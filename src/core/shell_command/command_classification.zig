@@ -168,8 +168,25 @@ pub fn base_command_token(command: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Returns the command tail after peeling only safe analysis prefixes.
+/// How a shell reads two or more digits right before `<` or `>`, as the `10`
+/// of `10>out`: dash, `/bin/sh` on Linux, and zsh read a word, and bash reads
+/// the file descriptor that the redirection opens.
+pub const RedirectDigits = enum { word, descriptor };
+
+/// Returns the command tail after peeling only safe analysis prefixes, as
+/// dash and zsh read them.
 pub fn analysis_command_tail(command: []const u8) []const u8 {
+    return analysisCommandTailAs(command, .word);
+}
+
+/// Returns the command tail after peeling only safe analysis prefixes, as
+/// bash reads them: `nice -n 5 10>/dev/null rm` runs `rm` in bash, and
+/// `nice -n 10>/dev/null rm` runs it in dash and zsh.
+pub fn bashAnalysisCommandTail(command: []const u8) []const u8 {
+    return analysisCommandTailAs(command, .descriptor);
+}
+
+fn analysisCommandTailAs(command: []const u8, digits: RedirectDigits) []const u8 {
     // What the tail is when the loop refuses a word: the command as written,
     // or, past a line whose prefixes the loop peeled, the lines after it.
     var original = command;
@@ -206,7 +223,7 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
         // A newline ends env's arguments, as it ends the command, and a word
         // that holds a here-document is refused.
         if (is_safe_env_command(token.text)) {
-            const env_arg = nextArgument(command, token.end) orelse return original;
+            const env_arg = nextArgument(command, token.end, digits) orelse return original;
             if (!is_env_assignment(env_arg.text) or !is_safe_env_assignment(env_arg.text)) return original;
             cursor = env_arg.end;
             peeled = true;
@@ -214,12 +231,12 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
         }
 
         if (is_safe_priority_prefix(token.text)) {
-            cursor = skip_nice_args(command, token.end) orelse return original;
+            cursor = skip_nice_args(command, token.end, digits) orelse return original;
             peeled = true;
             continue;
         }
         if (is_safe_stdio_prefix(token.text)) {
-            cursor = skip_stdbuf_args(command, token.end) orelse return original;
+            cursor = skip_stdbuf_args(command, token.end, digits) orelse return original;
             peeled = true;
             continue;
         }
@@ -231,7 +248,7 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
         // A newline ends timeout's arguments too: `timeout` on a line of its
         // own runs no command, and `5 rm` on the next line runs `5`.
         if (is_safe_timeout_prefix(token.text)) {
-            const duration = nextArgument(command, token.end) orelse return original;
+            const duration = nextArgument(command, token.end, digits) orelse return original;
             if (!is_timeout_duration(duration.text)) return original;
             cursor = duration.end;
             peeled = true;
@@ -543,7 +560,7 @@ fn is_accepted_command_identifier(token: []const u8) bool {
 /// control operator, where the command's arguments end. Null when a word is
 /// never closed, or when a word it reads holds a here-document, whose body on
 /// the lines after it is no command.
-fn nextArgument(command: []const u8, start: usize) ?struct { text: []const u8, start: usize, end: usize } {
+fn nextArgument(command: []const u8, start: usize, digits: RedirectDigits) ?struct { text: []const u8, start: usize, end: usize } {
     var cursor = start;
     while (true) {
         const at = skipArgumentBlanks(command, cursor);
@@ -552,7 +569,7 @@ fn nextArgument(command: []const u8, start: usize) ?struct { text: []const u8, s
         if (end == at) return .{ .text = "", .start = at, .end = at };
         const word = command[at..end];
         if (opensHereDocument(word)) return null;
-        const text = argumentPart(word);
+        const text = argumentPart(word, digits);
         if (text.len > 0) return .{ .text = text, .start = at, .end = end };
         cursor = end;
     }
@@ -577,12 +594,12 @@ fn skipArgumentBlanks(command: []const u8, start: usize) usize {
 /// The part of a shell word before its first redirection, which is all the
 /// program gets of it: `-o` of `-o> out`, and nothing of `> out`, `&> out`,
 /// or `2>&1`, whose digit names a file descriptor. Two or more digits, as the
-/// `10` of `10>out`, are an argument: bash and zsh read a file descriptor,
-/// but dash, `/bin/sh` on Linux, reads the word, so `nice -n 10>out rm -rf x`
-/// runs `rm` there. A `<` or `>` after a `\` or in a quote or substitution,
+/// `10` of `10>out`, are read as `digits` says: dash, `/bin/sh` on Linux, and
+/// zsh read the word, so `nice -n 10>out rm -rf x` runs `rm` there, and bash
+/// reads a file descriptor. A `<` or `>` after a `\` or in a quote or substitution,
 /// read as `word_end` reads them, is part of the argument, and a line
 /// continuation is no byte of it, as in `2\<newline>> out`.
-fn argumentPart(word: []const u8) []const u8 {
+fn argumentPart(word: []const u8, digits: RedirectDigits) []const u8 {
     var i: usize = 0;
     while (i < word.len) {
         switch (word[i]) {
@@ -590,7 +607,7 @@ fn argumentPart(word: []const u8) []const u8 {
                 i += 2;
                 continue;
             },
-            '<', '>' => return if (isRedirectionPrefix(word[0..i])) "" else word[0..i],
+            '<', '>' => return if (isRedirectionPrefix(word[0..i], digits)) "" else word[0..i],
             '&' => if (lex.byteAfterContinuations(word, i + 1) == '>') return word[0..i],
             else => {},
         }
@@ -646,14 +663,20 @@ pub fn opensHereDocument(command: []const u8) bool {
     return false;
 }
 
-/// Whether `text`, with its line continuations taken out, is empty or one
-/// digit, so a `<` or `>` right after it is only a redirection in every
-/// shell. bash and zsh also read more digits as a file descriptor, but dash
-/// reads them as a word.
-fn isRedirectionPrefix(text: []const u8) bool {
+/// Whether `text`, with its line continuations taken out, names no argument
+/// before a `<` or `>`: it is empty, or one digit, which every shell reads as
+/// a file descriptor, or more digits, which bash reads as one too, but dash
+/// and zsh read as a word.
+fn isRedirectionPrefix(text: []const u8, digits: RedirectDigits) bool {
     var bytes: JoinedBytes = .{ .text = text };
     const first = bytes.next() orelse return true;
-    return is_ascii_digit(first) and bytes.next() == null;
+    if (!is_ascii_digit(first)) return false;
+    return switch (digits) {
+        .word => bytes.next() == null,
+        .descriptor => while (bytes.next()) |byte| {
+            if (!is_ascii_digit(byte)) break false;
+        } else true,
+    };
 }
 
 /// The bytes of `text` with its line continuations taken out, as the shell
@@ -667,6 +690,11 @@ const JoinedBytes = struct {
         if (self.at >= self.text.len) return null;
         self.at += 1;
         return self.text[self.at - 1];
+    }
+
+    /// Whether no byte is left, past the line continuations at the end.
+    fn atEnd(self: *const JoinedBytes) bool {
+        return lex.skipLineContinuations(self.text, self.at) >= self.text.len;
     }
 };
 
@@ -688,11 +716,11 @@ fn joinedEql(text: []const u8, want: []const u8) bool {
 /// the arguments go with them, as in `nice -n 5 > out; rm`, up to the
 /// program or to what ends the command. Null when a word is never closed or
 /// holds a here-document.
-fn skip_nice_args(command: []const u8, start: usize) ?usize {
+fn skip_nice_args(command: []const u8, start: usize, digits: RedirectDigits) ?usize {
     var cursor = start;
-    const first = nextArgument(command, start) orelse return null;
+    const first = nextArgument(command, start, digits) orelse return null;
     if (joinedEql(first.text, "-n")) {
-        const value = nextArgument(command, first.end) orelse return null;
+        const value = nextArgument(command, first.end, digits) orelse return null;
         if (value.text.len == 0) return if (value.end >= command.len) start else value.end;
         cursor = value.end;
     } else {
@@ -705,7 +733,7 @@ fn skip_nice_args(command: []const u8, start: usize) ?usize {
     }
     // The program starts after the redirections that follow nice's own
     // arguments, or the command ends at an operator, a newline, or a comment.
-    const program = nextArgument(command, cursor) orelse return null;
+    const program = nextArgument(command, cursor, digits) orelse return null;
     return if (program.text.len == 0 and program.start >= command.len) cursor else program.start;
 }
 
@@ -715,16 +743,16 @@ fn skip_nice_args(command: []const u8, start: usize) ?usize {
 /// redirections after the last option go with it, up to the program or to
 /// the operator, newline, or comment that ends the command. Null when a word
 /// is never closed or holds a here-document.
-fn skip_stdbuf_args(command: []const u8, start: usize) ?usize {
+fn skip_stdbuf_args(command: []const u8, start: usize, digits: RedirectDigits) ?usize {
     var cursor = start;
     while (true) {
-        const option = nextArgument(command, cursor) orelse return null;
+        const option = nextArgument(command, cursor, digits) orelse return null;
         if (option.text.len == 0) return if (option.start >= command.len) cursor else option.start;
         // The program starts here, after any redirections before it.
         var bytes: JoinedBytes = .{ .text = option.text };
         if (bytes.next() != '-') return option.start;
         cursor = option.end;
-        if (stdbufOptionTakesMode(option.text)) cursor = (nextArgument(command, cursor) orelse return null).end;
+        if (stdbufOptionTakesMode(option.text)) cursor = (nextArgument(command, cursor, digits) orelse return null).end;
     }
 }
 
@@ -736,25 +764,24 @@ fn stdbufOptionTakesMode(option: []const u8) bool {
     return false;
 }
 
+/// Whether `token`, with its line continuations taken out, as the shell reads
+/// the `1\<newline>0` of `timeout 1\<newline>0`, is a duration: digits, one
+/// `.` before the last byte, and a unit of `s`, `m`, `h`, or `d` at the end.
 fn is_timeout_duration(token: []const u8) bool {
-    if (token.len == 0 or !is_ascii_digit(token[0])) return false;
-    var saw_digit = false;
+    var bytes: JoinedBytes = .{ .text = token };
+    const first = bytes.next() orelse return false;
+    if (!is_ascii_digit(first)) return false;
     var saw_dot = false;
-    for (token, 0..) |ch, i| {
-        if (is_ascii_digit(ch)) {
-            saw_digit = true;
-            continue;
-        }
-        if (ch == '.' and !saw_dot and i + 1 < token.len) {
+    while (bytes.next()) |ch| {
+        if (is_ascii_digit(ch)) continue;
+        const last = bytes.atEnd();
+        if (ch == '.' and !saw_dot and !last) {
             saw_dot = true;
             continue;
         }
-        if (i + 1 == token.len and (ch == 's' or ch == 'm' or ch == 'h' or ch == 'd')) {
-            return saw_digit;
-        }
-        return false;
+        return last and (ch == 's' or ch == 'm' or ch == 'h' or ch == 'd');
     }
-    return saw_digit;
+    return true;
 }
 
 fn is_ascii_lower(ch: u8) bool {
@@ -1385,16 +1412,19 @@ test "nice and stdbuf read the arguments they get, and a redirection is none of 
 }
 
 test "two or more digits before a redirection are an argument, as dash reads them" {
-    // dash, /bin/sh on Linux, reads the `10` of `10>/dev/null` as a word, so
-    // nice, stdbuf, and timeout get `10` and run `rm`. bash and zsh read a
-    // file descriptor there and fail, so the tail is the command dash runs.
+    // dash, /bin/sh on Linux, and zsh read the `10` of `10>/dev/null` as a
+    // word, so nice, stdbuf, and timeout get `10` and run `rm`. bash reads a
+    // file descriptor there and fails, so this tail is the command dash runs.
     for ([_][]const u8{
         "nice -n 10>/dev/null rm -rf /tmp/x",
         "nice -n 10</dev/null rm -rf /tmp/x",
+        "nice -n 01>/dev/null rm -rf /tmp/x",
         "stdbuf -o 10>/dev/null rm -rf /tmp/x",
         "timeout 10>/dev/null rm -rf /tmp/x",
         // The shell removes a line continuation first, so `1\<newline>0` is `10`.
         "nice -n 1\\\n0>/dev/null rm -rf /tmp/x",
+        "stdbuf -o 1\\\n0>/dev/null rm -rf /tmp/x",
+        "timeout 1\\\n0>/dev/null rm -rf /tmp/x",
     }) |command| {
         std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail(command)) catch |err| {
             std.debug.print("command: {s}\n", .{command});
@@ -1404,6 +1434,30 @@ test "two or more digits before a redirection are an argument, as dash reads the
     // One digit is a file descriptor in every shell, so `rm` is the value of
     // `-n`, and nice fails.
     try std.testing.expectEqualStrings("-rf /tmp/x", analysis_command_tail("nice -n 2>/dev/null rm -rf /tmp/x"));
+}
+
+test "bash reads two or more digits before a redirection as a file descriptor" {
+    // bash runs `rm` in each: `10>/dev/null` only redirects, so nice, stdbuf,
+    // timeout, and env get the words around it. dash and zsh pass `10` on.
+    for ([_][]const u8{
+        "nice -n 5 10>/dev/null rm -rf /tmp/x",
+        "nice 10>/dev/null rm -rf /tmp/x",
+        "nice 10>/dev/null -n 5 rm -rf /tmp/x",
+        "nice -n 10>/dev/null 5 rm -rf /tmp/x",
+        "stdbuf -oL 10>/dev/null rm -rf /tmp/x",
+        "stdbuf -o 10>/dev/null L rm -rf /tmp/x",
+        "timeout 10>/dev/null 5 rm -rf /tmp/x",
+        "env 10>/dev/null CI=1 rm -rf /tmp/x",
+    }) |command| {
+        std.testing.expectEqualStrings("rm -rf /tmp/x", std.mem.trimStart(u8, bashAnalysisCommandTail(command), " ")) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+    // Where dash and zsh pass the digits on, bash reads the same as they do
+    // when only one digit comes before the redirection.
+    try std.testing.expectEqualStrings("-rf /tmp/x", bashAnalysisCommandTail("nice -n 2>/dev/null rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", bashAnalysisCommandTail("nice -n 2>/dev/null 5 rm -rf /tmp/x"));
 }
 
 test "the tail reads the prefixes of the next line from its start" {
@@ -1571,7 +1625,7 @@ const fuzz_fragments = [_][]const u8{
     "|",    "&&",   "&",    ";",     ">",    "=",      "-",    "\u{e9}",
     "$(",   ")",    "${",   "}",     "`",    "$'",     "#",    "\r",
     "\\\n", ">|",   ">&",   "<",     "<<-",  "&>",     "2>",   "<<",
-    "<<<",  "<(",   ">(",
+    "<<<",  "<(",   ">(",   "10>",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1603,9 +1657,10 @@ fn fuzzClassification(_: void, smith: *std.testing.Smith) !void {
     // `<` bytes opens none.
     if (opensHereDocument(command)) try std.testing.expect(std.mem.count(u8, command, "<") >= 2);
 
-    const tail = analysis_command_tail(command);
-    try std.testing.expect(isWithin(command, tail));
-    try std.testing.expectEqual(@intFromPtr(command.ptr) + command.len, @intFromPtr(tail.ptr) + tail.len);
+    for ([_][]const u8{ analysis_command_tail(command), bashAnalysisCommandTail(command) }) |tail| {
+        try std.testing.expect(isWithin(command, tail));
+        try std.testing.expectEqual(@intFromPtr(command.ptr) + command.len, @intFromPtr(tail.ptr) + tail.len);
+    }
     if (terminal_exit_segment(command)) |segment| {
         try std.testing.expect(isWithin(command, segment) and segment.len > 0);
         try std.testing.expectEqualStrings(lex.trimCommand(segment), segment);
