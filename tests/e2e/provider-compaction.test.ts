@@ -1801,6 +1801,33 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  test.skipIf(!tmuxAvailable())("a /compact after a switch from a waiting Claude compaction to GPT-6 notes GPT-6's saved thinking, and the next message compacts on GPT-6", async () => {
+    const models = Object.values(FAMILIES).map((family) => ({ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    const claude = FAMILIES.anthropic.model, gpt = FAMILIES.openai.model;
+    await withTerminal(claude, { models }, async (terminal, { observed, counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      await switchModel(terminal, gpt);
+      await terminal.sendText("/compact");
+      await terminal.waitForPane((text) => noteCount(text, gpt) === 1, 15_000);
+      await terminal.waitForStableComposer(10_000);
+      // One note for each model, and a third /compact on GPT-6 only repeats its own.
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      const scrollback = await terminal.captureFullScrollback();
+      expect(noteCount(scrollback, claude)).toBe(1);
+      expect(noteCount(scrollback, gpt)).toBe(1);
+      const before = observed.length;
+      await runTurns(terminal, 7, 7);
+      expect(counts.provider).toBe(1);
+      expect(observed.slice(before).filter((request) => request.kind === "compaction").map((request) => request.model)).toEqual([gpt]);
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
   test.skipIf(!tmuxAvailable())("on Claude 4.5, a /compact that finds nothing to compact shows no note about saved thinking", async () => {
     const sonnet = "anthropic/claude-sonnet-4.5";
     await withTerminal(sonnet, {}, async (terminal, { counts }) => {

@@ -1840,9 +1840,9 @@ fn hasRerunMeta(obj: std.json.ObjectMap) bool {
 }
 
 fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcome {
-    if (session.session_rt.agent.compaction_requested) {
+    if (session.session_rt.agent.requested_compaction != null) {
         debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
-        session.session_rt.agent.compaction_requested = false;
+        session.session_rt.agent.requested_compaction = null;
     }
     return .{ .rpc_error = .{
         .code = ErrorCode.invalid_request,
