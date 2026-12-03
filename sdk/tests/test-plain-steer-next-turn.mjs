@@ -123,6 +123,7 @@ async function scenario(mode) {
     mode,
     firstStopReason: first.stopReason,
     steerOutcome: steerOutcome.outcome,
+    steerMessage: steerOutcome.message ?? null,
     steerRequests,
     nextRequestHasSteer: lastBody.includes(STEER),
     requests: bodies.length,

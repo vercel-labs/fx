@@ -691,6 +691,8 @@ A host that keeps a session's journal itself, such as fx's SDK, uses these metho
 
 `_sh.fx/journal/open` fails with `-32602` when the host doesn't list `sh.fx/journal`, because an open journal sends `_sh.fx/journal/append` and `_sh.fx/journal/flush`.
 
+Its `hostRunsWithdrawnInputs` boolean, default `false`, says that the host runs the inputs a turn ends with unplaced itself, as a durable host does. With `true`, the turn's end records each such input as withdrawn, so the host can run it next. With `false`, the turn keeps it and runs it in its next turn, as a steer that no journal holds does. A value that isn't a boolean fails with `-32602`.
+
 A journaled turn's `session/prompt` carries its host's bookkeeping in `_meta`: `sh.fx/inputId` and `sh.fx/inputAccepted` for the follow-up it runs, `sh.fx/turnId`, `sh.fx/yieldAt`, and for a resumed turn `sh.fx/continueRecovery`, `sh.fx/freshOutput`, and `sh.fx/rerun`. An image block carries `sh.fx/attachment` in place of `data`, and `sh.fx/storedImage` when the host already stored it. "Keys fx used before sh.fx" describes each key.
 
 ### Hooks

@@ -4119,6 +4119,9 @@ fn flushJournal(session: *server.ActiveSessionState, alloc: Allocator) !void {
 /// they still belong to it. The caller holds `session_write_mutex`.
 /// `backing` owns the queued steering.
 fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *server.ActiveSessionState, journal: *libfx_journal.Journal) !void {
+    // Only a host that runs withdrawn inputs takes them out here. Otherwise they stay queued, and the
+    // turn's end holds them for its next turn, as a plain session does.
+    if (!journal.host_runs_withdrawn) return;
     const ids = try session.steering.takeUnplacedInputs(backing, alloc);
     defer {
         for (ids) |id| alloc.free(id);
