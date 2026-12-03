@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
 import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
@@ -41,19 +41,19 @@ const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the tool
 
 type Root = { root: string; home: string; workspace: string; wireLogPath: string };
 
-let cleanup: string | null = null;
+const cleanupRoots: string[] = [];
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
 
 afterEach(() => {
   gateway?.stop();
   gateway = null;
-  if (cleanup) cleanupIsolatedTestHome(cleanup);
-  cleanup = null;
+  for (const dir of cleanupRoots.splice(0)) cleanupIsolatedTestHome(dir);
 });
 
 function createRoot(): Root {
-  const root = realpathSync(createIsolatedTestHome());
-  cleanup = root;
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-toolbox-")));
+  cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const wireLogPath = join(root, "mcp-wire.jsonl");

@@ -9022,7 +9022,8 @@ describe("cli: workspace access", () => {
 
 describe("cli: MCP profile", () => {
   test("status and list start no MCP server, and doctor and show connect it", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-mcp-inspect-")));
+    // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+    const root = realpathSync(mkdtempSync(join("/tmp", "fx-cli-mcp-inspect-")));
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     const pidPath = join(root, "mcp.pid");

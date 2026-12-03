@@ -1632,7 +1632,8 @@ test("ACP finishes a provider search the turn ended before it finished", async (
 }, 45000);
 
 function createIsolatedRoot(prefix: string) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", prefix)));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const external = join(root, "external");

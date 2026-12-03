@@ -49,7 +49,7 @@ const inheritedKeychainDisable = process.env.FX_DISABLE_KEYCHAIN;
 
 type AuthFixture = ReturnType<typeof startAuthFixture>;
 
-let cleanupRoot: string | null = null;
+const cleanupRoots: string[] = [];
 let upstream: ReturnType<typeof startModernMcpHttpFixture> | null = null;
 let legacyStreamable:
   | ReturnType<typeof startLegacyStreamableHttpFixture>
@@ -178,14 +178,13 @@ afterEach(async () => {
   const activeUpstream = upstream;
   const activeLegacyStreamable = legacyStreamable;
   const activeTokenProxy = tokenProxy;
-  const activeCleanupRoot = cleanupRoot;
+  const activeCleanupRoots = cleanupRoots.splice(0);
   tui = null;
   gateway = null;
   auth = null;
   upstream = null;
   legacyStreamable = null;
   tokenProxy = null;
-  cleanupRoot = null;
 
   if (activeTui) await activeTui.kill();
   activeGateway?.stop();
@@ -193,8 +192,8 @@ afterEach(async () => {
   activeAuth?.stop();
   activeUpstream?.stop();
   activeLegacyStreamable?.stop();
-  if (activeCleanupRoot) {
-    rmSync(activeCleanupRoot, { recursive: true, force: true });
+  for (const dir of activeCleanupRoots) {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -626,8 +625,9 @@ function createRoot(
   clientId = "fx-mcp-auth-test",
   startupMs = 5_000,
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mcp-auth-")));
-  cleanupRoot = root;
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-auth-")));
+  cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const bin = join(root, "bin");
