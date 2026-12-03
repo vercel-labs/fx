@@ -2490,6 +2490,31 @@ describe("mod connections in fx models and fx provider", () => {
     }
   }, 60000);
 
+  test.skipIf(!tmuxAvailable())("/provider verc, Down, Tab keeps the vercel connection highlighted, so Enter switches to it", async () => {
+    const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      addSettingsConnection(f, "vercel");
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider verc");
+      await waitForPane(session, (text) => text.includes("settings"), 10_000);
+      await session.sendKeys("Down");
+      await session.sendKeys("Tab");
+      await session.sendKeys("Enter");
+      await session.waitForText(`Switched to vercel with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("vercel");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
   test.skipIf(!tmuxAvailable())("/status after a switch from the gateway to an auth-free connection names the configured provider, not AI_GATEWAY_API_KEY", async () => {
     const f = fixture(() => completion("local-model", "unused"));
     let session: TmuxSession | null = null;

@@ -249,8 +249,11 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn navigate(app: *App, delta: i32) void {
             if (comptime !supported(App)) return;
-            if (columnStatus(app) != null) return;
             if (!hasQuery(app)) return;
+            if (columnStatus(app)) |status| {
+                debug_trace.logf("provider", "provider picker ignored navigate reason={t}", .{status});
+                return;
+            }
             const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
             var column: ColumnBuffer = .{};
             const count = columnOptions(app, query, &column);
@@ -269,14 +272,18 @@ pub fn Runtime(comptime App: type) type {
         /// composer replacement does), so the stage is re-established after.
         pub fn autocomplete(app: *App) !void {
             if (comptime !supported(App)) return;
-            if (columnStatus(app) != null) return;
             if (!hasQuery(app)) return;
+            if (columnStatus(app)) |status| {
+                debug_trace.logf("provider", "provider picker ignored tab reason={t}", .{status});
+                return;
+            }
             const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
             const stage = query.stage;
             if (stage == .api_key) return;
             var column: ColumnBuffer = .{};
             _ = columnOptions(app, query, &column);
-            const selected = selectedLabel(app, query, &column) orelse return;
+            const picked = selectedIndex(app, query, &column) orelse return;
+            const selected = column.labels[picked];
 
             const picker = &app.input_runtime.picker;
             const prefix = try app.alloc.dupe(u8, query.prefix);
@@ -287,7 +294,17 @@ pub fn Runtime(comptime App: type) type {
             defer app.alloc.free(method_slug);
 
             switch (stage) {
-                .provider => try setComposerText(app, "{s}{s}", .{ prefix, selected }),
+                .provider => {
+                    try setComposerText(app, "{s}{s}", .{ prefix, selected });
+                    // The rewrite clears the highlight, and the built-in row
+                    // now comes first for the same text. Keep a connection
+                    // highlighted, so Enter still switches to it.
+                    const row = column.provider_rows[picked];
+                    switch (row) {
+                        .builtin => {},
+                        .configured => highlightProviderRow(app, row),
+                    }
+                },
                 .method => {
                     try setComposerText(app, "{s}{s} {s}", .{ prefix, provider_slug, selected });
                     try picker.beginProviderPickerFlow(app.alloc, provider_slug, "", .method);
@@ -579,6 +596,9 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("provider", "team list dropped reason=picker_moved", .{});
                 var dropped = loaded;
                 if (dropped) |*selection| selection.deinit(app.alloc) else |_| {}
+                // An open picker still shows the loading line until a redraw;
+                // the list is gone now, so draw its rows without another key.
+                if (active != null) app.shell.render_requests.request(.footer);
                 return;
             }
             const provider = provider_catalog.parse(
@@ -687,13 +707,30 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        fn selectedLabel(
-            app: *App,
-            query: picker_state.ProviderPickerQuery,
-            column: *const ColumnBuffer,
-        ) ?[]const u8 {
-            const index = selectedIndex(app, query, column) orelse return null;
-            return column.labels[index];
+        /// Puts the provider highlight on `row` in the column that the
+        /// composer's new text lists. A row the new text no longer lists keeps
+        /// the reset highlight.
+        fn highlightProviderRow(app: *App, row: ProviderRow) void {
+            const query = app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) orelse return;
+            if (query.stage != .provider) return;
+            var column: ColumnBuffer = .{};
+            const count = columnOptions(app, query, &column);
+            for (column.provider_rows[0..count], 0..) |candidate, index| {
+                if (!std.meta.eql(candidate, row)) continue;
+                pinProviderHighlight(app, index, count);
+                return;
+            }
+        }
+
+        fn pinProviderHighlight(app: *App, index: usize, count: usize) void {
+            const picker = &app.input_runtime.picker;
+            picker.provider_column_index = index;
+            picker.provider_column_window_start = list_window.updateEdgeStart(
+                0,
+                count,
+                index,
+                list_window.default_max_picker_rows,
+            );
         }
 
         /// The row Enter acts on: the row the typed text names, else the
@@ -774,13 +811,7 @@ pub fn Runtime(comptime App: type) type {
             const count = provider_picker_catalog.providerOptions(&slugs);
             for (slugs[0..count], 0..) |candidate, index| {
                 if (!std.mem.eql(u8, candidate, slug)) continue;
-                app.input_runtime.picker.provider_column_index = index;
-                app.input_runtime.picker.provider_column_window_start = list_window.updateEdgeStart(
-                    0,
-                    count,
-                    index,
-                    list_window.default_max_picker_rows,
-                );
+                pinProviderHighlight(app, index, count);
                 return;
             }
         }
@@ -1374,20 +1405,65 @@ test "Tab and the arrows act on no row while the column shows a loading status" 
     const rt = Runtime(ColumnTestApp);
 
     // The team list loads, then the credentials are checked: both show one
-    // status line in place of the options.
-    for ([_]bool{ true, false }) |teams_loading| {
-        app.auth.team_list_loading = teams_loading;
-        app.auth.inventory_refresh_active = !teams_loading;
+    // status line in place of the options. With both flags set, the credential
+    // check owns the line.
+    const Case = struct { teams_loading: bool, inventory_refresh: bool, label: []const u8 };
+    const cases = [_]Case{
+        .{ .teams_loading = true, .inventory_refresh = false, .label = auth_runtime.team_list_loading_label },
+        .{ .teams_loading = false, .inventory_refresh = true, .label = "checking credentials..." },
+        .{ .teams_loading = true, .inventory_refresh = true, .label = "checking credentials..." },
+    };
+    for (cases) |case| {
+        app.auth.team_list_loading = case.teams_loading;
+        app.auth.inventory_refresh_active = case.inventory_refresh;
         try app.input_runtime.textReplacementState().replace(alloc, "/provider ");
         app.input_runtime.picker.provider_column_index = 0;
 
         var column: ColumnBuffer = .{};
         fillColumn(&app, .provider, "", &column);
         try std.testing.expectEqual(@as(usize, 1), column.count);
+        try std.testing.expectEqualStrings(case.label, column.labels[0]);
 
         try rt.autocomplete(&app);
         try std.testing.expectEqualStrings("/provider ", app.input_runtime.edit_state.input.items);
         rt.navigate(&app, 1);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.provider_column_index);
     }
+}
+
+test "Tab on a highlighted connection named vercel keeps that connection highlighted" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, 1);
+    defs[0] = .{
+        .id = "vercel",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11434/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    // `verc` matches the built-in Vercel row (0) and the connection (1). The
+    // highlight rests on the connection.
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider verc");
+    const picker = &app.input_runtime.picker;
+    picker.provider_column_index = 1;
+
+    try rt.autocomplete(&app);
+    try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
+
+    // The composer now reads `vercel`. The highlight must stay on the
+    // connection, so Enter switches to it and does not open Vercel methods.
+    var column: ColumnBuffer = .{};
+    fillColumn(&app, .provider, "vercel", &column);
+    try std.testing.expectEqual(@as(usize, 2), column.count);
+    try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[1]);
+    try std.testing.expectEqual(@as(usize, 1), picker.provider_column_index);
 }
