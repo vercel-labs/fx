@@ -1495,6 +1495,33 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
     );
   }
 
+  for (const scenario of [
+    { name: "theme off in settings.json starts in the terminal's own colors", options: { settingsTheme: "off" } },
+    { name: "FX_THEME=off wins over a settings.json theme", options: { fxTheme: "off", settingsTheme: "geist" } },
+  ]) {
+    test(
+      scenario.name,
+      async () => {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-off-")));
+        try {
+          const { pane, escapes, stderrPath } = await startThemedSession(root, {}, { ...scenario.options, colorFgBg: "15;0" });
+          expect(pane).toContain("Run /help for commands");
+          expect(escapes).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+          expect(escapes).toContain("\x1b[90m");
+          expect(pane).not.toContain("theme:");
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) {
+            await session.kill();
+            session = null;
+          }
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "settings-pinned variant ignores live terminal mode flips",
     async () => {

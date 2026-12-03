@@ -1011,6 +1011,22 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await s.sendText("/theme nope");
       await s.waitForText("no theme named nope; choose geist, breadbin, dotmatrix, or beige", 5_000);
 
+      // off redraws everything, earlier text included, in the terminal's own
+      // colors: no 256-color or truecolor escape is left.
+      await s.sendText("/theme OFF");
+      await s.waitForText("theme: off", 5_000);
+      await s.waitForPane((current) => current.includes("theme: off"), 5_000);
+      const offEscapes = await s.capturePaneEscapes();
+      expect(offEscapes).not.toMatch(/\x1b\[[0-9;]*[34]8;[25];/);
+      expect(offEscapes).toContain("\x1b[90m");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("off");
+
+      await s.sendText("/theme fx");
+      await s.waitForText("theme: fx", 5_000);
+      // fx's own dark hint color is back.
+      expect(await s.capturePaneEscapes()).toContain("\x1b[38;5;255m");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBe("fx");
+
       expect(gateway!.requests).toHaveLength(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },

@@ -72,11 +72,11 @@ test "a theme picked after an FX_THEME pin lets terminal mode updates in" {
     try env.put("FX_THEME", "dark");
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
-    defer shared_theme.setSource(null, false);
+    defer shared_theme.setSource(null, .none);
 
-    shared_theme.setSource(null, true);
+    shared_theme.setSource(null, .dark);
     try std.testing.expect(themeInputLocked());
-    shared_theme.setSource("geist", false);
+    shared_theme.setSource("geist", .none);
     try std.testing.expect(!themeInputLocked());
 }
 
@@ -189,7 +189,6 @@ pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
 
 // Explicit theme overrides skip OSC 11, leaving `rgb` null for fallback shading.
 pub const explicitThemeOverride = theme_detection.explicitThemeOverride;
-pub const explicitThemeName = theme_detection.explicitThemeName;
 pub const detectTheme = theme_detection.detectTheme;
 pub const parseOsc11Response = theme_protocol.parseOsc11Response;
 pub const truecolorSupportedForValues = theme_protocol.truecolorSupportedForValues;
@@ -926,12 +925,12 @@ pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
 test "diff markers are monochrome by default and colored for selected themes" {
     const saved_truecolor = truecolorIsEnabled();
     defer {
-        shared_theme.setSource(null, false);
+        shared_theme.setSource(null, .none);
         setTruecolorSupport(saved_truecolor);
         initTheme(false, null);
     }
 
-    shared_theme.setSource(null, false);
+    shared_theme.setSource(null, .none);
     setTruecolorSupport(true);
     initTheme(false, null);
     try std.testing.expectEqualStrings("", diff_added_marker_style);
@@ -942,7 +941,7 @@ test "diff markers are monochrome by default and colored for selected themes" {
 
     // Explicit builtin pins are configured themes even though they use the
     // same palette as the terminal-following default.
-    shared_theme.setSource(null, true);
+    shared_theme.setSource(null, .dark);
     initTheme(false, null);
     try std.testing.expectEqualStrings(shared_theme.fx_dark.diff_added_marker_truecolor, diff_added_marker_style);
     try std.testing.expectEqualStrings(shared_theme.fx_dark.diff_removed_marker_truecolor, diff_removed_marker_style);
@@ -953,7 +952,7 @@ test "diff markers are monochrome by default and colored for selected themes" {
 
     // A named theme remains explicitly selected when its file is missing and
     // startup falls back to the builtin variant.
-    shared_theme.setSource("missing-light", false);
+    shared_theme.setSource("missing-light", .none);
     initTheme(true, null);
     try std.testing.expectEqualStrings(shared_theme.fx_light.diff_added_marker_fallback, diff_added_marker_style);
     try std.testing.expectEqualStrings(shared_theme.fx_light.diff_removed_marker_fallback, diff_removed_marker_style);

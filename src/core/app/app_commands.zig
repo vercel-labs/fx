@@ -2338,18 +2338,21 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     const App = @TypeOf(app.*);
     const value = std.mem.trim(u8, rest, " \t");
     if (value.len == 0) {
-        const current = shared_theme.sourceName() orelse if (shared_theme.variantPinned())
-            (if (shared_theme.current().light) "light" else "dark")
-        else
-            "fx (follows the terminal)";
+        const current = shared_theme.sourceName() orelse switch (shared_theme.sourcePin()) {
+            .off => "off",
+            .light => "light",
+            .dark => "dark",
+            .none => "fx (follows the terminal)",
+        };
         const body = try app.alloc.print("{f} · choose {s}", .{ text_utils.terminalSafe(current), named_theme_choices });
         defer app.alloc.free(body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body }, true);
         return;
     }
-    const known = switch (shared_theme.classifyValue(value).?) {
-        .pin_light, .pin_dark => true,
-        .custom => |name| themes.themeLoads(app.alloc, name),
+    const parsed = themes.parseValue(value).?;
+    const known = switch (parsed) {
+        .named => |name| themes.themeLoads(app.alloc, name),
+        else => true,
     };
     if (!known) {
         const body = try app.alloc.print("no theme named {f}; choose {s}", .{ text_utils.terminalSafe(value), named_theme_choices });
@@ -2359,11 +2362,11 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     }
     if (comptime !@hasDecl(App, "applyThemeSetting")) return;
 
-    const named_applied = try app.applyThemeSetting(value);
+    const named_applied = try app.applyThemeSetting(parsed.text());
     // A host that owns configuration, such as a browser, has no settings
     // file, so the theme lasts for this session there.
     if (comptime !runtime_profile.allows(App, .js_host_config)) {
-        const patch: config_runtime.UserSettingsPatch = .{ .theme = value };
+        const patch: config_runtime.UserSettingsPatch = .{ .theme = parsed.text() };
         var attempt = config_runtime.attemptUserPreferences(app.alloc, patch);
         defer attempt.deinit(app.alloc);
         switch (attempt) {
@@ -2380,7 +2383,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = env_body }, true);
     };
 
-    const is_named = shared_theme.classifyValue(value).? == .custom;
+    const is_named = parsed == .named;
     if (is_named and !named_applied) {
         // fx applies a named theme only in a terminal of its own mode.
         const mode = if (shared_theme.current().light) "light" else "dark";
@@ -2389,7 +2392,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
         return;
     }
-    const applied_body = try app.alloc.print("{f}", .{text_utils.terminalSafe(value)});
+    const applied_body = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.text())});
     defer app.alloc.free(applied_body);
     try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = applied_body }, true);
 }
@@ -3876,13 +3879,13 @@ test "/theme quotes the typed name, FX_THEME, and the saved theme as text" {
     try env.put("FX_THEME", "\x1b[31mINJECTED_ENV\x1b[0m");
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
-    defer shared_theme.setSource(null, false);
+    defer shared_theme.setSource(null, .none);
 
     var app = ThemeCommandTestApp{ .alloc = alloc };
     defer app.deinit();
     try handleThemeCommand(&app, "\x1b[31mtyped\x1b]0;owned\x07");
     try handleThemeCommand(&app, "geist");
-    shared_theme.setSource("\x1b[2Jsaved", false);
+    shared_theme.setSource("\x1b[2Jsaved", .none);
     try handleThemeCommand(&app, "");
 
     try std.testing.expect(text_utils.isTerminalSafeText(app.notices.items));
@@ -3912,7 +3915,7 @@ test "/theme accepts a theme from an enabled mod" {
     try env.put("HOME", home);
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
-    defer shared_theme.setSource(null, false);
+    defer shared_theme.setSource(null, .none);
     var app = ThemeCommandTestApp{ .alloc = alloc };
     defer app.deinit();
     try handleThemeCommand(&app, "modocean");

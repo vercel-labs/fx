@@ -104,6 +104,9 @@ pub const Theme = struct {
     /// text and everything else fx writes without a color. Null leaves the
     /// terminal's own color.
     foreground: ?Rgb = null,
+    /// Only the terminal's own colors: its default text color and its 16
+    /// palette colors, with bold and reverse, and no fills.
+    palette_only: bool = false,
     syntax: SyntaxPalette,
 };
 
@@ -197,6 +200,101 @@ pub const fx_light: Theme = .{
 
 pub fn builtin(light: bool) Theme {
     return if (light) fx_light else fx_dark;
+}
+
+/// The `off` theme: the terminal's own colors, so its color scheme shows
+/// through. `light` records the terminal's mode; the colors are the same.
+pub fn off(light: bool) Theme {
+    var theme = off_palette;
+    theme.light = light;
+    return theme;
+}
+
+/// The SGR parameters each `off` slot draws with: the terminal's default
+/// text color (39), its 16 palette colors, bold (1), and reverse (7).
+fn offParams(comptime slot: []const u8) []const u8 {
+    const table = .{
+        .{ "39", .{ "hint_style", "system_notice_text_style", "user_card_marker_style", "operator_style", "punctuation_style", "variable_style" } },
+        .{ "1;39", .{ "tag_style", "subtitle_style", "system_notice_label_style", "selected_completion_style", "heading_open" } },
+        .{ "90", .{ "divider_style", "statusline_style", "dim_style", "quote_open", "list_marker_open", "rule_open", "tool_stdout_style", "comment_style" } },
+        .{ "33", .{ "warning_style", "number_style", "constant_style", "agent_3_style" } },
+        .{ "32", .{ "green_style", "diff_added_style", "diff_added_marker_truecolor", "diff_added_marker_fallback", "string_style", "task_completed_open", "agent_2_style" } },
+        .{ "31", .{ "red_style", "diff_removed_style", "diff_removed_marker_truecolor", "diff_removed_marker_fallback", "tool_stderr_style", "agent_1_style" } },
+        .{ "1;32", .{"diff_added_word_style"} },
+        .{ "1;31", .{"diff_removed_word_style"} },
+        .{ "36", .{ "permission_auto_style", "accent_style", "user_card_accent_style", "inline_code_open", "type_style", "agent_6_style" } },
+        .{ "34", .{ "link_style", "function_style", "code_function_style", "agent_4_style" } },
+        .{ "35", .{ "keyword_style", "agent_5_style" } },
+        .{ "7", .{"approval_button_inactive_style"} },
+    };
+    inline for (table) |row| {
+        inline for (row[1]) |name| {
+            if (comptime std.mem.eql(u8, name, slot)) return row[0];
+        }
+    }
+    @compileError("no off color for theme slot " ++ slot);
+}
+
+/// Each slot's escape from `offParams`, with leading zeros on its last
+/// parameter for each earlier slot that has the same one. Terminals read
+/// `\x1b[090m` as `\x1b[90m`, and the retint can tell every slot apart.
+const off_palette: Theme = blk: {
+    @setEvalBranchQuota(200_000);
+    var theme: Theme = fx_dark;
+    theme.name = "off";
+    theme.foreground = null;
+    theme.palette_only = true;
+    var seen: [style_slot_count][]const u8 = undefined;
+    var index: usize = 0;
+    const slot_names = offSlotNames();
+    for (slot_names) |slot| {
+        const params = offParams(slot);
+        var repeats: usize = 0;
+        for (seen[0..index]) |earlier| {
+            if (std.mem.eql(u8, earlier, params)) repeats += 1;
+        }
+        seen[index] = params;
+        const last_start = if (std.mem.findScalarLast(u8, params, ';')) |at| at + 1 else 0;
+        const escape = "\x1b[" ++ params[0..last_start] ++ zeroRun(repeats) ++ params[last_start..] ++ "m";
+        setSlotByName(&theme, slot, escape);
+        index += 1;
+    }
+    break :blk theme;
+};
+
+fn zeroRun(comptime count: usize) []const u8 {
+    var text: []const u8 = "";
+    for (0..count) |_| text = text ++ "0";
+    return text;
+}
+
+/// Every escape slot's field name, in `style_slot_count` order.
+fn offSlotNames() [style_slot_count][]const u8 {
+    var names: [style_slot_count][]const u8 = undefined;
+    var index: usize = 0;
+    const theme_info = @typeInfo(Theme).@"struct";
+    for (theme_info.field_names, theme_info.field_types) |field_name, field_type| {
+        if (field_type == []const u8 and !std.mem.eql(u8, field_name, "name")) {
+            names[index] = field_name;
+            index += 1;
+        }
+    }
+    const syntax_info = @typeInfo(SyntaxPalette).@"struct";
+    for (syntax_info.field_names, syntax_info.field_types) |field_name, field_type| {
+        if (field_type == []const u8) {
+            names[index] = field_name;
+            index += 1;
+        }
+    }
+    return names;
+}
+
+fn setSlotByName(theme: *Theme, comptime slot: []const u8, escape: []const u8) void {
+    if (@hasField(Theme, slot)) {
+        @field(theme, slot) = escape;
+    } else {
+        @field(theme.syntax, slot) = escape;
+    }
 }
 
 // --- Escape slots ---
@@ -440,33 +538,21 @@ pub fn activate(theme: Theme) void {
     active_theme = theme;
 }
 
-pub const ThemeChoice = union(enum) {
-    pin_light,
-    pin_dark,
-    custom: []const u8,
-};
-
-/// Classifies a configured theme value (FX_THEME or the settings "theme"
-/// key): light/dark pin the builtin variant, anything else names a theme file
-/// under ~/.fx/themes.
-pub fn classifyValue(value: []const u8) ?ThemeChoice {
-    if (value.len == 0) return null;
-    if (std.ascii.eqlIgnoreCase(value, "light")) return .pin_light;
-    if (std.ascii.eqlIgnoreCase(value, "dark")) return .pin_dark;
-    return .{ .custom = value };
-}
+/// A theme the configuration fixes, which terminal light/dark flips leave
+/// alone: fx's own light or dark colors, or `off`.
+pub const Pin = enum { none, light, dark, off };
 
 /// Where the active theme came from: the configured custom theme file key (so
-/// live terminal flips can re-resolve it), and whether a light/dark variant is
-/// pinned by configuration. Recorded once at startup by the app lifecycle.
+/// live terminal flips can re-resolve it), and the pin the configuration
+/// chose. Recorded once at startup by the app lifecycle, and by `/theme`.
 /// The name is copied into bounded internal storage: callers never donate
 /// memory, and the bound matches a theme name's (`themes.validThemeName`).
 var source_name_buf: [64]u8 = undefined;
 var source_name_len: usize = 0;
 var source_name_set: bool = false;
-var variant_pinned: bool = false;
+var source_pin: Pin = .none;
 
-pub fn setSource(name: ?[]const u8, pinned: bool) void {
+pub fn setSource(name: ?[]const u8, pin: Pin) void {
     source_name_set = false;
     source_name_len = 0;
     if (name) |value| {
@@ -478,7 +564,7 @@ pub fn setSource(name: ?[]const u8, pinned: bool) void {
             debug_trace.logf("theme", "theme_source_name_too_long len={d}", .{value.len});
         }
     }
-    variant_pinned = pinned;
+    source_pin = pin;
 }
 
 pub fn sourceName() ?[]const u8 {
@@ -486,8 +572,12 @@ pub fn sourceName() ?[]const u8 {
     return source_name_buf[0..source_name_len];
 }
 
+pub fn sourcePin() Pin {
+    return source_pin;
+}
+
 pub fn variantPinned() bool {
-    return variant_pinned;
+    return source_pin != .none;
 }
 
 // --- Hex colors and terminal capability resolution ---
@@ -1298,6 +1388,33 @@ test "applied themes keep one copy of each theme and outlive the memory it came 
     try std.testing.expectEqual(@as(usize, 2), applied.kept.items.len);
 }
 
+test "off draws every slot in the terminal's own colors, each with its own escape" {
+    const theme = off(true);
+    try std.testing.expect(theme.light);
+    try std.testing.expect(!off(false).light);
+    try std.testing.expect(theme.palette_only);
+    try std.testing.expect(theme.foreground == null);
+    try std.testing.expectEqualStrings("off", theme.name);
+    for (0..style_slot_count) |index| {
+        const escape = styleSlot(theme, index);
+        try std.testing.expect(escape.len <= max_restorable_open_bytes);
+        try std.testing.expect(std.mem.startsWith(u8, escape, "\x1b[") and std.mem.endsWith(u8, escape, "m"));
+        var params = std.mem.splitScalar(u8, escape[2 .. escape.len - 1], ';');
+        while (params.next()) |param| {
+            const value = try std.fmt.parseUnsigned(u8, param, 10);
+            const palette = (value >= 30 and value <= 37) or (value >= 90 and value <= 97);
+            try std.testing.expect(palette or value == 39 or value == 1 or value == 7);
+        }
+        for (0..index) |earlier| {
+            try std.testing.expect(!std.mem.eql(u8, escape, styleSlot(theme, earlier)));
+        }
+    }
+    try std.testing.expectEqualStrings("\x1b[90m", theme.divider_style);
+    try std.testing.expectEqualStrings("\x1b[090m", theme.statusline_style);
+    try std.testing.expectEqualStrings("\x1b[1;39m", theme.tag_style);
+    try std.testing.expectEqualStrings("\x1b[39m\x1b[22m", closingFor(theme.tag_style));
+}
+
 test "builtin selects the variant matching the light flag" {
     try std.testing.expectEqualStrings("fx-dark", builtin(false).name);
     try std.testing.expectEqualStrings("fx-light", builtin(true).name);
@@ -1584,7 +1701,6 @@ test "every named theme fx ships has a dark and a light variant that parse" {
     defer arena.deinit();
     const alloc = arena.allocator();
     for (named_themes) |named| {
-        try std.testing.expect(classifyValue(named.name).? == .custom);
         for ([_]bool{ false, true }) |light| {
             const theme = try parse(alloc, named.bytes(light), .{});
             try std.testing.expectEqual(light, theme.light);
@@ -1697,32 +1813,26 @@ test "closingFor resets exactly what the open set" {
     try std.testing.expectEqualStrings("\x1b[39m\x1b[49m", closingFor(fx_dark.approval_button_inactive_style));
 }
 
-test "classifyValue maps configured theme values" {
-    try std.testing.expect(classifyValue("") == null);
-    try std.testing.expect(classifyValue("light").? == .pin_light);
-    try std.testing.expect(classifyValue("Dark").? == .pin_dark);
-    try std.testing.expectEqualStrings("cursor-dark", classifyValue("cursor-dark").?.custom);
-}
-
 test "theme source copies the configured name and pin for live re-resolution" {
-    defer setSource(null, false);
+    defer setSource(null, .none);
     try std.testing.expect(sourceName() == null);
     try std.testing.expect(!variantPinned());
 
     // The donor buffer may be freed right after setSource; the source state
     // must not dangle (startup state is deinited before the event loop).
     const donated = try std.testing.allocator.dupe(u8, "cursor-dark");
-    setSource(donated, false);
+    setSource(donated, .none);
     std.testing.allocator.free(donated);
     try std.testing.expectEqualStrings("cursor-dark", sourceName().?);
     try std.testing.expect(!variantPinned());
 
-    setSource(null, true);
+    setSource(null, .off);
     try std.testing.expect(sourceName() == null);
     try std.testing.expect(variantPinned());
+    try std.testing.expectEqual(Pin.off, sourcePin());
 
     const too_long = text_utils.repeat("x", 65);
-    setSource(too_long, false);
+    setSource(too_long, .none);
     try std.testing.expect(sourceName() == null);
 }
 

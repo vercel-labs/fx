@@ -216,11 +216,9 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
             return .{ .patch = patch, .value = .{ .string = raw } };
         },
         .theme => {
-            const saved: []const u8 = switch (theme.classifyValue(raw) orelse return invalid(problem, profile_paths.displayText(theme_values))) {
-                .pin_light => "light",
-                .pin_dark => "dark",
-                .custom => |name| if (themes.validThemeName(name)) name else return invalid(problem, profile_paths.displayText(theme_values)),
-            };
+            const value = themes.parseValue(raw) orelse return invalid(problem, profile_paths.displayText(theme_values));
+            if (value == .named and !themes.validThemeName(value.named)) return invalid(problem, profile_paths.displayText(theme_values));
+            const saved = value.text();
             patch.theme = saved;
             return .{ .patch = patch, .value = .{ .string = saved } };
         },
@@ -276,7 +274,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
 
-const theme_values = "light, dark, a theme fx ships (see /theme), or the name of a theme file in ~/.fx/themes or an enabled mod";
+const theme_values = settings_keys.find("theme").?.description;
 const resource_name_values = "1 to 100 letters, digits, -, _, or .";
 
 fn invalid(problem: *WriteProblem, expected: []const u8) error{InvalidConfigValue} {

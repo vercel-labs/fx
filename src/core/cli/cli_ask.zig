@@ -9,6 +9,7 @@ const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const startup_state = @import("../config/startup_state.zig");
 const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const ui_render = @import("../../ui/render.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const skill_loading = @import("../skills/skill_loading.zig");
@@ -5378,14 +5379,19 @@ fn applyAskThemeChoice(settings_theme: ?[]const u8) void {
     if (io_mod.getenv("FX_THEME")) |value| {
         if (value.len > 0) configured = value;
     }
-    const choice = if (configured) |value| shared_theme.classifyValue(value) else null;
-    if (choice) |selected| switch (selected) {
-        .pin_light, .pin_dark => {
-            shared_theme.setSource(null, true);
-            ui_render.initTheme(selected == .pin_light, null);
+    const value = if (configured) |text| themes.parseValue(text) orelse return else return;
+    switch (value) {
+        inline .light, .dark => |_, tag| {
+            shared_theme.setSource(null, if (tag == .light) .light else .dark);
+            ui_render.initTheme(tag == .light, null);
         },
-        .custom => |name| shared_theme.setSource(name, false),
-    };
+        .off => {
+            shared_theme.setSource(null, .off);
+            ui_render.applyTheme(shared_theme.off(false), null);
+        },
+        .named => |name| shared_theme.setSource(name, .none),
+        .fx => {},
+    }
 }
 
 fn loadStartupStateDefault(

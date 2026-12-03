@@ -18,6 +18,40 @@ pub const validThemeName = source.validThemeName;
 pub const findModClashes = source.findModClashes;
 pub const findModClashesIn = source.findModClashesIn;
 
+/// A `theme` value, as `settings.json`, `FX_THEME`, `fx config set theme`,
+/// and `/theme` take it.
+pub const Value = union(enum) {
+    /// The terminal's own colors.
+    off,
+    /// fx's own colors, which follow the terminal's light or dark mode. The
+    /// default.
+    fx,
+    light,
+    dark,
+    named: []const u8,
+
+    /// The value as fx saves it: a reserved word in lower case, or the name.
+    pub fn text(self: Value) []const u8 {
+        return switch (self) {
+            .named => |name| name,
+            inline else => |_, tag| @tagName(tag),
+        };
+    }
+};
+
+/// The values that are not theme names, so a theme file cannot take one.
+pub const reserved_values = [_][]const u8{ "off", "fx", "light", "dark" };
+
+/// Reads a `theme` value. Null for an empty one, which leaves the theme
+/// unset. Reserved words match in any case.
+pub fn parseValue(text: []const u8) ?Value {
+    if (text.len == 0) return null;
+    inline for (.{ "off", "fx", "light", "dark" }) |word| {
+        if (std.ascii.eqlIgnoreCase(text, word)) return @field(Value, word);
+    }
+    return .{ .named = text };
+}
+
 /// Where a configured theme name came from.
 pub const Origin = enum { settings, env };
 
@@ -70,6 +104,20 @@ pub fn fallbackNotice(alloc: std.mem.Allocator, origin: Origin, name: []const u8
     const wrote = writeFallbackNotice(&out.writer, origin, name, resolved) catch return error.OutOfMemory;
     if (!wrote) return null;
     return try out.toOwnedSlice();
+}
+
+test "theme values read the reserved words in any case and keep every other name" {
+    try std.testing.expect(parseValue("") == null);
+    try std.testing.expect(parseValue("off").? == .off);
+    try std.testing.expect(parseValue("OFF").? == .off);
+    try std.testing.expect(parseValue("Fx").? == .fx);
+    try std.testing.expect(parseValue("light").? == .light);
+    try std.testing.expect(parseValue("Dark").? == .dark);
+    try std.testing.expectEqualStrings("cursor-dark", parseValue("cursor-dark").?.named);
+    try std.testing.expectEqualStrings("off", parseValue("OFF").?.text());
+    try std.testing.expectEqualStrings("geist", parseValue("geist").?.text());
+    for (reserved_values) |word| try std.testing.expect(parseValue(word).? != .named);
+    for (@import("../shared/theme.zig").named_themes) |named| try std.testing.expect(parseValue(named.name).? == .named);
 }
 
 test "a theme fx cannot show says why and how to fix it, by where its name came from" {
