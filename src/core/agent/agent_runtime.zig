@@ -36,6 +36,7 @@ pub const TurnEvent = runtime_deps.TurnEvent;
 pub const TurnEventNotice = runtime_turn_event.Notice;
 pub const TurnEventHttpError = runtime_turn_event.HttpError;
 pub const OutOfCreditsChoice = runtime_deps.OutOfCreditsChoice;
+pub const ResumeRetryChoice = runtime_deps.ResumeRetryChoice;
 pub const DailyLimitChoice = runtime_deps.DailyLimitChoice;
 pub const CredentialRefreshMode = runtime_deps.CredentialRefreshMode;
 pub const SemanticPresentationSink = runtime_assistant_stream.SemanticPresentationSink;
