@@ -88,6 +88,8 @@ const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const mcp_access_policy = @import("../core/mcp/access_policy.zig");
 const workspace_binding = @import("workspace_binding.zig");
+const configured_providers = @import("configured_providers.zig");
+const provider_set = @import("../core/gateway/provider_set.zig");
 const process_host = @import("process_host/process_host.zig");
 
 const Allocator = std.mem.Allocator;
@@ -532,6 +534,10 @@ pub const ActiveSessionState = struct {
     context_used: std.atomic.Value(usize) = .init(0),
     model: []u8,
     provider: model_provider.ProviderId = .gateway,
+    /// The configured providers that `provider` is bound to, held for the session:
+    /// its opener's at first, and the connection's that last changed `provider`
+    /// after that. Read under `settings_mutex`, and changed with `provider`.
+    providers: ?*configured_providers.List = null,
     mode: []const u8,
     /// `workspace.root`.
     workspace_root: []const u8,
@@ -594,6 +600,12 @@ pub const ActiveSessionState = struct {
     /// an open turn's tool images can take a session past one window and one
     /// prompt, and what a running session held must reopen.
     staging_needed: StagedTotals = .{},
+
+    /// `host`'s providers with this session's configured ones. The caller holds
+    /// `settings_mutex`, or a lock that a change of `provider` takes.
+    pub fn providerSet(self: *const ActiveSessionState, host: *const Host) provider_set.Set {
+        return configured_providers.setWith(host.cfg.provider_set, self.providers);
+    }
 
     /// The session's hooks runtime, or null (also on Wasm, which runs none).
     pub fn hooksRuntime(self: *ActiveSessionState) ?*runtime_lifecycle.UserHooksRuntime {
@@ -717,7 +729,9 @@ pub const Membership = struct {
 const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
 
 pub const ServerState = struct {
-    configured_providers: @import("../core/config/configured_provider.zig").Registry = .{},
+    /// The configured providers of this connection's settings at `initialize`.
+    /// Each session bound to one and each of its turns hold the list too.
+    providers: ?*configured_providers.List = null,
     alloc: Allocator,
     /// The process's shared parts: its store, leader, session table, catalog,
     /// and runtimes. Every connection of the process points at the same host.
@@ -835,7 +849,17 @@ pub const ServerState = struct {
         self.permission_rules.deinit(self.alloc);
         self.host_tools.deinit();
         if (self.client_info) |*info| info.deinit();
-        self.configured_providers.deinit(self.alloc);
+        configured_providers.dropOrNull(self.providers);
+    }
+
+    /// This connection's configured providers, borrowed while it lives.
+    pub fn configuredProviders(self: *const ServerState) @import("../core/config/configured_provider.zig").Registry {
+        return configured_providers.registryOf(self.providers);
+    }
+
+    /// The host's providers with this connection's configured ones.
+    pub fn providerSet(self: *const ServerState) provider_set.Set {
+        return configured_providers.setWith(self.host.cfg.provider_set, self.providers);
     }
 };
 
@@ -1176,17 +1200,17 @@ test "ACP provider routes are host-managed only when configured and never leak i
 }
 
 pub fn streamProviderFor(
-    host: *const Host,
+    providers: provider_set.Set,
     provider: model_provider.ProviderId,
 ) @import("../core/agent/stream_provider.zig").Provider {
-    return host.cfg.provider_set.select(provider).agent_stream_or_unavailable();
+    return providers.select(provider).agent_stream_or_unavailable();
 }
 
 pub fn catalogProviderFor(
-    host: *const Host,
+    providers: provider_set.Set,
     provider: model_provider.ProviderId,
 ) ?@import("../core/gateway/model_catalog.zig").Provider {
-    return host.cfg.provider_set.select(provider).model_catalog;
+    return providers.select(provider).model_catalog;
 }
 
 pub fn refreshModelCredential(
@@ -2121,6 +2145,7 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     opener.list_held = true;
     _ = listMemberLocked(session, opener);
     addMembershipLocked(state, session, opener);
+    session.providers = configured_providers.holdOrNull(state.providers);
     // Without `follow_supported` no other connection can follow the session.
     if (comptime follow_supported) {
         {
@@ -3025,6 +3050,7 @@ fn destroySession(state: *ServerState, active: *ActiveSessionState) void {
     active.report_calls.deinit(std.heap.c_allocator);
     active.web_search_runtime.deinit();
     freeSessionCredential(state.alloc, active);
+    configured_providers.dropOrNull(active.providers);
     // The copy goes before the store is freed; a turn's copy is never kept past its session.
     active.running_copy.release(state.alloc, .session_released);
     // Each follower is owned by its own connection; only the list is freed here.
@@ -7556,10 +7582,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         state.provider = startup.provider;
         state.process_provider_override = config_runtime.providerEnvOverride() != null;
     }
-    state.configured_providers.deinit(alloc);
-    state.configured_providers = startup.configured_providers;
+    const providers = try configured_providers.List.create(alloc, startup.configured_providers);
     startup.configured_providers = .{};
-    state.host.cfg.provider_set.definitions = state.configured_providers.definitions;
+    configured_providers.dropOrNull(state.providers);
+    state.providers = providers;
     state.gateway_source_preference = startup.credential_source_preference;
     state.configured_model = try alloc.dupe(u8, startup.configured_model);
 
@@ -7663,7 +7689,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
 
     if (!state.host.cfg.minimalKernel()) {
-        const startup_catalog = catalogProviderFor(state.host, state.provider) orelse
+        const startup_catalog = catalogProviderFor(state.providerSet(), state.provider) orelse
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
                 .message = "Selected provider is unavailable in this host",
@@ -7804,7 +7830,7 @@ fn resolveSelectedModelCapabilities(
         provider,
         serverCatalogInput(state, &cancel_flag),
         state.selected_model,
-        state.host.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
+        state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
 }
@@ -7843,7 +7869,7 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 /// no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.host.cfg.minimalKernel()) return;
-    const provider = catalogProviderFor(state.host, state.provider) orelse return;
+    const provider = catalogProviderFor(state.providerSet(), state.provider) orelse return;
     const input = serverCatalogInput(state, null);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the connection's own.
@@ -7860,14 +7886,14 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     state.effort = effort;
     if (effort.isDefault()) return true;
 
-    const bundle = state.host.cfg.provider_set.select(state.provider);
+    const bundle = state.providerSet().select(state.provider);
     const fallback = bundle.fallbackModelCapabilities(state.selected_model);
     var capabilities: model_capabilities.Capabilities = undefined;
     if (state.host.capability_resolver.state == .idle) {
         // `initialize` does not wait for the catalog's first load, and a
         // libfx core starts none; explicit effort and fast overrides are the
         // creation-time consumers that need it.
-        const catalog_provider = catalogProviderFor(state.host, state.provider) orelse return true;
+        const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse return true;
         capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
     } else {
         capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
@@ -7967,13 +7993,13 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     state.fast_mode = fast;
     if (!fast) return true;
 
-    const bundle = state.host.cfg.provider_set.select(state.provider);
+    const bundle = state.providerSet().select(state.provider);
     const fallback = bundle.fallbackModelCapabilities(state.selected_model);
     var capabilities: model_capabilities.Capabilities = undefined;
     if (state.host.capability_resolver.state == .idle) {
         // Shares the effort override's one-shot catalog resolve: creation is
         // the only point that can reject before any turn runs.
-        const catalog_provider = catalogProviderFor(state.host, state.provider) orelse return true;
+        const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse return true;
         capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
     } else {
         capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
@@ -8042,7 +8068,7 @@ fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     if (state.provider != .gateway) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
     }
-    const catalog_provider = catalogProviderFor(state.host, state.provider) orelse
+    const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
     const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
     if (state.host.capability_resolver.state == .failed) {
@@ -8655,7 +8681,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .code = ErrorCode.invalid_params,
                 .message = "Invalid provider",
             });
-        const target = parsed_provider.bind(state.configured_providers) catch
+        const target = parsed_provider.bind(state.configuredProviders()) catch
             return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
         const session = target_session;
         if (!target.eql(session.provider)) {
@@ -8705,7 +8731,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Credential cannot authorize the selected provider",
                 });
             };
-            const catalog_provider = catalogProviderFor(state.host, target) orelse
+            const catalog_provider = catalogProviderFor(state.providerSet(), target) orelse
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
                     .message = "Selected provider is unavailable in this host",
@@ -8767,6 +8793,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 alloc,
                 session,
                 target,
+                state.providers,
                 selected_model,
             ) catch {
                 return state.writer.writeError(alloc, msg.id, .{
@@ -8865,7 +8892,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         try session_info.writeProviderConfigOption(
             &out.writer,
             target_session.provider,
-            state.configured_providers.definitions,
+            state.configuredProviders().definitions,
         );
         try out.writer.writeAll(",");
     }
@@ -8908,7 +8935,7 @@ pub fn refreshModelCatalogForOptions(state: *ServerState, active: *const ActiveS
 pub fn refreshModelCatalogForOptionsLocked(state: *ServerState, active: *const ActiveSessionState) !void {
     if (comptime host_target.is_wasm) return;
     if (state.host.cfg.minimalKernel()) return;
-    const provider = catalogProviderFor(state.host, active.provider) orelse return;
+    const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
     // A refresh replaces the catalog's entries. A working subagent reads its
     // own copy of the catalog (`ModelRoute` in prompt.zig), so a refresh frees
     // nothing it reads. The refresh is skipped while the session's subagents
@@ -8953,6 +8980,7 @@ fn commitActiveSessionProvider(
     alloc: Allocator,
     session: *ActiveSessionState,
     provider: model_provider.ProviderId,
+    providers: ?*configured_providers.List,
     model: []const u8,
 ) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -8964,6 +8992,10 @@ fn commitActiveSessionProvider(
     alloc.free(session.model);
     session.model = staged_model;
     session.provider = provider;
+    // A running turn holds the list it started with.
+    const previous = session.providers;
+    session.providers = configured_providers.holdOrNull(providers);
+    configured_providers.dropOrNull(previous);
 }
 
 /// A v2 session stores its preferences as one value, so every change
@@ -9179,7 +9211,7 @@ fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast:
 }
 
 fn activeSessionCapabilities(state: *ServerState, session: *const ActiveSessionState) model_capabilities.Capabilities {
-    const bundle = state.host.cfg.provider_set.select(session.provider);
+    const bundle = session.providerSet(state.host).select(session.provider);
     lockCatalog(state.host);
     defer unlockCatalog(state.host);
     return state.host.capability_resolver.available(session.model, bundle.fallbackModelCapabilities(session.model));

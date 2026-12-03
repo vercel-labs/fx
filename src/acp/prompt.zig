@@ -45,6 +45,7 @@ const turn_updates = @import("../protocol/libfx/turn_updates.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
 const server = @import("server.zig");
+const configured_providers = @import("configured_providers.zig");
 const secret_test = @import("../core/auth/secret.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
@@ -283,7 +284,7 @@ fn ultrafastPromptAllowed(
     server.lockCatalog(host);
     defer server.unlockCatalog(host);
     const catalog_ready = host.capability_resolver.catalogEntries() != null;
-    const bundle = host.cfg.provider_set.select(session.provider);
+    const bundle = session.providerSet(host).select(session.provider);
     const capabilities = host.capability_resolver.available(
         session.model,
         bundle.fallbackModelCapabilities(session.model),
@@ -358,6 +359,8 @@ test "a notice title is trimmed text or none on fuzzed text" {
 const TurnSettings = struct {
     model: []u8,
     provider: model_provider.ProviderId,
+    /// The configured providers that `provider` is bound to, held for the turn.
+    providers: ?*configured_providers.List,
     api_key: []u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]u8,
@@ -384,6 +387,7 @@ const TurnSettings = struct {
         return .{
             .model = model,
             .provider = session.provider,
+            .providers = configured_providers.holdOrNull(session.providers),
             .api_key = api_key,
             .credential_source = session.credential_source,
             .account_id = account_id,
@@ -395,7 +399,13 @@ const TurnSettings = struct {
         };
     }
 
+    /// `host`'s providers with the turn's configured ones.
+    fn providerSet(self: *const TurnSettings, host: *const server.Host) provider_set.Set {
+        return configured_providers.setWith(host.cfg.provider_set, self.providers);
+    }
+
     fn deinit(self: *TurnSettings, alloc: Allocator) void {
+        configured_providers.dropOrNull(self.providers);
         alloc.free(self.client_system_prompt);
         alloc.free(self.model);
         if (self.api_key.len > 0) secret.zeroAndFree(alloc, self.api_key);
@@ -589,7 +599,7 @@ const AcpContext = struct {
         defer self.host.subagent_authority_mutex.unlock(io_mod.getIo());
         const session = self.session;
         const grants_copy = try types.dupePermissionGrantSlice(alloc, session.session_grants);
-        const provider_capabilities = self.host.cfg.provider_set.select(self.turn.provider).capabilities;
+        const provider_capabilities = self.turn.providerSet(self.host).select(self.turn.provider).capabilities;
         // A subagent's turn leaves the session's runtime alone. The runtime
         // copies what it is configured with, so this turn's copy can be freed
         // afterwards (`src/core/tooling/web_search_runtime.zig` "web search
@@ -620,7 +630,7 @@ const AcpContext = struct {
         const fifth_main_record = server.holdMain(self.session);
         defer fifth_main_record.drop();
         const session = self.session;
-        const provider_capabilities = self.host.cfg.provider_set.select(self.turn.provider).capabilities;
+        const provider_capabilities = self.turn.providerSet(self.host).select(self.turn.provider).capabilities;
         var tc: tool_runtime.Context = .{
             .observer = self.observer,
             .workspace_root = session.workspace_root,
@@ -635,7 +645,7 @@ const AcpContext = struct {
             .max_tool_result_bytes = session.max_tool_result_bytes,
             .auto_compact_percent = self.session.auto_compact_percent,
             .api_key = self.turn.api_key,
-            .agent_stream_provider = server.streamProviderFor(self.host, self.turn.provider),
+            .agent_stream_provider = server.streamProviderFor(self.turn.providerSet(self.host), self.turn.provider),
             .credential_source = self.turn.credential_source,
             .account_id = self.turn.account_id,
             .provider = self.turn.provider,
@@ -657,7 +667,7 @@ const AcpContext = struct {
             .permission_rules = session.permission_rules,
             .tool_registry = self.toolRegistry(),
             .host_tool_provider = hostToolProvider(session),
-            .permission_reviewer_provider = self.host.cfg.provider_set.select(self.turn.provider).permission_reviewer,
+            .permission_reviewer_provider = self.turn.providerSet(self.host).select(self.turn.provider).permission_reviewer,
             .auto_classifier = self.auto_classifier,
             .subagent_host = session.subagent_host,
             .subagent_caller_id = session.session_id,
@@ -1782,7 +1792,7 @@ pub fn handlePromptWithInputId(
     prompt_input.retainImageSnapshots();
     completeAcpTitleTask(session);
     try sessions.sendTurnSessionInfoUpdate(session, alloc, true);
-    try sessions.sendTurnSessionUsageUpdate(session, turn_settings.model, turn_settings.provider, alloc);
+    try sessions.sendTurnSessionUsageUpdate(session, turn_settings.model, turn_settings.provider, turn_settings.providerSet(host), alloc);
 
     // A steer's interrupt the turn finished before reaching is not a cancel.
     server.releaseSteeringInterrupt(session);
@@ -1813,7 +1823,7 @@ fn maybeStartAcpTitleTask(
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
     const session_id = if (session.v2) |v2| v2.id() else return;
-    const bundle = host.cfg.provider_set.select(turn.provider);
+    const bundle = turn.providerSet(host).select(turn.provider);
     const provider_title_model = bundle.title_model orelse return;
     // A Token Pass session of a team with Token Pass titles itself with a
     // Token Pass model.
@@ -1948,7 +1958,7 @@ pub fn runSubagentChild(
         .toolbox_behind = child_projection.toolbox_builtins,
         .host = subagent_host,
         .tool_context = ctx.toolContextWithGrants(&.{}, ctx.captured_permission_mode orelse ctx.session.permission_mode),
-        .provider_set = state.host.cfg.provider_set,
+        .provider_set = turn_settings.providerSet(state.host),
         .system_prompt = state.host.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .model_prompt_overlay = state.host.cfg.prompt_policy.modelPromptOverlay(admission.model),
         .skill_catalog = .{ .skills = skill_catalog.items, .diagnostics = skill_catalog.diagnostics },
@@ -2059,7 +2069,7 @@ fn buildAgentConfig(
         .advertised_tool_names = sections.advertised_tool_names,
         .advertised_functions = sections.advertised_functions,
         .initial_dynamic_tools = sections.initial_dynamic_tools orelse main_record.host_tools.dynamic_tools,
-        .provider_capabilities = host.cfg.provider_set.select(turn.provider).capabilities,
+        .provider_capabilities = turn.providerSet(host).select(turn.provider).capabilities,
         .custom_tool_guidance = sections.custom_tool_guidance,
         .agent_step_limit = session.agent_step_limit,
         .max_tool_result_bytes = session.max_tool_result_bytes,
@@ -2825,7 +2835,7 @@ fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
 fn acpSocketConfig(ctx: *AcpContext) libfx.socket.SocketConfig {
     return .{
         .observer = ctx.observer,
-        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
+        .agent_stream_provider = server.streamProviderFor(ctx.turn.providerSet(ctx.host), ctx.turn.provider),
         .tool_registry = ctx.toolRegistry(),
         .context_registry = ctx.host.cfg.context_registry,
         .context_enabled = ctx.session.context_enabled,
@@ -3109,7 +3119,7 @@ fn resolveModelCapabilities(
 ) model_capabilities.ResolveError!model_capabilities.Capabilities {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
-    const bundle = ctx.host.cfg.provider_set.select(ctx.turn.provider);
+    const bundle = ctx.turn.providerSet(ctx.host).select(ctx.turn.provider);
     server.lockCatalog(ctx.host);
     defer server.unlockCatalog(ctx.host);
     return ctx.host.capability_resolver.resolveWithin(
@@ -3141,7 +3151,7 @@ fn resolveModelOverride(
 ) Allocator.Error!subagent_model_contract.ModelCatalogMatch {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx.?));
     const session = ctx.session;
-    const bundle = ctx.host.cfg.provider_set.select(ctx.turn.provider);
+    const bundle = ctx.turn.providerSet(ctx.host).select(ctx.turn.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
     server.lockCatalog(ctx.host);
@@ -3181,7 +3191,7 @@ fn availableModelCapabilities(
     defer server.unlockCatalog(ctx.host);
     return ctx.host.capability_resolver.available(
         model,
-        ctx.host.cfg.provider_set.select(ctx.turn.provider).fallbackModelCapabilities(model),
+        ctx.turn.providerSet(ctx.host).select(ctx.turn.provider).fallbackModelCapabilities(model),
     );
 }
 
@@ -7119,7 +7129,7 @@ const ProviderProfileFixture = struct {
 
     /// Opens a session of `state` on its custom provider `local`.
     fn openLocalSession(_: *ProviderProfileFixture, alloc: Allocator, state: *server.ServerState) !*server.ActiveSessionState {
-        const provider = try model_provider.parse("local").?.bind(state.configured_providers);
+        const provider = try model_provider.parse("local").?.bind(state.configuredProviders());
         const session_id = try alloc.dupe(u8, "session_local");
         errdefer alloc.free(session_id);
         const model = try alloc.dupe(u8, "test-model");
@@ -8157,7 +8167,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     var deps: agent_runtime.AgentRuntimeDeps = .{
         .ctx = @ptrCast(ctx),
         .observer = ctx.observer,
-        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
+        .agent_stream_provider = server.streamProviderFor(ctx.turn.providerSet(ctx.host), ctx.turn.provider),
         .report_usage = reportUsage,
         .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
         .render_assistant_text = false,
