@@ -7096,6 +7096,61 @@ describe("cli: ask input validation", () => {
       cleanupIsolatedTestHome(home);
     }
   }, 60_000);
+
+  // AI Gateway tells a subagent's requests from main's by these headers, and links each child to its parent.
+  test("a subagent's requests carry its own trace id and name main's as the parent", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const gateway = startDynamicFakeGateway((body: string) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("CHILD_DONE\n");
+      if (body.includes('"trace_call"')) return fakeGatewayFinalText("PARENT_DONE\n");
+      return fakeGatewayToolCall("trace_call", "subagent", {
+        request: { action: "message", agent: "worker", message: "Reply CHILD_DONE." },
+      });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "trace-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      });
+      const result = await runFx(["ask", "--json", "Delegate one reply."], { cwd: home, env, timeoutMs: 60_000 });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.output).toContain("PARENT_DONE");
+      const mainId: string = parsed.session_id;
+      expect(mainId.length).toBeGreaterThan(0);
+
+      const child = gateway.requests.filter((request) => request.body.includes("You are the subagent"));
+      const main = gateway.requests.filter((request) => !request.body.includes("You are the subagent"));
+      expect(child.length).toBeGreaterThan(0);
+      expect(main.length).toBeGreaterThan(1);
+      for (const request of main) {
+        expect(request.headers.get("x-ai-trace-id")).toBe(mainId);
+        expect(request.headers.get("x-ai-trace-kind")).toBe("main");
+        expect(request.headers.get("x-ai-parent-trace-id")).toBeNull();
+      }
+      const childId = child[0]!.headers.get("x-session-id");
+      expect(childId).not.toBeNull();
+      expect(childId).not.toBe(mainId);
+      for (const request of child) {
+        expect(request.headers.get("x-session-id")).toBe(childId);
+        expect(request.headers.get("x-ai-trace-id")).toBe(childId);
+        expect(request.headers.get("x-ai-trace-kind")).toBe("subagent");
+        expect(request.headers.get("x-ai-parent-trace-id")).toBe(mainId);
+      }
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
 });
 
 describe("cli: session", () => {
@@ -8300,6 +8355,11 @@ describe("cli: ask success", () => {
         expect(gateway.requests[0]?.headers.get("x-session-affinity")).toBe(
           firstJson.session_id,
         );
+        expect(gateway.requests[0]?.headers.get("x-ai-trace-id")).toBe(
+          firstJson.session_id,
+        );
+        expect(gateway.requests[0]?.headers.get("x-ai-trace-kind")).toBe("main");
+        expect(gateway.requests[0]?.headers.get("x-ai-parent-trace-id")).toBeNull();
         expect(
           gateway.requests[0]?.headers.get("x-vercel-gateway-extended-time"),
         ).toBe("true");
@@ -8375,6 +8435,7 @@ describe("cli: ask success", () => {
         expect(noSaveJson.usage).toEqual({ input_tokens: 3, output_tokens: 5 });
         expect(gateway.requests[2]?.headers.get("x-session-id")).toBeNull();
         expect(gateway.requests[2]?.headers.get("x-session-affinity")).toBeNull();
+        expect(gateway.requests[2]?.headers.get("x-ai-trace-id")).toBeNull();
         expect(existsSync(join(noSaveHome, ".fx"))).toBe(false);
         expect(gateway.requests).toHaveLength(3);
       } finally {

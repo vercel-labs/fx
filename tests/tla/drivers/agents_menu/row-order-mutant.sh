@@ -15,7 +15,7 @@ case "$mode" in bug | late) ;; *)
     exit 2
     ;;
 esac
-root="$(cd "$(dirname "$0")/../../../.." && pwd)"
+root="$(CDPATH='' cd "$(dirname "$0")/../../../.." && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/fx-row-order-mutant.XXXXXX")"
 tar -C "$root" --exclude=.git --exclude=.zig-cache --exclude=zig-out --exclude=node_modules -cf - . | tar -C "$work" -xf -
 python3 - "$work" "$mode" <<'PY'

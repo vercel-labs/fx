@@ -921,7 +921,7 @@ pub fn gatewayBaseUrl() []const u8 {
         .accepted => |url| url,
         .unset => default_gateway_base_url,
         .refused => |refusal| {
-            debug_trace.logf("stream", "ignoring FX_GATEWAY_BASE_URL: {s}", .{@tagName(refusal)});
+            debug_trace.logf("stream", "ignoring {s}: {s}", .{ gateway_base_url.env_name, @tagName(refusal) });
             return default_gateway_base_url;
         },
     };
@@ -1960,6 +1960,7 @@ pub const StreamRequest = struct {
     team: ?[]const u8 = null,
     /// Borrowed until `streamGatewayCompletion` returns.
     session_id: ?[]const u8 = null,
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
     trace_ctx: debug_trace.TraceContext = .{},
     content_capture_limit: ?usize = null,
     delivery: ?*DeliveryCertainty = null,
@@ -2247,12 +2248,13 @@ fn streamGatewayCompletionCoreWithOptions(
         request_headers.authorization = .{ .override = auth_header.? };
     }
 
-    var extra_headers_buf: [10]std.http.Header = undefined;
+    var extra_headers_buf: [gateway_extra_headers_max]std.http.Header = undefined;
     const extra_headers = gatewayExtraHeaders(
         &extra_headers_buf,
         model,
         request.team,
         request.session_id,
+        request.agent_trace,
     );
 
     if (request.admission) |admission| try admission.admit();
@@ -2598,13 +2600,28 @@ fn streamGatewayCompletionCoreWithOptions(
     return error.HttpConnectionClosing;
 }
 
+const gateway_extra_headers_max = 13;
+const gateway_trace_id_max_bytes = 128;
+
+/// AI Gateway keeps a trace id only when it is 1 to 128 bytes of `[A-Za-z0-9._:-]`.
+fn isGatewayTraceId(id: []const u8) bool {
+    if (id.len == 0 or id.len > gateway_trace_id_max_bytes) return false;
+    for (id) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '.' and byte != '_' and byte != ':' and byte != '-') return false;
+    }
+    return true;
+}
+
+/// The session id names the agent that sends the request: the main agent and
+/// each subagent have their own session, so it doubles as AI Gateway's trace id.
 fn gatewayExtraHeaders(
     buf: []std.http.Header,
     model: []const u8,
     team: ?[]const u8,
     session_id: ?[]const u8,
+    agent_trace: ?agent_stream_provider.AgentTrace,
 ) []const std.http.Header {
-    std.debug.assert(buf.len >= 10);
+    std.debug.assert(buf.len >= gateway_extra_headers_max);
     var len: usize = 0;
     buf[len] = .{ .name = "HTTP-Referer", .value = "https://github.com/vercel-labs/fx" };
     len += 1;
@@ -2632,6 +2649,20 @@ fn gatewayExtraHeaders(
             len += 1;
             buf[len] = .{ .name = "x-session-affinity", .value = id };
             len += 1;
+            if (isGatewayTraceId(id)) {
+                buf[len] = .{ .name = "x-ai-trace-id", .value = id };
+                len += 1;
+            }
+        }
+    }
+    if (agent_trace) |trace| {
+        buf[len] = .{ .name = "x-ai-trace-kind", .value = @tagName(trace.kind) };
+        len += 1;
+        if (trace.parent_session_id) |parent_id| {
+            if (trace.kind == .subagent and isGatewayTraceId(parent_id)) {
+                buf[len] = .{ .name = "x-ai-parent-trace-id", .value = parent_id };
+                len += 1;
+            }
         }
     }
     return buf[0..len];
@@ -2650,8 +2681,8 @@ fn gatewayModelCatalogExtraHeaders(buf: []std.http.Header, team: ?[]const u8) []
 }
 
 test "gateway extra headers request extended execution time" {
-    var buf: [10]std.http.Header = undefined;
-    const headers = gatewayExtraHeaders(&buf, "test/model", null, null);
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const headers = gatewayExtraHeaders(&buf, "test/model", null, null, null);
     try std.testing.expectEqualStrings(
         vercel_gateway_extended_time_value,
         headerValue(headers, vercel_gateway_extended_time_header).?,
@@ -2659,17 +2690,17 @@ test "gateway extra headers request extended execution time" {
 }
 
 test "gateway extra headers include selected team" {
-    var buf: [10]std.http.Header = undefined;
-    const headers = gatewayExtraHeaders(&buf, "test/model", "team_123", null);
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const headers = gatewayExtraHeaders(&buf, "test/model", "team_123", null, null);
     try std.testing.expectEqualStrings("team_123", headerValue(headers, vercel_ai_gateway_team_header).?);
     try std.testing.expectEqualStrings("test/model", headerValue(headers, "ai-language-model-id").?);
 
-    const headers_without_team = gatewayExtraHeaders(&buf, "test/model", "", null);
+    const headers_without_team = gatewayExtraHeaders(&buf, "test/model", "", null, null);
     try std.testing.expect(headerValue(headers_without_team, vercel_ai_gateway_team_header) == null);
 }
 
 test "gateway extra headers derive session identity and affinity together" {
-    var buf: [10]std.http.Header = undefined;
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
     const cases = [_]struct {
         session_id: ?[]const u8,
         expected: ?[]const u8,
@@ -2685,6 +2716,7 @@ test "gateway extra headers derive session identity and affinity together" {
             "test/model",
             "team_123",
             case.session_id,
+            null,
         );
         try std.testing.expectEqualStrings(
             "team_123",
@@ -2698,6 +2730,53 @@ test "gateway extra headers derive session identity and affinity together" {
             try std.testing.expect(headerValue(headers, "x-session-affinity") == null);
         }
     }
+}
+
+test "gateway extra headers name the main agent's trace" {
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const headers = gatewayExtraHeaders(&buf, "test/model", "team_123", "main_123", .{ .kind = .main });
+    try std.testing.expectEqualStrings("main_123", headerValue(headers, "x-session-id").?);
+    try std.testing.expectEqualStrings("main_123", headerValue(headers, "x-ai-trace-id").?);
+    try std.testing.expectEqualStrings("main", headerValue(headers, "x-ai-trace-kind").?);
+    try std.testing.expect(headerValue(headers, "x-ai-parent-trace-id") == null);
+}
+
+test "gateway extra headers link a subagent's trace to its parent" {
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const headers = gatewayExtraHeaders(&buf, "test/model", "team_123", "child_456", .{
+        .kind = .subagent,
+        .parent_session_id = "main_123",
+    });
+    try std.testing.expectEqual(gateway_extra_headers_max, headers.len);
+    try std.testing.expectEqualStrings("child_456", headerValue(headers, "x-session-id").?);
+    try std.testing.expectEqualStrings("child_456", headerValue(headers, "x-session-affinity").?);
+    try std.testing.expectEqualStrings("child_456", headerValue(headers, "x-ai-trace-id").?);
+    try std.testing.expectEqualStrings("main_123", headerValue(headers, "x-ai-parent-trace-id").?);
+    try std.testing.expectEqualStrings("subagent", headerValue(headers, "x-ai-trace-kind").?);
+}
+
+test "gateway extra headers leave out trace ids AI Gateway would refuse" {
+    var buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const too_long: [gateway_trace_id_max_bytes + 1]u8 = @splat('a');
+    const cases = [_]struct {
+        session_id: ?[]const u8,
+        agent_trace: ?agent_stream_provider.AgentTrace,
+    }{
+        .{ .session_id = null, .agent_trace = .{ .kind = .subagent, .parent_session_id = "" } },
+        .{ .session_id = &too_long, .agent_trace = .{ .kind = .subagent, .parent_session_id = &too_long } },
+        .{ .session_id = "has space", .agent_trace = .{ .kind = .subagent, .parent_session_id = "has/slash" } },
+    };
+    for (cases) |case| {
+        const headers = gatewayExtraHeaders(&buf, "test/model", null, case.session_id, case.agent_trace);
+        try std.testing.expect(headerValue(headers, "x-ai-trace-id") == null);
+        try std.testing.expect(headerValue(headers, "x-ai-parent-trace-id") == null);
+        try std.testing.expectEqualStrings("subagent", headerValue(headers, "x-ai-trace-kind").?);
+    }
+
+    const without_trace = gatewayExtraHeaders(&buf, "test/model", null, "main_123", null);
+    try std.testing.expectEqualStrings("main_123", headerValue(without_trace, "x-ai-trace-id").?);
+    try std.testing.expect(headerValue(without_trace, "x-ai-trace-kind") == null);
+    try std.testing.expect(headerValue(without_trace, "x-ai-parent-trace-id") == null);
 }
 
 fn headerValue(headers: []const std.http.Header, name: []const u8) ?[]const u8 {
@@ -12940,7 +13019,7 @@ test "gateway completion POST wipes its client's blocks, the Authorization head 
     try scan.expectWiped();
 }
 
-test "gateway chat request sends extended time and attribution headers" {
+test "gateway chat request sends extended time, attribution, and agent trace headers" {
     var fixture = try LoopbackGatewayFixture.init(.success_capture, 0);
     defer fixture.deinit();
     try fixture.start();
@@ -12963,6 +13042,7 @@ test "gateway chat request sends extended time and attribution headers" {
             .chat_url = url,
             .payload = "{}",
             .session_id = "session_wire_123",
+            .agent_trace = .{ .kind = .subagent, .parent_session_id = "session_parent_123" },
         },
         @ptrCast(&callback_ctx),
         Noop.onChunk,
@@ -12984,6 +13064,9 @@ test "gateway chat request sends extended time and attribution headers" {
     );
     try std.testing.expectEqualStrings("session_wire_123", fixture.capturedHeaderValue("x-session-id").?);
     try std.testing.expectEqualStrings("session_wire_123", fixture.capturedHeaderValue("x-session-affinity").?);
+    try std.testing.expectEqualStrings("session_wire_123", fixture.capturedHeaderValue("x-ai-trace-id").?);
+    try std.testing.expectEqualStrings("session_parent_123", fixture.capturedHeaderValue("x-ai-parent-trace-id").?);
+    try std.testing.expectEqualStrings("subagent", fixture.capturedHeaderValue("x-ai-trace-kind").?);
     try std.testing.expect(std.mem.find(u8, fixture.capturedHeaderValue("user-agent").?, "zig") == null);
 }
 
