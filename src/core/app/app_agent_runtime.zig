@@ -609,6 +609,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_status_renderer = app_callbacks.Bindings(App).subagentStatusRenderer(agent),
                 .lifecycle_view = app.lifecycle_view,
                 .lifecycle_scope = lifecycleContext(app, agent).scope,
+                .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .user_turn_id = agent.worker.activeTurnId(),
             };
             if (comptime @hasField(App, "web_fetch_runtime")) {
@@ -1577,6 +1578,7 @@ pub fn Runtime(comptime App: type) type {
                 .account_id = job.account_id,
                 .gateway_team = job.gateway_team,
                 .session_id = app_session_runtime.Runtime(App).activeSessionId(agent),
+                .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .retry_count = gateway_retry_count,
                 .provider_options = provider_options,
                 .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),
@@ -1657,6 +1659,7 @@ pub fn Runtime(comptime App: type) type {
                 .outcome_allocator = app.alloc,
                 .user_hooks = userHooks(app),
                 .trust_required = true,
+                .parent_session_id = run.admission.parent_id,
             };
             return .{
                 .view = app.lifecycle_view,

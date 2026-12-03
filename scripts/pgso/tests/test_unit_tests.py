@@ -14,7 +14,10 @@ from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import (
     FX_CODEGEN_FLAGS,
     PROFILE_PREPARATION_PASSES,
+    ArtifactSpec,
     PipelinePaths,
+    unoptimized_bitcode_argv,
+    zig_build_argv,
 )
 
 
@@ -104,10 +107,26 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(
             [
                 str(self.root / "ld.lld"), "-static", "-pie", str(crt), str(self.paths.profile_use_object),
-                "-o", str(self.paths.candidate_binary),
+                "--icf=safe", "-o", str(self.paths.candidate_binary),
             ],
             argv,
         )
+
+    def test_unit_test_link_stderr_allows_only_rcrt1_addrsig_warning(self) -> None:
+        unit_tests.check_link_stderr("")
+        unit_tests.check_link_stderr(
+            "ld.lld: warning: /tmp/ut/cache/global/o/abc/rcrt1.o: "
+            "--icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index 8] with sh_link=0 "
+            "(likely created using objcopy or ld -r)\n"
+        )
+        with self.assertRaisesRegex(PgsoError, "unexpected unit test linker stderr"):
+            unit_tests.check_link_stderr(
+                "ld.lld: warning: /tmp/ut/cache/global/o/abc/crt1.o: "
+                "--icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index 7] with sh_link=0 "
+                "(likely created using objcopy or ld -r)\n"
+            )
+        with self.assertRaisesRegex(PgsoError, "unexpected unit test linker stderr"):
+            unit_tests.check_link_stderr("ld.lld: warning: other.o: something else\n")
 
     def test_summary_reads_the_runner_last_line(self) -> None:
         self.assertEqual(
@@ -307,6 +326,10 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"obj")""",
             f"""import pathlib, sys
 with pathlib.Path({str(actions)!r}).open("a") as stream:
     stream.write("ld.lld " + " ".join(sys.argv[1:]) + "\\n")
+sys.stderr.write(
+    "ld.lld: warning: /cache/rcrt1.o: --icf=safe conservatively ignores "
+    "SHT_LLVM_ADDRSIG [index 8] with sh_link=0 (likely created using objcopy or ld -r)\\n"
+)
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         )
         libllvm = self.root / "libLLVM.so"
@@ -329,7 +352,13 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
 
         self.assertEqual({"pass": "zero-fill-globals"}, passes["zero-fill-globals"])
         self.assertEqual({"pass": "compact-error-names"}, passes["compact-error-names"])
+        self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
         lines = actions.read_text().splitlines()
+        self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
+        self.assertTrue(
+            any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
+            lines,
+        )
         outlines = [line for line in lines if line.startswith("opt -passes=iroutliner ")]
         self.assertEqual(4, len(outlines), lines)
         base = self.paths.profile_use_base_bitcode
@@ -353,6 +382,143 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
             [True, True, True, True],
             [(self.paths.logs / f"outline-rounds-unit-tests-part-{i}.json").is_file() for i in range(4)],
         )
+
+    def test_parse_shard_accepts_one_based_specs_and_rejects_bad_values(self) -> None:
+        self.assertEqual((1, 3), unit_tests.parse_shard("1/3"))
+        self.assertEqual((3, 3), unit_tests.parse_shard("3/3"))
+        self.assertEqual((1, 1), unit_tests.parse_shard("1/1"))
+        for bad in (
+            "",
+            "0/3",
+            "4/3",
+            "1/0",
+            "-1/3",
+            "1",
+            "a/3",
+            "1/b",
+            "1/2/3",
+            "²/³",
+            "①/③",
+            "١/٣",
+            "１/３",
+            "1/10000",
+            "1/" + "9" * 4300,
+            "1/" + "9" * 5000,
+            "9" * 5000 + "/1",
+        ):
+            with self.subTest(bad=bad if len(bad) < 40 else f"len={len(bad)}"), self.assertRaises(PgsoError):
+                unit_tests.parse_shard(bad)
+
+    def test_shard_filters_reject_stale_imports_and_partition_tests(self) -> None:
+        repo = self.root / "repo"
+        (repo / "src" / "alpha").mkdir(parents=True)
+        (repo / "src" / "beta").mkdir(parents=True)
+        (repo / "src" / "alpha" / "a.zig").write_text('test "a1" {}\n')
+        (repo / "src" / "beta" / "b.zig").write_text('test "b1" {}\n')
+
+        with self.assertRaisesRegex(PgsoError, "unit_test_files.zig"):
+            unit_tests.shard_filters(repo, (1, 2))
+
+        from scripts import unit_test_shards
+
+        files = unit_test_shards.test_files(repo / "src")
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text({"alpha/a": 1}))
+        with self.assertRaisesRegex(PgsoError, "out of date"):
+            unit_tests.shard_filters(repo, (1, 2))
+
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text(files))
+
+        first = unit_tests.shard_filters(repo, (1, 2))
+        second = unit_tests.shard_filters(repo, (2, 2))
+        self.assertEqual({"alpha.a.", "beta.b."}, set(first) | set(second))
+        self.assertEqual(set(), set(first) & set(second))
+
+    def test_zig_build_argv_forwards_test_filters_to_install_test_and_pgso_ir(self) -> None:
+        spec = ArtifactSpec(
+            repo_root=self.root,
+            target=linux.ARM64.TARGET,
+            selector=unit_tests.SELECTOR,
+            test_filters=("core.app.", "ui."),
+        )
+        tc = types.SimpleNamespace(zig=self.root / "zig")
+        for emit_ir in (False, True):
+            with self.subTest(emit_ir=emit_ir):
+                argv = zig_build_argv(tc, spec, self.paths, emit_ir=emit_ir)
+                self.assertIn("-Dtest-filter=core.app.", argv)
+                self.assertIn("-Dtest-filter=ui.", argv)
+
+        with self.assertRaisesRegex(PgsoError, "unit_tests"):
+            ArtifactSpec(
+                repo_root=self.root,
+                target=linux.ARM64.TARGET,
+                selector="fx",
+                test_filters=("core.app.",),
+            )
+        for bad_filter in ("", "   "):
+            with self.subTest(bad_filter=bad_filter), self.assertRaisesRegex(PgsoError, "empty"):
+                ArtifactSpec(
+                    repo_root=self.root,
+                    target=linux.ARM64.TARGET,
+                    selector=unit_tests.SELECTOR,
+                    test_filters=(bad_filter,),
+                )
+
+        verbose = (
+            "info(verbose): /opt/zig/zig test -Osafe --test-filter core.app. "
+            "--test-filter ui. -femit-llvm-bc --listen=-\n"
+        )
+        rerun = unoptimized_bitcode_argv(verbose, self.paths.bitcode)
+        self.assertIn("--test-filter", rerun)
+        self.assertIn("core.app.", rerun)
+        self.assertIn("ui.", rerun)
+        self.assertIn("--test-no-exec", rerun)
+
+    def test_transformed_unit_tests_forwards_shard_filters_to_both_builds_and_reports_shard(self) -> None:
+        from unittest import mock
+        from scripts import unit_test_shards
+
+        repo = self.root / "repo"
+        for folder in ("alpha", "beta", "gamma"):
+            (repo / "src" / folder).mkdir(parents=True)
+            (repo / "src" / folder / "mod.zig").write_text(f'test "{folder} works" {{}}\n')
+        files = unit_test_shards.test_files(repo / "src")
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text(files))
+
+        expected_filters = unit_tests.shard_filters(repo, (1, 3))
+        self.assertEqual(1, len(expected_filters))
+
+        toolchain = types.SimpleNamespace(
+            zig=self.root / "zig",
+            target=linux.ARM64.TARGET,
+        )
+        seen_build_argvs: list[tuple[str, ...]] = []
+
+        def fake_build_control(tc: object, spec: ArtifactSpec, paths: PipelinePaths) -> None:
+            seen_build_argvs.append(zig_build_argv(tc, spec, paths, emit_ir=False))
+
+        def fake_emit_bitcode(tc: object, spec: ArtifactSpec, paths: PipelinePaths) -> None:
+            seen_build_argvs.append(zig_build_argv(tc, spec, paths, emit_ir=True))
+
+        with (
+            mock.patch.object(unit_tests, "build_control", side_effect=fake_build_control),
+            mock.patch.object(unit_tests, "emit_bitcode", side_effect=fake_emit_bitcode),
+            mock.patch.object(unit_tests, "build_transformed", return_value={"zero-fill-globals": {}, "compact-error-names": {}}),
+            mock.patch.object(unit_tests, "run_tests", return_value={"passed": 1, "skipped": 0, "failed": 0, "retried": False}),
+        ):
+            summary = unit_tests.transformed_unit_tests(
+                toolchain,
+                repo,
+                self.root / "sharded-out",
+                shard=(1, 3),
+            )
+
+        self.assertEqual("1/3", summary["shard"])
+        self.assertEqual(2, len(seen_build_argvs))
+        for argv in seen_build_argvs:
+            for item in expected_filters:
+                self.assertIn(f"-Dtest-filter={item}", argv)
+        self.assertIn("install-test", seen_build_argvs[0])
+        self.assertIn("pgso-ir", seen_build_argvs[1])
 
 
 if __name__ == "__main__":

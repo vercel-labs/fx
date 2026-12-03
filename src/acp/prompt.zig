@@ -1157,6 +1157,7 @@ const AcpContext = struct {
                 .workspace_root = session.workspace_root,
                 .session_id = session.session_id,
             },
+            .agent_trace = .{ .kind = .main },
         };
         if (comptime !host_target.is_wasm) {
             if (self.mcpHost()) |h| h.catalog.wire(&tc);
@@ -1986,6 +1987,8 @@ fn handleManualCompact(
         .account_id = sign_in.account_id,
         .gateway_team = sign_in.gateway_team,
         .session_id = session.session_id,
+        // /compact runs on the ACP session itself, which is always the main agent.
+        .agent_trace = .{ .kind = .main },
         .retry_count = state.cfg.gateway_retry_count,
         .provider_options = provider_options,
         .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),

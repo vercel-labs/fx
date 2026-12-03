@@ -1,5 +1,6 @@
 const std = @import("std");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const list_window = @import("../shared/list_window.zig");
 const model_capabilities = @import("model_capabilities.zig");
 const types = @import("../shared/types.zig");
 
@@ -227,18 +228,9 @@ pub const Menu = struct {
     pub fn move(self: *Menu, snapshot: *const Snapshot, query: []const u8, delta: i32, visible_items: u16) bool {
         const item_count = filteredCount(snapshot.*, self.category, query);
         if (!self.active or item_count == 0) return false;
-
-        const current: i32 = @intCast(self.selected_index % item_count);
-        var next = current + delta;
-        if (next < 0) next = @as(i32, @intCast(item_count)) - 1;
-        if (next >= @as(i32, @intCast(item_count))) next = 0;
-        self.selected_index = @intCast(next);
-        self.window_start = updateWindowStart(
-            self.window_start,
-            item_count,
-            self.selected_index,
-            @max(visible_items, 1),
-        );
+        // The move starts from the rows the terminal draws, which differ
+        // from `window_start` after it shrinks.
+        list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
     }
 
@@ -403,14 +395,6 @@ pub fn notificationLevel(turn_end: bool, attention_required: bool, max: bool) []
     return "custom";
 }
 
-fn updateWindowStart(start: usize, count: usize, selected: usize, visible: u16) usize {
-    const width: usize = @max(visible, 1);
-    if (count <= width) return 0;
-    if (selected < start) return selected;
-    if (selected >= start + width) return selected - width + 1;
-    return @min(start, count - width);
-}
-
 test "settings catalog projects grouped searchable preferences" {
     const snapshot: Snapshot = .{
         .model = "zai/glm-5.2",
@@ -516,6 +500,28 @@ test "settings catalog exposes slash menu categories as an interface toggle" {
     const hide = changeAt(&shown, .slash_menu_categories, 0).?;
     try std.testing.expectEqual(SettingId.slash_menu_categories, hide.setting);
     try std.testing.expectEqualStrings("off", hide.value);
+}
+
+test "a settings menu move starts from the rows a short terminal draws" {
+    const snapshot: Snapshot = .{
+        .model = "zai/glm-5.2",
+        .effort = "default",
+        .fast_mode = true,
+        .permission_mode = "ask",
+        .statusline_context = true,
+        .prompt_history = true,
+        .sound_level = "on",
+    };
+    var menu: Menu = .{};
+    menu.open();
+    try std.testing.expect(filteredCount(snapshot, menu.category, "") >= 6);
+
+    // Opened on the fifth setting with six rows, the window starts at 0;
+    // three rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    try std.testing.expect(menu.move(&snapshot, "", -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
 
 test "settings menu navigates rows and changes selected values inline" {

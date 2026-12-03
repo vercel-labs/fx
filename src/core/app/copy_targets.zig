@@ -4,6 +4,7 @@ const text_util = @import("../agent/presentation/text_util.zig");
 const ansi = @import("../agent/presentation/ansi.zig");
 const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const command_lex = @import("../shell_command/command_lex.zig");
 
 pub const Target = struct {
     name: []const u8,
@@ -410,8 +411,17 @@ const ShellCommand = struct {
         ansi_c,
         /// `` `...` ``, which ends at the next backquote a backslash does not quote.
         backquote,
-        /// `$(...)`, or a `(` inside one: a command of its own.
+        /// `$(...)`, `<(...)`, or `>(...)`: a command of its own, after which
+        /// the word goes on, so a `#` right after its `)` starts no comment.
         command,
+        /// A `(` inside a command: a subshell, after whose `)` a new word
+        /// starts, so a `#` there starts a comment.
+        subshell,
+        /// A ksh pattern or a zsh glob qualifier, as in `@(a|b)` or
+        /// `test(N)`: part of the word before its `(`, so a `#` in it or
+        /// right after its `)` starts no comment, and a newline in it is
+        /// part of the word.
+        pattern,
         /// `${...}`.
         parameter,
     };
@@ -426,6 +436,10 @@ const ShellCommand = struct {
     /// of the next line is the one after the `$`, as in `$\<newline>(`. Its
     /// value says whether `$'` quotes there.
     pending_dollar: ?bool = null,
+    /// Set when a line ends in an unquoted `<` or `>` and a line
+    /// continuation, so a `(` that starts the next line opens a process
+    /// substitution, as bash reads `<\<newline>(`.
+    pending_angle: bool = false,
 
     /// What one byte does in the innermost open context.
     const Step = union(enum) {
@@ -444,13 +458,23 @@ const ShellCommand = struct {
     /// outside single quotes and comments, or through a quote or substitution
     /// still open.
     fn continuesAfter(self: *ShellCommand, line: []const u8) bool {
+        // Whether the byte before is a `<` or `>` that a command reads, so a
+        // `(` right after it opens a process substitution. A line
+        // continuation carries it to the next line.
+        var after_angle = self.pending_angle;
+        self.pending_angle = false;
         var i: usize = 0;
         while (i < line.len) : (i += 1) {
             const byte = line[i];
+            const follows_angle = after_angle;
+            after_angle = false;
             const innermost: ?Context = if (self.depth == 0) null else self.open[self.depth - 1];
             if (byte == '\\' and innermost != .single) {
                 // The removed newline joins the next line to this word.
-                if (i + 1 == line.len) return true;
+                if (i + 1 == line.len) {
+                    self.pending_angle = follows_angle;
+                    return true;
+                }
                 // An escaped byte after a `$`, as in `$\<newline>\(`, opens nothing.
                 self.pending_dollar = null;
                 i += 1;
@@ -482,28 +506,40 @@ const ShellCommand = struct {
                     '$' => expansion(next, !self.inDoubleQuotes()),
                     else => .word,
                 },
-                .command => switch (byte) {
-                    '(' => .{ .opens = .command },
+                .command, .subshell => switch (byte) {
+                    '(' => .{ .opens = if (follows_angle) .command else if (self.opensPattern(line, i)) .pattern else .subshell },
                     ')' => .closes,
                     else => self.commandStep(byte, next),
                 },
+                .pattern => switch (byte) {
+                    '(' => .{ .opens = if (follows_angle) .command else .pattern },
+                    ')' => .closes,
+                    '#' => .word,
+                    else => self.commandStep(byte, next),
+                },
             } else switch (byte) {
-                '(', ')' => .separator,
+                '(' => if (follows_angle) .{ .opens = .command } else if (self.opensPattern(line, i)) .{ .opens = .pattern } else .separator,
+                ')' => .separator,
                 else => self.commandStep(byte, next),
             };
             switch (step) {
                 .word => self.word_start = false,
-                .separator => self.word_start = true,
+                .separator => {
+                    self.word_start = true;
+                    after_angle = byte == '<' or byte == '>';
+                },
                 .opens => |context| {
                     if (self.depth == max_depth) return false;
                     self.open[self.depth] = context;
                     self.depth += 1;
                     if (byte == '$') i += 1;
-                    self.word_start = context == .command;
+                    self.word_start = context == .command or context == .subshell;
                 },
                 .closes => {
                     self.depth -= 1;
-                    self.word_start = false;
+                    // The word goes on after quotes or a part that closes in
+                    // it, and a new one starts after a subshell.
+                    self.word_start = self.open[self.depth] == .subshell;
                 },
                 // A comment ends the line. Inside `$(...)` the command goes on.
                 .comment => return self.depth > 0,
@@ -513,9 +549,13 @@ const ShellCommand = struct {
         // carried onto this empty line is followed by the newline and opens
         // nothing: in `$\<newline><newline>(`, the `(` is plain.
         self.pending_dollar = null;
-        // Inside `$(...)` the newline ends the word, so a `#` that starts the
-        // next line starts a comment. Inside quotes it is part of the word.
-        if (self.depth > 0 and self.open[self.depth - 1] == .command) self.word_start = true;
+        // Inside `$(...)` or a subshell in it, the newline ends the word, so a
+        // `#` that starts the next line starts a comment. Inside quotes it is
+        // part of the word.
+        if (self.depth > 0) switch (self.open[self.depth - 1]) {
+            .command, .subshell => self.word_start = true,
+            else => {},
+        };
         return self.depth > 0;
     }
 
@@ -540,8 +580,20 @@ const ShellCommand = struct {
             .single, .ansi_c, .backquote => null,
             .double => false,
             .parameter => !self.inDoubleQuotes(),
-            .command => true,
+            .command, .subshell, .pattern => true,
         };
+    }
+
+    /// Whether the `(` at `line[open]` opens a pattern: it follows a word
+    /// with no blank, as in `@(a|b)`, `test(N)`, or zsh's `'a'(N)`, and opens
+    /// no array, as `files=(a b)` does, nor a function's empty `()`, as in
+    /// `f( )`. After a ksh pattern's operator, bash with extglob reads `( )`
+    /// and `()` as a pattern too, as in `@( )`.
+    fn opensPattern(self: *const ShellCommand, line: []const u8, open: usize) bool {
+        if (self.word_start or command_lex.opensArrayAt(line, open)) return false;
+        if (open > 0 and std.mem.findScalar(u8, command_lex.ksh_pattern_operators, line[open - 1]) != null) return true;
+        const after = std.mem.trimStart(u8, line[open + 1 ..], " \t");
+        return after.len == 0 or after[0] != ')';
     }
 
     /// What `$` opens with the byte after it. `$'` quotes only outside
@@ -563,7 +615,7 @@ const ShellCommand = struct {
             i -= 1;
             switch (self.open[i]) {
                 .double => return true,
-                .command => return false,
+                .command, .subshell => return false,
                 else => {},
             }
         }
@@ -1558,6 +1610,139 @@ test "a # that starts a line inside $(...) starts a comment" {
     );
 }
 
+test "a # after a subshell's ) starts a comment, and after a process substitution's ) it does not" {
+    // dash, bash, and zsh read `# don't` after the subshell's `)` as a
+    // comment, so its `'` opens nothing, and the command ends at the `)` of
+    // its `$(...)`.
+    try expectPromptedCommands(
+        "$ echo $( (echo 2)# don't\n" ++
+            ")\n" ++
+            "2\n" ++
+            "$ echo next\n" ++
+            "next\n",
+        "echo $( (echo 2)# don't\n)\necho next\n",
+    );
+    // bash and zsh read `<(echo 1)#2`, `2>(cat)#x`, and `$(( 1 + 1 ))#2` as
+    // one word each, also inside `$(...)`, so the `'` after each opens a quote
+    // that goes on to the next line, and a `)` after one closes its `$(...)`.
+    try expectPromptedCommands(
+        "$ echo <(echo 1)#2 'a\n" ++
+            "b'\n" ++
+            "/dev/fd/63#2 a\n" ++
+            "b\n" ++
+            "$ echo 2>(cat)#x 'a\n" ++
+            "b'\n" ++
+            "2/dev/fd/63#x a\n" ++
+            "b\n" ++
+            "$ echo $(printf %s <(echo 1)#2)\n" ++
+            "/dev/fd/63#2\n" ++
+            "$ echo $(( 1 + 1 ))#2 'a\n" ++
+            "b'\n" ++
+            "2#2 a\n" ++
+            "b\n" ++
+            "$ echo next\n" ++
+            "next\n",
+        "echo <(echo 1)#2 'a\nb'\n" ++
+            "echo 2>(cat)#x 'a\nb'\n" ++
+            "echo $(printf %s <(echo 1)#2)\n" ++
+            "echo $(( 1 + 1 ))#2 'a\nb'\n" ++
+            "echo next\n",
+    );
+}
+
+test "a line continuation between a < or > and its ( keeps the process substitution" {
+    // bash reads `<\<newline>(` and `>\<newline>(` as `<(` and `>(`, also
+    // after two line continuations and inside `$(...)`, so the `#` after
+    // the `)` is part of the word: each `'a` opens a quote that the next
+    // line closes, and the `)` after `#2` closes its `$(...)`.
+    try expectPromptedCommands(
+        "$ echo b1 <\\\n(echo 1)#2 'a\nb'\n/dev/fd/63#2 a\nb\n" ++
+            "$ echo b2 >\\\n(cat >/dev/null)#2 'a\nb'\n/dev/fd/63#2 a\nb\n" ++
+            "$ echo b3 $(printf %s <\\\n(echo 1)#2)\n/dev/fd/63#2\n" ++
+            "$ echo b4 <\\\n\\\n(echo 1)#2 'a\nb'\n/dev/fd/63#2 a\nb\n" ++
+            "$ echo next\nnext\n",
+        "echo b1 <\\\n(echo 1)#2 'a\nb'\n" ++
+            "echo b2 >\\\n(cat >/dev/null)#2 'a\nb'\n" ++
+            "echo b3 $(printf %s <\\\n(echo 1)#2)\n" ++
+            "echo b4 <\\\n\\\n(echo 1)#2 'a\nb'\n" ++
+            "echo next\n",
+    );
+}
+
+test "an escaped byte, an empty line, or a real newline after a < or > opens no process substitution" {
+    // bash reads no process substitution in `<\<newline>\(`, where the `(`
+    // is quoted, nor in `<\<newline><newline>(` or `<<newline>(`, where a
+    // newline comes first (it stops at a syntax error in each). So the `(`
+    // opens a subshell or nothing, a `#` after its `)` starts a comment, and
+    // the `'a` in it opens no quote: c1 ends at its line, and c2 and c3 at
+    // the `)` of their `$(...)`. In c4 the line after the one that the
+    // continuation joins starts with no `<` before it, so its `(` opens a
+    // subshell, and bash prints `c4 /dev/fd/63#22`.
+    try expectPromptedCommands(
+        "$ echo c1 <\\\n\\(echo 1)#2 'a\nb'\n" ++
+            "$ echo c2 $(printf %s <\\\n\n(echo 1)#2 'a\n)\n" ++
+            "$ echo c3 $(printf %s <\n(echo 1)#2 'a\n)\n" ++
+            "$ echo c4 $(printf %s <\\\n(echo 1)#2\n(echo 2)# don't\n)\nc4 /dev/fd/63#22\n" ++
+            "$ echo next\nnext\n",
+        "echo c1 <\\\n\\(echo 1)#2 'a\n" ++
+            "echo c2 $(printf %s <\\\n\n(echo 1)#2 'a\n)\n" ++
+            "echo c3 $(printf %s <\n(echo 1)#2 'a\n)\n" ++
+            "echo c4 $(printf %s <\\\n(echo 1)#2\n(echo 2)# don't\n)\n" ++
+            "echo next\n",
+    );
+}
+
+test "a # in a pattern or right after its ) starts no comment, and a newline in it goes on" {
+    // bash with extglob and zsh read `@(a|b)#'multi<newline>line'` as one
+    // word, and zsh reads `test(N)` and `'a'(N)` the same way: the `'`
+    // after each `#` opens a quote that the next line closes. A `#` in a
+    // pattern starts no comment, a newline in one is part of the word, a
+    // line continuation may come before the `(`, and in `$(...)` the `)`
+    // after `#2 | wc -c` closes the substitution. bash with extglob reads
+    // `@( )` and `*()` as patterns too. The other lines are output.
+    try expectPromptedCommands(
+        "$ echo @( )#'q\nr'\n@( )#q\nr\n" ++
+            "$ echo *()#'q\nr'\n*()#q\nr\n" ++
+            "$ echo @(a|b)#'multi\nline'\n@(a|b)#multi\nline\n" ++
+            "$ echo test(N)#'multi\nline'\ntest(N)#multi\nline\n" ++
+            "$ echo $(printf %s @(a|b)#2 | wc -c)\n8\n" ++
+            "$ echo @(a|\nb)#2\n@(a|\nb)#2\n" ++
+            "$ echo @(#a|b)#2 'x\ny'\n@(#a|b)#2 x\ny\n" ++
+            "$ echo 'a'(N)#'q\nr'\na(N)#q\nr\n" ++
+            "$ echo @\\\n(a|b)#'q\nr'\n@(a|b)#q\nr\n" ++
+            "$ echo next\nnext\n",
+        "echo @( )#'q\nr'\n" ++
+            "echo *()#'q\nr'\n" ++
+            "echo @(a|b)#'multi\nline'\n" ++
+            "echo test(N)#'multi\nline'\n" ++
+            "echo $(printf %s @(a|b)#2 | wc -c)\n" ++
+            "echo @(a|\nb)#2\n" ++
+            "echo @(#a|b)#2 'x\ny'\n" ++
+            "echo 'a'(N)#'q\nr'\n" ++
+            "echo @\\\n(a|b)#'q\nr'\n" ++
+            "echo next\n",
+    );
+    // An array's `(` and a function's empty `()` open no pattern, so a `#`
+    // after their `)` starts a comment and its `'` opens no quote. bash and
+    // zsh read `a=(1 2) #x 'q` and `f()# don't` so, bash reads `f( )# don't`
+    // so, and zsh reads `a=(1 2)#x 'q` and `a+=(3)#x 'q` as an array and a
+    // comment, as the tool rows do. Each command ends at its line.
+    try expectPromptedCommands(
+        "$ a=(1 2) #x 'q\nout\n" ++
+            "$ a=(1 2)#x 'q\nout\n" ++
+            "$ a+=(3)#x 'q\nout\n" ++
+            "$ f()# don't\nout\n" ++
+            "$ f( )# don't\nout\n" ++
+            "$ echo next\nnext\n",
+        "a=(1 2) #x 'q\n" ++
+            "a=(1 2)#x 'q\n" ++
+            "a+=(3)#x 'q\n" ++
+            "f()# don't\n" ++
+            "f( )# don't\n" ++
+            "echo next\n",
+    );
+}
+
 test "nesting deeper than ShellCommand.max_depth ends the command at its line" {
     const alloc = std.testing.allocator;
     var body: std.ArrayList(u8) = .empty;
@@ -1716,6 +1901,7 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
             "~~~~\n```\nunclosed\r\n",
             "```bash\n\r$ echo \"a # b\n c\" # d \\\nout\n$ x '\\\n' \\\\\n```\n",
             "```sh\n$ echo \"$(printf \"%s\" \"${x:-'y'}\" `a # b` $'c\\'d') # e\" \\\n$((1#2)) (f)\nout\n$ x=$(y # )\nz)\n```\n",
+            "```sh\n$ echo @(a|@(#b|\nc))#'x\ny' $(ls test(#qN)#2 | wc -l) \\\n(d)#e\n$ a=(1 2)#z f( )# don't\nout\n```\n",
             "- [X]   ```python\n  def f():\n      return 1\n  ```\n- [ ]     ~~~\n          x\n  ~~~\n-   ```\n  y\n",
         }) ++ @import("fuzz_corpus").copy_targets.*),
     });

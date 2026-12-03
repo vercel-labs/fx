@@ -20,7 +20,7 @@ import {
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
   AMBIGUOUS_CAPABILITY_CLAUSES,
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
@@ -124,12 +124,17 @@ type GatewayFixture = ReturnType<typeof startDynamicFakeGateway>;
 function createFixtureRoot(label: string): FixtureRoot {
   // Keep the root under /tmp with a short prefix so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", `fx-gw-${label}-`)));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), "{}");
-  return { root, home, workspace: realpathSync(workspace) };
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    return { root, home, workspace: realpathSync(workspace) };
+  } catch (err) {
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], true);
+    throw err;
+  }
 }
 
 // Main compacts its turn while a subagent finishes. Both write main's

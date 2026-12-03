@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RecordedRequest } from "./prompt-cache-ab";
@@ -8,6 +8,7 @@ import {
   TASKS,
   loadToolboxAbConfigFromEnv,
   mainAgentRequests,
+  runTask,
   runToolboxAbComparison,
   sideTotals,
   summarizeConversation,
@@ -121,6 +122,82 @@ describe("toolbox A/B helpers", () => {
     expect(config.models).toEqual(["a/b", "c/d"]);
     expect(config.tasks.map((t) => t.name)).toEqual(["skill", "many"]);
     expect(config.timeoutMs).toBe(400000);
+  });
+
+  test("runTask removes its /tmp root and stops any started proxy when setup throws", async () => {
+    const prefix = "fx-toolbox-ab-many-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const manyTask = TASKS.find((t) => t.name === "many")!;
+
+    await expect(
+      runTask(manyTask, {
+        binary: "/nonexistent",
+        side: "test",
+        model: "fake/model",
+        timeoutMs: 1_000,
+        get manyUrl(): string {
+          throw new Error("forced-toolbox-setup-throw");
+        },
+      }),
+    ).rejects.toThrow("forced-toolbox-setup-throw");
+
+    await expect(
+      runTask(manyTask, {
+        binary: "/nonexistent",
+        side: "test",
+        manyUrl: "http://127.0.0.1:1/s/0/mcp",
+        timeoutMs: 1_000,
+        get model(): string {
+          throw new Error("forced-toolbox-post-proxy-throw");
+        },
+      }),
+    ).rejects.toThrow("forced-toolbox-post-proxy-throw");
+
+    const leaked = readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name));
+    expect(leaked).toEqual([]);
+  });
+
+  test("runTask removes its /tmp root and preserves original error when proxy.stop throws", async () => {
+    const prefix = "fx-toolbox-ab-many-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const manyTask = TASKS.find((t) => t.name === "many")!;
+    const origServe = Bun.serve;
+    let stopCalls = 0;
+    (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
+      const server = origServe(...args);
+      return new Proxy(server, {
+        get(target, prop) {
+          if (prop === "stop") {
+            return (...stopArgs: Parameters<typeof server.stop>) => {
+              stopCalls += 1;
+              target.stop(...stopArgs);
+              throw new Error(`forced-toolbox-proxy-stop-${stopCalls}`);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }) as typeof Bun.serve;
+
+    try {
+      await expect(
+        runTask(manyTask, {
+          binary: "/nonexistent",
+          side: "test",
+          manyUrl: "http://127.0.0.1:1/s/0/mcp",
+          timeoutMs: 1_000,
+          get model(): string {
+            throw new Error("orig-toolbox-err");
+          },
+        }),
+      ).rejects.toThrow("orig-toolbox-err");
+    } finally {
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+    }
+
+    expect(stopCalls).toBe(1);
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
   });
 });
 

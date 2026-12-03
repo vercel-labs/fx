@@ -205,6 +205,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
         // Asked only when a folder is left, so a scan with nothing to read
         // is complete however late it starts.
         if (stopNow(stop)) {
+            debug_trace.logf("convert", "action=ScanCancelled session={s} scan=roots", .{id});
             alloc.free(id);
             complete.* = false;
             break;
@@ -267,6 +268,7 @@ pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete
         const id = (try candidates.nextId(alloc, null)) orelse break;
         defer alloc.free(id);
         if (stopNow(stop)) {
+            debug_trace.logf("convert", "action=ScanCancelled session={s} scan=strays", .{id});
             complete.* = false;
             break;
         }
@@ -344,28 +346,22 @@ pub fn readDetail(alloc: Allocator, home: []const u8, id: []const u8, problem: *
     return try store.loadReadOnlyDetail(alloc, id, .{ .allow_large_legacy = true });
 }
 
-/// Every v1 root as v1's own listing shows it, but `active_id`, refreshing
-/// v1's listing cache with the rows it verified so the next listing need not
-/// read them again, unless `cancel` ends the scan first. A root v1 cannot read
-/// is listed too
-/// (`tests/tla/session_manager/V1Conversion.tla` Listed), with its folder's time and nothing
-/// else, so opening it can say why it is refused; so is a folder whose
-/// kind cannot be told. Caller owns the result.
-pub fn listRoots(
+/// Lists a root v1 could not read, with its folder's time and nothing else,
+/// so opening it can say why it is refused. `cancel` ends the walk between
+/// sessions, since reading each one costs I/O.
+fn appendUnreadableRoots(
+    store: *session_store.Store,
     alloc: Allocator,
-    home: []const u8,
-    active_id: ?[]const u8,
+    catalog: *session_catalog_cache.ActionableSessionCatalog,
     cancel: ?*const std.atomic.Value(bool),
-) !session_catalog_cache.ActionableSessionCatalog {
-    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
-    defer store.deinit(alloc);
-    const sessions = &(store.canonical_root.sessions orelse return .{});
-    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id, cancel);
-    errdefer catalog.deinit(alloc);
+) !void {
+    const sessions = &(store.canonical_root.sessions orelse return);
     for (catalog.invalid_ids.items) |id| {
-        // Reading each one costs I/O, so a closed menu ends this loop too.
-        if (cancel) |stop| if (stop.load(.acquire)) return error.Cancelled;
-        const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
+        if (cancel) |stop| if (stop.load(.acquire)) {
+            debug_trace.logf("convert", "action=ListUnreadableCancelled session={s}", .{id});
+            return error.Cancelled;
+        };
+        const kind = kindOf(store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
                 debug_trace.logf("convert", "action=KindUnknown session={s} err={s}", .{ id, @errorName(err) });
@@ -391,6 +387,27 @@ pub fn listRoots(
             return err;
         };
     }
+}
+
+/// Every v1 root as v1's own listing shows it, but `active_id`, refreshing
+/// v1's listing cache with the rows it verified so the next listing need not
+/// read them again, unless `cancel` ends the scan first. A root v1 cannot read
+/// is listed too
+/// (`tests/tla/session_manager/V1Conversion.tla` Listed), with its folder's time and nothing
+/// else, so opening it can say why it is refused; so is a folder whose
+/// kind cannot be told. Caller owns the result.
+pub fn listRoots(
+    alloc: Allocator,
+    home: []const u8,
+    active_id: ?[]const u8,
+    cancel: ?*const std.atomic.Value(bool),
+) !session_catalog_cache.ActionableSessionCatalog {
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    if (store.canonical_root.sessions == null) return .{};
+    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id, cancel);
+    errdefer catalog.deinit(alloc);
+    try appendUnreadableRoots(&store, alloc, &catalog, cancel);
     return catalog;
 }
 
@@ -2034,4 +2051,134 @@ test "hasFolder distinguishes absent v1 folders from non-directory profile paths
         try tmp.dir.createDirPath(io, ".fx/sessions/v1-session-id");
         try std.testing.expectEqual(true, try hasFolder(home, "v1-session-id"));
     }
+}
+
+test "listRoots ends as cancelled when the caller has already stopped" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/two");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "roots-cancel.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, listRoots(alloc, home, null, &cancel));
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 65536);
+    defer alloc.free(trace);
+    // The stop is said out loud, so a closed menu leaves a record.
+    try std.testing.expect(std.mem.find(u8, trace, "session catalog cache cancelled read=0") != null);
+}
+
+const StopProbe = struct {
+    hit: bool = true,
+    fn requested(context: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        return self.hit;
+    }
+};
+
+const StopHandle = struct {
+    context: *anyopaque,
+    requested: *const fn (*anyopaque) bool,
+};
+
+fn tracedHome(alloc: Allocator, tmp: *std.testing.TmpDir) !struct { home: []u8, path: []u8 } {
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    errdefer alloc.free(home);
+    const path = try std.Io.Dir.path.join(alloc, &.{ home, "stop.log" });
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+    return .{ .home = home, .path = path };
+}
+
+fn tracedLog(alloc: Allocator, path: []const u8) ![]u8 {
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, 65536);
+}
+
+test "a root walk that stops says which session it reached" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var probe = StopProbe{};
+    const stop: ?StopHandle = .{ .context = &probe, .requested = StopProbe.requested };
+    var complete = true;
+    const roots = try rootIdsUntil(alloc, traced.home, stop, &complete);
+    defer {
+        for (roots) |root| root.deinit(alloc);
+        alloc.free(roots);
+    }
+    try std.testing.expect(!complete);
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ScanCancelled session=one scan=roots") != null);
+}
+
+test "a stray walk that stops says which session it reached" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var probe = StopProbe{};
+    const stop: ?StopHandle = .{ .context = &probe, .requested = StopProbe.requested };
+    var complete = true;
+    const strays = try strayChildren(alloc, traced.home, stop, &complete);
+    defer {
+        for (strays) |stray| stray.deinit(alloc);
+        alloc.free(strays);
+    }
+    try std.testing.expect(!complete);
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ScanCancelled session=one scan=strays") != null);
+}
+
+test "listing an unreadable session stops when the caller says so, and says why" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const traced = try tracedHome(alloc, &tmp);
+    defer alloc.free(traced.home);
+    defer alloc.free(traced.path);
+    defer debug_trace.resetForTest();
+
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, traced.home, "/");
+    defer store.deinit(alloc);
+    var catalog: session_catalog_cache.ActionableSessionCatalog = .{};
+    defer catalog.deinit(alloc);
+    try catalog.invalid_ids.append(alloc, try alloc.dupe(u8, "one"));
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, appendUnreadableRoots(&store, alloc, &catalog, &cancel));
+
+    const trace = try tracedLog(alloc, traced.path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "action=ListUnreadableCancelled session=one") != null);
 }

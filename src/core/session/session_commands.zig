@@ -1869,17 +1869,19 @@ pub fn Commands(comptime App: type) type {
             // The level the new model runs at: a saved effort it does not
             // list shows the level it fits to (`model_capabilities.effectiveEffort`).
             const runs_at = model_capabilities.effectiveEffort(capabilities, agent.effort);
+            // A catalog's model id and a subagent's name are outside text, so
+            // their escapes show as text (R4.6).
             if (agent != agents.screenAgentOf(app)) {
-                return app.alloc.print("{s} continues with {s} (effort: {s}, speed: {s})", .{
-                    subagentNameOf(app, agent),
-                    selected,
+                return app.alloc.print("{f} continues with {f} (effort: {s}, speed: {s})", .{
+                    text_utils.terminalSafe(subagentNameOf(app, agent)),
+                    text_utils.terminalSafe(selected),
                     runs_at.displayLabel(),
                     speed,
                 });
             }
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
-            return app.alloc.print("{s}{s} (effort: {s}, speed: {s})", .{ prefix, selected, runs_at.displayLabel(), speed });
+            return app.alloc.print("{s}{f} (effort: {s}, speed: {s})", .{ prefix, text_utils.terminalSafe(selected), runs_at.displayLabel(), speed });
         }
 
         /// The view's name for `agent`, when the app names its subagents.
@@ -4583,6 +4585,37 @@ test "wait card: a model change for a subagent is told in its name and its own s
     const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+}
+
+test "a model change's line draws escapes in the model id and the subagent's name as text" {
+    const alloc = std.testing.allocator;
+    const HostileApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
+        child_agent: agents.Agent = .{},
+
+        pub fn agent(self: *@This()) *agents.Agent {
+            return &self.main_agent;
+        }
+
+        pub fn fastModeOf(_: *@This(), _: *const agents.Agent) bool {
+            return false;
+        }
+
+        pub fn agentNameOf(_: *@This(), _: *const agents.Agent) []const u8 {
+            return "pay\x1b[2Jer";
+        }
+    };
+    var app = HostileApp{ .alloc = alloc };
+    const model = "acme/\x1b[31mred\x1b]0;owned\x07";
+
+    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    defer alloc.free(screen_line);
+    try std.testing.expectEqualStrings("Switched to acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", screen_line);
+
+    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    defer alloc.free(child_line);
+    try std.testing.expectEqualStrings("pay\\x1b[2Jer continues with acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", child_line);
 }
 
 test "a model choice for another instance or a subagent leaves the first instance's start model to the Token Pass check" {

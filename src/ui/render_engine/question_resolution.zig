@@ -199,6 +199,9 @@ pub fn nextWrappedTextLine(text: []const u8, start: usize, content_width: usize)
             {
                 next_start += 1;
             }
+            // Only break spaces were left before the line break, so it ends
+            // this row too, and no blank row follows.
+            if (next_start == segment_end and segment_end < text.len) next_start += 1;
             return .{ .content_end = content_end, .next_start = next_start };
         }
 
@@ -211,6 +214,15 @@ pub fn nextWrappedTextLine(text: []const u8, start: usize, content_width: usize)
         .content_end = segment_end,
         .next_start = if (segment_end < text.len) segment_end + 1 else segment_end,
     };
+}
+
+test "nextWrappedTextLine leaves no blank row when only spaces come between the cut and a line break" {
+    const text = "aaaa bbbb \ncccc";
+    const first = nextWrappedTextLine(text, 0, 9);
+    try std.testing.expectEqualStrings("aaaa bbbb", text[0..first.content_end]);
+    const second = nextWrappedTextLine(text, first.next_start, 9);
+    try std.testing.expectEqualStrings("cccc", text[first.next_start..second.content_end]);
+    try std.testing.expectEqual(text.len, second.next_start);
 }
 
 test "dupeAnswers frees what it copied when an allocation fails" {

@@ -9,7 +9,7 @@
   { "file": "runner.test.ts", "weight": 186 },
   { "file": "sandbox-provider.test.ts", "weight": 4 },
   { "file": "sessions.test.ts", "weight": 447 },
-  { "file": "tui-auth-source-selection.test.ts", "weight": 659 },
+  { "file": "tui-auth-source-selection.test.ts", "weight": 712 },
   { "file": "tui-command-permissions.test.ts", "weight": 132 },
   { "file": "tui-full-transcript-brutal.test.ts", "weight": 54 },
   { "file": "tui-interrupt-recovery.test.ts", "weight": 27 },

@@ -10880,6 +10880,83 @@ test.skipIf(!tmuxAvailable())("/new stops the pings of the previous conversation
   expect(requests().filter(isPing).length).toBe(before);
 }, 60_000);
 
+// A person can type on a subagent's own screen. That turn keeps the child's
+// cache warm, and AI Gateway must still see the pings as the child's, linked
+// to main, not as main's.
+test.skipIf(!tmuxAvailable())("a subagent's own turn warms its cache with the subagent's trace headers", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cache-warming-child-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true }); mkdirSync(workspace);
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({}));
+  const host = startDynamicFakeGateway((body) => {
+    const ping = JSON.parse(body).maxOutputTokens === 1;
+    const reply = (text: string) => fakeGatewaySse([
+      ...(ping ? [] : [{ type: "text-delta", id: "answer_1", delta: text }]),
+      {
+        type: "finish",
+        finishReason: ping ? { unified: "length", raw: "max_tokens" } : { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: 9_000, noCache: 0, cacheRead: ping ? PING_CACHE_READ : 1_000, cacheWrite: ping ? 0 : 8_000 },
+          outputTokens: { total: 1 },
+        },
+      },
+    ]);
+    if (body.includes("You are the subagent")) return reply(body.includes("CHILD_OWN_TURN") ? "CHILD_OWN_REPLY\n" : "CHILD_FIRST_DONE\n");
+    if (body.includes('"warm_child_call"')) return reply("MAIN_DELEGATED\n");
+    return fakeGatewayToolCall("warm_child_call", "subagent", {
+      request: { action: "message", agent: "worker", message: "Reply CHILD_FIRST_DONE." },
+    });
+  }, {
+    models: [{
+      id: WARM_MODEL,
+      type: "language",
+      tags: ["explicit-caching", "reasoning", "tool-use"],
+      context_window: 1_000_000,
+      max_tokens: 64_000,
+      reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+    }],
+    classifierDecision: "clear",
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 120, height: 40, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-cache-warming", FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: WARM_MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_CACHE_WARMING_TTL_MS: String(WARM_TTL_MS),
+    },
+  });
+  await session.waitForComposer();
+  await session.sendText("Delegate to worker.");
+  await session.waitForReplyAndTurnEnd("MAIN_DELEGATED", TIMEOUT);
+  const traceOf = (headers: Headers) => ({
+    session: headers.get("x-session-id"),
+    trace: headers.get("x-ai-trace-id"),
+    kind: headers.get("x-ai-trace-kind"),
+    parent: headers.get("x-ai-parent-trace-id"),
+  });
+  const mainId = host.requests.find((request) => !request.body.includes("You are the subagent"))!.headers.get("x-session-id")!;
+
+  await session.sendKeys("C-x");
+  await session.waitForText("worker", TIMEOUT);
+  await session.sendKeys("Down");
+  await session.sendKeys("Enter");
+  await session.waitForText("CHILD_FIRST_DONE", TIMEOUT);
+  const before = host.requests.length;
+  await session.sendText("CHILD_OWN_TURN reply");
+  await session.waitForReplyAndTurnEnd("CHILD_OWN_REPLY", TIMEOUT);
+  const ownTurn = host.requests.slice(before).find((request) => request.body.includes("CHILD_OWN_TURN"))!;
+  const childId = ownTurn.headers.get("x-session-id")!;
+  expect(childId).not.toBe(mainId);
+  expect(traceOf(ownTurn.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+
+  const childPing = () => host.requests.slice(before).find((request) =>
+    JSON.parse(request.body).maxOutputTokens === 1 && request.headers.get("x-session-id") === childId);
+  await waitForCondition(() => childPing() !== undefined, "the subagent's first ping", WARM_TTL_MS * 3);
+  expect(traceOf(childPing()!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+}, 60_000);
+
 test.skipIf(!tmuxAvailable())("cache_warming: false sends no pings", async () => {
   const { trace, requests } = await startWarmingSession("off", { cache_warming: false });
   await session!.sendText("warm this up");

@@ -331,8 +331,11 @@ test "warningText caps a long value at 200 bytes on a character boundary" {
 }
 
 test "decide and warningText keep their rules on fuzzed bytes" {
+    // Each value with the secret put at its start, after `http://`, and after `http://user:pw@`, between
+    // a value's first `@` and its last.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 15 }} };
     try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &(@import("fuzz_seed").slicesThen(.{
             "",
             "http://127.0.0.1:8080",
             "http://user:pw@127.0.0.1",
@@ -341,7 +344,7 @@ test "decide and warningText keep their rules on fuzzed bytes" {
             "https:/example.com/v1?token=abc&next=https://other.com",
             "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
             "Svn+SSH.v-2://u@h/x?k#f",
-        }) ++ @import("fuzz_corpus").gateway_base_url.*),
+        }, tails) ++ @import("fuzz_corpus").gateway_base_url.*),
     });
 }
 

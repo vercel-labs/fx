@@ -573,7 +573,9 @@ fn confirmLines(p: Projection, r: menu.Row, width: u16, out: *Confirm) []const C
                     // Never inside a character.
                     while (end > 1 and end < rest.len and rest[end] & 0xC0 == 0x80) end -= 1;
                 }
-                out.lines[n] = .{ .text = rest[0..end], .style = .target };
+                // A line never ends in the spaces of its wrap point.
+                const line = std.mem.trimEnd(u8, rest[0..end], " ");
+                out.lines[n] = .{ .text = if (line.len > 0) line else rest[0..end], .style = .target };
                 n += 1;
                 rest = std.mem.trimStart(u8, rest[end..], " ");
             }
@@ -1106,6 +1108,35 @@ test "an approval target that wraps right on a space keeps the whole word on its
     , text);
 }
 
+test "an approval target line never ends in the spaces of its wrap point" {
+    var docs = testStatus("docs", .waiting_for_approval);
+    docs.source = .workspace;
+    docs.transport = .stdio;
+    // At width 48 a target line holds 44 bytes. The first target's run of 2
+    // spaces crosses that cut; the second's run comes before its last space
+    // that fits.
+    const Case = struct { target: []const u8, first: []const u8, second: []const u8 };
+    const cases = [_]Case{
+        .{ .target = text_utils.repeat("a", 43) ++ "  bbbbb", .first = text_utils.repeat("a", 43), .second = "bbbbb" },
+        .{ .target = "aaaaaaaaaa  " ++ text_utils.repeat("b", 40), .first = "aaaaaaaaaa", .second = text_utils.repeat("b", 40) },
+        // A first line of only spaces keeps them, so it still takes its row.
+        .{ .target = text_utils.repeat(" ", 50) ++ "bbbbb", .first = text_utils.repeat(" ", 44), .second = "bbbbb" },
+    };
+    for (cases) |case| {
+        const rows = [_]menu.Row{.{ .status = docs, .target = case.target }};
+        var p: Projection = .{ .rows = &rows };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+        try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+        var confirm: Confirm = undefined;
+        const lines = confirmLines(p, rows[0], 48, &confirm);
+        try testing.expectEqual(@as(usize, 4), lines.len);
+        try testing.expectEqualStrings(case.first, lines[2].text);
+        try testing.expectEqualStrings(case.second, lines[3].text);
+    }
+}
+
 test "Remove asks on its own row, at the same size" {
     var gh = testStatus("github", .ready);
     gh.signed_in = true;
@@ -1210,8 +1241,14 @@ test "too narrow for the label, the waiting address is one link on every row it 
 
 // The address is the server's: no byte of it may end the link, start another
 // sequence, or push a row past the width.
+/// The most bytes of an address `fuzzWaitingAddress` reads. A longer one reads as empty.
+const waiting_address_buffer_bytes = 512;
+/// The widths `fuzzWaitingAddress` draws the menu at.
+const waiting_address_min_width: u16 = 20;
+const waiting_address_max_width: u16 = 140;
+
 fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [waiting_address_buffer_bytes]u8 = undefined;
     const len = smith.sliceWeightedBytes(&buffer, &.{
         .rangeAtMost(u8, 0x21, 0x7e, 8),
         .rangeAtMost(u8, 0x00, 0xff, 1),
@@ -1227,7 +1264,7 @@ fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     var p: Projection = .{ .rows = &rows, .tools = .needs_login, .sign_in_url = url };
     menu.open(&p.state);
     _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
-    const width = smith.valueRangeAtMost(u16, 20, 140);
+    const width = smith.valueRangeAtMost(u16, waiting_address_min_width, waiting_address_max_width);
     const count = menuRowCount(p, width, max_inline_rows);
     const open = "\x1b]8;id=fx-mcp-sign-in;";
     const close = "\x1b]8;;\x1b\\";
@@ -1257,6 +1294,8 @@ fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
 /// (`fuzz_seed.slices`), then the width as 8 little-endian bytes.
 fn waitingAddressSeed(comptime url: []const u8, comptime width: u64) []const u8 {
     return comptime encoded: {
+        if (url.len > waiting_address_buffer_bytes) @compileError("a seed address is longer than waiting_address_buffer_bytes");
+        if (width < waiting_address_min_width or width > waiting_address_max_width) @compileError("a seed width is outside the widths fuzzWaitingAddress draws");
         var width_bytes: [8]u8 = undefined;
         std.mem.writeInt(u64, &width_bytes, width, .little);
         const input = @import("fuzz_seed").slices(.{url})[0][0 .. 4 + url.len].* ++ width_bytes;
@@ -1286,9 +1325,20 @@ test "a waiting address of any bytes stays in its rows and inside its link" {
     });
 }
 
-test "every saved input of the mcp_waiting_address fuzz target starts with the length of the address it holds" {
-    try @import("fuzz_seed").expectSavedSlices(&waiting_address_seeds);
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_waiting_address);
+test "every saved input of the mcp_waiting_address fuzz target is an address that fits its buffer, then one width in range" {
+    // The address is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), and the
+    // width is 8 little-endian bytes after it, with nothing left over.
+    for (waiting_address_seeds ++ @import("fuzz_corpus").mcp_waiting_address.*) |input| {
+        const fits = input.len >= 12 and len: {
+            const len = std.mem.readInt(u32, input[0..4], .little);
+            break :len len <= waiting_address_buffer_bytes and input.len == 4 + len + 8;
+        };
+        const width = if (fits) std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) else 0;
+        testing.expect(fits and width >= waiting_address_min_width and width <= waiting_address_max_width) catch |err| {
+            std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
+            return err;
+        };
+    }
 }
 
 test "a login under way says so until its address comes" {

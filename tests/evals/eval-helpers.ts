@@ -137,26 +137,81 @@ export function cleanupIsolatedTestHome(home: string): void {
   rmSync(home, { recursive: true, force: true });
 }
 
-function createEvalHome(): string {
-  // Keep eval homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const home = mkdtempSync(join("/tmp", HOME_PREFIX));
-  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(
-    join(home, ".fx", "settings.json"),
-    JSON.stringify({
-      permission_mode: "auto",
-      permission: {
-        bash: "allow",
-        edit: "allow",
-        read: "allow",
-      },
-    }) + "\n",
-    { mode: 0o600 },
-  );
-  return home;
+/**
+ * Runs cleanup steps in order, isolating each step so an earlier throw never
+ * skips later steps (such as removing a temp root or killing a child). When
+ * `bodyFailed` is true, teardown errors are logged and never replace the
+ * original error; otherwise the first teardown error is rethrown after all
+ * remaining steps finish.
+ */
+export async function runTeardown(
+  steps: ReadonlyArray<readonly [label: string, fn: () => void | Promise<void>]>,
+  bodyFailed = false,
+): Promise<void> {
+  let firstError: unknown;
+  let hasError = false;
+  for (const [label, fn] of steps) {
+    try {
+      await fn();
+    } catch (err) {
+      if (bodyFailed || hasError) {
+        console.error(`teardown(${label}) failed:`, err);
+      } else {
+        firstError = err;
+        hasError = true;
+      }
+    }
+  }
+  if (hasError) throw firstError;
 }
 
-function cleanupEvalHome(home: string): void {
+/** Synchronous twin of `runTeardown` for sync helpers and `catch` blocks. */
+export function runTeardownSync(
+  steps: ReadonlyArray<readonly [label: string, fn: () => void]>,
+  bodyFailed = false,
+): void {
+  let firstError: unknown;
+  let hasError = false;
+  for (const [label, fn] of steps) {
+    try {
+      fn();
+    } catch (err) {
+      if (bodyFailed || hasError) {
+        console.error(`teardown(${label}) failed:`, err);
+      } else {
+        firstError = err;
+        hasError = true;
+      }
+    }
+  }
+  if (hasError) throw firstError;
+}
+
+export function createEvalHome(): string {
+  // Keep eval homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const home = mkdtempSync(join("/tmp", HOME_PREFIX));
+  try {
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({
+        permission_mode: "auto",
+        permission: {
+          bash: "allow",
+          edit: "allow",
+          read: "allow",
+        },
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    return home;
+  } catch (err) {
+    runTeardownSync([["cleanupEvalHome", () => cleanupEvalHome(home)]], true);
+    throw err;
+  }
+}
+
+export function cleanupEvalHome(home: string): void {
   rmSync(home, { recursive: true, force: true });
 }
 
@@ -197,9 +252,11 @@ export async function runEval(
   const { timeoutSec = 300, model = EVAL_MODEL, setup } = opts;
 
   const workDir = opts.cwd ?? createWorkDir();
-  const home = createEvalHome();
+  let home: string | undefined;
+  let bodyFailed = false;
 
   try {
+    home = createEvalHome();
     if (setup) {
       await setup(workDir);
     }
@@ -295,8 +352,14 @@ export async function runEval(
       code: result.code,
       workDir,
     };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    cleanupEvalHome(home);
+    runTeardownSync(
+      [["cleanupEvalHome", () => { if (home) cleanupEvalHome(home); }]],
+      bodyFailed,
+    );
   }
 }
 
@@ -628,6 +691,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_WEB_FETCH_DNS_READY",
   "FX_TEST_WEB_FETCH_DNS_RELEASE",
   "FX_TEST_GREP_RELEASE",
+  "FX_TEST_HISTORY_SLICE_BYTES",
   "FX_TEST_ACP_PROMPT_TERMINAL_READY",
   "FX_TEST_ACP_PROMPT_REAP_READY",
   "FX_TEST_ACP_PROMPT_RELEASE",

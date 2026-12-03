@@ -1707,7 +1707,7 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
             const run_end = secretRunEnd(text, run_start);
             const extent = maskedExtent(&line_ends, run_start, run_end, null);
             try out.appendSlice(arena, text[copied..run_start]);
-            try writeMask(arena, &out, text, run_start, extent.end);
+            try writeMask(arena, &out, text, run_start, extent.end, false);
             masked_bytes += extent.end - run_start;
             copied = extent.end;
             if (extent.end > run_end) {
@@ -1743,7 +1743,7 @@ fn maskSecretsFrom(
     const text = line_ends.text;
     const value = lineStartSecretValue(line_ends, at) orelse return false;
     try out.appendSlice(arena, text[copied.*..value.start]);
-    try writeMask(arena, out, text, value.start, value.end);
+    try writeMask(arena, out, text, value.start, value.end, value.start > 0 and text[value.start - 1] == '\'');
     copied.* = value.end;
     try maskWordAfterQuote(arena, out, copied, line_ends, value.closing_quote);
     return true;
@@ -1774,7 +1774,7 @@ fn maskWordAfterQuote(
         const extent = maskedExtent(line_ends, part_start, part_end, if (in_quotes) quote.byte else null);
         if (extent.end > part_start) {
             try out.appendSlice(arena, text[copied.*..part_start]);
-            try writeMask(arena, out, text, part_start, extent.end);
+            try writeMask(arena, out, text, part_start, extent.end, in_quotes and quote.byte == '\'');
             copied.* = extent.end;
         }
         if (extent.end > part_end) {
@@ -1849,15 +1849,18 @@ fn isEscapedQuote(text: []const u8, at: usize) bool {
     return at + 1 < text.len and text[at] == '\\' and text[at + 1] == '"';
 }
 
-/// Writes `[redacted]` to `out` for `text[from..to]`, keeping the pairing
-/// of the shell's single quotes for `maskSecretsCutShort`, which reads the
-/// masked text again: when the masked bytes hold an odd number of `'`, one
-/// `'` is written after `[redacted]`, unless a `'` comes right after them.
-/// Without it, the second pass would find a value's quote open, or closed
-/// early, and mask the rest of the text to its end, or not at all.
-fn writeMask(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, from: usize, to: usize) !void {
-    try out.appendSlice(arena, "[redacted]");
-    if (std.mem.countScalar(u8, text[from..to], '\'') % 2 == 1 and (to >= text.len or text[to] != '\'')) try out.append(arena, '\'');
+/// Writes `[redacted]` to `out` for `text[from..to]`, and after it one `'`
+/// when the masked value `opened` with `'` or the masked bytes hold a `'`,
+/// unless a `'` comes right after them. `maskSecretsCutShort` reads the
+/// masked text again and reads a value in `'` up to the next `'`: the one
+/// written here stands where the first hidden one was, or closes a value
+/// that the end of its JSON string or line cut. Without it the second pass
+/// reads on into the next field or line and hides the key of the secret
+/// there, which then shows in plain text.
+fn writeMask(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, from: usize, to: usize, opened: bool) !void {
+    try out.appendSlice(arena, redaction_marker);
+    if (to < text.len and text[to] == '\'') return;
+    if (opened or std.mem.findScalar(u8, text[from..to], '\'') != null) try out.append(arena, '\'');
 }
 
 /// Where the quoted part that starts at `at` in `text`, after its opening
@@ -2318,6 +2321,30 @@ test "an assignment after a double quote is masked to its closing quote across a
     );
 }
 
+test "a mask leaves the quote that the second pass reads a value up to" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A `'` value that the end of its JSON string cuts, or a mask that hides
+    // an even number of `'`, must not leave the value open for the second
+    // pass, which would read it into the next field or line and hide the
+    // key of the secret there.
+    for ([_][]const u8{
+        "{\"a\":\"echo ok\\nAPI_KEY='x\",\"b\":\"API_KEY='LEAK_SECOND_FIELD'\",\"c\":\"BENIGN\"}",
+        "{\"old_string\":\"echo ok\\nAPI_KEY='x\",\"new_string\":\"TOKEN='LEAK_NEW_STR'\"}",
+        "{\"a\":\"echo ok\\nAPI_KEY='x\",\"b\":\"https://user:p'LEAK_URL_IN_B@host\"}",
+        "[\"echo ok\\nAPI_KEY='x\",\"API_KEY='LEAK_IN_ARR'\"]",
+        "{\"command\":\"echo ok\\nAPI_KEY='\",\"x\":\"API_KEY='LEAK_EMPTY_SQ'\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=a'b\\n' LEAK_1\\\"\\necho hi && TOKEN='LEAK_NEXT_LINE'\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=a'b\\n' LEAK_1\\\"\",\"other\":\"API_KEY='LEAK_2'\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=don't\\n' LEAK_1\\\"\\necho hi && API_KEY='LEAK_AFTER_APOSTROPHE'\"}",
+    }) |input| {
+        const masked = try maskPayloadForTest(arena, input);
+        try expectMaskedForTest(masked, &.{"LEAK"}, "echo ok");
+        try std.testing.expect(try std.json.validate(arena, masked));
+    }
+}
+
 test "a mask in a JSON payload keeps the fields after it" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2591,12 +2618,13 @@ fn urlUserInfoEnd(url: []const u8, start: usize, end: usize) usize {
 /// or '#' in a password ends the authority before its '@'. Caller owns the
 /// result.
 pub fn redactUrlWithNoHost(alloc: std.mem.Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
-    const redacted = try redactUrlForDisplay(alloc, raw_url);
-    const start = if (urlAuthority(redacted)) |authority| authority.start else 0;
-    const user_info_end = urlUserInfoEnd(redacted, start, redacted.len);
-    if (user_info_end == start) return redacted;
-    defer alloc.free(redacted);
-    return std.mem.concat(alloc, u8, &.{ redacted[0..start], redacted_marker ++ "@", redacted[user_info_end..] });
+    const start = if (urlAuthority(raw_url)) |authority| authority.start else 0;
+    const user_info_end = urlUserInfoEnd(raw_url, start, raw_url.len);
+    if (user_info_end == start) return redactUrlForDisplay(alloc, raw_url);
+    // The user-info cut runs before the query redaction, so a query key cannot hide the '@' that ends a password.
+    const hidden = try std.mem.concat(alloc, u8, &.{ raw_url[0..start], redacted_marker ++ "@", raw_url[user_info_end..] });
+    defer alloc.free(hidden);
+    return redactUrlForDisplay(alloc, hidden);
 }
 
 /// Without a scheme, everything up to the last '@' before the first '?' or '#'
@@ -4404,6 +4432,20 @@ test "redactUrlWithNoHost hides a user name and password that hold a '/', '?', o
         const shown = try redactUrlWithNoHost(alloc, case.url);
         defer alloc.free(shown);
         try std.testing.expectEqualStrings(case.shown, shown);
+    }
+}
+
+test "redactUrlWithNoHost cuts a user name and password before a query key hides their '@'" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://user:pass?token=x@host/", .shown = "https://[redacted]@host/" },
+        .{ .url = "user:pass?sig=x@host/", .shown = "[redacted]@host/" },
+    };
+    for (cases) |case| {
+        const shown = try redactUrlWithNoHost(alloc, case.url);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expect(std.mem.find(u8, shown, "pass") == null);
     }
 }
 

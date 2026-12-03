@@ -50,9 +50,13 @@ jobs:
   # The driver tests and the unit tests on transformed code don't feed the
   # candidate, so they run beside it, and aggregate waits for them.
   unit-tests:
-    name: Unit tests on transformed code
+    name: Unit tests on transformed code (${{ matrix.shard }}/3)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -68,6 +72,7 @@ jobs:
           llvm: "true"
 
       - name: Test the PGSO driver
+        if: matrix.shard == 1
         env:
           FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
         run: python3 -m unittest discover -s scripts/pgso/tests -v
@@ -81,16 +86,18 @@ jobs:
 
       - name: Run the unit tests on transformed code
         run: |
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
           python3 -m scripts.pgso unit-tests \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --output-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
+            --shard "${{ matrix.shard }}/3" \
             --target x86_64-linux
 
       - name: Upload unit test logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: pgso-linux-x86_64-unit-tests-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          name: pgso-linux-x86_64-unit-tests-${{ github.sha }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           overwrite: true
           path: ${{ runner.temp }}/fx-pgso-unit-tests/logs
           if-no-files-found: warn
