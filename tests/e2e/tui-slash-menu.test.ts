@@ -1343,7 +1343,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const catalog = [
         ["openai/gpt-5.4-mini", 600], ["openai/gpt-5-nano", 590], ["openai/gpt-oss-120b", 580], ["openai/gpt-oss-safeguard-20b", 570],
         ["openai/gpt-5.4", 500], ["acme/test-minimal", 500], ["acme/test-ossified", 490], ["acme/test-plain-1", 100], ["acme/test-plain-2", 90],
-        ["zeta/test-nanoid", 500], ["zeta/test-safeguarded", 490], ["zeta/test-plain-1", 100], ["zeta/test-plain-2", 90],
+        ["zeta/test-safeguard", 600], ["zeta/test-nanoid", 500], ["zeta/test-safeguarded", 490], ["zeta/test-plain-1", 100], ["zeta/test-plain-2", 90],
       ].map(([id, released]) => ({ id, type: "language", released, tags: ["tool-use"] }));
       gateway = startFakeGateway([], { models: catalog });
       session = await TmuxSession.create({
@@ -1365,7 +1365,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/model");
       // Each model is a row of its own; a row's index is its place in the list.
       const rows = (value: string) => value.split("\n").map((line) => line.trim());
-      const pane = await session.waitForPane((value) => ["acme/test-minimal", "zeta/test-plain-2", "openai/gpt-5.4"].every((id) => rows(value).includes(id)), 15_000);
+      const pane = await session.waitForPane((value) => ["acme/test-minimal", "zeta/test-plain-2", "zeta/test-safeguard", "openai/gpt-5.4"].every((id) => rows(value).includes(id)), 15_000);
       const at = (id: string) => {
         const index = rows(pane).indexOf(id);
         expect(index, `${id} in:\n${pane}`).toBeGreaterThanOrEqual(0);
@@ -1375,6 +1375,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       for (const variant of ["openai/gpt-5.4-mini", "openai/gpt-5-nano", "openai/gpt-oss-120b", "openai/gpt-oss-safeguard-20b"]) {
         expect(at("openai/gpt-5.4"), variant).toBeLessThan(at(variant));
       }
+      // safeguard alone, without oss, also skips the highlights, though it is zeta's newest.
+      expect(at("zeta/test-nanoid")).toBeLessThan(at("zeta/test-safeguard"));
+      expect(at("zeta/test-safeguarded")).toBeLessThan(at("zeta/test-safeguard"));
       // A variant inside a longer word takes a highlight ahead of the older plain model.
       expect(at("acme/test-minimal")).toBeLessThan(at("acme/test-plain-1"));
       expect(at("acme/test-ossified")).toBeLessThan(at("acme/test-plain-1"));
