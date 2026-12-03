@@ -243,12 +243,17 @@ const FolderScanner = struct {
                 const before = ctx.entries.items.len;
                 for (found.items) |entry| {
                     // The person's file wins, as the loader finds it first.
-                    if (findEntry(ctx.entries.items[0..before], entry.name)) |earlier| {
-                        if (earlier.kind == .file) continue;
-                    }
+                    if (hasFileEntry(ctx.entries.items[0..before], entry.name)) continue;
                     var owners: std.ArrayList([]const u8) = .empty;
                     for (found.items) |other| {
                         if (std.mem.eql(u8, other.name, entry.name)) try owners.append(scanner.arena, other.mod.?);
+                    }
+                    // A name fx keeps for its own values, or one it cannot
+                    // take, never loads from a mod, so mods that have it do
+                    // not clash: it is listed once, at its first mod, with why.
+                    if (entry.problem == .reserved_name or entry.problem == .bad_name) {
+                        if (std.mem.eql(u8, owners.items[0], entry.mod.?)) try ctx.entries.append(scanner.arena, entry);
+                        continue;
                     }
                     const shipped_index = for (ctx.entries.items, 0..) |earlier, index| {
                         if (earlier.kind == .shipped and std.mem.eql(u8, earlier.name, entry.name)) break index;
@@ -280,6 +285,16 @@ fn findEntry(entries: []const Entry, name: []const u8) ?*const Entry {
         if (std.mem.eql(u8, entry.name, name)) return entry;
     }
     return null;
+}
+
+/// Whether one of `entries` is the person's own file named `name`. Fx's
+/// own `off` and `fx` come first in the list, so the first entry of a name
+/// need not be the file.
+fn hasFileEntry(entries: []const Entry, name: []const u8) bool {
+    for (entries) |entry| {
+        if (entry.kind == .file and std.mem.eql(u8, entry.name, name)) return true;
+    }
+    return false;
 }
 
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {
@@ -430,7 +445,9 @@ fn buildRows(alloc: Allocator, entries: []const Entry, current: []const u8) ![]c
             const description = try describe(alloc, entry);
             rows[next] = .{
                 .full = try alloc.print("/theme {s}", .{entry.name}),
-                .description = if (std.mem.eql(u8, entry.name, current))
+                // A file that does not load is never the theme showing,
+                // even when its name is the one in effect.
+                .description = if (entry.problem == null and std.mem.eql(u8, entry.name, current))
                     try alloc.print("{s} · current", .{description})
                 else
                     description,
@@ -441,8 +458,9 @@ fn buildRows(alloc: Allocator, entries: []const Entry, current: []const u8) ![]c
     return rows;
 }
 
+/// One scan of the profile's folders, run as an Io task that `take` awaits.
 const ScanTask = struct {
-    thread: ?std.Thread = null,
+    future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = .init(false),
     cancel: std.atomic.Value(bool) = .init(false),
     /// The snapshot the scan starts from. `Live` keeps it until it takes
@@ -460,9 +478,14 @@ const ScanTask = struct {
         task.dirs = try Dirs.ofProfile(task.dirs_arena.allocator());
         if (comptime builtin.single_threaded) {
             task.run(gpa);
-        } else {
-            task.thread = try std.Thread.spawn(.{}, run, .{ task, gpa });
+            return task;
         }
+        task.future = std.Io.concurrent(io_mod.getIo(), run, .{ task, gpa }) catch |err| blk: {
+            // An Io that cannot run the task beside this thread scans here.
+            debug_trace.logf("theme", "theme_catalog_scan_inline err={s}", .{@errorName(err)});
+            task.run(gpa);
+            break :blk null;
+        };
         return task;
     }
 
@@ -474,9 +497,9 @@ const ScanTask = struct {
         self.done.store(true, .release);
     }
 
-    /// Joins the thread and returns the scan's result, freeing the task.
+    /// Awaits the task and returns the scan's result, freeing the task.
     fn take(self: *ScanTask, gpa: Allocator) ?Snapshot {
-        if (self.thread) |thread| thread.join();
+        if (self.future) |*future| future.await(io_mod.getIo());
         const result = self.result;
         self.dirs_arena.deinit();
         gpa.destroy(self);
@@ -550,6 +573,29 @@ test "the catalog lists off, fx, the shipped themes, the person's files, and mod
     try std.testing.expectEqualStrings("your file has a name /theme can't take", rows[8].description.?);
     try std.testing.expectEqualStrings("your file is not valid JSON", rows[9].description.?);
     try std.testing.expectEqualStrings("your file has a name fx keeps for its own values", rows[11].description.?);
+}
+
+test "only a theme that loads is marked current" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = [_]Entry{
+        .{ .name = "fx", .kind = .reserved, .description = "fx's own colors, the default" },
+        .{ .name = "fx", .kind = .file, .problem = .reserved_name },
+        .{ .name = "half", .kind = .file, .problem = .not_json },
+    };
+    for ([_][]const u8{ "fx", "half" }) |current| {
+        const rows = try buildRows(arena, &entries, current);
+        var marked: usize = 0;
+        for (rows) |row| {
+            const description = row.description orelse continue;
+            if (std.mem.endsWith(u8, description, " · current")) marked += 1;
+        }
+        // fx's own row is the one theme that shows for "fx"; a broken file
+        // never shows.
+        try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, current, "fx")) 1 else 0), marked);
+    }
 }
 
 test "a scan reads again only the files that changed, and sees added and removed files" {
@@ -629,6 +675,58 @@ test "mod themes follow the person's files, and a name two mods have is listed w
     try std.testing.expectEqualStrings("geist", snapshot.clashes[1].name);
     try std.testing.expectEqualStrings("beta", snapshot.clashes[0].mods[1]);
     try std.testing.expectEqualStrings("mod alpha, dark", try describe(arena, snapshot.find("ocean").?));
+}
+
+test "a reserved name in two mods is no clash, and the person's file of that name wins" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const dark = "{\"type\":\"dark\"}";
+    try tmp.dir.createDirPath(io, "user");
+    try tmp.dir.createDirPath(io, "mods");
+    try tmp.dir.writeFile(io, .{ .sub_path = "user/off.json", .data = dark });
+    for ([_][]const u8{ "alpha", "beta" }) |mod| {
+        const manifest = try arena.print("{{\"name\":\"{s}\",\"version\":\"1.0.0\"}}", .{mod});
+        try tmp.dir.createDirPath(io, try arena.print("src-{s}/themes", .{mod}));
+        try tmp.dir.writeFile(io, .{ .sub_path = try arena.print("src-{s}/mod.json", .{mod}), .data = manifest });
+        for ([_][]const u8{ "off", "fx" }) |name| {
+            try tmp.dir.writeFile(io, .{ .sub_path = try arena.print("src-{s}/themes/{s}.json", .{ mod, name }), .data = dark });
+        }
+    }
+    const mods_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "mods");
+    for ([_][]const u8{ "alpha", "beta" }) |mod| {
+        const src = try io_mod.dirRealpathAlloc(arena, tmp.dir, try arena.print("src-{s}", .{mod}));
+        try std.testing.expect((try mods_mod.add(arena, mods_dir, mod, src)) == .ok);
+    }
+    const user_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "user");
+
+    var snapshot = try scan(gpa, .{ .user = user_dir, .mods = mods_dir }, null, null);
+    defer snapshot.deinit();
+    try std.testing.expectEqual(@as(usize, 0), snapshot.clashes.len);
+    var mod_off: usize = 0;
+    var mod_fx: usize = 0;
+    for (snapshot.entries) |entry| {
+        if (entry.kind != .mod) continue;
+        try std.testing.expect(entry.problem != .in_two_mods);
+        if (std.mem.eql(u8, entry.name, "off")) mod_off += 1;
+        if (std.mem.eql(u8, entry.name, "fx")) {
+            mod_fx += 1;
+            try std.testing.expectEqual(source.Problem.reserved_name, entry.problem.?);
+        }
+    }
+    // The person's off.json shadows both mods'; fx.json is listed once.
+    try std.testing.expectEqual(@as(usize, 0), mod_off);
+    try std.testing.expectEqual(@as(usize, 1), mod_fx);
+}
+
+test "the catalog scan is an Io task its owner awaits, not a thread of its own" {
+    try std.testing.expect(!@hasField(ScanTask, "thread"));
+    try std.testing.expect(@hasField(ScanTask, "future"));
 }
 
 test "the live catalog scans once at the start, and again each time /theme is typed" {
