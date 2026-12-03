@@ -171,6 +171,15 @@ const PART_WORDS: StoryStep[] = [
   { at: 6, text: "All six words are done." },
 ];
 
+// Commands with a `#` right after a bash extglob pattern, in arithmetic and
+// outside it. The shell tool runs bash or zsh; bash reads each `#` as part of
+// its word once `shopt -s extglob` has run on a line before.
+const PATTERN_WORDS: StoryStep[] = [
+  { at: 0, calls: [sh("shopt -s extglob\necho @(a|b)#2; ls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("shopt -s extglob\necho $(( 1 + $(printf %s @(a|b)#2 | wc -c) ))\nls -la")] },
+  { at: 2, text: "Both patterns are done." },
+];
+
 // A command with a space after it, as a real session's model sent it: first
 // long enough that its run returns while it still runs, then quick. It
 // searches the test's own saved sessions.
@@ -1245,6 +1254,36 @@ test.skipIf(!tmuxAvailable())(
     });
     sessions.push(resumed);
     await resumed.waitForText("All six words are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a # right after a glob pattern hides no step, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(PATTERN_WORDS, {
+      prompt: "print the patterns",
+      finalText: "Both patterns are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each `#` is part of its pattern's word, so it hides no `ls`.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(2);
+      expect(lines.some((line) => line.includes("printf") || line.includes("#2"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("Both patterns are done.", TIMEOUT);
     expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
   },
   TIMEOUT * 3,
