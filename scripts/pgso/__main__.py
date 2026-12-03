@@ -129,6 +129,7 @@ def _parser() -> argparse.ArgumentParser:
     unit_tests_parser.add_argument("--llvm-bin", required=True)
     unit_tests_parser.add_argument("--output-dir", required=True, type=pathlib.Path)
     unit_tests_parser.add_argument("--target", required=True, choices=unit_tests.TARGETS)
+    unit_tests_parser.add_argument("--shard", default=None, help="1-based shard spec such as 1/3")
     unit_tests_parser.add_argument("--update-channel", choices=("stable", "dev"), default="stable")
     unit_tests_parser.add_argument("--zig", default="zig")
     return parser
@@ -137,7 +138,14 @@ def _parser() -> argparse.ArgumentParser:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = _parser()
     arguments = parser.parse_args(argv)
-    if arguments.command in ("report", "unit-tests"):
+    if arguments.command == "unit-tests":
+        if arguments.shard is not None:
+            try:
+                arguments.shard = unit_tests.parse_shard(arguments.shard)
+            except PgsoError as error:
+                parser.error(str(error))
+        return arguments
+    if arguments.command == "report":
         return arguments
     if arguments.timeout_seconds <= 0:
         parser.error("--timeout-seconds must be positive")
@@ -606,6 +614,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     REPO_ROOT,
                     output_dir,
                     update_channel=arguments.update_channel,
+                    shard=arguments.shard,
                 )
                 print(json.dumps(summary, indent=2, sort_keys=True))
                 return 0

@@ -17,6 +17,7 @@ import pathlib
 import re
 from collections.abc import Sequence
 
+from scripts import unit_test_shards
 from scripts.pgso import linux
 from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import (
@@ -305,24 +306,56 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
     return {**summary, "retried": True, "first_attempt": first}
 
 
+def parse_shard(text: str) -> tuple[int, int]:
+    """Parse a 1-based `<index>/<count>` shard spec, such as `1/3`."""
+    parts = text.split("/")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise PgsoError(f"invalid --shard {text!r}: expected <index>/<count> such as 1/3")
+    index, count = int(parts[0]), int(parts[1])
+    if count < 1 or not 1 <= index <= count:
+        raise PgsoError(f"invalid --shard {text!r}: index must be from 1 to count")
+    return (index, count)
+
+
+def shard_filters(repo_root: pathlib.Path, shard: tuple[int, int]) -> tuple[str, ...]:
+    """Test-name filters for one shard of fx's unit tests, via scripts/unit_test_shards.py."""
+    index, count = shard
+    if count < 1 or not 1 <= index <= count:
+        raise PgsoError(f"invalid shard {index}/{count}: index must be from 1 to count")
+    src = repo_root / "src"
+    names = unit_test_shards.test_names(src)
+    files = {namespace: len(found) for namespace, found in names.items()}
+    issues = unit_test_shards.problems(files, count, names) + unit_test_shards.imports_problems(src, files)
+    if issues:
+        detail = "; ".join(issues[:5])
+        raise PgsoError(f"unit test sharding check failed: {detail}")
+    return tuple(unit_test_shards.filters(files, index - 1, count))
+
+
 def transformed_unit_tests(
     toolchain: Toolchain,
     repo_root: pathlib.Path,
     output_dir: pathlib.Path,
     *,
     update_channel: str = "stable",
+    shard: tuple[int, int] | None = None,
 ) -> dict[str, object]:
     if toolchain.target not in TARGETS:
         raise PgsoError(f"transformed unit tests run only on Linux, not {toolchain.target}")
+    filters = shard_filters(repo_root, shard) if shard is not None else ()
     spec = ArtifactSpec(
         repo_root=repo_root,
         target=toolchain.target,
         update_channel=update_channel,
         selector=SELECTOR,
+        test_filters=filters,
     )
     paths = PipelinePaths.create(output_dir, selector=SELECTOR)
     build_control(toolchain, spec, paths)
     emit_bitcode(toolchain, spec, paths)
     passes = build_transformed(toolchain, paths)
     tests = run_tests(paths.candidate_binary, repo_root, paths.logs / "unit-tests.json")
-    return {"binary": str(paths.candidate_binary), "passes": passes, "tests": tests}
+    summary: dict[str, object] = {"binary": str(paths.candidate_binary), "passes": passes, "tests": tests}
+    if shard is not None:
+        summary["shard"] = f"{shard[0]}/{shard[1]}"
+    return summary
