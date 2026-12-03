@@ -1162,21 +1162,46 @@ test "every saved input of the mcp_auth_restore fuzz target starts with the leng
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_auth_restore);
 }
 
+/// The statuses `fuzzOauthAnswers` gives a token endpoint's answer, by the index it reads.
+const oauth_answer_statuses = [_]u16{ 200, 302, 400, 401, 429, 500, 503 };
+
+/// An input as `fuzzOauthAnswers` reads it: the body as a slice (`fuzz_seed.slices`), then the index of its status
+/// in `oauth_answer_statuses` as 8 little-endian bytes.
+fn oauthAnswerSeed(comptime body: []const u8, comptime status: u16) []const u8 {
+    return comptime encoded: {
+        const at = for (oauth_answer_statuses, 0..) |known, i| {
+            if (known == status) break i;
+        } else @compileError("not a fuzzed status");
+        var index_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &index_bytes, at, .little);
+        const input = @import("fuzz_seed").slices(.{body})[0][0 .. 4 + body.len].* ++ index_bytes;
+        break :encoded &input;
+    };
+}
+
+/// A refusal at each status that can refuse a refresh and at two that can't, and other answers at other statuses.
+const oauth_answer_seeds = [_][]const u8{
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 200),
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 400),
+    oauthAnswerSeed("{\"error\":\"invalid_client\",\"error_description\":\"try again\"}", 401),
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 429),
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 503),
+    oauthAnswerSeed("{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"none\"}", 200),
+    oauthAnswerSeed("not json", 302),
+    oauthAnswerSeed("not json", 500),
+};
+
 test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses" {
     try testing.fuzz({}, fuzzOauthAnswers, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "{\"error\":\"invalid_grant\"}",
-            "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"none\"}",
-            "not json",
-        }) ++ @import("fuzz_corpus").mcp_oauth_answers.*),
+        .corpus = &(oauth_answer_seeds ++ @import("fuzz_corpus").mcp_oauth_answers.*),
     });
 }
 
 test "every saved input of the OAuth answers target holds the length of the body it names, and the status that follows" {
     // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), and its
     // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
-    for (@import("fuzz_corpus").mcp_oauth_answers) |input| {
-        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < 7) catch |err| {
+    for (oauth_answer_seeds ++ @import("fuzz_corpus").mcp_oauth_answers.*) |input| {
+        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < oauth_answer_statuses.len) catch |err| {
             std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
             return err;
         };
@@ -1193,8 +1218,7 @@ fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     const oauth = mcp.auth.oauth;
     var buffer: [1024]u8 = undefined;
     const body = buffer[0..smith.slice(&buffer)];
-    const statuses = [_]u16{ 200, 302, 400, 401, 429, 500, 503 };
-    const status = statuses[smith.valueRangeLessThan(u8, 0, statuses.len)];
+    const status = oauth_answer_statuses[smith.valueRangeLessThan(u8, 0, oauth_answer_statuses.len)];
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
