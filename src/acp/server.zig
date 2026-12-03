@@ -3499,7 +3499,7 @@ pub fn run(alloc: Allocator, cfg: Config) !void {
     defer if (comptime !build_options.libfx) command_auth.shutdown();
     var host = Host.open(alloc, cfg);
     defer host.deinit();
-    const served = runServer(alloc, cfg, transport.Reader.init(), frame_writer.Writer.init(), .{ .lead = true, .host = &host });
+    const served = runServer(alloc, cfg, transport.stdinReader(), frame_writer.Writer.init(), .{ .lead = true, .host = &host });
     waitForSessionsToEnd(&host);
     return served;
 }
