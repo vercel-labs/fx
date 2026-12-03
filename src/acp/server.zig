@@ -28,8 +28,7 @@ const Need = turn_sink.Need;
 const UserChunk = turn_sink.UserChunk;
 const client_info = @import("../protocol/libfx/client_info.zig");
 const sessions = @import("sessions.zig");
-const leader_mod = @import("leader.zig");
-const takeover_mod = @import("takeover.zig");
+const leader_start = @import("leader_start.zig");
 const prompt_handler = @import("prompt.zig");
 const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
 const startup_state = @import("../core/config/startup_state.zig");
@@ -3602,36 +3601,14 @@ fn runningTurnKeeps(session: *const ActiveSessionState) bool {
 /// fx acp runs without one, and the reason is traced.
 fn startLeader(state: *ServerState) void {
     const store = sessionsStore(state.host) orelse return;
-    const io = io_mod.getIo();
     const host = state.host;
     // Set before the leader starts, since a client may connect at once.
-    host.leader_info = .{
-        .pid = @intCast(std.c.getpid()),
-        .sessions = .{ .context = store, .copy_ids = copyLeadingIds },
-    };
-    // Set before the leader accepts, so a session that a client opens at once
-    // has its takeover hook. The manager reads the hook without a lock.
-    store.manager.setLockWon(takeover_mod.takeOverDeadLeader, takeover_mod.max_record_bytes);
-    const leader = leader_mod.Leader.start(host.alloc, io, io_mod.getenv("TMPDIR"), .{
+    host.leader_info = leader_start.info(store);
+    const leader = leader_start.start(host.alloc, io_mod.getIo(), io_mod.getenv("TMPDIR"), store, .{
         .context = host,
         .run = runSocketConnection,
-    }) catch |err| {
-        debug_trace.logf("acp", "event=leader_not_started err={s}", .{@errorName(err)});
-        return;
-    };
-    store.manager.setLeaderRecord(leader.record) catch |err| {
-        debug_trace.logf("acp", "event=leader_not_started err={s}", .{@errorName(err)});
-        leader.stop(io);
-        return;
-    };
+    }) orelse return;
     host.leader = leader;
-}
-
-/// The leader's session list: the ids the store's manager leads, copied under
-/// the manager's own short lock. The caller frees each id and the slice.
-fn copyLeadingIds(context: ?*anyopaque, alloc: Allocator) error{OutOfMemory}![][]u8 {
-    const store: *session_adapter.Store = @ptrCast(@alignCast(context.?));
-    return store.manager.leadingIds(alloc);
 }
 
 /// Runs one socket connection as a full ACP connection of this process: the same
