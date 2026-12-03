@@ -28,7 +28,7 @@ const index_lock_retry_ms: u64 = 5;
 /// A `.tmp` entry younger than this may be a publish in progress.
 const sweep_after_ms: i64 = 60 * 60 * 1000;
 
-pub const host_count = @typeInfo(schema.Host).@"enum".field_names.len;
+const host_count = @typeInfo(schema.Host).@"enum".field_names.len;
 
 pub const Summary = struct {
     id: []const u8,
@@ -56,7 +56,7 @@ pub const Summary = struct {
     log: session_mod.LogStamp = .{},
 };
 
-pub const Record = union(enum) {
+const Record = union(enum) {
     put: Summary,
     /// Read from indexes that older builds wrote; a resume now writes a
     /// whole `put` (D42).
@@ -68,7 +68,7 @@ pub const Record = union(enum) {
 // Pure core
 
 /// Appends one framed index line.
-pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record) log_mod.FrameError!void {
+fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record) log_mod.FrameError!void {
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(gpa);
     switch (record) {
@@ -191,14 +191,14 @@ fn plainTimes(raw: []const u8) ?[host_count]u64 {
     return if (it.next() == null) times else null;
 }
 
-pub const Entry = struct {
+const Entry = struct {
     summary: Summary,
     deleted: bool,
 };
 
 /// The folded index: the newest summary per id, and every tombstone.
 /// Owns everything through its arena.
-pub const Index = struct {
+const Index = struct {
     arena: std.heap.ArenaAllocator,
     entries: std.array_hash_map.String(Entry) = .empty,
     /// Lines that failed their checksum or did not parse.
@@ -206,14 +206,14 @@ pub const Index = struct {
     /// Lines folded.
     lines: u64 = 0,
 
-    pub fn deinit(index: *Index) void {
+    fn deinit(index: *Index) void {
         index.arena.deinit();
     }
 
     /// Pure: about how large the index is with one line per id, from the
     /// `folded_bytes` it was folded from and the share of its lines that
     /// are still the newest of their id.
-    pub fn liveBytes(index: *const Index, folded_bytes: usize) usize {
+    fn liveBytes(index: *const Index, folded_bytes: usize) usize {
         if (index.lines == 0) return 0;
         // At most `folded_bytes`, so the cast holds.
         return @intCast(@as(u128, folded_bytes) * @min(index.entries.count(), index.lines) / index.lines);
@@ -221,7 +221,7 @@ pub const Index = struct {
 
     /// Pure: folds index bytes. A bad line is counted and skipped; a torn
     /// final line is ignored.
-    pub fn fold(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Index {
+    fn fold(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Index {
         var index: Index = .{ .arena = .init(gpa) };
         errdefer index.deinit();
         const arena = index.arena.allocator();
@@ -237,7 +237,7 @@ pub const Index = struct {
         return index;
     }
 
-    pub fn apply(index: *Index, record: Record) error{OutOfMemory}!void {
+    fn apply(index: *Index, record: Record) error{OutOfMemory}!void {
         const arena = index.arena.allocator();
         switch (record) {
             .put => |summary| {
@@ -266,7 +266,7 @@ pub const Index = struct {
         }
     }
 
-    pub fn isDeleted(index: *const Index, id: []const u8) bool {
+    fn isDeleted(index: *const Index, id: []const u8) bool {
         const entry = index.entries.get(id) orelse return false;
         return entry.deleted;
     }
@@ -275,7 +275,7 @@ pub const Index = struct {
 // ---------------------------------------------------------------------------
 // Effectful shell
 
-pub const Error = error{ Busy, OutOfMemory } || storage.IoFault;
+const Error = error{ Busy, OutOfMemory } || storage.IoFault;
 
 pub const Filter = union(enum) { all, workspace: []const u8 };
 
@@ -285,7 +285,7 @@ pub const Cursor = struct {
     id_buffer: [255]u8 = undefined,
     id_len: usize = 0,
 
-    pub fn id(c: *const Cursor) []const u8 {
+    fn id(c: *const Cursor) []const u8 {
         return c.id_buffer[0..c.id_len];
     }
 };
@@ -835,7 +835,7 @@ fn copySummary(arena: std.mem.Allocator, s: Summary) error{OutOfMemory}!Summary 
 }
 
 /// The index record for a session read from its folder.
-pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) error{OutOfMemory}!Summary {
+fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) error{OutOfMemory}!Summary {
     const identity = &summary.identity;
     const state = &summary.state;
     // A saved workspace that is not text leaves line 1's in effect.

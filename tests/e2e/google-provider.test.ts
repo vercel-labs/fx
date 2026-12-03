@@ -17,6 +17,8 @@ import { waitForNewTraceReport } from "./trace-report";
 
 const TIMEOUT = 30_000;
 const MODEL = "gemini-4-hydrogen";
+/** The model fx picks on the Google route when none is saved or named. */
+const DEFAULT_MODEL = "gemini-4-neon";
 const TITLE_MODEL = "gemini-3.5-flash-lite";
 const TEST_API_KEY = "AIza-fake-gemini-key-for-e2e-tests";
 
@@ -150,7 +152,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) cleanupIsolatedTestHome(root);
 });
 
-function createGeminiFixture(handler: FakeGeminiHandler) {
+function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: object } = {}) {
   const root = realpathSync(createIsolatedTestHome());
   roots.push(root);
   const home = join(root, "home");
@@ -191,7 +193,7 @@ function createGeminiFixture(handler: FakeGeminiHandler) {
       allRequests.push(recorded);
       if (request.method === "GET" && url.pathname === "/v1beta/models") {
         modelListRequests.push(recorded);
-        return Response.json(FAKE_MODEL_LIST);
+        return Response.json(options.modelList ?? FAKE_MODEL_LIST);
       }
       if (isTitleGenerationRequest(body)) {
         titleRequests.push(recorded);
@@ -231,6 +233,8 @@ const FAKE_MODEL_LIST = {
   models: [
     { name: "models/gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen", supportedGenerationMethods: ["generateContent"], thinking: true },
     { name: "models/gemini-3.8-flash", displayName: "Gemini 3.8 Flash", supportedGenerationMethods: ["generateContent"], thinking: true },
+    { name: "models/gemini-4-carbon", displayName: "Gemini 4 Carbon", supportedGenerationMethods: ["generateContent"], thinking: true },
+    { name: "models/gemini-4-neon", displayName: "Gemini 4 Neon", supportedGenerationMethods: ["generateContent"], thinking: true },
   ],
 };
 
@@ -304,7 +308,8 @@ describe("Google provider (Gemini API key)", () => {
       { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT },
     );
     expect(models.code).toBe(0);
-    expect(JSON.parse(models.stdout).ids).toContain("gemini-3.8-flash");
+    // Google lists Hydrogen first; fx shows Neon, Carbon, Hydrogen, then the rest in Google's order.
+    expect(JSON.parse(models.stdout).ids).toEqual(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.8-flash"]);
 
     const ask = await runFx(
       ["ask", "--provider", "google", "--model", "gemini-3.8-flash", "--no-save", "Say hello"],
@@ -315,6 +320,24 @@ describe("Google provider (Gemini API key)", () => {
     expect(f.requests).toHaveLength(1);
     expect(f.requests[0]!.body.model).toBe("gemini-3.8-flash");
     expect(f.requests[0]!.body.generation_config?.thinking_level).toBeUndefined();
+  }, TIMEOUT);
+
+  test("lists a 300-byte Gemini model ID from the live model list", async () => {
+    const id = `gemini-${"a".repeat(293)}`;
+    expect(Buffer.byteLength(id)).toBe(300);
+    const f = createGeminiFixture(() => textTurnResponse("unused"), {
+      modelList: {
+        models: [{ name: `models/${id}`, displayName: "Long Id", supportedGenerationMethods: ["generateContent"], thinking: true }],
+      },
+    });
+
+    const models = await runFx(
+      ["models", "--json"],
+      { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT },
+    );
+    expect(models.code).toBe(0);
+    expect(f.modelListRequests.length).toBeGreaterThan(0);
+    expect(JSON.parse(models.stdout).ids).toContain(id);
   }, TIMEOUT);
 
   test("streams text to stdout with required /v1beta/interactions headers and body shape", async () => {
@@ -347,7 +370,7 @@ describe("Google provider (Gemini API key)", () => {
       expect(list.headers.get("authorization")).toBeNull();
     }
 
-    expect(req.body.model).toBe(MODEL);
+    expect(req.body.model).toBe(DEFAULT_MODEL);
     expect(req.body.store).toBe(false);
     expect(req.body.stream).toBe(true);
     expect(req.body.max_output_tokens).toBeUndefined();
@@ -711,7 +734,7 @@ describe("Google provider (Gemini API key)", () => {
 
       await session.sendText("/trace");
       const report = await waitForNewTraceReport(f.root);
-      const calls = report.all("network_call").filter((call) => call.model === MODEL);
+      const calls = report.all("network_call").filter((call) => call.model === DEFAULT_MODEL);
       expect(calls.length).toBeGreaterThan(0);
       for (const call of calls) expect(call).toMatchObject({ kind: "gateway", provider: "google" });
 

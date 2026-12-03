@@ -18,6 +18,7 @@ const io_mod = @import("../shared/io.zig");
 const pathing = @import("../workspace/pathing.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
@@ -301,7 +302,7 @@ pub fn allowsTool(profile: *const Profile, tool: []const u8, behind: []const []c
     // toolbox reaches its skills and MCP tools now. One that lists a tool
     // the run keeps behind toolbox reaches it there. What toolbox runs is
     // still decided against the profile, call by call.
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) {
+    if (toolbox.isCall(tool)) {
         // Leaving toolbox out by name leaves it out, whatever else is kept.
         if (listDenies(tools, toolbox.tool_name)) return false;
         for (toolbox.replaced) |name| if (listAllows(tools, name, false)) return true;
@@ -519,6 +520,15 @@ const ListBounds = struct {
     visited: usize = 0,
     budget: usize = max_completion_settings_bytes,
     limited: bool = false,
+
+    fn consumeEntry(self: *ListBounds) bool {
+        self.visited += 1;
+        if (self.visited > max_completion_dir_entries) {
+            self.limited = true;
+            return false;
+        }
+        return true;
+    }
 };
 
 const ListScanner = struct {
@@ -542,13 +552,7 @@ const ListScanner = struct {
             if (self.bounds) |b| b.limited = true;
             return;
         }) |item| {
-            if (self.bounds) |b| {
-                b.visited += 1;
-                if (b.visited > max_completion_dir_entries) {
-                    b.limited = true;
-                    return;
-                }
-            }
+            if (self.bounds) |b| if (!b.consumeEntry()) return;
             if (item.kind != .directory or !validName(item.name)) continue;
             if (std.mem.eql(u8, item.name, main_name)) continue;
             if (hasEntry(self.entries.items, item.name) or hasName(self.clashed_mod_names.items, item.name)) continue;
@@ -619,13 +623,7 @@ const ListScanner = struct {
                 }
                 continue :scan;
             }) |item| {
-                if (self.bounds) |b| {
-                    b.visited += 1;
-                    if (b.visited > max_completion_dir_entries) {
-                        b.limited = true;
-                        break :scan;
-                    }
-                }
+                if (self.bounds) |b| if (!b.consumeEntry()) break :scan;
                 if (item.kind != .directory or !validName(item.name)) continue;
                 if (std.mem.eql(u8, item.name, main_name)) continue;
                 if (hasEntry(self.entries.items, item.name)) continue;
@@ -654,9 +652,11 @@ const ListScanner = struct {
                     .skip => try seen.append(self.scan_arena, .{ .name = owned_name, .entry_index = null }),
                     .entry => |entry| {
                         errdefer if (self.bounds != null) freeEntry(self.alloc, entry);
+                        try mod_entries.ensureUnusedCapacity(self.alloc, 1);
+                        try seen.ensureUnusedCapacity(self.scan_arena, 1);
                         const entry_idx = mod_entries.items.len;
-                        try mod_entries.append(self.alloc, entry);
-                        try seen.append(self.scan_arena, .{ .name = owned_name, .entry_index = entry_idx });
+                        mod_entries.appendAssumeCapacity(entry);
+                        seen.appendAssumeCapacity(.{ .name = owned_name, .entry_index = entry_idx });
                     },
                 }
             }
@@ -1819,4 +1819,86 @@ test "profiles resolve home, then mods, then project, then builtins, and mod cla
     try testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
     const updated = try load(arena, roots, "mod-wins", &failure);
     try testing.expectEqualStrings("Alpha prompt v2.", updated.prompt);
+}
+
+test "listForCompletion handles allocation failures across mod roots without leaks or double free" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestProfile(tmp.dir, "home/home-one", "{\"description\":\"home\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p1", "{\"description\":\"one\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p2", "{\"description\":\"two\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p3", "{\"description\":\"three\"}");
+    try writeTestProfile(tmp.dir, "mod-a/clashed", "{\"description\":\"a clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/clashed", "{\"description\":\"b clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/p4", "{\"description\":\"four\"}");
+    try writeTestProfile(tmp.dir, "project/proj-one", "{\"description\":\"project\"}");
+
+    var path_arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer path_arena_state.deinit();
+    const path_arena = path_arena_state.allocator();
+    const home_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "home");
+    const mod_a_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-a");
+    const mod_b_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-b");
+    const proj_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "project");
+    const mod_roots = [_]ModRoot{
+        .{ .mod_name = "alpha", .dir = mod_a_dir, .within = mod_a_dir },
+        .{ .mod_name = "beta", .dir = mod_b_dir, .within = mod_b_dir },
+    };
+    const roots: Roots = .{
+        .home = home_dir,
+        .project = proj_dir,
+        .mod_roots = &mod_roots,
+    };
+
+    const Run = struct {
+        fn run(alloc: Allocator, r: Roots) !void {
+            const comp = try listForCompletion(alloc, r);
+            defer comp.deinit(alloc);
+            try testing.expect(findEntry(comp.entries, "p1") != null);
+            try testing.expect(findEntry(comp.entries, "p4") != null);
+            try testing.expect(findEntry(comp.entries, "clashed") == null);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, Run.run, .{roots});
+}
+
+test "list handles allocation failures across mod roots without leaks" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestProfile(tmp.dir, "home/home-one", "{\"description\":\"home\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p1", "{\"description\":\"one\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p2", "{\"description\":\"two\"}");
+    try writeTestProfile(tmp.dir, "mod-a/clashed", "{\"description\":\"a clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/clashed", "{\"description\":\"b clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/p3", "{\"description\":\"three\"}");
+    try writeTestProfile(tmp.dir, "project/proj-one", "{\"description\":\"project\"}");
+
+    var path_arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer path_arena_state.deinit();
+    const path_arena = path_arena_state.allocator();
+    const home_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "home");
+    const mod_a_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-a");
+    const mod_b_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-b");
+    const proj_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "project");
+    const mod_roots = [_]ModRoot{
+        .{ .mod_name = "alpha", .dir = mod_a_dir, .within = mod_a_dir },
+        .{ .mod_name = "beta", .dir = mod_b_dir, .within = mod_b_dir },
+    };
+    const roots: Roots = .{
+        .home = home_dir,
+        .project = proj_dir,
+        .mod_roots = &mod_roots,
+    };
+
+    const Run = struct {
+        fn run(alloc: Allocator, r: Roots) !void {
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            const entries = try list(arena_state.allocator(), r);
+            try testing.expect(findEntry(entries, "p1") != null);
+            try testing.expect(findEntry(entries, "p3") != null);
+            try testing.expect(findEntry(entries, "clashed") == null);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, Run.run, .{roots});
 }

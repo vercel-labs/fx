@@ -31,7 +31,7 @@ const workspace_access = @import("../core/workspace/workspace_access.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
 const shell_resolver = @import("../core/terminal/shell_resolver.zig");
 
-pub const gateway_system_prompt = @embedFile("system_prompt.md");
+const gateway_system_prompt = @embedFile("system_prompt.md");
 
 const terminal_identity = "You are fx, a local coding CLI assistant with tool access.";
 const embedded_identity = "You are fx, a coding agent with tool access. A client application hosts this conversation and displays your replies; do not describe yourself as running in a terminal.";
@@ -116,7 +116,7 @@ fn embeddedSystemPrompt() []const u8 {
     return &embedded_prompt_buf;
 }
 
-pub fn modelPromptOverlay(model: []const u8) ?[]const u8 {
+fn modelPromptOverlay(model: []const u8) ?[]const u8 {
     _ = model;
     return null;
 }
@@ -4467,7 +4467,7 @@ test "embedded system prompt drops only terminal identity and rendering claims" 
 
 test "model prompt overlay is opt-in and transient guidance stays out of the base prompt" {
     try std.testing.expect(modelPromptOverlay("gpt-5.1") == null);
-    try std.testing.expect(modelPromptOverlay("claude-4.7-sonnet") == null);
+    try std.testing.expect(modelPromptOverlay("claude-sonnet-4-6") == null);
     try std.testing.expect(prompt_policy.modelPromptOverlay("gpt-5.1") == null);
     try expectDefaultPromptDoesNotContain("# Model-specific guidance");
     try expectDefaultPromptDoesNotContain("direct status, meta, or explanation question");

@@ -385,7 +385,7 @@ pub fn fetchUsageGetThroughHost(
     cancel_flag: *std.atomic.Value(bool),
     cooperative_pulse: ?agent_stream_provider.CooperativePulse,
 ) !GetResult {
-    const authorization = try alloc.print("Bearer {s}", .{bearer});
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{bearer});
     defer secret.zeroAndFree(alloc, authorization);
     var headers_buf: [5]std.http.Header = undefined;
     headers_buf[0] = .{ .name = "authorization", .value = authorization };
@@ -465,7 +465,7 @@ const UsageGetOperation = struct {
 
     fn run(self: *@This()) !GetResult {
         const uri = try std.Uri.parse(self.url);
-        const auth_header = try self.alloc.print("Bearer {s}", .{self.bearer});
+        const auth_header = try secret.allocPrint(self.alloc, "Bearer {s}", .{self.bearer});
         defer secret.zeroAndFree(self.alloc, auth_header);
         var extra_headers_buf: [4]std.http.Header = undefined;
         var opened = try openRequestOnJob(.GET, uri, .{
@@ -502,7 +502,9 @@ const UsageGetOperation = struct {
 };
 
 pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
-    var client = net_proxy.newClient(alloc);
+    // The client's connection holds the Authorization head, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var client = net_proxy.newClient(wiping.allocator());
     defer client.deinit();
     return fetchGatewayGet(alloc, api_key, path, &client);
 }
@@ -520,7 +522,7 @@ fn fetchGatewayGet(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const
     var headers: std.http.Client.Request.Headers = .{};
     headers.user_agent = .{ .override = user_agent };
     if (api_key) |key| {
-        auth_header = try alloc.print("Bearer {s}", .{key});
+        auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{key});
         headers.authorization = .{ .override = auth_header.? };
     }
 
@@ -654,7 +656,7 @@ fn fetchGatewayJsonAtUrlCore(
     var headers: std.http.Client.Request.Headers = .{};
     headers.user_agent = .{ .override = user_agent };
     if (api_key) |key| {
-        auth_header = try alloc.print("Bearer {s}", .{key});
+        auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{key});
         headers.authorization = .{ .override = auth_header.? };
     }
     var extra_headers_buf: [1]std.http.Header = undefined;
@@ -945,10 +947,12 @@ pub fn postGatewayCompletion(
     var attempt: usize = 0;
     while (attempt < retry_count) : (attempt += 1) {
         debug_trace.logf("stream", "open attempt={d}/{d} url={s} payload_bytes={d}", .{ attempt + 1, retry_count, request_url, payload.len });
-        var client = net_proxy.newClient(alloc);
+        // The client's connection holds the Authorization head, so its blocks go back wiped.
+        var wiping: secret.Wiping = .init(alloc);
+        var client = net_proxy.newClient(wiping.allocator());
         defer client.deinit();
 
-        const auth_header = try alloc.print("Bearer {s}", .{api_key});
+        const auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{api_key});
         defer secret.zeroAndFree(alloc, auth_header);
 
         const extra_headers = [_]std.http.Header{
@@ -2238,7 +2242,7 @@ fn streamGatewayCompletionCoreWithOptions(
         .user_agent = .{ .override = user_agent },
     };
     if (request.api_key) |api_key| {
-        auth_header = try alloc.print("Bearer {s}", .{api_key});
+        auth_header = try secret.allocPrint(alloc, "Bearer {s}", .{api_key});
         request_headers.authorization = .{ .override = auth_header.? };
     }
 
@@ -11994,6 +11998,20 @@ test "API key validator GET keeps status 200 for a 200 body cut inside its Conte
     try std.testing.expectEqual(std.http.Status.ok, fetched.status);
 }
 
+test "API key validator GET wipes its client's blocks, the Authorization head included" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var server = try raw_answer_testing.AnswerServer.start(std.testing.allocator, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}");
+    const url = try server.url(std.testing.allocator, "/v1/models");
+    defer std.testing.allocator.free(url);
+    const env = try raw_answer_testing.Env.install(std.testing.allocator, &[_][2][]const u8{.{ e2e_gateway_credits_url_env, url }});
+    defer env.deinit();
+    const fetched = fetchGatewayGetResult(scan.allocator(), "SECRET_MARK", "/v1/models");
+    try server.finish();
+    var result = try fetched;
+    result.deinit(scan.allocator());
+    try scan.expectWiped();
+}
+
 fn readLoopbackGatewayRequest(zio: std.Io, stream: std.Io.net.Stream, fixture: *LoopbackGatewayFixture) !void {
     var socket_buffer: [4096]u8 = undefined;
     var reader = stream.reader(zio, &socket_buffer);
@@ -12883,6 +12901,18 @@ test "non-streaming gateway request sends extended time header" {
         vercel_gateway_extended_time_value,
         fixture.capturedHeaderValue(vercel_gateway_extended_time_header).?,
     );
+}
+
+test "gateway completion POST wipes its client's blocks, the Authorization head included" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var server = try raw_answer_testing.AnswerServer.start(std.testing.allocator, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    const url = try server.url(std.testing.allocator, "/chat");
+    defer std.testing.allocator.free(url);
+    const posted = postGatewayCompletion(scan.allocator(), "SECRET_MARK", "test/model", 1, url, "");
+    try server.finish();
+    var result = try posted;
+    result.deinit(scan.allocator());
+    try scan.expectWiped();
 }
 
 test "gateway chat request sends extended time and attribution headers" {

@@ -50,6 +50,7 @@ const app_host_config_runtime = @import("core/app/app_host_config_runtime.zig");
 const app_entry_runtime = @import("core/app/app_entry_runtime.zig");
 const crash_panic = @import("core/app/crash_panic.zig");
 const acp_runner = @import("core/cli/acp_runner.zig");
+const closer = @import("core/agent/runtime/closer.zig");
 const acp_server = @import("acp/server.zig");
 const app_input_runtime = @import("core/app/app_input_runtime.zig");
 const input_full_transcript_runtime = @import("core/app/input_full_transcript_runtime.zig");
@@ -1659,16 +1660,18 @@ const App = struct {
         self.noteModelCatalogActivity();
         agent.session.setConversationLanguageFromUserMessage(prompt);
 
-        debug_trace.logf(
-            "prompt",
-            "enqueue bytes={d} stream_active={s} queued_before={d} preview=\"{s}\"",
-            .{
-                prompt.len,
-                if (agent.stream.active) "true" else "false",
-                agent.worker.queuedPromptCount(),
-                debug_trace.preview(prompt, 120),
-            },
-        );
+        if (debug_trace.isScopeEnabled("prompt")) {
+            debug_trace.logf(
+                "prompt",
+                "enqueue bytes={d} stream_active={s} queued_before={d} preview=\"{s}\"",
+                .{
+                    prompt.len,
+                    if (agent.stream.active) "true" else "false",
+                    agent.worker.queuedPromptCount(),
+                    debug_trace.preview(prompt, 120),
+                },
+            );
+        }
         if (!try self.snapshotAndAdmitInteractivePromptWithSkillBindings(
             agent,
             prompt,
@@ -5305,8 +5308,13 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
 fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerror!void {
     // Only the `fx acp` command installs the signal handlers. The libfx addon starts the server through
     // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (R1.4, R3.9).
-    hooks_host.installExitSignals(&hooks_host.surface_exit_signals);
-    defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
+    // SIGTERM, SIGHUP, and SIGINT close fx: the closer saves every request in flight marked clean, then
+    // stops the hook groups and ends fx by the signal (`tests/tla/recovery/HeadlessClose.tla`).
+    var close_signals = closer.installAll(hooks_host.exitBySignal);
+    defer close_signals.restore();
+    // Before the signals go back: a server that ends after fx took a close signal, even before the
+    // save, waits for the closer to end fx by that signal (`closer.claimExit`).
+    defer closer.claimExit();
     return acp_server.run(alloc, cfg);
 }
 
@@ -6362,6 +6370,7 @@ test {
     _ = @import("core/hosts/js_host_workspace.zig");
     _ = @import("core/hosts/js_host_clipboard.zig");
     _ = @import("core/hosts/js_host_url_opener.zig");
+    _ = @import("core/session/js_host_prompt_history.zig");
     _ = @import("core/hosts/browser_capabilities.zig");
     _ = @import("core/tooling/tool_args.zig");
     _ = @import("core/tooling/tool_result_errors.zig");
@@ -12702,6 +12711,63 @@ test "wait card: the sign-in wait is read for the subagent, not the screen" {
     try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
 }
 
+test "a hidden first instance reads and sets its own fast mode while another instance is on show" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    // As a switch to the second instance leaves them: the first instance's
+    // mode waits in its slot, and the app holds the mode of the one on show.
+    app.main_screen.fast_mode = true;
+    app.fast_mode = false;
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    defer {
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+    }
+
+    try std.testing.expect(app.fastModeOf(&app.main_agent));
+    app.setFastModeFor(&app.main_agent, false);
+    try std.testing.expect(!app.main_screen.fast_mode);
+    try std.testing.expect(!app.fastModeOf(&app.main_agent));
+    // The instance on show keeps its own mode.
+    app.fast_mode = true;
+    app.setFastModeFor(&app.main_agent, false);
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expect(app.fastModeOf(&second.agent));
+}
+
+test "wait card: a hidden first instance's sign-in wait is read from its own slot" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    defer {
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+    }
+
+    // The first instance waits for a sign-in in its own slot; the instance on show waits for nothing.
+    app.main_screen.transcript.notebook.worker_status.set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+    try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
+    _ = app.main_screen.transcript.notebook.worker_status.clear();
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+}
+
 test "wait card: a model change from the card targets the subagent and keeps the screen's mode" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -15061,6 +15127,76 @@ test "closing a subagent while a hook checks its card pick ends the check, and t
     try std.testing.expect(app.hook_gate.pending == null);
     try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
     try std.testing.expect(app.wait_card_lender == fixture.other);
+}
+
+/// Whether a notice on the screen on view says `text`.
+fn testNoticeShown(app: *App, text: []const u8) bool {
+    for (app.shell.notebook.entries.items) |entry| {
+        if (entry != .semantic_notice) continue;
+        if (std.mem.find(u8, entry.semantic_notice.body, text) != null) return true;
+    }
+    return false;
+}
+
+/// The kinds of change a hook check holds, each dropped by its own finish.
+const DroppedKind = enum { model_pick, setting_pick, permission_mode };
+
+/// A change of `kind` held by a 30-second hook, whose agent closes while the
+/// hook runs: a card pick whose subagent closes, or a permission mode change
+/// whose first instance closes. The drop names the close, not a session change.
+fn runDropAfterClose(alloc: Allocator, kind: DroppedKind) !void {
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(alloc, switch (kind) {
+        .model_pick => "{\"hooks\":{\"PreModelSwitch\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"gate\",\"command\":\"sleep 30\"}]}]}}",
+        .setting_pick, .permission_mode => hookHeldConfigChange(.abort),
+    });
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const expected = switch (kind) {
+        .model_pick => "The model change was dropped: its agent closed while its hooks ran.",
+        .setting_pick => "The setting change was dropped: its agent closed while its hooks ran.",
+        .permission_mode => "The permission mode change was dropped: its agent closed while its hooks ran.",
+    };
+    switch (kind) {
+        .model_pick, .setting_pick => {
+            try fixture.submitPickFor(&fixture.payer.agent);
+            try std.testing.expect(app.hook_gate.pending != null);
+            fixture.closePayer();
+        },
+        .permission_mode => {
+            _ = try addTestInstanceAgent(app, "second");
+            const Permissions = app_permission_runtime.Runtime(App);
+            const target: types.PermissionMode = if (Permissions.modeOf(app, &app.main_agent) == .auto) .ask else .auto;
+            try std.testing.expectEqual(app_permission_runtime.ModeChange.pending, try Permissions.trySelectMode(app, &app.main_agent, target, .typed));
+            try App.AgentsAppRuntime.closeFirstInstance(app);
+        },
+    }
+    try fixture.answer(.allow);
+    try std.testing.expect(app.hook_gate.pending == null);
+    try std.testing.expect(testNoticeShown(app, expected));
+    try std.testing.expect(!testNoticeShown(app, "the session changed while its hooks ran"));
+}
+
+test "a hook-held change dropped because its agent or instance closed names the close" {
+    for (std.enums.values(DroppedKind)) |kind| {
+        runDropAfterClose(std.testing.allocator, kind) catch |err| {
+            std.debug.print("kind={t}\n", .{kind});
+            return err;
+        };
+    }
+}
+
+test "a hook-held pick for main dropped because a subagent is on screen keeps the session text" {
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(std.testing.allocator, hookHeldConfigChange(.allow));
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try fixture.submitPick();
+    try App.AgentsAppRuntime.show(app, fixture.payer);
+    try fixture.answer(.allow);
+    try std.testing.expect(app.hook_gate.pending == null);
+    try std.testing.expect(testNoticeShown(app, "The setting change was dropped: the session changed while its hooks ran."));
+    try App.AgentsAppRuntime.show(app, null);
 }
 
 test "a PostModelSwitch result of a first instance that closed is dropped, not shown on the instance left" {

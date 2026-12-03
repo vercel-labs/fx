@@ -3024,7 +3024,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
             max_tokens: 64_000,
           },
           {
-            id: "google/gemini-3-pro",
+            id: "google/gemini-3-flash",
             type: "language",
             released: 200,
             tags: ["tool-use", "vision"],
@@ -3143,7 +3143,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForModelsMenu(session, 1);
       pane = grid.join("\n");
       expect(composerContains(pane, "gemini")).toBe(true);
-      expect(pane).toContain("google/gemini-3-pro");
+      expect(pane).toContain("google/gemini-3-flash");
       expect(pane).not.toContain("openai/gpt-5.4");
 
       await session.sendKeys("C-[");

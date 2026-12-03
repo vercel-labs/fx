@@ -79,6 +79,7 @@ test {
     _ = @import("core/session/session_event.zig");
     _ = @import("core/shell_command/safe_git.zig");
     _ = @import("core/shared/cert_der_check.zig");
+    _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_error_format.zig");
@@ -98,6 +99,7 @@ test {
     _ = @import("core/terminal/engine.zig");
     _ = @import("core/terminal/shell_snapshot.zig");
     _ = @import("core/tooling/command_output_content.zig");
+    _ = @import("core/tooling/command_policy.zig");
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/file_index.zig");

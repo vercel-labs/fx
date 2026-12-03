@@ -38,7 +38,9 @@ pub fn hasMajorVersionAtLeast(text: []const u8, family: []const u8, min_major: u
 }
 
 test "hasMajorVersionAtLeast reads the major version after the family" {
-    for ([_][]const u8{ "openai/gpt-5", "openai/gpt-5.4-mini", "openai/gpt-6.1-sol", "openai/GPT-10" }) |text| {
+    // GPT-4000000000 is a test name, not a model: a major with more than one
+    // digit, whose first digit alone is below the minimum.
+    for ([_][]const u8{ "openai/gpt-5", "openai/gpt-5.4-mini", "openai/gpt-6.1-sol", "openai/GPT-4000000000" }) |text| {
         try std.testing.expect(hasMajorVersionAtLeast(text, "gpt-", 5));
     }
     for ([_][]const u8{ "openai/gpt-4.1", "openai/gpt-4o", "openai/gpt-oss-120b", "openai/gpt-", "openai/o3" }) |text| {

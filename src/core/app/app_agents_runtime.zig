@@ -461,12 +461,12 @@ const WorkerRead = union(enum) {
 };
 
 /// Whether a request that waits for `need` is one a subagent's parent may
-/// send again: a refused or a day-old one. A sign-in, credits, the content
-/// filter, a request too long, or one that crashed fx twice is the user's.
+/// send again: a refused one. A sign-in, credits, the content filter, or a
+/// request too long is the user's.
 fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
     return switch (need orelse return false) {
-        .rejected, .stale => true,
-        .sign_in, .quota, .daily_limit, .content_filter, .too_long, .crash_loop => false,
+        .rejected => true,
+        .sign_in, .quota, .daily_limit, .content_filter, .too_long => false,
     };
 }
 
@@ -500,10 +500,9 @@ test "the notice for a message dropped while fx waits to restart never says fx r
     try std.testing.expect(std.mem.find(u8, app.body.items, "restarts without") == null);
 }
 
-test "a subagent's parent may send again only a refused or a day-old request" {
+test "a subagent's parent may send again only a refused request" {
     try std.testing.expect(parentMayResend(.rejected));
-    try std.testing.expect(parentMayResend(.stale));
-    for ([_]@FieldType(types.RouteRecoveryStatus, "need"){ null, .sign_in, .quota, .daily_limit, .content_filter, .too_long, .crash_loop }) |need| {
+    for ([_]@FieldType(types.RouteRecoveryStatus, "need"){ null, .sign_in, .quota, .daily_limit, .content_filter, .too_long }) |need| {
         try std.testing.expect(!parentMayResend(need));
     }
 }
@@ -1379,7 +1378,7 @@ pub fn Runtime(comptime App: type) type {
             if (child.agent.worker_thread == null) _ = try ensureChild(app, child.id);
             if (!child.session_attached) try attachSession(app, agent, child);
             const admitted = child.agent.child_run == null or !turnGoing(app, child);
-            if (admitted) try admitOwnTurn(app, agent, child);
+            if (admitted) try admitOwnTurn(app, child);
             debug_trace.eventf("host", "input_routed", .{}, "agent={s}", .{child.id});
             return admitted;
         }
@@ -1396,46 +1395,17 @@ pub fn Runtime(comptime App: type) type {
             if (host.beginUserWork(app.alloc, child.id, &child.agent.worker)) |work_id| run.turn_work_id = work_id;
         }
 
-        /// Gives `run` the user's earlier requests to the subagent in context,
-        /// the verified evidence its permission reviewer weighs with the turn's
-        /// own prompt: the turns the user typed, never the ones main sent,
-        /// which carry main's work id. A compacted conversation may have
-        /// dropped some, so its evidence is then incomplete.
-        fn setUserRequests(app: *App, agent: *AppAgent, run: *agents.ChildRun) !void {
-            var requests: std.ArrayList([]u8) = .empty;
-            errdefer {
-                for (requests.items) |text| app.alloc.free(text);
-                requests.deinit(app.alloc);
-            }
-            var complete = true;
-            for (agent.session.agent.history.items) |turn| {
-                const user = switch (turn) {
-                    .compacted_summary => {
-                        complete = false;
-                        continue;
-                    },
-                    .assistant => |entry| entry.user,
-                    .interrupted => |entry| entry.user,
-                };
-                if (user.work_id != null) continue;
-                try requests.append(app.alloc, try app.alloc.dupe(u8, user.text));
-            }
-            for (run.root_user_messages) |text| app.alloc.free(text);
-            app.alloc.free(run.root_user_messages);
-            run.root_user_messages = try requests.toOwnedSlice(app.alloc);
-            run.root_user_evidence_complete = complete;
-        }
-
         /// Installs a run admitted for a turn the user starts on `child`'s
         /// screen. None of `child`'s turns may be going: the new run replaces
-        /// the one installed.
-        fn admitOwnTurn(app: *App, agent: *AppAgent, child: *ChildAgent) !void {
+        /// the one installed. Its turns are root turns: each builds its
+        /// trusted context from the subagent's own history when it begins
+        /// (`auto_classifier_context.forTurn`), so the run carries none.
+        fn admitOwnTurn(app: *App, child: *ChildAgent) !void {
             const host = hostOf(app, child) orelse return error.SubagentHostUnavailable;
             var admitted = try host.admitUserTurn(app.alloc, child.id, app_permission_runtime.Runtime(App).livePermissionSnapshot(app, &child.agent).mode);
             defer admitted.deinit(app.alloc);
             var run = try app_agent_runtime.Runtime(App).prepareOwnTurnRun(app, child.id, host.authorityResolver(), admitted.instructions, admitted.admission);
             errdefer run.deinit(app.alloc);
-            try setUserRequests(app, agent, &run);
             // A user turn the last run opened and never saw end ends now.
             if (child.agent.child_run) |*previous| endUserWork(app.alloc, host, previous, .cancelled, "");
             installChildRun(app, child, run);
@@ -1735,8 +1705,8 @@ pub fn Runtime(comptime App: type) type {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForSignIn();
             }
-            const child = hostedOf(app, agent) orelse return false;
-            return screenOf(app, child).transcript.notebook.worker_status.waitsForSignIn();
+            const slot = hiddenSlotOf(app, agent) orelse return false;
+            return slot.transcript.notebook.worker_status.waitsForSignIn();
         }
 
         /// `agent`'s fast mode: the app's for the agent in context, else the
@@ -1744,8 +1714,8 @@ pub fn Runtime(comptime App: type) type {
         pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {
             if (comptime !@hasField(App, "fast_mode")) return false;
             if (agent == agents.screenAgentOf(app)) return app.fast_mode;
-            const child = hostedOf(app, agent) orelse return app.fast_mode;
-            return child.screen.fast_mode;
+            const slot = hiddenSlotOf(app, agent) orelse return app.fast_mode;
+            return slot.fast_mode;
         }
 
         pub fn setFastModeFor(app: *App, agent: *AppAgent, enabled: bool) void {
@@ -1754,7 +1724,19 @@ pub fn Runtime(comptime App: type) type {
                 app.fast_mode = enabled;
                 return;
             }
-            if (hostedOf(app, agent)) |child| child.screen.fast_mode = enabled;
+            if (hiddenSlotOf(app, agent)) |slot| slot.fast_mode = enabled;
+        }
+
+        /// The slot that keeps a hidden `agent`'s screen state: the first
+        /// instance's own slot while another instance is on show, or a
+        /// hosted child's. Null for a closed first instance, whose slot
+        /// holds nothing, and for an agent the app does not host.
+        fn hiddenSlotOf(app: *App, agent: *const AppAgent) ?*ScreenSlot {
+            if (comptime @hasField(App, "main_screen")) {
+                if (agent == &app.main_agent) return if (firstOpen(app)) &app.main_screen else null;
+            }
+            const child = hostedOf(app, agent) orelse return null;
+            return screenOf(app, child);
         }
 
         /// Runs the choice the person pressed on a view's card in the context
@@ -4349,7 +4331,7 @@ pub fn Runtime(comptime App: type) type {
         /// The open agent at address `key`: the first instance's while it is
         /// open, or a subagent's or another instance's in the list. Null once
         /// it closed. The one lookup of the agent a hook check belongs to
-        /// (`app_agent_runtime.gatedAgent`, `viewHookHoldsPick`).
+        /// (`app_agent_runtime.gatedTarget`, `viewHookHoldsPick`).
         pub fn openAgentAt(app: *App, key: usize) ?*AppAgent {
             if (firstOpen(app) and key == @intFromPtr(&app.main_agent)) return &app.main_agent;
             for (app.child_agents.items) |child| {

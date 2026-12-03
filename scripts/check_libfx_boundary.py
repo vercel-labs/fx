@@ -6,14 +6,12 @@ screen, or src/core/app/, which runs the terminal app, even through other
 files: libfx has no terminal, and a host draws its own screen.
 
 The check follows every @import of a .zig path from those two files, the way
-Zig reads the source. It reads each file from start to end as Zig's tokenizer
-does, so a comment, a string, a char literal, or a multiline string is read
-whole wherever it starts and an @import inside one never counts, while space
-or comments may sit between @import, its bracket, and its path. An import
-inside a test block or a comptime branch counts too, as does one whose path
-uses string escapes. Like Zig, it follows a path from the folder of the file
-as it was imported, even when that file is a link, and a file counts as
-banned when that path or the file it really is lies in a banned folder.
+Zig reads the source: it finds them with the reader every repository script
+uses (scripts/zig_imports.py), so an @import inside a comment or a string never
+counts, and one in a test block, in a comptime branch, or with string escapes
+in its path does. Like Zig, it follows a path from the folder of the file as it
+was imported, even when that file is a link, and a file counts as banned when
+that path or the file it really is lies in a banned folder.
 
 It prints each import that crosses into a banned folder, with the chain of
 imports that reaches it from an entry point. A file it cannot follow, such as
@@ -27,48 +25,15 @@ from __future__ import annotations
 
 import argparse
 import posixpath
-import re
 import sys
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.zig_imports import display, import_paths
+
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/")
-
-# What Zig allows between two tokens: space and line comments. A comment runs
-# to the end of its line, so the import below can't end one early and match
-# text inside it. Two gaps never sit side by side, as in `{GAP},?{GAP}`: a run
-# of space could then be split between them in every way, which is quadratic.
-GAP = r"(?:\s|//[^\n]*(?![^\n]))*"
-STRING = r'"(?:[^"\\\n]|\\.)*"'
-# A string, char literal, or quoted name that is not closed on its line runs
-# to the line's end, where Zig reports it, so the next line is read as code. A
-# closed-only pattern would retry from each quote inside it, which is
-# quadratic on a long line.
-OPEN_STRING = r'"(?:[^"\\\n]|\\.?)*(?:"|$)'
-OPEN_CHAR = r"'(?:[^'\\\n]|\\.?)*(?:'|$)"
-# One step of reading Zig source, tried in this order at each position: an
-# import call, or one whole token that may hold the text of one (a comment, a
-# multiline string line, a string, a char literal, a quoted name, any other
-# builtin), or a run of text that can't start any of them. No string, char
-# literal, or comment runs past its line.
-SOURCE = re.compile(
-    rf"""
-    (?P<import>@import(?![A-Za-z0-9_]){GAP}\({GAP}(?P<path>{STRING}){GAP}(?:,{GAP})?\))
-    | //[^\n]*
-    | \\\\[^\n]*
-    | {OPEN_STRING}
-    | {OPEN_CHAR}
-    | @{OPEN_STRING}
-    | @[A-Za-z_][A-Za-z0-9_]*
-    | [^"'/\\@]+
-    | .
-    """,
-    re.VERBOSE | re.MULTILINE,
-)
-ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)")
-SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
 
 
 @dataclass(frozen=True)
@@ -87,48 +52,6 @@ class CheckError(Exception):
     """A file the check cannot follow, with the reason."""
 
 
-def string_value(literal: str) -> str:
-    """The text of a Zig string literal's contents, with its escapes decoded as
-    Zig reads them: `\\xNN` is one byte and `\\u{...}` is the UTF-8 of a code
-    point. An escape Zig rejects, such as a code point past U+10FFFF or a
-    surrogate, stays as written, so the path names no file."""
-
-    def escape_bytes(match: re.Match[str]) -> bytes:
-        escape = match.group(1)
-        if escape[0] == "x" and len(escape) == 3:
-            return bytes([int(escape[1:], 16)])
-        if escape[0] == "u" and len(escape) > 1:
-            code_point = int(escape[2:-1], 16)
-            if code_point <= 0x10FFFF and not 0xD800 <= code_point <= 0xDFFF:
-                return chr(code_point).encode("utf-8")
-            return match.group(0).encode("utf-8")
-        return SIMPLE_ESCAPES.get(escape, match.group(0)).encode("utf-8")
-
-    out = bytearray()
-    written = 0
-    for match in ESCAPE.finditer(literal):
-        out += literal[written : match.start()].encode("utf-8")
-        out += escape_bytes(match)
-        written = match.end()
-    out += literal[written:].encode("utf-8")
-    # Bytes that are not UTF-8 stay as the same bytes in a file name.
-    return out.decode("utf-8", errors="surrogateescape")
-
-
-def import_paths(text: str) -> list[tuple[int, str]]:
-    """Each (line, path) of an @import("path") in Zig source `text`, path decoded."""
-    found = []
-    line = 1
-    counted = 0
-    for match in SOURCE.finditer(text):
-        if match.group("import") is None:
-            continue
-        line += text.count("\n", counted, match.start())
-        counted = match.start()
-        found.append((line, string_value(match.group("path")[1:-1])))
-    return found
-
-
 def read_source(repo: Path, source: str) -> str:
     """The text of `source`, with its line breaks as written."""
     try:
@@ -140,10 +63,10 @@ def read_source(repo: Path, source: str) -> str:
         raise CheckError(f"{source} cannot be read: {error.strerror}") from None
 
 
-def real_path(repo: Path, path: str) -> str | None:
-    """The repository path of the file `path` really is, or None outside it."""
-    real = (repo / path).resolve()
-    root = repo.resolve()
+def real_path(root: Path, path: str) -> str | None:
+    """The repository path of the file `path` really is, or None outside the
+    repository, whose resolved folder is `root`."""
+    real = (root / path).resolve()
     return real.relative_to(root).as_posix() if real.is_relative_to(root) else None
 
 
@@ -166,10 +89,11 @@ def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...
     parent: dict[str, str | None] = {root: None for root in roots}
     queue = deque(roots)
     found = []
+    resolved = repo.resolve()
     while queue:
         source = queue.popleft()
         for line, target in imports_of(repo, source):
-            real = real_path(repo, target)
+            real = real_path(resolved, target)
             if target.startswith(banned) or (real is not None and real.startswith(banned)):
                 links_to = real if real != target else None
                 found.append(Crossing(source, line, target, chain_to(parent, source), links_to))
@@ -196,7 +120,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         found = crossings(args.repo)
     except CheckError as error:
-        print(f"libfx boundary check: {error}", file=sys.stderr)
+        # The reason holds paths and import paths from the repository.
+        print(f"libfx boundary check: {display(str(error))}", file=sys.stderr)
         return 1
     if not found:
         return 0
@@ -205,9 +130,9 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
     for crossing in found:
-        link = f", a link to {crossing.links_to}" if crossing.links_to else ""
-        print(f"  {crossing.source}:{crossing.line} imports {crossing.target}{link}", file=sys.stderr)
-        print(f"    reached by {' -> '.join(crossing.chain)}", file=sys.stderr)
+        link = f", a link to {display(crossing.links_to)}" if crossing.links_to else ""
+        print(f"  {display(crossing.source)}:{crossing.line} imports {display(crossing.target)}{link}", file=sys.stderr)
+        print(f"    reached by {' -> '.join(display(step) for step in crossing.chain)}", file=sys.stderr)
     return 1
 
 

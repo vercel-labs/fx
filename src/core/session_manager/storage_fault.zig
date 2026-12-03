@@ -54,7 +54,7 @@ pub const Fault = struct {
     /// that do not crash on purpose expect zero.
     closed_unsynced: usize = 0,
 
-    pub const WritePlan = struct {
+    const WritePlan = struct {
         /// Writes that complete normally before the plan applies.
         after_calls: usize = 0,
         /// Bytes of the planned write that reach the file before the failure.
@@ -133,7 +133,7 @@ pub const Fault = struct {
 
     /// Whether a name inside the folder `dir` is still waiting for a folder
     /// sync (a power loss may undo it).
-    pub fn isNamePending(f: *Fault, dir: storage.Dir, name: []const u8) bool {
+    fn isNamePending(f: *Fault, dir: storage.Dir, name: []const u8) bool {
         const parent = realPath(f.gpa, f.io, dir) catch return false;
         defer f.gpa.free(parent);
         const path = join(f.gpa, parent, name) catch return false;

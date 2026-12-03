@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -9,6 +9,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -515,8 +516,7 @@ async function runStress(config: Config): Promise<Paths> {
   let passed = false;
   let cacheBuildMs = 0;
   try {
-    // v1's listing cache: without it the listing reads every v1 session,
-    // and fx lists them without writing it back.
+    // v1's listing cache: without it the listing reads every v1 session.
     const cachePath = join(paths.home, ".fx", "sessions", ".resume-catalog");
     rmSync(cachePath, { force: true });
     const buildStarted = performance.now();
@@ -530,7 +530,14 @@ async function runStress(config: Config): Promise<Paths> {
     await session.sendText("/resume");
     await waitForMenu(session, REAL_TITLE, "Current workspace");
     cacheBuildMs = performance.now() - buildStarted;
-    expect(existsSync(cachePath)).toBe(false);
+    // The listing writes the rows it verified, so this cold one builds the
+    // cache the next listing answers from. It lands while the menu is open.
+    const cacheDeadline = performance.now() + TIMEOUT * 4;
+    while (!existsSync(cachePath) && performance.now() < cacheDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(existsSync(cachePath)).toBe(true);
+    expect(statSync(cachePath).size).toBeGreaterThan(0);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => {
       const plain = stripAnsi(pane);
@@ -683,6 +690,75 @@ test.skipIf(!tmuxAvailable())(
     });
   },
   300_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "closing the resume menu ends the v1 scan and keeps the rows it read",
+  async () => {
+    const paths = makePaths("cancel-partial");
+    mkdirSync(paths.home, { recursive: true });
+    mkdirSync(paths.workspace, { recursive: true });
+    // Many v1 sessions, so the scan cannot finish before the menu closes.
+    const fixture = spawnSync(
+      "python3",
+      [
+        join(import.meta.dirname, "..", "..", "benchmarks", "session_list_fixture.py"),
+        "--home",
+        paths.home,
+        "--workspace",
+        realpathSync(paths.workspace),
+        "--sessions",
+        "20000",
+        "--log-size",
+        "64",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(fixture.status).toBe(0);
+    const cachePath = join(paths.home, ".fx", "sessions", ".resume-catalog");
+    rmSync(cachePath, { force: true });
+    const gateway = startFakeGateway([]);
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: realpathSync(paths.workspace),
+        env: { ...gatewayEnv(paths.home, gateway), FX_TRACE_LOG: paths.trace, FX_TRACE_SCOPES: "core,session" },
+        width: 100,
+        height: 30,
+        minimumHistoryLines: 50_000,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/resume");
+      // Escape lands while the v1 folders are still being read: twenty
+      // thousand of them take about a second, and the menu opens first.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
+      // The rows read before the stop are written as soon as the scan ends,
+      // which is at once. A scan that ignored the close is still running, and
+      // a slow end of the session is not what this test is about.
+      const writeDeadline = performance.now() + 1_500;
+      while (!existsSync(cachePath) && performance.now() < writeDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      await session.kill();
+      session = null;
+    } finally {
+      if (session) await session.kill();
+      gateway.stop();
+    }
+    // The scan stopped, so the cache cannot hold every session; and the rows
+    // read before the stop were kept, so a later listing starts ahead.
+    expect(existsSync(cachePath)).toBe(true);
+    const rows = readFileSync(cachePath).readUInt32LE("fx-resume-catalog-v6\n".length + 32);
+    // The scan stopped before the end, which is what a closed menu must do,
+    // and the rows it did read are kept.
+    expect(rows).toBeGreaterThan(0);
+    expect(rows).toBeLessThan(20000);
+    rmSync(paths.root, { recursive: true, force: true });
+  },
+  180_000,
 );
 
 test.skipIf(!tmuxAvailable() || process.env.FX_RESUME_BRUTAL !== "1")(

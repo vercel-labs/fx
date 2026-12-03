@@ -80,7 +80,7 @@ pub const Kind = enum {
 
 /// Sparse metadata present on a minority of keys, kept out-of-line so the
 /// main table avoids ~100 bytes of zero padding per key in `__DATA_CONST,__const`.
-pub const Extra = struct {
+const Extra = struct {
     /// Fixed child keys of an object setting, such as `status_line.context`.
     children: []const []const u8 = &.{},
     /// What each of `children` does, in the same order.
