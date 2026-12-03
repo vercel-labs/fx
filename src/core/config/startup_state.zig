@@ -964,6 +964,59 @@ pub fn resolveFolderModel(
     };
 }
 
+test "startup takes every folder setting from resolveFolderSettings" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    var env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+    // Each setting differs from its default, half of them through the folder's entry.
+    const settings_json = try alloc.print(
+        \\{{"max_agent_steps":7,"max_tool_result_bytes":4096,"auto_compact_percent":33,"session_titles":false,"cache_warming":false,"experimental":{{"hooks":true}},
+        \\"workspaces":{{"{s}":{{"context":false,"context_limits":{{"project_instruction_file_bytes":24}},"tool_placement":{{"glob_files":"toolbox"}},"experimental":{{"workspace_capture":true,"hooks":true}},"effort":"high","first_call_tool_choice":"none"}}}}}}
+    , .{workspace_root});
+    defer alloc.free(settings_json);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", settings_json);
+    var detailed = try config_runtime.loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+
+    var state = StartupState{ .agent_step_limit = 50 };
+    defer state.deinit(alloc);
+    try resolveSettings(alloc, &state, &detailed);
+    const folder = resolveFolderSettings(50, &detailed.settings);
+
+    try std.testing.expectEqual(@as(usize, 7), folder.agent_step_limit);
+    try std.testing.expectEqual(folder.agent_step_limit, state.agent_step_limit);
+    try std.testing.expectEqual(@as(usize, 4096), folder.max_tool_result_bytes);
+    try std.testing.expectEqual(folder.max_tool_result_bytes, state.max_tool_result_bytes);
+    try std.testing.expect(!folder.context_enabled);
+    try std.testing.expectEqual(folder.context_enabled, state.context_enabled);
+    try std.testing.expectEqual(@as(u8, 33), folder.auto_compact_percent);
+    try std.testing.expectEqual(folder.auto_compact_percent, state.auto_compact_percent);
+    try std.testing.expect(!std.meta.eql(config_runtime.context_limits.Values{}, folder.context_limits));
+    try std.testing.expectEqualDeep(folder.context_limits, state.context_limits);
+    try std.testing.expect(!std.meta.eql(config_runtime.tool_placement.Overrides{}, folder.tool_placement));
+    try std.testing.expectEqualDeep(folder.tool_placement, state.tool_placement);
+    try std.testing.expect(!folder.session_titles);
+    try std.testing.expectEqual(folder.session_titles, state.session_title_generation);
+    try std.testing.expect(!folder.cache_warming);
+    try std.testing.expectEqual(folder.cache_warming, state.cache_warming);
+    try std.testing.expect(folder.workspace_capture);
+    try std.testing.expectEqual(folder.workspace_capture, state.workspace_capture);
+    try std.testing.expect(folder.experimental_hooks);
+    try std.testing.expectEqual(folder.experimental_hooks, state.experimental_hooks);
+    try std.testing.expectEqualDeep(types.ReasoningEffort.literal("high"), folder.effort);
+    try std.testing.expectEqualDeep(folder.effort, state.effort);
+    try std.testing.expectEqual(types.ToolChoice.none, folder.first_call_tool_choice);
+    try std.testing.expectEqual(folder.first_call_tool_choice, state.first_call_tool_choice);
+}
+
 /// Whether the profile, or its entry for the workspace, did not parse, so fx
 /// with local credentials does not start in that workspace. `fx acp` refuses
 /// a session in such a folder for the same reason.
