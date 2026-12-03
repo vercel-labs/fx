@@ -3634,7 +3634,9 @@ pub fn Runtime(comptime App: type) type {
             if (!app.skills.menuVisible()) return false;
             // The open menu owns Tab and Shift+Tab even when no other source
             // has skills to switch to.
-            _ = app.skills.moveMenuSourceFilter(delta);
+            if (!app.skills.moveMenuSourceFilter(delta)) {
+                debug_trace.logf("input", "skills menu tab ignored reason=no_other_source delta={d}", .{delta});
+            }
             return true;
         }
 
@@ -6467,6 +6469,31 @@ test "app_input_runtime an open skills menu with no other source keeps Tab and S
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.all, app.skills.menu.source_filter);
     try std.testing.expectEqualStrings("/sk", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime a skills menu Tab with no other source says why in the trace" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.openMenu();
+    try app.input_runtime.textReplacementState().replace(alloc, "/sk");
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.skills.menu.active);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "[input] skills menu tab ignored reason=no_other_source delta=1") != null);
 }
 
 test "app_input_runtime routes horizontal arrows to inline settings" {
