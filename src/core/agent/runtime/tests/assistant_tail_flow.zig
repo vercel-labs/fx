@@ -1,5 +1,5 @@
 const std = @import("std");
-const assistant_presentation = @import("../../assistant_presentation.zig");
+const assistant_presentation = @import("../../../../host/agent/assistant_presentation.zig");
 const runtime_assistant_stream = @import("../assistant_stream.zig");
 const test_support = @import("support.zig");
 

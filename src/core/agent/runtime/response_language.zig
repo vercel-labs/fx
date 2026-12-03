@@ -3,7 +3,7 @@ const ascii_case = @import("../../shared/ascii_case.zig");
 const display_width = @import("../../shared/display_width.zig");
 const language_script = @import("../../shared/language_script.zig");
 const text_utils = @import("../../shared/text_utils.zig");
-const unicode_classes = @import("../presentation/unicode_classes.zig");
+const unicode_classes = @import("../../shared/unicode_classes.zig");
 
 const minimum_letters: usize = 5;
 const minimum_unexpected_prose_letters: usize = 8;

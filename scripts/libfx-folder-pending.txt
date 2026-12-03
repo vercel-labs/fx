@@ -8,10 +8,6 @@
 
 src/core/agent/
 # Screen code that the TUI split moves, as in the L16 host check.
-!src/core/agent/assistant_presentation.zig
-!src/core/agent/question_prompt.zig
-!src/core/agent/wait_card.zig
-!src/core/agent/presentation/
 
 src/core/session/
 # The terminal app's session commands, usage menu and prompt history; libfx never reaches them.

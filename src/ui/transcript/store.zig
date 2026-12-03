@@ -37,7 +37,7 @@ const input_visual_layout = @import("../input/visual_layout.zig");
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
 const transcript_blocks = render_engine.transcript_blocks;
-const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 
 const AssistantTurnSegments = transcript_blocks.AssistantTurnSegments;
 const RawEntryClass = transcript_blocks.RawEntryClass;

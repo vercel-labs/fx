@@ -9,7 +9,7 @@ const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const compaction_activity = @import("../../core/output/compaction_activity.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const question_prompt = @import("../../core/agent/question_prompt.zig");
+const question_prompt = @import("../../host/agent/question_prompt.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 

@@ -21,7 +21,7 @@ const shared_theme = @import("../shared/theme.zig");
 const types = @import("../shared/types.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
-const assistant_presentation = @import("../agent/assistant_presentation.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const ui_render = @import("../../ui/render.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
@@ -2236,7 +2236,7 @@ const FakeApprovalPrompt = struct {
     }
 };
 
-const question_prompt = @import("../agent/question_prompt.zig");
+const question_prompt = @import("../../host/agent/question_prompt.zig");
 
 const FakeQuestionPrompt = struct {
     active: bool = false,

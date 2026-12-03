@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const recovery = @import("../../libfx/recovery/recovery.zig");
-const types = @import("../shared/types.zig");
+const types = @import("../../core/shared/types.zig");
 
 pub const Kind = enum {
     sign_in,

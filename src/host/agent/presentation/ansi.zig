@@ -1,5 +1,5 @@
 const std = @import("std");
-const shared_theme = @import("../../shared/theme.zig");
+const shared_theme = @import("../../../core/shared/theme.zig");
 const Allocator = std.mem.Allocator;
 
 pub const bold_open = "\x1b[1m";

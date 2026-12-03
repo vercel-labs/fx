@@ -1,10 +1,10 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const edit_contract = @import("../input/editor_state.zig");
-const io_mod = @import("../shared/io.zig");
-const text_boundaries = @import("../input/text_boundaries.zig");
-const types = @import("../shared/types.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const edit_contract = @import("../../core/input/editor_state.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const text_boundaries = @import("../../core/input/text_boundaries.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1822,7 +1822,7 @@ test "compact submission allocation failure preserves the unanswered input" {
 }
 
 test "question prompt keeps a full ask batch consistent under seeded random input" {
-    const question_answer = @import("question_answer.zig");
+    const question_answer = @import("../../core/agent/question_answer.zig");
     const batch_len = question_answer.max_questions;
     // Pages are indexed with this type, and the prompt parks at the batch
     // length once every page is answered.

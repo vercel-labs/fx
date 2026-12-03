@@ -1,13 +1,13 @@
 const std = @import("std");
-const display_width = @import("../../shared/display_width.zig");
+const display_width = @import("../../../core/shared/display_width.zig");
 const Allocator = std.mem.Allocator;
 const ansi = @import("ansi.zig");
 const tu = @import("text_util.zig");
-const unicode_classes = @import("unicode_classes.zig");
+const unicode_classes = @import("../../../core/shared/unicode_classes.zig");
 const payload = @import("payload.zig");
-const shared_theme = @import("../../shared/theme.zig");
+const shared_theme = @import("../../../core/shared/theme.zig");
 const build_options = @import("build_options");
-const host_target = @import("../../hosts/target.zig");
+const host_target = @import("../../../core/hosts/target.zig");
 
 /// Renders heading content: emphasis is resolved normally, but bold tags are
 /// suppressed because the heading style already owns bold.

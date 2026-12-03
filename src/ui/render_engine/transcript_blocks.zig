@@ -14,9 +14,9 @@ const user_message_card = @import("../assistant/user_message_card.zig");
 const question_resolution = @import("question_resolution.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
-const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
-const code_highlight = @import("../../core/agent/presentation/code_highlight.zig");
-const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
+const code_highlight = @import("../agent/code_highlight.zig");
+const code_highlight_languages = @import("../agent/code_highlight_languages.zig");
 const ui_render = @import("../render.zig");
 
 const Allocator = std.mem.Allocator;

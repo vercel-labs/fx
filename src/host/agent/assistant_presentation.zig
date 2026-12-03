@@ -1,9 +1,9 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
-const display_width = @import("../shared/display_width.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const display_width = @import("../../core/shared/display_width.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const ansi = @import("presentation/ansi.zig");
 const tu = @import("presentation/text_util.zig");
 const bp = @import("presentation/block_parse.zig");
@@ -2218,7 +2218,7 @@ test "entity lookup is bounded and a long ampersand line renders in bounded time
     defer line.deinit(alloc);
     try line.appendNTimes(alloc, '&', 64 * 1024);
     try line.append(alloc, '\n');
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
     const started = io_mod.nanoTimestamp();
     try processor.push(alloc, line.items, &out);
     try std.testing.expect(@divTrunc(io_mod.nanoTimestamp() - started, std.time.ns_per_ms) < 500);
@@ -4124,7 +4124,7 @@ test "heading with unmatched strong marker keeps it literal" {
 
 test "long lines of unmatched or unbalanced delimiters render in linear time" {
     const alloc = std.testing.allocator;
-    const io_mod = @import("../shared/io.zig");
+    const io_mod = @import("../../core/shared/io.zig");
     var processor = MarkdownProcessor{};
     defer processor.deinit(alloc);
     var out: std.ArrayList(u8) = .empty;

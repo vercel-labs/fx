@@ -40,7 +40,7 @@ const types = @import("../../core/shared/types.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
-const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const captured_command = @import("../../libfx/tools/tools.zig").captured_command;
 const tool_result_errors = @import("../../libfx/tools/tools.zig").tool_result_errors;
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -8598,7 +8598,7 @@ pub const TranscriptRuntime = struct {
     pub fn appendAssistantTableOwned(
         self: *TranscriptRuntime,
         alloc: Allocator,
-        table: @import("../../core/agent/assistant_presentation.zig").TablePayload,
+        table: @import("../../host/agent/assistant_presentation.zig").TablePayload,
     ) !u32 {
         return transcript_store.appendAssistantTableOwned(self, alloc, table);
     }
@@ -8607,7 +8607,7 @@ pub const TranscriptRuntime = struct {
     pub fn appendAssistantCodeBlockOwned(
         self: *TranscriptRuntime,
         alloc: Allocator,
-        block: @import("../../core/agent/assistant_presentation.zig").CodeBlockPayload,
+        block: @import("../../host/agent/assistant_presentation.zig").CodeBlockPayload,
     ) !u32 {
         return transcript_store.appendAssistantCodeBlockOwned(self, alloc, block);
     }

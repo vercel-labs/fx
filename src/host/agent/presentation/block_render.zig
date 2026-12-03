@@ -1,6 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const display_width = @import("../../shared/display_width.zig");
+const display_width = @import("../../../core/shared/display_width.zig");
 const ansi = @import("ansi.zig");
 const tu = @import("text_util.zig");
 const bp = @import("block_parse.zig");

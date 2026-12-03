@@ -418,7 +418,7 @@ const display_width = @import("../shared/display_width.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 const types = @import("../shared/types.zig");
-const assistant_presentation = @import("../agent/assistant_presentation.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
 const crash_panic = @import("crash_panic.zig");
 

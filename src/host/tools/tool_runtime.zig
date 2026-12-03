@@ -4520,7 +4520,7 @@ const FullQuestionBatchExecution = struct {
 
 test "ask_user_question carries a full batch from model arguments through the worker prompt to the model result" {
     const question_answer = @import("../../core/agent/question_answer.zig");
-    const question_prompt = @import("../../core/agent/question_prompt.zig");
+    const question_prompt = @import("../agent/question_prompt.zig");
     const alloc = std.testing.allocator;
     const batch_len = question_answer.max_questions;
     var arena_state = std.heap.ArenaAllocator.init(alloc);

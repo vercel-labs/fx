@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const diff = @import("../../core/output/diff.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;

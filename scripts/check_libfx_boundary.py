@@ -80,9 +80,9 @@ HOST_KEPT = (
 )
 # Screen code in engine folders; the TUI split moves it, so it gets no lib.zig name.
 TUI_BOUND = (
-    "src/core/agent/assistant_presentation.zig",
-    "src/core/agent/question_prompt.zig",
-    "src/core/agent/wait_card.zig",
+    "src/host/agent/assistant_presentation.zig",
+    "src/host/agent/question_prompt.zig",
+    "src/host/agent/wait_card.zig",
     "src/core/agent/presentation/",
 )
 # Areas whose host imports all go through lib.zig.
