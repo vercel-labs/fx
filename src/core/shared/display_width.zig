@@ -455,10 +455,7 @@ pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const 
     // spaces between that word and the cut. The prefix takes every escape and
     // every tab (a tab has no width) before the next visible byte, so only a
     // space can come right after it.
-    if (text[prefix.len] == ' ') {
-        const kept = std.mem.trimEnd(u8, prefix, " \t");
-        return if (kept.len > 0) kept else prefix;
-    }
+    if (text[prefix.len] == ' ') return withoutBreakSpacesAtEnd(prefix);
 
     var last_space: ?usize = null;
     var index: usize = 0;
@@ -473,9 +470,18 @@ pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const 
         index += unit.byte_len;
     }
     if (last_space) |space_index| {
-        if (space_index > 0) return text[0..space_index];
+        // The spaces before that space stay off the line too.
+        if (space_index > 0) return withoutBreakSpacesAtEnd(text[0..space_index]);
     }
     return prefix;
+}
+
+/// `line` without the spaces and tabs at its end, while something visible is
+/// left. A line of only spaces, even after an escape, keeps them, so it still
+/// takes its columns. A space before an escape at the end stays.
+fn withoutBreakSpacesAtEnd(line: []const u8) []const u8 {
+    const kept = std.mem.trimEnd(u8, line, " \t");
+    return if (visibleWidthIgnoringAnsi(kept) > 0) kept else line;
 }
 
 pub noinline fn trimBreakWhitespace(text: []const u8) []const u8 {
@@ -924,8 +930,11 @@ test "wrapCutIgnoringAnsi keeps the whole word when a space or tab comes right a
     // The spaces before the cut stay off the line.
     try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa  bbbb", 5));
     try std.testing.expectEqualStrings("aaaa", wrapCutIgnoringAnsi("aaaa \t bbbb", 5));
+    // So do the spaces before an earlier space that the cut goes back to.
+    try std.testing.expectEqualStrings("aa", wrapCutIgnoringAnsi("aa  bbbbbb", 7));
     // A line of only spaces keeps them, so it still takes the columns.
     try std.testing.expectEqualStrings("  ", wrapCutIgnoringAnsi("   abc", 2));
+    try std.testing.expectEqualStrings("\x1b[41m  ", wrapCutIgnoringAnsi("\x1b[41m   abc", 2));
     // An escape right before the space stays on the line.
     try std.testing.expectEqualStrings(
         "\x1b[31maaaa bbbb\x1b[0m",

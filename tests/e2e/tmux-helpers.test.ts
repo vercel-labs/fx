@@ -1098,7 +1098,11 @@ function wrapCut(text: string, maxWidth: number): string {
     return kept.length > 0 ? kept : prefix;
   }
   const lastSpace = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\t"));
-  if (lastSpace > 0) return text.slice(0, lastSpace);
+  if (lastSpace > 0) {
+    const cut = text.slice(0, lastSpace);
+    const kept = cut.replace(/[ \t]+$/, "");
+    return kept.length > 0 ? kept : cut;
+  }
   return prefix;
 }
 
