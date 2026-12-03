@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildShardPlan, restrictToFiles, selectShard } from "./ci-shards";
@@ -375,5 +375,263 @@ describe("macOS platform E2E list", () => {
     const valid = runCli(["--shard-count", "8", "--shard-index", "0"]);
     expect(valid.exitCode).toBe(0);
     expect(valid.stdout.toString("utf8").trim().length).toBeGreaterThan(0);
+  });
+});
+
+describe("CI E2E file runner (ci-run-files.sh)", () => {
+  const runnerSource = join(import.meta.dir, "ci-run-files.sh");
+
+  function withFixtureDir(fn: (dir: string, runScript: (files: string[]) => ReturnType<typeof Bun.spawnSync>) => void) {
+    const dir = mkdtempSync(join(tmpdir(), "fx-ci-run-files-"));
+    const tmuxTemp = join(dir, "tmp");
+    const scriptPath = join(dir, "ci-run-files.sh");
+    copyFileSync(runnerSource, scriptPath);
+    chmodSync(scriptPath, 0o755);
+    const runScript = (files: string[]) =>
+      Bun.spawnSync(["bash", scriptPath, ...files], {
+        cwd: dir,
+        env: { ...process.env, RUNNER_TEMP: tmuxTemp, FX_SOUND: "0" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+    try {
+      fn(dir, runScript);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("retries only the failed test and warns when it passes on retry", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      const markerPath = join(dir, "failed-once");
+      writeFileSync(
+        join(dir, "flaky.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const marker = ${JSON.stringify(markerPath)};
+test("passing sibling", () => {
+  appendFileSync(log, "passing sibling\\n");
+  expect(1).toBe(1);
+});
+test("flaky target", () => {
+  appendFileSync(log, "flaky target\\n");
+  if (!existsSync(marker)) {
+    writeFileSync(marker, "1");
+    expect(1).toBe(2);
+  }
+  expect(1).toBe(1);
+});
+test("flaky target suffix", () => {
+  appendFileSync(log, "flaky target suffix\\n");
+  expect(1).toBe(1);
+});
+`,
+      );
+
+      const res = runScript(["flaky.test.ts"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain(
+        "::warning title=E2E passed only on retry::flaky.test.ts failed and then passed on retry.",
+      );
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs).toEqual([
+        "passing sibling",
+        "flaky target",
+        "flaky target suffix",
+        "flaky target",
+      ]);
+    });
+  });
+
+  test("fails the job when a retried test fails a second time", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      writeFileSync(
+        join(dir, "always-fail.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+test("passing sibling", () => {
+  appendFileSync(log, "passing sibling\\n");
+  expect(1).toBe(1);
+});
+test("always fails", () => {
+  appendFileSync(log, "always fails\\n");
+  expect(1).toBe(2);
+});
+`,
+      );
+
+      const res = runScript(["always-fail.test.ts"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).not.toBe(0);
+      expect(out).not.toContain("::warning title=E2E passed only on retry::");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs).toEqual(["passing sibling", "always fails", "always fails"]);
+    });
+  });
+
+  test("retries exact tests with regex metacharacters, backslashes, and nested describe prefixes", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      const markerA = join(dir, "marker-a");
+      const markerB = join(dir, "marker-b");
+      writeFileSync(
+        join(dir, "special.test.ts"),
+        `import { describe, test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const markerA = ${JSON.stringify(markerA)};
+const markerB = ${JSON.stringify(markerB)};
+test("unrelated sibling", () => {
+  appendFileSync(log, "unrelated\\n");
+  expect(1).toBe(1);
+});
+test("special ()[]*.+?|$^\\\\{1,2} a > b", () => {
+  appendFileSync(log, "special\\n");
+  if (!existsSync(markerA)) {
+    writeFileSync(markerA, "1");
+    expect(1).toBe(2);
+  }
+});
+describe("outer (grp)", () => {
+  describe("inner [1]", () => {
+    test("nested > flaky", () => {
+      appendFileSync(log, "nested\\n");
+      if (!existsSync(markerB)) {
+        writeFileSync(markerB, "1");
+        expect(1).toBe(2);
+      }
+    });
+    test("nested > flaky extra", () => {
+      appendFileSync(log, "nested-extra\\n");
+      expect(1).toBe(1);
+    });
+  });
+});
+`,
+      );
+
+      const res = runScript(["special.test.ts"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain("::warning title=E2E passed only on retry::special.test.ts");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs).toEqual([
+        "unrelated",
+        "special",
+        "nested",
+        "nested-extra",
+        "special",
+        "nested",
+      ]);
+    });
+  });
+
+  test("falls back to whole-file retry when the test process crashes before reporting failures", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      const markerPath = join(dir, "crashed-once");
+      writeFileSync(
+        join(dir, "crash.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const marker = ${JSON.stringify(markerPath)};
+test("first test", () => {
+  appendFileSync(log, "first\\n");
+  if (!existsSync(marker)) {
+    writeFileSync(marker, "1");
+    process.exit(1);
+  }
+  expect(1).toBe(1);
+});
+test("second test", () => {
+  appendFileSync(log, "second\\n");
+  expect(1).toBe(1);
+});
+`,
+      );
+
+      const res = runScript(["crash.test.ts"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain("Retrying failed E2E file after resetting tmux: crash.test.ts");
+      expect(out).toContain("::warning title=E2E passed only on retry::crash.test.ts");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs).toEqual(["first", "first", "second"]);
+    });
+  });
+
+  test("falls back to whole-file retry when a lifecycle hook fails", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      const markerPath = join(dir, "hook-failed-once");
+      writeFileSync(
+        join(dir, "hook.test.ts"),
+        `import { beforeAll, describe, test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const marker = ${JSON.stringify(markerPath)};
+describe("suite with hook", () => {
+  beforeAll(() => {
+    if (!existsSync(marker)) {
+      writeFileSync(marker, "1");
+      throw new Error("boom in beforeAll");
+    }
+  });
+  test("inside suite", () => {
+    appendFileSync(log, "inside\\n");
+    expect(1).toBe(1);
+  });
+});
+`,
+      );
+
+      const res = runScript(["hook.test.ts"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain("Retrying failed E2E file after resetting tmux: hook.test.ts");
+      expect(out).toContain("::warning title=E2E passed only on retry::hook.test.ts");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs).toEqual(["inside"]);
+    });
+  });
+
+  test("falls back to whole-file retry when more than 20 tests fail", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      const markerPath = join(dir, "many-failed-once");
+      writeFileSync(
+        join(dir, "many.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const marker = ${JSON.stringify(markerPath)};
+const firstRun = !existsSync(marker);
+if (firstRun) writeFileSync(marker, "1");
+test("passing sentinel", () => {
+  appendFileSync(log, "sentinel\\n");
+  expect(1).toBe(1);
+});
+for (let i = 1; i <= 21; i += 1) {
+  test(\`flaky #\${i}\`, () => {
+    expect(firstRun ? 1 : 2).toBe(2);
+  });
+}
+`,
+      );
+
+      const res = runScript(["many.test.ts"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain("Retrying failed E2E file after resetting tmux: many.test.ts");
+      expect(out).toContain("::warning title=E2E passed only on retry::many.test.ts");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs).toEqual(["sentinel", "sentinel"]);
+    });
   });
 });

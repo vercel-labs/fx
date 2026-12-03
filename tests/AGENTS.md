@@ -72,7 +72,7 @@ Every root `tests/e2e/*.test.ts` file needs these entries in the same change, an
 3. An entry in `tests/e2e/macos-platform-tests.json` when the file branches on `process.platform` or `platform()` being `darwin` or `linux`.
 4. A positive integer weight in `tests/e2e/macos-shard-weights.json`, in measured macOS seconds, when the file is listed in `tests/e2e/macos-platform-tests.json`.
 
-CI runs each file in its own Bun process and tmux server through `tests/e2e/ci-run-files.sh` and retries a failure once. A file that passes only on retry is reported as a warning: treat it as a race to fix, not a pass.
+CI runs each file in its own Bun process and tmux server through `tests/e2e/ci-run-files.sh` and retries a failure once after resetting tmux: it reruns only the failed tests by exact name (up to 20), and falls back to a whole-file retry on crashes, hook failures, unhandled errors, or unparseable output. A file that passes only on retry is reported as a warning: treat it as a race to fix, not a pass.
 
 Check the wiring locally:
 

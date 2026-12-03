@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Run E2E files one at a time, each in its own Bun process with its own tmux
 # server, so terminal fixtures and process state cannot leak between files.
-# A failing file gets one retry after its tmux server is reset. A file that
-# passes only on retry is reported as a warning so flaky files stay visible.
+# When a file fails, reset its tmux server and retry only the named tests that
+# failed (up to MAX_TARGETED_RETRIES), falling back to a whole-file retry on a
+# crash, hook failure, unhandled error, or unparseable output. A file that
+# passes only on retry prints a warning so flaky tests stay visible.
 set -uo pipefail
 
 if [ "$#" -eq 0 ]; then
@@ -12,22 +14,125 @@ fi
 
 cd "$(dirname "$0")" || exit 1
 
+readonly MAX_TARGETED_RETRIES=20
+
+# Read a failed Bun test log and emit two lines:
+#   line 1: failed test count
+#   line 2: anchored regex matching only those exact tests for `bun test -t`
+# Emit nothing when the run should fall back to a whole-file retry.
+build_retry_filter() {
+  local log_file="$1"
+  local parser
+  IFS= read -r -d '' parser <<'EOF' || true
+    const fs = require("node:fs");
+    const maxRetries = Number(process.argv[2]);
+    const text = fs.readFileSync(process.argv[1], "utf8");
+    const ansi = /\x1b\[[0-9;]*[A-Za-z]/g;
+    const failLine = /^\(fail\)\s+(.+?)\s+\[\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\]$/;
+    const ranLine = /^Ran\s+\d+\s+tests?\s+across\s+1\s+file\./;
+    const failSummaryLine = /^\s*(\d+)\s+fail$/;
+    const errorSummaryLine = /^\s*([1-9]\d*)\s+errors?$/;
+
+    const names = [];
+    let sawRanSummary = false;
+    let sawErrorSummary = false;
+    let summaryFailCount = null;
+
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.replace(ansi, "");
+      const trimmed = line.trim();
+      const fm = trimmed.match(failLine);
+      if (fm) {
+        names.push(fm[1]);
+        continue;
+      }
+      if (ranLine.test(trimmed)) {
+        sawRanSummary = true;
+        continue;
+      }
+      const sm = line.match(failSummaryLine);
+      if (sm) {
+        summaryFailCount = Number(sm[1]);
+        continue;
+      }
+      if (errorSummaryLine.test(line)) {
+        sawErrorSummary = true;
+      }
+    }
+
+    if (
+      !sawRanSummary ||
+      sawErrorSummary ||
+      summaryFailCount === null ||
+      names.length === 0 ||
+      names.length > maxRetries ||
+      names.length !== summaryFailCount
+    ) {
+      process.exit(0);
+    }
+
+    for (const name of names) {
+      if (name === "(unnamed)" || name.endsWith(" > (unnamed)")) {
+        process.exit(0);
+      }
+    }
+
+    const escapeSegment = (seg) =>
+      seg.replace(/[\\^$.*+?()[\]{}|]/g, (ch) => "\\" + ch);
+    const unique = [...new Set(names)];
+    // Bun prints nested describes with " > " in (fail) lines, while `-t`
+    // matches describe prefixes joined by a single space. Allowing either
+    // preserves literal " > " inside a test or describe name as well.
+    const alts = unique.map((name) =>
+      name.split(" > ").map(escapeSegment).join("(?: > | )"),
+    );
+    process.stdout.write(unique.length + "\n^(?:" + alts.join("|") + ")$\n");
+EOF
+  bun -e "$parser" "$log_file" "$MAX_TARGETED_RETRIES"
+}
+
 tmux_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fx-e2e-tmux"
 status=0
 index=0
 
 for test_file in "$@"; do
   tmux_dir="$tmux_root-$index"
+  log_file="$tmux_dir/attempt1.log"
   mkdir -p "$tmux_dir"
-  if ! TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file"; then
-    printf 'Retrying failed E2E file after resetting tmux: %s\n' "$test_file"
+  rm -f "$log_file"
+
+  TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file" 2>&1 | tee "$log_file"
+  run_status=$?
+
+  if [ "$run_status" -ne 0 ]; then
+    retry_spec=$(build_retry_filter "$log_file" 2>/dev/null || true)
+    failed_count=""
+    retry_filter=""
+    if [ -n "$retry_spec" ]; then
+      failed_count="${retry_spec%%$'\n'*}"
+      retry_filter="${retry_spec#*$'\n'}"
+    fi
+
     TMUX_TMPDIR="$tmux_dir" tmux kill-server 2>/dev/null || true
-    if TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file"; then
-      printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$test_file"
+
+    if [ -n "$retry_filter" ] && [ "$retry_filter" != "$retry_spec" ]; then
+      printf 'Retrying %s failed E2E test(s) after resetting tmux: %s\n' "$failed_count" "$test_file"
+      if TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 -t "$retry_filter" "./$test_file"; then
+        printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$test_file"
+      else
+        status=1
+      fi
     else
-      status=1
+      printf 'Retrying failed E2E file after resetting tmux: %s\n' "$test_file"
+      if TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file"; then
+        printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$test_file"
+      else
+        status=1
+      fi
     fi
   fi
+
+  rm -f "$log_file"
   TMUX_TMPDIR="$tmux_dir" tmux kill-server 2>/dev/null || true
   index=$((index + 1))
 done
