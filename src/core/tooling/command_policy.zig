@@ -271,12 +271,47 @@ fn privileged_command_tail(command: []const u8, first: command_classification.To
 
 /// `su -c` hands its script to another shell, which removes the line
 /// continuations that the quotes kept, as `su -c 'r\<newline>m -rf x'` runs
-/// `rm`. Never inlined, so the join buffer stays out of the frames of
+/// `rm`. In double quotes the outer shell first takes out its own escapes, so
+/// `su -c "r\\<newline>m -rf x"` hands su `r\<newline>m -rf x`. Never
+/// inlined, so the buffers stay out of the frames of
 /// `warning_at_command_position`, which calls itself once for each `sudo`.
-noinline fn warning_in_su_script(script: []const u8) ?DestructiveEffect {
-    var buffer: [max_joined_command_bytes]u8 = undefined;
-    return warning_at_command_position(joinLineContinuations(script, &buffer));
+noinline fn warning_in_su_script(script: SuScript) ?DestructiveEffect {
+    var unquoted: [max_joined_command_bytes]u8 = undefined;
+    var joined: [max_joined_command_bytes]u8 = undefined;
+    const text = if (script.double_quoted) doubleQuotedText(script.text, &unquoted) else script.text;
+    return warning_at_command_position(joinLineContinuations(text, &joined));
 }
+
+/// The words of a double-quoted argument as the shell passes them on: a
+/// `\` before `$`, a backquote, `"`, or `\` quotes that byte and goes, a
+/// `\` before a newline joins the lines and goes with the newline, and any
+/// other `\` stays. The argument as written when it does not fit `buffer`.
+fn doubleQuotedText(text: []const u8, buffer: []u8) []const u8 {
+    if (std.mem.findScalar(u8, text, '\\') == null or text.len > buffer.len) return text;
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\' and i + 1 < text.len) {
+            const next = text[i + 1];
+            if (next == '\n') {
+                i += 1;
+                continue;
+            }
+            if (std.mem.findScalar(u8, "$`\"\\", next) != null) {
+                buffer[len] = next;
+                len += 1;
+                i += 1;
+                continue;
+            }
+        }
+        buffer[len] = text[i];
+        len += 1;
+    }
+    return buffer[0..len];
+}
+
+/// The script of `su -c`, and whether double quotes hold it.
+const SuScript = struct { text: []const u8, double_quoted: bool = false };
 
 fn sudo_like_command_tail(command: []const u8, start: usize) ?[]const u8 {
     var cursor = start;
@@ -320,7 +355,7 @@ fn privilege_option_takes_value(option: []const u8) bool {
         std.mem.eql(u8, option, "--other-user");
 }
 
-fn su_command_tail(command: []const u8, start: usize) ?[]const u8 {
+fn su_command_tail(command: []const u8, start: usize) ?SuScript {
     var cursor = start;
     while (command_classification.next_token(command, cursor)) |token| {
         if (std.mem.eql(u8, token.text, "-c")) {
@@ -331,7 +366,7 @@ fn su_command_tail(command: []const u8, start: usize) ?[]const u8 {
     return null;
 }
 
-fn parse_su_command_argument(command: []const u8, start: usize) ?[]const u8 {
+fn parse_su_command_argument(command: []const u8, start: usize) ?SuScript {
     const cursor = command_classification.skip_whitespace(command, start);
     if (cursor >= command.len) return null;
 
@@ -350,13 +385,13 @@ fn parse_su_command_argument(command: []const u8, start: usize) ?[]const u8 {
                 escaped = true;
                 continue;
             }
-            if (ch == quote) return command[payload_start..i];
+            if (ch == quote) return .{ .text = command[payload_start..i], .double_quoted = quote == '"' };
         }
         return null;
     }
 
     const token = command_classification.next_token(command, cursor) orelse return null;
-    return token.text;
+    return .{ .text = token.text };
 }
 
 fn git_destructive_effect(command_name: []const u8, rest: []const u8) ?DestructiveEffect {
@@ -1308,6 +1343,7 @@ test "command notes read a command with a substitution, a $'...' quote, or a her
         "CI=\"$(echo '\"')\" echo \"'\" # foo \\\nrm -rf /tmp/x",
         "CI=\"${x:-\"'\"}\" echo \"'\" # foo \\\nrm -rf /tmp/x",
         "CI=$\\\n'a\\'' echo \"'\" # foo \\\nrm -rf /tmp/x",
+        "CI=\"`echo '\"'`\" echo \"'\" # foo \\\nrm -rf /tmp/x",
     }) |command| {
         try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
         try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
@@ -1324,6 +1360,18 @@ test "command risk note joins the line continuations of an su -c script" {
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c 'git \\\nreset --hard'").?);
     try std.testing.expect(command_risk_note_for("su -c 'rm \\\n--help'") == null);
     try std.testing.expect(command_risk_note_for("su -c 'rm \\\n'") == null);
+}
+
+test "command risk note reads a double-quoted su -c script as the outer shell passes it on" {
+    // The outer shell takes out the `\` of `\\`, so su's shell reads `r\<newline>m`
+    // and joins it, as sh, bash, and zsh do.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c \"r\\\\\nm -rf /tmp/x\"").?);
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c \"git \\\\\nreset --hard\"").?);
+    try std.testing.expect(command_risk_note_for("su -c \"rm \\\\\n--help\"") == null);
+    // The outer shell's own line continuation goes before su sees the script.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c \"r\\\nm -rf /tmp/x\"").?);
+    // In single quotes the script goes on as written.
+    try std.testing.expect(command_risk_note_for("su -c 'r\\\\\nm -rf /tmp/x'") == null);
 }
 
 test "command risk note sees a removal after a line continuation at the start of a command" {
