@@ -5,6 +5,7 @@ const std = @import("std");
 const shared_theme = @import("../shared/theme.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("../shared/io.zig");
 const source = @import("source.zig");
 const catalog = @import("catalog.zig");
 
@@ -119,6 +120,17 @@ pub fn activeValue() []const u8 {
     };
 }
 
+/// The theme value whose colors show, for a notice that says what fx keeps:
+/// `activeValue()`, or null when the active name does not load and fx shows
+/// its own colors in its place.
+pub fn shownValue(gpa: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+    const name = shared_theme.sourceName() orelse return activeValue();
+    return switch (try check(gpa, name)) {
+        .loads => name,
+        .missing, .broken => null,
+    };
+}
+
 /// Where a configured theme name came from.
 pub const Origin = enum { settings, env };
 
@@ -159,7 +171,8 @@ pub fn writeFallbackNotice(writer: *std.Io.Writer, origin: Origin, name: []const
     return true;
 }
 
-fn writeOutcome(writer: *std.Io.Writer, kept: ?[]const u8) std.Io.Writer.Error!void {
+/// Writes "fx keeps <kept>", or "fx uses its own colors" when `kept` is null.
+pub fn writeOutcome(writer: *std.Io.Writer, kept: ?[]const u8) std.Io.Writer.Error!void {
     if (kept) |theme| return writer.print("fx keeps {f}", .{text_utils.terminalSafe(theme)});
     try writer.writeAll("fx uses its own colors");
 }
@@ -246,4 +259,33 @@ test "the choices name the reserved words and every theme that loads" {
 test {
     _ = source;
     _ = catalog;
+}
+
+test "the theme that shows is the active one, or none when the active name does not load" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/half.json", .data = "{ \"type\": \"dark\", \"colors\": " });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+
+    shared_theme.setSource(null, .none);
+    try std.testing.expectEqualStrings("fx", (try shownValue(alloc)).?);
+    shared_theme.setSource(null, .off);
+    try std.testing.expectEqualStrings("off", (try shownValue(alloc)).?);
+    shared_theme.setSource("geist", .none);
+    try std.testing.expectEqualStrings("geist", (try shownValue(alloc)).?);
+    // A name no source has, and a file that does not load, show fx's colors.
+    shared_theme.setSource("nope", .none);
+    try std.testing.expect(try shownValue(alloc) == null);
+    shared_theme.setSource("half", .none);
+    try std.testing.expect(try shownValue(alloc) == null);
 }

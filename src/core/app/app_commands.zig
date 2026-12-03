@@ -2408,7 +2408,11 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         var body: std.Io.Writer.Allocating = .init(app.alloc);
         defer body.deinit();
         const active = themes.activeValue();
-        try body.writer.print("{f}{s} · choose ", .{ text_utils.terminalSafe(active), if (std.mem.eql(u8, active, "fx")) " (follows the terminal)" else "" });
+        if (try themes.shownValue(app.alloc) == null) {
+            try body.writer.print("{f} does not load, so fx uses its own colors · choose ", .{text_utils.terminalSafe(active)});
+        } else {
+            try body.writer.print("{f}{s} · choose ", .{ text_utils.terminalSafe(active), if (std.mem.eql(u8, active, "fx")) " (follows the terminal)" else "" });
+        }
         try themes.writeChoices(&body.writer, try themeCatalog(app, &held));
         if (terminal_env.noColor()) try body.writer.writeAll(" · NO_COLOR is set, so fx shows no colors");
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body.written() }, true);
@@ -2429,7 +2433,9 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
             defer body.deinit();
             if (broken) |*found| {
                 try themes.writeBroken(&body.writer, found);
-                try body.writer.print(", so fx keeps {f} · fix the file, or pick another with /theme", .{text_utils.terminalSafe(themes.activeValue())});
+                try body.writer.writeAll(", so ");
+                try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc));
+                try body.writer.writeAll(" · fix the file, or pick another with /theme");
             } else {
                 try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(parsed.named)});
                 try themes.writeChoices(&body.writer, list);
@@ -4078,7 +4084,34 @@ test "/theme quotes the typed name, FX_THEME, and the saved theme as text" {
     try std.testing.expect(text_utils.isTerminalSafeText(app.notices.items));
     try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named \\x1b[31mtyped") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "FX_THEME=\\x1b[31mINJECTED_ENV") != null);
-    try std.testing.expect(std.mem.find(u8, app.notices.items, "\\x1b[2Jsaved · choose") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "\\x1b[2Jsaved does not load, so fx uses its own colors · choose") != null);
+}
+
+test "/theme says fx shows its own colors while the active name does not load" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/half.json", .data = "{ \"type\": \"dark\", \"colors\": " });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+
+    // As after a startup whose settings name a theme this fx does not have.
+    shared_theme.setSource("nope", .none);
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "half");
+    try handleThemeCommand(&app, "");
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "~/.fx/themes/half.json is not valid JSON, so fx uses its own colors · fix the file") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "nope does not load, so fx uses its own colors · choose") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "fx keeps nope") == null);
 }
 
 test "/theme accepts a theme from an enabled mod" {

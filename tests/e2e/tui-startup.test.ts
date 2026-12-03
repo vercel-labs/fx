@@ -1517,6 +1517,32 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
     );
   }
 
+  test(
+    "after a settings.json theme this fx does not have, /theme says fx shows its own colors",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-shown-")));
+      const flat = (text: string) => text.replace(/\s+/g, "");
+      try {
+        mkdirSync(join(root, "home", ".fx", "themes"), { recursive: true });
+        writeFileSync(join(root, "home", ".fx", "themes", "half.json"), '{ "type": "dark", "colors": ');
+        const { stderrPath } = await startThemedSession(root, {}, { settingsTheme: "nope", colorFgBg: "15;0" });
+        await session!.waitForPane((pane) => flat(pane).includes(flat("settings.json names nope, which this fx doesn't have")), 8_000);
+        await session!.sendText("/theme half");
+        const refused = "~/.fx/themes/half.json is not valid JSON, so fx uses its own colors · fix the file, or pick another with /theme";
+        const pane = await session!.waitForPane((current) => flat(current).includes(flat(refused)), 8_000);
+        expect(flat(pane)).not.toContain(flat("fx keeps nope"));
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   for (const scenario of [
     { name: "theme off in settings.json starts in the terminal's own colors", options: { settingsTheme: "off" } },
     { name: "FX_THEME=off wins over a settings.json theme", options: { fxTheme: "off", settingsTheme: "geist" } },

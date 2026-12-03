@@ -83,7 +83,7 @@ pub fn Runtime(comptime App: type) type {
                     .broken => |broken| .{ .broken = broken },
                 };
                 if (resolved) |*result| {
-                    const body = try themes.fallbackNotice(app.alloc, .settings, value.named, result, themes.activeValue());
+                    const body = try themes.fallbackNotice(app.alloc, .settings, value.named, result, try themes.shownValue(app.alloc));
                     defer if (body) |text| app.alloc.free(text);
                     if (body) |text| try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = text }, true);
                     return;
