@@ -26249,6 +26249,68 @@ test("ACP sends no provider routing for a folder whose .fx.json sets provider_or
   }
 }, 45000);
 
+/// Every file under `dir` and its bytes, by path relative to `dir`.
+function folderFiles(dir: string): Map<string, string> {
+  const files = new Map<string, string>();
+  for (const name of readdirSync(dir, { recursive: true }) as string[]) {
+    const path = join(dir, name);
+    if (statSync(path).isFile()) files.set(name, readFileSync(path, "utf8"));
+  }
+  return files;
+}
+
+// The TUI, `fx ask` and `fx acp` started in a folder refuse to start when the
+// profile's entry for that folder does not parse. A session that a client
+// opens in that folder from another launch folder is refused too, and its
+// saved record does not change.
+for (const bad of [-1, "4"] as const) {
+  test(`ACP refuses a session in a folder whose profile entry sets max_agent_steps to ${JSON.stringify(bad)}`, async () => {
+    const root = createIsolatedRoot("fx-acp-folder-bad-entry-");
+    const settingsPath = join(root.home, ".fx", "settings.json");
+    const gateway = startFakeGateway([finalText("Done.")]);
+    let client: AcpClient | undefined;
+    try {
+      writeFileSync(settingsPath, JSON.stringify({ max_agent_steps: 4 }));
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await client.request("initialize", { protocolVersion: 1 }, 1);
+      const created = await client.request("session/new", { cwd: root.external, mcpServers: [] }, 2) as any;
+      expect(created.error).toBeUndefined();
+      const sessionId: string = created.result.sessionId;
+      sendPrompt(client, 10, "Hello.");
+      const { responses } = await readUntilResponses(client, [10]);
+      expect(responses.get(10)!.result.stopReason).toBe("end_turn");
+      await client.close();
+      client = undefined;
+      const savedDir = sessionDir(root.home, sessionId);
+      const saved = folderFiles(savedDir);
+      expect(saved.size).toBeGreaterThan(0);
+
+      writeFileSync(settingsPath, JSON.stringify({ max_agent_steps: 4, workspaces: { [root.external]: { max_agent_steps: bad } } }));
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      const initialized = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
+      expect(initialized.error).toBeUndefined();
+      const refused = [
+        await client.request("session/new", { cwd: root.external, mcpServers: [] }, 2),
+        await client.request("session/load", { sessionId, cwd: root.external, mcpServers: [] }, 3),
+        await client.request("session/resume", { sessionId, cwd: root.external, mcpServers: [] }, 4),
+      ] as any[];
+      for (const answer of refused) {
+        expect(answer.result).toBeUndefined();
+        expect(answer.error).toEqual({ code: -32602, message: "Workspace settings for cwd could not be loaded" });
+      }
+      // The connection still opens a session in the launch folder.
+      const launch = await client.request("session/new", { mcpServers: [] }, 5) as any;
+      expect(launch.error).toBeUndefined();
+      expect(folderFiles(savedDir)).toEqual(saved);
+      expect(gateway.requests).toHaveLength(1);
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45000);
+}
+
 test("ACP answers a failed first request with refusal and leaves the prompt out of the next request", async () => {
   const run = await stepLimitedSession(
     2,
