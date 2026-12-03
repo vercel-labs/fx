@@ -1742,7 +1742,7 @@ fn maskSecretsFrom(
     const text = line_ends.text;
     const value = lineStartSecretValue(line_ends, at) orelse return false;
     try out.appendSlice(arena, text[copied.*..value.start]);
-    try out.appendSlice(arena, "[redacted]");
+    try writeMask(arena, out, value.covered_quote);
     copied.* = value.end;
     try maskWordAfterQuote(arena, out, copied, line_ends, value.closing_quote);
     return true;
@@ -1762,29 +1762,83 @@ fn maskWordAfterQuote(
     closing: ?u8,
 ) !void {
     const text = line_ends.text;
-    var quote = closing orelse return;
-    if (copied.* >= text.len or text[copied.*] != quote) return;
-    var at = copied.* + 1;
+    var quote = Quote.at(text, copied.*, closing orelse return) orelse return;
+    var at = copied.* + quote.len();
     while (at < text.len) {
-        const in_quotes = text[at] == quote;
+        const in_quotes = quote.isAt(text, at);
         if (!in_quotes and !inSecretRun(text[at])) return;
-        const part_start = if (in_quotes) at + 1 else at;
-        const part_end = if (in_quotes) quotedPartEnd(text, part_start, quote) else secretRunEnd(text, at);
-        const extent = maskedExtent(line_ends, part_start, part_end, if (in_quotes) quote else null);
+        const part_start = if (in_quotes) at + quote.len() else at;
+        const part_end = if (in_quotes) quote.partEnd(text, part_start) else secretRunEnd(text, at);
+        const extent = maskedExtent(line_ends, part_start, part_end, if (in_quotes) quote.byte else null);
         if (extent.end > part_start) {
             try out.appendSlice(arena, text[copied.*..part_start]);
-            try out.appendSlice(arena, "[redacted]");
+            try writeMask(arena, out, if (in_quotes) coveredQuote(text, part_end, quote.byte, extent.end) else "");
             copied.* = extent.end;
         }
         if (extent.end > part_end) {
-            quote = extent.closing_quote orelse return;
-            if (copied.* >= text.len or text[copied.*] != quote) return;
-            at = copied.* + 1;
+            quote = Quote.at(text, copied.*, extent.closing_quote orelse return) orelse return;
+            at = copied.* + quote.len();
         } else if (in_quotes) {
-            if (part_end >= text.len or text[part_end] != quote) return;
-            at = part_end + 1;
+            if (!quote.isAt(text, part_end)) return;
+            at = part_end + quote.len();
         } else at = part_end;
     }
+}
+
+/// A shell quote in a tool payload: the byte itself, or a `"` written as
+/// the JSON escape `\"`. Once a shell word is quoted with the escape, every
+/// part of it is: a bare `"` then ends the JSON string, not the part.
+const Quote = struct {
+    byte: u8,
+    escaped: bool,
+
+    /// The quote `byte` at `at` in `text`, bare or escaped, or null.
+    fn at(text: []const u8, index: usize, byte: u8) ?Quote {
+        if (index < text.len and text[index] == byte) return .{ .byte = byte, .escaped = false };
+        if (byte == '"' and isEscapedQuote(text, index)) return .{ .byte = byte, .escaped = true };
+        return null;
+    }
+
+    fn len(self: Quote) usize {
+        return if (self.escaped) 2 else 1;
+    }
+
+    fn isAt(self: Quote, text: []const u8, index: usize) bool {
+        if (self.escaped) return isEscapedQuote(text, index);
+        return index < text.len and text[index] == self.byte;
+    }
+
+    /// Where the part that starts at `index`, after this opening quote,
+    /// ends: before its closing quote, at a real line break, or at the end.
+    fn partEnd(self: Quote, text: []const u8, index: usize) usize {
+        const end = quotedPartEnd(text, index, self.byte);
+        return if (self.escaped) beforeQuoteEscape(text, index, end) else end;
+    }
+};
+
+/// Whether the JSON escape `\"` starts at `at` in `text`.
+fn isEscapedQuote(text: []const u8, at: usize) bool {
+    return at + 1 < text.len and text[at] == '\\' and text[at + 1] == '"';
+}
+
+/// Writes `[redacted]` to `out`, and after it the `covered` quote: the one
+/// that closed the masked value, when the mask runs past it, as a byte or as
+/// its JSON escape (`quoteLen`). Without it,
+/// `maskSecretsCutShort`, which reads the masked text again, would find
+/// that value's quote open and mask the rest of the text to its end.
+fn writeMask(arena: std.mem.Allocator, out: *std.ArrayList(u8), covered: []const u8) !void {
+    try out.appendSlice(arena, "[redacted]");
+    try out.appendSlice(arena, covered);
+}
+
+/// The quote that closes a value in `quote` at `value_end` in `text`, when
+/// the mask that ends at `mask_end` covers it; empty when it does not, or
+/// when no quote closes the value there.
+fn coveredQuote(text: []const u8, value_end: usize, quote: ?u8, mask_end: usize) []const u8 {
+    const q = quote orelse return "";
+    if (mask_end <= value_end) return "";
+    const found = Quote.at(text, value_end, q) orelse return "";
+    return text[value_end..][0..found.len()];
 }
 
 /// Where the quoted part that starts at `at` in `text`, after its opening
@@ -1907,9 +1961,13 @@ fn secretValueAt(text: []const u8, at: usize, line_end: usize) ?SecretValue {
     }
     const found = span orelse return null;
     const start = view_start + found.prefix_end;
+    var end = start + found.value_len;
+    // The value of a `"KEY=value"` assignment ends at a `"`, which in a tool
+    // payload is the JSON escape `\"`; its backslash is part of the escape.
+    if (found.quote == '"' and text[start - 1] != '"') end = beforeQuoteEscape(text, start, end);
     return .{
         .start = start,
-        .end = start + found.value_len,
+        .end = end,
         .quote = found.quote,
         .assignment = std.mem.eql(u8, found.kind, "assignment"),
     };
@@ -2003,11 +2061,14 @@ fn lineSecretSpan(text: []const u8, at: usize, end: usize, starts: usize) ?Secre
 }
 
 /// The part of a secret that `maskSecretTailsAfterBreaks` masks,
-/// `text[start..end]`, and the quote that closes it at `end`, if any.
+/// `text[start..end]`, the quote that closes it at `end`, if any, and the
+/// quote that closed the value it starts with, when the masked part runs
+/// past that quote (`writeMask`).
 const MaskedValue = struct {
     start: usize,
     end: usize,
     closing_quote: ?u8,
+    covered_quote: []const u8,
 };
 
 /// The value of the secret that starts the tool payload line at `at` in
@@ -2016,7 +2077,12 @@ const MaskedValue = struct {
 fn lineStartSecretValue(line_ends: *RealLineEnds, at: usize) ?MaskedValue {
     const value = secretValueAt(line_ends.text, at, line_ends.of(at)) orelse return null;
     const extent = maskedExtent(line_ends, value.start, value.end, value.quote);
-    return .{ .start = value.start, .end = extent.end, .closing_quote = extent.closing_quote };
+    return .{
+        .start = value.start,
+        .end = extent.end,
+        .closing_quote = extent.closing_quote,
+        .covered_quote = coveredQuote(line_ends.text, value.end, value.quote, extent.end),
+    };
 }
 
 /// Where the tool payload line that holds `at` in `text` ends: at the next
@@ -2213,7 +2279,21 @@ test "an assignment after a double quote is masked to its closing quote across a
         .{ "{\"output_delta\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=a\\n' LEAK_RES_ODQ\\\"\\n\"}", "LEAK_RES_ODQ" },
         .{ "{\"command\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=a\\r\\n' LEAK_CRLF_ODQ\\\"\"}", "LEAK_CRLF_ODQ" },
         .{ "{\"command\":\"echo ok\\n\\\"TOKEN=a\\nLEAK_CONTROL_DQ\\\"\"}", "LEAK_CONTROL_DQ" },
-    }) |case| try expectMaskedForTest(try maskPayloadForTest(arena, case[0]), &.{case[1]}, "echo ok");
+    }) |case| {
+        const masked = try maskPayloadForTest(arena, case[0]);
+        try expectMaskedForTest(masked, &.{case[1]}, "echo ok");
+        if (std.mem.find(u8, case[1], "CONTROL") == null) try std.testing.expect(try std.json.validate(arena, masked));
+    }
+    // The mask leaves the `\` of the closing `\"` and writes back the quote
+    // it covers, so the text after it stays as it was and still reads as JSON.
+    const masked = try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=a\\n' LEAK_A\\\"\\necho BENIGN_NEXT_LINE\",\"cwd\":\"/tmp/BENIGN_CWD\"}");
+    try expectMaskedForTest(masked, &.{"LEAK_A"}, "\\\"\\necho BENIGN_NEXT_LINE\",\"cwd\":\"/tmp/BENIGN_CWD\"}");
+    try std.testing.expect(try std.json.validate(arena, masked));
+    // A `\\` before the JSON string's closing `"` is the value's own.
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'\"}",
+        try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nAPI_KEY='x\\\"TOKEN=a\\n' b\\\\\"}"),
+    );
 }
 
 test "a secret that starts deep in a masked value is masked with it" {
@@ -2858,6 +2938,19 @@ fn assignmentValueSpan(
     while (end < text.len and text[end] != '\n' and text[end] != '\r' and !std.ascii.isWhitespace(text[end]) and text[end] != '"' and text[end] != '\'') : (end += 1) {}
     if (end == value_start) return null;
     return .{ .prefix_end = value_start, .value_len = end - value_start };
+}
+
+/// Where a value in `text[start..end]` that a `"` at `end` closes really
+/// ends. In a JSON string a shell `"` is the escape `\"`, and its backslash
+/// belongs to the escape, not to the value: masking it would leave a bare
+/// `"` that ends the JSON string. A backslash belongs to that escape when
+/// the run of backslashes before the `"` is odd; an even run is the
+/// value's own escaped backslashes.
+fn beforeQuoteEscape(text: []const u8, start: usize, end: usize) usize {
+    if (end >= text.len or text[end] != '"') return end;
+    var at = end;
+    while (at > start and text[at - 1] == '\\') at -= 1;
+    return if ((end - at) % 2 == 1) end - 1 else end;
 }
 
 fn sensitiveAssignmentKey(key: []const u8) bool {
