@@ -1,5 +1,5 @@
 const std = @import("std");
-const auto_classifier = @import("auto_classifier.zig");
+const auto_classifier = @import("../../host/permissions/auto_classifier.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");

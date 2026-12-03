@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
+const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permissions = @import("../../permissions/permissions.zig");
 const shell_snapshot = @import("../../terminal/shell_snapshot.zig");

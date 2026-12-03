@@ -373,8 +373,8 @@ test {
     _ = @import("core/permissions/approval_amendment.zig");
     _ = @import("core/permissions/approval_decision.zig");
     _ = @import("core/permissions/approval_prompt.zig");
-    _ = @import("core/permissions/auto_classifier.zig");
-    _ = @import("core/permissions/auto_classifier_context.zig");
+    _ = @import("host/permissions/auto_classifier.zig");
+    _ = @import("host/permissions/auto_classifier_context.zig");
     _ = @import("core/permissions/command_admission.zig");
     _ = @import("core/permissions/direct_command.zig");
     _ = @import("core/permissions/permission_gate.zig");

@@ -40,11 +40,11 @@ const runtime_telemetry = @import("../telemetry.zig");
 const recovery = @import("../../../../libfx/recovery/recovery.zig");
 const command_admission = @import("../../../permissions/command_admission.zig");
 const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
-const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
+const permission_auto_classifier = @import("../../../../host/permissions/auto_classifier.zig");
 const permission_prompter = @import("../../../permissions/permission_prompter.zig");
 const permission_request = @import("../../../permissions/permission_request.zig");
 const permissions = @import("../../../permissions/permissions.zig");
-const auto_classifier_context = @import("../../../permissions/auto_classifier_context.zig");
+const auto_classifier_context = @import("../../../../host/permissions/auto_classifier_context.zig");
 
 const test_support = @import("support.zig");
 const text_utils = @import("../../../shared/text_utils.zig");

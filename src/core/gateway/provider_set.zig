@@ -5,7 +5,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const gateway_provider = @import("gateway_provider.zig");
 const web_search_provider = @import("../tooling/web_search_provider.zig");
-const auto_classifier = @import("../permissions/auto_classifier.zig");
+const auto_classifier = @import("../../host/permissions/auto_classifier.zig");
 const model_catalog = @import("model_catalog.zig");
 
 const Allocator = std.mem.Allocator;

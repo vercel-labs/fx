@@ -50,8 +50,8 @@ const command_environment = @import("../../execution/command_environment.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const tool_preparation = @import("../tool_preparation.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
-const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
-const auto_classifier_context = @import("../../permissions/auto_classifier_context.zig");
+const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
+const auto_classifier_context = @import("../../../host/permissions/auto_classifier_context.zig");
 const subagent_model_contract = @import("../../subagent/model_contract.zig");
 const subagent_reports = @import("../../subagent/reports.zig");
 

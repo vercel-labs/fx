@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const auto_classifier = @import("../permissions/auto_classifier.zig");
+const auto_classifier = @import("../../host/permissions/auto_classifier.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
