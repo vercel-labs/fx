@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import platform
+import posixpath
 import re
 from collections.abc import Mapping, Sequence
 
@@ -678,16 +679,21 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
 
 
+_ARCHITECTURES = {"ARM64": "arm64", "X86_64": "x86_64"}
+
+
 def _parse_architecture(header: str) -> str:
-    if re.search(r"\bARM64\b", header, re.IGNORECASE):
-        return "arm64"
-    if re.search(r"\bX86_64\b", header, re.IGNORECASE):
-        return "x86_64"
-    raise PgsoError("could not parse candidate architecture")
+    # `otool -hv` prints the binary's path, then one `MH_MAGIC_64 <cputype>`
+    # row for each architecture; a thin 64-bit binary has exactly one.
+    cputypes = re.findall(r"^[ \t]*MH_MAGIC_64[ \t]+(\S+)", header, re.MULTILINE)
+    if len(cputypes) != 1 or cputypes[0] not in _ARCHITECTURES:
+        raise PgsoError("could not parse candidate architecture")
+    return _ARCHITECTURES[cputypes[0]]
 
 
 def _parse_minos(load_commands: str) -> str:
-    match = re.search(r"\bminos[ \t]+(\d+(?:\.\d+)+)", load_commands)
+    # minos and its version fill one whole line, as otool prints them.
+    match = re.search(r"^[ \t]*minos[ \t]+(\d+(?:\.\d+)+)[ \t]*$", load_commands, re.MULTILINE)
     if match is None:
         raise PgsoError("could not parse minimum macOS version")
     return match.group(1)
@@ -807,9 +813,12 @@ def validate_candidate_metadata(
             "candidate minimum macOS version mismatch: "
             f"expected {expected_minos}, got {metadata.min_macos}"
         )
-    if "libclang_rt.profile" in metadata.dependencies:
+    # `otool -L` prints the binary's path, then one `<path> (compatibility
+    # version ...)` row for each library it loads.
+    loaded = re.findall(r"^[ \t]*(\S.*?) \(compatibility version ", metadata.dependencies, re.MULTILINE)
+    if any(posixpath.basename(path).startswith("libclang_rt.profile") for path in loaded):
         raise PgsoError("candidate has an LLVM profile runtime dependency")
-    if "__llvm_prf_" in metadata.load_commands:
+    if re.search(r"^[ \t]*sectname[ \t]+__llvm_prf_\S*[ \t]*$", metadata.load_commands, re.MULTILINE):
         raise PgsoError("candidate retains an LLVM profile section")
     validate_macos_link_contract(parse_macos_link_contract(metadata.load_commands), expected_contract)
 

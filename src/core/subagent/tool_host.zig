@@ -10497,10 +10497,10 @@ test "a Codex model override is checked against the catalog before child creatio
     const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
 
-    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, .codex, "gpt-5.4-unlisted", "codex-unlisted");
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, .codex, "test-unlisted-codex-model", "codex-unlisted");
     try std.testing.expect(!result.success);
     try std.testing.expect(std.mem.find(u8, result.body, "\"error_code\":\"unknown_model\"") != null);
-    try std.testing.expect(std.mem.find(u8, result.body, "gpt-5.4-unlisted") != null);
+    try std.testing.expect(std.mem.find(u8, result.body, "test-unlisted-codex-model") != null);
     try std.testing.expectEqual(@as(usize, 0), fixture.runs);
     var lock = runtime.managed.state_store.acquireLock();
     defer lock.release();

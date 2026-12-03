@@ -212,13 +212,15 @@ inline fn phraseIdxForCode(c: u8) ?u8 {
     return null;
 }
 
+const max_packed_args: usize = 24;
+
 const ArgKind = enum { str, enum_tag, error_name, u64_val, i64_val, bool_val };
 
 const CompiledTemplate = struct {
     tmpl: [*:0]const u8,
     word_count: usize,
     arg_count: usize,
-    kinds: [24]ArgKind,
+    kinds: [max_packed_args]ArgKind,
 };
 
 fn isSliceOrPtrToByteArray(comptime T: type) bool {
@@ -283,7 +285,7 @@ fn ParsedFormatBody(comptime max_len: usize) type {
     return struct {
         raw: [max_len]u8,
         raw_len: usize,
-        kinds: [24]ArgKind,
+        kinds: [max_packed_args]ArgKind,
         arg_count: usize,
         word_count: usize,
     };
@@ -363,7 +365,7 @@ fn matchPhraseAt(comptime raw: []const u8, pos: usize) ?struct { code: u8, len: 
 fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8, comptime fmt: []const u8, comptime Args: type) ?CompiledTemplate {
     @setEvalBranchQuota(500_000);
     const info = @typeInfo(Args).@"struct";
-    if (!info.is_tuple or info.field_types.len > 24) return null;
+    if (!info.is_tuple or info.field_types.len > max_packed_args) return null;
     if (!isPrintableAscii(scope)) return null;
     if (event) |ev| {
         if (!isPrintableAscii(ev)) return null;

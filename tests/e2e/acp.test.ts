@@ -3977,6 +3977,8 @@ describe("acp: model-independent", () => {
         expect(tinyCompact.promptResult.error?.code).toBe(-32600);
         expect(tinyCompact.promptResult.error?.message).toBe("No context to compact.");
         expect(gateway.requests).toHaveLength(1);
+        // Nothing compacts, so nothing can drop: no note about saved thinking.
+        expect(JSON.stringify(tinyCompact.messages)).not.toContain("saved thinking");
 
         // Next turn still sends the untouched first turn without compaction or /compact.
         expect((await runPrompt(client, "Still here?", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
@@ -3984,6 +3986,98 @@ describe("acp: model-independent", () => {
         expect(gateway.requests[1]!.body).toContain("Short reply.");
         expect(gateway.requests[1]!.body).not.toContain("compacted_conversation");
         expect(gateway.requests[1]!.body).not.toContain("\"/compact\"");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  for (const { model, notices } of [
+    { model: FAKE_GATEWAY_MODEL, notices: true },
+    { model: FAKE_GATEWAY_MODEL, notices: false },
+    { model: "google/gemini-3-pro", notices: true },
+  ]) {
+    test(
+      `ACP /compact on ${model} ${notices ? "with" : "without"} client notices notes the saved thinking only for OpenAI and Anthropic models, and never to the model`,
+      async () => {
+        const note = `Compaction can drop the saved thinking of ${model}, so the next reply may miss some context. Stop this prompt to cancel.`;
+        const root = createIsolatedRoot("fx-acp-manual-compact-note-");
+        writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_NOTE_LINE\n".repeat(3_500));
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("compact_note_read", "read_file", { path: "notes.txt" }),
+          finalText("Read notes.txt."),
+          finalText("Second reply."),
+          finalText("Condensed notes from reading notes.txt."),
+          finalText("ACP_AFTER_COMPACT_NOTE"),
+        ], {
+          models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+        });
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: model } });
+          await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+          expect((await noticeTurn(client, "Read notes.txt.")).stopReason).toBe("end_turn");
+          expect((await noticeTurn(client, "Short follow-up.")).stopReason).toBe("end_turn");
+
+          const compact = await noticeTurn(client, "/compact");
+          expect(compact.stopReason).toBe("end_turn");
+          expect(gateway.requests).toHaveLength(4);
+          const shown = [...compact.notices.map((notice) => notice.title), ...compact.messages.map((message) => message.text)];
+          if (model === FAKE_GATEWAY_MODEL) {
+            expect(shown).toEqual([note]);
+            if (notices) expect(compact.notices).toEqual([{ severity: "info", title: note }]);
+            else expect(compact.notices).toEqual([]);
+          } else {
+            expect(shown.join("\n")).not.toContain("saved thinking");
+          }
+          expect(gateway.requests[3]!.body).not.toContain("saved thinking");
+
+          expect((await noticeTurn(client, "Continue after compact.")).stopReason).toBe("end_turn");
+          expect(gateway.requests[4]!.body).not.toContain("saved thinking");
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "ACP /compact that names calls to rerun is an ordinary prompt, not a compaction",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-manual-compact-rerun-");
+      const gateway = startFakeGateway([finalText("Answered as a prompt.")], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        const sessionId = await startAutoSession(client);
+
+        // `_meta.fx.rerun` is a list of call ids on the wire.
+        client.send({
+          jsonrpc: "2.0",
+          id: 40,
+          method: "session/prompt",
+          params: {
+            sessionId,
+            prompt: [{ type: "text", text: "/compact" }],
+            _meta: { fx: { rerun: ["call-1"] } },
+          },
+        });
+        const answer = await readUntilResponses(client, [40], TIMEOUT);
+        expect(answer.responses.get(40)?.error).toBeUndefined();
+        expect(answer.responses.get(40)?.result?.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.requests[0]!.body).toContain("/compact");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -4089,6 +4183,10 @@ describe("acp: model-independent", () => {
         const cancelDone = await readUntilResponses(client, [32, 33], TIMEOUT);
         releaseCompact.resolve();
         expect(cancelDone.responses.get(32)?.result?.stopReason).toBe("cancelled");
+        // The note came before the summary was asked for, so the cancel had it to act on.
+        expect(noticeUpdates([...steerDuringCompact.messages, ...cancelDone.messages]).messages.map((message) => message.text)).toEqual([
+          `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Stop this prompt to cancel.`,
+        ]);
 
         // Session stays healthy after cancelled compaction and keeps uncompacted history.
         const followUp = await runPrompt(client, "Still working?", TIMEOUT);
@@ -7998,10 +8096,10 @@ describe("acp: model-independent", () => {
         // This client did not opt out of the terminal prompt.
         expect(secondSystem).toContain("which fx renders in the terminal");
 
-        expect(client.stderr).toBe("");
         // fx ends on its own when its input closes, so its log is read strictly: a torn last line is a bug.
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);
+        expect(client.stderr).toBe("");
 
         // v2 keeps the prompt as one setting in the session's own log
         // (D46): nothing beside the log can go bad on its own.
@@ -8042,7 +8140,9 @@ describe("acp: model-independent", () => {
         await client.readLine();
         const first = await runPrompt(client, "Who are you?", TIMEOUT);
         expect(first.promptResult.result.stopReason).toBe("end_turn");
-        await client.close();
+        // `rebuildLog` reads the log strictly, so fx ends on its own first: `close` could kill it mid-write.
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
 
         // Bytes that are not UTF-8, and a terminal's escape sequence.
         for (const bytes of [[255], [27, 91, 50, 74]]) {
@@ -8059,8 +8159,9 @@ describe("acp: model-independent", () => {
             mcpServers: [],
           }, 11) as any;
           expect(loaded.error.message).toBe("Session client system prompt could not be restored");
+          client.endStdin();
+          expect(await client.waitForExit()).toBe(0);
           expect(client.stderr).toBe("");
-          await client.close();
         }
         expect(gateway.requests).toHaveLength(1);
       } finally {
@@ -21530,10 +21631,11 @@ test(
       // tool_display_output item is written beside it.
       const logPath = join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
       const logBytes = readFileSync(logPath, "utf8");
-      const toolResultLines = logBytes.split("\n").filter((l) => l.includes('"type":"tool_result"'));
-      expect(toolResultLines.length).toBeGreaterThanOrEqual(1);
-      for (const line of toolResultLines) {
-        expect(line).not.toContain('"display_output":');
+      // fx exited on its own, so the log is read strictly: a torn or blank line fails here.
+      const toolResults = parseEndedJsonlLines<any>(logBytes).filter((record) => record.type === "tool_result");
+      expect(toolResults.length).toBeGreaterThanOrEqual(1);
+      for (const record of toolResults) {
+        expect(JSON.stringify(record)).not.toContain('"display_output":');
       }
       expect(logBytes).toContain('"type":"tool_display_output"');
 
@@ -21630,7 +21732,7 @@ test(
       client = undefined;
 
       const logBytes = readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
-      expect(logBytes.split("\n").filter((line) => line.includes('"type":"tool_display_output"')).length).toBe(2);
+      expect(parseEndedJsonlLines<any>(logBytes).filter((record) => record.type === "tool_display_output")).toHaveLength(2);
 
       reloaded = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
       await reloaded.request("initialize", { protocolVersion: 1 }, 10);

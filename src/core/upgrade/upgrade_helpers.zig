@@ -313,6 +313,8 @@ const InterruptedReadServer = struct {
     fn run(self: *InterruptedReadServer) void {
         defer self.serving.done.store(true, .seq_cst);
         const z = io_mod.getIo();
+        // A listener closed by `deinit` accepts nothing; the test has its
+        // result, and its own wait reports a connection that never came.
         const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
         defer self.serving.close(z, conn);
         self.slot.publish(conn.socket.handle);
@@ -1564,6 +1566,8 @@ const HandshakeHangup = struct {
 
     fn deinit(self: *HandshakeHangup) void {
         self.released.set(io_mod.getIo());
+        // The test has its result; a server thread that does not stop in time
+        // fails no assertion.
         self.serving.stop(&self.server, 5_000) catch {};
         self.server.deinit(io_mod.getIo());
     }
@@ -1575,9 +1579,12 @@ const HandshakeHangup = struct {
         defer self.serving.close(z, conn);
         var buf: [1]u8 = undefined;
         var reader = conn.reader(z, &buf);
+        // A client that hangs up before a byte is no test failure: the test
+        // waits for `greeted`, and its own wait reports it.
         _ = reader.interface.takeByte() catch return;
         self.greeted.store(true, .seq_cst);
-        // Holds the half-read hello until the test ends it.
+        // Holds the half-read hello until the test ends it: `deinit` sets
+        // `released`, and the test has its result by then.
         self.released.wait(z) catch {};
     }
 };
@@ -1595,12 +1602,34 @@ test "a TLS handshake that hangs up while the user is canceling is a cancel" {
     const control: TransferControl = .{ .cancel = &stopping, .interrupt = &slot };
     var hop: HopCall = .{ .client = &client, .port = server.port, .control = control };
     var task = try io_mod.getIo().concurrent(hopTo, .{&hop});
+    // A test that fails before the answer lets the listener go and leaves
+    // nothing running against this stack.
+    errdefer {
+        server.released.set(io_mod.getIo());
+        _ = task.cancel(io_mod.getIo()) catch {};
+    }
     // The hello is in; the user cancels; the handshake fails for the hang-up,
     // which is no cancel of its own.
     try std.testing.expect(testing_listener.waitFor(&server.greeted, 5_000));
     stopping.store(true, .release);
     server.released.set(io_mod.getIo());
     try std.testing.expectError(error.Cancelled, task.await(io_mod.getIo()));
+
+    // The same hang-up for a transfer nobody is canceling is a failed fetch.
+    var second_server: HandshakeHangup = .{};
+    try second_server.start();
+    defer second_server.deinit();
+    var second_hop: HopCall = .{ .client = &client, .port = second_server.port, .control = .{} };
+    var second_task = try io_mod.getIo().concurrent(hopTo, .{&second_hop});
+    // The same guard as the first: a test that fails before this answer
+    // leaves nothing running against this stack.
+    errdefer {
+        second_server.released.set(io_mod.getIo());
+        _ = second_task.cancel(io_mod.getIo()) catch {};
+    }
+    try std.testing.expect(testing_listener.waitFor(&second_server.greeted, 5_000));
+    second_server.released.set(io_mod.getIo());
+    try std.testing.expectError(error.Failed, second_task.await(io_mod.getIo()));
 }
 
 const HopCall = struct {

@@ -90,6 +90,7 @@ const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
 const tool_presentation = @import("../core/tooling/tool_presentation.zig");
+const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 const tool_runtime = @import("../core/tooling/tool_runtime.zig");
@@ -1282,8 +1283,10 @@ fn hostToolArguments(
     if (jsonrpc.exceedsValueDepth(tool.input_schema)) return arguments_json;
     const schema_json = try std.json.Stringify.valueAlloc(arena, tool.input_schema, .{});
     const repaired = (try mcp_tools.repairArgumentTypes(arena, schema_json, arguments_json)) orelse return arguments_json;
-    for (repaired.fields) |field| {
-        debug_trace.logf("acp", "host tool argument sent as its schema's type tool={s} field={s} type={t}", .{ name, field.name, field.json_type });
+    if (debug_trace.isScopeEnabled("acp")) {
+        for (repaired.fields) |field| {
+            debug_trace.logf("acp", "host tool argument sent as its schema's type tool={s} field={s} type={t}", .{ name, field.name, field.json_type });
+        }
     }
     return repaired.arguments_json;
 }
@@ -1783,9 +1786,10 @@ fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) vo
 /// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
 /// with non-text content blocks (images, resources, resource links, etc.) or
 /// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
-/// fast-paths out without JSON parsing when `"compact"` does not appear in
-/// `params_raw`, so the reader thread never touches the filesystem or decodes
-/// attachments (`RULES.md` R2.1, R2.4).
+/// fast-paths out without JSON parsing when neither `"compact"` nor a `\u`
+/// escape, which could spell it, appears in `params_raw`, so the reader
+/// thread never touches the filesystem or decodes attachments (`RULES.md`
+/// R2.1, R2.4).
 pub fn isManualCompactParams(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
@@ -1795,7 +1799,7 @@ pub fn isManualCompactParams(
     if (comptime host_target.is_wasm) return false;
     if (state.cfg.minimalKernel() or session.journal != null) return false;
     const raw = params_raw orelse return false;
-    if (std.mem.find(u8, raw, "compact") == null) return false;
+    if (std.mem.find(u8, raw, "compact") == null and std.mem.find(u8, raw, "\\u") == null) return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
@@ -1805,7 +1809,7 @@ pub fn isManualCompactParams(
     const obj = parsed.value.object;
     if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
         (acp_types.fxMetaBool(obj, "freshOutput") orelse false) or
-        (acp_types.fxMetaBool(obj, "rerun") orelse false)) return false;
+        hasRerunMeta(obj)) return false;
     const prompt_arr = obj.get("prompt") orelse return false;
     if (prompt_arr != .array or prompt_arr.array.items.len == 0) return false;
 
@@ -1822,6 +1826,17 @@ pub fn isManualCompactParams(
         matched = true;
     }
     return matched;
+}
+
+/// Whether the prompt carries `_meta.fx.rerun`. It is a list of call ids on
+/// the wire, so any value but null or false counts.
+fn hasRerunMeta(obj: std.json.ObjectMap) bool {
+    const value = acp_types.fxMetaField(obj, "rerun") orelse return false;
+    return switch (value) {
+        .null => false,
+        .bool => |set| set,
+        else => true,
+    };
 }
 
 fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcome {
@@ -1856,6 +1871,35 @@ fn manualCompactFailureMessage(err: anyerror) []const u8 {
         error.NothingToCompact => "No context to compact.",
         else => "Compaction failed.",
     };
+}
+
+/// What `/compact` does once the compactor has found turns to compact, before
+/// any request: a `/compact` that finds none drops nothing, so it notes nothing.
+const ManualCompactStart = struct {
+    arena: Allocator,
+    ctx: *AcpContext,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    model: []const u8,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *const ManualCompactStart = @ptrCast(@alignCast(raw));
+        sendManualCompactionNote(self.arena, self.ctx, self.deps.agent_stream_provider, self.model);
+        try disarmManualCompactWarmer(@ptrCast(@constCast(self.deps)));
+    }
+};
+
+/// Sent before the compaction sends anything, so the client's stop, which
+/// sends `session/cancel`, still cancels it with nothing lost. A client that
+/// set `session.notices` gets an `info` Session Notice; any other gets agent
+/// text inside the `/compact` prompt. The model never reads it.
+fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_stream_provider.Provider, model: []const u8) void {
+    const note = agent_runtime.manualCompactionNote(arena, route, model, .stop_prompt) catch |err| {
+        debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
+        return;
+    } orelse return;
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, note) else ctx.sendAgentText(ctx.operationalMessageId(), note);
+    // A closed client or no memory drops the note; the compaction still answers its prompt.
+    sent catch |err| debug_trace.logf("acp", "dropped the manual compaction note: bytes={d}: {s}", .{ note.len, @errorName(err) });
 }
 
 fn handleManualCompact(
@@ -1911,6 +1955,7 @@ fn handleManualCompact(
     defer types.freeHistoryTurnSlice(alloc, history);
 
     const deps = agentRuntimeDeps(&ctx);
+    var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
     const provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities;
     const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
     var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, session.effort, session.fast_mode);
@@ -1985,7 +2030,7 @@ fn handleManualCompact(
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
         .activity_origin = .manual,
-        .before_summary = .{ .context = @ptrCast(@constCast(&deps)), .run_fn = disarmManualCompactWarmer },
+        .before_summary = .{ .context = &start, .run_fn = ManualCompactStart.run },
         .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,
@@ -1996,6 +2041,7 @@ fn handleManualCompact(
             .cancel_flag = &session.cancel_flag,
             .trace_ctx = .{ .turn_id = ctx.user_turn_id },
             .toolbox_menu = toolbox_menu,
+            .toolbox_name = toolbox.call_name,
             .fold_every_turn = refold != null,
         },
     }) catch |err| {
@@ -5251,8 +5297,10 @@ pub fn sendSettingsHookNotices(
     if (comptime host_target.is_wasm) return;
     if (notices.len == 0) return;
     if (!state.client_notices) {
-        for (notices) |notice| {
-            debug_trace.logf("hooks", "kept hook notice off ACP: client has no notices: bytes={d}", .{notice.text.len});
+        if (debug_trace.isScopeEnabled("hooks")) {
+            for (notices) |notice| {
+                debug_trace.logf("hooks", "kept hook notice off ACP: client has no notices: bytes={d}", .{notice.text.len});
+            }
         }
         return;
     }
@@ -9931,6 +9979,13 @@ test "ACP isManualCompactParams matches only bare text /compact on native non-jo
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}"));
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"freshOutput\":true}}}"));
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":true}}}"));
+    // On the wire `rerun` is a list of call ids (`parsePromptInputWithFirstImageId`).
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":[\"call-1\"]}}}"));
+    try std.testing.expect(try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":null}}}"));
+    try std.testing.expect(try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":false}}}"));
+    // JSON escapes decode to the same text, so the raw bytes need not hold `compact`.
+    try std.testing.expect(try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/\\u0063ompact\"}]}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/\\u0063ompact keep plan\"}]}"));
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"resource_link\",\"uri\":\"file:///Users/example/work/a.txt\",\"name\":\"a.txt\"}]}"));
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}"));
 

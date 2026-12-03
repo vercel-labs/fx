@@ -1632,8 +1632,8 @@ describe("ultrafast fake Gateway", () => {
   });
 });
 
-const UNLISTED_CODEX_MODEL = "gpt-9-unlisted";
-const UNLISTED_GROK_MODEL = "grok-9-unlisted";
+const UNLISTED_CODEX_MODEL = "test-unlisted-codex-model";
+const UNLISTED_GROK_MODEL = "test-unlisted-grok-model";
 const GOOGLE_FAST_MODEL = "gemini-4-hydrogen";
 const GOOGLE_TEST_API_KEY = "AIza-fake-gemini-key-for-fast-e2e";
 const NOT_LISTED_FAST_WAIT = "Fast mode availability for this model is still loading; try /fast again in a moment.";

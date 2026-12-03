@@ -23,7 +23,7 @@ reaching_in="$({
   saved_imports "$outside_imports" | grep -E '@import\("[^"]*recovery/[a-z_]+\.zig"\)' || true
 } | grep -v 'recovery/recovery\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
-  printf 'Only %s/recovery.zig may be imported from outside the recovery module:\n%s\n' "$folder" "$reaching_in" >&2
+  printf 'Only %s/recovery.zig may be imported from outside the recovery module:\n%s\n' "$folder" "$reaching_in" | report
   exit 1
 fi
 
@@ -38,7 +38,7 @@ while IFS= read -r line; do
   fi
 done < <(saved_imports "$inside_imports")
 if [[ -n "$reaching_out" ]]; then
-  printf 'The recovery module may import only std and its own files:\n%s' "$reaching_out" >&2
+  printf 'The recovery module may import only std and its own files:\n%s' "$reaching_out" | report
   exit 1
 fi
 
@@ -56,6 +56,6 @@ while IFS= read -r file; do
   fi
 done < <(git ls-files --cached --others --exclude-standard -- "$folder/*.zig")
 if [[ -n "$acting" ]]; then
-  printf 'The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:\n%s' "$acting" >&2
+  printf 'The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:\n%s' "$acting" | report
   exit 1
 fi

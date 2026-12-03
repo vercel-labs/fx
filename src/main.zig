@@ -1660,16 +1660,18 @@ const App = struct {
         self.noteModelCatalogActivity();
         agent.session.setConversationLanguageFromUserMessage(prompt);
 
-        debug_trace.logf(
-            "prompt",
-            "enqueue bytes={d} stream_active={s} queued_before={d} preview=\"{s}\"",
-            .{
-                prompt.len,
-                if (agent.stream.active) "true" else "false",
-                agent.worker.queuedPromptCount(),
-                debug_trace.preview(prompt, 120),
-            },
-        );
+        if (debug_trace.isScopeEnabled("prompt")) {
+            debug_trace.logf(
+                "prompt",
+                "enqueue bytes={d} stream_active={s} queued_before={d} preview=\"{s}\"",
+                .{
+                    prompt.len,
+                    if (agent.stream.active) "true" else "false",
+                    agent.worker.queuedPromptCount(),
+                    debug_trace.preview(prompt, 120),
+                },
+            );
+        }
         if (!try self.snapshotAndAdmitInteractivePromptWithSkillBindings(
             agent,
             prompt,
@@ -6367,6 +6369,7 @@ test {
     _ = @import("core/hosts/js_host_workspace.zig");
     _ = @import("core/hosts/js_host_clipboard.zig");
     _ = @import("core/hosts/js_host_url_opener.zig");
+    _ = @import("core/session/js_host_prompt_history.zig");
     _ = @import("core/hosts/browser_capabilities.zig");
     _ = @import("core/tooling/tool_args.zig");
     _ = @import("core/tooling/tool_result_errors.zig");
