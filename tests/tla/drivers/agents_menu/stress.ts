@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runTeardown } from "../../../evals/eval-helpers";
 import { binary, targetHelpers, worktree } from "../lib/context";
 import { LIST_HINT, listRows, seeded } from "./lib";
 
@@ -129,7 +130,7 @@ try {
   console.error(`FAIL ${(error as Error).message}`);
   process.exitCode = 1;
 } finally {
-  await evals.runTeardown(
+  await runTeardown(
     [
       ["session.kill", () => session?.kill()],
       ["gateway.stop", () => gateway.stop()],

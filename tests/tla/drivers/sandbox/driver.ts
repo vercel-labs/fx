@@ -24,11 +24,12 @@ import { pathToFileURL } from "node:url";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
 // runFx runs FX_BIN, which defaults to the same zig-out/bin/fx as `binary`.
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
+import { runTeardownSync } from "../../../evals/eval-helpers";
 
 const helpers = await targetHelpers();
 const { fakeGatewayFinalText, fakeGatewayToolCall, fakeShellRun, startFakeGateway, FAKE_GATEWAY_MODEL } = helpers;
 const evals = await import(pathToFileURL(join(worktree, "tests", "evals", "eval-helpers.ts")).href);
-const { cleanupIsolatedTestHome, createIsolatedTestHome, runFx, runTeardownSync } = evals;
+const { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } = evals;
 
 const FIXTURE = join(worktree, "tests", "tla", "drivers", "sandbox", "provider-fixture.sh");
 // The stand-in for a remote sandbox: it runs each command outside fx's process tree.

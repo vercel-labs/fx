@@ -34,6 +34,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { runTeardownSync } from "../../../evals/eval-helpers";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
@@ -766,7 +767,7 @@ async function schemaBlocker(): Promise<string | null> {
     bodyFailed = true;
     throw err;
   } finally {
-    evalHelpers.runTeardownSync(
+    runTeardownSync(
       [
         ["gateway.stop", () => gateway?.stop()],
         ["cleanupIsolatedTestHome", () => evalHelpers.cleanupIsolatedTestHome(home)],
@@ -1274,7 +1275,7 @@ async function driveScenario(f: Fixture, dir: string): Promise<NextObservation> 
     bodyFailed = true;
     throw err;
   } finally {
-    evalHelpers.runTeardownSync(
+    runTeardownSync(
       [
         ["api.stop", () => api?.stop()],
         ["cleanupIsolatedTestHome", () => evalHelpers.cleanupIsolatedTestHome(home)],
