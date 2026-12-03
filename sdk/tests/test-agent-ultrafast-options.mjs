@@ -18,7 +18,7 @@ if (backend === "wasm" && !supportsJspi()) {
 
 const encoded = new TextEncoder();
 const supportedModel = "openai/gpt-6-astra";
-const unsupportedModel = "openai/gpt-6-plain";
+const unsupportedModel = "openai/test-model-without-ultrafast";
 const solModel = "openai/gpt-5.6-sol";
 const defaultModel = "google/gemini-4-neon";
 const catalog = {

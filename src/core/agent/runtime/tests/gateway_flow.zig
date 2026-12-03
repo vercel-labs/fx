@@ -290,7 +290,7 @@ test "the next request disarms cache warming and saves the usage of its pings" {
 
 test "requests from other models and from subagents are not kept warm" {
     const alloc = std.testing.allocator;
-    inline for (.{ "openai/gpt-6.1", "subagent" }) |case| {
+    inline for (.{ "openai/gpt-6.1-sol", "subagent" }) |case| {
         const completions = [_]FakeCompletion{.{ .content = "ok" }};
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
@@ -5531,6 +5531,30 @@ fn quotaWaitRecord() recovery.Record {
     return recovery.step(&probe, .{ .failed = .{ .kind = .quota } }, 1_500).save.?;
 }
 
+test "a resumed request that asks before it resends saves the text its earlier run wrote with the question" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_checkpoint = true;
+    var fixture = PromptFixture{};
+    hooks.cancel_on_need_user = &fixture.cancel_flag;
+    var job = fixture.job();
+    job.recovery_resume = .{ .record = quotaWaitRecord() };
+    job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+    var gateway = FakeGateway.init(alloc, &.{});
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    // fx saves the turn with the question before it asks, so a crash while
+    // the question waits resumes from that save, which keeps the text.
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    try std.testing.expect(hooks.recovery_checkpoints.items.len > 0);
+    for (hooks.recovery_checkpoints.items) |checkpoint| {
+        try std.testing.expectEqualStrings("RESUMED_PARTIAL", checkpoint.assistant_source);
+    }
+}
+
 test "a cancel while a resumed request asks before it resends keeps the text its earlier run wrote" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_WHILE_ASKED"};
@@ -5567,6 +5591,218 @@ test "a cancel while a resumed request asks before it resends keeps the text its
             try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
         }
     }
+}
+
+/// Counts the steps a host's instrumentation sees start and end, and the
+/// highest step number it saw.
+const StepCount = struct {
+    starts: usize = 0,
+    ends: usize = 0,
+    highest: usize = 0,
+
+    fn emit(raw: *anyopaque, step: usize, event: runtime_observation.Event) void {
+        const self: *StepCount = @ptrCast(@alignCast(raw));
+        switch (event) {
+            .step_start => {
+                self.starts += 1;
+                self.highest = @max(self.highest, step);
+            },
+            .step_end => self.ends += 1,
+            else => {},
+        }
+    }
+
+    fn observer(self: *StepCount) runtime_observation.Observer {
+        return .{ .sink = .{ .context = self, .emit_fn = emit } };
+    }
+};
+
+/// Steering that came before the step's model replied joined that step: a
+/// turn of one step still sent `requests` requests, the last with
+/// `steering`, and answered it, and the host saw one step start and end.
+fn expectSteeringJoinedTheStep(hooks: *const FakeAgentRuntimeDeps, gateway: *const FakeGateway, steps: *const StepCount, requests: usize, steering: []const u8) !void {
+    try std.testing.expectEqual(requests, gateway.request_bodies.items.len);
+    try expectBodyContains(gateway, requests - 1, steering);
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    try std.testing.expectEqual(@as(usize, 1), steps.starts);
+    try std.testing.expectEqual(@as(usize, 1), steps.ends);
+    try std.testing.expectEqual(@as(usize, 1), steps.highest);
+}
+
+test "steering while a resumed request asks before it resends joins that step, so a one-step turn answers it" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_WHILE_ASKED"};
+    const completions = [_]FakeCompletion{steered_reply};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    // The request was waiting for its user to fix the account, so the resume
+    // asks again first, and steering cancels at the question.
+    hooks.cancel_on_need_user = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    var job = fixture.job();
+    job.recovery_resume = .{ .record = quotaWaitRecord() };
+    job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 1, "STEER_WHILE_ASKED");
+    try expectBodyContainsInOrder(&gateway, 0, &.{ "RESUMED_PARTIAL", "STEER_WHILE_ASKED" });
+}
+
+test "steering that a resend's build sees joins the step of the attempt it follows, so a one-step turn answers it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const steering = [_][]const u8{"STEER_AFTER_CUT"};
+    const completions = [_]FakeCompletion{ cut_attempt, steered_reply };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    // The first attempt is cut off, and the cancel comes while its resend
+    // is built: the attempt's head sees it.
+    gateway.cancel_build_after_requests = 1;
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    config.agent_step_limit = 1;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.prompt = @constCast("CUT_ATTEMPT_PROMPT");
+    job.history = &turns.history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_AFTER_CUT");
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_BEFORE_DROP", "STEER_AFTER_CUT" });
+}
+
+test "steering while a failed request waits to resend joins its step, so a one-step turn answers it" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_WHILE_WAITING"};
+    const completions = [_]FakeCompletion{
+        .{ .stream_error = error.ReadFailed },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    // The connection drops, and steering cancels the wait before the resend.
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_WHILE_WAITING");
+}
+
+test "steering while a request the provider failed waits to resend joins its step, so a one-step turn answers it" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_AFTER_PROVIDER_FAILURE"};
+    const completions = [_]FakeCompletion{
+        .{ .status = .service_unavailable, .err_body = "{\"error\":{\"message\":\"try later\"}}" },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    // The provider answers 503, and steering cancels the wait before the
+    // resend.
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_AFTER_PROVIDER_FAILURE");
+}
+
+test "steering while a reply that ended in a provider error waits to resend joins its step, so a one-step turn answers it" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_AFTER_ERROR_FINISH"};
+    const completions = [_]FakeCompletion{
+        unclearProviderError(.unexplained_error_finish, null),
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    // The reply finishes with a provider error, and steering cancels the
+    // wait before the resend.
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_AFTER_ERROR_FINISH");
+}
+
+test "steering that stops a reply on the wire joins its step, so a one-step turn answers it" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_MID_REPLY"};
+    // The reply streams a start, then steering stops the request.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"PARTIAL_REPLY"}, .cancel_after_chunks = true, .stream_error_after_chunks = error.Cancelled },
+        steered_reply,
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var steps: StepCount = .{};
+    var observer = steps.observer();
+    hooks.observer = &observer;
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_MID_REPLY");
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_REPLY", "STEER_MID_REPLY" });
 }
 
 /// A host's instrumentation that sets the cancel as the first step starts,
@@ -5720,6 +5956,39 @@ test "a cancel before a resumed turn's first step keeps the text its earlier run
     try runCancelBeforeFirstStep(&hooks, &gateway, &fixture, resumedCheckpoint(fixture.job(), "EARLIER_RUN_TEXT", .none), false, .{ .record = quotaWaitRecord() });
 
     try expectSavedWithEarlierText(&hooks, &gateway, "EARLIER_RUN_TEXT");
+}
+
+test "a cancel before a resumed turn's first step still clears its checkpoint when saving the turn fails" {
+    const alloc = std.testing.allocator;
+    // The cancel lands before the turn resolves the model's capabilities,
+    // and while it resolves them.
+    for ([_]bool{ false, true }) |while_resolving| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_checkpoint = true;
+        hooks.history_propagation_error = error.TestHistoryPropagationFailed;
+        var fixture = PromptFixture{};
+        var gateway = FakeGateway.init(alloc, &.{});
+        defer gateway.deinit();
+        var config = fixture.config();
+        var job = fixture.job();
+        if (while_resolving) {
+            hooks.cancel_on_capability_resolution = &fixture.cancel_flag;
+            config.effort = types.ReasoningEffort.literal("high");
+            job.model = @constCast("provider/new-reasoning-model");
+        } else fixture.cancel_flag.store(true, .seq_cst);
+        job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
+        job.recovery_resume = .{ .record = quotaWaitRecord() };
+
+        try std.testing.expectError(error.TestHistoryPropagationFailed, runFakePrompt(&gateway, &hooks, config, job));
+
+        // No commit reached the host, so only the clear keeps a later resume
+        // from continuing the turn the person stopped.
+        try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(while_resolving)), hooks.capability_queries.items.len);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+        try std.testing.expectEqual(@as(usize, 1), hooks.recovery_checkpoint_clears);
+    }
 }
 
 test "steering before a resumed turn's first step follows the text its earlier run wrote, even a reply saved to deliver" {
@@ -12331,6 +12600,7 @@ const ClosingPrompt = struct {
     /// holding.
     fn waitHeldOrDone(self: *ClosingPrompt) void {
         while (RequestRecovery.heldTurnsForTest() == 0 and !self.done.load(.seq_cst)) {
+            // A yield that fails only spins this loop once more.
             std.Thread.yield() catch {};
         }
     }

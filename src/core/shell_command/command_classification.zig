@@ -14,18 +14,62 @@ const word_start_delimiters = whitespace ++ ";&|()<>";
 /// command runs, so `word_end` keeps it in the word: `CI=a>out rm` still names `rm`.
 const control_operators = ";&|()";
 
-/// Whether the `&` or `|` at `i` is part of a redirection, as in `>&2`,
-/// `<&0`, `>|out`, or `&>out`, and so ends no command. `before` is the byte
-/// before it when the shell read that byte as an operator, or else 0. Any
-/// other byte, such as the `;` in `>;` or the `(` in `<(`, is no part of one.
-fn inRedirection(input: []const u8, i: usize, before: u8) bool {
-    if (input[i] == '|') return before == '>';
-    if (input[i] != '&') return false;
-    if (before == '>' or before == '<') return true;
-    var next = i + 1;
-    while (joinsLines(input, next)) next += 2;
-    return next < input.len and input[next] == '>';
-}
+/// What the bytes read so far leave of a redirection operator: none, or one
+/// that waits for its target word. Only bytes read on their own count; a
+/// quote, an escape, or a substitution starts the target.
+const Redirection = enum {
+    none,
+    /// A `<` that can still join `<`, `&`, or `>`, as in `<<EOF`, `<&0`, or `<>f`.
+    lt,
+    /// `<<`, which can still join `<`, as in `<<<word`.
+    lt_lt,
+    /// A `>` that can still join `>`, `&`, or `|`, as in `>>f`, `>&2`, or `>|f`.
+    gt,
+    /// The `&` of `&>`.
+    amp,
+    /// `&>`, which can still join `>`, as in `&>>f`.
+    amp_gt,
+    /// A whole operator that joins no more bytes, such as `>>`, `>&`, or `<<<`.
+    operator,
+
+    /// Whether the `&` or `|` at `i` is part of a redirection, and so ends no
+    /// command: the second byte of `>&`, `<&`, or `>|`, or the first of `&>`.
+    /// An operator that already has its two bytes joins nothing, so the
+    /// second `&` of `>&&>out` ends the command.
+    fn joins(self: Redirection, input: []const u8, i: usize) bool {
+        return switch (input[i]) {
+            '|' => self == .gt,
+            '&' => self == .gt or self == .lt or (self == .none and lex.byteAfterContinuations(input, i + 1) == '>'),
+            else => false,
+        };
+    }
+
+    /// The state after the `&` or `|` at which `joins` is true.
+    fn afterJoin(self: Redirection) Redirection {
+        return if (self == .none) .amp else .operator;
+    }
+
+    /// The state after the byte `ch`, read on its own and joining no
+    /// redirection as `&` or `|`. Null when `ch` is a `<` or `>` that no
+    /// operator takes, as in `>&>`, `>>>`, or `><`, which the shell rejects.
+    fn after(self: Redirection, ch: u8) ?Redirection {
+        return switch (ch) {
+            '<' => switch (self) {
+                .none => .lt,
+                .lt => .lt_lt,
+                .lt_lt => .operator,
+                else => null,
+            },
+            '>' => switch (self) {
+                .none => .gt,
+                .amp => .amp_gt,
+                .lt, .gt, .amp_gt => .operator,
+                else => null,
+            },
+            else => .none,
+        };
+    }
+};
 
 /// Whether the backslash at `i` is followed by a newline: the shell removes
 /// both before it reads words, so they join two lines into one.
@@ -204,7 +248,9 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
 /// semantics. Quotes, substitutions, `#` comments, and line continuations are
 /// read as the shell reads them, as in `word_end`, so an operator inside one
 /// ends no segment. The `&` or `|` of a redirection, as in `2>&1` or `>|out`,
-/// ends no segment either. Returns null when a quote or substitution is never closed.
+/// ends no segment either. Returns null when a quote or substitution is never
+/// closed, or when a redirection still waits for its target at an operator,
+/// as in `>; grep` or `>&| grep`, which the shell rejects.
 pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, command, whitespace);
     if (trimmed.len == 0) return null;
@@ -217,50 +263,58 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     var last_segment: ?[]const u8 = null;
     // Whether the next byte starts a word: only a `#` there starts a comment.
     var word_start = true;
-    // The last byte read on its own, not quoted or escaped, for `inRedirection`.
-    var last_plain: u8 = 0;
+    var redirection: Redirection = .none;
     var i: usize = 0;
     while (i < command.len) {
         const ch = command[i];
         if (ch == '#' and word_start) {
+            // A redirection's target cannot be a comment, as in `>#note`.
+            if (redirection != .none) return null;
             // The comment runs to the end of its line, and that newline ends the segment.
             comment_start = i;
-            last_plain = 0;
             i = std.mem.findScalarPos(u8, command, i, '\n') orelse break;
             continue;
         }
         // A line continuation keeps the state.
         if (!joinsLines(command, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
         // The `&` or `|` of a redirection, as in `2>&1` or `>|out`, ends no command.
-        const redirection = (ch == '&' or ch == '|') and inRedirection(command, i, last_plain);
-        if (!redirection) switch (ch) {
+        const joined = (ch == '&' or ch == '|') and redirection.joins(command, i);
+        if (!joined) switch (ch) {
             '&' => return null,
             '|' => {
                 // The shell joins `|`, a line continuation, and `|` into `||`.
-                var next = i + 1;
-                while (joinsLines(command, next)) next += 2;
-                if (next < command.len and command[next] == '|') return null;
+                if (lex.byteAfterContinuations(command, i + 1) == '|') return null;
+                if (redirection != .none) return null;
                 last_segment = null;
                 segment_start = i + 1;
             },
             ';', '\n' => {
+                if (redirection != .none) return null;
                 const ended = trimCommandText(command[segment_start .. comment_start orelse i]);
                 if (ended.len > 0) last_segment = ended;
                 comment_start = null;
                 segment_start = i + 1;
             },
+            '(', ')' => if (redirection != .none) return null,
             else => {},
         };
         if (ch == '\\') {
             if (i + 1 >= command.len) return null;
-            if (!joinsLines(command, i)) last_plain = 0;
+            if (!joinsLines(command, i)) redirection = .none;
             i += 2;
             continue;
         }
         const end = pieceEnd(command, i, .word, 0) orelse return null;
-        last_plain = if (end == i + 1) ch else 0;
+        redirection = if (end != i + 1)
+            .none
+        else if (joined)
+            redirection.afterJoin()
+        else
+            (redirection.after(ch) orelse return null);
         i = end;
     }
+    // A redirection at the very end has no target, as in `grep foo >`.
+    if (redirection != .none) return null;
 
     const segment = trimCommandText(command[segment_start .. comment_start orelse command.len]);
     return if (segment.len > 0) segment else last_segment;
@@ -285,8 +339,8 @@ pub fn next_token(input: []const u8, start: usize) ?Token {
 /// as the shell does, or null when one is never closed or the input ends in
 /// a backslash. The word ends at a blank or at an unquoted control operator
 /// (`control_operators`), but not at the `&` or `|` of a redirection such as
-/// `>&2` or `>|out` (`inRedirection`). It is also null when a `<` or `>` with
-/// no target comes just before a control operator, as in `>;` or `<(`.
+/// `>&2` or `>|out` (`Redirection`). It is also null when a redirection still
+/// waits for its target at a control operator, as in `>;`, `>&;`, or `<(`.
 /// `next_token` splits only on whitespace, so for `CI='x ls' rm` or
 /// `X=$(date +%s) rm` it would stop inside the value, and for `CI=a;rm` it
 /// would run past the `;`.
@@ -310,8 +364,7 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
     // Inside `$(...)`, whether the next byte starts a word: only a `#` there
     // starts a comment, which runs to the end of its line and can hide a `)`.
     var word_start = true;
-    // The last byte read on its own, not quoted or escaped, for `inRedirection`.
-    var last_plain: u8 = 0;
+    var redirection: Redirection = .none;
     var i = start;
     while (i < input.len) {
         const ch = input[i];
@@ -324,14 +377,18 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             // operators end a word: `\r` is part of one, so `a\r#` starts no comment.
             if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
         }
+        // Whether this `&` or `|` is part of a redirection, in a word.
+        var joined = false;
         switch (text) {
             .word => {
+                // A redirection still waiting for its target: the shell
+                // rejects `>;`, `>&;`, and `>` before a newline, and bash reads
+                // `<(` as a process substitution, which this reader does not follow.
+                if (ch == '\n') return if (redirection == .none) i else null;
                 if (is_whitespace(ch)) return i;
-                if (std.mem.findScalar(u8, control_operators, ch) != null and !inRedirection(input, i, last_plain)) {
-                    // A `<` or `>` just before the operator has no target: the
-                    // shell rejects `>;`, and bash reads `<(` as a process
-                    // substitution, which this reader does not follow.
-                    return if (last_plain == '<' or last_plain == '>') null else i;
+                if (std.mem.findScalar(u8, control_operators, ch) != null) {
+                    joined = redirection.joins(input, i);
+                    if (!joined) return if (redirection == .none) i else null;
                 }
             },
             .double_quote => if (ch == '"') return i + 1,
@@ -346,7 +403,7 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
         }
         if (ch == '\\') {
             if (i + 1 >= input.len) return null;
-            if (!joinsLines(input, i)) last_plain = 0;
+            if (!joinsLines(input, i)) redirection = .none;
             i += 2;
             continue;
         }
@@ -356,7 +413,14 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             continue;
         }
         const end = pieceEnd(input, i, text, depth) orelse return null;
-        last_plain = if (end == i + 1) ch else 0;
+        // Only a word's own bytes form a redirection; inside quotes or a
+        // substitution they are text.
+        if (text == .word) redirection = if (end != i + 1)
+            .none
+        else if (joined)
+            redirection.afterJoin()
+        else
+            (redirection.after(ch) orelse return null);
         i = end;
     }
     return if (text == .word) i else null;
@@ -889,6 +953,96 @@ test "a control operator next to a redirection still ends a skipped word" {
     }
     // An escaped `>` is a plain byte, so the word ends at the `;`.
     try std.testing.expectEqual(@as(?usize, 6), word_end("CI=a\\>;rm", 0));
+}
+
+test "a two-byte redirection with no target has no clean word end" {
+    // `>&`, `<&`, `>|`, `&>`, and `>>` need a target word too, and an operator
+    // with its two bytes joins no third, so `>&&>out` is `>&` and then `&`.
+    for ([_][]const u8{
+        "CI=a>&; rm -rf /tmp/x",
+        "CI=a<&; rm -rf /tmp/x",
+        "CI=a>|; rm -rf /tmp/x",
+        "CI=a>&& rm -rf /tmp/x",
+        "CI=a>|| rm -rf /tmp/x",
+        "CI=a>&| rm -rf /tmp/x",
+        "CI=a<&| rm -rf /tmp/x",
+        "CI=a>|& rm -rf /tmp/x",
+        "CI=a>&\\\n; rm -rf /tmp/x",
+        "CI=a>\\\n&; rm -rf /tmp/x",
+        "CI=a>&&>out rm -rf /tmp/x",
+        "CI=a&>; rm -rf /tmp/x",
+        "CI=a>>; rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    }
+    // With its target, the word ends at the operator after it.
+    try std.testing.expectEqual(@as(?usize, 7), word_end("CI=a>&2;rm", 0));
+    try std.testing.expectEqual(@as(?usize, 9), word_end("CI=a&>out;rm", 0));
+}
+
+test "terminal segment gives up at a redirection that waits for its target" {
+    // The shell rejects each of these, so the command after the operator never runs.
+    for ([_][]const u8{
+        "diff a b >; grep foo",
+        "diff a b >&; grep foo",
+        "diff a b <&; grep foo",
+        "diff a b >|; grep foo",
+        "diff a b >&| grep foo",
+        "diff a b >\n grep foo",
+    }) |command| {
+        try std.testing.expect(terminal_exit_segment(command) == null);
+    }
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("diff a b >&2; grep foo").?);
+}
+
+test "terminal segment reads a pipe at the end of a line" {
+    // A pipe joins no redirection, so the command on the next line is its last part.
+    for ([_][]const u8{ "diff a b |\ngrep foo", "diff a b |\n  grep foo", "diff a b |\\\n\ngrep foo" }) |command| {
+        try std.testing.expectEqualStrings("grep foo", terminal_exit_segment(command).?);
+    }
+}
+
+test "a redirection that waits for its target at a newline has no clean word end" {
+    for ([_][]const u8{ "CI=a>&\nrm -rf /tmp/x", "CI=a>\nrm -rf /tmp/x", "CI=a>\n grep foo" }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    }
+}
+
+test "terminal segment gives up at a redirection with no target before the end, a comment, or a parenthesis" {
+    for ([_][]const u8{
+        "grep foo >",
+        "grep foo >&",
+        "diff a b ># comment\ngrep foo",
+        "diff a b >&# comment\ngrep foo",
+        "diff a b >); grep foo",
+        "diff a b >&); grep foo",
+        "diff a b <&); grep foo",
+        "diff a b >&(; grep foo",
+    }) |command| {
+        try std.testing.expect(terminal_exit_segment(command) == null);
+    }
+}
+
+test "a redirection operator joins only the bytes the shell joins" {
+    // `>&>`, `>>>`, `><`, `<&>`, and `>|>` are no operator, so the shell rejects them.
+    for ([_][]const u8{
+        "CI=a>&>out rm -rf /tmp/x",
+        "CI=a>>>out rm -rf /tmp/x",
+        "CI=a><out rm -rf /tmp/x",
+        "CI=a<&>out rm -rf /tmp/x",
+        "CI=a>|>out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(word_end(command, 0) == null);
+    }
+    try std.testing.expect(terminal_exit_segment("diff a b >&>out; grep foo") == null);
+    // `<<`, `<<<`, `<>`, `>>`, and `&>>` are operators, and their targets end them.
+    for ([_][]const u8{ "CI=a<<EOF rm", "CI=a<<<w rm", "CI=a<>f rm", "CI=a>>f rm", "CI=a&>>f rm" }) |command| {
+        try std.testing.expectEqual(std.mem.findScalar(u8, command, ' '), word_end(command, 0));
+    }
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("cat <<<word; grep foo").?);
+    try std.testing.expectEqualStrings("grep foo <>f", terminal_exit_segment("grep foo <>f").?);
 }
 
 test "the tail after a skipped word with a substitution starts at its operator" {

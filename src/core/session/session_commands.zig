@@ -1259,7 +1259,7 @@ pub fn Commands(comptime App: type) type {
             // Submitting the choice ends the picker: it lets go of its agent
             // and gives back the draft it borrowed the composer for. The pick
             // now owns its target, and a hook check that holds it carries the
-            // target itself (`app_agent_runtime.gatedAgent`), so closing menus
+            // target itself (`app_agent_runtime.gatedTarget`), so closing menus
             // never drops it and its end never touches a newer picker.
             endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
@@ -1717,14 +1717,17 @@ pub fn Commands(comptime App: type) type {
             }
         }
 
-        /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the screen and its session
-        /// are the ones it was made for, and no hook refused it.
+        /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the change still reaches
+        /// the agent it was made for (`gatedTarget`), and no hook refused it; a drop names its cause.
         pub fn finishGatedModelChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
-            if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-                debug_trace.logf("hooks", "dropped the model change: the screen or the session changed while its hook check ran", .{});
-                app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was dropped: the session changed while its hooks ran.");
-                return;
-            }
+            const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
+                .agent => |agent| agent,
+                .dropped => |reach| {
+                    debug_trace.logf("hooks", "dropped the model change: reason={t}", .{reach});
+                    app_permission_runtime.Runtime(App).writeChangeNotice(app, reach.droppedNotice("model change"));
+                    return;
+                },
+            };
             switch (taken.result.outcome) {
                 .allowed => {},
                 .refused => app_permission_runtime.Runtime(App).writeChangeNotice(app, taken.result.refusal orelse "A hook refused the model change."),
@@ -1735,30 +1738,28 @@ pub fn Commands(comptime App: type) type {
             // it was submitted.
             if (taken.result.outcome != .allowed) return;
             switch (taken.change) {
-                .model => |change| {
-                    const target = app_agent_runtime.gatedAgent(app, taken) orelse return;
-                    try applyModelChange(app, target, change, null);
-                },
+                .model => |change| try applyModelChange(app, target, change, null),
                 .permission_mode, .setting, .model_switched => unreachable,
             }
         }
 
         /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the next turn of the session
         /// that switched, wherever the screen is. An agent that closed or changed session meanwhile drops it, with a
-        /// trace. A cancelled check keeps no context.
+        /// trace that names the cause. A cancelled check keeps no context.
         pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
-            if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-                debug_trace.logf("hooks", "dropped the PostModelSwitch result: the agent that switched closed or changed session while its hooks ran", .{});
-                return;
-            }
+            const switched = switch (app_agent_runtime.gatedTarget(app, taken)) {
+                .agent => |agent| agent,
+                .dropped => |reach| {
+                    debug_trace.logf("hooks", "dropped the PostModelSwitch result: reason={t}", .{reach});
+                    return;
+                },
+            };
             if (taken.result.outcome == .cancelled) {
                 app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model switch hooks were stopped.");
                 return;
             }
             app_agent_runtime.showHookNotices(app, taken.result.notices, "PostModelSwitch");
             const framed = taken.result.context orelse return;
-            // The agent that switched, wherever the screen is: `gatedTargetIsCurrent` found it above.
-            const switched = app_agent_runtime.gatedAgent(app, taken) orelse return;
             const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, switched).user_hooks orelse return;
             runtime_user_hooks.queueObservedContext(hooks_runtime, taken.session_id, framed);
         }
@@ -2854,8 +2855,8 @@ test "session_commands handleModel picks the model the Models menu lists first" 
 
     // Every word must match, so a query no model matches is used as typed.
     app.fail_fetch = true;
-    try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/gpt-9");
-    try std.testing.expectEqualStrings("openai/gpt-9", app.selected_model.items);
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/test-unknown-model");
+    try std.testing.expectEqualStrings("openai/test-unknown-model", app.selected_model.items);
 }
 
 test "session_commands handleModel falls back to raw query when model fetch fails" {

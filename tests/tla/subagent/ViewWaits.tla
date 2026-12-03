@@ -622,7 +622,7 @@ PickHeld(v) ==
                  main_did, note_text, own_blocked, pick, used, own_seen>>
 
 \* The hooks decide (`collectHookGateFacts`). An allowed pick reaches the
-\* child it was made for, wherever the screen is (`gatedAgent`), and its
+\* child it was made for, wherever the screen is (`gatedTarget`), and its
 \* waiting request takes it as after `ModelChosen`; a refused or stopped one
 \* changes nothing, and a request that still waits waits for the person again.
 HookDecides(k, allowed) ==

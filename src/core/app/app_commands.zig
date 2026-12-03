@@ -2578,15 +2578,19 @@ fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
     }
 }
 
-/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the screen and its
-/// session are the ones it was made for and no hook refused it. A model pick's effort, once allowed, changes its model too.
+/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the change still
+/// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
+/// effort, once allowed, changes its model too.
 pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
     const Notices = app_permission_runtime.Runtime(@TypeOf(app.*));
-    if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-        debug_trace.logf("hooks", "dropped the setting change: the screen or the session changed while its hook check ran", .{});
-        Notices.writeChangeNotice(app, "The setting change was dropped: the session changed while its hooks ran.");
-        return;
-    }
+    const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
+        .agent => |agent| agent,
+        .dropped => |reach| {
+            debug_trace.logf("hooks", "dropped the setting change: reason={t}", .{reach});
+            Notices.writeChangeNotice(app, reach.droppedNotice("setting change"));
+            return;
+        },
+    };
     switch (taken.result.outcome) {
         .allowed => {},
         .refused => Notices.writeChangeNotice(app, taken.result.refusal orelse "A hook refused this setting change."),
@@ -2600,7 +2604,6 @@ pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !vo
         // An effort check continues the pick to its speed check and then the model. A speed check goes straight to the model.
         const effort = change.effort orelse return error.MissingPickedEffort;
         // The pick carries its own target, the agent its check started for.
-        const target = app_agent_runtime.gatedAgent(app, taken) orelse return;
         if (change.setting == .effort) {
             return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
         }

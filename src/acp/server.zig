@@ -8,6 +8,7 @@ const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
 const hooks_host = @import("../core/hooks_host/hooks_host.zig");
+const closer = @import("../core/agent/runtime/closer.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
@@ -411,6 +412,9 @@ pub const ServerState = struct {
     sandbox_policy: if (host_target.is_wasm) void else ?*sandbox_policy.Policy = if (host_target.is_wasm) {} else null,
     active_session: ?ActiveSessionState = null,
     active_prompt: ?*ActivePrompt = null,
+    /// `fx acp`'s own process, which ends when its input ends. False inside
+    /// libfx, whose process is the host's.
+    owns_process: bool = false,
     subagent_authority_mutex: std.Io.Mutex = .init,
     skills: skill_runtime.Runtime = .{},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
@@ -1239,8 +1243,9 @@ pub fn disableSubagentHost(state: *ServerState) void {
     }
 }
 
+/// `fx acp`: the server on stdin and stdout, in a process of its own.
 pub fn run(alloc: Allocator, cfg: Config) !void {
-    return runWithTransport(alloc, cfg, jsonrpc.Reader.init(), jsonrpc.Writer.init());
+    return serve(alloc, cfg, jsonrpc.Reader.init(), jsonrpc.Writer.init(), true);
 }
 
 pub fn runWithTransport(
@@ -1248,6 +1253,16 @@ pub fn runWithTransport(
     cfg: Config,
     reader_value: jsonrpc.Reader,
     writer_value: jsonrpc.Writer,
+) !void {
+    return serve(alloc, cfg, reader_value, writer_value, false);
+}
+
+fn serve(
+    alloc: Allocator,
+    cfg: Config,
+    reader_value: jsonrpc.Reader,
+    writer_value: jsonrpc.Writer,
+    owns_process: bool,
 ) !void {
     if (cfg.log_file) |path| {
         try debug_trace.configure(.{ .file_path = path });
@@ -1259,6 +1274,7 @@ pub fn runWithTransport(
         .alloc = alloc,
         .cfg = cfg,
         .writer = writer_value,
+        .owns_process = owns_process,
         .web_search_runtime = web_search_runtime.Runtime.init(.{
             .provider = cfg.provider_set.gateway.fx_search,
         }),
@@ -1341,11 +1357,37 @@ pub fn runWithTransport(
 
 /// The reader's last step, once the client's input ends.
 fn endOfInput(state: *ServerState) void {
+    if (comptime !host_target.is_wasm) {
+        if (state.owns_process and promptRuns(state)) closeOnEndOfInput();
+    }
     // Close outbound admission before cancelling existing waiters so a prompt
     // entering `beginOutboundRequest` after the sweep cannot block forever
     // (`tests/tla/acp_eof/AcpEof.tla` NoWaitAfterEof).
     closeOutboundOnEof(state);
     handleCancel(state, false);
+}
+
+/// A prompt runs and the client has not cancelled it: a cancelled one ends
+/// cancelled, so nothing continues it (`tests/tla/acp_eof/AcpEof.tla`
+/// CancelledNeverLeftOpen).
+fn promptRuns(state: *ServerState) bool {
+    const active = state.active_prompt orelse return false;
+    if (active.reapable.load(.seq_cst)) return false;
+    const session = if (state.active_session) |*value| value else return true;
+    return !session.cancel_flag.load(.seq_cst);
+}
+
+/// The client's input ended while a prompt runs: `fx acp` closes as a closed
+/// window does. It saves the request in flight marked clean and ends at
+/// once, so the turn stays open and a prompt with `continueRecovery`
+/// continues it (`tests/tla/acp_eof/AcpEof.tla` EofLeavesRunningTurnOpen,
+/// `tests/tla/recovery/HeadlessClose.tla` CloseResumes). Cancelling, as Esc
+/// does, would end the turn for good.
+fn closeOnEndOfInput() noreturn {
+    const saved = closer.saveAndStop();
+    debug_trace.logf("acp", "event=closing cause=end_of_input records_saved={d} turn=left_open", .{saved});
+    hooks_host.killLiveGroups();
+    std.c._exit(0);
 }
 
 /// Answers a frame whose value nests past the stringify limit. A request gets

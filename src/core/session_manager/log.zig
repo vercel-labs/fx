@@ -33,7 +33,7 @@ const crc_suffix_len = crc_field.len + 8 + "\"}\n".len;
 /// aarch64 targets with the `crc` feature and an eight-table path ("slicing by
 /// 8") on other targets. Every line of a resume and every page read is
 /// checked, so this is on the hot path.
-pub fn crc32c(bytes: []const u8) u32 {
+fn crc32c(bytes: []const u8) u32 {
     if (comptime builtin.target.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.target.cpu.features, .crc)) {
         var c: u32 = 0xFFFF_FFFF;
         var i: usize = 0;
@@ -169,7 +169,7 @@ fn parseHex32(digits: *const [8]u8) ?u32 {
 // ---------------------------------------------------------------------------
 // Pure core: scanning
 
-pub const Verdict = union(enum) {
+const Verdict = union(enum) {
     /// Every line is good and the file ends with a newline.
     clean,
     /// The final line is incomplete or fails a check. It never counted:
@@ -185,7 +185,7 @@ pub const Verdict = union(enum) {
 /// Feed complete lines in file order, then `finish` with the length of any
 /// bytes after the last newline. This is the one place that decides torn
 /// versus corrupt.
-pub const Scanner = struct {
+const Scanner = struct {
     /// Expected seq of the next line; null until the first good line when
     /// the scan starts in the middle of a file.
     next_seq: ?u64,
@@ -198,12 +198,12 @@ pub const Scanner = struct {
     suspect: ?u64 = null,
     stopped: ?Verdict = null,
 
-    pub fn init(offset: u64, next_seq: ?u64) Scanner {
+    fn init(offset: u64, next_seq: ?u64) Scanner {
         return .{ .next_seq = next_seq, .good_end = offset };
     }
 
     /// Returns false once a verdict is reached; later lines are ignored.
-    pub fn line(sc: *Scanner, bytes: []const u8, offset: u64) bool {
+    fn line(sc: *Scanner, bytes: []const u8, offset: u64) bool {
         if (sc.stopped != null) return false;
         if (sc.suspect) |at| {
             sc.stopped = .{ .corrupt = .{ .at = at } };
@@ -228,7 +228,7 @@ pub const Scanner = struct {
         return true;
     }
 
-    pub fn finish(sc: *const Scanner, trailing_bytes: u64) Verdict {
+    fn finish(sc: *const Scanner, trailing_bytes: u64) Verdict {
         if (sc.stopped) |verdict| return verdict;
         if (sc.suspect) |at| {
             return if (trailing_bytes == 0) .{ .torn = .{ .cut_at = at } } else .{ .corrupt = .{ .at = at } };
@@ -239,7 +239,7 @@ pub const Scanner = struct {
 };
 
 /// Pure: scans a whole byte range that starts at a line boundary.
-pub fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { scanner: Scanner, verdict: Verdict } {
+fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { scanner: Scanner, verdict: Verdict } {
     var sc: Scanner = .init(base_offset, next_seq);
     var at: usize = 0;
     while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| {
@@ -253,18 +253,18 @@ pub fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { s
 // ---------------------------------------------------------------------------
 // Effectful shell: the log
 
-pub const Status = enum { open, writing, down };
+const Status = enum { open, writing, down };
 
 /// Test hooks, compiled only with `-Dhooks=true`.
-pub const Hook = if (hooks) struct {
+const Hook = if (hooks) struct {
     tracer: ?*trace.SessionLogTracer = null,
     planted: trace.Planted = .none,
 } else struct {};
 
-pub const OpenError = storage.Error || error{OutOfMemory};
+const OpenError = storage.Error || error{OutOfMemory};
 pub const AppendError = storage.Error || error{NotWritable};
 
-pub const Opened = struct {
+const Opened = struct {
     log: Log,
     verdict: Verdict,
     /// Bytes cut from a torn tail, when a writable open cut one.
@@ -363,7 +363,7 @@ pub const Log = struct {
     }
 
     /// A durability point: every line appended so far survives a crash.
-    pub fn sync(log: *Log) AppendError!void {
+    fn sync(log: *Log) AppendError!void {
         if (log.status != .open or log.access != .read_write) return error.NotWritable;
         log.s.sync(log.file) catch |err| {
             log.status = .down;

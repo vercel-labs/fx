@@ -10,6 +10,11 @@
 # Prints the imports in the given files. The reader takes each name only as a
 # path, never as an option or a command, and a file it cannot read stops it
 # with an error.
+# The checks read source, paths and git output as bytes: in a UTF-8 locale,
+# grep and awk skip or stop on a line that is not UTF-8, so a violation on
+# that line would pass unseen.
+export LC_ALL=C
+
 zig_imports_in() {
   python3 "$(dirname "${BASH_SOURCE[0]}")/zig_imports.py" -- "$@"
 }
@@ -28,7 +33,7 @@ zig_imports() {
   errors="$(mktemp)"
   git grep -l -z -e '@import' "$@" > "$list" 2> "$errors" || status=$?
   if ((status > 1)) || [[ -s "$errors" ]]; then
-    cat "$errors" >&2
+    report < "$errors"
     rm -f "$list" "$errors"
     echo "zig-imports: git grep failed with status $status" >&2
     return 2
@@ -48,4 +53,17 @@ saved_imports() {
   if [[ -n "$1" ]]; then
     printf '%s\n' "$1"
   fi
+}
+
+# report prints its input to stderr with each line's control bytes and the
+# bytes that are not UTF-8 written as \xNN, the rule of display in
+# zig_imports.py, so a file name or a source line cannot drive the terminal.
+report() {
+  python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from zig_imports import display
+text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+sys.stderr.buffer.write("\n".join(display(line) for line in text.split("\n")).encode("utf-8"))
+' "$(dirname "${BASH_SOURCE[0]}")"
 }

@@ -1378,7 +1378,7 @@ pub fn Runtime(comptime App: type) type {
             if (child.agent.worker_thread == null) _ = try ensureChild(app, child.id);
             if (!child.session_attached) try attachSession(app, agent, child);
             const admitted = child.agent.child_run == null or !turnGoing(app, child);
-            if (admitted) try admitOwnTurn(app, agent, child);
+            if (admitted) try admitOwnTurn(app, child);
             debug_trace.eventf("host", "input_routed", .{}, "agent={s}", .{child.id});
             return admitted;
         }
@@ -1395,46 +1395,17 @@ pub fn Runtime(comptime App: type) type {
             if (host.beginUserWork(app.alloc, child.id, &child.agent.worker)) |work_id| run.turn_work_id = work_id;
         }
 
-        /// Gives `run` the user's earlier requests to the subagent in context,
-        /// the verified evidence its permission reviewer weighs with the turn's
-        /// own prompt: the turns the user typed, never the ones main sent,
-        /// which carry main's work id. A compacted conversation may have
-        /// dropped some, so its evidence is then incomplete.
-        fn setUserRequests(app: *App, agent: *AppAgent, run: *agents.ChildRun) !void {
-            var requests: std.ArrayList([]u8) = .empty;
-            errdefer {
-                for (requests.items) |text| app.alloc.free(text);
-                requests.deinit(app.alloc);
-            }
-            var complete = true;
-            for (agent.session.agent.history.items) |turn| {
-                const user = switch (turn) {
-                    .compacted_summary => {
-                        complete = false;
-                        continue;
-                    },
-                    .assistant => |entry| entry.user,
-                    .interrupted => |entry| entry.user,
-                };
-                if (user.work_id != null) continue;
-                try requests.append(app.alloc, try app.alloc.dupe(u8, user.text));
-            }
-            for (run.root_user_messages) |text| app.alloc.free(text);
-            app.alloc.free(run.root_user_messages);
-            run.root_user_messages = try requests.toOwnedSlice(app.alloc);
-            run.root_user_evidence_complete = complete;
-        }
-
         /// Installs a run admitted for a turn the user starts on `child`'s
         /// screen. None of `child`'s turns may be going: the new run replaces
-        /// the one installed.
-        fn admitOwnTurn(app: *App, agent: *AppAgent, child: *ChildAgent) !void {
+        /// the one installed. Its turns are root turns: each builds its
+        /// trusted context from the subagent's own history when it begins
+        /// (`auto_classifier_context.forTurn`), so the run carries none.
+        fn admitOwnTurn(app: *App, child: *ChildAgent) !void {
             const host = hostOf(app, child) orelse return error.SubagentHostUnavailable;
             var admitted = try host.admitUserTurn(app.alloc, child.id, app_permission_runtime.Runtime(App).livePermissionSnapshot(app, &child.agent).mode);
             defer admitted.deinit(app.alloc);
             var run = try app_agent_runtime.Runtime(App).prepareOwnTurnRun(app, child.id, host.authorityResolver(), admitted.instructions, admitted.admission);
             errdefer run.deinit(app.alloc);
-            try setUserRequests(app, agent, &run);
             // A user turn the last run opened and never saw end ends now.
             if (child.agent.child_run) |*previous| endUserWork(app.alloc, host, previous, .cancelled, "");
             installChildRun(app, child, run);
@@ -4360,7 +4331,7 @@ pub fn Runtime(comptime App: type) type {
         /// The open agent at address `key`: the first instance's while it is
         /// open, or a subagent's or another instance's in the list. Null once
         /// it closed. The one lookup of the agent a hook check belongs to
-        /// (`app_agent_runtime.gatedAgent`, `viewHookHoldsPick`).
+        /// (`app_agent_runtime.gatedTarget`, `viewHookHoldsPick`).
         pub fn openAgentAt(app: *App, key: usize) ?*AppAgent {
             if (firstOpen(app) and key == @intFromPtr(&app.main_agent)) return &app.main_agent;
             for (app.child_agents.items) |child| {

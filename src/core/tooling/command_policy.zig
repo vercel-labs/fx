@@ -1,5 +1,6 @@
 const std = @import("std");
 const command_classification = @import("../shell_command/command_classification.zig");
+const command_lex = @import("../shell_command/command_lex.zig");
 
 pub const DestructiveEffect = enum {
     discard_version_control_state,
@@ -170,10 +171,10 @@ fn destructive_effect_in_analysis(command: []const u8) ?DestructiveEffect {
 }
 
 fn warning_at_command_position(command: []const u8) ?DestructiveEffect {
-    var cursor = command_classification.skip_whitespace(command, 0);
+    var cursor = skipBlanks(command, 0);
     while (command_classification.next_token(command, cursor)) |token| {
         if (!command_classification.is_env_assignment(token.text)) break;
-        cursor = command_classification.word_end(command, token.start) orelse return null;
+        cursor = skipBlanks(command, command_classification.word_end(command, token.start) orelse return null);
     }
     const first = command_classification.next_token(command, cursor) orelse return null;
 
@@ -185,6 +186,17 @@ fn warning_at_command_position(command: []const u8) ?DestructiveEffect {
     if (git_destructive_effect(first.text, rest)) |risk| return risk;
     if (file_removal_effect(first.text, rest)) |risk| return risk;
     return null;
+}
+
+/// Where the next word starts after `cursor`: past the blanks and the line
+/// continuations, which the shell removes before it reads words.
+fn skipBlanks(command: []const u8, cursor: usize) usize {
+    var at = cursor;
+    while (true) {
+        const next = command_lex.skipLineContinuations(command, command_classification.skip_whitespace(command, at));
+        if (next == at) return at;
+        at = next;
+    }
 }
 
 fn privileged_command_tail(command: []const u8, first: command_classification.Token) ?[]const u8 {
@@ -848,6 +860,46 @@ test "command notes skip a command after a syntax error next to a redirection" {
     try std.testing.expect(semantic_exit_annotation("CI=a>) grep foo", 1, "") == null);
 }
 
+test "command notes skip a command after a two-byte redirection with no target" {
+    // sh, dash, bash, and zsh run no command for any of these.
+    for ([_][]const u8{
+        "CI=a>&; rm -rf /tmp/x",
+        "CI=a<&; rm -rf /tmp/x",
+        "CI=a>|; rm -rf /tmp/x",
+        "CI=a>&& rm -rf /tmp/x",
+        "CI=a>&&>out rm -rf /tmp/x",
+        "env CI=a>&; rm -rf /tmp/x",
+        "nice -5>&; rm -rf /tmp/x",
+        "stdbuf -oL>&; rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+        try std.testing.expect(command_safer_alternative_for(command) == null);
+    }
+    for ([_][]const u8{ "CI=a>&; grep foo", "CI=a<&; grep foo", "CI=a>|; grep foo", "CI=a>; grep foo", "CI=a>&&>out diff a b" }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    // With its target, the redirection leaves the next command its note.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=a>&2; rm -rf /tmp/x").?);
+}
+
+test "command notes skip a command after a redirection the shell rejects, and keep a pipe split by a newline" {
+    // sh, dash, bash, and zsh run no command for any of these.
+    for ([_][]const u8{
+        "CI=a>&\nrm -rf /tmp/x",
+        "CI=a>\nrm -rf /tmp/x",
+        "CI=a>&>out rm -rf /tmp/x",
+        "CI=a>>>out rm -rf /tmp/x",
+        "CI=a><out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+    }
+    for ([_][]const u8{ "grep foo >", "diff a b ># comment\ngrep foo", "diff a b >); grep foo", "CI=a>\n grep foo" }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    // A pipe at the end of a line still hands its exit to the next command.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("diff a b |\ngrep foo", 1, "").?);
+}
+
 test "command risk note sees a removal after a skipped word with a substitution" {
     for ([_][]const u8{
         "CI=$(echo a); rm -rf /tmp/x",
@@ -1026,6 +1078,22 @@ test "semantic annotation reads a redirection to stdout as part of the command" 
 
 test "command risk note sees a substitution opened across a line continuation" {
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$\\\n(echo a b) rm -rf /tmp/x").?);
+}
+
+test "command risk note sees a removal after a line continuation at the start of a command" {
+    // The shell removes each `\` and newline pair before it reads words, so `rm` is the program.
+    for ([_][]const u8{
+        "\\\nrm -rf /tmp/x",
+        "echo a;\\\nrm -rf /tmp/x",
+        "echo a |\\\n rm -rf /tmp/x",
+        "echo a &&\\\n\\\n rm -rf /tmp/x",
+        "CI=1 \\\nrm -rf /tmp/x",
+        "FOO=1 \\\nrm -rf /tmp/x",
+        "sudo \\\nrm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("echo a;\\\ngit reset --hard").?);
 }
 
 test "semantic annotation ignores unknown base command" {

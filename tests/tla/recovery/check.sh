@@ -184,7 +184,7 @@ Resume resume-mutation-guard-asks ResumeNeverAsks
 Resume resume-mutation-no-guard CrashLoopStops
 Resume resume-mutation-tool-death-uncounted CrashLoopStops
 Resume resume-mutation-rerun-death-uncounted CrashLoopStops
-Resume resume-mutation-fail-open NoFalseCrash
+Resume resume-mutation-fail-open NoFalseCrash -workers 1
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
