@@ -534,34 +534,23 @@ fn modelTierRank(id: []const u8) u8 {
     // The lineup leads Google's models, so no Google model's tier puts it
     // ahead, such as a `pro`.
     if (geminiLineupRank(id) != null) return 0;
-    if (text_utils.containsIgnoreCase(id, "preview") or text_utils.containsIgnoreCase(id, "beta")) return 4;
-    // `mini` only as a word, as in `gpt-5.4-mini`: it is inside `gemini` and `minimax`.
-    if (text_utils.containsIgnoreCase(id, "haiku") or hasWordIgnoreCase(id, "mini") or text_utils.containsIgnoreCase(id, "lite")) return 3;
+    // The short keywords count only as words of the id: `mini` is inside
+    // `gemini` and `minimax`, and `pro` inside `prover`.
+    if (text_utils.containsIgnoreCase(id, "preview") or text_utils.hasWordIgnoreCase(id, "beta")) return 4;
+    if (text_utils.containsIgnoreCase(id, "haiku") or text_utils.hasWordIgnoreCase(id, "mini") or text_utils.hasWordIgnoreCase(id, "lite")) return 3;
     if (text_utils.containsIgnoreCase(id, "flash")) return 2;
     if (text_utils.containsIgnoreCase(id, "opus") or
         text_utils.containsIgnoreCase(id, "sonnet") or
         text_utils.hasMajorVersionAtLeast(id, "gpt-", 5) or
-        text_utils.containsIgnoreCase(id, "o1") or
-        text_utils.containsIgnoreCase(id, "o3") or
-        text_utils.containsIgnoreCase(id, "o4") or
-        text_utils.containsIgnoreCase(id, "pro") or
+        text_utils.hasWordIgnoreCase(id, "o1") or
+        text_utils.hasWordIgnoreCase(id, "o3") or
+        text_utils.hasWordIgnoreCase(id, "o4") or
+        text_utils.hasWordIgnoreCase(id, "pro") or
         text_utils.hasMajorVersionAtLeast(id, "grok-", 4))
     {
         return 0;
     }
     return 1;
-}
-
-/// Whether `word` is in `id` with no letter or digit right before or after it.
-fn hasWordIgnoreCase(id: []const u8, word: []const u8) bool {
-    var start: usize = 0;
-    while (std.ascii.findIgnoreCasePos(id, start, word)) |at| : (start = at + 1) {
-        const end = at + word.len;
-        const starts_word = at == 0 or !std.ascii.isAlphanumeric(id[at - 1]);
-        const ends_word = end == id.len or !std.ascii.isAlphanumeric(id[end]);
-        if (starts_word and ends_word) return true;
-    }
-    return false;
 }
 
 const picker_provider_limit: usize = 2;
@@ -1291,10 +1280,28 @@ test "a mini tier needs mini as a word of the id, not inside gemini or minimax" 
     try std.testing.expectEqual(@as(u8, 2), modelTierRank("google/gemini-3.8-flash"));
     try std.testing.expectEqual(@as(u8, 3), modelTierRank("google/gemini-2.5-flash-lite"));
     try std.testing.expectEqual(@as(u8, 0), modelTierRank("google/gemini-2.5-pro"));
+    // A word inside another word, then the same word on its own.
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("acme/minimal-test-mini"));
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("mini"));
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("openai/GPT-5.4-MINI"));
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank("acme/test-5mini"));
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank(""));
     inline for (gemini_lineup) |id| {
         try std.testing.expectEqual(@as(u8, 0), modelTierRank(id));
         try std.testing.expectEqual(@as(u8, 0), modelTierRank("google/" ++ id));
     }
+}
+
+test "the short tier keywords count only as words of the id" {
+    // Test names hold each keyword inside a longer word.
+    for ([_][]const u8{ "acme/test-prover", "acme/test-photo3d", "acme/test-satellite", "acme/test-alphabeta" }) |id| {
+        try std.testing.expectEqual(@as(u8, 1), modelTierRank(id));
+    }
+    for ([_][]const u8{ "openai/o1", "openai/o3", "openai/o3-pro", "moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4-pro" }) |id| {
+        try std.testing.expectEqual(@as(u8, 0), modelTierRank(id));
+    }
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("amazon/nova-lite"));
+    try std.testing.expectEqual(@as(u8, 4), modelTierRank("interfaze/interfaze-beta"));
 }
 
 test "catalog order lists newer gpt and grok releases before older ones" {

@@ -6,6 +6,7 @@ const testing_allocator = @import("testing_allocator.zig");
 
 pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
 pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
+pub const hasWordIgnoreCase = ascii_case.hasWordIgnoreCase;
 
 pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
     return std.json.Stringify.encodeJsonString(value, .{}, writer);

@@ -506,25 +506,14 @@ pub fn contextWindowSize(model: []const u8) ?u32 {
     }
     if (std.mem.startsWith(u8, model, "openai/")) {
         if (ascii_case.hasMajorVersionAtLeast(model, "gpt-", 5)) return 256_000;
-        if (containsIgnoreCase(model, "o3") or
-            containsIgnoreCase(model, "o4") or
-            containsIgnoreCase(model, "o1")) return 200_000;
+        if (ascii_case.hasWordIgnoreCase(model, "o3") or
+            ascii_case.hasWordIgnoreCase(model, "o4") or
+            ascii_case.hasWordIgnoreCase(model, "o1")) return 200_000;
         return 128_000;
     }
     if (std.mem.startsWith(u8, model, "xai/")) return 131_072;
     if (std.mem.startsWith(u8, model, "google/")) return 1_000_000;
     return null;
-}
-
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    const last_start = haystack.len - needle.len;
-    var index: usize = 0;
-    while (index <= last_start) : (index += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[index .. index + needle.len], needle)) return true;
-    }
-    return false;
 }
 
 test "Vercel fallback policy owns vendor model heuristics" {
@@ -534,6 +523,13 @@ test "Vercel fallback policy owns vendor model heuristics" {
     try std.testing.expect(!capabilitiesForModel("moonshotai/kimi-k3-fast").supports_fast_mode);
     try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize("anthropic/claude-opus-4.8"));
     try std.testing.expectEqual(@as(?bool, true), capabilitiesForModel("xai/grok-4").parallel_tool_calls);
+}
+
+test "an OpenAI o-series fallback context window needs o1, o3, or o4 as a word of the id" {
+    try std.testing.expectEqual(@as(?u32, 200_000), contextWindowSize("openai/o3"));
+    try std.testing.expectEqual(@as(?u32, 200_000), contextWindowSize("openai/o4-mini"));
+    // A test name with o3 inside a word.
+    try std.testing.expectEqual(@as(?u32, 128_000), contextWindowSize("openai/test-photo3d"));
 }
 
 test "fallback context window covers every GPT major from 5" {
