@@ -7,8 +7,6 @@ src/libfx/compactor/model.zig -> src/core/config/model_capabilities.zig
 src/libfx/compactor/model.zig -> src/core/config/model_provider.zig
 src/libfx/compactor/window.zig -> src/core/config/model_capabilities.zig
 src/libfx/compactor/window.zig -> src/core/config/model_provider.zig
-src/libfx/lib.zig -> src/builtins/gateway.zig
-src/libfx/lib.zig -> src/builtins/modes.zig
 src/libfx/lib.zig -> src/core/agents/agents.zig
 src/libfx/lib.zig -> src/core/auth/auth_runtime.zig
 src/libfx/lib.zig -> src/core/auth/oauth_transport.zig
@@ -129,7 +127,6 @@ src/libfx/tools/tool_dispatch.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/tools/tool_dispatch.zig -> src/host/tools/web_fetch_runtime.zig
 src/libfx/tools/tool_dispatch.zig -> src/host/tools/web_search_contract.zig
 src/libfx/tools/tool_mcp_runtime.zig -> src/core/config/context_limits.zig
-src/libfx/tools/tool_presentation.zig -> src/builtins/tools.zig
 src/libfx/tools/tool_presentation.zig -> src/core/execution/managed_execution.zig
 src/libfx/tools/tool_presentation.zig -> src/core/terminal/client.zig
 src/libfx/tools/tool_presentation.zig -> src/core/terminal/contracts.zig
@@ -137,4 +134,3 @@ src/libfx/tools/tool_presentation.zig -> src/core/terminal/ui_projection.zig
 src/libfx/tools/tool_presentation.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/tools/tool_projection.zig -> src/core/profiles/profiles.zig
 src/libfx/tools/tool_result_errors.zig -> src/host/permissions/auto_classifier.zig
-src/libfx/tools/toolbox.zig -> src/builtins/tools.zig
