@@ -1828,3 +1828,20 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+tmuxTest("TmuxSession.create without stderrPath runs trailing statements in compound semicolon commands", async () => {
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({
+      cmd: `printf 'FIRST_PART\\n'; echo "SECOND_PART $?"; sleep 5`,
+      isolated: true,
+      startupWaitMs: 100,
+    });
+    await session.waitForText("SECOND_PART 0", 5_000);
+    const pane = await session.capturePane();
+    expect(pane).toContain("FIRST_PART");
+    expect(pane).toContain("SECOND_PART 0");
+  } finally {
+    await session?.kill();
+  }
+});

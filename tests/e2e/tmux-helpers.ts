@@ -914,7 +914,11 @@ export function buildTmuxLaunchCommand(opts: {
     ...assignmentArgs,
   ];
   const envStr = envArgs.length > 0 ? `/usr/bin/env ${envArgs.join(" ")}` : "";
-  const launchScript = `exec ${envStr ? `${envStr} ` : ""}${opts.cmd}\n`;
+  const command = envStr ? `${envStr} ${opts.cmd}` : opts.cmd;
+  // Match buildObservedCommand's prior behavior: omit `exec` when stderrPath is
+  // unset so compound commands with `;` (e.g. `fx logout ...; echo ...; sleep 60`)
+  // still run their trailing statements.
+  const launchScript = opts.stderrPath ? `exec ${command}\n` : `${command}\n`;
   const observedCmd = buildObservedCommand(
     `/bin/sh ${shellQuote(opts.launchScriptPath)}`,
     opts.stderrPath,
