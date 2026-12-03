@@ -1,3 +1,4 @@
+//! Screen state that `Agent` holds today (`src/core/agents/agent.zig:39`); it moves to `src/ui/permissions/` when that field leaves `Agent` (X131).
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const diff_mod = @import("../../core/output/diff.zig");

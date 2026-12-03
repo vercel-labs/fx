@@ -37,7 +37,6 @@ src/core/tooling/
 !src/core/tooling/host_tool_runtime.zig
 
 src/core/permissions/
-# The approval prompt is screen code.
 
 src/core/hooks/
 src/core/modes/

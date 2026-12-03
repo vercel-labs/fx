@@ -338,7 +338,7 @@ class HostThroughLibTests(unittest.TestCase):
                 "src/core/app/d.zig": (
                     'const a = @import("../agent/assistant_presentation.zig");\n'
                     'const b = @import("../agent/presentation/code_highlight.zig");\n'
-                    'const c = @import("../permissions/approval_prompt.zig");\n'
+                    'const c = @import("../../host/permissions/approval_prompt.zig");\n'
                     'const d = @import("../tooling/tool_admission.zig");\n'
                     'const e = @import("../tooling/file_mutation_contract.zig");\n'
                     'const f = @import("../../host/permissions/auto_classifier.zig");\n'
@@ -346,7 +346,7 @@ class HostThroughLibTests(unittest.TestCase):
                 ),
                 "src/core/agent/assistant_presentation.zig": "",
                 "src/core/agent/presentation/code_highlight.zig": "",
-                "src/core/permissions/approval_prompt.zig": "",
+                "src/host/permissions/approval_prompt.zig": "",
                 "src/core/tooling/tool_admission.zig": "",
                 "src/core/tooling/file_mutation_contract.zig": "",
                 "src/host/permissions/auto_classifier.zig": "",
