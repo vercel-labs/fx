@@ -1215,6 +1215,9 @@ const App = struct {
         self.token_pass_check.deinit();
         InputSubmitRuntime.clearPendingSubmission(self, main_agent, "shutdown");
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
+        // Process exit skips the model cache's deinit, so a waiting
+        // `/model <name>` is dropped and traced here.
+        self.model_cache.dropHeldModelQuery("shutdown");
         // Quitting from a subagent's screen resumes its instance.
         AgentsAppRuntime.liftResumeIntent(self);
         // Children close first: they borrow main's session store.
@@ -5478,6 +5481,38 @@ test "fresh session resize preflight keeps a pending draft until geometry settle
     try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy.? == .carry_forward);
     try std.testing.expectEqual(paste_framing.Owner.decision_prompt, app.input_runtime.paste.owner);
     try std.testing.expectEqual(@as(usize, 4), app.input_runtime.paste.decision_bytes);
+}
+
+test "a /new whose scrollback handoff must wait keeps a waiting /model <name> until the switch goes ahead" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+    defer app.deinit();
+    try app.shell.enableShadowVt(alloc);
+    // With no frame painted yet, the geometry check passes and the switch
+    // reaches the scrollback handoff, which the full transcript holds.
+    app.terminal.alternate_screen_owner = .full_transcript;
+    defer app.terminal.alternate_screen_owner = .none;
+    try app.model_cache.holdModelQuery("carbon");
+
+    try app.newSession(app.screenAgent());
+
+    // The switch is deferred, so the chat and its waiting name stay.
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy != null);
+    try std.testing.expect(app.model_cache.holdsModelQuery());
+    try std.testing.expect(!app.model_cache.heldModelQueryIsStale());
 }
 
 test "partial session handoff resize cancels the pending transition without exiting" {
