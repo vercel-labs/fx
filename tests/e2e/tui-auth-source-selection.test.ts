@@ -12689,6 +12689,20 @@ tmuxTest("a team whose model list comes back unreadable is busy, not refused", a
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
+tmuxTest("a team page larger than 1 MiB still lists its teams", async () => {
+  // Full team objects carry many fields; 20 of them can pass 1 MiB.
+  const padded = (team: FakeTeam, n: number) => ({ ...team, description: `${n} ` + "x".repeat(60_000) }) as unknown as FakeTeam;
+  const teams = [padded(SAVED_TEAM, 0), ...Array.from({ length: 19 }, (_, n) => padded({ id: `team_pad${n}`, slug: `pad-${n}`, name: `Pad ${n}` }, n + 1))];
+  expect(JSON.stringify({ teams }).length).toBeGreaterThan(1024 * 1024);
+  const { authPath } = await startTeamReadiness({ team_saved: ["ok"] }, teams);
+  await openTeamColumnFromLogin("saved-team");
+  await session!.sendKeys("Enter");
+  await session!.waitForText("Changed Vercel team to Saved Team", TIMEOUT);
+  expect(collapsedText(await session!.captureFullScrollback())).not.toContain("temporarily unavailable");
+  expect(savedTeamId(authPath)).toBe("team_saved");
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}, 60_000);
+
 tmuxTest("a 401 on one team marks that team and never says to sign in again", async () => {
   const { authPath } = await startTeamReadiness({ team_saved: [401], team_next: ["ok"] });
   await openTeamColumnFromLogin("next-team");

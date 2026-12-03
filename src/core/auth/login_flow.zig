@@ -29,11 +29,13 @@ else
 const Allocator = std.mem.Allocator;
 const teams_endpoint = "https://api.vercel.com/v2/teams";
 /// A team list page returns full team objects, so it can far exceed the
-/// OAuth transport's default response limit. The transport reserves and
-/// zeroes this many bytes for each page, and fx reads up to
-/// `max_team_pages` pages, so the cap stays near what one page of 20 full
-/// team objects needs: about 52 KiB a team.
-const teams_response_max_bytes: usize = 1024 * 1024;
+/// OAuth transport's default response limit.
+const teams_response_max_bytes: usize = 4 * 1024 * 1024;
+/// The cap of a page's first request. The transport reserves and zeroes the
+/// whole cap for each request, and fx reads up to `max_team_pages` pages, so
+/// a page asks for 1 MiB, about 52 KiB for each of its 20 teams, and asks
+/// again with `teams_response_max_bytes` only when its reply is larger.
+const teams_page_first_max_bytes: usize = 1024 * 1024;
 /// Pages of `/v2/teams` fx reads, at the default 20 teams a page.
 const max_team_pages: usize = 10;
 const poll_wait_slice_ms: u64 = 100;
@@ -1989,12 +1991,19 @@ fn fetchTeamsPage(
     const auth_header = try alloc.print("Bearer {s}", .{access_token});
     defer secret.zeroAndFree(alloc, auth_header);
 
-    var response = try transport.execute(alloc, .{
+    const request: oauth_transport.Request = .{
         .method = .get,
         .url = url,
         .authorization = auth_header,
-        .max_response_bytes = teams_response_max_bytes,
-    });
+        .max_response_bytes = teams_page_first_max_bytes,
+    };
+    var response = transport.execute(alloc, request) catch |err| retry: {
+        if (err != error.OAuthResponseTooLarge) return err;
+        debug_trace.logf("auth", "team page asked again reason=reply_over_cap cap_bytes={d}", .{teams_page_first_max_bytes});
+        var larger = request;
+        larger.max_response_bytes = teams_response_max_bytes;
+        break :retry try transport.execute(alloc, larger);
+    };
     defer response.deinit(alloc);
     if (response.disposition != .accepted) return error.TeamRequestFailed;
     return alloc.dupe(u8, response.body);
@@ -3192,6 +3201,52 @@ test "a team sign-in's device page asks for the team, and a team id that is not 
     try addTeamToDevice(alloc, &complete, "team_Tt9");
     try std.testing.expectEqualStrings("https://vercel.com/oauth/device?user_code=U&team_id=team_Tt9", complete.verification_uri);
     try std.testing.expectEqualStrings("https://vercel.com/oauth/device?user_code=U&team_id=team_Tt9", complete.verification_uri_complete.?);
+}
+
+/// Serves one team page of `page_bytes` bytes, and refuses it, as the
+/// OAuth transport does, when the request's cap is smaller.
+const LargeTeamPageTransport = struct {
+    page_bytes: usize,
+    caps: std.ArrayList(usize) = .empty,
+
+    fn provider(self: *LargeTeamPageTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *LargeTeamPageTransport = @ptrCast(@alignCast(raw.?));
+        const cap = request.max_response_bytes.?;
+        try self.caps.append(std.testing.allocator, cap);
+        if (self.page_bytes > cap) return error.OAuthResponseTooLarge;
+        const head = "{\"teams\":[{\"id\":\"team_big\",\"slug\":\"big\",\"name\":\"Big\",\"padding\":\"";
+        const tail = "\"}]}";
+        const body = try alloc.alloc(u8, self.page_bytes);
+        @memcpy(body[0..head.len], head);
+        @memset(body[head.len .. body.len - tail.len], 'x');
+        @memcpy(body[body.len - tail.len ..], tail);
+        return .{ .disposition = .accepted, .body = body };
+    }
+};
+
+test "a team page over the first cap is asked for again with the full cap, and one over the full cap still fails" {
+    const alloc = std.testing.allocator;
+    var large: LargeTeamPageTransport = .{ .page_bytes = teams_page_first_max_bytes + teams_page_first_max_bytes / 2 };
+    defer large.caps.deinit(alloc);
+    var teams = try fetchTeams(alloc, large.provider(), "token", "https://vercel.test");
+    defer freeTeams(alloc, &teams);
+    try std.testing.expectEqual(@as(usize, 1), teams.items.len);
+    try std.testing.expectEqualSlices(usize, &.{ teams_page_first_max_bytes, teams_response_max_bytes }, large.caps.items);
+
+    var small: LargeTeamPageTransport = .{ .page_bytes = 4096 };
+    defer small.caps.deinit(alloc);
+    var one = try fetchTeams(alloc, small.provider(), "token", "https://vercel.test");
+    defer freeTeams(alloc, &one);
+    try std.testing.expectEqualSlices(usize, &.{teams_page_first_max_bytes}, small.caps.items);
+
+    var huge: LargeTeamPageTransport = .{ .page_bytes = teams_response_max_bytes + 1 };
+    defer huge.caps.deinit(alloc);
+    try std.testing.expectError(error.OAuthResponseTooLarge, fetchTeams(alloc, huge.provider(), "token", "https://vercel.test"));
+    try std.testing.expectEqual(@as(usize, 2), huge.caps.items.len);
 }
 
 /// Serves a team sign-in's requests: the team list, the issuer metadata,
