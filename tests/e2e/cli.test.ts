@@ -27,6 +27,7 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
   runFx,
+  runTeardown,
   runTeardownSync,
 } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
@@ -3418,16 +3419,18 @@ describe("cli: resumed token calibration", () => {
   // the resumed run after it.
   async function compactInsideTurn(next: () => Response, check: (turn: TracedRun, resumed: TracedRun) => void) {
     const home = createIsolatedTestHome();
-    let phase: "long" | "turn" | "resume" = "long";
-    let turnRequests = 0;
-    const gateway = startDynamicFakeGateway((_body) => {
-      if (phase === "long") return answer(longReply);
-      if (phase === "resume") return answer("RESUMED_REPLY", 500);
-      turnRequests += 1;
-      return turnRequests === 1 ? readNote(170_000) : next();
-    }, calibrationModels);
-    const ask = tracedAsk(home, gateway);
+    let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+    let bodyFailed = false;
     try {
+      let phase: "long" | "turn" | "resume" = "long";
+      let turnRequests = 0;
+      gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "resume") return answer("RESUMED_REPLY", 500);
+        turnRequests += 1;
+        return turnRequests === 1 ? readNote(170_000) : next();
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
       const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
       expect(first.code, first.stderr).toBe(0);
       const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
@@ -3439,9 +3442,17 @@ describe("cli: resumed token calibration", () => {
       const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_RESUMED Go on.");
       expect(resumed.code, resumed.stderr).toBe(0);
       check(turn, resumed);
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      gateway.stop();
-      cleanupIsolatedTestHome(home);
+      runTeardownSync(
+        [
+          ["gateway.stop", () => gateway?.stop()],
+          ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+        ],
+        bodyFailed,
+      );
     }
   }
 
@@ -12212,66 +12223,72 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   /** Runs `fx ask` with `args`, its stdin on a PTY. The test hangs that PTY up while the model's first request is held, and the request then answers with a shell call that needs approval. */
   async function askHungUpBeforeApproval(args: string[]) {
     const home = realpathSync(createIsolatedTestHome());
-    const workspace = join(home, "work");
-    mkdirSync(workspace);
-    mkdirSync(join(home, ".fx"), { recursive: true });
-    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "ask", sandbox: "none" }));
-    const marker = join(workspace, "must-not-run.txt");
-    const dir = join(home, "pty");
-    mkdirSync(join(dir, "holder"), { recursive: true });
-    let requestHeld!: () => void;
-    const held = new Promise<void>((resolve) => {
-      requestHeld = resolve;
-    });
-    let releaseAnswer!: () => void;
-    const answerReady = new Promise<void>((resolve) => {
-      releaseAnswer = resolve;
-    });
-    const gateway = startFakeGateway([
-      async () => {
-        requestHeld();
-        await answerReady;
-        return fakeShellRun("hangup-approval-call", `touch ${JSON.stringify(marker)}`, { timeout_ms: 600_000 });
-      },
-      fakeGatewayFinalText("answered after the hang-up\n"),
-    ]);
-    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
-    const stdoutPath = join(dir, "stdout.txt");
-    const stderrPath = join(dir, "stderr.txt");
-    const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
-    const fx = Bun.spawn(
-      ["/bin/sh", "-c", 'bin="$1"; tty="$2"; out="$3"; err="$4"; shift 4; exec "$bin" ask "$@" 0<"$tty" 1>"$out" 2>"$err"', "sh", FX_BIN, ttyPath, stdoutPath, stderrPath, ...args],
-      {
-        cwd: workspace,
-        env: fxChildEnv({
-          HOME: home,
-          FX_HOME: join(home, ".fx"),
-          AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
-          FX_MODEL: FAKE_GATEWAY_MODEL,
-          FX_DISABLE_KEYCHAIN: "1",
-          FX_TEST_SKIP_ONBOARDING: "1",
-          FX_AUTO_UPGRADE: "0",
-          FX_SOUND: "0",
-          FX_NO_OPEN_BROWSER: "1",
-          FX_GATEWAY_BASE_URL: gateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-        }),
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
-      },
-    );
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      fx.kill("SIGKILL");
-    }, 45_000);
+    let gateway: ReturnType<typeof startFakeGateway> | undefined;
+    let holder: Awaited<ReturnType<typeof PtySession.launch>> | undefined;
+    let fx: ReturnType<typeof Bun.spawn> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let bodyFailed = false;
     try {
-      await Promise.race([held, fx.exited]);
+      const workspace = join(home, "work");
+      mkdirSync(workspace);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "ask", sandbox: "none" }));
+      const marker = join(workspace, "must-not-run.txt");
+      const dir = join(home, "pty");
+      mkdirSync(join(dir, "holder"), { recursive: true });
+      let requestHeld!: () => void;
+      const held = new Promise<void>((resolve) => {
+        requestHeld = resolve;
+      });
+      let releaseAnswer!: () => void;
+      const answerReady = new Promise<void>((resolve) => {
+        releaseAnswer = resolve;
+      });
+      gateway = startFakeGateway([
+        async () => {
+          requestHeld();
+          await answerReady;
+          return fakeShellRun("hangup-approval-call", `touch ${JSON.stringify(marker)}`, { timeout_ms: 600_000 });
+        },
+        fakeGatewayFinalText("answered after the hang-up\n"),
+      ]);
+      holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+      const stdoutPath = join(dir, "stdout.txt");
+      const stderrPath = join(dir, "stderr.txt");
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      fx = Bun.spawn(
+        ["/bin/sh", "-c", 'bin="$1"; tty="$2"; out="$3"; err="$4"; shift 4; exec "$bin" ask "$@" 0<"$tty" 1>"$out" 2>"$err"', "sh", FX_BIN, ttyPath, stdoutPath, stderrPath, ...args],
+        {
+          cwd: workspace,
+          env: fxChildEnv({
+            HOME: home,
+            FX_HOME: join(home, ".fx"),
+            AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          }),
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        },
+      );
+      let timedOut = false;
+      const activeFx = fx;
+      timer = setTimeout(() => {
+        timedOut = true;
+        activeFx.kill("SIGKILL");
+      }, 45_000);
+      await Promise.race([held, activeFx.exited]);
       holder.hangUp();
       releaseAnswer();
-      const code = await fx.exited;
+      const code = await activeFx.exited;
       return {
         timedOut,
         code,
@@ -12279,12 +12296,20 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         stderr: readFileSync(stderrPath, "utf8"),
         requests: gateway.requests.length,
       };
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      clearTimeout(timer);
-      if (fx.exitCode === null) fx.kill("SIGKILL");
-      await holder.dispose();
-      gateway.stop();
-      cleanupIsolatedTestHome(home);
+      await runTeardown(
+        [
+          ["clearTimeout", () => { if (timer) clearTimeout(timer); }],
+          ["kill fx", () => { if (fx && fx.exitCode === null) fx.kill("SIGKILL"); }],
+          ["holder.dispose", () => holder?.dispose()],
+          ["gateway.stop", () => gateway?.stop()],
+          ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+        ],
+        bodyFailed,
+      );
     }
   }
 
