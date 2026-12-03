@@ -224,6 +224,19 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
 
+    def test_a_script_in_a_folder_whose_name_starts_with_a_dash_still_runs(self) -> None:
+        # dirname -- gives -tree/scripts, which source reads as an option
+        # unless -- comes first.
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"-tree/scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "--", "-tree/scripts/check-public-surface.sh"], cwd=self.root, env=self.env, capture_output=True
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
     def test_a_finding_is_reported_with_cdpath_exported(self) -> None:
         for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
             self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())

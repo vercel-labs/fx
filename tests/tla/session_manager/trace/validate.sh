@@ -15,7 +15,7 @@ if [ "$#" -ne 2 ]; then
 fi
 spec=$1
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-trace=$(CDPATH='' cd -- "$(dirname -- "$2")" && pwd)/$(basename "$2")
+trace=$(CDPATH='' cd -- "$(dirname -- "$2")" && pwd)/$(basename -- "$2")
 
 for f in "$here/../$spec.tla" "$here/${spec}Trace.tla" "$here/${spec}Trace.cfg" "$trace"; do
     if [ ! -f "$f" ]; then
@@ -32,7 +32,7 @@ jar=$tlc_jar
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/session-manager-trace.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-cp "$here/../$spec.tla" "$here/${spec}Trace.tla" "$here/${spec}Trace.cfg" "$work/"
+cp -- "$here/../$spec.tla" "$here/${spec}Trace.tla" "$here/${spec}Trace.cfg" "$work/"
 python3 "$here/to_tla.py" "$trace" "$work/TraceData.tla" || exit 2
 steps=$(grep -c . "$trace" || true)
 
