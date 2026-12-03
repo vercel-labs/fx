@@ -55,6 +55,9 @@ build_retry_filter() {
           recapNames.push(rfm[1]);
           continue;
         }
+        if (/^\s+\^ /.test(line)) {
+          continue;
+        }
         inRecap = false;
         recapExpected = null;
       }

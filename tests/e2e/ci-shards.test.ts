@@ -759,4 +759,53 @@ for (let i = 1; i <= 15; i += 1) {
       expect(runs.filter((r) => r.startsWith("instant-"))).toHaveLength(30);
     });
   });
+
+  test("keeps targeted retry when a timed-out test precedes another failure in the recap", () => {
+    withFixtureDir((dir, runScript) => {
+      const logPath = join(dir, "runs.log");
+      const markerA = join(dir, "timeout-once");
+      const markerB = join(dir, "second-fail-once");
+      writeFileSync(
+        join(dir, "recap-timeout.test.ts"),
+        `import { test, expect } from "bun:test";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+const log = ${JSON.stringify(logPath)};
+const markerA = ${JSON.stringify(markerA)};
+const markerB = ${JSON.stringify(markerB)};
+for (let i = 1; i <= 25; i += 1) {
+  test(\`passing #\${i}\`, () => {
+    appendFileSync(log, \`pass-\${i}\\n\`);
+    expect(1).toBe(1);
+  });
+}
+test("timeout first", async () => {
+  appendFileSync(log, "timeout-first\\n");
+  if (!existsSync(markerA)) {
+    writeFileSync(markerA, "1");
+    await Bun.sleep(150);
+  }
+  expect(1).toBe(1);
+}, 30);
+test("expect second", () => {
+  appendFileSync(log, "expect-second\\n");
+  if (!existsSync(markerB)) {
+    writeFileSync(markerB, "1");
+    expect(1).toBe(2);
+  }
+});
+`,
+      );
+
+      const res = runScript(["recap-timeout.test.ts"]);
+      const out = res.stdout.toString("utf8") + res.stderr.toString("utf8");
+      expect(res.exitCode).toBe(0);
+      expect(out).toContain("2 tests failed:");
+      expect(out).toContain("Retrying 2 failed E2E test(s) after resetting tmux: recap-timeout.test.ts");
+      expect(out).toContain("::warning title=E2E passed only on retry::recap-timeout.test.ts");
+      const runs = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(runs.filter((r) => r.startsWith("pass-"))).toHaveLength(25);
+      expect(runs.filter((r) => r === "timeout-first")).toHaveLength(2);
+      expect(runs.filter((r) => r === "expect-second")).toHaveLength(2);
+    });
+  });
 });
