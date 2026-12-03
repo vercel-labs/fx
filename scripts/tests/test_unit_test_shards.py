@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import pathlib
 import re
 import subprocess
@@ -7,6 +8,8 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr
+from unittest import mock
 
 from scripts import unit_test_shards as shards
 from scripts.tests.workflow_text import workflow_files
@@ -508,6 +511,29 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertEqual(1, len(found), found)
             self.assertIn("core/mcp/mcp_json", found[0])
             self.assertIn("nothing: no file imports it", found[0])
+
+    def test_check_prints_its_problems_safely(self) -> None:
+        # A listed import comes from the repository, so its control bytes print
+        # as \xNN and cannot drive the terminal.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text({"missing\x1b]52;c;aGk=\x07": 1}), encoding="utf-8")
+            stderr = io.StringIO()
+            with mock.patch.object(shards, "SRC", src), mock.patch.object(shards, "outside_problems", return_value=[]), \
+                    redirect_stderr(stderr):
+                status = shards.run(["unit_test_shards", "check", "3"])
+        self.assertEqual(1, status)
+        self.assertNotIn("\x1b", stderr.getvalue())
+        self.assertNotIn("\x07", stderr.getvalue())
+        self.assertIn("imports src/missing\\x1b]52;c;aGk=\\x07.zig, which is gone", stderr.getvalue())
+
+    def test_a_usage_error_prints_its_arguments_safely(self) -> None:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            status = shards.main(["unit_test_shards", "check", "\x1b[2J\x07"])
+        self.assertEqual(2, status)
+        self.assertNotIn("\x1b", stderr.getvalue())
+        self.assertIn("error: the shard index and count must be whole numbers, not \\x1b[2J\\x07", stderr.getvalue())
 
     def test_main_outside_list_with_unreached_entries_fails(self) -> None:
         main_outside = {

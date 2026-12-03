@@ -37,7 +37,7 @@ import re
 import sys
 from collections import defaultdict
 
-from scripts.zig_imports import import_paths
+from scripts.zig_imports import display, import_paths
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -399,7 +399,7 @@ def main(argv: list[str]) -> int:
     if (len(argv) == 4 and argv[1] == "filters") or (len(argv) == 3 and argv[1] == "check"):
         problem = usage_error(argv)
         if problem is not None:
-            print(f"error: {problem}", file=sys.stderr)
+            print(f"error: {display(problem)}", file=sys.stderr)
             print(__doc__, file=sys.stderr)
             return 2
     return run(argv)
@@ -414,8 +414,9 @@ def run(argv: list[str]) -> int:
         names = test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
         found = imports_problems(SRC, files) + outside_problems() + problems(files, int(argv[2]), names)
+        # A problem names paths and imports from the repository.
         for line in found:
-            print(line, file=sys.stderr)
+            print(display(line), file=sys.stderr)
         return 1 if found else 0
     if len(argv) == 2 and argv[1] == "imports":
         sys.stdout.write(imports_text(test_files()))
