@@ -27,8 +27,8 @@ The host, src/main.zig and the files under src/core/app/ and src/core/cli/,
 also reaches libfx's engine only through lib.zig (plan row L16). The engine is
 the files the plan sends to libfx/: src/core/agent/, session/, compactor/,
 subagent/, skills/, mcp/, tooling/ and permissions/, less the files the plan
-keeps on the host (tooling/tool_admission.zig, tooling/file_mutation* and
-permissions/auto_classifier*) and the screen code that goes to the TUI. Each
+keeps on the host (tooling/tool_admission.zig and tooling/file_mutation*) and
+the screen code that goes to the TUI. Each
 direct import the host still makes is a line of scripts/libfx-host-baseline.txt,
 so the check fails on a new one and on a line that no longer matches an import,
 and the baseline only shrinks. An area whose imports all go through lib.zig is
@@ -71,11 +71,10 @@ ENGINE_AREAS = (
     ("tool runner", ("src/core/tooling/",)),
     ("permissions", ("src/core/permissions/",)),
 )
-# The plan keeps these on the host (docs: tool admission, file mutation checks, the auto reviewer).
+# The plan keeps these on the host (docs: tool admission and file mutation checks).
 HOST_KEPT = (
     "src/core/tooling/tool_admission.zig",
     "src/core/tooling/file_mutation",
-    "src/core/permissions/auto_classifier",
 )
 # Screen code in engine folders; the TUI split moves it, so it gets no lib.zig name.
 TUI_BOUND = (

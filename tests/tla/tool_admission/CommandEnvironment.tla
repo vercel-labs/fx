@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* What an automatic command review tells the reviewer about the shell     *)
 (* that will run the command (src/core/tooling/tool_admission.zig          *)
-(* reviewRequestForCall and src/core/permissions/auto_classifier.zig       *)
+(* reviewRequestForCall and src/host/permissions/auto_classifier.zig       *)
 (* serializeEvidence).                                                     *)
 (*                                                                         *)
 (* One shell call at a time is admitted. A routine command runs without    *)

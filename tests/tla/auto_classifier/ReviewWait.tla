@@ -1,7 +1,7 @@
 ------------------------------ MODULE ReviewWait ------------------------------
 (***************************************************************************)
 (* What fx does with one auto-mode action when its safety review cannot   *)
-(* reach the reviewer (src/core/permissions/auto_classifier.zig            *)
+(* reach the reviewer (src/host/permissions/auto_classifier.zig            *)
 (* Reviewer.decide, src/core/permissions/review_retry.zig, and             *)
 (* src/core/tooling/tool_admission.zig promptUnavailableReview).           *)
 (*                                                                         *)
