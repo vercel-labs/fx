@@ -28,7 +28,6 @@ src/core/subagent/
 !src/core/subagent/delivery_test_controls.zig
 
 src/core/mcp/
-!src/core/mcp/operation_control.zig
 
 # MCP's core and client protocol; src/mcp/io/ and the engine's top files stay with the host.
 src/mcp/core/

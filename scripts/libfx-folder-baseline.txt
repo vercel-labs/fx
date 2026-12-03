@@ -28,7 +28,7 @@ src/libfx/lib.zig -> src/core/hosts/host_attachments.zig
 src/libfx/lib.zig -> src/core/hosts/runtime_profile.zig
 src/libfx/lib.zig -> src/core/hosts/target.zig
 src/libfx/lib.zig -> src/core/hosts/wasm_panic.zig
-src/libfx/lib.zig -> src/core/mcp/operation_control.zig
+src/libfx/lib.zig -> src/host/mcp/operation_control.zig
 src/libfx/lib.zig -> src/core/output/activity_status.zig
 src/libfx/lib.zig -> src/core/output/compaction_activity.zig
 src/libfx/lib.zig -> src/core/output/output_contracts.zig
