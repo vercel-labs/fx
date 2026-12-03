@@ -410,8 +410,12 @@ const ShellCommand = struct {
         ansi_c,
         /// `` `...` ``, which ends at the next backquote a backslash does not quote.
         backquote,
-        /// `$(...)`, or a `(` inside one: a command of its own.
+        /// `$(...)`, `<(...)`, or `>(...)`: a command of its own, after which
+        /// the word goes on, so a `#` right after its `)` starts no comment.
         command,
+        /// A `(` inside a command: a subshell, after whose `)` a new word
+        /// starts, so a `#` there starts a comment.
+        subshell,
         /// `${...}`.
         parameter,
     };
@@ -444,9 +448,14 @@ const ShellCommand = struct {
     /// outside single quotes and comments, or through a quote or substitution
     /// still open.
     fn continuesAfter(self: *ShellCommand, line: []const u8) bool {
+        // Whether the byte before is a `<` or `>` that a command reads, so a
+        // `(` right after it opens a process substitution.
+        var after_angle = false;
         var i: usize = 0;
         while (i < line.len) : (i += 1) {
             const byte = line[i];
+            const follows_angle = after_angle;
+            after_angle = false;
             const innermost: ?Context = if (self.depth == 0) null else self.open[self.depth - 1];
             if (byte == '\\' and innermost != .single) {
                 // The removed newline joins the next line to this word.
@@ -482,28 +491,34 @@ const ShellCommand = struct {
                     '$' => expansion(next, !self.inDoubleQuotes()),
                     else => .word,
                 },
-                .command => switch (byte) {
-                    '(' => .{ .opens = .command },
+                .command, .subshell => switch (byte) {
+                    '(' => .{ .opens = if (follows_angle) .command else .subshell },
                     ')' => .closes,
                     else => self.commandStep(byte, next),
                 },
             } else switch (byte) {
-                '(', ')' => .separator,
+                '(' => if (follows_angle) .{ .opens = .command } else .separator,
+                ')' => .separator,
                 else => self.commandStep(byte, next),
             };
             switch (step) {
                 .word => self.word_start = false,
-                .separator => self.word_start = true,
+                .separator => {
+                    self.word_start = true;
+                    after_angle = byte == '<' or byte == '>';
+                },
                 .opens => |context| {
                     if (self.depth == max_depth) return false;
                     self.open[self.depth] = context;
                     self.depth += 1;
                     if (byte == '$') i += 1;
-                    self.word_start = context == .command;
+                    self.word_start = context == .command or context == .subshell;
                 },
                 .closes => {
                     self.depth -= 1;
-                    self.word_start = false;
+                    // The word goes on after quotes or a part that closes in
+                    // it, and a new one starts after a subshell.
+                    self.word_start = self.open[self.depth] == .subshell;
                 },
                 // A comment ends the line. Inside `$(...)` the command goes on.
                 .comment => return self.depth > 0,
@@ -513,9 +528,13 @@ const ShellCommand = struct {
         // carried onto this empty line is followed by the newline and opens
         // nothing: in `$\<newline><newline>(`, the `(` is plain.
         self.pending_dollar = null;
-        // Inside `$(...)` the newline ends the word, so a `#` that starts the
-        // next line starts a comment. Inside quotes it is part of the word.
-        if (self.depth > 0 and self.open[self.depth - 1] == .command) self.word_start = true;
+        // Inside `$(...)` or a subshell in it, the newline ends the word, so a
+        // `#` that starts the next line starts a comment. Inside quotes it is
+        // part of the word.
+        if (self.depth > 0) switch (self.open[self.depth - 1]) {
+            .command, .subshell => self.word_start = true,
+            else => {},
+        };
         return self.depth > 0;
     }
 
@@ -540,7 +559,7 @@ const ShellCommand = struct {
             .single, .ansi_c, .backquote => null,
             .double => false,
             .parameter => !self.inDoubleQuotes(),
-            .command => true,
+            .command, .subshell => true,
         };
     }
 
@@ -563,7 +582,7 @@ const ShellCommand = struct {
             i -= 1;
             switch (self.open[i]) {
                 .double => return true,
-                .command => return false,
+                .command, .subshell => return false,
                 else => {},
             }
         }
@@ -1555,6 +1574,46 @@ test "a # that starts a line inside $(...) starts a comment" {
         "x=$(echo a\n# 1) step\necho b)\necho next\n" ++
             "y=$(echo a\n# don't print\necho b)\necho after\n" ++
             "z=$(echo \"a\nb\"#c)\necho end\n",
+    );
+}
+
+test "a # after a subshell's ) starts a comment, and after a process substitution's ) it does not" {
+    // dash, bash, and zsh read `# don't` after the subshell's `)` as a
+    // comment, so its `'` opens nothing, and the command ends at the `)` of
+    // its `$(...)`.
+    try expectPromptedCommands(
+        "$ echo $( (echo 2)# don't\n" ++
+            ")\n" ++
+            "2\n" ++
+            "$ echo next\n" ++
+            "next\n",
+        "echo $( (echo 2)# don't\n)\necho next\n",
+    );
+    // bash and zsh read `<(echo 1)#2`, `2>(cat)#x`, and `$(( 1 + 1 ))#2` as
+    // one word each, also inside `$(...)`, so the `'` after each opens a quote
+    // that goes on to the next line, and a `)` after one closes its `$(...)`.
+    try expectPromptedCommands(
+        "$ echo <(echo 1)#2 'a\n" ++
+            "b'\n" ++
+            "/dev/fd/63#2 a\n" ++
+            "b\n" ++
+            "$ echo 2>(cat)#x 'a\n" ++
+            "b'\n" ++
+            "2/dev/fd/63#x a\n" ++
+            "b\n" ++
+            "$ echo $(printf %s <(echo 1)#2)\n" ++
+            "/dev/fd/63#2\n" ++
+            "$ echo $(( 1 + 1 ))#2 'a\n" ++
+            "b'\n" ++
+            "2#2 a\n" ++
+            "b\n" ++
+            "$ echo next\n" ++
+            "next\n",
+        "echo <(echo 1)#2 'a\nb'\n" ++
+            "echo 2>(cat)#x 'a\nb'\n" ++
+            "echo $(printf %s <(echo 1)#2)\n" ++
+            "echo $(( 1 + 1 ))#2 'a\nb'\n" ++
+            "echo next\n",
     );
 }
 
