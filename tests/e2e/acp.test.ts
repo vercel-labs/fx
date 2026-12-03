@@ -27387,6 +27387,118 @@ test("ACP runs a session's hooks when the profile's entry for its folder turns e
   }
 }, 45000);
 
+const FOLDER_LAUNCH_MODEL = "spacexai/grok-4.7";
+const FOLDER_SESSION_MODEL = "zai/glm-5.3";
+
+/// A catalog with the launch folder's model, which has a fast lane, and the session folder's model, which has one only when `sessionFast`.
+function folderModelCatalog(sessionFast: boolean) {
+  return [
+    { id: FOLDER_LAUNCH_MODEL, type: "language", tags: ["tool-use"], pricing: { fast: { input: "0.1", output: "0.2" } } },
+    { id: FOLDER_SESSION_MODEL, type: "language", tags: ["tool-use"], ...(sessionFast ? { pricing: { fast: { input: "0.1", output: "0.2" } } } : {}) },
+  ];
+}
+
+test("ACP gives a session the model the profile's entry for its folder saves for the connection's provider", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-model-");
+  const gateway = startFakeGateway([finalText("Done.")], { models: folderModelCatalog(false) });
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { models: { gateway: FOLDER_LAUNCH_MODEL } }, { models: { gateway: FOLDER_SESSION_MODEL } });
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access", env: { FX_MODEL: undefined } });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(currentOption(run.created, "model")).toBe(FOLDER_SESSION_MODEL);
+    expect(gateway.requests[0]!.headers.get("ai-language-model-id")).toBe(FOLDER_SESSION_MODEL);
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP turns fast mode on for a session whose folder's profile entry turns it on for that folder's model", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-fast-");
+  const gateway = startFakeGateway([finalText("Done.")], { models: folderModelCatalog(true) });
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(
+      root,
+      { models: { gateway: FOLDER_LAUNCH_MODEL }, fast_mode: false },
+      { models: { gateway: FOLDER_SESSION_MODEL }, fast_mode: true },
+    );
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access", env: { FX_MODEL: undefined } });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(currentOption(run.created, "model")).toBe(FOLDER_SESSION_MODEL);
+    expect(currentOption(run.created, "fast")).toBe("true");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+// A known limit: `--fast` is checked at `initialize` against the launch
+// folder's model only. A session whose folder's model has no fast lane keeps
+// fast mode set, and the model's capabilities hide it, as they do for any
+// model that lacks the lane.
+test("ACP hides fast mode for a session whose folder's model has no fast lane when fx acp starts with --fast", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-fast-flag-");
+  const gateway = startFakeGateway([finalText("Done.")], { models: folderModelCatalog(false) });
+  let client: AcpClient | undefined;
+  try {
+    writeFolderEntries(root, { models: { gateway: FOLDER_LAUNCH_MODEL } }, { models: { gateway: FOLDER_SESSION_MODEL } });
+    const run = await promptInOtherFolder(root, gateway, "Hello.", { mode: "full-access", env: { FX_MODEL: undefined }, args: ["acp", "--fast"] });
+    client = run.client;
+    expect(run.stopReason).toBe("end_turn");
+    expect(currentOption(run.created, "model")).toBe(FOLDER_SESSION_MODEL);
+    expect(currentOption(run.created, "fast")).toBeUndefined();
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+// A client that joins a session works with the session's own settings, from
+// the session's folder, not with those of the folder its own connection
+// started in.
+test("ACP gives a joined client the model and tool placement of the session's folder", async () => {
+  const root = createShortIsolatedRoot("fxfj-");
+  const gateway = startFakeGateway([finalText("TURN_ONE_DONE"), finalText("JOINED_TURN_DONE")], { models: folderModelCatalog(false) });
+  let owner: AcpClient | undefined;
+  let follower: LeaderSocketClient | undefined;
+  try {
+    writeFolderEntries(
+      root,
+      { models: { gateway: FOLDER_LAUNCH_MODEL }, tool_placement: { glob_files: "direct" } },
+      { models: { gateway: FOLDER_SESSION_MODEL }, tool_placement: { glob_files: "toolbox" } },
+    );
+    owner = await AcpClient.create({ cwd: root.workspace, env: { ...leaderEnv(root, gateway), FX_MODEL: undefined } });
+    const { sessionId } = await publishLedSession(owner, "TURN_ONE_PROMPT", { cwd: root.external });
+    const record = JSON.parse(sessionLock(root.home, sessionId)) as { socket: string };
+    follower = await LeaderSocketClient.connect(record.socket);
+    await follower.request("initialize", { protocolVersion: 1, clientCapabilities: fxClientCapabilities });
+    const loaded = await follower.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] });
+    expect(loaded.answer.error).toBeUndefined();
+    expect(currentOption(loaded.answer, "model")).toBe(FOLDER_SESSION_MODEL);
+    const prompted = await follower.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "JOINED_PROMPT" }] });
+    expect(prompted.answer.result?.stopReason).toBe("end_turn");
+    expect(gateway.requests).toHaveLength(2);
+    for (const request of gateway.requests) {
+      expect(request.headers.get("ai-language-model-id")).toBe(FOLDER_SESSION_MODEL);
+      const tools = (JSON.parse(request.body).tools ?? []).map((tool: any) => tool.name);
+      expect(tools).not.toContain("glob_files");
+    }
+  } finally {
+    follower?.close();
+    await owner?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
+
 /// Every file under `dir` and its bytes, by path relative to `dir`.
 function folderFiles(dir: string): Map<string, string> {
   const files = new Map<string, string>();
