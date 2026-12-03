@@ -13,6 +13,7 @@ const skill_contract = @import("skill_contract.zig");
 const context_limits = @import("../config/context_limits.zig");
 const build_options = @import("build_options");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const CleanupGroup = if (build_options.libfx) struct {} else mods.mod_pins.CleanupGroup;
 
 /// The pins one loader holds (`mods/mod_pins.zig`). Empty in libfx, which has no mods.
 pub const ModPinsSet = if (build_options.libfx) struct {} else mods.ModPins;
@@ -2366,14 +2367,15 @@ fn pinsOf(generation: *const CatalogGeneration) ?*const ModPinsSet {
 
 /// Frees a generation that no lease reads, on the owner thread. Its pins are
 /// released here without waiting on any lock. The store cleanup of the versions
-/// that `current` does not pin runs on a detached thread, because it may wait
-/// on another fx's lock. Plain `deinit` covers shutdown, where no cleanup runs.
-fn releaseGeneration(generation: *CatalogGeneration, current: ?*const ModPinsSet) void {
+/// that `current` does not pin runs as a task in the runtime's cleanup group,
+/// because it may wait on another fx's lock, and `deinit` waits for that task.
+/// Plain `deinit` covers shutdown, where no new cleanup starts.
+fn releaseGeneration(self: *Runtime, generation: *CatalogGeneration, current: ?*const ModPinsSet) void {
     if (comptime !build_options.libfx) {
         if (generation.catalog.mod_pins) |pins| {
             generation.catalog.mod_pins = null;
             var set = pins;
-            handOffCleanup(generation.alloc, &set, current);
+            handOffCleanup(self, generation.alloc, &set, current);
         }
     }
     generation.release();
@@ -2381,7 +2383,7 @@ fn releaseGeneration(generation: *CatalogGeneration, current: ?*const ModPinsSet
 
 /// Releases `set` and starts its store cleanup. A cleanup that cannot start is
 /// dropped; the next change of that mod collects its old versions.
-fn handOffCleanup(alloc: Allocator, set: *ModPinsSet, current: ?*const ModPinsSet) void {
+fn handOffCleanup(self: *Runtime, alloc: Allocator, set: *ModPinsSet, current: ?*const ModPinsSet) void {
     const root = alloc.dupe(u8, set.resolved_root orelse "") catch {
         set.deinit(alloc);
         debug_trace.logf("skills", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
@@ -2393,7 +2395,7 @@ fn handOffCleanup(alloc: Allocator, set: *ModPinsSet, current: ?*const ModPinsSe
         mods.mod_pins.freeCleanupNames(alloc, names);
         return;
     }
-    mods.mod_pins.collectDetached(alloc, root, names, mods.realModPinsOps());
+    self.cleanup.start(alloc, io_mod.getIo(), root, names, mods.realModPinsOps());
 }
 
 pub const Runtime = struct {
@@ -2417,6 +2419,9 @@ pub const Runtime = struct {
     pending_refresh_action: ?PendingRefreshAction = null,
     refresh_task: ?*CatalogRefreshTask = null,
     refresh_pending: ?PendingRefresh = null,
+    /// Store cleanup jobs started when a catalog's mod pins were released.
+    /// `deinit` waits for them.
+    cleanup: CleanupGroup = .{},
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         if (self.refresh_task) |task| task.deinit();
@@ -2430,6 +2435,7 @@ pub const Runtime = struct {
         self.retired_catalogs.deinit(alloc);
         self.menu.close();
         self.menu_index.deinit(alloc);
+        if (comptime !build_options.libfx) self.cleanup.deinit();
     }
 
     pub fn requestRefresh(
@@ -2667,7 +2673,7 @@ pub const Runtime = struct {
                 continue;
             }
             _ = self.retired_catalogs.swapRemove(index);
-            releaseGeneration(retired, if (self.active_catalog) |active| pinsOf(active) else null);
+            releaseGeneration(self, retired, if (self.active_catalog) |active| pinsOf(active) else null);
         }
     }
 
@@ -2740,7 +2746,7 @@ pub const Runtime = struct {
         // that walks the store never holds the catalog lock.
         var stale: ?*CatalogGeneration = null;
         var stale_next: ?*CatalogGeneration = null;
-        defer if (stale) |gone| releaseGeneration(gone, if (stale_next) |next| pinsOf(next) else null);
+        defer if (stale) |gone| releaseGeneration(self, gone, if (stale_next) |next| pinsOf(next) else null);
         self.catalog_mutex.lockUncancelable(io_mod.getIo());
         defer self.catalog_mutex.unlock(io_mod.getIo());
         const next = try CatalogGeneration.create(alloc, generation, catalog.*);
@@ -6970,8 +6976,7 @@ test "a mod label survives the compact copy of a known catalog" {
 
 test "a lease on an old catalog keeps its mod version on disk until the lease ends" {
     if (comptime build_options.libfx) return error.SkipZigTest;
-    // page_allocator: the detached cleanup frees with this allocator after pollRefresh returns.
-    const alloc = std.heap.page_allocator;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
@@ -7033,8 +7038,7 @@ fn waitForAbsentForTest(path: []const u8) bool {
 
 test "a generation free on the owner thread takes no store lock, and the background cleanup deletes the old version" {
     if (comptime build_options.libfx) return error.SkipZigTest;
-    // page_allocator: the detached cleanup frees with this allocator after the test body returns.
-    const alloc = std.heap.page_allocator;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
@@ -7093,4 +7097,78 @@ test "a generation free on the owner thread takes no store lock, and the backgro
     store_lock.release(ops.io);
     try std.testing.expect(waitForAbsentForTest(old_path));
     try std.testing.expect(dirExistsForTest(runtime.items[0].path));
+}
+
+/// Waits up to `test_refresh_wait_ms` for exactly `count` store cleanup jobs to be running.
+fn waitForCleanupJobsForTest(count: usize) bool {
+    const deadline_ms = io_mod.milliTimestamp() + test_refresh_wait_ms;
+    while (mods.mod_pins.cleanupJobsRunningForTest() != count) {
+        if (io_mod.milliTimestamp() >= deadline_ms) return false;
+        // A job gives no signal when it starts or ends, so the test polls its count.
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    return true;
+}
+
+test "Runtime.deinit waits for a cleanup job that still waits on another fx's store lock" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
+    try writeTempFile(&tmp, "src/v1/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
+    try writeTempFile(&tmp, "src/v1/skills/alpha-skill/SKILL.md", "---\nname: alpha-skill\ndescription: one\n---\nbody\n");
+    try writeTempFile(&tmp, "src/v2/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
+    try writeTempFile(&tmp, "src/v2/skills/alpha-skill/SKILL.md", "---\nname: alpha-skill\ndescription: two\n---\nbody\n");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
+    defer alloc.free(managed_root);
+    const mods_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_root);
+    const v1 = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src/v1");
+    defer alloc.free(v1);
+    const v2 = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src/v2");
+    defer alloc.free(v2);
+    const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
+
+    try std.testing.expectEqual(mods.store.Outcome.ok, try mods.add(alloc, mods_root, "alpha", v1));
+    var runtime: Runtime = .{};
+    var deinited = false;
+    defer if (!deinited) runtime.deinit(alloc);
+    try runtime.replaceLoaded(alloc, try alloc.dupe(u8, managed_root), &.{}, &.{});
+    _ = try runtime.requestRefresh(alloc, home_root, home_root, policy);
+    try std.testing.expect(try waitForAdoptedRefreshForTest(&runtime, alloc, home_root, policy));
+
+    var lease = runtime.acquireCatalog();
+    var lease_held = true;
+    defer if (lease_held) lease.deinit();
+    try std.testing.expectEqual(mods.store.Outcome.ok, try mods.update(alloc, mods_root, "alpha", v2));
+    _ = try runtime.requestRefresh(alloc, home_root, home_root, policy);
+    try std.testing.expect(try waitForAdoptedRefreshForTest(&runtime, alloc, home_root, policy));
+
+    // Another fx holds the mod's store lock, so the cleanup job waits on it.
+    const ops = mods.realOps();
+    var store_lock = switch (try ops.acquire_lock(ops.ctx, ops.io, mods_root, "alpha", ops.lock_deadline_ms)) {
+        .acquired => |lock| lock,
+        .busy => return error.TestUnexpectedResult,
+    };
+    var store_lock_held = true;
+    defer if (store_lock_held) store_lock.release(ops.io);
+
+    lease_held = false;
+    lease.deinit();
+    _ = try runtime.pollRefresh(alloc, home_root, policy);
+    try std.testing.expect(waitForCleanupJobsForTest(1));
+
+    // The owner's deinit must not return while that job still runs.
+    deinited = true;
+    runtime.deinit(alloc);
+    const running_after_deinit = mods.mod_pins.cleanupJobsRunningForTest();
+
+    store_lock_held = false;
+    store_lock.release(ops.io);
+    try std.testing.expect(waitForCleanupJobsForTest(0));
+    try std.testing.expectEqual(@as(usize, 0), running_after_deinit);
 }

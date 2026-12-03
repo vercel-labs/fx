@@ -1236,6 +1236,24 @@ async function waitForPane(session: TmuxSession, check: (pane: string) => boolea
   }
 }
 
+test.skipIf(process.platform === "win32")("a pipe named like a mod profile in the user's agents folder does not hang doctor", async () => {
+  // Doctor checks the user's folder for each mod profile's name, and opening a
+  // pipe there would wait for a writer that never comes.
+  const f = fixture(body => completion(body.model, "unused"));
+  try {
+    const alpha = makeModFolder(f, "alpha", { name: "alpha", version: "1.0.0", description: "Alpha" }, profileFiles("pipe-prof", "ALPHA_MARKER"));
+    expect((await fxMod(f, ["add", "--yes", alpha])).code).toBe(0);
+    const pipe = join(f.home, ".fx", "agents", "pipe-prof", "profile.json");
+    mkdirSync(dirname(pipe), { recursive: true, mode: 0o700 });
+    expect(spawnSync("mkfifo", [pipe]).status).toBe(0);
+    const doctor = await runFx(["doctor", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+    expect(doctor.timedOut, "doctor blocked opening the profile pipe").toBe(false);
+    expect(() => JSON.parse(doctor.stdout)).not.toThrow();
+  } finally {
+    f.close();
+  }
+}, 60000);
+
 describe("mod clashes and order", () => {
   test("two mods with one profile name load neither: the spawn names both, doctor warns, and disabling one loads the other", async () => {
     const f = spawnFixture("helper");

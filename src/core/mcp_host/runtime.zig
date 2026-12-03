@@ -608,6 +608,8 @@ pub const Runtime = struct {
         next_tag: u64 = 1,
         staged_tags_start: usize = 0,
         staged_root: ?[]u8 = null,
+        /// Cleanup jobs started by `sweepUnused`; `deinit` waits for them.
+        cleanup: mods.mod_pins.CleanupGroup = .{},
 
         const HeldVersion = struct {
             pin: mods.Pin,
@@ -622,6 +624,7 @@ pub const Runtime = struct {
         };
 
         fn deinit(pt: *@This(), gpa: Allocator) void {
+            pt.cleanup.deinit();
             pt.rollback(gpa);
             for (pt.slot_tags.items) |st| gpa.free(st.mod_name);
             pt.slot_tags.deinit(gpa);
@@ -747,7 +750,6 @@ pub const Runtime = struct {
         }
 
         fn sweepUnused(pt: *@This(), gpa: Allocator, collect: bool) void {
-            const bg_alloc = std.heap.c_allocator;
             var names: std.ArrayList([]u8) = .empty;
             var cleanup_ok = collect and pt.mods_root != null;
 
@@ -764,9 +766,9 @@ pub const Runtime = struct {
                         if (std.mem.eql(u8, existing, removed.pin.name)) break true;
                     } else false;
                     if (!seen) {
-                        if (bg_alloc.dupe(u8, removed.pin.name)) |name_copy| {
-                            names.append(bg_alloc, name_copy) catch {
-                                bg_alloc.free(name_copy);
+                        if (gpa.dupe(u8, removed.pin.name)) |name_copy| {
+                            names.append(gpa, name_copy) catch {
+                                gpa.free(name_copy);
                                 cleanup_ok = false;
                             };
                         } else |_| {
@@ -778,27 +780,27 @@ pub const Runtime = struct {
             }
 
             if (!cleanup_ok or names.items.len == 0) {
-                for (names.items) |n| bg_alloc.free(n);
-                names.deinit(bg_alloc);
+                for (names.items) |n| gpa.free(n);
+                names.deinit(gpa);
                 if (collect and pt.mods_root != null and !cleanup_ok) {
                     debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
                 }
                 return;
             }
-            const root_copy = bg_alloc.dupe(u8, pt.mods_root.?) catch {
-                for (names.items) |n| bg_alloc.free(n);
-                names.deinit(bg_alloc);
+            const root_copy = gpa.dupe(u8, pt.mods_root.?) catch {
+                for (names.items) |n| gpa.free(n);
+                names.deinit(gpa);
                 debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
                 return;
             };
-            const owned_names = names.toOwnedSlice(bg_alloc) catch {
-                bg_alloc.free(root_copy);
-                for (names.items) |n| bg_alloc.free(n);
-                names.deinit(bg_alloc);
+            const owned_names = names.toOwnedSlice(gpa) catch {
+                gpa.free(root_copy);
+                for (names.items) |n| gpa.free(n);
+                names.deinit(gpa);
                 debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
                 return;
             };
-            mods.mod_pins.collectDetached(bg_alloc, root_copy, owned_names, mods.realModPinsOps());
+            pt.cleanup.start(gpa, pt.io, root_copy, owned_names, mods.realModPinsOps());
         }
     };
 
@@ -7029,7 +7031,7 @@ test "HTTP mod server with same URL across versions does not pin old version acr
     try testing.expect(cleaned);
 }
 
-test "reload releases old pin and runs store cleanup detached without waiting on store lock" {
+test "reload releases old pin and runs store cleanup in the owned group without waiting on store lock" {
     if (comptime build_options.libfx) return;
     var f: Fixture = undefined;
     try f.init();
@@ -7124,7 +7126,7 @@ test "reload releases old pin and runs store cleanup detached without waiting on
     }
     try testing.expect(pin_free);
 
-    // Runtime answers well under the 2s store lock deadline because cleanup is detached.
+    // Runtime answers well under the 2s store lock deadline because cleanup runs as a task in its group.
     _ = try r.statuses(arena.allocator());
     const elapsed_ms = io_mod.milliTimestamp() - reload_started;
     try testing.expect(elapsed_ms < @as(i64, @intCast(ops.lock_deadline_ms)));
@@ -7132,7 +7134,7 @@ test "reload releases old pin and runs store cleanup detached without waiting on
     // While the store lock is held, v1's folder remains on disk.
     try std.Io.Dir.accessAbsolute(testing.io, v1_path, .{});
 
-    // Releasing the store lock before the deadline lets the detached cleanup delete v1.
+    // Releasing the store lock before the deadline lets the cleanup task delete v1.
     store_lock_held = false;
     store_lock.release(ops.io);
     var cleaned = false;

@@ -1292,6 +1292,69 @@ fn fail(arena: Allocator, failure: *?[]const u8, comptime fmt: []const u8, args:
 }
 
 const testing = std.testing;
+const testing_deadline = @import("../shared/testing_deadline.zig");
+
+test "a pipe named profile.json is found without being opened, so it cannot block a scan" {
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "agents/pipe-prof");
+    const agents = try io_mod.dirRealpathAlloc(arena, tmp.dir, "agents");
+    const pipe = try std.Io.Dir.path.join(arena, &.{ agents, "pipe-prof", settings_file_name });
+    const pipe_z = try arena.allocSentinel(u8, pipe.len, 0);
+    @memcpy(pipe_z, pipe);
+    try testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(pipe_z, 0o600));
+
+    // Opening the pipe would wait for a writer that never comes. The deadline
+    // turns that hang into a failure.
+    const found = (try testing_deadline.callWithin(anyerror!bool, hasProfileSettings, .{ arena, agents, "pipe-prof" })) orelse
+        return error.ScanBlockedOnPipe;
+    try testing.expect(try found);
+}
+
+test "mod profiles are freed once when completion runs out of memory at any allocation" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestProfile(tmp.dir, "alpha/kept", "{\"description\": \"Alpha kept\"}");
+    try writeTestProfile(tmp.dir, "alpha/clashed", "{\"description\": \"Alpha clash\"}");
+    try writeTestProfile(tmp.dir, "beta/clashed", "{\"description\": \"Beta clash\"}");
+    try writeTestProfile(tmp.dir, "beta/other", "{\"description\": \"Beta other\"}");
+    // Four mods with six profiles each add kept entries, so the list grows while
+    // the kept entries move into it. An allocation that fails there, after some
+    // entries have moved, must not free them a second time.
+    for ([_][]const u8{ "m0", "m1", "m2", "m3" }) |mod| {
+        for (0..6) |p| {
+            const sub = try arena.print("{s}/{s}-p{d}", .{ mod, mod, p });
+            const json = try arena.print("{{\"description\": \"{s} {d}\"}}", .{ mod, p });
+            try writeTestProfile(tmp.dir, sub, json);
+        }
+    }
+    const mod_names = [_][]const u8{ "alpha", "beta", "m0", "m1", "m2", "m3" };
+    var mod_roots: [mod_names.len]ModRoot = undefined;
+    for (mod_names, 0..) |name, i| {
+        mod_roots[i] = .{ .mod_name = name, .dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, name) };
+    }
+    const roots: Roots = .{ .mod_roots = &mod_roots };
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, completionAllocationCase, .{roots});
+}
+
+fn completionAllocationCase(alloc: Allocator, roots: Roots) !void {
+    const result = try listForCompletion(alloc, roots);
+    defer result.deinit(alloc);
+    try testing.expect(findEntry(result.entries, "kept") != null);
+    try testing.expect(findEntry(result.entries, "other") != null);
+    try testing.expect(findEntry(result.entries, "m0-p0") != null);
+    try testing.expect(findEntry(result.entries, "m3-p5") != null);
+    try testing.expect(findEntry(result.entries, "clashed") == null);
+}
 
 fn testParse(arena: Allocator, source: Source, json: []const u8, prompt: []const u8) !Profile {
     var failure: ?[]const u8 = null;

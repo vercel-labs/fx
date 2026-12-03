@@ -1153,11 +1153,13 @@ fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []con
     defer dir.close(io_mod.getIo());
     const file_name = try alloc.print("{s}.json", .{name});
     defer alloc.free(file_name);
-    // A stat never opens the file, so a FIFO here cannot block fx.
-    _ = dir.statFile(io_mod.getIo(), file_name, .{}) catch |err| switch (err) {
+    // A stat never opens the file, so a FIFO here cannot block fx. A folder
+    // with a theme's name is not a theme, so it makes no clash.
+    const stat = dir.statFile(io_mod.getIo(), file_name, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => return true,
     };
+    if (stat.kind == .directory) return false;
     return true;
 }
 
@@ -1378,6 +1380,46 @@ pub fn findModClashesIn(alloc: std.mem.Allocator, user_dir: ?[]const u8, mods_di
             return &.{};
         },
     };
+}
+
+test "a folder named like a theme file is not a theme" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "themes/folder.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "themes/real.json", .data = "{}" });
+    const themes = try io_mod.dirRealpathAlloc(arena, tmp.dir, "themes");
+    try std.testing.expect(!try hasThemeFileInDir(arena, themes, "folder"));
+    try std.testing.expect(try hasThemeFileInDir(arena, themes, "real"));
+}
+
+test "a mod folder named like a theme does not clash with another mod's theme file" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "mods");
+    try tmp.dir.createDirPath(io, "src-alpha/themes");
+    try tmp.dir.createDirPath(io, "src-beta/themes/nord.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/themes/nord.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#101010\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-beta/mod.json", .data = "{\"name\":\"beta\",\"version\":\"1.0.0\"}" });
+
+    const root_abs = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const mods_dir = try std.Io.Dir.path.join(arena, &.{ root_abs, "mods" });
+    try std.testing.expect((try mods_mod.add(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
+    try std.testing.expect((try mods_mod.add(arena, mods_dir, "beta", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-beta"))) == .ok);
+
+    var src: PinnedSource = .{};
+    defer src.deinit(arena);
+    const theme = try src.resolveNamedIn(arena, null, mods_dir, "nord", false, .{ .truecolor = true });
+    try std.testing.expect(theme != null);
 }
 
 test "builtin selects the variant matching the light flag" {

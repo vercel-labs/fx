@@ -22,6 +22,12 @@
 # can lose its files, which the design accepts; each mods-serve-mutant-*.cfg
 # must be caught by its rule.
 #
+# ModCleanup.tla: the store cleanup jobs that an owner starts when it releases
+# mod versions (mods.mod_pins.CleanupGroup). mods-cleanup-group must pass: the
+# owner waits for its jobs before it frees its memory. mods-cleanup-today (a
+# detached job) and mods-cleanup-mutant-no-await (the owner frees without
+# waiting) must each violate NoUseAfterFree.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -59,4 +65,7 @@ ModServe mods-serve-mutant-release-on-reload ServersFindFiles
 ModServe mods-serve-mutant-release-on-first-exit ServersFindFiles
 ModServe mods-serve-mutant-outlives-reader ServersFindFiles
 ModServe mods-serve-mutant-no-restart temporal
+ModCleanup mods-cleanup-group -
+ModCleanup mods-cleanup-today NoUseAfterFree
+ModCleanup mods-cleanup-mutant-no-await NoUseAfterFree
 VERDICTS
