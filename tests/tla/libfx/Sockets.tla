@@ -24,7 +24,35 @@
 \*
 \* The model keeps a call in pending until it has an outcome: it ran, or it
 \* ended with a tool error. Bug selects one planted defect, or "none".
-EXTENDS Naturals, FiniteSets
+\*
+\* The hooks socket (user_hooks.TurnHooks, which the host fills) runs the
+\* user's hooks around each model request and each tool call. hooksOn is TRUE
+\* when the host filled it; then hookLog records the hooks and the socket's
+\* steps in the order they ran, and HookOrder states that order as the code
+\* runs it today:
+\*   src/core/agent/runtime/orchestrator.zig, streamMainCompletion
+\*     PreModelRequest, the model request, then PostModelRequest
+\*   orchestrator.zig, processQueuedPromptLoop
+\*     the loop over the prepared calls runs PreToolUse for every call of the
+\*     step before any call is reviewed, asked about, or run; then each call
+\*     in turn; then PostToolBatch, after the step's last call, before the
+\*     next model request
+\*   src/core/agent/runtime/user_hooks.zig, preToolUse
+\*     returns at once for a call that is not ready: a call to a name the host
+\*     did not make available, or a provider tool, gets no PreToolUse
+\*   src/core/tooling/tool_admission.zig, permissionRequestVerdictOf
+\*     the PermissionRequest hooks run right before the host would be asked
+\*   src/core/agent/runtime/tool_batch.zig, appendToolResultContent
+\*     PostToolUse (or PostToolUseFailure) runs on the tool's own output as
+\*     its result is recorded, before the next call; a denied call and an
+\*     unsupported one get none
+\* Modelling choices: every hook is configured and gives no answer, so the
+\* host's answer stays the socket's answer (a hook's allow or deny stands in
+\* for the person, and AskWithoutPolicy covers that answer as the host's).
+\* After PowerOff the host runs no hooks. tests/tla/hooks/HookTurn.tla holds
+\* the rest of the hooks' rules: PermissionDenied, Stop, their caps, a failed
+\* hook, and cancel.
+EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
     MaxCalls,   \* calls the model can make in one run
@@ -36,7 +64,7 @@ CONSTANTS
 
 Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "sdk_answers_no", "no_unknown_error", "offer_all", "own_effect",
-         "run_after_off", "unoffered_runs", "answer_reused"}
+         "run_after_off", "unoffered_runs", "answer_reused", "post_tool_early"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -59,12 +87,17 @@ VARIABLES
     effects,        \* set of [kind, by] records
     power,          \* "on" or "off"
     ranAtOff,       \* history: calls that had run when power went off
-    startSnap       \* history: <<registry, providerOn>> as Init set them
+    startSnap,      \* history: <<registry, providerOn>> as Init set them
+    hooksOn,        \* TRUE when the host filled the hooks socket
+    hookLog,        \* history: the hooks and socket steps, in the order they ran
+    req,            \* "idle", "open" (a model request is out), or "step" (its calls)
+    stepCalls       \* the calls the current model request returned
 
 hostVars == <<registry, policy, isSdk, providerOn, turnedOn>>
 modelVars == <<seenProviders, callName, nextId, pending, unknownCall>>
 resultVars == <<asked, everAsked, answer, ran, errored, effects>>
-vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap>>
+hookVars == <<hooksOn, hookLog, req, stepCalls>>
+vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars>>
 
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
@@ -88,6 +121,23 @@ KindOf(n) == IF n = "t1" THEN "file" ELSE IF n = "t2" THEN "process" ELSE "netwo
 
 CallBy(n) == IF n \in Providers THEN "hostPower" ELSE "hostTool"
 
+\* One entry of hookLog: a hook or a socket step, and the call it is about (0
+\* for a model request and the step's batch).
+Ev(e, c) == [ev |-> e, id |-> c]
+Logged(e, c) == \E k \in 1..Len(hookLog) : hookLog[k] = Ev(e, c)
+\* The host runs hooks, and hookLog records steps, only while the hooks
+\* socket is filled and power is on.
+HooksRun == hooksOn /\ power = "on"
+Log(evs) == IF HooksRun THEN hookLog \o evs ELSE hookLog
+
+\* A call PreToolUse runs for: a ready call, to a host tool the host made
+\* available (user_hooks.zig preToolUse returns for any other).
+Ready(c) == callName[c] \in Names /\ c \notin unknownCall
+PreToolUseDone == \A d \in stepCalls : Ready(d) => Logged("PreToolUse", d)
+\* With hooks, a call is asked about, run, or ended only in its step, after
+\* every PreToolUse of the step.
+InStep(c) == HooksRun => (req = "step" /\ c \in stepCalls /\ PreToolUseDone)
+
 TypeOK ==
     /\ registry \subseteq Names
     /\ providerOn \subseteq Providers
@@ -101,6 +151,9 @@ TypeOK ==
     /\ errored \subseteq Ids
     /\ everAsked \subseteq Ids
     /\ answer \in [Ids -> ({"none"} \cup Answers \cup {Unoffered})]
+    /\ hooksOn \in BOOLEAN
+    /\ req \in {"idle", "open", "step"}
+    /\ stepCalls \subseteq Ids
 
 Init ==
     /\ registry = InitRegistry
@@ -122,42 +175,78 @@ Init ==
     /\ power = "on"
     /\ ranAtOff = {}
     /\ startSnap = <<InitRegistry, InitProviders>>
+    /\ hooksOn \in BOOLEAN
+    /\ hookLog = <<>>
+    /\ req = "idle"
+    /\ stepCalls = {}
 
 HostRegister(t) ==
     /\ t \in Names
     /\ t \notin registry
     /\ registry' = registry \cup {t}
-    /\ UNCHANGED <<policy, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap>>
+    /\ UNCHANGED <<policy, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars>>
 
 HostSetPolicy ==
     /\ policy = "none"
     /\ policy' = "some"
-    /\ UNCHANGED <<registry, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap>>
+    /\ UNCHANGED <<registry, isSdk, providerOn, turnedOn, modelVars, resultVars, power, ranAtOff, startSnap, hookVars>>
 
 HostEnableProviderTool(p) ==
     /\ p \in Providers
     /\ p \notin providerOn
     /\ providerOn' = providerOn \cup {p}
     /\ turnedOn' = turnedOn \cup {p}
-    /\ UNCHANGED <<registry, policy, isSdk, modelVars, resultVars, power, ranAtOff, startSnap>>
+    /\ UNCHANGED <<registry, policy, isSdk, modelVars, resultVars, power, ranAtOff, startSnap, hookVars>>
+
+\* PreModelRequest runs before a model request goes out. A request ends with at
+\* least one call, so nextId bounds the requests.
+PreModelRequest ==
+    /\ HooksRun
+    /\ req = "idle"
+    /\ nextId < MaxCalls
+    /\ req' = "open"
+    /\ hookLog' = Log(<<Ev("PreModelRequest", 0)>>)
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls>>
 
 \* The model sees every tool that is available, and no other. The planted
-\* defect offer_all also offers every provider tool, on or off.
+\* defect offer_all also offers every provider tool, on or off. With hooks,
+\* each call comes back from the open model request.
 ModelCalls(name) ==
     /\ power = "on"
     /\ nextId < MaxCalls
     /\ name \in Names \cup Providers
+    /\ HooksRun => req = "open"
     /\ LET id == nextId + 1 IN
         /\ nextId' = id
         /\ callName' = [callName EXCEPT ![id] = name]
         /\ pending' = pending \cup {id}
         /\ unknownCall' = IF Available(name) THEN unknownCall ELSE unknownCall \cup {id}
         /\ seenProviders' = seenProviders \cup (IF Bug = "offer_all" THEN Providers ELSE providerOn)
-    /\ UNCHANGED <<hostVars, asked, everAsked, answer, ran, errored, effects, power, ranAtOff, startSnap>>
+        /\ stepCalls' = IF HooksRun THEN stepCalls \cup {id} ELSE stepCalls
+        /\ hookLog' = Log(<<Ev("Call", id)>>)
+    /\ UNCHANGED <<hostVars, asked, everAsked, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req>>
 
-\* Decision 4: with no policy, libfx asks the host on every tool call it runs.
-\* A turned-on provider tool is not libfx's to ask about: it runs at the provider.
-AskHost(c) ==
+\* PostModelRequest runs once the request returned, and the step's calls start.
+PostModelRequest ==
+    /\ HooksRun
+    /\ req = "open"
+    /\ stepCalls # {}
+    /\ req' = "step"
+    /\ hookLog' = Log(<<Ev("PostModelRequest", 0)>>)
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, stepCalls>>
+
+\* PreToolUse runs once for each ready call of the step.
+PreToolUse(c) ==
+    /\ HooksRun
+    /\ req = "step"
+    /\ c \in stepCalls
+    /\ Ready(c)
+    /\ ~Logged("PreToolUse", c)
+    /\ hookLog' = Log(<<Ev("PreToolUse", c)>>)
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls>>
+
+\* When libfx would ask the host about c (decision 4).
+WouldAsk(c) ==
     /\ c \in pending
     /\ c \notin asked
     /\ answer[c] = "none"
@@ -167,9 +256,26 @@ AskHost(c) ==
     /\ c \notin unknownCall
     /\ callName[c] \notin providerOn
     /\ Available(callName[c])
+
+\* The PermissionRequest hooks run right before the host is asked about c.
+PermissionRequest(c) ==
+    /\ HooksRun
+    /\ InStep(c)
+    /\ WouldAsk(c)
+    /\ ~Logged("PermissionRequest", c)
+    /\ hookLog' = Log(<<Ev("PermissionRequest", c)>>)
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn, req, stepCalls>>
+
+\* Decision 4: with no policy, libfx asks the host on every tool call it runs.
+\* A turned-on provider tool is not libfx's to ask about: it runs at the provider.
+AskHost(c) ==
+    /\ WouldAsk(c)
+    /\ InStep(c)
+    /\ HooksRun => Logged("PermissionRequest", c)
     /\ asked' = asked \cup {c}
     /\ everAsked' = everAsked \cup {c}
-    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, power, ranAtOff, startSnap>>
+    /\ hookLog' = Log(<<Ev("Ask", c)>>)
+    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, power, ranAtOff, startSnap, hooksOn, req, stepCalls>>
 
 \* Decision 24: with no policy, the SDK answers yes. The planted defect
 \* sdk_answers_no lets it answer no.
@@ -179,7 +285,7 @@ HostAnswers(c, a) ==
     /\ (Bug # "sdk_answers_no") => ((isSdk /\ policy = "none") => (a = SdkAnswer))
     /\ asked' = asked \ {c}
     /\ answer' = [answer EXCEPT ![c] = IF (a = Unoffered) /\ (Bug # "unoffered_runs") THEN "cancelled" ELSE a]
-    /\ UNCHANGED <<hostVars, modelVars, everAsked, ran, errored, effects, power, ranAtOff, startSnap>>
+    /\ UNCHANGED <<hostVars, modelVars, everAsked, ran, errored, effects, power, ranAtOff, startSnap, hookVars>>
 
 \* A call runs only when the host answered yes, or a policy decides, or today's
 \* auto mode routes it to review, or it is a provider tool the host turned on
@@ -195,11 +301,20 @@ ReusedYes(c) ==
     /\ c \notin asked
     /\ \E d \in Ids : answer[d] = "yes"
 
+\* A host tool's PostToolUse runs on its output right after it ran. A provider
+\* tool runs at the provider and gets none. The planted defect post_tool_early
+\* runs PostToolUse before the tool.
+RanSteps(c) ==
+    IF callName[c] \notin Names THEN <<Ev("Run", c)>>
+    ELSE IF Bug = "post_tool_early" THEN <<Ev("PostToolUse", c), Ev("Run", c)>>
+    ELSE <<Ev("Run", c), Ev("PostToolUse", c)>>
+
 RunTool(c) ==
     /\ c \in pending
     /\ (power = "on" \/ Bug = "run_after_off")
     /\ c \notin unknownCall
     /\ Available(callName[c])
+    /\ InStep(c)
     /\ (policy = "some" \/ answer[c] = "yes" \/ (Mode = "auto" /\ policy = "none")
         \/ callName[c] \in providerOn
         \/ (Bug = "run_unanswered" /\ answer[c] = "none")
@@ -209,7 +324,8 @@ RunTool(c) ==
     /\ pending' = pending \ {c}
     /\ ran' = ran \cup {c}
     /\ effects' = effects \cup {[kind |-> KindOf(callName[c]), by |-> CallBy(callName[c])]}
-    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, errored, power, ranAtOff, startSnap>>
+    /\ hookLog' = Log(RanSteps(c))
+    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, errored, power, ranAtOff, startSnap, hooksOn, req, stepCalls>>
 
 \* A call to a name the host did not make available ends with a tool error.
 \* The planted defect no_unknown_error never gives that error. The planted
@@ -218,31 +334,52 @@ ToolError(c) ==
     /\ c \in pending
     /\ c \notin asked
     /\ ((c \in unknownCall /\ Bug # "no_unknown_error") \/ (answer[c] \in {"no", "cancelled"}))
+    /\ InStep(c)
     /\ pending' = pending \ {c}
     /\ errored' = errored \cup {c}
     /\ effects' = effects \cup (IF Bug = "own_effect" THEN {[kind |-> "file", by |-> "libfx"]} ELSE {})
-    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap>>
+    /\ hookLog' = Log(<<Ev("Error", c)>>)
+    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap, hooksOn, req, stepCalls>>
+
+\* PostToolBatch runs once every call of the step has its outcome, and the
+\* next model request may start.
+PostToolBatch ==
+    /\ HooksRun
+    /\ req = "step"
+    /\ stepCalls \cap pending = {}
+    /\ req' = "idle"
+    /\ stepCalls' = {}
+    /\ hookLog' = Log(<<Ev("PostToolBatch", 0)>>)
+    /\ UNCHANGED <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hooksOn>>
 
 PowerOff ==
     /\ power = "on"
     /\ power' = "off"
     /\ asked' = {}
     /\ ranAtOff' = ran
-    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, everAsked, startSnap>>
+    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, everAsked, startSnap, hookVars>>
 
 Next ==
     \/ \E t \in Names : HostRegister(t)
     \/ HostSetPolicy
     \/ \E p \in Providers : HostEnableProviderTool(p)
+    \/ PreModelRequest
     \/ \E n \in Names \cup Providers : ModelCalls(n)
+    \/ PostModelRequest
+    \/ \E c \in Ids : PreToolUse(c)
+    \/ \E c \in Ids : PermissionRequest(c)
     \/ \E c \in Ids : AskHost(c)
     \/ \E c \in Ids, a \in Answers \cup {Unoffered} : HostAnswers(c, a)
     \/ \E c \in Ids : RunTool(c)
     \/ \E c \in Ids : ToolError(c)
+    \/ PostToolBatch
     \/ PowerOff
 
-\* ToolError is weakly fair, so an unknown call is eventually answered.
-Spec == Init /\ [][Next]_vars /\ WF_vars(\E c \in Ids : ToolError(c))
+\* ToolError is weakly fair, so an unknown call is eventually answered. With
+\* hooks, the hooks before a step's calls are weakly fair too, so that call's
+\* step comes.
+HooksToCalls == PostModelRequest \/ \E c \in Ids : PreToolUse(c)
+Spec == Init /\ [][Next]_vars /\ WF_vars(\E c \in Ids : ToolError(c)) /\ WF_vars(HooksToCalls)
 
 \* 1. The registry is empty and no provider tool is on at the start. startSnap
 \* keeps the start values Init set, so the check reads a variable in every state.
@@ -276,5 +413,52 @@ NoOwnEffects == \A e \in effects : e.by \in {"hostTool", "hostPower"}
 \* 8. After PowerOff, no call runs and no ask stays pending. This is an
 \* invariant over a history variable, so TLC names the property when it fails.
 PowerOffStops == (power = "off") => (ran = ranAtOff /\ asked = {})
+
+\* 9. The host's hooks run in this order around a model request and a tool
+\* call, as hookLog records them (see the top of this module):
+\*   - PreModelRequest and PostModelRequest pair up around each model request,
+\*     and the request's calls come back between them;
+\*   - a step's tool hooks and calls run only after its PostModelRequest and
+\*     before its PostToolBatch, and the next PreModelRequest waits for that
+\*     PostToolBatch;
+\*   - every PreToolUse of a step runs before any call of the step is asked
+\*     about, run, or ended;
+\*   - a call's PermissionRequest runs before it is asked about, run, or ended,
+\*     and every ask has one before it;
+\*   - a call's PostToolUse comes right after it ran;
+\*   - PostToolBatch comes after every call of its step has its outcome.
+\* The planted defect post_tool_early breaks it and no other rule.
+StepWork == {"PreToolUse", "PermissionRequest", "Ask", "Run", "PostToolUse", "Error"}
+ReqMarks == {"PreModelRequest", "PostModelRequest"}
+StepMarks == {"PostModelRequest", "PostToolBatch"}
+\* The index of the last entry before k whose kind is in S, or 0.
+LastIdx(S, k) ==
+    LET js == {j \in 1..(k - 1) : hookLog[j].ev \in S}
+    IN IF js = {} THEN 0 ELSE CHOOSE j \in js : \A x \in js : x <= j
+LastOf(S, k) == IF LastIdx(S, k) = 0 THEN "none" ELSE hookLog[LastIdx(S, k)].ev
+\* The calls the model request of the step that starts after index p returned.
+StepCallsAt(p) ==
+    LET q == LastIdx({"PreModelRequest"}, p)
+    IN {hookLog[j].id : j \in {j \in (q + 1)..(p - 1) : hookLog[j].ev = "Call"}}
+
+HookOrder ==
+    \A k \in 1..Len(hookLog) :
+        LET e == hookLog[k].ev
+            c == hookLog[k].id
+            p == LastIdx(StepMarks, k)
+        IN
+        /\ e = "PreModelRequest" =>
+               /\ LastOf(ReqMarks, k) # "PreModelRequest"
+               /\ LastOf(StepMarks, k) # "PostModelRequest"
+        /\ e \in {"PostModelRequest", "Call"} => LastOf(ReqMarks, k) = "PreModelRequest"
+        /\ e \in StepWork \cup {"PostToolBatch"} => LastOf(StepMarks, k) = "PostModelRequest"
+        /\ e = "PreToolUse" => \A j \in (p + 1)..(k - 1) : hookLog[j].ev = "PreToolUse"
+        /\ e = "PermissionRequest" =>
+               ~\E j \in 1..(k - 1) : hookLog[j] \in {Ev("Ask", c), Ev("Run", c), Ev("Error", c)}
+        /\ e = "Ask" => \E j \in 1..(k - 1) : hookLog[j] = Ev("PermissionRequest", c)
+        /\ e = "PostToolUse" => (k > 1 /\ hookLog[k - 1] = Ev("Run", c))
+        /\ e = "PostToolBatch" =>
+               \A d \in StepCallsAt(p) :
+                   \E j \in (p + 1)..(k - 1) : hookLog[j] \in {Ev("Run", d), Ev("Error", d)}
 
 ====
