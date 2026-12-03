@@ -532,6 +532,30 @@ describe("fx hook", () => {
     for (const id of Object.keys(commands)) expect(listed).toMatch(statusRow(id, "changed"));
   });
 
+  test("a script that <> opens, or whose name a >& descriptor shares, stays named, so a change to it needs trust again", async () => {
+    // `sh <> ./a.sh` runs `./a.sh`, and the `1` of `2>&1` is a file descriptor, not the file `./1` that python3 runs.
+    const commands: Record<string, [string, string]> = { rw: ["sh <> ./a.sh", "a.sh"], dup: ["python3 ./1 2>&1", "1"] };
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          { matcher: "shell", hooks: Object.entries(commands).map(([id, [command]]) => ({ type: "command", id, command })) },
+        ],
+      },
+    });
+    for (const [, file] of Object.values(commands)) writeFileSync(join(root.workspace, file), "exit 0\n");
+
+    for (const [id, [, file]] of Object.entries(commands)) {
+      const shown = await hook(root, ["hook", "show", id, "--json"]);
+      expect(shown.code).toBe(0);
+      expect(JSON.parse(shown.stdout).hook.named_files).toEqual([join(root.workspace, file)]);
+      expect((await hook(root, ["hook", "trust", id])).code).toBe(0);
+    }
+
+    for (const [, file] of Object.values(commands)) writeFileSync(join(root.workspace, file), "echo changed\nexit 0\n");
+    const listed = (await hook(root, ["hook", "list"])).stdout;
+    for (const id of Object.keys(commands)) expect(listed).toMatch(statusRow(id, "changed"));
+  });
+
   test(
     "SIGINT to fx hook test ends fx and the hook's process group",
     async () => {
