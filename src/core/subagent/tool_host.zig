@@ -4466,12 +4466,15 @@ const MailboxFixture = struct {
     /// refuses its message, as the app's does once fx waits to restart for
     /// an upgrade (`startPost`, `src/core/app/app_agents_runtime.zig`).
     refuses_for_restart: bool = false,
-    /// With `refuses_for_restart`, the refusal reaches the slot only once its
-    /// cancel is set, as when fx's quit begins after the main loop refused
-    /// the run and before its slot thread saw it. `refusing` counts the runs
-    /// that wait so.
+    /// With `refuses_for_restart`, the refusal reaches the slot only once the
+    /// quit's teardown has set its cancel and cancelled the turn on the
+    /// child's worker, as when fx's quit begins after the main loop refused
+    /// the run and before its slot thread saw it. `refusing` is set when a
+    /// run starts to wait so, and `refused_after_cancel` once the refusal
+    /// went back with the cancel set.
     refuses_once_cancelled: bool = false,
-    refusing: std.atomic.Value(usize) = .init(0),
+    refusing: std.Io.Event = .unset,
+    refused_after_cancel: std.atomic.Value(bool) = .init(false),
     /// While set, a cancelled run stays in its turn until `release`, so a
     /// stop meets a turn that is still winding down. It waits at most 10 s: a
     /// run that was never released fails and sets `linger_timed_out`, which the
@@ -4590,8 +4593,11 @@ const MailboxFixture = struct {
         if (turn.isHosted() and !turn.hostedTurnBegins()) return error.Cancelled;
         if (self.refuses_for_restart) {
             if (self.refuses_once_cancelled) {
-                _ = self.refusing.fetchAdd(1, .seq_cst);
-                while (!cancel.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+                self.refusing.set(io_mod.getIo());
+                // The teardown sets the cancel and then cancels the turn on
+                // the child's worker (`Owner.deinit`), which ends this wait.
+                _ = turn.workerRuntime().waitForPostOrNudgeTimeout(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+                self.refused_after_cancel.store(cancel.load(.seq_cst), .seq_cst);
             }
             return error.ReceiverRestarting;
         }
@@ -6048,12 +6054,10 @@ test "a start the child's worker refused for fx's restart keeps that cause when 
         defer fixture.deinit();
         const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
         _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "start" } }, "call-1", null);
-        for (0..5000) |_| {
-            if (fixture.refusing.load(.seq_cst) > 0) break;
-            io_mod.sleep(std.time.ns_per_ms);
-        } else return error.Timeout;
+        try fixture.refusing.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
         runtime.noteQuitting();
         runtime.deinit();
+        try std.testing.expect(fixture.refused_after_cancel.load(.seq_cst));
         try std.testing.expectEqual(@as(usize, 0), fixture.begun.load(.seq_cst));
     }
 

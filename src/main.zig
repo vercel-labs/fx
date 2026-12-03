@@ -11796,14 +11796,16 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
     const session_language = @import("core/session/session.zig").ConversationLanguage;
     const start_test_controls = @import("core/subagent/start_test_controls.zig");
     // The start waits before its worker attaches, as a slow bind or
-    // admission makes it wait, until released.
+    // admission makes it wait, until released. `ran` is set once its turn
+    // runs: the turn began at the attach, before the run.
     const Held = struct {
-        var held: std.atomic.Value(bool) = .init(false);
-        var release: std.atomic.Value(bool) = .init(false);
+        var held: std.Io.Event = .unset;
+        var release: std.Io.Event = .unset;
+        var ran: std.Io.Event = .unset;
 
         fn hold(_: []const u8) void {
-            held.store(true, .seq_cst);
-            while (!release.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+            held.set(io_mod.getIo());
+            release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch {};
         }
 
         fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
@@ -11811,6 +11813,7 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
         }
 
         fn run(_: ?*anyopaque, turn: *subagent_execution.TurnContext, message: subagent_domain.QueuedMessage, _: subagent_domain.AdmissionSnapshot, _: *std.atomic.Value(bool)) subagent_execution.ServiceError!subagent_execution.RunOutcome {
+            ran.set(io_mod.getIo());
             turn.commit(turn.active_work_id.?, .{ .assistant = .{
                 .user = .{ .text = message.content },
                 .assistant = @constCast("CHILD_OK"),
@@ -11818,8 +11821,9 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
             return .completed;
         }
     };
-    Held.held.store(false, .seq_cst);
-    Held.release.store(false, .seq_cst);
+    Held.held = .unset;
+    Held.release = .unset;
+    Held.ran = .unset;
     start_test_controls.test_hold = Held.hold;
     defer start_test_controls.test_hold = null;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -11830,7 +11834,7 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
     defer parent.deinit();
     const subagent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Held.resolve }, .{ .run_fn = Held.run });
     defer subagent_host.deinit();
-    defer Held.release.store(true, .seq_cst);
+    defer Held.release.set(io_mod.getIo());
     var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "look" } });
     defer request.deinit(alloc);
     _ = try subagent_host.executeManaged(arena, &request, .{
@@ -11840,10 +11844,7 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
         .max_result_bytes = 4096,
         .timestamp_ms = 1,
     });
-    for (0..5000) |_| {
-        if (Held.held.load(.seq_cst)) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    } else return error.Timeout;
+    try Held.held.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     var app = App{ .alloc = alloc };
     defer app.shell.deinit(alloc);
@@ -11861,11 +11862,8 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
     try std.testing.expect(app.anyTurnUnheld());
     try std.testing.expect(app.anyTurnRunning());
 
-    Held.release.store(true, .seq_cst);
-    for (0..5000) |_| {
-        if (subagent_host.quiet()) break;
-        io_mod.sleep(std.time.ns_per_ms);
-    } else return error.Timeout;
+    Held.release.set(io_mod.getIo());
+    try Held.ran.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try std.testing.expect(!subagent_host.startInFlight());
 }
 
