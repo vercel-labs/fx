@@ -2939,7 +2939,10 @@ fn takeSteeringBoundary(
             ctx.closed_host_steering = true;
             js_host_steering.close();
         }
-        return if (kind == .cancelled) .interrupt else .none;
+        // A libfx steer the session's journal holds, which no host queue carries, is in the core's queue.
+        const drained = try server.takeSteering(ctx.session, arena, false);
+        return (try continueWithCoreSteering(ctx, arena, kind, drained)) orelse
+            if (kind == .cancelled) .interrupt else .none;
     }
     const kernel = ctx.host.cfg.minimalKernel();
     if (kind == .cancelled) {
@@ -2955,9 +2958,21 @@ fn takeSteeringBoundary(
     // a pending subagent can continue a turn past its final boundary. A steer
     // the turn never takes runs as the next turn.
     const drained = try server.takeSteering(ctx.session, arena, close_if_empty and kernel);
-    // A steer's interrupt continues the turn even when the steer was
-    // withdrawn meanwhile: the cut-off request goes out again.
-    if (drained.texts.len == 0) return if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
+    return (try continueWithCoreSteering(ctx, arena, kind, drained)) orelse
+        if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
+}
+
+/// The turn's next messages from the steering the core's boundary took, or null when it took none. A
+/// steer's interrupt continues the turn even when the steer was withdrawn meanwhile: the cut-off request
+/// goes out again. Both the native and the WebAssembly boundary call it, so a libfx steer in the core's
+/// queue joins the turn on either.
+fn continueWithCoreSteering(
+    ctx: *AcpContext,
+    arena: Allocator,
+    kind: worker_runtime.SteeringBoundaryKind,
+    drained: anytype,
+) !?worker_runtime.SteeringBoundaryResult {
+    if (drained.texts.len == 0) return null;
     try noteJournalPlacement(ctx, drained.input_ids);
     // A steer's interrupt that a later boundary beat is spent with its steer.
     if (kind != .cancelled) server.releaseSteeringInterrupt(ctx.session);
