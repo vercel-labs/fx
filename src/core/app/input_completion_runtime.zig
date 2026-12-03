@@ -1584,12 +1584,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             } else {
                 try setModelComposerText(app, "/model {s} auto ", .{model});
             }
-            // Preselect the level the model runs at for the saved effort, and
-            // Fast mode when supported.
+            // Preselect the product effort default, and Fast mode when supported.
             try app.input_runtime.picker.beginModelPickerFlow(
                 app.alloc,
                 model,
-                model_capabilities.reasoningEffortIndex(capabilities, pickerTarget(app, agent).effort),
+                model_capabilities.reasoningEffortIndex(capabilities, .auto),
                 supports_fast,
                 false,
                 stage,

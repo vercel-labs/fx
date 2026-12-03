@@ -1203,7 +1203,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-openai-capabilities-"));
       const gateway = startFakeGateway(
         [
-          fakeGatewayFinalText("GPT 5.6 stale effort filtered"),
+          fakeGatewayFinalText("GPT 5.6 stale effort fitted"),
           fakeGatewayFinalText("GPT 5.6 max fast complete"),
         ],
         {
@@ -1263,9 +1263,11 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         );
         expect(staleResult.code).toBe(0);
         expect(gateway.requests).toHaveLength(1);
-        expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty(
-          "reasoning",
-        );
+        // The model lists no level at or below minimal, so it runs at the
+        // lowest level it lists; future-tier is not on the ladder.
+        expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({
+          reasoning: "max",
+        });
         expect(JSON.parse(gateway.requests[0]!.body)).not.toHaveProperty("fast");
         expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({
           providerOptions: { gateway: { speed: "fast" } },
