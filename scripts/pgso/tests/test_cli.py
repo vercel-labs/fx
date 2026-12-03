@@ -64,6 +64,16 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("x86_64-linux", arguments.target)
         self.assertEqual("stable", arguments.update_channel)
         self.assertEqual("zig", arguments.zig)
+        self.assertIsNone(arguments.shard)
+        sharded = parse_args(
+            [*self.required_arguments("unit-tests"), "--target", "aarch64-linux", "--shard", "2/3"]
+        )
+        self.assertEqual((2, 3), sharded.shard)
+        for bad in ("0/3", "4/3", "bad"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                parse_args(
+                    [*self.required_arguments("unit-tests"), "--target", "aarch64-linux", "--shard", bad]
+                )
         for target in (None, "aarch64-macos"):
             with self.subTest(target=target), self.assertRaises(SystemExit):
                 parse_args([*self.required_arguments("unit-tests"), *(("--target", target) if target else ())])
