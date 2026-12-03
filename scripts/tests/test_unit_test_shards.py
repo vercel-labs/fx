@@ -527,6 +527,19 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertNotIn("\x07", stderr.getvalue())
         self.assertIn("imports src/missing\\x1b]52;c;aGk=\\x07.zig, which is gone", stderr.getvalue())
 
+    def test_a_list_line_that_is_not_utf8_is_checked_and_printed_safely(self) -> None:
+        # The list file keeps its bytes, so check names the line instead of crashing.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            (src / shards.IMPORTS_FILE).write_bytes(shards.imports_text({"missing\udcff": 1}).encode("utf-8", "surrogateescape"))
+            stderr = io.StringIO()
+            with mock.patch.object(shards, "SRC", src), mock.patch.object(shards, "outside_problems", return_value=[]), \
+                    redirect_stderr(stderr):
+                status = shards.run(["unit_test_shards", "check", "3"])
+        self.assertEqual(1, status)
+        self.assertNotIn("\udcff", stderr.getvalue())
+        self.assertIn("imports src/missing\\xff.zig, which is gone", stderr.getvalue())
+
     def test_a_usage_error_prints_its_arguments_safely(self) -> None:
         stderr = io.StringIO()
         with redirect_stderr(stderr):

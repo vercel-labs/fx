@@ -252,7 +252,8 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     path = src / IMPORTS_FILE
     if not path.is_file():
         return [f"src/{IMPORTS_FILE} is missing"]
-    text = path.read_text(encoding="utf-8")
+    # The file keeps its bytes, so a line that is not UTF-8 is named, not a crash.
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
     fix = f"run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"
     listed = _IMPORT_LINE.findall(text)
     found = []
