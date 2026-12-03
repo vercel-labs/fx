@@ -2786,7 +2786,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const prompt = "Stream the formatted reply.";
       const calibration = "Calibration **bold** line.\n\n";
       const openRun = "Streaming **bold";
-      const closedRun = " words** and";
+      // The last two words wait: a later word could still move them to another row.
+      const closedRun = " words** and then more";
       const streamedRest = " `code` here.\n\n| a | b |";
       const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
       const fullReply = `${calibration}${openRun}${closedRun}${streamedRest}${ending}`;
@@ -5249,8 +5250,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const home = join(root, "home");
       const workspacePath = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
-      // The bold run is closed, so it shows; the last word can still grow, so it waits.
-      const partial = "Streaming **bold** run";
+      // The bold run is closed, so it shows; the last word can still grow, so it
+      // waits, and so do the two before it, which a later word could still move
+      // to another row.
+      const partial = "Streaming **bold** run and two more";
       const holdState: HoldState = { started: false, cancelled: false };
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspacePath, { recursive: true });

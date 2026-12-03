@@ -304,7 +304,7 @@ fn composeModelRow(
     errdefer row.deinit(alloc);
     try row_text.appendSpacesToColumn(alloc, &row, value_col);
     try row.appendSlice(alloc, if (display_index == selected) ui_render.selected_completion_style else ui_render.dim_style);
-    try row_text.appendSingleLineEllipsized(alloc, &row, model.id, @as(usize, width) -| value_col);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, model.id, @as(usize, width) -| value_col);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -456,6 +456,31 @@ test "settings model choices remain visible within the inline row budget" {
         var row = try composeSettingsMenuRow(alloc, projection, row_index, 100, rows);
         defer row.deinit(alloc);
         if (std.mem.find(u8, row.items, "provider/one") != null) found_model = true;
+    }
+    try std.testing.expect(found_model);
+}
+
+test "settings model choices draw a catalog's escape bytes as text" {
+    const alloc = std.testing.allocator;
+    const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
+    const models = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("acme/\x1b[31mred\x1b]0;owned\x07"), .provider = "acme", .capabilities = .{} },
+    };
+    const projection: render_input.SettingsMenuProjection = .{
+        .active = true,
+        .selected_index = 4,
+        .snapshot = test_snapshot,
+        .models = .{ .active = true, .load_state = .ready, .items = &models },
+    };
+    const rows = menuRowCount(projection, 100, 8);
+    var found_model = false;
+    var row_index: u16 = 0;
+    while (row_index < rows) : (row_index += 1) {
+        var row = try composeSettingsMenuRow(alloc, projection, row_index, 100, rows);
+        defer row.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x1b[31m") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x07") == null);
+        if (std.mem.find(u8, row.items, "acme/\\x1b[31mred") != null) found_model = true;
     }
     try std.testing.expect(found_model);
 }

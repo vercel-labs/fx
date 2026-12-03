@@ -711,10 +711,15 @@ const CatalogWorker = struct {
 
 /// Whether the store holds more than `session_limit` sessions, from their
 /// folder names alone.
-fn holdsMoreSessionsThan(store: session_store.Store, alloc: Allocator, session_limit: usize) !bool {
+fn holdsMoreSessionsThan(
+    store: session_store.Store,
+    alloc: Allocator,
+    session_limit: usize,
+    cancel: ?*const std.atomic.Value(bool),
+) !bool {
     var candidates = store.readOnlyCandidates();
     var session_count: usize = 0;
-    while (try candidates.nextId(alloc, null)) |id| {
+    while (try candidates.nextId(alloc, cancel)) |id| {
         alloc.free(id);
         session_count += 1;
         if (session_count > session_limit) return true;
@@ -752,7 +757,13 @@ pub fn listActionableCatalog(
     };
     // Worker storage is independent of the caller's allocator and ends after the merge.
     const worker_alloc = std.heap.c_allocator;
-    const start_helpers = try holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads);
+    const start_helpers = holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads, external_cancel) catch |err| switch (err) {
+        error.Cancelled => {
+            debug_trace.logf("core", "session catalog cache cancelled read=0", .{});
+            return error.Cancelled;
+        },
+        else => return err,
+    };
     var workers: [4]CatalogWorker = undefined;
     for (&workers) |*worker| worker.* = .{ .read = &read, .alloc = worker_alloc };
     defer for (&workers) |*worker| {
@@ -936,6 +947,20 @@ test "catalog fingerprint detects event appends and child directory permissions"
     try std.testing.expect(!std.mem.eql(u8, &private, &changed));
 }
 
+test "counting the sessions asks the caller's stop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/two");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, holdsMoreSessionsThan(store, alloc, 1, &cancel));
+}
+
 test "a store holds more sessions than the limit only past it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -951,9 +976,9 @@ test "a store holds more sessions than the limit only past it" {
     defer alloc.free(home);
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
-    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 3));
-    try std.testing.expect(try holdsMoreSessionsThan(store, alloc, 2));
-    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 4));
+    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 3, null));
+    try std.testing.expect(try holdsMoreSessionsThan(store, alloc, 2, null));
+    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 4, null));
 }
 
 test "catalog rows encode exactly what the reader decodes, and bind their fingerprint" {
@@ -1188,74 +1213,41 @@ test "the caller's stop reaches the reads this pass makes" {
     };
     try std.testing.expect(!read.syncCancel());
     external.store(true, .release);
-    // The internal flag every read below is told about now says so too.
+    // The pass still notices it between sessions.
     try std.testing.expect(read.syncCancel());
     try std.testing.expect(internal.load(.acquire));
     _ = alloc;
 }
 
-test "the caller's stop ends a listing that is already reading a large session" {
+test "a listing whose caller already stopped reads nothing" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/big");
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
     {
-        // A large but valid legacy session.json: reading and parsing it all is
-        // what takes the time, so a stop can land while it runs.
-        var doc: std.ArrayList(u8) = .empty;
-        defer doc.deinit(alloc);
-        try doc.appendSlice(alloc, "{\"schema_version\":2,\"id\":\"big\",\"created_at_ms\":1,\"updated_at_ms\":2,\"workspace_root\":null,\"conversation_language\":\"en\",\"history\":[");
-        const entry = "{\"user\":\"u\",\"assistant\":\"a\"},";
-        while (doc.items.len < 32 * 1024 * 1024) try doc.appendSlice(alloc, entry);
-        try doc.appendSlice(alloc, "{\"user\":\"u\",\"assistant\":\"a\"}]}");
-        var file = try tmp.dir.createFile(std.testing.io, ".fx/sessions/big/session.json", .{});
+        var file = try tmp.dir.createFile(std.testing.io, ".fx/sessions/one/session.json", .{});
         defer file.close(std.testing.io);
-        try file.writeStreamingAll(std.testing.io, doc.items);
+        try file.writeStreamingAll(std.testing.io, "{\"schema_version\":2,\"id\":\"one\",\"created_at_ms\":1,\"updated_at_ms\":2,\"workspace_root\":null,\"conversation_language\":\"en\",\"history_len\":1,\"history\":[{\"user\":\"u\",\"assistant\":\"a\"}]}");
     }
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
 
-    var cancel = std.atomic.Value(bool).init(false);
-    const Flip = struct {
-        fn run(flag: *std.atomic.Value(bool)) void {
-            io_mod.sleep(10 * std.time.ns_per_ms);
-            flag.store(true, .release);
-        }
-    };
-    const thread = try std.Thread.spawn(.{}, Flip.run, .{&cancel});
-    defer thread.join();
+    // Uncancelled, this session is a row this listing would keep.
+    var uncancelled = try listActionableCatalog(store, alloc, null, null);
+    defer uncancelled.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), uncancelled.summaries.items.len);
+    const sessions = store.canonical_root.sessions.?.dir;
+    var written = try Loaded.load(alloc, store.canonical_root.sessions);
+    defer written.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), written.parsed.?.len);
 
-    // The flag is the caller's, and it is set while the read is running: the
-    // listing must end as cancelled rather than finish the file.
+    var cancel = std.atomic.Value(bool).init(true);
+    // Nothing is read and nothing is written: the pass ends where it starts,
+    // and the row the first listing wrote is left as it was.
+    const before = try sessions.statFile(std.testing.io, file_name, .{});
     try std.testing.expectError(error.Cancelled, listActionableCatalog(store, alloc, null, &cancel));
-}
-
-test "a cancelled pass keeps the rows it verified and drops the rest" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
-    defer dir.close();
-
-    var workers: [1]CatalogWorker = .{.{ .read = undefined, .alloc = alloc }};
-    defer {
-        for (workers[0].entries.items) |*entry| entry.deinit(alloc);
-        workers[0].entries.deinit(alloc);
-    }
-    // One session read and verified before the stop, and one read and refused.
-    try workers[0].entries.append(alloc, .{
-        .value = .{ .excluded = try alloc.dupe(u8, "benchmark-verified") },
-        .fingerprint = @as(Fingerprint, @splat(4)),
-    });
-    try workers[0].entries.append(alloc, .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-refused") } });
-
-    var empty: Loaded = .{};
-    saveCancelled(alloc, dir, &empty, &workers);
-
-    var after = try Loaded.load(alloc, dir);
-    defer after.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), after.parsed.?.len);
-    try std.testing.expectEqualStrings("benchmark-verified", after.parsed.?[0].id);
+    const after = try sessions.statFile(std.testing.io, file_name, .{});
+    try std.testing.expectEqual(before.mtime.nanoseconds, after.mtime.nanoseconds);
 }

@@ -3984,7 +3984,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         }
     }
 
+    // An `initialize` that a cancel or an error reply ended before
+    // `state.initialized` left its values in the state, and the client can
+    // send it again: each value below frees the one it replaces.
+    if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = startup.takeWorkspaceRoot();
+    state.workspace_access.deinit(state.alloc);
     state.workspace_access = startup.takeWorkspaceAccess();
 
     if (comptime !host_target.is_wasm) {
@@ -3999,6 +4004,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         };
     }
 
+    if (state.selected_model.len > 0) state.alloc.free(state.selected_model);
+    state.selected_model = &.{};
     if (state.cfg.model_override) |override| {
         state.selected_model = try alloc.dupe(u8, override);
         alloc.free(startup.takeSelectedModel());
@@ -4019,9 +4026,16 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     startup.configured_providers = .{};
     state.cfg.provider_set.definitions = state.configured_providers.definitions;
     state.gateway_source_preference = startup.credential_source_preference;
+    if (state.configured_model.len > 0) state.alloc.free(state.configured_model);
+    state.configured_model = &.{};
     state.configured_model = try alloc.dupe(u8, startup.configured_model);
 
     if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
+        // No session exists before `initialize` succeeds, so nothing borrows
+        // a sign-in an earlier try adopted.
+        if (state.api_key.len > 0) secret.zeroAndFree(state.alloc, state.api_key);
+        if (state.account_id) |account_id| state.alloc.free(account_id);
+        if (state.gateway_team) |team| state.alloc.free(team);
         state.api_key = &.{};
         state.credential_source = .host_managed;
         state.credential_refresh_after_ms = null;
@@ -4085,6 +4099,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
 
     state.permission_mode = startup.permission_mode;
+    state.permission_rules.deinit(state.alloc);
     state.permission_rules = startup.takePermissionRules();
     state.agent_step_limit = startup.agent_step_limit;
     state.max_tool_result_bytes = startup.max_tool_result_bytes;
@@ -5982,6 +5997,79 @@ test "FXC-2206: ACP initialize params return OutOfMemory when the parse runs out
         error.InvalidInitializeParams,
         parseInitializeRequest(std.testing.allocator, "{", false),
     );
+}
+
+test "initialize sent again after a cancel in its catalog wait frees what the first try set" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // The catalog's first load holds until the test lets it go, so the first
+    // `initialize`, which waits for it, ends only by the end of the input.
+    const HeldCatalog = struct {
+        released: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.released.waitUncancelable(io_mod.getIo());
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    const Discard = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    // The client's input, a pipe that ends before the first try.
+    const Input = struct {
+        fds: [2]std.posix.fd_t,
+
+        fn read(raw: ?*anyopaque, destination: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return std.posix.read(self.fds[0], destination) catch 0;
+        }
+    };
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
+    defer alloc.free(home_path);
+    var input: Input = .{ .fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) };
+    defer _ = std.c.close(input.fds[0]);
+    _ = std.c.close(input.fds[1]);
+    var reader = jsonrpc.Reader.initCallback(&input, Input.read);
+    defer reader.deinit();
+    reader.fd = input.fds[0];
+    var catalog: HeldCatalog = .{};
+
+    var cfg = prompt_handler.testServerConfig();
+    cfg.home_override = home_path;
+    cfg.workspace_root_override = home_path;
+    cfg.auth_mode = .host_managed;
+    // `--fast` reads the catalog, so `initialize` waits for its first load.
+    cfg.fast_override = true;
+    cfg.provider_set.gateway.model_catalog = .{ .context = &catalog, .fetch_fn = HeldCatalog.fetch, .reports_connection = true };
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = cfg,
+        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+        .input_reader = &reader,
+    };
+    // `std.testing.allocator` reports what the first try set and the second
+    // did not free.
+    defer state.deinit();
+    defer catalog.released.set(io);
+    var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    defer jsonrpc.freeMessage(alloc, &msg);
+    state.handled_request = &msg;
+    defer state.handled_request = null;
+
+    try std.testing.expectError(error.Cancelled, handleInitialize(&state, alloc, &msg));
+    try std.testing.expect(!state.initialized);
+    // The first try changed the state before its wait.
+    try std.testing.expect(state.workspace_root.len > 0);
+    try std.testing.expect(state.selected_model.len > 0);
+    try std.testing.expect(state.configured_model.len > 0);
+
+    // The client sends `initialize` again, after the load ended.
+    catalog.released.set(io);
+    handleInitialize(&state, alloc, &msg) catch |err| try std.testing.expectEqual(error.Cancelled, err);
 }
 
 test "ACP initialize reads session.notices as advertised only for an object" {

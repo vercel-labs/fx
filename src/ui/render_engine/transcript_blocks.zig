@@ -2332,25 +2332,7 @@ fn renderEntryToBlockForPresentationInterruptible(
             );
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, card);
         },
-        .assistant_turn => |e| blk: {
-            const wrapped = try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(
-                alloc,
-                e.segments.text.items,
-                cols,
-                checkpoint,
-            );
-            const trimmed = trimAssistantBlockHead(wrapped.bytes);
-            const trimmed_head_bytes = wrapped.bytes.len - trimmed.len;
-            var block = try normalizeOwnedRenderedBlockWithAllocation(
-                alloc,
-                kind,
-                trimmed,
-                wrapped.bytes,
-            );
-            block.assistant_finalized_prefix_bytes =
-                wrapped.finalized_prefix_bytes -| trimmed_head_bytes;
-            break :blk block;
-        },
+        .assistant_turn => |e| try renderAssistantTurnBlock(alloc, e.segments.text.items, cols, checkpoint, .closed),
         .assistant_table => |e| blk: {
             const gutter = assistant_wrap.gutterWidth(cols);
             const rendered = try renderTableForTranscript(alloc, e.table, cols -| gutter);
@@ -2385,6 +2367,33 @@ fn renderEntryToBlockForPresentationInterruptible(
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
         },
     };
+}
+
+fn renderAssistantTurnBlock(
+    alloc: Allocator,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    last_line: assistant_wrap.LastLine,
+) !RenderedBlock {
+    const wrapped = try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(
+        alloc,
+        text,
+        cols,
+        checkpoint,
+        last_line,
+    );
+    const trimmed = trimAssistantBlockHead(wrapped.bytes);
+    const trimmed_head_bytes = wrapped.bytes.len - trimmed.len;
+    var block = try normalizeOwnedRenderedBlockWithAllocation(
+        alloc,
+        .assistant_turn,
+        trimmed,
+        wrapped.bytes,
+    );
+    block.assistant_finalized_prefix_bytes =
+        wrapped.finalized_prefix_bytes -| trimmed_head_bytes;
+    return block;
 }
 
 fn normalizeOwnedRenderedBlock(
@@ -3081,17 +3090,22 @@ fn appendTailEntries(
     options: RenderEntriesOptions,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
-    for (tail) |entry| {
+    for (tail, 0..) |entry, index| {
         try build_checkpoint.tick(checkpoint);
         if (!isEntryVisibleInCompactPresentation(entry)) continue;
-        const block = try renderEntryToBlockForPresentationInterruptible(
-            alloc,
-            entry,
-            cols,
-            styles,
-            .compact,
-            checkpoint,
-        );
+        // The tail's last text ends on the line that is still streaming.
+        const open_text = index + 1 == tail.len and entry == .assistant_turn;
+        const block = if (open_text)
+            try renderAssistantTurnBlock(alloc, entry.assistant_turn.segments.text.items, cols, checkpoint, .open)
+        else
+            try renderEntryToBlockForPresentationInterruptible(
+                alloc,
+                entry,
+                cols,
+                styles,
+                .compact,
+                checkpoint,
+            );
         defer block.deinit(alloc);
         if (!renderedBlockHasContent(block)) continue;
         if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
@@ -6398,6 +6412,96 @@ fn lastTableEvent(events: []const assistant_presentation.Event) ?assistant_prese
         else => {},
     };
     return found;
+}
+
+/// The rows of `bytes` as a person sees them: no escapes, no trailing blanks.
+fn visibleRowsForTest(alloc: Allocator, bytes: []const u8) ![][]u8 {
+    var rows: std.ArrayList([]u8) = .empty;
+    errdefer freeRowsForTest(alloc, rows.items);
+    defer rows.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        var row: std.ArrayList(u8) = .empty;
+        errdefer row.deinit(alloc);
+        var i: usize = 0;
+        while (i < line.len) {
+            if (line[i] == 0x1b) {
+                const end = display_width.ansiSequenceEnd(line, i);
+                i = if (end > i) end else line.len;
+                continue;
+            }
+            try row.append(alloc, line[i]);
+            i += 1;
+        }
+        while (row.items.len > 0 and row.items[row.items.len - 1] == ' ') row.items.len -= 1;
+        try rows.append(alloc, try row.toOwnedSlice(alloc));
+    }
+    return rows.toOwnedSlice(alloc);
+}
+
+fn freeRowsForTest(alloc: Allocator, rows: []const []u8) void {
+    for (rows) |row| alloc.free(row);
+}
+
+/// Renders a stream as the TUI shows it: the committed text, then the tail.
+fn streamedRowsForTest(alloc: Allocator, committed: []const u8, tail: []const assistant_presentation.Event, cols: u16) ![][]u8 {
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    if (committed.len > 0) try appendAssistantTestEntry(&entries, alloc, 1, committed);
+    var tail_entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&tail_entries, alloc);
+    for (tail) |event| switch (event) {
+        .text => |text| try appendAssistantTestEntry(&tail_entries, alloc, std.math.maxInt(u32), text),
+        else => return error.UnexpectedTailEvent,
+    };
+    var rendered = try renderEntriesForPreparation(alloc, entries.items, cols, .{}, .{ .tail = tail_entries.items });
+    defer rendered.deinit(alloc);
+    return visibleRowsForTest(alloc, rendered.bytes);
+}
+
+const streamed_wrap_sources = [_][]const u8{
+    "The wrap moves a word down when the next word is the last one on the line, so a reply that streams can show a word on one row and then on the next.\n\nShort words at a row end: a b c d e f g h i j k l m n o p q r s t u v w x y z end.\n",
+    "- A bullet item with enough words in it to wrap two or three times at a narrow width\n- Another **bold words** item with `inline code` and [a link](https://fx.sh) inside it\n\n> A quoted line that is long enough to wrap at every width we test, with more words.\n",
+    "1. First step with a long explanation that wraps onto the next row\n2. Second step\n\nA closing paragraph with no newline at the end",
+};
+
+test "a streamed word never moves to another row" {
+    const alloc = std.testing.allocator;
+    for (streamed_wrap_sources) |source| for ([_]u16{ 20, 24, 31, 40, 57, 80, 101, 120 }) |cols| {
+        var final_text: std.ArrayList(u8) = .empty;
+        defer final_text.deinit(alloc);
+        {
+            var processor = assistant_presentation.MarkdownProcessor{};
+            defer processor.deinit(alloc);
+            try processor.push(alloc, source, &final_text);
+            try processor.flush(alloc, &final_text);
+        }
+        const final_rows = try streamedRowsForTest(alloc, final_text.items, &.{}, cols);
+        defer alloc.free(final_rows);
+        defer freeRowsForTest(alloc, final_rows);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        for (0..source.len) |index| {
+            try processor.push(alloc, source[index .. index + 1], &committed);
+            var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+            defer assistant_presentation.deinitEvents(alloc, &tail);
+            _ = try processor.renderProvisional(alloc, &tail);
+            const rows = try streamedRowsForTest(alloc, committed.items, tail.items, cols);
+            defer alloc.free(rows);
+            defer freeRowsForTest(alloc, rows);
+            for (rows, 0..) |row, row_index| {
+                if (row.len == 0) continue;
+                const final_row: []const u8 = if (row_index < final_rows.len) final_rows[row_index] else "";
+                if (!std.mem.startsWith(u8, final_row, row)) {
+                    std.debug.print("cols={d} byte={d} row={d}\n shown: \"{s}\"\n final: \"{s}\"\n", .{ cols, index, row_index, row, final_row });
+                    return error.ShownRowMoved;
+                }
+            }
+        }
+    };
 }
 
 test "a streaming table never changes back to a wider layout" {

@@ -54,9 +54,15 @@ test "hasWordIgnoreCase finds a word anywhere, in any case, and only as a word" 
 /// release. `family` must not be empty.
 pub fn hasMajorVersionAtLeast(text: []const u8, family: []const u8, min_major: u32) bool {
     std.debug.assert(family.len > 0);
-    var start: usize = 0;
-    while (std.ascii.findIgnoreCasePos(text, start, family)) |found| {
-        start = found + family.len;
+    if (family.len > text.len) return false;
+    // Linear, as `containsIgnoreCase` is: the catalog sort calls it for
+    // every comparison.
+    const first = std.ascii.toLower(family[0]);
+    const rest = family[1..];
+    for (0..text.len - family.len + 1) |at| {
+        if (std.ascii.toLower(text[at]) != first) continue;
+        if (!std.ascii.eqlIgnoreCase(text[at + 1 ..][0..rest.len], rest)) continue;
+        const start = at + family.len;
         var end = start;
         while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
         const major = std.fmt.parseUnsigned(u32, text[start..end], 10) catch continue;

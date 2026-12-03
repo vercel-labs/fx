@@ -1366,55 +1366,28 @@ fn mixedSlashCompletionLabel(registry: command_specs.SlashRegistry, prefix: []co
     };
 }
 
-const SlashMenuRowContent = struct {
-    label: []const u8,
-    description: []const u8,
-    metadata: []const u8,
-};
-
-fn slashMenuRowContent(
-    registry: command_specs.SlashRegistry,
-    prefix: []const u8,
-    skills: []const skill_runtime.Skill,
-    match_idx: usize,
-    include_metadata: bool,
-) ?SlashMenuRowContent {
-    return switch (mixedSlashCompletionEntry(registry, prefix, skills, match_idx) orelse return null) {
-        .command => |command_idx| .{
-            .label = command_specs.nthSlashCompletionLabel(registry, prefix, command_idx) orelse return null,
-            .description = command_specs.nthSlashCompletionDescription(registry, prefix, command_idx) orelse "",
-            .metadata = if (include_metadata)
-                if (command_specs.nthSlashCompletionCategory(registry, prefix, command_idx)) |category| category.label() else ""
-            else
-                "",
-        },
-        .skill => |skill| .{
-            .label = skill.name,
-            .description = skill.description,
-            .metadata = if (include_metadata) skill_runtime.skillShortLabel(skill) else "",
-        },
+/// Column `column` of a command's row: 0 its name, 1 its description, and
+/// 2 its category when categories are on.
+fn slashCommandCell(registry: command_specs.SlashRegistry, prefix: []const u8, command_idx: usize, column: usize, include_metadata: bool) []const u8 {
+    return switch (column) {
+        0 => command_specs.nthSlashCompletionLabel(registry, prefix, command_idx) orelse "",
+        1 => command_specs.nthSlashCompletionDescription(registry, prefix, command_idx) orelse "",
+        else => if (!include_metadata)
+            ""
+        else if (command_specs.nthSlashCompletionCategory(registry, prefix, command_idx)) |category|
+            category.label()
+        else
+            "",
     };
 }
 
-fn preparedSlashMenuRowContent(
-    prepared: *const PreparedSlashMenu,
-    match_idx: usize,
-    include_metadata: bool,
-) ?SlashMenuRowContent {
-    return switch (prepared.entryAt(match_idx) orelse return null) {
-        .command => |command_idx| .{
-            .label = command_specs.nthSlashCompletionLabel(prepared.registry, prepared.prefix, command_idx) orelse return null,
-            .description = command_specs.nthSlashCompletionDescription(prepared.registry, prepared.prefix, command_idx) orelse "",
-            .metadata = if (include_metadata)
-                if (command_specs.nthSlashCompletionCategory(prepared.registry, prepared.prefix, command_idx)) |category| category.label() else ""
-            else
-                "",
-        },
-        .skill => |skill| .{
-            .label = skill.name,
-            .description = skill.description,
-            .metadata = if (include_metadata) skill_runtime.skillShortLabel(skill.*) else "",
-        },
+/// Column `column` of a skill's row: 0 its name, 1 its description, and 2
+/// its source when categories are on.
+fn slashSkillCell(skill: skill_runtime.Skill, column: usize, include_metadata: bool) []const u8 {
+    return switch (column) {
+        0 => skill.name,
+        1 => skill.description,
+        else => if (include_metadata) skill_runtime.skillShortLabel(skill) else "",
     };
 }
 
@@ -1427,18 +1400,19 @@ pub const SlashMenuFrame = struct {
     skills: []const skill_runtime.Skill = &.{},
     include_metadata: bool,
 
-    fn content(self: *const SlashMenuFrame, index: usize) ?SlashMenuRowContent {
-        if (self.prepared) |prepared| return preparedSlashMenuRowContent(prepared, index, self.include_metadata);
-        return slashMenuRowContent(self.registry, self.prefix, self.skills, index, self.include_metadata);
-    }
-
+    /// The frame asks for every cell of every item on each paint, so a cell
+    /// looks up only its own column's text.
     fn cell(ctx: *const anyopaque, item: usize, column: usize, _: []u8) []const u8 {
         const self: *const SlashMenuFrame = @ptrCast(@alignCast(ctx));
-        const row = self.content(item) orelse return "";
-        return switch (column) {
-            0 => row.label,
-            1 => row.description,
-            else => row.metadata,
+        if (self.prepared) |prepared| {
+            return switch (prepared.entryAt(item) orelse return "") {
+                .command => |command_idx| slashCommandCell(prepared.registry, prepared.prefix, command_idx, column, self.include_metadata),
+                .skill => |skill| slashSkillCell(skill.*, column, self.include_metadata),
+            };
+        }
+        return switch (mixedSlashCompletionEntry(self.registry, self.prefix, self.skills, item) orelse return "") {
+            .command => |command_idx| slashCommandCell(self.registry, self.prefix, command_idx, column, self.include_metadata),
+            .skill => |skill| slashSkillCell(skill, column, self.include_metadata),
         };
     }
 
@@ -1507,11 +1481,13 @@ pub fn composeListMoreRow(alloc: Allocator, start_col: u16, hidden_below: usize,
     errdefer row.deinit(alloc);
     if (width == 0 or hidden_below == 0) return row;
     const label_col: u16 = if (start_col > 1) start_col else 3;
+    const before_label_width: usize = label_col - 1;
+    if (before_label_width >= width) return row;
     try row_text.appendAbsoluteColumn(alloc, &row, label_col);
     var buf: [48]u8 = undefined;
     const more = std.mem.print(&buf, "↓ {d} more", .{hidden_below}) catch "↓ more";
     try row.appendSlice(alloc, ui_render.dim_style);
-    try row.appendSlice(alloc, more);
+    try row_text.appendClipped(alloc, &row, more, @intCast(@as(usize, width) - before_label_width));
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -1591,6 +1567,19 @@ test "an argument list that overflows shows one row fewer and says how many foll
     defer row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, row.items, "↓ 6 more") != null);
     var none = try composeListMoreRow(alloc, 8, 0, 80);
+    defer none.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), none.items.len);
+}
+
+test "an argument list's more row fits a narrow terminal" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 14, 10, 8 }) |width| {
+        var row = try composeListMoreRow(alloc, 8, 9, width);
+        defer row.deinit(alloc);
+        // The row starts in column 8, so it has the rest of the width.
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width - 7);
+    }
+    var none = try composeListMoreRow(alloc, 8, 9, 7);
     defer none.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), none.items.len);
 }

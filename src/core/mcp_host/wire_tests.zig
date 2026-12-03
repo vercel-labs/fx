@@ -1098,6 +1098,9 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
 
 /// A saved credential of any shape: `restore` takes it or returns false, and
 /// a false keeps the credential in use.
+/// The most bytes of a saved credential `fuzzAuthRestore` reads. A longer one reads as empty.
+const auth_restore_buffer_bytes = 1024;
+
 fn fuzzAuthRestore(_: void, smith: *testing.Smith) !void {
     var client: mcp.http.Client = undefined;
     try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
@@ -1105,7 +1108,7 @@ fn fuzzAuthRestore(_: void, smith: *testing.Smith) !void {
     var a: mcp.auth.client.Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
     defer a.deinit();
     try testing.expect(try a.restore("{\"access\":\"at1\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}"));
-    var buffer: [1024]u8 = undefined;
+    var buffer: [auth_restore_buffer_bytes]u8 = undefined;
     const len = smith.sliceWeightedBytes(&buffer, &.{
         .rangeAtMost(u8, 0x20, 0x7e, 8),
         .rangeAtMost(u8, 0x00, 0xff, 1),
@@ -1158,17 +1161,21 @@ test "a saved credential of any shape is taken whole or not at all" {
     });
 }
 
-test "every saved input of the mcp_auth_restore fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_auth_restore);
+test "every saved input of the mcp_auth_restore fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_auth_restore, auth_restore_buffer_bytes);
 }
 
 /// The statuses `fuzzOauthAnswers` gives a token endpoint's answer, by the index it reads.
 const oauth_answer_statuses = [_]u16{ 200, 302, 400, 401, 429, 500, 503 };
 
+/// The longest body `fuzzOauthAnswers` reads. A saved body longer than this reads as empty.
+const oauth_answer_body_cap = 1024;
+
 /// An input as `fuzzOauthAnswers` reads it: the body as a slice (`fuzz_seed.slices`), then the index of its status
 /// in `oauth_answer_statuses` as 8 little-endian bytes.
 fn oauthAnswerSeed(comptime body: []const u8, comptime status: u16) []const u8 {
     return comptime encoded: {
+        if (body.len > oauth_answer_body_cap) @compileError("a seed body is longer than oauth_answer_body_cap");
         const at = for (oauth_answer_statuses, 0..) |known, i| {
             if (known == status) break i;
         } else @compileError("not a fuzzed status");
@@ -1197,11 +1204,11 @@ test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes a
     });
 }
 
-test "every saved input of the OAuth answers target holds the length of the body it names, and the status that follows" {
+test "every saved input of the OAuth answers target holds the length of a body that fits its buffer, and the status that follows" {
     // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), and its
     // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
     for (oauth_answer_seeds ++ @import("fuzz_corpus").mcp_oauth_answers.*) |input| {
-        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < oauth_answer_statuses.len) catch |err| {
+        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and input.len - 12 <= oauth_answer_body_cap and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < oauth_answer_statuses.len) catch |err| {
             std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
             return err;
         };
@@ -1216,7 +1223,7 @@ test "every saved input of the OAuth answers target holds the length of the body
 /// server sent it, because every surface that shows it escapes it.
 fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     const oauth = mcp.auth.oauth;
-    var buffer: [1024]u8 = undefined;
+    var buffer: [oauth_answer_body_cap]u8 = undefined;
     const body = buffer[0..smith.slice(&buffer)];
     const status = oauth_answer_statuses[smith.valueRangeLessThan(u8, 0, oauth_answer_statuses.len)];
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1286,8 +1293,8 @@ test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {
     });
 }
 
-test "every saved input of the mcp_challenge fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_challenge);
+test "every saved input of the mcp_challenge fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_challenge, challenge_buffer_bytes);
 }
 
 /// What a server's challenge can make the engine keep, whatever its bytes:
@@ -1296,9 +1303,12 @@ test "every saved input of the mcp_challenge fuzz target starts with the length 
 /// reading the same header twice gives the same answer. The words shown to
 /// the person are made terminal-safe at the place they are printed
 /// (`login_words.zig`), not here.
+/// The most bytes of a challenge header `fuzzChallenge` reads. A longer one reads as empty.
+const challenge_buffer_bytes = 2048;
+
 fn fuzzChallenge(_: void, smith: *testing.Smith) anyerror!void {
     const discovery = mcp.auth.discovery;
-    var buffer: [2048]u8 = undefined;
+    var buffer: [challenge_buffer_bytes]u8 = undefined;
     const value = buffer[0..smith.slice(&buffer)];
     var first: std.heap.ArenaAllocator = .init(testing.allocator);
     defer first.deinit();

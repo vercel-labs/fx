@@ -541,7 +541,6 @@ const TestFrameSolveContext = struct {
             );
             const scroll_facts = try self.h.shell.prepareTranscriptScrollFactsForFrame(
                 self.h.alloc,
-                self.source,
                 &self.prepared.*.?,
                 self.footer_reservation_changed,
                 self.replay_displaced_footer_history,
@@ -841,7 +840,6 @@ fn resolveAndSealTranscriptTransitionForTest(
 ) !transcript_runtime.TranscriptTransition {
     const scroll_facts = try shell.prepareTranscriptScrollFactsForFrame(
         alloc,
-        source,
         prepared,
         false,
         false,
@@ -2547,7 +2545,9 @@ test "a provisional tail draws an open bold run only once it closes, formatted b
     const open_row = try findRowContaining(&h, "Streaming");
     try expectRowTrimmedEquals(&h, open_row, "  Streaming");
 
-    try processor.push(h.alloc, "** run", &committed);
+    // The last word can still grow, and a later word could still move the
+    // two before it, so those three wait.
+    try processor.push(h.alloc, "** run and more", &committed);
     try std.testing.expectEqual(@as(usize, 0), committed.items.len);
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
@@ -2575,7 +2575,7 @@ test "a cancelled tail freezes into the same bold row it showed" {
     defer processor.deinit(h.alloc);
     var committed: std.ArrayList(u8) = .empty;
     defer committed.deinit(h.alloc);
-    try processor.push(h.alloc, "Streaming **bold** run", &committed);
+    try processor.push(h.alloc, "Streaming **bold** run and more", &committed);
 
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
@@ -2595,7 +2595,10 @@ test "a cancelled tail freezes into the same bold row it showed" {
     var frozen: std.ArrayList(u8) = .empty;
     defer frozen.deinit(h.alloc);
     try h.vt.rowText(frozen_row, &frozen);
-    try std.testing.expectEqualStrings(shown.items, frozen.items);
+    // The frozen line has ended, so the words the open line held show after
+    // the ones it showed, which stay where they were.
+    try std.testing.expect(std.mem.startsWith(u8, frozen.items, std.mem.trimEnd(u8, shown.items, " ")));
+    try std.testing.expect(std.mem.find(u8, frozen.items, "run and") != null);
     const bold_index = std.mem.find(u8, frozen.items, "bold") orelse return error.TestMissingBoldWord;
     const bold_cell = h.vt.cellAt(frozen_row, @intCast(bold_index + 1)) orelse return error.TestMissingCell;
     try std.testing.expect(bold_cell.codepoint == 'b' and bold_cell.style.flags.bold);
@@ -2610,9 +2613,9 @@ test "an open line with control bytes draws the row its committed line draws" {
     defer open_processor.deinit(open.alloc);
     var open_committed: std.ArrayList(u8) = .empty;
     defer open_committed.deinit(open.alloc);
-    // The space after the last word shows that word ends, so the open line
-    // draws all of it.
-    try open_processor.push(open.alloc, line ++ " ", &open_committed);
+    // The space after the last word shows that word ends, and the wrap holds
+    // only the two words after the line, so the open line draws all of it.
+    try open_processor.push(open.alloc, line ++ " and more ", &open_committed);
     try applyProvisionalTail(&open, &open_processor);
     try open.renderTranscriptFrame();
     try open.flush();
@@ -2697,8 +2700,9 @@ test "a long open tail never enters native history and its line commits once" {
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
     try h.flush();
-    // The tail draws every word but the last, which can still grow.
-    _ = try findRowContaining(&h, "victor whiskey xray yankee zulu");
+    // The tail draws every word but the last, which can still grow, and the
+    // two before it, which a later word could still move.
+    _ = try findRowContaining(&h, "victor whiskey xray");
     try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "TAIL_END"));
     try std.testing.expectEqual(early_rows, h.shell.transcriptCommitDiagnostic().history_visual_offset);
 
@@ -2750,8 +2754,9 @@ test "a provisional tail continues the committed text of its turn without a seco
     try processor.push(h.alloc, "Committed line\nsecond line\n", &committed);
     _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, committed.items);
     committed.clearRetainingCapacity();
-    // The last word can still grow, so the tail draws the two before it.
-    try processor.push(h.alloc, "third words more", &committed);
+    // The last word can still grow, and a later word could still move the two
+    // before it, so the tail draws the first two words.
+    try processor.push(h.alloc, "third words more and then", &committed);
 
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
@@ -2818,8 +2823,9 @@ test "a provisional tail after a user prompt keeps the footer gap of its committ
     defer processor.deinit(h.alloc);
     var committed: std.ArrayList(u8) = .empty;
     defer committed.deinit(h.alloc);
-    // The space ends the last word, so the tail draws both words.
-    try processor.push(h.alloc, "Tail answer ", &committed);
+    // The space ends the last word, and the wrap holds the last two, so the
+    // tail draws the first two words.
+    try processor.push(h.alloc, "Tail answer here now ", &committed);
     try applyProvisionalTail(&h, &processor);
 
     h.frame_redraw = true;
@@ -10373,7 +10379,7 @@ test "append pending wrap repeated recorded continuations retain every old margi
     }
 }
 
-test "append pending wrap bounded resume publishes each soft wrapped row once" {
+test "an installed flow of soft wrapped rows with a pending wrap writes each row once" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 8, 8, 4);
     defer h.deinit();
@@ -10393,12 +10399,16 @@ test "append pending wrap bounded resume publishes each soft wrapped row once" {
             try expected.append(alloc, '\n');
         }
     }
-    h.shell.notebook.pending_resume_source = try h.shell.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, flow.items));
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, flow.items, .unknown_raw);
+    var installed = try h.shell.prepareTranscriptSource(alloc, null);
+    errdefer installed.deinit(alloc);
+    try installed.ensureLineIndex(alloc);
+    h.shell.adoptInstalledFlowSource(alloc, installed);
     var frames: usize = 0;
     while (frames < 10) : (frames += 1) {
         try h.renderTranscriptFrame();
         try capturePhysicalFrame(&h, &probe);
-        if (h.shell.transcriptCommitDiagnostic().state == .stable) break;
+        if (h.shell.transcriptCommitDiagnostic().state == .stable and !h.shell.historyCatchupPending()) break;
     }
     try std.testing.expect(frames > 0 and frames < 10);
     try std.testing.expectEqualStrings(expected.items, probe.history.items);
@@ -11190,6 +11200,569 @@ fn expectFuzzShadowMatchesScreen(h: *Harness) !void {
     }
 }
 
+test "a resumed history fill keeps its laws for fuzzed histories and steps" {
+    try std.testing.fuzz({}, fuzzResumedHistoryFill, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            // 60x16, a 256-byte budget, twelve long raw entries, then frames.
+            "\x28\x08\x00\x0c\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\xff\x00\x00\x00\x00",
+            // Keys, a live row, a second prompt and Esc while it fills.
+            "\x14\x04\x01\x10\x01\x80\x02\x40\x03\x90\x00\xc0\x01\x70\x03\x03\x09\x03\x06\x04\x03\x00",
+            // A theme change and a resize while it fills.
+            "\x3c\x0c\x00\x14\x05\xff\x00\x80\x01\x60\x05\xff\x04\xff\x00\x00\x07\x00\x08\x10\x06\x00\x00",
+            // Ctrl+O, a storm of command output, and a session switch.
+            "\x20\x06\x01\x10\x00\xa0\x04\x80\x03\x30\x05\x0a\x0a\x0a\x0b\x04\x00\x80\x00\x80\x02\x00\x00",
+        }) ++ @import("fuzz_corpus").resumed_history_fill.*),
+    });
+}
+
+test "the resumed history fill's saved inputs are slices" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").resumed_history_fill);
+}
+
+/// The bytes one fuzzed fill reads in order; reads past the end give zeros.
+const FillBytes = struct {
+    bytes: []const u8,
+    at: usize = 0,
+
+    fn next(self: *FillBytes) u8 {
+        if (self.at >= self.bytes.len) return 0;
+        defer self.at += 1;
+        return self.bytes[self.at];
+    }
+
+    fn below(self: *FillBytes, n: usize) usize {
+        return self.next() % n;
+    }
+
+    fn done(self: *const FillBytes) bool {
+        return self.at >= self.bytes.len;
+    }
+};
+
+/// What a real terminal keeps: each row the top of the screen loses to a
+/// scroll while the top margin is row one, outside the alternate screen, and
+/// nothing from before an ED 3 (`ESC [ 3 J`), which clears the scrollback.
+const FillScrollback = struct {
+    grid: Grid,
+    rows: std.ArrayList([]u8) = .empty,
+    ed3_match: u8 = 0,
+
+    fn init(cols: u16, rows: u16) !FillScrollback {
+        var grid = try Grid.init(std.testing.allocator, cols, rows);
+        grid.defer_sync_updates = false;
+        return .{ .grid = grid };
+    }
+
+    fn deinit(self: *FillScrollback) void {
+        self.clear();
+        self.rows.deinit(std.testing.allocator);
+        self.grid.deinit();
+    }
+
+    fn clear(self: *FillScrollback) void {
+        for (self.rows.items) |row| std.testing.allocator.free(row);
+        self.rows.clearRetainingCapacity();
+    }
+
+    fn feed(self: *FillScrollback, bytes: []const u8) !void {
+        const alloc = std.testing.allocator;
+        const ed3 = "\x1b[3J";
+        var top: std.ArrayList(u8) = .empty;
+        defer top.deinit(alloc);
+        for (bytes) |byte| {
+            // Only a line feed, the last byte of IND, NEL or SU, or a
+            // character printed past a full last column scrolls.
+            const may_scroll = self.grid.pending_wrap or switch (byte) {
+                '\n', 0x0b, 0x0c, 'D', 'E', 'S' => true,
+                else => false,
+            };
+            if (may_scroll) {
+                top.clearRetainingCapacity();
+                try self.grid.rowTextTrimmed(1, &top);
+            }
+            var stats: vt_emulator.FeedStats = .{};
+            try self.grid.feedWithStats(&.{byte}, &stats);
+            if (stats.scroll_rows != 0 and self.grid.scroll_top == 1 and self.grid.saved_normal_screen == null) {
+                try std.testing.expect(may_scroll);
+                // fx scrolls one row at a time with line feeds, so one byte
+                // never moves more than one row off the top.
+                try std.testing.expectEqual(@as(u16, 1), stats.scroll_rows);
+                try self.rows.append(alloc, try alloc.dupe(u8, top.items));
+            }
+            self.ed3_match = if (byte == ed3[self.ed3_match]) self.ed3_match + 1 else if (byte == ed3[0]) 1 else 0;
+            if (self.ed3_match == ed3.len) {
+                self.ed3_match = 0;
+                self.clear();
+            }
+        }
+    }
+
+    /// Every row a person can scroll through: the scrollback, then the
+    /// screen's rows from the top through `last_row`, without trailing blanks.
+    fn allRows(self: *FillScrollback, alloc: Allocator, last_row: u16) !std.ArrayList([]u8) {
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer freeFillRows(alloc, &out);
+        for (self.rows.items) |row| try out.append(alloc, try alloc.dupe(u8, row));
+        var row: u16 = 1;
+        while (row <= last_row) : (row += 1) {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try self.grid.rowTextTrimmed(row, &text);
+            try out.append(alloc, try alloc.dupe(u8, text.items));
+        }
+        while (out.items.len > 0 and out.items[out.items.len - 1].len == 0) alloc.free(out.pop().?);
+        return out;
+    }
+};
+
+fn freeFillRows(alloc: Allocator, rows: *std.ArrayList([]u8)) void {
+    for (rows.items) |row| alloc.free(row);
+    rows.deinit(alloc);
+}
+
+/// Reads one history from the fuzz bytes into `projection`. Each entry that
+/// shows its first line in the compact view starts with a marker, `MK` and
+/// five digits, appended to `markers` in order.
+fn appendFuzzHistory(
+    alloc: Allocator,
+    in: *FillBytes,
+    projection: *resume_projection.ResumeProjection,
+    markers: *std.ArrayList(u32),
+    first_marker: u32,
+) !void {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    const entries = in.below(48);
+    for (0..entries) |index| {
+        const marker = first_marker + @as(u32, @intCast(index));
+        const kind = in.below(7);
+        const size = in.next();
+        text.clearRetainingCapacity();
+        switch (kind) {
+            // Plain rows, some longer than the screen is wide.
+            0 => {
+                try text.print(alloc, "MK{d:0>5} raw entry", .{marker});
+                for (0..@as(usize, size % 8) + 1) |line| {
+                    try text.print(alloc, " row {d} ", .{line});
+                    for (0..@as(usize, size) % 5) |_| try text.appendSlice(alloc, "alpha beta gamma delta ");
+                    try text.append(alloc, '\n');
+                }
+                _ = try projection.appendRawClassified(text.items, .unknown_raw);
+                try markers.append(alloc, marker);
+            },
+            // One very long unbroken row.
+            1 => {
+                try text.print(alloc, "MK{d:0>5} ", .{marker});
+                for (0..@as(usize, size) * 8 + 40) |i| try text.append(alloc, 'a' + @as(u8, @intCast(i % 26)));
+                try text.append(alloc, '\n');
+                _ = try projection.appendRawClassified(text.items, .unknown_raw);
+                try markers.append(alloc, marker);
+            },
+            2 => {
+                try text.print(alloc, "MK{d:0>5} read file {d}", .{ marker, size });
+                _ = try projection.appendToolStatus(.completed, text.items);
+                try markers.append(alloc, marker);
+            },
+            3 => {
+                try text.print(alloc, "MK{d:0>5} question {d}", .{ marker, size });
+                _ = try projection.appendUserTurn(.{ .text = text.items });
+                try markers.append(alloc, marker);
+            },
+            // Markdown: text, a table, and a code block.
+            4 => {
+                try text.print(alloc, "MK{d:0>5} answer with **bold** text.\n\n", .{marker});
+                if (size & 1 != 0) try text.appendSlice(alloc, "| a | b |\n| --- | --- |\n| one | two |\n| three | four |\n\n");
+                if (size & 2 != 0) try text.appendSlice(alloc, "```zig\nconst x: u32 = 1;\nconst y = x + 2;\n```\n\n");
+                try text.appendSlice(alloc, "The end.\n");
+                try projection.appendAssistantText(text.items);
+                try markers.append(alloc, marker);
+            },
+            // Command output, which the compact view folds.
+            5 => {
+                for (0..@as(usize, size) + 1) |line| try text.print(alloc, "output line {d}\n", .{line});
+                try projection.appendCommandOutput(null, .stdout, text.items);
+                try projection.finishCommandOutput(null);
+            },
+            else => {
+                try text.print(alloc, "MK{d:0>5} subagent helper reported\n", .{marker});
+                _ = try projection.appendRawClassified(text.items, .subagent_status);
+                try markers.append(alloc, marker);
+            },
+        }
+    }
+    try projection.finalize();
+}
+
+const FillLive = struct {
+    /// The number of the newest prompt the person sent, or 0 for none.
+    prompt: u32 = 0,
+    /// Rows written under that prompt since it was sent.
+    rows_after_prompt: usize = 0,
+    /// The text typed into the composer, not sent.
+    typed: std.ArrayList(u8) = .empty,
+    /// The steps so far, printed when a check fails.
+    log: std.ArrayList(u8) = .empty,
+
+    fn note(self: *FillLive, comptime fmt: []const u8, args: anytype) !void {
+        try self.log.print(std.testing.allocator, fmt ++ " ", args);
+    }
+};
+
+fn dumpFillScreen(screen: *FillScrollback, live: *const FillLive) !void {
+    std.debug.print("steps: {s}\nscreen:\n", .{live.log.items});
+    var row: u16 = 1;
+    while (row <= screen.grid.rows) : (row += 1) {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(std.testing.allocator);
+        try screen.grid.rowTextTrimmed(row, &text);
+        std.debug.print("  {d:>2}|{s}\n", .{ row, text.items });
+    }
+}
+
+/// One fuzzed resumed history fill over the real transcript runtime, as
+/// `tests/tla/flow_ledger/FlowLedger.tla` models it. The bytes pick the
+/// terminal's size, the byte budget of one history slice, and a history of
+/// plain rows, very long rows, tool rows, prompts, markdown with tables and
+/// code, folded command output and subagent rows. That history is installed
+/// as a resume installs it, a prompt is sent, and each later byte is a step,
+/// with one frame after it: a key, Esc, Ctrl+O opened and closed, a second
+/// prompt, a theme change, a resize, a live row, a storm of command output,
+/// a session switch, or a frame alone. After every frame:
+///   - a key typed before it shows in the composer (one frame per key);
+///   - the newest prompt is on screen while the rows under it fit
+///     (LiveShown);
+///   - no history slice is larger than one budget plus one row, except in a
+///     resize's or a theme change's one-frame replay (FrameBudget).
+/// At the end every owed row is written within a bounded number of frames
+/// (Completes), and the rows a person can scroll through are the store's own
+/// rows, each once and in order (ScrollbackOrdered): the scrollback plus the
+/// screen equal the store's flow fed to a fresh terminal, and every marker
+/// shows exactly once, in order.
+fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [512]u8 = undefined;
+    var in = FillBytes{ .bytes = buffer[0..smith.slice(&buffer)] };
+    const alloc = std.testing.allocator;
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    var cols: u16 = 20 + @as(u16, @intCast(in.below(81)));
+    var rows: u16 = 8 + @as(u16, @intCast(in.below(23)));
+    const footer_rows = 4;
+    const budgets = [_]usize{ 256, 1024, 8192, transcript_runtime.history_bytes_per_frame };
+    const budget = budgets[in.below(budgets.len)];
+
+    var h = try Harness.init(alloc, cols, rows, footer_rows);
+    defer h.deinit();
+    h.shell.history_slice_bytes = budget;
+    var screen = try FillScrollback.init(cols, rows);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var terminal = shell_runtime.TerminalState{};
+    try h.shell.initViewport(&h.metrics, 1);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var markers: std.ArrayList(u32) = .empty;
+    defer markers.deinit(alloc);
+    var next_marker: u32 = 1;
+    {
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &h.shell, 0, 1);
+        defer projection.deinit();
+        try appendFuzzHistory(alloc, &in, &projection, &markers, next_marker);
+        next_marker += 100;
+        projection.install(&h.shell);
+    }
+    var live = FillLive{};
+    defer live.typed.deinit(alloc);
+    defer live.log.deinit(alloc);
+    try live.note("{d}x{d} budget={d} markers={d}", .{ cols, rows, budget, markers.items.len });
+    try sendFuzzPrompt(&h, &live);
+    try fillFrame(&h, &screen, &input, &approval);
+    try expectFillFrame(&h, &screen, &live, budget, false, false);
+
+    var steps: usize = 0;
+    while (!in.done() and steps < 96) : (steps += 1) {
+        var reset_frame = false;
+        var typed = false;
+        const step = in.next() & 0x0f;
+        try live.note("{s}", .{switch (step) {
+            3 => "key",
+            4 => "esc",
+            5 => "ctrl_o",
+            6 => "prompt",
+            7 => "theme",
+            8 => "resize",
+            9 => "live_row",
+            10 => "storm",
+            11 => "switch",
+            else => "frame",
+        }});
+        switch (step) {
+            3 => if (live.typed.items.len < @min(cols - 8, 24)) {
+                try input.insertionState().insertByte(alloc, 'k', .clear);
+                try live.typed.append(alloc, 'k');
+                typed = true;
+            },
+            4 => if (live.prompt != 0) {
+                // Esc stops the turn; fx notes the cancellation.
+                _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "Interrupted\n", .turn_cancellation);
+                live.rows_after_prompt += 2;
+            },
+            5 => {
+                // fx draws Ctrl+O's view from its own projection on the
+                // alternate screen and seals no main-screen frame meanwhile
+                // (`error.InvalidFullTranscriptRoute`), so the main screen
+                // gets no frame until the view closes. A row may land while
+                // it is open.
+                try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+                try capturePhysicalFrameInto(&h, &screen);
+                if (in.next() & 1 != 0) {
+                    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Read while the view is open\n", .tool_status);
+                    live.rows_after_prompt += 1;
+                }
+                try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+            },
+            6 => try sendFuzzPrompt(&h, &live),
+            7 => {
+                try h.shell.retintEntriesForTheme(alloc, shared_theme.fx_dark, shared_theme.fx_light);
+                try h.shell.redrawEntriesInActiveStyles(alloc);
+                h.shell.markTranscriptContentDirty();
+                try h.shell.requestTerminalReset(&h.metrics);
+                reset_frame = true;
+            },
+            8 => {
+                cols = 20 + @as(u16, @intCast(in.below(81)));
+                rows = 8 + @as(u16, @intCast(in.below(23)));
+                try screen.grid.resize(cols, rows);
+                try h.vt.resize(cols, rows);
+                try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(cols, rows, footer_rows), true);
+                try live.note("to {d}x{d}", .{ cols, rows });
+                reset_frame = true;
+            },
+            9 => {
+                var line_buf: [48]u8 = undefined;
+                _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "● Read live {d}\n", .{steps}), .tool_status);
+                live.rows_after_prompt += 1;
+            },
+            10 => {
+                for (0..in.below(40) + 1) |line| {
+                    var line_buf: [48]u8 = undefined;
+                    try h.shell.writeCommandOutputChunk(alloc, &h.metrics, commandOutputStyles(), .stdout, try std.mem.print(&line_buf, "storm {d}\n", .{line}), true);
+                    if (line % 8 == 7) try fillFrame(&h, &screen, &input, &approval);
+                }
+                try h.shell.flushCommandOutputSummary(alloc, &h.metrics, commandOutputStyles(), true);
+                // The compact view folds the block to a few rows.
+                live.rows_after_prompt += 8;
+            },
+            11 => {
+                // A session switch installs another history and redraws.
+                markers.clearRetainingCapacity();
+                var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &h.shell, 0, 1);
+                defer projection.deinit();
+                try appendFuzzHistory(alloc, &in, &projection, &markers, next_marker);
+                next_marker += 100;
+                projection.install(&h.shell);
+                try live.note("markers={d}", .{markers.items.len});
+                try h.shell.requestTerminalReset(&h.metrics);
+                live.prompt = 0;
+                live.rows_after_prompt = 0;
+            },
+            else => {},
+        }
+        try fillFrame(&h, &screen, &input, &approval);
+        try expectFillFrame(&h, &screen, &live, budget, reset_frame, typed);
+    }
+
+    // Completes: every owed row is written within the frames its bytes need.
+    const flow_bytes = blk: {
+        var source = try h.shell.prepareTranscriptSource(alloc, null);
+        defer source.deinit(alloc);
+        break :blk source.bytes.len;
+    };
+    const frame_limit = flow_bytes / budget + 64;
+    var frames: usize = 0;
+    while (!try fillWritten(&h)) : (frames += 1) {
+        if (frames > frame_limit) {
+            std.debug.print("resumed fill: rows still owed after {d} frames: {any}\n", .{ frames, h.shell.transcriptCommitDiagnostic() });
+            return error.TestFillNeverFinished;
+        }
+        try fillFrame(&h, &screen, &input, &approval);
+        try expectFillFrame(&h, &screen, &live, budget, false, false);
+    }
+    try expectFillScrollbackIsStore(&h, &screen, markers.items);
+}
+
+fn sendFuzzPrompt(h: *Harness, live: *FillLive) !void {
+    live.prompt += 1;
+    live.rows_after_prompt = 0;
+    const text = try h.alloc.print("LIVE PROMPT {d}", .{live.prompt});
+    _ = try h.shell.appendUserTurnOwned(h.alloc, .{ .text = text });
+}
+
+fn fillFrame(
+    h: *Harness,
+    screen: *FillScrollback,
+    input: *const InputRuntime,
+    approval: *const approval_prompt.ApprovalPrompt,
+) !void {
+    var ctx = defaultFooterContext(input);
+    ctx.transcript_depth = h.shell.transcriptPresentationDepth();
+    try renderTestFooterWithContext(h, approval, &h.frame_redraw, ctx);
+    try capturePhysicalFrameInto(h, screen);
+}
+
+fn capturePhysicalFrameInto(h: *Harness, screen: *FillScrollback) !void {
+    const end = try h.file.length(std.testing.io);
+    const bytes = try h.alloc.alloc(u8, @intCast(end - h.read_offset));
+    defer h.alloc.free(bytes);
+    try std.testing.expectEqual(bytes.len, try h.file.readPositionalAll(std.testing.io, bytes, h.read_offset));
+    try screen.feed(bytes);
+    try h.flush();
+}
+
+/// Every row of the store is written, or the store has no rows to write
+/// (a switch to an empty session commits no transcript at all).
+fn fillWritten(h: *Harness) !bool {
+    var source = try h.shell.prepareTranscriptSource(h.alloc, null);
+    defer source.deinit(h.alloc);
+    if (source.bytes.len == 0) return true;
+    const diagnostic = h.shell.transcriptCommitDiagnostic();
+    return diagnostic.state == .stable and
+        diagnostic.history_visual_offset == diagnostic.visual_offset and
+        !h.shell.historyCatchupPending();
+}
+
+fn expectFillFrame(h: *Harness, screen: *FillScrollback, live: *const FillLive, budget: usize, reset_frame: bool, typed: bool) !void {
+    const alloc = h.alloc;
+    const layout = h.shell.layout;
+    const committed = h.shell.committed_frame_layout;
+    if (typed) {
+        var found = false;
+        var row = committed.footer_area.top;
+        while (row != 0 and row <= committed.footer_area.bottom and !found) : (row += 1) {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try screen.grid.rowTextTrimmed(row, &text);
+            found = std.mem.find(u8, text.items, live.typed.items) != null;
+        }
+        if (!found) {
+            try dumpFillScreen(screen, live);
+            std.debug.print("resumed fill: the key waits past its frame: typed=[{s}] footer rows {d}-{d}\n", .{ live.typed.items, committed.footer_area.top, committed.footer_area.bottom });
+            return error.TestKeyWaitedPastOneFrame;
+        }
+    }
+    if (live.prompt != 0 and live.rows_after_prompt * 2 + 4 < layout.content_bottom) {
+        var needle_buf: [32]u8 = undefined;
+        const needle = try std.mem.print(&needle_buf, "LIVE PROMPT {d}", .{live.prompt});
+        var shown = false;
+        var row: u16 = 1;
+        while (row <= committed.transcript_area.bottom and !shown) : (row += 1) {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try screen.grid.rowTextTrimmed(row, &text);
+            shown = std.mem.find(u8, text.items, needle) != null;
+        }
+        if (!shown) {
+            try dumpFillScreen(screen, live);
+            std.debug.print("resumed fill: {s} is not on screen; {any}\n", .{ needle, h.shell.transcriptCommitDiagnostic() });
+            return error.TestLiveTurnHidden;
+        }
+    }
+    if (!reset_frame) {
+        // One slice of owed rows is at most one budget of flow bytes, or one
+        // row longer than that; each row adds at most its style resume and
+        // line ending.
+        const row_bytes = @as(usize, layout.cols) * 4 + 64;
+        const slack = row_bytes + 256;
+        if (h.last_frame.document_append_bytes > budget + slack and h.last_frame.document_append_bytes > row_bytes * 2) {
+            std.debug.print("resumed fill: one frame wrote {d} history bytes for a {d}-byte budget\n", .{ h.last_frame.document_append_bytes, budget });
+            return error.TestFrameOverBudget;
+        }
+    }
+}
+
+/// Whether `written` is a tool group row that `now` grew from: a header with
+/// fewer calls, or a call row that was the group's last.
+fn toolGroupRowGrew(written: []const u8, now: []const u8) bool {
+    const header_prefix = "● ";
+    const header_suffix = " tool calls";
+    if (std.mem.startsWith(u8, written, header_prefix) and std.mem.endsWith(u8, written, header_suffix) and
+        std.mem.startsWith(u8, now, header_prefix) and std.mem.endsWith(u8, now, header_suffix))
+    {
+        const before = std.fmt.parseInt(u32, written[header_prefix.len .. written.len - header_suffix.len], 10) catch return false;
+        const after = std.fmt.parseInt(u32, now[header_prefix.len .. now.len - header_suffix.len], 10) catch return false;
+        return before <= after;
+    }
+    return std.mem.startsWith(u8, written, "└") and std.mem.startsWith(u8, now, "├") and
+        std.mem.eql(u8, written["└".len..], now["├".len..]);
+}
+
+fn expectFillScrollbackIsStore(h: *Harness, screen: *FillScrollback, markers: []const u32) !void {
+    const alloc = h.alloc;
+    var actual = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &actual);
+
+    // The store's own rows: its flow at this width, fed to a fresh terminal.
+    var source = try h.shell.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    var fresh = try FillScrollback.init(h.shell.layout.cols, 4);
+    defer fresh.deinit();
+    var flow: std.ArrayList(u8) = .empty;
+    defer flow.deinit(alloc);
+    for (source.bytes) |byte| {
+        if (byte == '\n') try flow.append(alloc, '\r');
+        try flow.append(alloc, byte);
+    }
+    try fresh.feed(flow.items);
+    var expected = try fresh.allRows(alloc, 4);
+    defer freeFillRows(alloc, &expected);
+
+    var same = actual.items.len == expected.items.len;
+    if (same) {
+        for (actual.items, expected.items, 0..) |a, e, index| {
+            if (std.mem.eql(u8, a, e)) continue;
+            // Scrollback keeps a row as it was written. A tool group can gain
+            // calls after its rows were written, on main too, so its header
+            // may show fewer calls and its last call may still draw as the
+            // last one. Rows on screen must match.
+            if (index < screen.rows.items.len and toolGroupRowGrew(a, e)) continue;
+            same = false;
+        }
+    }
+    if (!same) {
+        std.debug.print("resumed fill: scrollback has {d} rows ({d} above the screen), the store {d}\n", .{ actual.items.len, screen.rows.items.len, expected.items.len });
+        const limit = @max(actual.items.len, expected.items.len);
+        var shown: usize = 0;
+        for (0..limit) |i| {
+            const a = if (i < actual.items.len) actual.items[i] else "<none>";
+            const e = if (i < expected.items.len) expected.items[i] else "<none>";
+            if (!std.mem.eql(u8, a, e) and shown < 8) {
+                std.debug.print("  row {d}: scrollback=[{s}] store=[{s}]\n", .{ i, a, e });
+                shown += 1;
+            }
+        }
+        return error.TestScrollbackIsNotTheStore;
+    }
+
+    // Every marker once, in order.
+    var seen: std.ArrayList(u32) = .empty;
+    defer seen.deinit(alloc);
+    for (actual.items) |row| {
+        var at: usize = 0;
+        while (std.mem.findPos(u8, row, at, "MK")) |found| {
+            at = found + 2;
+            if (found + 7 > row.len) break;
+            const number = std.fmt.parseInt(u32, row[found + 2 .. found + 7], 10) catch continue;
+            try seen.append(alloc, number);
+        }
+    }
+    if (!std.mem.eql(u32, seen.items, markers)) {
+        std.debug.print("resumed fill: markers {any}, expected {any}\n", .{ seen.items, markers });
+        return error.TestMarkersNotOnceInOrder;
+    }
+}
+
 test "a stable frame keeps the presentation states where its append started and ended" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 10, 4);
@@ -11506,7 +12079,7 @@ fn expectGridJoinedContains(h: *Harness, needle: []const u8) !void {
     return error.TestExpectedGridText;
 }
 
-test "tall recovering resumed transcript holds pending restore until handoff, then renders notice and composer" {
+test "a tall resumed transcript holds pending restore until its first frame commits, then renders notice and composer" {
     const alloc = std.testing.allocator;
     const app_session_runtime = @import("../core/app/app_session_runtime.zig");
     const restore_test_controls = @import("../core/app/restore_test_controls.zig");
@@ -11574,7 +12147,7 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
         }
         try projection.finalize();
         projection.install(&h.shell);
-        try std.testing.expect(h.shell.notebook.pending_resume_source != null);
+        try std.testing.expect(h.shell.installed_flow_unwritten);
 
         const reopened = try session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, ws, .app);
         var vt_app = VtRestoreApp{
@@ -11599,19 +12172,23 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
         var approval = approval_prompt.ApprovalPrompt{};
         defer approval.deinit(alloc);
 
-        // Paint frame 1 so the transcript enters `.recovering` and `.first_frame` clears.
+        // Start and await the background scan before the first frame: the
+        // restore waits while the installed flow has no committed frame.
+        try vt_app.agent().session_persistence.pending_input_restore.startQueued();
+        restore_test_controls.awaitRunning(&vt_app.agent().session_persistence.pending_input_restore);
+        try app_session_runtime.Runtime(VtRestoreApp).pollPendingInputRestore(&vt_app, vt_app.agent());
+        try std.testing.expectEqualStrings("", vt_app.input_runtime.edit_state.input.items);
+
+        // Frame 1 paints the live view and commits stable, owing the history.
         std.mem.swap(TranscriptRuntime, &h.shell, &vt_app.shell);
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, defaultFooterContext(&vt_app.input_runtime));
         std.mem.swap(TranscriptRuntime, &h.shell, &vt_app.shell);
         try h.flush();
         try std.testing.expectEqual(
-            transcript_runtime.TranscriptCommitDiagnosticState.recovering,
+            transcript_runtime.TranscriptCommitDiagnosticState.stable,
             vt_app.shell.transcriptCommitDiagnostic().state,
         );
-
-        // Start and await the background scan while still recovering.
-        try vt_app.agent().session_persistence.pending_input_restore.startQueued();
-        restore_test_controls.awaitRunning(&vt_app.agent().session_persistence.pending_input_restore);
+        try std.testing.expect(!vt_app.shell.installed_flow_unwritten);
 
         var settled = false;
         var frame: usize = 0;
@@ -11623,7 +12200,7 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
             try render_result;
             try h.flush();
 
-            const handoff_pending = vt_app.shell.pendingResumeFlow().len > 0 or
+            const handoff_pending = vt_app.shell.installed_flow_unwritten or
                 vt_app.shell.transcriptCommitDiagnostic().state == .recovering;
             if (handoff_pending) {
                 try std.testing.expectEqualStrings("", vt_app.input_runtime.edit_state.input.items);
@@ -11656,4 +12233,41 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
         try expectGridContains(&h, "P2");
         try expectGridContains(&h, "P3");
     }
+}
+
+test "a tool group that grows past the screen reaches scrollback with its final header" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 44, 13, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(44, 13);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    try fillFrame(&h, &screen, &input, &approval);
+    // The group's header leaves the screen while more calls join it, so its
+    // count changes on rows no screen shows.
+    for (0..30) |i| {
+        var buf: [48]u8 = undefined;
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "● Read file {d}\n", .{i}), .tool_status);
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Read one more\n", .tool_status);
+    var frames: usize = 0;
+    while (!try fillWritten(&h)) : (frames += 1) {
+        try std.testing.expect(frames < 8);
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    // A row reaches scrollback only once it stops changing, so the header a
+    // person scrolls back to has the final count, once.
+    var headers: usize = 0;
+    for (screen.rows.items) |row| {
+        if (std.mem.find(u8, row, "tool calls") == null) continue;
+        headers += 1;
+        try std.testing.expectEqualStrings("● 31 tool calls", row);
+    }
+    try std.testing.expectEqual(@as(usize, 1), headers);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
 }

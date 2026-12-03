@@ -7005,11 +7005,16 @@ test "a mod description of only spaces gets no description row in show or the in
     const alloc = std.testing.allocator;
     const preview = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .description = "   ", .source = "/tmp/glm" }).renderText(alloc);
     defer alloc.free(preview);
+    try std.testing.expect(std.mem.find(u8, preview, "Mod: glm (1.0.0)\n") != null);
     try std.testing.expect(std.mem.find(u8, preview, "description") == null);
     const show = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = "   ", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
     defer alloc.free(show);
+    try std.testing.expect(std.mem.find(u8, show, "glm\n  status       on\n") != null);
     try std.testing.expect(std.mem.find(u8, show, "description") == null);
-    // A description with words keeps its row.
+    // A description with words keeps its row, in the install preview and in show.
+    const worded_preview = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .description = " Coding plan", .source = "/tmp/glm" }).renderText(alloc);
+    defer alloc.free(worded_preview);
+    try std.testing.expect(std.mem.find(u8, worded_preview, "  description  Coding plan\n") != null);
     const worded = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = " Coding plan", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
     defer alloc.free(worded);
     try std.testing.expect(std.mem.find(u8, worded, "  description  Coding plan\n") != null);

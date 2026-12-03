@@ -8706,7 +8706,7 @@ const unnamed_command = "command";
 /// does not lex or only sets variables: the first program its lexed `text`
 /// names, such as "python3", or unnamed_command when it names none.
 fn unnamedCommandName(text: []const u8) []const u8 {
-    var words = std.mem.tokenizeAny(u8, text, command_lex.whitespace ++ ";&|(){}<>");
+    var words = std.mem.tokenizeAny(u8, text, command_lex.word_delimiters ++ "{}");
     while (words.next()) |word| {
         const roles = wordRoles(word);
         if (isEnvAssignment(word) or roles.leading_keyword or roles.wrapper) continue;
@@ -8955,6 +8955,10 @@ const ShortTextScan = struct {
     /// here-document line are no continuation and never land here.
     joined_from: usize = 0,
     joined_until: usize = 0,
+    /// Where the last `$( )`, `$(( ))`, `<( )`, or `>( )` that the scan read
+    /// ended, for `atWordStart`. The word goes on after one, so a `#` right
+    /// after its `)`, as in `$(echo 1)#2`, starts no comment.
+    word_part_end: usize = 0,
 
     const HereDoc = struct { delimiter: []const u8, strip_tabs: bool };
     const Error = std.mem.Allocator.Error;
@@ -8987,10 +8991,12 @@ const ShortTextScan = struct {
                 '$' => switch (self.dollarOpens()) {
                     .arithmetic => {
                         try self.arithmetic(keep);
+                        self.word_part_end = self.index;
                         continue;
                     },
                     .substitution => {
                         try self.substitution(keep);
+                        self.word_part_end = self.index;
                         continue;
                     },
                     .other => {},
@@ -9003,6 +9009,7 @@ const ShortTextScan = struct {
                 '<', '>' => if (self.operatorEnd("<(") orelse self.operatorEnd(">(")) |end| {
                     self.index = end;
                     _ = try self.skipToClose();
+                    self.word_part_end = self.index;
                     try self.emit(keep, "''");
                     continue;
                 } else if (self.operatorEnd("<<<")) |end| {
@@ -9183,16 +9190,16 @@ const ShortTextScan = struct {
     /// In a `$( )` inside it the words are a command's: a `#` that starts a
     /// word starts a comment, as in `$(( 1 + $(echo 2 # don't) ))`, and a
     /// quote in the comment opens nothing. A `#` right after a part that
-    /// closes inside a word, as in `$(echo 1)#2` or `"$(echo 1)"#2`, is part
-    /// of the word; after a subshell's `)`, as in `(echo 2)#note`, it starts
-    /// a comment. In the arithmetic itself a `#` is part of a number, as in
-    /// `16#ff`.
+    /// closes inside a word, as in `$(echo 1)#2`, `<(echo 1)#2`, or
+    /// `"$(echo 1)"#2`, is part of the word; after a subshell's `)`, as in
+    /// `(echo 2)#note`, it starts a comment. In the arithmetic itself a `#`
+    /// is part of a number, as in `16#ff`.
     fn arithmetic(self: *ShortTextScan, keep: bool) Error!void {
         const command = self.command;
         // Each part open at the scan, innermost last: one entry for each `(`
-        // of arithmetic, one for each `$(` of a command and each `(` of a
-        // subshell in it, and one for each pair of double quotes, so quotes
-        // inside a `$( )` in double quotes are their own.
+        // of arithmetic, one for each `$(`, `<(`, or `>(` of a command and
+        // each `(` of a subshell in it, and one for each pair of double
+        // quotes, so quotes inside a `$( )` in double quotes are their own.
         const Part = enum { arithmetic, command, subshell, double };
         var parts: std.ArrayList(Part) = .empty;
         // The scan is at the `$` of `$((`.
@@ -9245,6 +9252,17 @@ const ShortTextScan = struct {
                     else => {},
                 },
                 .command, .subshell => {
+                    // A `<( )` or `>( )` runs a command, and the word goes on
+                    // after it, as after a `$( )`.
+                    if (byte == '<' or byte == '>') {
+                        const open = command_lex.skipLineContinuations(command, self.index);
+                        if (open < command.len and command[open] == '(') {
+                            try parts.append(self.scratch, .command);
+                            self.index = open + 1;
+                            word_start = true;
+                            continue;
+                        }
+                    }
                     switch (byte) {
                         '#' => if (word_start) {
                             self.index = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
@@ -9254,7 +9272,7 @@ const ShortTextScan = struct {
                         '\'' => self.index = if (std.mem.findScalarPos(u8, command, self.index, '\'')) |at| at + 1 else command.len,
                         else => {},
                     }
-                    word_start = std.mem.findScalar(u8, word_delimiters, byte) != null;
+                    word_start = std.mem.findScalar(u8, command_lex.word_delimiters, byte) != null;
                 },
             }
         }
@@ -9320,7 +9338,7 @@ const ShortTextScan = struct {
                 }
                 continue;
             }
-            if (std.mem.findScalar(u8, word_delimiters, c) != null) break;
+            if (std.mem.findScalar(u8, command_lex.word_delimiters, c) != null) break;
             try delimiter.append(self.scratch, c);
         }
         self.index = scan;
@@ -9360,9 +9378,13 @@ const ShortTextScan = struct {
     /// comment. A line continuation that `escape` dropped just before it
     /// joins it to the word before, so `a\<newline>#b` is the word `a#b`.
     /// A `\` that ends a comment or a here-document line joins nothing.
+    /// The `)` of a `$( )`, `$(( ))`, `<( )`, or `>( )` ends no word, but a
+    /// subshell's does.
     fn atWordStart(self: *const ShortTextScan) bool {
         const at = self.joinedAt();
-        return at == 0 or std.mem.findScalar(u8, word_delimiters, self.command[at - 1]) != null;
+        if (at == 0) return true;
+        if (at == self.word_part_end) return false;
+        return std.mem.findScalar(u8, command_lex.word_delimiters, self.command[at - 1]) != null;
     }
 
     /// The scan's byte, or the start of the line continuations that `escape`
@@ -9372,9 +9394,6 @@ const ShortTextScan = struct {
         return if (self.index == self.joined_until) self.joined_from else self.index;
     }
 
-    /// The bytes after which a new word starts: the shell's blanks and its operators.
-    const word_delimiters = command_lex.whitespace ++ ";&|()<>";
-
     /// Whether the `(` at the scan follows a word with no space, as a zsh
     /// glob qualifier or a ksh pattern does, and is no function's empty `()`.
     /// A line continuation may come before or after the `(`.
@@ -9382,7 +9401,7 @@ const ShortTextScan = struct {
         const at = self.joinedAt();
         const next = command_lex.skipLineContinuations(self.command, self.index + 1);
         if (at == 0 or next >= self.command.len or self.command[next] == ')') return false;
-        return std.mem.findScalar(u8, word_delimiters, self.command[at - 1]) == null;
+        return std.mem.findScalar(u8, command_lex.word_delimiters, self.command[at - 1]) == null;
     }
 
     /// Whether the `(` at the scan opens an array's words, as in
@@ -17176,6 +17195,53 @@ test "a # right after a part that closes in a word is part of the word" {
         "echo $(( 1 + $(printf %s $(( 1 + $(echo 2) ))#2 | wc -c) ))\nls -la",
         "echo $(( 1 + $(printf %s 'a'#2 | wc -c) ))\nls -la",
         "echo $(( $( (echo 2)# don't\n) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a process substitution in arithmetic is part of the word" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // bash and zsh read `<(echo 1)#2` and `>(cat >/dev/null)#2` as one word
+    // each, also with a line continuation before the `#`, so each command
+    // prints 13, then runs ls.
+    for ([_][]const u8{
+        "echo $(( 1 + $(printf %s <(echo 1)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s >(cat >/dev/null)#2 | wc -c) ))\nls -la",
+        "echo $(( 1 + $(printf %s <(echo 1)\\\n#2 | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a # right after a part that closes in a word is part of the word outside arithmetic too" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // dash, bash, and zsh read `$(echo 1)#2` and `$(( 1 + 1 ))#2` as one
+    // word each, also with a line continuation before the `#`, and bash and
+    // zsh read `<(echo 1)#2` and `>(cat >/dev/null)#2` the same way, so each
+    // command runs echo, then ls.
+    for ([_][]const u8{
+        "echo $(echo 1)#2; ls -la",
+        "echo $(( 1 + 1 ))#2; ls -la",
+        "echo $(printf %s $(echo 1)#2 | wc -c)\nls -la",
+        "echo <(echo 1)#2; ls -la",
+        "echo >(cat >/dev/null)#2; ls -la",
+        "echo $(echo 1)\\\n#2; ls -la",
+        // A blank before the `#`, or a subshell's `)`, still starts a
+        // comment, which hides the `rm`.
+        "echo $(echo 1) #2; rm -rf x\nls -la",
+        "echo <(echo 1) #2; rm -rf x\nls -la",
+        "(echo 2)#2; rm -rf x\nls -la",
     }) |command| {
         std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)).?) catch |err| {
             std.debug.print("command: {s}\n", .{command});
