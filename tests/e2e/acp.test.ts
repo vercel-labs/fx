@@ -4280,6 +4280,48 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // AI Gateway tells the main agent's requests from a subagent's by the agent trace headers.
+  test(
+    "ACP /compact names the main agent in its summary request's trace headers",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-compact-trace-");
+      writeFileSync(join(root.workspace, "notes.txt"), "ACP_COMPACT_TRACE_LINE\n".repeat(3_500));
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("compact_trace_read", "read_file", { path: "notes.txt" }),
+        finalText("Read notes.txt."),
+        finalText("Second reply."),
+        finalText("Condensed notes from reading notes.txt."),
+      ], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      let traceClient: AcpClient | undefined;
+      try {
+        traceClient = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(traceClient);
+        expect((await runPrompt(traceClient, "Read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(traceClient, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+
+        const compact = await runPrompt(traceClient, "/compact", TIMEOUT);
+        expect(compact.promptResult.error).toBeUndefined();
+        expect(gateway.requests).toHaveLength(4);
+        const summary = gateway.requests[3]!;
+        expect(summary.body).toContain("You write compaction notes");
+        expect({
+          session: summary.headers.get("x-session-id"),
+          trace: summary.headers.get("x-ai-trace-id"),
+          kind: summary.headers.get("x-ai-trace-kind"),
+          parent: summary.headers.get("x-ai-parent-trace-id"),
+        }).toEqual({ session: sessionId, trace: sessionId, kind: "main", parent: null });
+      } finally {
+        await traceClient?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP /compact rejects empty or uncompactable sessions without modifying history",
     async () => {
