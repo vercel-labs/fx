@@ -15,7 +15,7 @@ if [ "$#" -lt 2 ]; then
     echo "usage: run-tlc.sh <Module.tla> <Config.cfg> [TLC args...]" >&2
     exit 2
 fi
-# shellcheck source=tlc.sh
+# shellcheck source-path=SCRIPTDIR source=tlc.sh
 . "$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/tlc.sh"
 tlc_find
 

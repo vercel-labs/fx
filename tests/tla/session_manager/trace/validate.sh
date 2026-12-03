@@ -24,7 +24,7 @@ for f in "$here/../$spec.tla" "$here/${spec}Trace.tla" "$here/${spec}Trace.cfg" 
     fi
 done
 
-# shellcheck source=../../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../../lib/tlc.sh
 . "$here/../../lib/tlc.sh"
 tlc_find
 java=$tlc_java

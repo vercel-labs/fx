@@ -102,6 +102,17 @@ class DownloadVerifiedTests(unittest.TestCase):
             self.assertIn(expected, result.stdout)
             self.assertEqual(PAYLOAD, (self.tmp / "-tool.deb").read_bytes())
             self.assertFalse((self.tmp / "-tool.deb.partial").exists())
+        # The failure path removes its partial file too.
+        (self.tmp / "calls").unlink()
+        (self.tmp / "plan").write_text("bad\nbad\n")
+        result = subprocess.run(
+            ["bash", str(SCRIPT), URL, DIGEST, "-other.deb"],
+            cwd=self.tmp, env={**env, "DOWNLOAD_ATTEMPTS": "2"}, capture_output=True, text=True,
+        )
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(f"::error::{URL}: no verified download after 2 attempts", result.stdout)
+        self.assertFalse((self.tmp / "-other.deb").exists())
+        self.assertFalse((self.tmp / "-other.deb.partial").exists())
 
     def test_a_wrong_digest_is_retried_and_never_kept(self) -> None:
         result = self.run_script(["bad", "good"])
