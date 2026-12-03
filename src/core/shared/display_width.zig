@@ -498,6 +498,28 @@ fn isZeroWidthContinuation(codepoint: u21) bool {
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
 }
 
+/// True when the code point at `index` joins the one before it into one
+/// shown character, so a word piece that ends at `index` is not finished:
+/// a zero-width mark, a ZWJ sequence, a kana voiced mark, a conjoining
+/// Hangul vowel or final, or the second half of a flag. A run of flags may
+/// count as joined when it is not, which only holds a flag back longer.
+pub fn joinsPrevious(text: []const u8, index: usize) bool {
+    if (index == 0 or index >= text.len) return false;
+    const next = decodeNextRune(text, index).codepoint;
+    if (isZeroWidthContinuation(next)) return true;
+    if (next == 0x3099 or next == 0x309a) return true;
+    if ((next >= 0x1160 and next <= 0x11ff) or (next >= 0xd7b0 and next <= 0xd7ff)) return true;
+    var start = index - 1;
+    while (start > 0 and index - start < 4 and text[start] & 0xc0 == 0x80) start -= 1;
+    const previous = decodeNextRune(text, start).codepoint;
+    if (previous == 0x200d) return true;
+    return isRegionalIndicator(previous) and isRegionalIndicator(next);
+}
+
+fn isRegionalIndicator(codepoint: u21) bool {
+    return codepoint >= 0x1f1e6 and codepoint <= 0x1f1ff;
+}
+
 fn isInRanges(codepoint: u21, ranges: []const PackedRange) bool {
     var low: usize = 0;
     var high = ranges.len;

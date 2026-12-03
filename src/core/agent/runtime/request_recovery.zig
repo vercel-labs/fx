@@ -792,7 +792,6 @@ pub const RequestRecovery = struct {
     /// Single-threaded builds, such as wasm, tick from the transport's
     /// cooperative pulse on the turn loop's own thread instead.
     pub fn beginSend(self: *RequestRecovery) void {
-        holdWhileClosing();
         if (comptime builtin.single_threaded) {
             self.next_beat_ms = self.nowMs() +| tick_ms;
             return;

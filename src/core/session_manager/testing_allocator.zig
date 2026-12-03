@@ -35,14 +35,14 @@ fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usi
 /// so code that drops `error.OutOfMemory` and then allocates again still
 /// returns it from the later `try`, and a sweep cannot see the loss. Here the
 /// later allocations succeed, so the loss shows as another error or a wrong result.
-pub const FailOnce = struct {
+const FailOnce = struct {
     backing: std.mem.Allocator,
     fail_index: usize,
     next_index: usize = 0,
     /// Whether the allocation at `fail_index` was asked for, and refused.
     failed: bool = false,
 
-    pub fn allocator(self: *FailOnce) std.mem.Allocator {
+    fn allocator(self: *FailOnce) std.mem.Allocator {
         return .{
             .ptr = self,
             .vtable = &.{

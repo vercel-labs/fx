@@ -18,43 +18,44 @@ folder="src/core/recovery"
 
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards; it is a generated, test-only list, not a dependency.
-outside_imports="$(zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig")"
-reaching_in="$({
-  saved_imports "$outside_imports" | grep -E '@import\("[^"]*recovery/[a-z_]+\.zig"\)' || true
-} | grep -v 'recovery/recovery\.zig")' || true)"
+zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" > "$zig_imports_dir/outside"
+reaching_in=""
+while read_import; do
+  if [[ "$import_target" =~ recovery/[^/]+\.zig$ && ! "$import_target" =~ recovery/recovery\.zig$ ]]; then
+    reaching_in+="$import_shown"$'\n'
+  fi
+done < "$zig_imports_dir/outside"
 if [[ -n "$reaching_in" ]]; then
-  printf 'Only %s/recovery.zig may be imported from outside the recovery module:\n%s\n' "$folder" "$reaching_in" | report
+  printf 'Only %s/recovery.zig may be imported from outside the recovery module:\n%s' "$folder" "$reaching_in" | report
   exit 1
 fi
 
-allowed='^(std|[a-z_]+\.zig)$'
+allowed='^(std|[^/]+\.zig)$'
 reaching_out=""
-inside_imports="$(zig_imports --untracked -- "$folder")"
-while IFS= read -r line; do
-  target="${line#*@import(\"}"
-  target="${target%\")}"
-  if [[ ! "$target" =~ $allowed ]]; then
-    reaching_out+="$line"$'\n'
+zig_imports --untracked -- "$folder" > "$zig_imports_dir/inside"
+while read_import; do
+  if [[ ! "$import_target" =~ $allowed ]]; then
+    reaching_out+="$import_shown"$'\n'
   fi
-done < <(saved_imports "$inside_imports")
+done < "$zig_imports_dir/inside"
 if [[ -n "$reaching_out" ]]; then
   printf 'The recovery module may import only std and its own files:\n%s' "$reaching_out" | report
   exit 1
 fi
 
 acting=""
-while IFS= read -r file; do
+while IFS= read -r -d '' file; do
   found="$(awk '
     /^test "/ { exit }
     /^[[:space:]]*\/\// { next }
     /std\.(Io|fs|posix|os|process|Thread|time|heap|crypto\.random)([^A-Za-z_]|$)|std\.debug\.print|Allocator|^(pub )?var / {
-      print FILENAME ":" FNR ": " $0
+      print FNR ": " $0
     }
   ' "$file")"
   if [[ -n "$found" ]]; then
-    acting+="$found"$'\n'
+    acting+="$(printf '%s' "$found" | show_found "$file")"$'\n'
   fi
-done < <(git ls-files --cached --others --exclude-standard -- "$folder/*.zig")
+done < <(git ls-files -z --cached --others --exclude-standard -- "$folder/*.zig")
 if [[ -n "$acting" ]]; then
   printf 'The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:\n%s' "$acting" | report
   exit 1
