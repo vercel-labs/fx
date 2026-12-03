@@ -121,6 +121,16 @@ async function withSession(model: string, options: Partial<ProviderGatewayOption
   }
 }
 
+/** A pane's text as one line: a notice wraps at the pane's width. */
+function flat(pane: string): string {
+  return pane.replace(/\s+/g, " ");
+}
+
+/** How many times the pane shows the note a manual compaction on `model` shows first. */
+function noteCount(pane: string, model: string): number {
+  return flat(pane).split(`Compaction can drop the saved thinking of ${model}, so the next reply may miss some context. Press Esc to cancel.`).length - 1;
+}
+
 /** The first agent request whose newest user message names `turn`. */
 function agentRequestFor(observed: { body: Body }[], from: number, turn: number) {
   return observed.slice(from).map((request) => request.body).find((body) => !isCompactionRequest(body) && !isFxSummaryRequest(body) && lastUserText(body).includes(`TURN ${turn}`));
@@ -1021,7 +1031,7 @@ describe("provider compaction", () => {
     // writes fx's own summary. Back on Claude, no reasoning Claude signed
     // before the summary may follow it: the summary replaced what that
     // reasoning was written after.
-    const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-pro";
+    const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-flash";
     const models = [claude, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession(claude, { models }, async (session, { observed, counts, edits }) => {
       const { root, cwd, env, sessionId, before } = session;
@@ -1082,8 +1092,8 @@ describe("provider compaction", () => {
     // Rewritten to 4.6, the log is what fx saved before it kept no bound
     // turn after its own summary: kept turns Claude signed, then a turn
     // written after the summary.
-    const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-pro";
-    const boundSonnet = "anthropic/claude-sonnet-4.6", boundHaiku = "anthropic/claude-haiku-4.6";
+    const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-flash";
+    const boundSonnet = "anthropic/claude-sonnet-4.6", boundHaiku = "anthropic/claude-haiku-5.5";
     const models = [sonnet, haiku, boundSonnet, boundHaiku, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession(sonnet, { models }, async (session, { observed, counts, edits }) => {
       const { root, home, cwd, env, sessionId, before } = session;
@@ -1128,8 +1138,8 @@ describe("provider compaction", () => {
   test("a PreCompact hook that blocks the new summary a resumed session needs ends each turn before Claude gets the signed turns, and the summary runs once no hook blocks it", async () => {
     // The session of the test above: kept turns Claude signed after fx's
     // summary, so the next turn must summarize them again before it sends.
-    const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-pro";
-    const boundSonnet = "anthropic/claude-sonnet-4.6", boundHaiku = "anthropic/claude-haiku-4.6";
+    const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-flash";
+    const boundSonnet = "anthropic/claude-sonnet-4.6", boundHaiku = "anthropic/claude-haiku-5.5";
     const models = [sonnet, haiku, boundSonnet, boundHaiku, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession(sonnet, { models }, async (session, { observed, edits }) => {
       const { root, home, cwd, env, sessionId } = session;
@@ -1192,8 +1202,8 @@ describe("provider compaction", () => {
    * blocks. Returns the model a turn on the session runs as.
    */
   async function blockedRepairWithEscapedModel(session: Session, poisoned: string) {
-    const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-pro";
-    const boundSonnet = "anthropic/claude-sonnet-4.6", boundHaiku = "anthropic/claude-haiku-4.6";
+    const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-flash";
+    const boundSonnet = "anthropic/claude-sonnet-4.6", boundHaiku = "anthropic/claude-haiku-5.5";
     const { root, home, cwd, env, sessionId } = session;
     expect((await ask({ ...env, FX_MODEL: gemini, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--model", gemini], "TURN 7 Continue.")).code).toBe(0);
     expect((await ask({ ...env, FX_MODEL: haiku }, cwd, root, "t8", ["--resume", sessionId, "--model", haiku], "TURN 8 Continue.")).code).toBe(0);
@@ -1221,7 +1231,7 @@ describe("provider compaction", () => {
   const injectedShown = "anthropic/claude-sonnet-4.6\\x1b[31mINJECTED\\x1b[0m";
 
   test("a saved model with terminal escapes shows escaped in the notice of a turn a PreCompact hook stops", async () => {
-    const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-4.6", "google/gemini-3-pro"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-5.5", "google/gemini-3-flash"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { root, cwd, env, sessionId } = session;
       const model = await blockedRepairWithEscapedModel(session, injected);
@@ -1239,7 +1249,7 @@ describe("provider compaction", () => {
   }, 240_000);
 
   test("an ACP client that takes notices gets the reason a PreCompact hook stopped the turn as an agent message", async () => {
-    const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-4.6", "google/gemini-3-pro"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-5.5", "google/gemini-3-flash"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { cwd, env, sessionId } = session;
       const model = await blockedRepairWithEscapedModel(session, injected);
@@ -1295,7 +1305,7 @@ describe("provider compaction", () => {
   }, 240_000);
 
   test.skipIf(!tmuxAvailable())("a saved model with terminal escapes shows escaped on the screen when a PreCompact hook stops the turn", async () => {
-    const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-4.6", "google/gemini-3-pro"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
+    const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-5.5", "google/gemini-3-flash"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { root, home, cwd, env, sessionId } = session;
       const model = await blockedRepairWithEscapedModel(session, injected);
@@ -1430,7 +1440,7 @@ describe("provider compaction", () => {
     // it raw. Rebuilt with turn 2 stopped for an upgrade's restart and
     // rewritten to 4.6, the log is what an older fx saved when a turn yielded
     // right before its compaction.
-    const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6", gemini = "google/gemini-3-pro";
+    const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6", gemini = "google/gemini-3-flash";
     const models = [sonnet, boundSonnet, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     const yieldStep = (request: { body: Body }) => {
       const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
@@ -1593,7 +1603,7 @@ describe("provider compaction", () => {
     // The same yield as above; rebuilt as an older fx continued it after
     // the compaction: turn 3 opens with the `{}` marker and holds turn 2's
     // prompt and signed step again, then its end.
-    const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6", gemini = "google/gemini-3-pro";
+    const sonnet = "anthropic/claude-sonnet-4.5", boundSonnet = "anthropic/claude-sonnet-4.6", gemini = "google/gemini-3-flash";
     const models = [sonnet, boundSonnet, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     const yieldStep = (request: { body: Body }) => {
       const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
@@ -1638,7 +1648,7 @@ describe("provider compaction", () => {
   }, 240_000);
 
   test.skipIf(!tmuxAvailable())("a manual /compact on a model without provider compaction, then Claude, sends the kept Claude turns as Claude accepts them", async () => {
-    const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-pro";
+    const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-flash";
     const models = [claude, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withTerminal(claude, { models }, async (terminal, { observed, counts, edits }) => {
       await runTurns(terminal, 1, 6);
@@ -1669,7 +1679,7 @@ describe("provider compaction", () => {
     // On Claude, /compact waits for the next message. After a switch to
     // Gemini, /compact finds one short turn, nothing to compact, and answers
     // that request: the next turn compacts nothing.
-    const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-pro";
+    const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-flash";
     const models = [claude, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withTerminal(claude, { models }, async (terminal, { observed, counts, edits }) => {
       await runTurns(terminal, 1, 1);
@@ -1696,7 +1706,7 @@ describe("provider compaction", () => {
     // at once and saves no copy with it. Nothing is sent between the summary
     // and turn 7, so turn 7 captures the current turn context, after the
     // switch, and needs no update note.
-    const first = "google/gemini-3-pro", second = "xai/grok-5";
+    const first = "google/gemini-3-flash", second = "xai/grok-4.7";
     const models = [first, second].map((id) => ({ id, type: "language", tags: ["tool-use"], context_window: 400_000, max_tokens: 8192 }));
     await withTerminal(first, { models }, async (terminal, { observed, counts, edits }) => {
       await runTurns(terminal, 1, 6);
@@ -1746,8 +1756,77 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  test.skipIf(!tmuxAvailable())("on Claude, /compact first notes that the saved thinking can drop, and Esc then cancels the compaction the next message would run", async () => {
+    const claude = FAMILIES.anthropic.model;
+    await withTerminal(claude, {}, async (terminal, { observed, counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      const scheduled = await terminal.waitForPane((text) => text.includes("Context will be compacted before your next message."), 15_000);
+      expect(noteCount(scheduled, claude)).toBe(1);
+      // A second /compact only repeats the one that waits, so it notes nothing new.
+      await terminal.waitForStableComposer(10_000);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      expect(noteCount(await terminal.captureFullScrollback(), claude)).toBe(1);
+      await terminal.sendKeys("Escape");
+      await terminal.waitForText("Compaction cancelled. Try /compact again when ready.", 10_000);
+      await terminal.waitForStableComposer(10_000);
+      const before = observed.length;
+      await runTurns(terminal, 7, 7);
+      // Nothing compacted: turn 7 sends the conversation as it was.
+      expect(counts.provider).toBe(0);
+      expect(counts.fx).toBe(0);
+      const seventh = agentRequestFor(observed, before, 7)!;
+      expect(JSON.stringify(conversationOf(seventh))).toContain("TURN 1");
+      expect(conversationOf(seventh).some(isFxSummary)).toBe(false);
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on GPT-6, /compact notes that the saved thinking can drop, and without Esc the next message compacts as before", async () => {
+    const gpt = FAMILIES.openai.model;
+    await withTerminal(gpt, {}, async (terminal, { observed, counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      const scheduled = await terminal.waitForPane((text) => text.includes("Context will be compacted before your next message."), 15_000);
+      expect(noteCount(scheduled, gpt)).toBe(1);
+      const before = observed.length;
+      await runTurns(terminal, 7, 7);
+      expect(counts.provider).toBe(1);
+      expect(observed.slice(before).find((request) => request.kind === "compaction")!.model).toBe(gpt);
+      // The note is the person's, never the model's.
+      expect(JSON.stringify(agentRequestFor(observed, before, 7)!)).not.toContain("saved thinking");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on Claude 4.5, a /compact that finds nothing to compact shows no note about saved thinking", async () => {
+    const sonnet = "anthropic/claude-sonnet-4.5";
+    await withTerminal(sonnet, {}, async (terminal, { counts }) => {
+      await runTurns(terminal, 1, 1);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("No context to compact.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      expect(noteCount(await terminal.captureFullScrollback(), sonnet)).toBe(0);
+      expect(counts.fx).toBe(0);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on Gemini, /compact compacts with no note about saved thinking", async () => {
+    const gemini = "google/gemini-3-pro";
+    await withTerminal(gemini, {}, async (terminal, { counts }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      const compacted = await terminal.waitForText("Context compacted", 30_000);
+      expect(flat(compacted)).not.toContain("saved thinking");
+      expect(flat(await terminal.captureFullScrollbackEscapes())).not.toContain("saved thinking");
+      expect(counts.provider).toBe(0);
+    });
+  }, 240_000);
+
   test("a model without provider compaction keeps fx's own compactor, with the newest turns after its summary", async () => {
-    await withSession("google/gemini-3-pro", {}, async (session, { observed, counts }) => {
+    await withSession("google/gemini-3-flash", {}, async (session, { observed, counts }) => {
       const { root, cwd, env, sessionId, sixthTurns, before } = session;
       const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.");
       expect(seventh.code).toBe(0);

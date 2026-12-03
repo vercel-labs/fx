@@ -380,6 +380,7 @@ fn traceInterruptedPersistence(
     completed_tool_names: [][]u8,
     trace_ctx: TraceContext,
 ) !void {
+    if (!debug_trace.isScopeEnabled("agent") and !debug_trace.isScopeEnabled("interrupt")) return;
     const completed_tool_names_text = try runtime_telemetry.formatCompletedToolNamesCompact(std.heap.c_allocator, completed_tool_names);
     defer std.heap.c_allocator.free(completed_tool_names_text);
     debug_trace.logf("agent", "interrupted marker persisted prompt_bytes={d} partial_assistant_bytes={d} active_tool={s} completed_tool_count={d} completed_tool_names={s}", .{

@@ -291,6 +291,62 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         self.assertIn("src/acp/server.zig:1 imports src/core/app/app.zig", stderr.getvalue())
         self.assertIn("reached by src/wasm_core_main.zig -> src/acp/server.zig", stderr.getvalue())
 
+    def run_main(self, files: dict[str, str | bytes]) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, {**ROOTS, **{path: text for path, text in files.items() if isinstance(text, str)}})
+            for path, data in files.items():
+                if isinstance(data, bytes):
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_bytes(data)
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_libfx_boundary.main(["--repo", str(root)])
+        return status, stderr.getvalue()
+
+    def assert_printed_safely(self, err: str, *shown: str) -> None:
+        for raw in ("\x1b", "\x07", "\x9b", "\udcff"):
+            self.assertNotIn(raw, err)
+        for text in shown:
+            self.assertIn(text, err)
+
+    def test_printed_paths_and_names_cannot_drive_the_terminal(self) -> None:
+        # An import path is printed decoded, and a path comes from the
+        # repository, so their control bytes and the bytes that are not UTF-8
+        # are written as \xNN.
+        status, err = self.run_main({"src/wasm_core_main.zig": 'const x = @import("../../\\x1b]52;c;aGk=\\x07.zig");\n'})
+        self.assertEqual(1, status)
+        self.assert_printed_safely(err, "imports ../../\\x1b]52;c;aGk=\\x07.zig, which is outside the repository")
+        status, err = self.run_main({"src/wasm_core_main.zig": 'const x = @import("../../\\xff.zig");\n'})
+        self.assertEqual(1, status)
+        self.assert_printed_safely(err, "imports ../../\\xff.zig, which is outside the repository")
+        status, err = self.run_main({
+            "src/wasm_core_main.zig": 'const s = @import("acp/s\\x07.zig");\n',
+            "src/acp/s\x07.zig": 'const u = @import("../ui/a\\x1b[2J.zig");\n',
+            "src/ui/a\x1b[2J.zig": "",
+        })
+        self.assertEqual(1, status)
+        self.assert_printed_safely(
+            err,
+            "src/acp/s\\x07.zig:1 imports src/ui/a\\x1b[2J.zig",
+            "reached by src/wasm_core_main.zig -> src/acp/s\\x07.zig",
+        )
+        status, err = self.run_main({
+            "src/wasm_core_main.zig": 'const s = @import("acp/s\\x07.zig");\n',
+            "src/acp/s\x07.zig": b"\xff\n",
+        })
+        self.assertEqual(1, status)
+        self.assert_printed_safely(err, "src/acp/s\\x07.zig is not UTF-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, {**ROOTS, "src/acp/server.zig": 'const l = @import("link.zig");\n', "src/ui/a\x1b[2J.zig": ""})
+            os.symlink("../ui/a\x1b[2J.zig", root / "src/acp/link.zig")
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_libfx_boundary.main(["--repo", str(root)])
+        self.assertEqual(1, status)
+        self.assert_printed_safely(stderr.getvalue(), "imports src/acp/link.zig, a link to src/ui/a\\x1b[2J.zig")
+
     def test_this_repository_keeps_libfx_out_of_the_terminal_app(self) -> None:
         self.assertEqual([], check_libfx_boundary.crossings(REPO_ROOT))
 

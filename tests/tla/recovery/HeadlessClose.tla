@@ -14,20 +14,30 @@
 (*                                                                         *)
 (* One process runs one turn, which sends up to MaxReq requests. Each      *)
 (* reply is saved, its tools start and end, and then the turn sends again  *)
-(* or ends. The process ends in one of these ways:                         *)
+(* or ends. Every model request passes one place                           *)
+(* (`gateway_step.streamModelCompletion`), so one action sends them all:   *)
+(* the turn's next request, and the same request sent again once a refresh *)
+(* got a new sign-in after the gateway refused the first (the auth         *)
+(* replay). The process ends in one of these ways:                         *)
 (* - Interrupt: SIGINT. In `fx ask` a Ctrl+C cancels the turn, as Esc      *)
 (*   does. `fx acp` has no terminal of its own, so a SIGINT comes from     *)
 (*   outside and is a close, as in the interactive app.                    *)
 (* - Close: SIGTERM or SIGHUP, and in `fx acp` the end of its input while  *)
-(*   a turn runs. The closer, which the interactive app shares, takes two  *)
-(*   steps: it saves every request in flight marked clean                  *)
-(*   (RequestRecovery.closeActive), then, after it stops fx's process      *)
-(*   groups, it ends fx by the signal. Between the two steps the turn's    *)
-(*   thread still runs: a reply can arrive and a killed tool can end. Once *)
-(*   the save is done, the turn holds at its next send or tool start, so   *)
-(*   the saved records stay the last true state.                           *)
+(*   a turn runs. The closer, which the interactive app shares, takes      *)
+(*   three steps: its handler takes the signal and wakes the closer        *)
+(*   thread; that thread saves every request in flight marked clean        *)
+(*   (RequestRecovery.closeActive); then, after it stops fx's process      *)
+(*   groups, it ends fx by the signal. Between the steps the turn's thread *)
+(*   still runs: a request can start, a reply can arrive, and a killed     *)
+(*   tool can end. Once the save is done, the turn holds at its next send  *)
+(*   or tool start, so the saved records stay the last true state.         *)
 (* - Kill: SIGKILL or a crash. The log stays as it was.                    *)
-(* - Exit: the turn ended, or no turn ran, and fx ends normally.           *)
+(* - Exit: the turn ended, or no turn ran. The host first claims the end   *)
+(*   of fx (`closer.claimExit`), then fx ends normally. The claim waits    *)
+(*   forever once the handler took a close signal, even before the save,   *)
+(*   so only the closer ends fx then. A close signal after the claim ends  *)
+(*   fx by that signal at once, as it would once the host gives the        *)
+(*   signals back.                                                         *)
 (*                                                                         *)
 (* Policy selects fx's behavior:                                           *)
 (* - "current", fx before this change. `fx ask` cancels on SIGTERM, as on  *)
@@ -54,7 +64,8 @@ CONSTANTS
     Bug      \* "none", or the name of one planted defect
 
 Bugs == {"none", "int_closes", "close_skips_save", "eof_cancels", "no_record",
-         "no_latch", "latch_skips_record_only"}
+         "no_latch", "latch_skips_record_only", "replay_skips_hold",
+         "exit_checks_latch_only", "eof_skips_claim"}
 
 ASSUME /\ Host \in {"ask", "acp"}
        /\ Policy \in {"current", "design_a", "design_b"}
@@ -64,20 +75,25 @@ ASSUME /\ Host \in {"ask", "acp"}
 
 VARIABLES
     phase,    \* "idle" (no turn yet), "send" (a request on the wire),
-              \* "reply" (its reply saved, tools not started),
+              \* "refused" (the gateway refused its sign-in, and a
+              \* refresh runs), "reply" (its reply saved, tools not started),
               \* "tool" (tools run), "tooldone" (they ended), "done"
     sent,     \* requests the turn has sent
     turn,     \* the turn in the log: "none", "open", "cancelled", "done"
     rec,      \* the open turn's newest record: "none", "send", "clean"
     closed,   \* the request on the wire was closed: it writes no record
+    replayed, \* the request on the wire is the auth replay, sent again
+    taken,    \* "no", or the close signal the closer's handler took
+    claimed,  \* the host's exit claimed the end of fx
     closing,  \* "no", or the close the closer has begun (its save is done)
     stepped,  \* the turn sent or started a tool after the close's save
     ended,    \* "no", or how the process ended
     endedIn   \* the phase the process was in when it ended
 
-vars == <<phase, sent, turn, rec, closed, closing, stepped, ended, endedIn>>
+vars == <<phase, sent, turn, rec, closed, replayed, taken, claimed, closing,
+          stepped, ended, endedIn>>
 
-Phases == {"idle", "send", "reply", "tool", "tooldone", "done"}
+Phases == {"idle", "send", "refused", "reply", "tool", "tooldone", "done"}
 Ends == {"no", "int", "term", "hup", "eof", "kill", "exit"}
 
 \* The ends a host treats as a close under this change.
@@ -90,7 +106,9 @@ SavesRecords ==
     \/ Host = "ask"
     \/ Policy = "design_a" /\ Bug # "no_record"
 
-Running == phase \in {"send", "reply", "tool", "tooldone"}
+Running == phase \in {"send", "refused", "reply", "tool", "tooldone"}
+\* A request is in flight from its send until its reply is saved.
+InFlight == phase \in {"send", "refused"}
 Closing == closing # "no"
 
 \* The latch: once the close's save is done, the turn neither sends nor
@@ -103,6 +121,9 @@ TypeOK ==
     /\ turn \in {"none", "open", "cancelled", "done"}
     /\ rec \in {"none", "send", "clean"}
     /\ closed \in BOOLEAN
+    /\ replayed \in BOOLEAN
+    /\ taken \in Ends
+    /\ claimed \in BOOLEAN
     /\ closing \in Ends
     /\ stepped \in BOOLEAN
     /\ ended \in Ends
@@ -114,26 +135,53 @@ Init ==
     /\ turn = "none"
     /\ rec = "none"
     /\ closed = FALSE
+    /\ replayed = FALSE
+    /\ taken = "no"
+    /\ claimed = FALSE
     /\ closing = "no"
     /\ stepped = FALSE
     /\ ended = "no"
     /\ endedIn = "idle"
 
-\* The turn's next request: its record goes in the write before the send.
-\* A request that starts after the close's save is closed at once under
-\* latch_skips_record_only, so it writes no record, but it is still sent.
-Send ==
+\* What a send of `kind` needs: "next" is the turn's next request, and
+\* "replay" the same request sent again after the gateway refused its
+\* sign-in.
+CanSend(kind) ==
+    CASE kind = "next" -> phase \in {"idle", "tooldone"} /\ sent < MaxReq
+      [] kind = "replay" -> phase = "refused"
+
+\* The hold at the one place every send passes. replay_skips_hold plants
+\* fx before this change, where only the next request's send held.
+SendHeld(kind) == Held /\ ~(kind = "replay" /\ Bug = "replay_skips_hold")
+
+\* Every model request leaves here. The next request's record goes in the
+\* write before its send; a request that starts after the close's save is
+\* closed at once under latch_skips_record_only, so it writes no record,
+\* but it is still sent. The replay writes no record.
+SendModel(kind) ==
     /\ ended = "no"
-    /\ ~Held
-    /\ phase \in {"idle", "tooldone"}
-    /\ sent < MaxReq
+    /\ ~claimed
+    /\ ~SendHeld(kind)
+    /\ CanSend(kind)
     /\ phase' = "send"
-    /\ sent' = sent + 1
+    /\ sent' = IF kind = "next" THEN sent + 1 ELSE sent
+    /\ replayed' = (kind = "replay")
     /\ turn' = "open"
-    /\ closed' = (Closing /\ Bug = "latch_skips_record_only")
-    /\ rec' = IF SavesRecords /\ ~closed' THEN "send" ELSE rec
+    /\ closed' = IF kind = "next" THEN Closing /\ Bug = "latch_skips_record_only" ELSE closed
+    /\ rec' = IF kind = "next" /\ SavesRecords /\ ~closed' THEN "send" ELSE rec
     /\ stepped' = (stepped \/ Closing)
-    /\ UNCHANGED <<closing, ended, endedIn>>
+    /\ UNCHANGED <<taken, claimed, closing, ended, endedIn>>
+
+\* The gateway refuses the request's sign-in, once for each request: a
+\* refresh gets a new one, and the turn sends the same request again. The
+\* request stays in flight with its record.
+Refuse ==
+    /\ ended = "no"
+    /\ phase = "send"
+    /\ ~replayed
+    /\ phase' = "refused"
+    /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
+                   stepped, ended, endedIn>>
 
 \* The reply arrives, and the write that saves it clears the record, unless
 \* the request was closed: then the clean record stays.
@@ -142,7 +190,8 @@ Respond ==
     /\ phase = "send"
     /\ phase' = "reply"
     /\ rec' = IF closed THEN rec ELSE "none"
-    /\ UNCHANGED <<sent, turn, closed, closing, stepped, ended, endedIn>>
+    /\ UNCHANGED <<sent, turn, closed, replayed, taken, claimed, closing,
+                   stepped, ended, endedIn>>
 
 StartTools ==
     /\ ended = "no"
@@ -150,7 +199,8 @@ StartTools ==
     /\ phase = "reply"
     /\ phase' = "tool"
     /\ stepped' = (stepped \/ Closing)
-    /\ UNCHANGED <<sent, turn, rec, closed, closing, ended, endedIn>>
+    /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
+                   ended, endedIn>>
 
 \* The tools end, or the closer's `stopAll` kills them, and their results
 \* are saved.
@@ -158,7 +208,8 @@ ToolsEnd ==
     /\ ended = "no"
     /\ phase = "tool"
     /\ phase' = "tooldone"
-    /\ UNCHANGED <<sent, turn, rec, closed, closing, stepped, ended, endedIn>>
+    /\ UNCHANGED <<sent, turn, rec, closed, replayed, taken, claimed, closing,
+                   stepped, ended, endedIn>>
 
 \* The turn ends and is committed.
 Finish ==
@@ -167,12 +218,13 @@ Finish ==
     /\ phase' = "done"
     /\ turn' = "done"
     /\ rec' = "none"
-    /\ UNCHANGED <<sent, closed, closing, stepped, ended, endedIn>>
+    /\ UNCHANGED <<sent, closed, replayed, taken, claimed, closing, stepped,
+                   ended, endedIn>>
 
 End(how) ==
     /\ ended' = how
     /\ endedIn' = phase
-    /\ UNCHANGED <<phase, sent, closed, closing, stepped>>
+    /\ UNCHANGED <<phase, sent, closed, replayed, taken, claimed, closing, stepped>>
 
 \* The running turn is cancelled, as Esc does: it is committed `cancel`
 \* and its record is cleared.
@@ -189,17 +241,41 @@ DieEnd(how) ==
 \* design_b's `fx ask`: the cancel path, keeping the record marked clean.
 CancelKeepingRecordEnd(how) ==
     /\ turn' = IF Running THEN "cancelled" ELSE turn
-    /\ rec' = IF phase = "send" THEN "clean" ELSE rec
+    /\ rec' = IF InFlight THEN "clean" ELSE rec
     /\ End(how)
 
-\* The closer's first step: `closeActive` saves the request in flight marked
-\* clean and closes it. The turn stays open.
-CloseSave(how) ==
-    /\ rec' = IF phase = "send" /\ SavesRecords /\ Bug # "close_skips_save"
+\* Whether the closer takes `how`: a close end in a host that has the
+\* closer. `fx acp`'s end of input closes only while a turn runs; with no
+\* turn, the server just ends. int_closes plants a Ctrl+C that `fx ask`
+\* closes on.
+Closes(how) ==
+    \/ /\ Policy # "current"
+       /\ ~(Policy = "design_b" /\ Host = "ask")
+       /\ how \in CloseEnds \ {"eof"}
+    \/ /\ Policy # "current"
+       /\ how = "eof" /\ Host = "acp" /\ Running /\ Bug # "eof_cancels"
+    \/ /\ Host = "ask" /\ how = "int" /\ Running /\ Bug = "int_closes"
+
+\* The closer's handler takes the signal and wakes the closer thread. No
+\* save has happened yet, so the turn's thread still runs.
+Take(how) ==
+    /\ taken' = how
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, claimed, closing,
+                   stepped, ended, endedIn>>
+
+\* The closer thread's first step: `closeActive` saves the request in
+\* flight marked clean and closes it, and sets the latch. The turn stays
+\* open.
+CloseSave ==
+    /\ ended = "no"
+    /\ taken # "no"
+    /\ closing = "no"
+    /\ rec' = IF InFlight /\ SavesRecords /\ Bug # "close_skips_save"
                  THEN "clean" ELSE rec
-    /\ closed' = (closed \/ phase = "send")
-    /\ closing' = how
-    /\ UNCHANGED <<phase, sent, turn, stepped, ended, endedIn>>
+    /\ closed' = (closed \/ InFlight)
+    /\ closing' = taken
+    /\ UNCHANGED <<phase, sent, turn, replayed, taken, claimed, stepped, ended,
+                   endedIn>>
 
 \* The closer's last step, after `stopAll`: fx ends by the signal.
 CloseExit ==
@@ -207,36 +283,61 @@ CloseExit ==
     /\ Closing
     /\ ended' = closing
     /\ endedIn' = phase
-    /\ UNCHANGED <<phase, sent, turn, rec, closed, closing, stepped>>
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
+                   closing, stepped>>
+
+\* eof_skips_claim plants `fx acp` before this change: its end of input
+\* closes on the reader's own thread without the closer's claim, so after
+\* the handler took a signal it saves again and ends fx with status 0.
+UnclaimedEofEnd ==
+    /\ rec' = IF InFlight /\ SavesRecords THEN "clean" ELSE rec
+    /\ UNCHANGED turn
+    /\ End("eof")
 
 \* What fx does for `how`, the signal or the end of input, while it runs.
-\* A second close signal while the closer runs changes nothing.
+\* Once the closer took a close, a second close, a signal or the end of
+\* input, changes nothing: the end of input takes the same claim
+\* (`closer.claimClose`).
 Signal(how) ==
     /\ ended = "no"
-    /\ (Closing => how = "kill")
-    /\ \/ /\ ~Running
-          \* No turn runs: fx ends normally, whatever ended it.
-          /\ DieEnd(how)
-       \/ /\ Running
-          /\ CASE how = "kill" -> DieEnd(how)
-               [] Policy = "current" ->
-                    IF Host = "ask"
-                    THEN IF how \in {"int", "term"} THEN CancelEnd(how) ELSE DieEnd(how)
-                    ELSE IF how = "eof" THEN CancelEnd(how) ELSE DieEnd(how)
-               [] Host = "ask" /\ how = "int" ->
-                    IF Bug = "int_closes" THEN CloseSave(how) ELSE CancelEnd(how)
-               [] Policy = "design_b" /\ Host = "ask" -> CancelKeepingRecordEnd(how)
-               [] Host = "acp" /\ how = "eof" /\ Bug = "eof_cancels" -> CancelEnd(how)
-               [] OTHER -> CloseSave(how)
+    /\ (taken # "no" => how = "kill" \/ (how = "eof" /\ Bug = "eof_skips_claim"))
+    /\ CASE how = "kill" -> DieEnd(how)
+         [] taken # "no" -> UnclaimedEofEnd
+         \* The host's exit claimed the end: the handler ends fx by the
+         \* signal at once, as the signal's own action would.
+         [] claimed -> DieEnd(how)
+         [] Closes(how) -> Take(how)
+         \* No turn runs: fx ends normally, whatever ended it.
+         [] ~Running -> DieEnd(how)
+         [] Policy = "current" ->
+              IF Host = "ask"
+              THEN IF how \in {"int", "term"} THEN CancelEnd(how) ELSE DieEnd(how)
+              ELSE IF how = "eof" THEN CancelEnd(how) ELSE DieEnd(how)
+         [] Host = "ask" /\ how = "int" -> CancelEnd(how)
+         [] Policy = "design_b" /\ Host = "ask" -> CancelKeepingRecordEnd(how)
+         [] Host = "acp" /\ how = "eof" /\ Bug = "eof_cancels" -> CancelEnd(how)
 
 HostSignals == IF Host = "ask" THEN {"int", "term", "hup", "kill"}
                ELSE {"int", "term", "hup", "eof", "kill"}
 
-\* The turn ended or never started, and fx ends normally.
+\* The turn ended or never started: the host claims the end of fx before
+\* it gives the signals back. Once the handler took a close signal the
+\* claim holds the host for good, and the closer ends fx.
+\* exit_checks_latch_only plants fx before this change, where the host
+\* looked only at the save's latch.
+ClaimExit ==
+    /\ ended = "no"
+    /\ ~claimed
+    /\ phase \in {"idle", "done"}
+    /\ IF Bug = "exit_checks_latch_only" THEN ~Closing ELSE taken = "no"
+    /\ claimed' = TRUE
+    /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, closing,
+                   stepped, ended, endedIn>>
+
+\* The claim is the host's, and fx ends normally.
 Exit ==
     /\ ended = "no"
-    /\ ~Closing
-    /\ phase \in {"idle", "done"}
+    /\ claimed
     /\ DieEnd("exit")
 
 Done ==
@@ -244,13 +345,16 @@ Done ==
     /\ UNCHANGED vars
 
 Next ==
-    \/ Send
+    \/ \E kind \in {"next", "replay"} : SendModel(kind)
+    \/ Refuse
     \/ Respond
     \/ StartTools
     \/ ToolsEnd
     \/ Finish
     \/ \E how \in HostSignals : Signal(how)
+    \/ CloseSave
     \/ CloseExit
+    \/ ClaimExit
     \/ Exit
     \/ Done
 
@@ -268,9 +372,9 @@ CloseResumes ==
 NoFalseCrash ==
     ended \in CloseEnds => rec # "send"
 
-\* Once the close has saved the turn, the turn takes no new step: no send
-\* and no tool start, so the next launch repeats nothing the log does not
-\* show.
+\* Once the close has saved the turn, the turn takes no new step: no send,
+\* the auth replay included, and no tool start, so the next launch repeats
+\* nothing the log does not show.
 NoStepAfterClose ==
     ~stepped
 
@@ -278,14 +382,20 @@ NoStepAfterClose ==
 InterruptCancels ==
     (Host = "ask" /\ ended = "int") => turn # "open"
 
-\* A kill with a request on the wire, before any close saved it, leaves the
+\* A kill with a request in flight, before any close saved it, leaves the
 \* record of that send, so the next launch counts the death and the crash
 \* guard can stop a request that kills fx again and again. A kill after a
 \* close's save leaves the clean record, which is the last true state.
 KillCounts ==
-    (ended = "kill" /\ endedIn = "send" /\ ~closed) => rec = "send"
+    (ended = "kill" /\ endedIn \in {"send", "refused"} /\ ~closed) => rec = "send"
 
 \* A turn that ended stays ended.
 DoneStays ==
     endedIn = "done" => turn = "done"
+
+\* One decision ends fx: once the closer's handler took a close signal, fx
+\* ends by that signal or by a kill, never by the host's own exit, even
+\* when the turn ended before the save.
+OneEnd ==
+    (taken # "no" /\ ended # "no") => ended \in {taken, "kill"}
 =============================================================================

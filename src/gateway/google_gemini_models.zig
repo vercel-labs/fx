@@ -756,13 +756,13 @@ test "a listed name fx cannot send back or draw is refused or replaced" {
         \\{"models":[
         \\{"name":"gemini-no-prefix","supportedGenerationMethods":["generateContent"]},
         \\{"name":"models/Gemini Upper","supportedGenerationMethods":["generateContent"]},
-        \\{"name":"models/gemini-x","displayName":"bad\u001b[31m","supportedGenerationMethods":["generateContent"],"inputTokenLimit":99999999999},
-        \\{"name":"models/gemini-x","displayName":"Second copy","supportedGenerationMethods":["generateContent"]}
+        \\{"name":"models/gemini-test-model","displayName":"bad\u001b[31m","supportedGenerationMethods":["generateContent"],"inputTokenLimit":99999999999},
+        \\{"name":"models/gemini-test-model","displayName":"Second copy","supportedGenerationMethods":["generateContent"]}
         \\]}
     );
     defer model_catalog.freeModelCatalog(alloc, &catalog);
-    try expectIds(catalog.items, &.{"gemini-x"});
-    try std.testing.expectEqualStrings("gemini-x", catalog.items[0].name.?);
+    try expectIds(catalog.items, &.{"gemini-test-model"});
+    try std.testing.expectEqualStrings("gemini-test-model", catalog.items[0].name.?);
     try std.testing.expectEqual(std.math.maxInt(u32), catalog.items[0].context_window);
 }
 
@@ -1044,14 +1044,14 @@ test "a list of max_list_pages pages is read whole" {
     try expectIds(catalog.items, &.{ "gemini-3.8-flash", "gemma-4-31b-it" });
 }
 
-/// A list of `count` text chat models, gemini-x-0 and up. Caller owns it.
+/// A list of `count` text chat models, gemini-test-model-0 and up. Caller owns it.
 fn listOfModels(alloc: Allocator, count: usize) ![]u8 {
     var body: std.Io.Writer.Allocating = .init(alloc);
     errdefer body.deinit();
     try body.writer.writeAll("{\"models\":[");
     for (0..count) |index| {
         if (index != 0) try body.writer.writeByte(',');
-        try body.writer.print("{{\"name\":\"models/gemini-x-{d}\",\"supportedGenerationMethods\":[\"generateContent\"]}}", .{index});
+        try body.writer.print("{{\"name\":\"models/gemini-test-model-{d}\",\"supportedGenerationMethods\":[\"generateContent\"]}}", .{index});
     }
     try body.writer.writeAll("]}");
     return body.toOwnedSlice();
