@@ -61,6 +61,7 @@ const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
   "FX_TEST_TERM",
+  "FX_TEST_VAULT_TOKEN",
 ]);
 const tmuxFxTest = test.skipIf(!tmuxAvailable() || !existsSync(FX_BIN));
 const HELD_ENV_REPLY = "NO_HOLD_REACHED_FX";

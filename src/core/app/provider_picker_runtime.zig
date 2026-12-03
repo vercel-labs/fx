@@ -297,7 +297,7 @@ pub fn Runtime(comptime App: type) type {
 
             var column: ColumnBuffer = .{};
             _ = columnOptions(app, query, &column);
-            const index = exactIndex(query.query, &column) orelse return false;
+            const index = typedIndex(app, query, &column) orelse return false;
             switch (query.stage) {
                 .provider => if (!providerRowOpensMethods(column.provider_rows[index])) return false,
                 .method => {
@@ -680,15 +680,29 @@ pub fn Runtime(comptime App: type) type {
             return column.labels[index];
         }
 
-        /// The row Enter acts on: the first exact typed match, else the highlighted row.
+        /// The row Enter acts on: the row the typed text names, else the
+        /// highlighted row.
         fn selectedIndex(
             app: *App,
             query: picker_state.ProviderPickerQuery,
             column: *const ColumnBuffer,
         ) ?usize {
             if (column.count == 0) return null;
-            if (exactIndex(query.query, column)) |index| return index;
-            return currentIndex(app, query.stage) % column.count;
+            return typedIndex(app, query, column) orelse currentIndex(app, query.stage) % column.count;
+        }
+
+        /// The row the typed text names, which Space and Enter both act on: the
+        /// highlighted row when its label is the typed text, else the first
+        /// exact match.
+        fn typedIndex(
+            app: *App,
+            query: picker_state.ProviderPickerQuery,
+            column: *const ColumnBuffer,
+        ) ?usize {
+            if (column.count == 0) return null;
+            const highlighted = currentIndex(app, query.stage) % column.count;
+            if (typedLabelMatches(query.query, column.labels[highlighted])) return highlighted;
+            return exactIndex(query.query, column);
         }
 
         fn currentIndex(app: *App, stage: ProviderPickerStage) usize {
@@ -811,14 +825,18 @@ fn methodAnnotation(
     return if (in_use) "current" else "";
 }
 
-/// The first row whose label equals the typed text, ignoring case and the
-/// surrounding spaces. A built-in row comes first, so typed `vercel` picks it;
-/// the arrow keys reach a connection with the same name.
-fn exactIndex(raw_query: []const u8, column: *const ColumnBuffer) ?usize {
+/// Whether a label is the typed text, ignoring case and the surrounding spaces.
+fn typedLabelMatches(raw_query: []const u8, label: []const u8) bool {
     const query = std.mem.trim(u8, raw_query, " \t");
-    if (query.len == 0) return null;
+    return query.len > 0 and std.ascii.eqlIgnoreCase(label, query);
+}
+
+/// The first row whose label is the typed text. A built-in row comes first, so
+/// typed `vercel` picks it, and a Down onto a connection of that name picks the
+/// connection (see `typedIndex`).
+fn exactIndex(raw_query: []const u8, column: *const ColumnBuffer) ?usize {
     for (column.labels[0..column.count], 0..) |candidate, index| {
-        if (std.ascii.eqlIgnoreCase(candidate, query)) return index;
+        if (typedLabelMatches(raw_query, candidate)) return index;
     }
     return null;
 }
@@ -1261,4 +1279,69 @@ test "only a built-in provider with methods opens a method column on Space" {
     try std.testing.expect(providerRowOpensMethods(.{ .builtin = .google }));
     try std.testing.expect(!providerRowOpensMethods(.{ .builtin = .codex }));
     try std.testing.expect(!providerRowOpensMethods(.{ .configured = 0 }));
+}
+
+test "the highlighted row wins when it has the typed label, else the first exact match does" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+
+    const arena = try alloc.create(std.heap.ArenaAllocator);
+    arena.* = .init(alloc);
+    const owned = arena.allocator();
+    const defs = try owned.alloc(configured_provider.Definition, 2);
+    defs[0] = .{
+        .id = "vercel",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11434/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    defs[1] = .{
+        .id = "my-vercel",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:11435/v1",
+        .auth = .none,
+        .mod_name = null,
+    };
+    app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
+
+    var column: ColumnBuffer = .{};
+    fillColumn(&app, .provider, "vercel", &column);
+    try std.testing.expectEqual(@as(usize, 3), column.count);
+    const query = picker_state.ProviderPickerQuery{
+        .stage = .provider,
+        .prefix = "/provider ",
+        .query = "vercel",
+        .token_start = 0,
+    };
+
+    // The built-in and the connection both read `vercel`: the highlight decides,
+    // for Enter and for Space alike, so Space on the connection opens nothing.
+    const rt = Runtime(ColumnTestApp);
+    app.input_runtime.picker.provider_column_index = 0;
+    try std.testing.expectEqual(@as(?usize, 0), rt.selectedIndex(&app, query, &column));
+    try std.testing.expectEqual(@as(?usize, 0), rt.typedIndex(&app, query, &column));
+    try std.testing.expect(providerRowOpensMethods(column.provider_rows[0]));
+    app.input_runtime.picker.provider_column_index = 1;
+    try std.testing.expectEqual(@as(?usize, 1), rt.selectedIndex(&app, query, &column));
+    try std.testing.expectEqual(@as(?usize, 1), rt.typedIndex(&app, query, &column));
+    try std.testing.expect(!providerRowOpensMethods(column.provider_rows[1]));
+
+    // The highlight rests on a row that does not read `vercel`, so the first exact match wins.
+    app.input_runtime.picker.provider_column_index = 2;
+    try std.testing.expectEqual(@as(?usize, 0), rt.selectedIndex(&app, query, &column));
+    try std.testing.expectEqual(@as(?usize, 0), rt.typedIndex(&app, query, &column));
+
+    // With no exact match, Space names no row and Enter takes the highlighted one.
+    const partial = picker_state.ProviderPickerQuery{
+        .stage = .provider,
+        .prefix = "/provider ",
+        .query = "verc",
+        .token_start = 0,
+    };
+    fillColumn(&app, .provider, "verc", &column);
+    app.input_runtime.picker.provider_column_index = 1;
+    try std.testing.expectEqual(@as(?usize, null), rt.typedIndex(&app, partial, &column));
+    try std.testing.expectEqual(@as(?usize, 1), rt.selectedIndex(&app, partial, &column));
 }
