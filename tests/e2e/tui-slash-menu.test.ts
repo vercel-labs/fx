@@ -1070,6 +1070,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const s = session;
       await s.waitForComposer(10_000);
 
+      // Nine themes in a six-row list: five show, and the last row says how
+      // many follow, so the person's files are never hidden without a word.
+      await s.sendLiteralText("/theme ");
+      await s.waitForText("↓ 4 more", 5_000);
+      await clearRenameComposer(s);
+
       await s.sendLiteralText("/theme cur");
       let menu = await s.waitForText("your file, light", 5_000);
       expect(menu).toContain("cursor-dark");
