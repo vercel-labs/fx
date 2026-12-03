@@ -2,7 +2,8 @@
 (***************************************************************************)
 (* Session state, status, and list changes in the sh.fx extension to ACP: *)
 (* the "Session status and list changes" section of                        *)
-(* src/protocol/spec/sh-fx.md, which hasn't landed in src/acp/ yet.        *)
+(* src/protocol/spec/sh-fx.md. fx acp follows its state and status rules; *)
+(* its list hints haven't landed yet, which Hints = FALSE describes.       *)
 (*                                                                         *)
 (* fx writes messages to each connection in order; the client reads them  *)
 (* later (Deliver). A message is a session's state, an update of a turn,  *)
@@ -25,16 +26,18 @@
 (*    sets in the step that changes the state, before the state update    *)
 (*    goes out, so status never says running after idle went out.         *)
 (*                                                                         *)
-(* Today (Rules = FALSE): fx sends no state and no hint, and session/status *)
-(* is an unknown method, which gets -32601, or -32600 while the session it *)
-(* names runs a turn. session/list answers during a turn: since fx acp     *)
+(* Today (Rules = FALSE): fx before these rules sent no state and no     *)
+(* hint, and session/status was an unknown method, which got -32601, or   *)
+(* -32600 while the session it names ran a turn. session/list answers     *)
+(* during a turn either way: since fx acp                                  *)
 (* holds many sessions (AcpSessions.tla), a turn holds up only requests    *)
 (* for its own session. Before, list got -32600 while any turn ran.        *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
-    Rules,          \* TRUE: the sh.fx rules; FALSE: fx's ACP path today
+    Rules,          \* TRUE: the sh.fx rules; FALSE: fx's ACP path before them
+    Hints,          \* with Rules, whether fx sends list hints: FALSE is fx with the state rules only
     Conns,          \* the client connections
     Sessions,       \* the sessions
     FolderOf,       \* [Sessions -> folder]
@@ -80,7 +83,7 @@ UpdateMsg(s) == [kind |-> "update", s |-> s, state |-> "none", stop |-> "none", 
 \* a hint for its folder when the list changed too.
 Out(c, s, state, stop, listChanged) ==
     LET stateOut == IF Rules /\ state # "none" /\ s \in open[c] THEN <<StateMsg(s, state, stop)>> ELSE <<>>
-        hintOut == IF Rules /\ listChanged /\ Covers(c, FolderOf[s]) THEN <<HintMsg(FolderOf[s])>> ELSE <<>>
+        hintOut == IF Rules /\ Hints /\ listChanged /\ Covers(c, FolderOf[s]) THEN <<HintMsg(FolderOf[s])>> ELSE <<>>
     IN stateOut \o hintOut
 
 Write(s, state, stop, listChanged) ==

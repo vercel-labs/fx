@@ -1594,6 +1594,8 @@ pub fn handlePromptWithInputId(
         defer session.session_write_mutex.unlock(io_mod.getIo());
         try v2.beginTurn();
     }
+    // The turn has started: its state comes before its first update, the prompt the other clients get.
+    server.reportState(session, .running);
     // The other clients learn of the prompt as the turn starts. A steer group passes
     // no sender: its steers are shown as they join the turn.
     if (comptime server.follow_supported) {

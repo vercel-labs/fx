@@ -430,6 +430,13 @@ pub const Store = struct {
         return ids.items;
     }
 
+    /// Whether the store holds session `id`: false for an id it can't read or doesn't have.
+    pub fn holds(store: *Store, alloc: Allocator, id: []const u8) bool {
+        var peeked = store.manager.peek(alloc, id) catch return false;
+        peeked.deinit(alloc);
+        return true;
+    }
+
     /// Whether another process has session `id` open; true when unsure.
     pub fn sessionBusy(store: *Store, id: []const u8) bool {
         return store.manager.isBusy(id) catch true;

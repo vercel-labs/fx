@@ -69,8 +69,8 @@ const MUTANTS: Mutant[] = [
   {
     id: "all-folders-not-hinted",
     note: "a client that listed every folder gets no hints",
-    from: `hintOut == IF Rules /\\ listChanged /\\ Covers(c, FolderOf[s])`,
-    to: `hintOut == IF Rules /\\ listChanged /\\ FolderOf[s] \\in subs[c]`,
+    from: `hintOut == IF Rules /\\ Hints /\\ listChanged /\\ Covers(c, FolderOf[s])`,
+    to: `hintOut == IF Rules /\\ Hints /\\ listChanged /\\ FolderOf[s] \\in subs[c]`,
     expect: "ListFresh",
     base: "folders",
   },
@@ -153,6 +153,7 @@ function cfgFor(invariants: string[], base: Base): string {
   return [
     "CONSTANTS",
     "    Rules = TRUE",
+    "    Hints = TRUE",
     `    Conns = ${BASES[base].conns}`,
     `    Sessions = ${BASES[base].sessions}`,
     "    FolderOf <- MCFolderOf",

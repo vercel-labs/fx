@@ -425,6 +425,8 @@ pub const AgentCapabilities = struct {
     extensions: sh_fx.Set = .empty,
     /// Deletes saved sessions through ACP's `session/delete`.
     session_delete: bool = false,
+    /// Answers ACP's unstable `session/status`.
+    session_status: bool = false,
     /// Accepts a client system prompt on `session/new` in append mode.
     system_prompt: bool = false,
     /// Serves `type: "acp"` MCP servers over this connection.
@@ -455,6 +457,7 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, agent_version: []const u8, cap
     try w.writeAll("\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}");
     if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
     if (capabilities.session_delete) try w.writeAll(",\"delete\":{}");
+    if (capabilities.session_status) try w.writeAll(",\"status\":{}");
     try w.writeByte('}');
     try writeExtensionList(w, capabilities.extensions);
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");
