@@ -46,7 +46,7 @@ esac
 
 if [ "$SKIP_BUILD" = false ]; then
   echo "Building fx (ReleaseSafe)..."
-  (cd "$REPO_ROOT" && zig build -Doptimize=ReleaseSafe)
+  (CDPATH='' cd "$REPO_ROOT" && zig build -Doptimize=ReleaseSafe)
 fi
 
 if [ ! -x "$FX_BIN" ]; then

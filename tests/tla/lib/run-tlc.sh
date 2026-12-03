@@ -33,7 +33,7 @@ cp "$cfg" "$work/model/"
 echo "run-tlc.sh: java=$tlc_java jar=$tlc_jar work=$work" >&2
 set +e
 (
-    cd "$work/model" &&
+    CDPATH='' cd "$work/model" &&
         "$tlc_java" -XX:+UseParallelGC -Xmx512m "-Djava.io.tmpdir=$work/tmp" -cp "$tlc_jar" tlc2.TLC \
             -workers 1 -metadir "$work/states" -config "$(basename "$cfg")" "$@" "$(basename "$spec")"
 )

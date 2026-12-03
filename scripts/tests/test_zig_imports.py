@@ -355,14 +355,17 @@ class ZigImportsTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode, result.stderr)
                 self.assertIn('leads to src/helper.zig:1:@import("ui/view.zig")', result.stderr)
 
-    def test_every_captured_cd_in_a_shell_script_clears_cdpath(self) -> None:
-        # A cd inside $(...) on a relative path prints the folder when CDPATH
-        # is set, and that text becomes part of what the script captured.
+    def test_every_cd_in_a_shell_script_clears_cdpath(self) -> None:
+        # With CDPATH set, a cd on a relative folder that does not start with
+        # ./ or ../ goes to the first CDPATH folder that has it, and prints the
+        # folder. So each cd runs with CDPATH cleared, captured or not.
         files = subprocess.run(["git", "ls-files", "*.sh"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
+        command = re.compile(r"(?:^|[;&|({]|\$\(|\bthen\b|\bdo\b|\belse\b)\s*(CDPATH='' )?(?:cd|pushd)(?=\s|$)")
         for name in files:
             for number, line in enumerate((ROOT / name).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
-                for match in re.finditer(r"\$\(\s*(CDPATH='' )?cd\b", code):
+                if line.lstrip().startswith("#"):
+                    continue
+                for match in command.finditer(line):
                     with self.subTest(file=name, line=number):
                         self.assertIsNotNone(match.group(1), line.strip())
 
