@@ -67,6 +67,7 @@ Bugs == {"none", "stall_stop", "no_wake", "stale_socket", "frozen_status",
          "filter_unbounded", "filter_asks_early", "cannot_ask_resends",
          "asking_host_resends", "filter_answer_keeps_count",
          "budget_on_unbudgeted", "budget_never_ends", "updates_return",
+         "unanswered_drops",
          \* Planted in RecoveryTimed.tla.
          "unbounded_wait", "frozen_countdown", "handoff", "poll_hot",
          "never_poll"}
@@ -751,6 +752,31 @@ HostEnds ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
 
+\* A host that asks the person itself (fx acp's client, `ask_resume_retry`)
+\* finds nobody to answer the crash-loop question: no client takes questions,
+\* or the one asked leaves. fx closes the request as `closing` does, so its
+\* record keeps the question and the next relaunch asks again
+\* (orchestrator.zig answerResumeQuestion). Counted with the faults, so a run
+\* stays bounded. Planted defect unanswered_drops: fx ends the request as a
+\* cancel would, and the saved request is lost.
+Unanswered ==
+    /\ alive /\ ~unattended /\ phase = "need_user" /\ seenDeaths >= 2
+    /\ faults < MaxFaults
+    /\ faults' = faults + 1
+    /\ IF Bug = "unanswered_drops"
+          THEN /\ phase' = "done_cancel" /\ status' = "clear" /\ cancelled' = TRUE
+               /\ UNCHANGED <<alive, cleanExit, savedClean>>
+          ELSE /\ alive' = FALSE /\ cleanExit' = TRUE /\ savedClean' = TRUE
+               /\ status' = "none"
+               /\ UNCHANGED <<phase, cancelled>>
+    /\ inflight' = FALSE /\ flowing' = FALSE /\ polling' = FALSE
+    /\ UNCHANGED <<attempt, sameFail, lastSendWaited, savedInflight,
+                   seenDeaths, deaths, net, gateway, needUser, askedSignIn>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
+
 \* Planted defect asking_host_resends: a host that can ask resends a request
 \* that waits for the user after a block without the user's answer.
 HostResends ==
@@ -776,7 +802,7 @@ Next ==
     \/ NetDown \/ NetUp \/ GatewayBreak \/ GatewayHeal \/ NeedUserFault
     \/ TroubleClears \/ FilterFault \/ FilterClears \/ RefusalFault \/ RefusalClears
     \/ Crash \/ Close \/ Relaunch \/ Yield \/ Continue
-    \/ UserCancels \/ UserActs \/ HostEnds \/ HostResends
+    \/ UserCancels \/ UserActs \/ HostEnds \/ HostResends \/ Unanswered
     \/ Finished
 
 \* Time passes, answers arrive, the world heals, fx gets relaunched, and the

@@ -2,10 +2,17 @@
 //! The handler calls only async-signal-safe functions: `killLive` and
 //! `killAll`, which load atomics and call `kill(2)`, then `sigaction(2)` and
 //! `raise(3)`. It allocates nothing, takes no lock, and writes no trace.
+//!
+//! `installClosingExitSignals` adds the TUI's close (`src/core/app/app_lifecycle.zig`
+//! `closerMain`): its handler only wakes a closer thread, which first saves each model
+//! request in flight marked as a clean close, so the next launch resumes it without
+//! counting a crash (`tests/tla/recovery/Resume.tla` NoFalseCrashQuestion).
 
 const std = @import("std");
 const live_groups = @import("live_groups.zig");
 const process_group = @import("../shared/process_group.zig");
+const request_recovery = @import("../agent/runtime/request_recovery.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 
 /// The signals a CLI surface that runs hooks handles: a terminal's Ctrl-C, a `kill`, and a hang-up. Callers
 /// pass a subset of this list to `installExitSignals` and `restoreExitSignals`, so the list is defined once.
@@ -47,8 +54,64 @@ fn handle(sig: std.posix.SIG) callconv(.c) void {
 /// Call it once, on the main thread, before the surface starts a hook. Pair it with `restoreExitSignals` on
 /// the same list.
 pub fn installExitSignals(signals: []const std.posix.SIG) void {
+    installHandler(signals, handle);
+}
+
+/// Like `installExitSignals`, for a surface whose model requests resume on its next launch, as `fx acp`'s
+/// do: a signal first saves each request in flight as closed, on the closer thread, then ends the process
+/// as `handle` does. Without the closer thread, it installs `handle` alone.
+pub fn installClosingExitSignals(signals: []const std.posix.SIG) void {
+    installHandler(signals, if (startCloser()) closeSignalHandler else handle);
+}
+
+/// The closer's pipe and the first signal it got. The handler writes one byte, so the closer reads
+/// the signal outside signal context.
+var close_pipe: [2]std.posix.fd_t = .{ -1, -1 };
+var close_signal: std.atomic.Value(i32) = .init(0);
+var closer_started = false;
+
+/// Must remain async-signal-safe: one atomic exchange and one `write(2)`. A second signal while the
+/// closer works is dropped, and the closer ends the process by the first.
+fn closeSignalHandler(sig: std.posix.SIG) callconv(.c) void {
+    if (close_signal.cmpxchgStrong(0, @intCast(@backingInt(sig)), .seq_cst, .seq_cst) != null) return;
+    const byte = [1]u8{1};
+    _ = std.c.write(close_pipe[1], &byte, 1);
+}
+
+fn closerMain() void {
+    var byte: [1]u8 = undefined;
+    while (true) {
+        const read = std.c.read(close_pipe[0], &byte, 1);
+        if (read == 1) break;
+        if (read < 0 and std.posix.errno(read) == .INTR) continue;
+        return;
+    }
+    const sig: std.posix.SIG = @fromBackingInt(@intCast(close_signal.load(.seq_cst)));
+    const saved = request_recovery.RequestRecovery.closeActive();
+    debug_trace.logf("recovery", "event=closing signal={d} records_saved={d}", .{ close_signal.load(.seq_cst), saved });
+    handle(sig);
+}
+
+/// Starts the closer once per process. False when it cannot run.
+fn startCloser() bool {
+    if (closer_started) return true;
+    // Close-on-exec, so the commands and servers fx starts do not inherit it.
+    close_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return false;
+    const thread = std.Thread.spawn(.{}, closerMain, .{}) catch |err| {
+        debug_trace.logf("recovery", "closer unavailable err={s}", .{@errorName(err)});
+        _ = std.c.close(close_pipe[0]);
+        _ = std.c.close(close_pipe[1]);
+        close_pipe = .{ -1, -1 };
+        return false;
+    };
+    thread.detach();
+    closer_started = true;
+    return true;
+}
+
+fn installHandler(signals: []const std.posix.SIG, handler: std.posix.Sigaction.handler_fn) void {
     const action: std.posix.Sigaction = .{
-        .handler = .{ .handler = handle },
+        .handler = .{ .handler = handler },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
