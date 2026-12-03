@@ -1208,14 +1208,14 @@ test "too narrow for the label, the waiting address is one link on every row it 
     }
 }
 
-// The address is the server's: no byte of it may end the link, start another
-// sequence, or push a row past the width.
 /// The most bytes of an address `fuzzWaitingAddress` reads. A longer one reads as empty.
 const waiting_address_buffer_bytes = 512;
 /// The widths `fuzzWaitingAddress` draws the menu at.
 const waiting_address_min_width: u16 = 20;
 const waiting_address_max_width: u16 = 140;
 
+// The address is the server's: no byte of it may end the link, start another
+// sequence, or push a row past the width.
 fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     var buffer: [waiting_address_buffer_bytes]u8 = undefined;
     const len = smith.sliceWeightedBytes(&buffer, &.{
