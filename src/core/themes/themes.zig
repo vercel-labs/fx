@@ -2,21 +2,76 @@
 //! imports only this file.
 
 const std = @import("std");
+const shared_theme = @import("../shared/theme.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const source = @import("source.zig");
+const catalog = @import("catalog.zig");
 
 pub const LoadError = source.LoadError;
-pub const ModClash = source.ModClash;
 pub const Problem = source.Problem;
 pub const Broken = source.Broken;
 pub const Resolved = source.Resolved;
 pub const Source = source.PinnedSource;
 pub const resolveNamed = source.resolveNamed;
-pub const themeLoads = source.themeLoads;
+pub const Check = source.Check;
+pub const check = source.check;
 pub const validThemeName = source.validThemeName;
-pub const findModClashes = source.findModClashes;
-pub const findModClashesIn = source.findModClashesIn;
+pub const Catalog = catalog.Snapshot;
+pub const Entry = catalog.Entry;
+pub const EntryKind = catalog.Kind;
+pub const Clash = catalog.Clash;
+pub const Dirs = catalog.Dirs;
+pub const Live = catalog.Live;
+pub const describe = catalog.describe;
+
+/// Lists the themes in `dirs` now, as `scanProfile` does for other folders.
+pub fn scanIn(gpa: std.mem.Allocator, dirs: Dirs) !Catalog {
+    return catalog.scan(gpa, dirs, null, null);
+}
+
+/// The themes that need no file: `off`, `fx`, and the ones fx ships.
+pub fn builtinCatalog(gpa: std.mem.Allocator) !Catalog {
+    return catalog.scan(gpa, .{}, null, null);
+}
+
+/// Lists the profile's themes now. For commands that may wait on the disk,
+/// such as `fx config` and `fx doctor`; a running TUI reads `Live`.
+pub fn scanProfile(gpa: std.mem.Allocator) !Catalog {
+    var dirs_arena = std.heap.ArenaAllocator.init(gpa);
+    defer dirs_arena.deinit();
+    return catalog.scan(gpa, try Dirs.ofProfile(dirs_arena.allocator()), null, null);
+}
+
+/// Most names a list of choices spells out before it counts the rest.
+const max_listed_choices = 24;
+
+/// Writes the values a theme setting takes, as "off, fx, light, dark,
+/// geist, ..., or beige": the reserved words, then every theme in `list`
+/// that loads.
+pub fn writeChoices(writer: *std.Io.Writer, list: *const Catalog) std.Io.Writer.Error!void {
+    var names: [max_listed_choices + 1][]const u8 = undefined;
+    var count: usize = 0;
+    var more: usize = 0;
+    for ([_][]const u8{ "off", "fx", "light", "dark" }) |word| {
+        names[count] = word;
+        count += 1;
+    }
+    for (list.entries) |entry| {
+        if (entry.kind == .reserved or entry.problem != null) continue;
+        if (count == max_listed_choices) {
+            more += 1;
+            continue;
+        }
+        names[count] = entry.name;
+        count += 1;
+    }
+    for (names[0..count], 0..) |name, index| {
+        if (index > 0) try writer.writeAll(if (index + 1 == count and more == 0) ", or " else ", ");
+        try writer.writeAll(name);
+    }
+    if (more > 0) try writer.print(", or one of {d} more that /theme lists", .{more});
+}
 
 /// A `theme` value, as `settings.json`, `FX_THEME`, `fx config set theme`,
 /// and `/theme` take it.
@@ -52,6 +107,18 @@ pub fn parseValue(text: []const u8) ?Value {
     return .{ .named = text };
 }
 
+/// The theme value in effect: the name `/theme` or startup chose, the
+/// pinned `off`, `light`, or `dark`, or `fx`.
+pub fn activeValue() []const u8 {
+    if (shared_theme.sourceName()) |name| return name;
+    return switch (shared_theme.sourcePin()) {
+        .off => "off",
+        .light => "light",
+        .dark => "dark",
+        .none => "fx",
+    };
+}
+
 /// Where a configured theme name came from.
 pub const Origin = enum { settings, env };
 
@@ -75,16 +142,7 @@ pub fn writeFallbackNotice(writer: *std.Io.Writer, origin: Origin, name: []const
         },
         .broken => |*broken| {
             try writer.print("{s} names {f}, but ", .{ origin_text, text_utils.terminalSafe(name) });
-            if (broken.problem == .in_two_mods) {
-                try writer.writeAll("more than one mod has it");
-            } else {
-                if (broken.mod()) |mod| {
-                    try writer.print("mod {f}'s {s}.json", .{ text_utils.terminalSafe(mod), broken.file() });
-                } else {
-                    try writer.print("{s}/themes/{s}.json", .{ profile_paths.displayRoot(), broken.file() });
-                }
-                try writer.print(" {s}", .{broken.problem.text()});
-            }
+            try writeBroken(writer, broken);
             try writer.writeAll(", so fx uses its own colors · ");
             const fix_file = broken.problem != .in_two_mods;
             try writer.writeAll(switch (origin) {
@@ -94,6 +152,24 @@ pub fn writeFallbackNotice(writer: *std.Io.Writer, origin: Origin, name: []const
         },
     }
     return true;
+}
+
+/// Writes where a broken theme is and what is wrong with it, as
+/// "~/.fx/themes/mine.json is not valid JSON".
+pub fn writeBroken(writer: *std.Io.Writer, broken: *const Broken) std.Io.Writer.Error!void {
+    if (broken.problem == .in_two_mods) return writer.writeAll("more than one mod has it");
+    if (broken.mod()) |mod| {
+        try writer.print("mod {f}'s {f}.json", .{ text_utils.terminalSafe(mod), text_utils.terminalSafe(broken.file()) });
+    } else {
+        try writer.print("{s}/themes/{f}.json", .{ profile_paths.displayRoot(), text_utils.terminalSafe(broken.file()) });
+    }
+    try writer.print(" {s}", .{broken.problem.text()});
+}
+
+/// The broken file a catalog entry lists, or null for a theme that loads.
+pub fn brokenOf(entry: *const Entry) ?Broken {
+    const problem = entry.problem orelse return null;
+    return Broken.init(problem, entry.name, entry.mod);
 }
 
 /// `writeFallbackNotice` into memory the caller owns, or null when there is
@@ -117,7 +193,7 @@ test "theme values read the reserved words in any case and keep every other name
     try std.testing.expectEqualStrings("off", parseValue("OFF").?.text());
     try std.testing.expectEqualStrings("geist", parseValue("geist").?.text());
     for (reserved_values) |word| try std.testing.expect(parseValue(word).? != .named);
-    for (@import("../shared/theme.zig").named_themes) |named| try std.testing.expect(parseValue(named.name).? == .named);
+    for (shared_theme.named_themes) |named| try std.testing.expect(parseValue(named.name).? == .named);
 }
 
 test "a theme fx cannot show says why and how to fix it, by where its name came from" {
@@ -145,6 +221,16 @@ test "a theme fx cannot show says why and how to fix it, by where its name came 
     }
 }
 
+test "the choices name the reserved words and every theme that loads" {
+    var list = try catalog.scan(std.testing.allocator, .{}, null, null);
+    defer list.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeChoices(&out.writer, &list);
+    try std.testing.expectEqualStrings("off, fx, light, dark, geist, breadbin, dotmatrix, or beige", out.written());
+}
+
 test {
     _ = source;
+    _ = catalog;
 }

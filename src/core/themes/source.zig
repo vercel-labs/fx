@@ -9,7 +9,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
@@ -38,18 +37,6 @@ pub fn siblingName(alloc: std.mem.Allocator, name: []const u8, want_light: bool)
     return null;
 }
 
-pub const ModClash = struct {
-    name: []u8,
-    mods: [][]u8,
-
-    pub fn deinit(self: *ModClash, alloc: std.mem.Allocator) void {
-        alloc.free(self.name);
-        for (self.mods) |m| alloc.free(m);
-        alloc.free(self.mods);
-        self.* = .{ .name = &.{}, .mods = &.{} };
-    }
-};
-
 /// Why a theme file that fx found does not load.
 pub const Problem = enum {
     not_json,
@@ -59,6 +46,9 @@ pub const Problem = enum {
     unreadable,
     dangling_link,
     in_two_mods,
+    /// Only the catalog reports these two, for files /theme cannot pick.
+    reserved_name,
+    bad_name,
 
     /// What is wrong, as the end of a sentence that names the file.
     pub fn text(self: Problem) []const u8 {
@@ -70,6 +60,8 @@ pub const Problem = enum {
             .unreadable => "can't be read",
             .dangling_link => "links to a file that is gone",
             .in_two_mods => "is in more than one mod",
+            .reserved_name => "has a name fx keeps for its own values",
+            .bad_name => "has a name /theme can't take",
         };
     }
 };
@@ -397,21 +389,32 @@ fn resolveShipped(alloc: std.mem.Allocator, name: []const u8, terminal_light: bo
     return .{ .theme = try parseNamed(alloc, named.bytes(terminal_light), name, options) };
 }
 
-/// Whether a theme called `name` loads from a source fx reads: a file under
-/// ~/.fx/themes, the themes of one enabled mod, or a named theme fx ships.
-/// It looks where startup and live updates look, and either variant counts,
-/// since fx falls back to its own theme for the other mode.
-pub fn themeLoads(alloc: std.mem.Allocator, name: []const u8) bool {
-    if (!validThemeName(name)) return false;
-    var arena = std.heap.ArenaAllocator.init(alloc);
+/// Whether a theme called `name` loads, from where startup and live updates
+/// look: a file under ~/.fx/themes, the themes of one enabled mod, or a
+/// named theme fx ships.
+pub const Check = union(enum) {
+    /// It loads for one mode at least; fx stands in for the other with its
+    /// own colors.
+    loads,
+    missing,
+    broken: Broken,
+};
+
+pub fn check(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!Check {
+    if (!validThemeName(name)) return .missing;
+    var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var source: PinnedSource = .{};
     defer source.deinit(arena.allocator());
-    const resolved = source.resolve(arena.allocator(), arena.allocator(), name, false, .{}) catch |err| {
-        debug_trace.logf("theme", "theme_check_failed err={s}", .{@errorName(err)});
-        return false;
+    const resolved = source.resolve(arena.allocator(), arena.allocator(), name, false, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .missing,
     };
-    return resolved == .theme or resolved == .other_mode;
+    return switch (resolved) {
+        .theme, .other_mode => .loads,
+        .missing => .missing,
+        .broken => |broken| .{ .broken = broken },
+    };
 }
 
 const max_theme_name_bytes = 64;
@@ -425,6 +428,29 @@ pub fn validThemeName(name: []const u8) bool {
         if (!ok) return false;
     }
     return !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
+}
+
+/// What a theme file is, as the catalog lists it.
+pub const Inspection = union(enum) {
+    /// It loads, as a theme for a light terminal or a dark one.
+    light: bool,
+    broken: Problem,
+    absent,
+};
+
+/// Reads and checks `<name>.json` in `dir_path`, keeping nothing of it.
+pub fn inspectFile(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8) error{OutOfMemory}!Inspection {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const read = readThemeFile(scratch.allocator(), dir_path, name, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .broken = .not_a_theme },
+    };
+    return switch (read) {
+        .theme => |theme| .{ .light = theme.light },
+        .broken => |problem| .{ .broken = problem },
+        .absent => .absent,
+    };
 }
 
 const FileRead = union(enum) {
@@ -475,115 +501,6 @@ fn parseNamed(alloc: std.mem.Allocator, bytes: []const u8, name: []const u8, opt
     var theme = try shared_theme.parse(alloc, bytes, options);
     if (std.mem.eql(u8, theme.name, shared_theme.builtin(theme.light).name)) theme.name = try alloc.dupe(u8, name);
     return theme;
-}
-
-/// Returns every theme name defined by two or more enabled mods (when not
-/// shadowed by `~/.fx/themes/<name>.json`), for `fx doctor`. Caller frees each
-/// element via `ModClash.deinit` and the outer slice.
-pub fn findModClashes(alloc: std.mem.Allocator, home: ?[]const u8) ![]ModClash {
-    if (comptime build_options.libfx) return &.{};
-    const mods_dir = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};
-    defer alloc.free(mods_dir);
-    const user_dir = if (home) |h| try profile_paths.rootPath(alloc, h, &.{"themes"}) else null;
-    defer if (user_dir) |d| alloc.free(d);
-    return findModClashesIn(alloc, user_dir, mods_dir);
-}
-
-pub fn findModClashesIn(alloc: std.mem.Allocator, user_dir: ?[]const u8, mods_dir: []const u8) ![]ModClash {
-    if (comptime build_options.libfx) return &.{};
-
-    const Ctx = struct {
-        alloc: std.mem.Allocator,
-        user_dir: ?[]const u8,
-    };
-    const Body = struct {
-        fn run(ctx: Ctx, pinned: *const mods_mod.ModPins) anyerror![]ModClash {
-            for (pinned.problems) |problem| {
-                debug_trace.logf("theme", "mod_pin_skipped op=findModClashes problem={s}", .{problem});
-            }
-            var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc);
-            defer scratch_state.deinit();
-            const scratch = scratch_state.allocator();
-
-            var mod_roots = try pinned.roots(scratch, .themes);
-            defer mod_roots.deinit(scratch);
-
-            const Seen = struct {
-                name: []const u8,
-                mods: std.ArrayList([]const u8),
-            };
-            var seen: std.ArrayList(Seen) = .empty;
-            for (mod_roots.items) |mod_root| {
-                var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), mod_root.path, .{ .iterate = true }) catch continue;
-                defer dir.close(io_mod.getIo());
-                var it = dir.iterate();
-                while (it.next(io_mod.getIo()) catch null) |item| {
-                    if (item.kind != .file) continue;
-                    if (!std.mem.endsWith(u8, item.name, ".json")) continue;
-                    const stem = item.name[0 .. item.name.len - ".json".len];
-                    if (!validThemeName(stem)) continue;
-                    if (ctx.user_dir) |u_dir| {
-                        if (try hasThemeFileInDir(scratch, u_dir, stem)) continue;
-                    }
-                    var slot: ?*Seen = null;
-                    for (seen.items) |*s| {
-                        if (std.mem.eql(u8, s.name, stem)) {
-                            slot = s;
-                            break;
-                        }
-                    }
-                    if (slot) |s| {
-                        try s.mods.append(scratch, mod_root.mod_name);
-                    } else {
-                        var list_mods: std.ArrayList([]const u8) = .empty;
-                        try list_mods.append(scratch, mod_root.mod_name);
-                        try seen.append(scratch, .{
-                            .name = try scratch.dupe(u8, stem),
-                            .mods = list_mods,
-                        });
-                    }
-                }
-            }
-
-            var out: std.ArrayList(ModClash) = .empty;
-            errdefer {
-                for (out.items) |*c| c.deinit(ctx.alloc);
-                out.deinit(ctx.alloc);
-            }
-            for (seen.items) |s| {
-                if (s.mods.items.len < 2) continue;
-                const name_copy = try ctx.alloc.dupe(u8, s.name);
-                errdefer ctx.alloc.free(name_copy);
-                const mods_copy = try ctx.alloc.alloc([]u8, s.mods.items.len);
-                var filled: usize = 0;
-                errdefer {
-                    for (mods_copy[0..filled]) |m| ctx.alloc.free(m);
-                    ctx.alloc.free(mods_copy);
-                }
-                for (s.mods.items, mods_copy) |m, *dst| {
-                    dst.* = try ctx.alloc.dupe(u8, m);
-                    filled += 1;
-                }
-                try out.append(ctx.alloc, .{ .name = name_copy, .mods = mods_copy });
-            }
-            sort_utils.sort(ModClash, out.items, {}, struct {
-                fn lessThan(_: void, a: ModClash, b: ModClash) bool {
-                    return std.mem.lessThan(u8, a.name, b.name);
-                }
-            }.lessThan);
-            return try out.toOwnedSlice(ctx.alloc);
-        }
-    };
-    return mods_mod.withPinnedMods(alloc, mods_dir, Ctx{
-        .alloc = alloc,
-        .user_dir = user_dir,
-    }, []ModClash, Body.run) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("theme", "mod_pins_load_failed op=findModClashes err={s}", .{@errorName(err)});
-            return &.{};
-        },
-    };
 }
 
 test "named themes are found by exact name and load without a theme file" {
@@ -684,21 +601,12 @@ test "themes resolve user over mods, drop mod clashes, keep sibling in same sour
         try std.testing.expect((try src.resolveIn(arena, arena, user_themes_dir, mods_dir, "shared-dark", true, .{ .truecolor = true })) == .other_mode);
     }
 
-    // 2. Clash between alpha and beta loads neither and reports in `findModClashesIn`.
+    // 2. Clash between alpha and beta loads neither, and says so.
     {
         var src: PinnedSource = .{};
         defer src.deinit(alloc);
         const clash = try src.resolveIn(alloc, alloc, user_themes_dir, mods_dir, "clash", false, .{ .truecolor = true });
         try std.testing.expectEqual(Problem.in_two_mods, clash.broken.problem);
-        const clashes = try findModClashesIn(alloc, user_themes_dir, mods_dir);
-        defer {
-            for (clashes) |*c| c.deinit(alloc);
-            alloc.free(clashes);
-        }
-        try std.testing.expectEqual(@as(usize, 1), clashes.len);
-        try std.testing.expectEqualStrings("clash", clashes[0].name);
-        try std.testing.expectEqualStrings("alpha", clashes[0].mods[0]);
-        try std.testing.expectEqualStrings("beta", clashes[0].mods[1]);
     }
 
     // 3. Sibling from a different mod is never mixed.
@@ -739,7 +647,7 @@ test "themes resolve user over mods, drop mod clashes, keep sibling in same sour
     try std.testing.expectError(error.FileNotFound, mods_d.openDir(io, old_rel, .{}));
 }
 
-test "a pinned source finds each name's own source as /theme switches between them, and themeLoads looks in mods" {
+test "a pinned source finds each name's own source as /theme switches between them, and check looks in mods" {
     if (comptime build_options.libfx) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -763,8 +671,10 @@ test "a pinned source finds each name's own source as /theme switches between th
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
 
-    for ([_][]const u8{ "geist", "userdark", "modocean" }) |name| try std.testing.expect(themeLoads(alloc, name));
-    for ([_][]const u8{ "missing", "../userdark", "" }) |name| try std.testing.expect(!themeLoads(alloc, name));
+    for ([_][]const u8{ "geist", "userdark", "modocean" }) |name| try std.testing.expect(try check(alloc, name) == .loads);
+    for ([_][]const u8{ "missing", "../userdark", "" }) |name| try std.testing.expect(try check(alloc, name) == .missing);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/half.json", .data = "{" });
+    try std.testing.expectEqual(Problem.not_json, (try check(alloc, "half")).broken.problem);
 
     var source: PinnedSource = .{};
     defer source.deinit(arena);

@@ -492,7 +492,7 @@ const App = struct {
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
         var registry = builtin_commands.slash_registry;
-        registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries };
+        registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
     }
 
@@ -739,6 +739,8 @@ const App = struct {
     applied_themes: @import("core/shared/theme.zig").AppliedThemes = .{},
     /// The profiles `/launch` completes.
     launch_completion: app_profile_runtime.LaunchCompletion = .{},
+    /// The themes `/theme` lists and completes.
+    theme_catalog: @import("core/themes/themes.zig").Live = .{},
     skills: skill_runtime.Runtime = .{},
     file_index: file_index_mod.FileIndex = .{},
     context_enabled: bool = true,
@@ -1352,6 +1354,7 @@ const App = struct {
         self.applied_themes.deinit();
         shutdown_trace.mark("mcp_deinit");
         self.launch_completion.deinit();
+        self.theme_catalog.deinit(self.alloc);
         self.skills.deinit(std.heap.c_allocator);
         main_agent.context_snapshot.deinit(self.alloc);
         self.main_agent.profile.deinit();
@@ -3732,6 +3735,9 @@ const App = struct {
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
+            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        }
+        if (self.theme_catalog.collect(self.alloc, self.input_runtime.edit_state.input.items, @import("core/themes/themes.zig").activeValue())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         try app_commands.Handlers(App).collectShellSnapshotFacts(self);

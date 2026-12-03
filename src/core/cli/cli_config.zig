@@ -437,6 +437,35 @@ fn ownerHint(key: []const u8) []const u8 {
 /// `can't change permission_mode with fx config; use /permissions ...` or
 /// `invalid value for fast_mode: maybe (use true or false)`, where `via` names
 /// the surface, such as `fx config` or `--config`. Caller owns the result.
+/// Why `fx config set theme` must not save `patch`'s theme, or null when it
+/// can: a name no theme source has, or a theme file that does not load. It
+/// reads the theme folders, which `change` leaves alone. The caller owns the
+/// message.
+pub fn checkThemeValue(alloc: Allocator, patch: settings_store.UserSettingsPatch) !?[]u8 {
+    const raw = patch.theme orelse return null;
+    const value = themes.parseValue(raw) orelse return null;
+    if (value != .named) return null;
+    const result = try themes.check(alloc, value.named);
+    if (result == .loads) return null;
+    var message: std.Io.Writer.Allocating = .init(alloc);
+    errdefer message.deinit();
+    try message.writer.print("invalid value for theme: {f} (", .{text_utils.terminalSafe(value.named)});
+    switch (result) {
+        .broken => |*broken| {
+            try themes.writeBroken(&message.writer, broken);
+            try message.writer.writeAll("; fix the file, or use another theme)");
+        },
+        else => {
+            var list = try themes.scanProfile(alloc);
+            defer list.deinit();
+            try message.writer.writeAll("use ");
+            try themes.writeChoices(&message.writer, &list);
+            try message.writer.writeAll(")");
+        },
+    }
+    return try message.toOwnedSlice();
+}
+
 pub fn formatWriteProblem(alloc: Allocator, key: []const u8, value: ?[]const u8, problem: WriteProblem, via: []const u8) ![]u8 {
     return switch (problem) {
         .none => alloc.dupe(u8, key),

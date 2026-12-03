@@ -5343,6 +5343,15 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
         }
         return usage_failure;
     };
+    if (try cli_config.checkThemeValue(alloc, planned.patch)) |message| {
+        defer alloc.free(message);
+        if (opts.format == .json) {
+            try writeJsonCommandFailure(alloc, deps, "config", error.InvalidConfigValue, message);
+        } else {
+            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+        }
+        return usage_failure;
+    }
 
     var outcome = config_runtime.setUserPreferences(alloc, planned.patch) catch |err| {
         const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
