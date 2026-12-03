@@ -114,6 +114,7 @@ fn writeUnsupportedThinkingLevelMessage(
 }
 
 fn traceUnsupportedThinkingLevel(alloc: Allocator, model_id: []const u8, effort: types.ReasoningEffort) void {
+    if (!debug_trace.isScopeEnabled("gateway")) return;
     const detail = unsupportedThinkingLevelMessage(alloc, model_id, effort) catch return;
     defer alloc.free(detail);
     debug_trace.logf("gateway", "google_gemini_preflight_rejected detail={s}", .{detail});
@@ -1689,4 +1690,38 @@ test "a project permission 403 on the plan route says Google is still setting up
     defer if (plan.interactive_message) |msg| alloc.free(msg);
     try std.testing.expectEqualStrings("Google is still setting up your plan for fx. Try again in a few minutes.", plan.message);
     try std.testing.expect(std.mem.find(u8, plan.message, "Ultra") == null);
+}
+
+test "traceUnsupportedThinkingLevel skips allocation when gateway scope is disabled or filtered out" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    var off_fa = std.testing.FailingAllocator.init(std.testing.failing_allocator, .{ .fail_index = 0 });
+    traceUnsupportedThinkingLevel(off_fa.allocator(), "gemini-2.5-flash", types.ReasoningEffort.literal("max"));
+    try std.testing.expect(!off_fa.has_induced_failure);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    var filtered_fa = std.testing.FailingAllocator.init(std.testing.failing_allocator, .{ .fail_index = 0 });
+    traceUnsupportedThinkingLevel(filtered_fa.allocator(), "gemini-2.5-flash", types.ReasoningEffort.literal("max"));
+    try std.testing.expect(!filtered_fa.has_induced_failure);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "gateway");
+    traceUnsupportedThinkingLevel(alloc, "gemini-2.5-flash", types.ReasoningEffort.literal("max"));
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[gateway] google_gemini_preflight_rejected detail=") != null);
 }
