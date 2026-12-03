@@ -1,0 +1,35 @@
+# Engine folders that plan row L17 moves under src/libfx/ and that have not
+# moved yet. A file under src/libfx/ may import a file under them until they
+# move (scripts/check_libfx_folder.py). scripts/move_engine_folder.py drops a
+# folder's lines when it moves the folder, and the check fails on a line that
+# names no file, so the list only shrinks. A ! line keeps on the host each
+# file whose path starts with it: the move leaves it in place, and an import
+# of it from src/libfx/ is a host import.
+
+src/core/agent/
+# Screen code that the TUI split moves, as in the L16 host check.
+!src/core/agent/assistant_presentation.zig
+!src/core/agent/question_prompt.zig
+!src/core/agent/wait_card.zig
+!src/core/agent/presentation/
+
+src/core/session/
+# The terminal app's session commands, usage menu and prompt history; libfx never reaches them.
+!src/core/session/usage_menu.zig
+!src/core/session/js_host_prompt_history.zig
+!src/core/session/prompt_history_provider.zig
+!src/core/session/prompt_history_store.zig
+
+src/core/subagent/
+# The child's host: it builds the child's socket with fx's tool runtime.
+!src/core/subagent/agent_adapter.zig
+!src/core/subagent/tool_host.zig
+!src/core/subagent/delivery_test_controls.zig
+
+src/core/tooling/
+
+
+src/core/modes/
+
+# Becomes a named module that libfx and the host both import, once its host imports are cut.
+src/core/shared/

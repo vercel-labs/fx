@@ -1,8 +1,9 @@
 const std = @import("std");
 
+const steering_limits = @import("../shared/steering_limits.zig");
 const Allocator = std.mem.Allocator;
-const max_message_bytes: usize = 64 * 1024;
-const max_messages: usize = 64;
+const max_message_bytes: usize = steering_limits.max_message_bytes;
+const max_messages: usize = steering_limits.max_messages;
 const max_id_bytes: usize = 128;
 
 extern "fx" fn fx_steering_take(output_ptr: [*]u8, output_cap: usize) i32;

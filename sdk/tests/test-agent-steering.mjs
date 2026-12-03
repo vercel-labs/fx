@@ -72,7 +72,8 @@ const server = createServer((request, response) => {
       return;
     }
     assert.equal(modelRequests, 5, "unexpected extra model request");
-    assert.ok(!body.includes("drop this steering"), "cancelled steering leaked into the next prompt");
+    // A steer the cancelled turn never took runs in the next turn (src/protocol/spec/sh-fx.md "Steers").
+    assert.ok(body.includes("drop this steering"), "a steer the cancelled turn never took did not run in the next turn");
     finish(response, "clean");
   });
 });

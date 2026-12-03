@@ -1,5 +1,5 @@
 //! How the marker that ends a cut tool result is written. `prepareModelOutputWithTruncation` in
-//! `src/core/tooling/tool_result_limits.zig` writes it, and `src/core/mcp/tool_result.zig` finds it by its start and
+//! `src/core/tooling/tool_result_limits.zig` writes it, and `src/libfx/mcp/tool_result.zig` finds it by its start and
 //! end words, so a cut text's cause line never reads the marker. The words sit here, in a shared file that imports
 //! nothing, so the writer and the reader use one copy.
 

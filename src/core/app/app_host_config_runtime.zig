@@ -5,7 +5,7 @@ const js_host_config_store = @import("../config/js_host_config_store.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const session_codec = @import("../session/session_codec.zig");
+const session_codec = @import("../../libfx/lib.zig").session_codec;
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;

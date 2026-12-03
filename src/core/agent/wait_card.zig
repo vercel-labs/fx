@@ -5,7 +5,7 @@
 //! (`tests/tla/subagent/ViewWaits.tla` ShownWhenFree, NoStaleShown).
 
 const std = @import("std");
-const recovery = @import("../recovery/recovery.zig");
+const recovery = @import("../../libfx/recovery/recovery.zig");
 const types = @import("../shared/types.zig");
 
 pub const Kind = enum {

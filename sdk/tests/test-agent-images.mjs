@@ -892,7 +892,7 @@ for (const failure of ["write", "exit"]) {
   for (const [payload, count] of [["x", 64], ["x".repeat(64 * 1024), 16]]) {
     const turn = agent.prompt([{ type: "image", data: new SlowBlob(["bytes"], { type: "image/png" }) }]);
     const queued = Array.from({ length: count }, () => turn.steer(payload).catch((error) => error));
-    await assert.rejects(turn.steer(payload), /steering queue is full/);
+    await assert.rejects(turn.steer(payload), /Steering queue is full/);
     turn.cancel();
     const rejected = await Promise.all(queued);
     assert.ok(rejected.every((error) => error instanceof Error && /no prompt is running/.test(error.message)));

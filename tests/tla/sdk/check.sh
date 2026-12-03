@@ -305,4 +305,49 @@ QueueRecovery QueueRecovery -
 QueueRecovery QueueRecovery-NoNamespace LibfxRunsNotFailed
 QueueRecovery QueueRecovery-NoBareAck RecoveryAckedFirstTime
 VERDICTS
+
+# RetryOutcome.tla: how a retried prompt is answered for one message id
+# (`retryOutcome` in durable.js). The planted bug answers unsure as fresh,
+# which fails UnsureRule only; the -others config checks the other three
+# rules still hold under that bug. The witness shows an unsure state is
+# reachable, so the rule is not vacuous.
+echo "== RetryOutcome"
+tlc_verdicts <<'VERDICTS' || status=1
+RetryOutcome RetryOutcome -
+RetryOutcome RetryOutcome-mutant-unsure-fresh UnsureRule
+RetryOutcome RetryOutcome-mutant-unsure-fresh-others -
+RetryOutcome RetryOutcome-witness-unsure NoUnsureState
+VERDICTS
+
+# DurableStops.tla: when sdk/durable.js's fold reports the open turn as halted
+# (maxHarnessStops + maxCancelStops stops) or stuck (maxHarnessStops stops).
+# The planted bug moves halted one stop later: it fails HaltedRule only, and
+# the -others config checks StuckRule still holds under it. The witnesses show
+# a halted and a stuck state are reachable.
+echo "== DurableStops"
+tlc_verdicts <<'VERDICTS' || status=1
+DurableStops DurableStops -
+DurableStops DurableStops-mutant-halt-late HaltedRule
+DurableStops DurableStops-mutant-halt-late-others -
+DurableStops DurableStops-witness-halted NoHalted
+DurableStops DurableStops-witness-stuck NoStuck
+VERDICTS
+
+# DurableClose.tla: a close of the agent ends. It waits for the turns it has
+# open, here or in another process, up to the hand-off budget, then cuts the
+# ones still pending off as handOff() does, and a later open resumes them. A
+# close returns only once its turn ends or the budget passes (CloseWaitsForTurn).
+# The planted bugs: the unbounded wait fails CloseEnds (a temporal property),
+# and the early close, which returns once the workers are idle, fails
+# CloseWaitsForTurn. Each -others run holds the hand-off invariants. The witness
+# reaches a closed state.
+echo "== DurableClose"
+tlc_verdicts <<'VERDICTS' || status=1
+DurableClose DurableClose -
+DurableClose DurableClose-early CloseWaitsForTurn
+DurableClose DurableClose-early-others -
+DurableClose DurableClose-unbounded temporal
+DurableClose DurableClose-unbounded-others -
+DurableClose DurableClose-witness-closed NotClosed
+VERDICTS
 exit "$status"

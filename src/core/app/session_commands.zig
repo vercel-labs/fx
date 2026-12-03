@@ -1,0 +1,4470 @@
+const std = @import("std");
+const command_specs = @import("../slash_commands/command_specs.zig");
+const agents = @import("../agents/agents.zig");
+const build_options = @import("build_options");
+const app_permission_runtime = @import("app_permission_runtime.zig");
+const app_session_runtime = @import("app_session_runtime.zig");
+const app_agent_runtime = @import("app_agent_runtime.zig");
+const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
+const runtime_user_hooks = @import("../../libfx/lib.zig").user_hooks;
+const auth_runtime = @import("../auth/auth_runtime.zig");
+const collections = @import("../shared/collections.zig");
+const config_runtime = @import("../config/config_runtime.zig");
+const settings_catalog = @import("../config/settings_catalog.zig");
+const setting_change = @import("../config/setting_change.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const host = @import("../hosts/host.zig");
+const io_mod = @import("../shared/io.zig");
+const model_cache_runtime = @import("model_cache_runtime.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
+const model_provider = @import("../config/model_provider.zig");
+const token_pass = @import("../gateway/token_pass.zig");
+const token_pass_team = @import("../gateway/token_pass_team.zig");
+const output_contracts = @import("../output/output_contracts.zig");
+const permissions = @import("../../libfx/lib.zig").permissions;
+const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
+const prompt_history_runtime = @import("prompt_history_runtime.zig");
+const provider_runtime = @import("provider_runtime.zig");
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
+const render_request = @import("../../ui/render_request.zig");
+const runtime_profile = @import("../hosts/runtime_profile.zig");
+const info_panel = @import("../input/info_panel.zig");
+
+const freeStringList = collections.freeStringList;
+const containsIgnoreCase = text_utils.containsIgnoreCase;
+const permissions_usage = "usage: /permissions [ask|auto|full-access|reset]\n       /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>";
+
+pub fn reportUserSettingsCommit(
+    app: anytype,
+    label: []const u8,
+    patch: config_runtime.UserSettingsPatch,
+    outcome: config_runtime.CommitOutcome,
+    session_error: ?anyerror,
+    // False when the caller announces state; drops the redundant "saved" line.
+    announce_commit: bool,
+) !?config_runtime.ConfigSources {
+    var detailed = loadDetailedSettingsForNotice(app) catch |err| {
+        debug_trace.logf(
+            "config",
+            "{s} post-commit source resolution failed err={s}",
+            .{ label, @errorName(err) },
+        );
+        try writeUserSettingsCommitUnknownSource(
+            app,
+            label,
+            outcome,
+            session_error,
+            err,
+        );
+        return null;
+    };
+    defer detailed.deinit(app.alloc);
+    if (postCommitResolutionError(detailed)) |err| {
+        debug_trace.logf(
+            "config",
+            "{s} post-commit source resolution diagnostic err={s}",
+            .{ label, @errorName(err) },
+        );
+        try writeUserSettingsCommitUnknownSource(
+            app,
+            label,
+            outcome,
+            session_error,
+            err,
+        );
+        return null;
+    }
+
+    var out: std.Io.Writer.Allocating = .init(app.alloc);
+    defer out.deinit();
+
+    const benign_commit = "saved to global settings (scope=global)";
+    try out.writer.writeAll(benign_commit);
+    try appendShadowedUserSources(&out.writer, patch, detailed.sources);
+    try appendCommitCleanup(&out.writer, outcome);
+    if (session_error) |err| {
+        try out.writer.print("; current-session recovery degraded ({s})", .{@errorName(err)});
+    }
+    const text = try out.toOwnedSlice();
+    defer app.alloc.free(text);
+    // Keep the line when any warning suffix was appended.
+    if (announce_commit or !std.mem.eql(u8, text, benign_commit)) {
+        try app.writeDomainNotice(.{ .topic = label, .tone = .neutral, .body = text }, true);
+    }
+    return detailed.sources;
+}
+
+fn writeUserSettingsCommitUnknownSource(
+    app: anytype,
+    label: []const u8,
+    outcome: config_runtime.CommitOutcome,
+    session_error: ?anyerror,
+    resolution_error: anyerror,
+) !void {
+    var out: std.Io.Writer.Allocating = .init(app.alloc);
+    defer out.deinit();
+
+    try out.writer.print(
+        "saved to global settings (scope=global); next-startup source unknown ({s})",
+        .{@errorName(resolution_error)},
+    );
+    try appendCommitCleanup(&out.writer, outcome);
+    if (session_error) |err| {
+        try out.writer.print("; current-session recovery degraded ({s})", .{@errorName(err)});
+    }
+    const text = try out.toOwnedSlice();
+    defer app.alloc.free(text);
+    try app.writeDomainNotice(.{ .topic = label, .tone = .warning, .body = text }, true);
+}
+
+pub fn reportUserSettingsFailure(
+    app: anytype,
+    label: []const u8,
+    err: anyerror,
+    cleanup: config_runtime.LegacyCleanup,
+    runtime_changed: bool,
+) !void {
+    var out: std.Io.Writer.Allocating = .init(app.alloc);
+    defer out.deinit();
+
+    if (err == error.SettingsCommitIndeterminate) {
+        try out.writer.print(
+            "global settings persistence uncertain (scope=global, error={s})",
+            .{@errorName(err)},
+        );
+    } else {
+        try out.writer.print(
+            "{s}not saved to global settings ({s})",
+            .{ if (runtime_changed) "active for this process but " else "", @errorName(err) },
+        );
+    }
+    try appendLegacyCleanup(&out.writer, cleanup);
+    const text = try out.toOwnedSlice();
+    defer app.alloc.free(text);
+    try app.writeDomainNotice(.{ .topic = label, .tone = .@"error", .body = text }, true);
+}
+
+fn loadDetailedSettingsForNotice(app: anytype) !config_runtime.DetailedSettings {
+    if (comptime @hasDecl(@TypeOf(app.*), "loadDetailedSettingsForNotice")) {
+        return app.loadDetailedSettingsForNotice();
+    }
+    return config_runtime.loadMergedSettingsDetailed(app.alloc, app.workspace_root);
+}
+
+fn postCommitResolutionError(
+    detailed: config_runtime.DetailedSettings,
+) ?anyerror {
+    for (detailed.diagnostics) |diagnostic| {
+        if (diagnostic.layer != .user) continue;
+        switch (diagnostic.cause) {
+            .malformed_settings => return error.InvalidSettingsFormat,
+            .settings_too_large => return error.SettingsPrimaryTooLarge,
+            .durable_path_unsafe => return error.DurablePathUnsafe,
+            .private_state_permissions_unsupported => return error.PrivateStatePermissionsUnsupported,
+            .invalid_model_id => return error.InvalidModelValue,
+            .retired_skill_match_fuzzy => return error.InvalidSettingsFormat,
+            .invalid_context_limits => return error.InvalidSettingsFormat,
+            .invalid_tool_placement => return error.InvalidSettingsFormat,
+            .invalid_additional_directories => return error.InvalidSettingsFormat,
+            .invalid_skill_symlink_authorities,
+            .invalid_ultrafast_mode_override,
+            => return error.InvalidSettingsFormat,
+            .invalid_shortcuts,
+            .ignored_project_user_only_setting,
+            .legacy_workspace_preferences,
+            .manual_backup_available,
+            .private_state_permissions_tightened,
+            .reserved_provider_id,
+            .mod_provider_problem,
+            .unsupported_proxy,
+            => {},
+        }
+    }
+    return null;
+}
+
+fn appendShadowedUserSources(
+    writer: *std.Io.Writer,
+    patch: config_runtime.UserSettingsPatch,
+    sources: config_runtime.ConfigSources,
+) !void {
+    var wrote_header = false;
+    const model_source = if (patch.model_preference) |preference|
+        sources.models.get(model_provider.NameKey.fromProvider(preference.provider))
+    else
+        .compiled_default;
+    try appendShadowedUserSource(writer, "model", patch.model_preference != null, model_source, &wrote_header);
+    try appendShadowedUserSource(writer, "permission_mode", patch.permission_mode != null, sources.permission_mode, &wrote_header);
+    try appendShadowedUserSource(writer, "effort", patch.effort != null, sources.effort, &wrote_header);
+    try appendShadowedUserSource(writer, "fast_mode", patch.fast_mode != null, sources.fast_mode, &wrote_header);
+    try appendShadowedUserSource(writer, "ultrafast_mode", patch.ultrafast_mode != null, sources.ultrafast_mode, &wrote_header);
+    try appendShadowedUserSource(writer, "prompt_history", patch.prompt_history_enabled != null, sources.prompt_history_enabled, &wrote_header);
+    if (patch.statusline_item) |item| {
+        const source: ?config_runtime.ConfigSource = switch (item.item) {
+            .context => sources.statusline_context,
+            .session => sources.statusline_session,
+            .workspace => null,
+        };
+        if (source) |resolved| {
+            const field = switch (item.item) {
+                .context => "statusLine.context",
+                .session => "statusLine.session",
+                .workspace => unreachable,
+            };
+            try appendShadowedUserSource(writer, field, true, resolved, &wrote_header);
+        }
+    }
+    try appendShadowedUserSource(
+        writer,
+        "notifications.turn_end",
+        patch.notification_turn_end != null,
+        sources.notification_turn_end,
+        &wrote_header,
+    );
+    try appendShadowedUserSource(
+        writer,
+        "notifications.attention_required",
+        patch.notification_attention_required != null,
+        sources.notification_attention_required,
+        &wrote_header,
+    );
+    try appendShadowedUserSource(
+        writer,
+        "notifications.max",
+        patch.notification_max != null,
+        sources.notification_max,
+        &wrote_header,
+    );
+}
+
+fn appendShadowedUserSource(
+    writer: *std.Io.Writer,
+    field: []const u8,
+    present: bool,
+    source: config_runtime.ConfigSource,
+    wrote_header: *bool,
+) !void {
+    if (!present or source == .user_global) return;
+    if (!wrote_header.*) {
+        try writer.writeAll("; fresh sessions here use higher-precedence ");
+        wrote_header.* = true;
+    } else {
+        try writer.writeAll(", ");
+    }
+    try writer.print("{s}={s}", .{ field, @tagName(source) });
+}
+
+fn appendCommitCleanup(writer: *std.Io.Writer, outcome: config_runtime.CommitOutcome) !void {
+    switch (outcome) {
+        .unchanged => {},
+        .committed => |committed| try appendLegacyCleanup(writer, committed.cleanup),
+    }
+}
+
+fn appendLegacyCleanup(writer: *std.Io.Writer, cleanup: config_runtime.LegacyCleanup) !void {
+    if (cleanup.fields_removed > 0) {
+        try writer.print(
+            "; normalized {d} legacy value{s} across {d} workspace{s}",
+            .{
+                cleanup.fields_removed,
+                if (cleanup.fields_removed == 1) "" else "s",
+                cleanup.workspaces_changed,
+                if (cleanup.workspaces_changed == 1) "" else "s",
+            },
+        );
+    }
+    for (cleanup.recovery_paths) |path| {
+        try writer.print("; recovery={s}", .{path});
+    }
+}
+
+pub fn Commands(comptime App: type) type {
+    return struct {
+        const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+        fn update_channel_label(app: *App) []const u8 {
+            if (comptime @hasField(App, "upgrader")) {
+                const Upgrader = @TypeOf(app.upgrader);
+                if (comptime @hasDecl(Upgrader, "channel")) {
+                    return app.upgrader.channel().label();
+                }
+            }
+            return "stable";
+        }
+
+        /// The rows the `/status` panel opens with. The profile settings are
+        /// read here, once, for the credential they select; a panel whose
+        /// settings cannot be read says so in a row instead of showing auth.
+        pub fn openStatusSnapshot(app: *App, agent: *AppAgent) !info_panel.Snapshot {
+            var preferred: ?types.CredentialSource = null;
+            var settings_error: ?[]const u8 = null;
+            if (provider_runtime.providerOf(app, agent) == .gateway and app.auth.credentialSource() == null) {
+                if (config_runtime.loadMergedSettings(app.alloc, app.workspace_root)) |loaded| {
+                    var settings = loaded;
+                    defer settings.deinit(app.alloc);
+                    preferred = settings.credential_source;
+                } else |err| {
+                    settings_error = @errorName(err);
+                }
+            }
+            return statusSnapshot(app, agent, preferred, settings_error);
+        }
+
+        /// New rows for the open `/status` panel when a running turn changed
+        /// what `shown` was built from; null while nothing did. Reads no file.
+        pub fn refreshedStatusSnapshot(app: *App, agent: *AppAgent, shown: *const info_panel.Snapshot) !?info_panel.Snapshot {
+            if (std.meta.eql(statusFacts(app, agent, shellSession(agent)), shown.facts)) return null;
+            const inputs = shown.inputs.status;
+            return try statusSnapshot(app, agent, inputs.preferred, inputs.settings_error);
+        }
+
+        fn statusSnapshot(app: *App, agent: *AppAgent, preferred: ?types.CredentialSource, settings_error: ?[]const u8) !info_panel.Snapshot {
+            const provider = provider_runtime.providerOf(app, agent);
+            const auth = app.auth.statusSnapshot(provider, preferred);
+            const fx_home = try profile_paths.activeRoot(app.alloc, io_mod.homeDir());
+            defer if (fx_home) |path| app.alloc.free(path);
+            const session = shellSession(agent);
+            const status: output_contracts.StatusSnapshot = .{
+                .model = provider_runtime.modelOf(app, agent),
+                .provider = provider,
+                .provider_endpoint = if (comptime @hasField(App, "provider_selection"))
+                    if (app.provider_selection.definitions.get(provider.label())) |definition| definition.base_url else null
+                else
+                    null,
+                .update_channel = update_channel_label(app),
+                .build_channel = if (@hasDecl(App, "build_update_channel")) App.build_update_channel.label() else "stable",
+                .build_revision = if (@hasDecl(App, "build_revision")) App.build_revision else "",
+                .auth = auth,
+                .auth_help = auth.missingHelp(.interactive),
+                .permission_mode = app_permission_runtime.Runtime(App).viewOf(app, agent).mode,
+                .workspace_root = app.workspace_root,
+                .session = session,
+                .settings_error = settings_error,
+                .fx_home = fx_home,
+                .history_turns = agent.session.historyLen(),
+                .session_permission_grants = app_permission_runtime.Runtime(App).liveGrantCount(app, agent),
+                .agent_step_limit = app.agent_step_limit,
+                .ultrafast_requested = agent.worker.agent_turn_settings.ultrafast_mode,
+            };
+            var arena = std.heap.ArenaAllocator.init(app.alloc);
+            errdefer arena.deinit();
+            const rows = try status.panelRows(arena.allocator());
+            return .{
+                .arena = arena,
+                .rows = rows,
+                .facts = statusFacts(app, agent, session),
+                .inputs = .{ .status = .{ .preferred = preferred, .settings_error = settings_error } },
+            };
+        }
+
+        fn statusFacts(app: *App, agent: *AppAgent, session: ?output_contracts.StatusSnapshot.ShellSession) info_panel.Facts {
+            return .{ .status = .{
+                .history_turns = agent.session.historyLen(),
+                .session_saved = if (session) |shown| switch (shown) {
+                    .unavailable => null,
+                    .open => |open| open.saved,
+                } else null,
+                .session_grants = app_permission_runtime.Runtime(App).liveGrantCount(app, agent),
+            } };
+        }
+
+        /// The rows the `/permissions` panel opens with: the mode, the
+        /// configured rules, the session grants that still apply, and the
+        /// open saved session's remembered rules.
+        pub fn openPermissionsSnapshot(app: *App, agent: *AppAgent) !info_panel.Snapshot {
+            var arena = std.heap.ArenaAllocator.init(app.alloc);
+            errdefer arena.deinit();
+            const alloc = arena.allocator();
+            const snapshot: output_contracts.PermissionsSnapshot = .{
+                .workspace_root = app.workspace_root,
+                .mode = app_permission_runtime.Runtime(App).viewOf(app, agent).mode,
+                .grants = try app_permission_runtime.Runtime(App).liveGrants(app, agent, alloc),
+                .rules = app.permission_engine.rules,
+                .saved_rules = try savedPermissionRules(app, agent, alloc),
+            };
+            const rows = try snapshot.panelRows(alloc);
+            return .{ .arena = arena, .rows = rows, .facts = permissionsFacts(app, agent), .inputs = .permissions };
+        }
+
+        /// New rows for the open `/permissions` panel when an approval
+        /// changed what `shown` was built from; null while nothing did.
+        pub fn refreshedPermissionsSnapshot(app: *App, agent: *AppAgent, shown: *const info_panel.Snapshot) !?info_panel.Snapshot {
+            if (std.meta.eql(permissionsFacts(app, agent), shown.facts)) return null;
+            return try openPermissionsSnapshot(app, agent);
+        }
+
+        fn permissionsFacts(app: *App, agent: *AppAgent) info_panel.Facts {
+            return .{ .permissions = .{
+                .mode = app_permission_runtime.Runtime(App).viewOf(app, agent).mode,
+                .session_grants = app_permission_runtime.Runtime(App).liveGrantCount(app, agent),
+                .configured_rules = app.permission_engine.rules.rules.len,
+            } };
+        }
+
+        /// The open saved session's remembered rules, copied into `alloc`;
+        /// null in a host whose sessions keep none.
+        fn savedPermissionRules(app: *App, agent: *AppAgent, alloc: std.mem.Allocator) !?[]const output_contracts.PermissionsSnapshot.SavedRule {
+            if (comptime !@hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) return null;
+            var state = try agent.session.snapshotPermissionState(app.alloc);
+            defer state.deinit(app.alloc);
+            const saved = try alloc.alloc(output_contracts.PermissionsSnapshot.SavedRule, state.rules.items.len);
+            for (state.rules.items, saved) |rule, *entry| entry.* = .{
+                .id = rule.id.value,
+                .decision = @tagName(rule.decision),
+                .identity = try alloc.dupe(u8, rule.display_identity),
+            };
+            return saved;
+        }
+
+        /// The open session as `/status` shows it, so its id can be copied
+        /// before quitting. Saved means a resume opens it
+        /// (`tests/tla/session/ShellSession.tla` StatusSavedIsOnDisk).
+        fn shellSession(agent: *AppAgent) ?output_contracts.StatusSnapshot.ShellSession {
+            if (comptime !runtime_profile.allows(App, .durable_sessions) or !agents.hasAgentField(App, "session_persistence")) return null;
+            const v2 = agent.session_persistence.v2 orelse return .unavailable;
+            return .{ .open = .{ .id = v2.id(), .saved = v2.saved() } };
+        }
+
+        pub fn handleSettings(app: *App, rest: []const u8) !void {
+            const trimmed = std.mem.trim(u8, rest, " \t");
+            if (trimmed.len == 0) {
+                try writeSettingsStatus(app);
+                return;
+            }
+            try writeSettingsUsage(app);
+        }
+
+        pub fn handleModel(app: *App, agent: *AppAgent, query: []const u8) !void {
+            if (query.len == 0) {
+                try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = provider_runtime.modelOf(app, agent) }, true);
+                return;
+            }
+
+            const resolved = try resolveModelQuery(app, query);
+            defer app.alloc.free(resolved);
+            try setResolvedModel(app, agent, resolved, true);
+        }
+
+        /// `/permissions` with a mode or `reset`. Bare `/permissions` opens its
+        /// panel instead (`openPermissionsSnapshot`), and anything else gets
+        /// the usage.
+        pub fn handlePermissions(app: *App, agent: *AppAgent, rest: []const u8) !void {
+            if (config_runtime.parsePermissionMode(rest)) |mode| {
+                // A refused mode is not set or saved, so no "mode set" notice follows. A pending one prints its notice
+                // when a hook's answer applies it (app_permission_runtime.finishGatedChange).
+                if (try app_permission_runtime.Runtime(App).trySelectMode(app, agent, mode, .typed) == .applied) {
+                    try app_permission_runtime.Runtime(App).writeModeNotice(app, mode);
+                }
+                return;
+            }
+
+            if (std.ascii.eqlIgnoreCase(rest, "reset")) {
+                if (try app_permission_runtime.Runtime(App).tryReset(app, agent, .typed) == .applied) {
+                    try app_permission_runtime.Runtime(App).writeResetNotice(app);
+                }
+                return;
+            }
+
+            try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = permissions_usage }, true);
+        }
+
+        pub fn handleAllowlist(app: *App, agent: *AppAgent, rest: []const u8) !void {
+            const trimmed = std.mem.trim(u8, rest, " \t");
+            if (trimmed.len == 0) {
+                try writeAllowlistStatus(app, .effective);
+                return;
+            }
+
+            const first = splitFirstWord(trimmed).?;
+            if (std.ascii.eqlIgnoreCase(first.word, "view")) {
+                const view = parseAllowlistView(first.rest) orelse {
+                    try writeAllowlistUsage(app);
+                    return;
+                };
+                try writeAllowlistStatus(app, view);
+                return;
+            }
+
+            var permission_scope: config_runtime.PermissionScope = .local;
+            var action = first;
+            if (allowlistScope(first.word)) |scope| {
+                permission_scope = scope;
+                action = splitFirstWord(first.rest) orelse {
+                    try writeAllowlistUsage(app);
+                    return;
+                };
+            }
+
+            if (std.ascii.eqlIgnoreCase(action.word, "add")) {
+                try handleAllowlistAdd(app, agent, permission_scope, action.rest);
+                return;
+            }
+
+            if (std.ascii.eqlIgnoreCase(action.word, "remove")) {
+                try handleAllowlistRemove(app, agent, permission_scope, action.rest);
+                return;
+            }
+
+            if (std.ascii.eqlIgnoreCase(action.word, "reset")) {
+                try handleAllowlistReset(app, permission_scope, action.rest);
+                return;
+            }
+
+            try writeAllowlistUsage(app);
+        }
+
+        pub fn handleHistory(app: *App, rest: []const u8) !void {
+            const trimmed = std.mem.trim(u8, rest, " \t");
+            // on or off changes the setting; any other argument does not, so it asks no hook.
+            const requested: ?bool = if (std.ascii.eqlIgnoreCase(trimmed, "off")) false else if (std.ascii.eqlIgnoreCase(trimmed, "on")) true else null;
+            if (requested) |enabled| {
+                if (enabled != app.prompt_history.enabled and try app_agent_runtime.holdOnOffSetting(app, .prompt_history, enabled)) return;
+                try applyHistoryNow(app, enabled);
+                return;
+            }
+            try app.writeDomainNotice(.{ .topic = "history", .tone = .@"error", .body = "prompt history options: on, off" }, true);
+        }
+
+        /// The prompt history setting itself, once no hook holds it: turns history on or off and saves the choice.
+        pub fn applyHistoryNow(app: *App, enabled: bool) !void {
+            if (!enabled) {
+                app.prompt_history.disable();
+                var attempt = config_runtime.attemptUserPreferences(
+                    app.alloc,
+                    .{ .prompt_history_enabled = false },
+                );
+                defer attempt.deinit(app.alloc);
+                switch (attempt) {
+                    .failure => |failure| {
+                        try reportUserSettingsFailure(
+                            app,
+                            "history",
+                            failure.err,
+                            failure.cleanup,
+                            true,
+                        );
+                        return;
+                    },
+                    .outcome => |outcome| _ = try reportUserSettingsCommit(
+                        app,
+                        "history",
+                        .{ .prompt_history_enabled = false },
+                        outcome,
+                        null,
+                        true,
+                    ),
+                }
+                return;
+            }
+
+            if (enabled) {
+                var attempt = config_runtime.attemptUserPreferences(
+                    app.alloc,
+                    .{ .prompt_history_enabled = true },
+                );
+                defer attempt.deinit(app.alloc);
+                switch (attempt) {
+                    .failure => |failure| {
+                        app.prompt_history.disable();
+                        try reportUserSettingsFailure(
+                            app,
+                            "history",
+                            failure.err,
+                            failure.cleanup,
+                            false,
+                        );
+                        return;
+                    },
+                    .outcome => |outcome| {
+                        app.prompt_history.enable();
+                        _ = try reportUserSettingsCommit(
+                            app,
+                            "history",
+                            .{ .prompt_history_enabled = true },
+                            outcome,
+                            null,
+                            true,
+                        );
+                    },
+                }
+                return;
+            }
+        }
+
+        fn writeAllowlistUsage(app: *App) !void {
+            try app.writeDomainNotice(.{
+                .topic = "",
+                .tone = .@"error",
+                .body = "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]",
+            }, true);
+        }
+
+        fn handleAllowlistAdd(
+            app: *App,
+            agent: *AppAgent,
+            permission_scope: config_runtime.PermissionScope,
+            raw: []const u8,
+        ) !void {
+            const target = (try parseAllowlistTargetAlloc(app.alloc, app.toolRegistry(agent), raw)) orelse {
+                try app.writeDomainNotice(.{
+                    .topic = "",
+                    .tone = .@"error",
+                    .body = "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>",
+                }, true);
+                return;
+            };
+            defer target.deinit(app.alloc);
+
+            var outcome = config_runtime.addPermissionRule(
+                app.alloc,
+                permission_scope,
+                permissionWorkspaceRoot(app, permission_scope),
+                target.category,
+                target.pattern,
+                .allow,
+            ) catch |err| {
+                const notice_rule_write_fail = try app.alloc.print(
+                    "failed to add rule to settings (scope={s}, error={s})",
+                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                );
+                defer app.alloc.free(notice_rule_write_fail);
+                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice_rule_write_fail }, true);
+                debug_trace.logf(
+                    "config",
+                    "allowlist add failed scope={s} err={s}",
+                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                );
+                return;
+            };
+            defer outcome.deinit(app.alloc);
+
+            try finishAllowlistMutation(app, permission_scope, "added", target);
+        }
+
+        fn handleAllowlistRemove(
+            app: *App,
+            agent: *AppAgent,
+            permission_scope: config_runtime.PermissionScope,
+            raw: []const u8,
+        ) !void {
+            const target = (try parseAllowlistTargetAlloc(app.alloc, app.toolRegistry(agent), raw)) orelse {
+                try app.writeDomainNotice(.{
+                    .topic = "",
+                    .tone = .@"error",
+                    .body = "usage: /allowlist remove [command|tool|url|web-fetch-domain] <pattern>",
+                }, true);
+                return;
+            };
+            defer target.deinit(app.alloc);
+
+            var outcome = config_runtime.removePermissionRule(
+                app.alloc,
+                permission_scope,
+                permissionWorkspaceRoot(app, permission_scope),
+                target.category,
+                target.pattern,
+            ) catch |err| {
+                const notice = try app.alloc.print(
+                    "failed to remove rule from settings (scope={s}, error={s})",
+                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                );
+                defer app.alloc.free(notice);
+                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice }, true);
+                debug_trace.logf(
+                    "config",
+                    "allowlist remove failed scope={s} err={s}",
+                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                );
+                return;
+            };
+            defer outcome.deinit(app.alloc);
+            if (outcome == .unchanged) {
+                const msg = try formatAllowlistChange(app.alloc, "no matching rule for", target, permission_scope, "");
+                defer app.alloc.free(msg);
+                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
+                return;
+            }
+
+            try finishAllowlistMutation(app, permission_scope, "removed", target);
+        }
+
+        fn handleAllowlistReset(
+            app: *App,
+            permission_scope: config_runtime.PermissionScope,
+            raw: []const u8,
+        ) !void {
+            const reset_scope = parseAllowlistResetScope(raw) orelse {
+                try app.writeDomainNotice(.{
+                    .topic = "",
+                    .tone = .@"error",
+                    .body = "usage: /allowlist reset [commands|tools|urls|web-fetch-domains|all]",
+                }, true);
+                return;
+            };
+
+            var outcome = config_runtime.removeAllowlistRules(
+                app.alloc,
+                permission_scope,
+                permissionWorkspaceRoot(app, permission_scope),
+                reset_scope,
+            ) catch |err| {
+                const notice_reset_fail = try app.alloc.print(
+                    "failed to reset rules in settings (scope={s}, error={s})",
+                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                );
+                defer app.alloc.free(notice_reset_fail);
+                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice_reset_fail }, true);
+                debug_trace.logf(
+                    "config",
+                    "allowlist reset failed scope={s} err={s}",
+                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                );
+                return;
+            };
+            defer outcome.deinit(app.alloc);
+            const removed: usize = switch (outcome) {
+                .unchanged => 0,
+                .committed => |committed| committed.permission_rules_removed,
+            };
+
+            var detailed = loadDetailedSettingsForNotice(app) catch |err| {
+                const msg = try app.alloc.print(
+                    "reset {s}: removed {d} rule{s} (scope={s}); saved but effective source unknown and runtime reload failed ({s})",
+                    .{
+                        allowlistResetScopeLabel(reset_scope),
+                        removed,
+                        if (removed == 1) "" else "s",
+                        allowlistScopeWord(permission_scope),
+                        @errorName(err),
+                    },
+                );
+                defer app.alloc.free(msg);
+                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .warning, .body = msg }, true);
+                return;
+            };
+            defer detailed.deinit(app.alloc);
+            if (postCommitResolutionError(detailed)) |err| {
+                const msg = try app.alloc.print(
+                    "reset {s}: removed {d} rule{s} (scope={s}); saved but effective source unknown and runtime reload failed ({s})",
+                    .{
+                        allowlistResetScopeLabel(reset_scope),
+                        removed,
+                        if (removed == 1) "" else "s",
+                        allowlistScopeWord(permission_scope),
+                        @errorName(err),
+                    },
+                );
+                defer app.alloc.free(msg);
+                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .warning, .body = msg }, true);
+                return;
+            }
+            replaceEffectivePermissionRules(app, &detailed);
+
+            const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
+            const msg = try app.alloc.print(
+                "reset {s}: removed {d} rule{s} (scope={s}){s}{s}",
+                .{
+                    allowlistResetScopeLabel(reset_scope),
+                    removed,
+                    if (removed == 1) "" else "s",
+                    allowlistScopeWord(permission_scope),
+                    if (shadow.len > 0) "; global rules shadowed by " else "",
+                    shadow,
+                },
+            );
+            defer app.alloc.free(msg);
+            try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
+        }
+
+        pub fn toggleFast(app: *App, agent: *AppAgent) !void {
+            try setFastMode(app, agent, !fastModeOf(app, agent));
+        }
+
+        /// `/fast` toggles; `/fast on` and `/fast off` set the mode and are
+        /// idempotent. Turning it on still checks that the model supports it.
+        pub fn handleFast(app: *App, agent: *AppAgent, rest: []const u8) !void {
+            const command = std.mem.trim(u8, rest, " \t");
+            if (command.len == 0) return toggleFast(app, agent);
+            if (std.ascii.eqlIgnoreCase(command, "on")) return setFastMode(app, agent, true);
+            if (std.ascii.eqlIgnoreCase(command, "off")) return setFastMode(app, agent, false);
+            try app.writeDomainNotice(.{
+                .topic = "",
+                .tone = .@"error",
+                .body = "usage: /fast [on|off]",
+            }, true);
+        }
+
+        pub fn handleUltrafast(app: *App, agent: *AppAgent, rest: []const u8) !void {
+            const command = std.mem.trim(u8, rest, " \t");
+            if (command.len == 0 or std.ascii.eqlIgnoreCase(command, "status")) {
+                try writeUltrafastStatus(app, agent);
+                return;
+            }
+            if (std.ascii.eqlIgnoreCase(command, "on")) return setUltrafastMode(app, agent, true);
+            if (std.ascii.eqlIgnoreCase(command, "off")) return setUltrafastMode(app, agent, false);
+            try app.writeDomainNotice(.{
+                .topic = "",
+                .tone = .@"error",
+                .body = "usage: /ultrafast [on|off|status]",
+            }, true);
+        }
+
+        const ultrafast_unavailable_notice = "This model does not come with an Ultrafast mode.";
+
+        /// What fx knows about the agent's model's Ultrafast mode, from one read of its capabilities. A command
+        /// takes this once and both decides and explains from it.
+        fn ultrafastAvailabilityOf(app: *App, agent: *AppAgent) model_capabilities.UltrafastAvailability {
+            const model = provider_runtime.modelOf(app, agent);
+            return model_capabilities.ultrafastAvailability(
+                model_capabilities.resolveForApp(App, app, model),
+                provider_runtime.providerOf(app, agent),
+                model,
+            );
+        }
+
+        /// Reports the request, except that a model fx knows has no Ultrafast says so while nothing is requested.
+        /// An active request always shows, because the footer and every prompt still use it.
+        fn writeUltrafastStatus(app: *App, agent: *AppAgent) !void {
+            if (!agent.worker.agent_turn_settings.ultrafast_mode and ultrafastAvailabilityOf(app, agent) == .missing) {
+                try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = ultrafast_unavailable_notice }, true);
+                app.shell.render_requests.request(.footer);
+                return;
+            }
+            try app.writeDomainNotice(.{
+                .topic = "ultrafast",
+                .tone = .neutral,
+                .body = if (agent.worker.agent_turn_settings.ultrafast_mode) "requested: on" else "requested: off",
+            }, true);
+        }
+
+        /// Says why `/ultrafast on` left Ultrafast off, from the availability the refusal was decided on. Only a
+        /// model fx knows has none gets the "does not come with" line; before its catalog entry loads, fx says it
+        /// cannot tell yet.
+        fn writeUltrafastOnRefused(app: *App, refused: UltrafastRefusal) !void {
+            const body = switch (refused) {
+                .missing => ultrafast_unavailable_notice,
+                .loading => "Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+                .unconfirmed => "fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off.",
+            };
+            try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = body }, true);
+        }
+
+        /// Why Ultrafast cannot turn on: the availability values that refuse it.
+        const UltrafastRefusal = enum { missing, loading, unconfirmed };
+
+        fn ultrafastRefusal(availability: model_capabilities.UltrafastAvailability) ?UltrafastRefusal {
+            return switch (availability) {
+                .available => null,
+                .missing => .missing,
+                .loading => .loading,
+                .unconfirmed => .unconfirmed,
+            };
+        }
+
+        /// Sets fast mode as `/fast` does. A change asks ConfigChange first (R2.1), and turning fast mode on needs a model
+        /// that supports it. A value that already matches applies at once, as before.
+        pub fn setFastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
+            if (enabled == fastModeOf(app, agent)) return applyFastMode(app, agent, enabled, true, true);
+            const availability = fastAvailabilityOf(app, agent);
+            if (!try fastChangeAllowed(app, availability, enabled)) return;
+            if (try app_agent_runtime.holdConfigChange(app, agent, setting_change.onOffSettingChange(.fast_mode, enabled))) return;
+            try applyFastModeFrom(app, agent, enabled, availability, true, true);
+        }
+
+        /// The fast mode apply step, once no hook holds it. `setFastMode` calls it after its check, and so does the
+        /// settings gate's finish. It reads the capabilities once, for its own check and apply.
+        pub fn applyFastChange(app: *App, agent: *AppAgent, enabled: bool) !void {
+            const availability = fastAvailabilityOf(app, agent);
+            if (!try fastChangeAllowed(app, availability, enabled)) return;
+            try applyFastModeFrom(app, agent, enabled, availability, true, true);
+        }
+
+        /// What fx knows about the agent's model's fast mode, from one read of its capabilities. A command takes this
+        /// once and both decides and applies from it.
+        fn fastAvailabilityOf(app: *App, agent: *AppAgent) model_capabilities.FastAvailability {
+            const model = provider_runtime.modelOf(app, agent);
+            return model_capabilities.fastAvailability(
+                model_capabilities.resolveForApp(App, app, model),
+                provider_runtime.providerOf(app, agent),
+            );
+        }
+
+        /// Whether fast mode can turn to `enabled` given `availability`, the one read its caller decided on. Only
+        /// turning it on needs support; any other answer gets its notice and no change.
+        fn fastChangeAllowed(app: *App, availability: model_capabilities.FastAvailability, enabled: bool) !bool {
+            if (!enabled) return true;
+            const body = switch (availability) {
+                .available => return true,
+                .missing => "This model does not come with a fast mode.",
+                .loading => "Fast mode availability for this model is still loading; try /fast again in a moment.",
+                .unconfirmed => "fx cannot confirm that this model has a fast mode, so fast mode stays off.",
+            };
+            try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = body }, true);
+            app.shell.render_requests.request(.footer);
+            return false;
+        }
+
+        /// Sets ultrafast mode as `/ultrafast on|off` does. A change asks ConfigChange first (R2.1). A model without
+        /// ultrafast mode gets the refusal notice and no check, because nothing changes. One availability read
+        /// decides both, so a catalog that lands between them cannot turn Ultrafast on unchecked.
+        pub fn setUltrafastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
+            const availability = ultrafastAvailabilityOf(app, agent);
+            const applies = !enabled or availability == .available;
+            if (enabled != agent.worker.agent_turn_settings.ultrafast_mode and applies) {
+                if (try app_agent_runtime.holdConfigChange(app, agent, setting_change.onOffSettingChange(.ultrafast_mode, enabled))) return;
+            }
+            try applyUltrafastModeFrom(app, agent, enabled, availability, true, true);
+        }
+
+        /// The ultrafast mode apply step, once no hook holds it. `setUltrafastMode` calls it after its check, and so does
+        /// the settings gate's finish.
+        pub fn applyUltrafastChange(app: *App, agent: *AppAgent, enabled: bool) !void {
+            try applyUltrafastMode(app, agent, enabled, true, true);
+        }
+
+        /// `agent`'s fast mode: the app's for the agent in context, else the
+        /// mode its slot keeps while it is hidden. The setter follows the
+        /// same split, so a subagent's change never moves the screen's mode.
+        pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {
+            if (comptime @hasDecl(App, "fastModeOf")) return app.fastModeOf(agent);
+            return app.fast_mode;
+        }
+
+        fn storeFastMode(app: *App, agent: *AppAgent, enabled: bool) void {
+            if (comptime @hasDecl(App, "setFastModeFor")) return app.setFastModeFor(agent, enabled);
+            app.fast_mode = enabled;
+        }
+
+        fn applyFastMode(app: *App, agent: *AppAgent, enabled: bool, announce: bool, persist: bool) !void {
+            try applyFastModeFrom(app, agent, enabled, fastAvailabilityOf(app, agent), announce, persist);
+        }
+
+        /// Applies fast mode from `availability`, the one read its caller decided on.
+        fn applyFastModeFrom(app: *App, agent: *AppAgent, enabled: bool, availability: model_capabilities.FastAvailability, announce: bool, persist: bool) !void {
+            const previous = fastModeOf(app, agent);
+            const previous_ultrafast = agent.worker.agent_turn_settings.ultrafast_mode;
+            storeFastMode(app, agent, enabled);
+            if (enabled) {
+                agent.worker.agent_turn_settings.ultrafast_mode = false;
+                if (comptime agents.hasAgentField(App, "session_persistence")) {
+                    agent.session_persistence.process_ultrafast_override = false;
+                }
+            }
+            agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
+            if (previous_ultrafast != agent.worker.agent_turn_settings.ultrafast_mode) {
+                agent.worker.syncQueuedPromptUltrafastMode(agent.worker.agent_turn_settings.ultrafast_mode);
+            }
+            debug_trace.logf(
+                "session",
+                "fast mode changed old={s} new={s} ultrafast_old={s} ultrafast_new={s} model={s} supports_fast={s}",
+                .{
+                    if (previous) "true" else "false",
+                    if (fastModeOf(app, agent)) "true" else "false",
+                    if (previous_ultrafast) "true" else "false",
+                    if (agent.worker.agent_turn_settings.ultrafast_mode) "true" else "false",
+                    provider_runtime.modelOf(app, agent),
+                    if (availability == .available) "true" else "false",
+                },
+            );
+
+            if (persist and savesModeChange(app, agent, "fast")) {
+                try persistPreferenceTargets(
+                    app,
+                    agent,
+                    .{
+                        .provider = provider_runtime.providerOf(app, agent),
+                        .model = provider_runtime.modelOf(app, agent),
+                        .fast_mode = fastModeOf(app, agent),
+                        .ultrafast_mode = agent.worker.agent_turn_settings.ultrafast_mode,
+                    },
+                    "fast",
+                    !announce,
+                );
+            }
+
+            if (announce) {
+                const label = if (fastModeOf(app, agent)) "on" else "off";
+                try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = label }, true);
+                const model = provider_runtime.modelOf(app, agent);
+                if (fastModeOf(app, agent) and isGatewayTokenPassModel(app, agent, model) and availability == .available) {
+                    try warnTokenPassFast(app);
+                }
+                if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
+            }
+            app.shell.render_requests.request(.footer);
+        }
+
+        fn applyUltrafastMode(app: *App, agent: *AppAgent, enabled: bool, announce: bool, persist: bool) !void {
+            try applyUltrafastModeFrom(app, agent, enabled, ultrafastAvailabilityOf(app, agent), announce, persist);
+        }
+
+        /// Applies the mode from `availability`, the one read its caller decided on.
+        fn applyUltrafastModeFrom(
+            app: *App,
+            agent: *AppAgent,
+            enabled: bool,
+            availability: model_capabilities.UltrafastAvailability,
+            announce: bool,
+            persist: bool,
+        ) !void {
+            const refused = ultrafastRefusal(availability);
+            if (enabled and refused != null) {
+                // A request that is already on stays on, so it is reported as `/ultrafast status` reports it.
+                if (announce) {
+                    if (agent.worker.agent_turn_settings.ultrafast_mode) {
+                        try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" }, true);
+                    } else {
+                        try writeUltrafastOnRefused(app, refused.?);
+                    }
+                }
+                app.shell.render_requests.request(.footer);
+                return;
+            }
+
+            const previous_ultrafast = agent.worker.agent_turn_settings.ultrafast_mode;
+            const previous_fast = fastModeOf(app, agent);
+            agent.worker.agent_turn_settings.ultrafast_mode = enabled;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                agent.session_persistence.process_ultrafast_override = enabled;
+            }
+            if (enabled) storeFastMode(app, agent, false);
+            agent.worker.syncQueuedPromptUltrafastMode(agent.worker.agent_turn_settings.ultrafast_mode);
+            if (previous_fast != fastModeOf(app, agent)) agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
+            debug_trace.logf(
+                "session",
+                "ultrafast mode changed old={s} new={s} fast_old={s} fast_new={s} model={s} availability={s}",
+                .{
+                    if (previous_ultrafast) "true" else "false",
+                    if (agent.worker.agent_turn_settings.ultrafast_mode) "true" else "false",
+                    if (previous_fast) "true" else "false",
+                    if (fastModeOf(app, agent)) "true" else "false",
+                    provider_runtime.modelOf(app, agent),
+                    @tagName(availability),
+                },
+            );
+
+            if (persist and savesModeChange(app, agent, "ultrafast")) {
+                try persistPreferenceTargets(
+                    app,
+                    agent,
+                    .{
+                        .provider = provider_runtime.providerOf(app, agent),
+                        .model = provider_runtime.modelOf(app, agent),
+                        .fast_mode = fastModeOf(app, agent),
+                        .ultrafast_mode = agent.worker.agent_turn_settings.ultrafast_mode,
+                    },
+                    "ultrafast",
+                    !announce,
+                );
+            }
+
+            if (announce) {
+                try app.writeDomainNotice(.{
+                    .topic = "ultrafast",
+                    .tone = .neutral,
+                    .body = if (agent.worker.agent_turn_settings.ultrafast_mode) "requested on" else "requested off",
+                }, true);
+                if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
+            }
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// What the transcript says about an applied effort.
+        const EffortReport = enum {
+            /// One line naming the level and the model.
+            named,
+            /// The settings line saying where the level was saved.
+            saved,
+            /// Nothing unless saving failed or left a warning: the caller
+            /// reports the change, or the status line alone names the level.
+            none,
+        };
+
+        /// Holds an effort change for its ConfigChange hooks (R2.1). True when it must not apply now: a hook refused it or
+        /// its check waits, or the check could not start. Compares labels, since a ReasoningEffort holds a name. `pick` is a
+        /// model pick whose model changes once the effort is allowed.
+        fn holdEffortChange(
+            app: *App,
+            agent: *AppAgent,
+            effort: types.ReasoningEffort,
+            feedback: setting_change.SettingFeedback,
+            pick: ?setting_change.PickedModel,
+        ) !bool {
+            if (std.mem.eql(u8, effort.label(), agent.effort.label())) return false;
+            return app_agent_runtime.holdConfigChange(app, agent, .{
+                .setting = .effort,
+                .source = settings_catalog.effort_change_source,
+                .old_value = agent.effort.label(),
+                .new_value = effort.label(),
+                .value = effort.label(),
+                .effort = effort,
+                .feedback = feedback,
+                .picked = pick,
+            });
+        }
+
+        fn applyEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, report: EffortReport, persist: bool) !void {
+            agent.effort = effort;
+            agent.worker.syncQueuedPromptEffort(agent.effort);
+
+            if (persist) {
+                try persistPreferenceTargets(
+                    app,
+                    agent,
+                    .{ .effort = agent.effort },
+                    "effort",
+                    report == .saved,
+                );
+            }
+
+            if (report == .named) try announceEffortSelection(app, agent);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Names the effort now in use, as `/model` names the model it
+        /// switched to. A running turn keeps the effort it started with.
+        fn announceEffortSelection(app: *App, agent: *AppAgent) !void {
+            const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
+            const prefix: []const u8 = if (active_response) "Next turn will use reasoning effort " else "Reasoning effort set to ";
+            const line = try app.alloc.print("{s}{s} for {s}", .{ prefix, agent.effort.displayLabel(), provider_runtime.modelOf(app, agent) });
+            defer app.alloc.free(line);
+            try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
+            if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
+        }
+
+        pub fn selectEffortFromSettings(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) !void {
+            if (try holdEffortChange(app, agent, effort, .saved, null)) return;
+            try applyEffort(app, agent, effort, .saved, true);
+        }
+
+        /// Applies `effort` to `agent`'s model, saves it, and names it.
+        pub fn selectEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) !void {
+            if (try holdEffortChange(app, agent, effort, .named, null)) return;
+            try applyEffort(app, agent, effort, .named, true);
+        }
+
+        /// The effort apply step after its hooks allowed it: applies and saves `effort` as the synchronous path does,
+        /// reported as `feedback` says.
+        pub fn applyEffortChange(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, feedback: setting_change.SettingFeedback) !void {
+            const report: EffortReport = switch (feedback) {
+                .saved => .saved,
+                .named => .named,
+                .none => .none,
+                .announce, .silent => unreachable,
+            };
+            try applyEffort(app, agent, effort, report, true);
+        }
+
+        /// Ctrl+T: moves `agent`'s model to the next effort in the cycle
+        /// `default`, then each level the model lists in its order, then
+        /// `default` again (`model_capabilities.nextReasoningEffort`). Saves
+        /// the effort as `/effort` does and, unless saving fails or leaves a
+        /// warning, writes nothing to the transcript, as Shift+Tab does for
+        /// the permission mode: the status line names the level in use. A
+        /// running turn keeps the effort it started with. A model without
+        /// levels gets a notice saying so.
+        pub fn cycleEffort(app: *App, agent: *AppAgent) !void {
+            const model = provider_runtime.modelOf(app, agent);
+            const capabilities = model_capabilities.resolveForApp(App, app, model);
+            const next = model_capabilities.nextReasoningEffort(capabilities, agent.effort) orelse {
+                try writeNoEffortLevelsNotice(app, model, "ctrl+t", capabilities.catalog_loading and !capabilities.catalog_listed);
+                return;
+            };
+            if (try holdEffortChange(app, agent, next, .none, null)) return;
+            try applyEffort(app, agent, next, .none, true);
+        }
+
+        /// Says why `model` offers no levels: it has none, or its catalog
+        /// entry has not loaded, in which case `retry` names what to try again. `loading` is the catalog state of the
+        /// capabilities the caller read, so the notice explains the same read that found no levels.
+        fn writeNoEffortLevelsNotice(app: *App, model: []const u8, retry: []const u8, loading: bool) !void {
+            const message = if (loading)
+                try app.alloc.print("levels for {s} are still loading; try {s} again in a moment", .{ model, retry })
+            else
+                try app.alloc.print("{s} has no levels to choose from", .{model});
+            defer app.alloc.free(message);
+            try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
+        }
+
+        /// What `/effort` asks of the shell once its arguments are handled.
+        pub const EffortRequest = union(enum) {
+            /// Nothing more: a level was applied, or a notice said why not.
+            done,
+            /// Open the menu of these levels for the current model.
+            open_menu: model_capabilities.Capabilities,
+        };
+
+        /// `/effort` with no arguments asks for the menu of the current
+        /// model's levels; `/effort <level>` applies that level. A model
+        /// without levels, or a level it does not offer, gets a notice.
+        pub fn handleEffort(app: *App, agent: *AppAgent, rest: []const u8) !EffortRequest {
+            const model = provider_runtime.modelOf(app, agent);
+            const capabilities = model_capabilities.resolveForApp(App, app, model);
+            if (capabilities.reasoning_efforts.len == 0) {
+                try writeNoEffortLevelsNotice(app, model, "/effort", capabilities.catalog_loading and !capabilities.catalog_listed);
+                return .done;
+            }
+            const level = std.mem.trim(u8, rest, " \t\r\n");
+            if (level.len == 0) return .{ .open_menu = capabilities };
+            const parsed = types.ReasoningEffort.parse(level);
+            if (parsed) |effort| {
+                if (model_capabilities.reasoningEffortSupported(capabilities, effort)) {
+                    try selectEffort(app, agent, effort);
+                    return .done;
+                }
+            }
+            var offered: std.ArrayList(u8) = .empty;
+            defer offered.deinit(app.alloc);
+            try offered.appendSlice(app.alloc, "default");
+            for (capabilities.reasoning_efforts.slice()) |*option| {
+                try offered.appendSlice(app.alloc, ", ");
+                try offered.appendSlice(app.alloc, option.displayLabel());
+            }
+            // Only a well-formed level name is repeated back.
+            const message = if (parsed) |effort|
+                try app.alloc.print("{s} is not available for {s}; levels: {s}", .{ effort.label(), model, offered.items })
+            else
+                try app.alloc.print("levels for {s}: {s}", .{ model, offered.items });
+            defer app.alloc.free(message);
+            try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
+            return .done;
+        }
+
+        pub fn selectModelFromPicker(
+            app: *App,
+            agent: *AppAgent,
+            model: []const u8,
+            effort: types.ReasoningEffort,
+            fast_mode: bool,
+            ultrafast_mode: bool,
+        ) !void {
+            // The picker's choice belongs to the agent it was opened for: a
+            // view changes a subagent's model without touching the screen's.
+            const target = modelChoiceTarget(app) orelse agent;
+            // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
+            // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
+            const picked = model_capabilities.resolveForApp(App, app, model);
+            const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
+            if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
+            try continuePickedModel(app, target, pick, effort, picked);
+        }
+
+        /// The speed a picker pick sets, as `finishPickerChoice` applies it: ultrafast wins over fast, and only a model that
+        /// offers a speed gets it.
+        /// `capabilities` is `model`'s, read once by the caller.
+        fn pickedSpeed(app: *App, agent: *AppAgent, model: []const u8, capabilities: model_capabilities.Capabilities, fast_mode: bool, ultrafast_mode: bool) struct { fast: bool, ultrafast: bool } {
+            const ultrafast = ultrafast_mode and model_capabilities.ultrafastSupported(capabilities, provider_runtime.providerOf(app, agent), model);
+            return .{ .fast = capabilities.supports_fast_mode and fast_mode and !ultrafast, .ultrafast = ultrafast };
+        }
+
+        /// The speed a pick changes, for its ConfigChange check, or null when the pick keeps both speeds. A change that
+        /// turns a speed on is named first, so a pick is checked as the speed it chooses.
+        const PickedSpeedChange = struct { setting: settings_catalog.SettingId, enabled: bool };
+
+        fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, capabilities: model_capabilities.Capabilities) ?PickedSpeedChange {
+            const speed = pickedSpeed(app, agent, pick.model, capabilities, pick.fast_mode, pick.ultrafast_mode);
+            const ultrafast_now = agent.worker.agent_turn_settings.ultrafast_mode;
+            const fast_now = fastModeOf(app, agent);
+            if (speed.ultrafast and !ultrafast_now) return .{ .setting = .ultrafast_mode, .enabled = true };
+            if (speed.fast and !fast_now) return .{ .setting = .fast_mode, .enabled = true };
+            if (ultrafast_now and !speed.ultrafast) return .{ .setting = .ultrafast_mode, .enabled = false };
+            if (fast_now and !speed.fast) return .{ .setting = .fast_mode, .enabled = false };
+            return null;
+        }
+
+        /// Holds a picker pick's speed change for its ConfigChange check (R2.1). True when the pick must wait.
+        /// `picked` is the picked model's capabilities when the caller read them for this pick. Null reads them here, as a
+        /// held change does when it finishes later.
+        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !bool {
+            const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
+            const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
+            var setting = setting_change.onOffSettingChange(change.setting, change.enabled);
+            setting.effort = effort;
+            setting.picked = pick;
+            return app_agent_runtime.holdConfigChange(app, agent, setting);
+        }
+
+        /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
+        /// then the model (R2.1). A half-applied pick never shows: the speed and the effort apply with the model.
+        pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
+            if (try holdPickedSpeed(app, agent, pick, effort, picked)) return;
+            try startPickedModel(app, agent, pick, effort, picked);
+        }
+
+        /// Changes the model to a picker pick's model, with the pick's effort and speed. Runs once every check that asks
+        /// has allowed the pick.
+        pub fn startPickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
+            try startModelChange(app, agent, .{
+                .from = provider_runtime.modelOf(app, agent),
+                .to = pick.model,
+                .announce = false,
+                .picker = .{ .effort = effort, .fast_mode = pick.fast_mode, .ultrafast_mode = pick.ultrafast_mode },
+            }, picked);
+        }
+
+        /// Gives back the draft a card's "Change model" set aside when it
+        /// opened the picker for a subagent (`openModelPickerForAgent`).
+        fn restoreCardModelPickerDraft(app: *App) void {
+            if (comptime !@hasField(App, "input_runtime")) return;
+            _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+        }
+
+        /// The agent the picker changes: the one a view opened it for, while
+        /// that picker is open.
+        pub fn modelChoiceTarget(app: *App) ?*AppAgent {
+            if (comptime !@hasField(App, "model_choice_target")) return null;
+            return app.model_choice_target;
+        }
+
+        /// The choice is applied, so the next picker starts from the agent on
+        /// screen again.
+        fn clearModelChoiceTarget(app: *App) void {
+            if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
+        }
+
+        /// Cleans up card model picker state when a gated picker choice is refused or cancelled.
+        pub fn finishAbortedModelPick(app: *App) void {
+            clearModelChoiceTarget(app);
+            restoreCardModelPickerDraft(app);
+        }
+
+        fn permissionWorkspaceRoot(
+            app: *App,
+            permission_scope: config_runtime.PermissionScope,
+        ) ?[]const u8 {
+            return switch (permission_scope) {
+                .user => null,
+                .local => app.workspace_root,
+            };
+        }
+
+        fn replaceEffectivePermissionRules(
+            app: *App,
+            detailed: *config_runtime.DetailedSettings,
+        ) void {
+            app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+            defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            if (detailed.settings.has_permission_rules) {
+                app.permission_engine.replaceRules(app.alloc, detailed.settings.permission_rules);
+                detailed.settings.permission_rules = .{};
+                detailed.settings.has_permission_rules = false;
+            } else {
+                app.permission_engine.rules.deinit(app.alloc);
+                app.permission_engine.rules = .{};
+            }
+        }
+
+        fn finishAllowlistMutation(
+            app: *App,
+            permission_scope: config_runtime.PermissionScope,
+            verb: []const u8,
+            target: AllowlistTarget,
+        ) !void {
+            var detailed = loadDetailedSettingsForNotice(app) catch |err| {
+                const detail = try app.alloc.print(
+                    "saved but effective source unknown and runtime reload failed ({s})",
+                    .{@errorName(err)},
+                );
+                defer app.alloc.free(detail);
+                const msg = try formatAllowlistChange(app.alloc, verb, target, permission_scope, detail);
+                defer app.alloc.free(msg);
+                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .warning, .body = msg }, true);
+                return;
+            };
+            defer detailed.deinit(app.alloc);
+            if (postCommitResolutionError(detailed)) |err| {
+                const detail = try app.alloc.print(
+                    "saved but effective source unknown and runtime reload failed ({s})",
+                    .{@errorName(err)},
+                );
+                defer app.alloc.free(detail);
+                const msg = try formatAllowlistChange(app.alloc, verb, target, permission_scope, detail);
+                defer app.alloc.free(msg);
+                try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .warning, .body = msg }, true);
+                return;
+            }
+            replaceEffectivePermissionRules(app, &detailed);
+
+            const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
+            const detail = if (shadow.len > 0)
+                try app.alloc.print("global rules shadowed by {s}", .{shadow})
+            else
+                try app.alloc.dupe(u8, "");
+            defer app.alloc.free(detail);
+            const msg = try formatAllowlistChange(app.alloc, verb, target, permission_scope, detail);
+            defer app.alloc.free(msg);
+            try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
+        }
+
+        fn writeAllowlistStatus(app: *App, view: AllowlistView) !void {
+            var detailed = loadDetailedSettingsForNotice(app) catch |err| {
+                try writeSettingsLoadError(app, err);
+                return;
+            };
+            defer detailed.deinit(app.alloc);
+            for (detailed.diagnostics) |diagnostic| {
+                switch (diagnostic.cause) {
+                    .durable_path_unsafe => {
+                        try writeSettingsLoadError(app, error.DurablePathUnsafe);
+                        return;
+                    },
+                    .private_state_permissions_unsupported => {
+                        try writeSettingsLoadError(app, error.PrivateStatePermissionsUnsupported);
+                        return;
+                    },
+                    else => {},
+                }
+            }
+            replaceEffectivePermissionRules(app, &detailed);
+
+            const rules = switch (view) {
+                .effective => app.permission_engine.rules.rules,
+                .local => detailed.permission_sources.local.rules,
+                .user => detailed.permission_sources.user.rules,
+            };
+
+            var out: std.Io.Writer.Allocating = .init(app.alloc);
+            defer out.deinit();
+
+            if (hasAllowlistRules(rules)) {
+                try out.writer.print("{s} persistent allow rules:\n", .{allowlistViewWord(view)});
+                try writeAllowlistRuleGroups(&out.writer, rules);
+            } else {
+                try out.writer.print("{s} persistent allow rules: (none)\n", .{allowlistViewWord(view)});
+            }
+            const shadow = permissionShadowLabel(detailed.permission_sources, .user);
+            if ((view == .effective or view == .user) and
+                detailed.permission_sources.user.rules.len > 0 and
+                shadow.len > 0)
+            {
+                try out.writer.print("global rules are shadowed by {s}\n", .{shadow});
+            }
+            const web_fetch_warning_count = permissions.webFetchRuleWarningCount(rules);
+            if (web_fetch_warning_count > 0) {
+                try out.writer.print("ignored {d} malformed web_fetch rule{s}; expected domain:<canonical-hostname>\n", .{
+                    web_fetch_warning_count,
+                    if (web_fetch_warning_count == 1) "" else "s",
+                });
+            }
+
+            const text = try out.toOwnedSlice();
+            defer app.alloc.free(text);
+            try app.writeDomainNotice(.{
+                .topic = "allowlist",
+                .tone = if (web_fetch_warning_count == 0) .neutral else .warning,
+                .body = std.mem.trimEnd(u8, text, "\n"),
+            }, true);
+        }
+
+        fn writeSettingsStatus(app: *App) !void {
+            var detailed = config_runtime.loadMergedSettingsDetailed(app.alloc, app.workspace_root) catch |err| {
+                try writeSettingsLoadError(app, err);
+                return;
+            };
+            defer detailed.deinit(app.alloc);
+            const msg = try app.alloc.print("model: {s}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {s}\nstep_limit: {d}", .{
+                provider_runtime.model(app),
+                @tagName(detailed.sources.models.get(model_provider.NameKey.fromProvider(.gateway))),
+                permissions.permissionModeDisplayLabel(app_permission_runtime.Runtime(App).viewOf(app, agents.screenAgentOf(app)).mode),
+                app.workspace_root,
+                app.agent_step_limit,
+            });
+            defer app.alloc.free(msg);
+            try app.writeDomainNotice(.{ .topic = "settings", .tone = .neutral, .body = msg }, true);
+        }
+
+        fn writeSettingsUsage(app: *App) !void {
+            try app.writeDomainNotice(.{
+                .topic = "",
+                .tone = .@"error",
+                .body = "usage: /settings",
+            }, true);
+        }
+
+        fn writeSettingsLoadError(app: *App, err: anyerror) !void {
+            const msg = try app.alloc.print("Failed to load settings: {s}", .{@errorName(err)});
+            defer app.alloc.free(msg);
+            try app.writeDomainNotice(.{ .topic = "settings", .tone = .@"error", .body = msg }, true);
+        }
+
+        fn fetchModelIds(app: *App) !std.ArrayList([]u8) {
+            return app.fetchModelIds();
+        }
+
+        fn resolveModelQuery(app: *App, query: []const u8) ![]u8 {
+            if (try app.snapshotCachedModelIds(app.alloc)) |snapshot| {
+                var ids = snapshot;
+                defer freeStringList(app.alloc, &ids);
+                if (try resolveModelQueryFromIds(app.alloc, ids.items, query)) |resolved| {
+                    return resolved;
+                }
+            }
+
+            var ids = fetchModelIds(app) catch {
+                return app.alloc.dupe(u8, query);
+            };
+            defer freeStringList(app.alloc, &ids);
+
+            if (try resolveModelQueryFromIds(app.alloc, ids.items, query)) |resolved| {
+                return resolved;
+            }
+
+            return app.alloc.dupe(u8, query);
+        }
+
+        fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool) !void {
+            try startModelChange(app, agent, .{
+                .from = provider_runtime.modelOf(app, agent),
+                .to = resolved,
+                .announce = announce,
+                .picker = null,
+            }, null);
+        }
+
+        /// Whether a `/fast` or `/ultrafast` change is saved. Each saves the
+        /// model it is bound to, so while `agent` runs the model a run flag
+        /// chose, the change lasts for this run only.
+        fn savesModeChange(app: *App, agent: *AppAgent, label: []const u8) bool {
+            if (!provider_runtime.runsProcessModel(app, agent)) return true;
+            debug_trace.logf(
+                "session",
+                "{s} mode not saved: model={s} is this run's --model, --provider, or FX_MODEL choice",
+                .{ label, provider_runtime.modelOf(app, agent) },
+            );
+            return false;
+        }
+
+        fn persistPreferenceTargets(
+            app: *App,
+            agent: *AppAgent,
+            patch: app_session_runtime.SessionPreferencePatch,
+            label: []const u8,
+            // False when the caller announces state; failures still report.
+            announce_commit: bool,
+        ) !void {
+            var result = if (comptime @hasDecl(App, "persistRuntimePreferences")) blk: {
+                break :blk app.persistRuntimePreferences(agent, patch);
+            } else blk: {
+                var committed = app_session_runtime.PreferenceCommitResult{};
+                const attempt = config_runtime.attemptUserPreferences(
+                    app.alloc,
+                    patch.userSettingsPatch(),
+                );
+                switch (attempt) {
+                    .outcome => |outcome| committed.settings_outcome = outcome,
+                    .failure => |failure| {
+                        committed.settings_error = failure.err;
+                        committed.settings_failure_cleanup = failure.cleanup;
+                    },
+                }
+                break :blk committed;
+            };
+            defer result.deinit(app.alloc);
+
+            if (result.settings_error) |err| {
+                debug_trace.logf(
+                    "session",
+                    "{s} settings persistence failed err={s}",
+                    .{ label, @errorName(err) },
+                );
+                try reportUserSettingsFailure(
+                    app,
+                    label,
+                    err,
+                    result.settings_failure_cleanup,
+                    true,
+                );
+            } else if (result.settings_outcome) |outcome| {
+                _ = try reportUserSettingsCommit(
+                    app,
+                    label,
+                    patch.userSettingsPatch(),
+                    outcome,
+                    result.session_error,
+                    announce_commit,
+                );
+            }
+            if (result.session_error) |err| {
+                debug_trace.logf(
+                    "session",
+                    "{s} session persistence failed err={s}",
+                    .{ label, @errorName(err) },
+                );
+                if (result.settings_outcome == null) {
+                    try app.writeDomainNotice(.{
+                        .topic = label,
+                        .tone = .@"error",
+                        .body = "failed to persist current session",
+                    }, true);
+                }
+            }
+        }
+
+        /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
+        /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
+        /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
+        /// now; a change that a hook holds reads them again when it finishes.
+        fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
+            if (comptime !@hasField(App, "hook_gate")) return applyModelChange(app, agent, change, picked);
+            if (std.mem.eql(u8, change.from, change.to)) return applyModelChange(app, agent, change, picked);
+            const lifecycle = app_agent_runtime.Runtime(App).lifecycleContext(app, agent);
+            const session_id = app_session_runtime.Runtime(App).activeSessionId(agent);
+            const started = app.hook_gate.begin(lifecycle, .{ .model = change }, @intFromPtr(agent), session_id) catch |err| {
+                switch (err) {
+                    error.HookGateBusy => app_permission_runtime.Runtime(App).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
+                    else => {
+                        debug_trace.logf("hooks", "refused the model change: its hook check could not start: {s}", .{@errorName(err)});
+                        app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was refused: its hook check could not start.");
+                    },
+                }
+                return;
+            };
+            if (!started) try applyModelChange(app, agent, change, picked);
+        }
+
+        /// The model change itself and what follows it, once no hook refuses it: replaces the model, starts the
+        /// PostModelSwitch check, then finishes what the change asked for. A picker change sets its effort and speed; a
+        /// typed change prints its announcement. Both save the choice. Runs on the UI thread.
+        fn applyModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
+            var arena_state = std.heap.ArenaAllocator.init(app.alloc);
+            defer arena_state.deinit();
+            // Copied before the change: replacing the model frees the text it was holding.
+            const previous = try arena_state.allocator().dupe(u8, change.from);
+            const model_changed = !std.mem.eql(u8, provider_runtime.modelOf(app, agent), change.to);
+            try applyResolvedModel(app, agent, change.to);
+            if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
+            settleStartModel(app);
+            if (change.picker) |choice| return finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
+            if (model_changed and fastModeOf(app, agent)) {
+                try applyFastMode(app, agent, false, false, false);
+            }
+            if (model_changed and agent.worker.agent_turn_settings.ultrafast_mode) {
+                try applyUltrafastMode(app, agent, false, false, false);
+            }
+            if (change.announce) try announceModelSelection(app, agent);
+            try persistPreferenceTargets(
+                app,
+                agent,
+                .{
+                    .provider = provider_runtime.providerOf(app, agent),
+                    .model = change.to,
+                    .fast_mode = fastModeOf(app, agent),
+                    .ultrafast_mode = agent.worker.agent_turn_settings.ultrafast_mode,
+                },
+                "model",
+                !change.announce,
+            );
+        }
+
+        /// The model picker's steps once its model applies, reading `model`'s capabilities once for them.
+        fn finishPickerChoice(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice) !void {
+            return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model));
+        }
+
+        /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved
+        /// choice. `capabilities` is `model`'s, read once by the caller and decides all three.
+        fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities) !void {
+            var patch = app_session_runtime.SessionPreferencePatch{
+                .provider = provider_runtime.providerOf(app, agent),
+                .model = model,
+            };
+            const provider = provider_runtime.providerOf(app, agent);
+            if (capabilities.reasoning_efforts.len > 0) {
+                try applyEffort(app, agent, choice.effort, .none, false);
+                patch.effort = choice.effort;
+            }
+            const speed = pickedSpeed(app, agent, model, capabilities, choice.fast_mode, choice.ultrafast_mode);
+            if (speed.fast != fastModeOf(app, agent)) {
+                try applyFastModeFrom(app, agent, speed.fast, model_capabilities.fastAvailability(capabilities, provider), false, false);
+            }
+            if (speed.ultrafast != agent.worker.agent_turn_settings.ultrafast_mode) {
+                try applyUltrafastModeFrom(app, agent, speed.ultrafast, model_capabilities.ultrafastAvailability(capabilities, provider, model), false, false);
+            }
+            patch.fast_mode = fastModeOf(app, agent);
+            patch.ultrafast_mode = agent.worker.agent_turn_settings.ultrafast_mode;
+            try announceModelSelectionFrom(app, agent, model, capabilities);
+            try persistPreferenceTargets(app, agent, patch, "model picker", false);
+            // A view that changed a waiting subagent's model continues that
+            // subagent's request with it, as its picker would on its own
+            // screen (`tests/tla/subagent/ViewWaits.tla` ActionReachesOwner).
+            // The file's own way of probing a worker member a test fake may
+            // lack (`:402` does it for the session): the real worker has it.
+            if (comptime @hasDecl(@TypeOf(agent.worker), "setContinueSelection")) {
+                // The person chose this subagent's model: its waiting request
+                // reads the copy from its own worker, under that worker's lock
+                // (`tests/tla/subagent/ViewWaits.tla` ModelChosen).
+                const waits_for_user = if (comptime @hasDecl(App, "requestWaitsForUser")) app.requestWaitsForUser(agent) else false;
+                if (waits_for_user) {
+                    agent.worker.setContinueSelection(provider_runtime.providerOf(app, agent), model);
+                    if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) agent.worker.requestRecoveryContinue();
+                }
+            }
+            clearModelChoiceTarget(app);
+            // The pick is done: the draft the picker borrowed the composer for
+            // comes back exactly as the person left it.
+            restoreCardModelPickerDraft(app);
+        }
+
+        /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the screen and its session
+        /// are the ones it was made for, and no hook refused it.
+        pub fn finishGatedModelChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
+            if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
+                debug_trace.logf("hooks", "dropped the model change: the screen or the session changed while its hook check ran", .{});
+                app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was dropped: the session changed while its hooks ran.");
+                if (taken.change == .model and taken.change.model.picker != null) finishAbortedModelPick(app);
+                return;
+            }
+            switch (taken.result.outcome) {
+                .allowed => {},
+                .refused => app_permission_runtime.Runtime(App).writeChangeNotice(app, taken.result.refusal orelse "A hook refused the model change."),
+                .cancelled => app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was cancelled. Its hooks were stopped."),
+            }
+            app_agent_runtime.showHookNotices(app, taken.result.notices, "PreModelSwitch");
+            if (taken.result.outcome != .allowed) {
+                if (taken.change == .model and taken.change.model.picker != null) finishAbortedModelPick(app);
+                return;
+            }
+            switch (taken.change) {
+                .model => |change| {
+                    const target = if (change.picker != null) modelChoiceTarget(app) orelse agents.screenAgentOf(app) else agents.screenAgentOf(app);
+                    try applyModelChange(app, target, change, null);
+                },
+                .permission_mode, .setting, .model_switched => unreachable,
+            }
+        }
+
+        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the session's next turn. A
+        /// changed screen or session drops it, with a trace. A cancelled check keeps no context.
+        pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
+            if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
+                debug_trace.logf("hooks", "dropped the PostModelSwitch result: the screen or the session changed while its hooks ran", .{});
+                return;
+            }
+            if (taken.result.outcome == .cancelled) {
+                app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model switch hooks were stopped.");
+                return;
+            }
+            app_agent_runtime.showHookNotices(app, taken.result.notices, "PostModelSwitch");
+            const framed = taken.result.context orelse return;
+            const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, agents.screenAgentOf(app)).user_hooks orelse return;
+            runtime_user_hooks.queueObservedContext(hooks_runtime, taken.session_id, framed);
+        }
+
+        /// The model change itself, with no hook asked or announced: replaces the model, syncs the
+        /// queued prompt, saves the choice, and retitles the terminal.
+        fn applyResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8) !void {
+            if (!std.mem.eql(u8, provider_runtime.modelOf(app, agent), resolved)) {
+                try provider_runtime.replaceModelFor(app, agent, resolved);
+            }
+            const selected = provider_runtime.modelOf(app, agent);
+            try agent.worker.syncQueuedPromptModel(std.heap.c_allocator, selected);
+            if (comptime @hasDecl(App, "persistAcceptedModel")) try app.persistAcceptedModel(selected);
+            app_session_runtime.Runtime(App).syncTerminalTitle(app, agent);
+        }
+
+        /// A model the user chose keeps its place: the Token Pass check no
+        /// longer picks the start model (`src/core/gateway/token_pass_check.zig`).
+        fn settleStartModel(app: *App) void {
+            if (comptime @hasField(App, "token_pass_check")) app.token_pass_check.settle("model_choice");
+        }
+
+        /// Puts `agent` on `model` at `fast_mode` for this run, without a
+        /// notice and without saving either: the model a new session starts
+        /// on for its team (`src/core/app/token_pass_runtime.zig`).
+        pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool) !void {
+            // Not asked of the hooks or announced: the token-pass start model is picked for the person.
+            try applyResolvedModel(app, agent, model);
+            if (fastModeOf(app, agent) != fast_mode) try applyFastMode(app, agent, fast_mode, false, false);
+        }
+
+        /// The line a model change writes: the view's own for the agent on
+        /// screen, and the subagent's name for a change a view made for a
+        /// subagent, since that choice never reaches the agent on screen.
+        /// Caller owns the returned text.
+        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) ![]u8 {
+            const speed: []const u8 = if (agent.worker.agent_turn_settings.ultrafast_mode)
+                "ultrafast"
+            else if (fastModeOf(app, agent) or capabilities.intrinsic_fast)
+                "fast"
+            else
+                "normal";
+            if (agent != agents.screenAgentOf(app)) {
+                return app.alloc.print("{s} continues with {s} (effort: {s}, speed: {s})", .{
+                    subagentNameOf(app, agent),
+                    selected,
+                    agent.effort.displayLabel(),
+                    speed,
+                });
+            }
+            const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
+            const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
+            return app.alloc.print("{s}{s} (effort: {s}, speed: {s})", .{ prefix, selected, agent.effort.displayLabel(), speed });
+        }
+
+        /// The view's name for `agent`, when the app names its subagents.
+        fn subagentNameOf(app: *App, agent: *AppAgent) []const u8 {
+            if (comptime @hasDecl(App, "agentNameOf")) return app.agentNameOf(agent);
+            return "";
+        }
+
+        fn announceModelSelection(app: *App, agent: *AppAgent) !void {
+            const selected = provider_runtime.modelOf(app, agent);
+            try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected));
+        }
+
+        /// The announcement of `selected`, from `capabilities`, the one read its caller made of `selected`.
+        fn announceModelSelectionFrom(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) !void {
+            const line = try modelChangeLine(app, agent, selected, capabilities);
+            defer app.alloc.free(line);
+            try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
+            try announceTokenPass(app, agent, selected, capabilities);
+            if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
+        }
+
+        /// After a switch to a Token Pass model of a team with Token Pass: a
+        /// warning when Fast mode would bill AI Gateway credits instead.
+        fn announceTokenPass(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) !void {
+            if (!isGatewayTokenPassModel(app, agent, selected)) return;
+            if (tokenPassModelRunsFast(app, agent, capabilities)) try warnTokenPassFast(app);
+        }
+
+        /// Whether Token Pass credit can pay for `model` on the agent's
+        /// provider: only AI Gateway serves Token Pass, and only for a model
+        /// the team's catalog marks.
+        fn isGatewayTokenPassModel(app: *App, agent: *AppAgent, model: []const u8) bool {
+            if (comptime !provider_runtime.supported(App)) return false;
+            if (provider_runtime.providerOf(app, agent) != .gateway) return false;
+            return token_pass_team.paysFor(model);
+        }
+
+        /// Whether the agent's speed setting sends a model with `capabilities` at a speed Token
+        /// Pass credit does not pay for.
+        fn tokenPassModelRunsFast(app: *App, agent: *AppAgent, capabilities: model_capabilities.Capabilities) bool {
+            return agent.worker.agent_turn_settings.ultrafast_mode or
+                (fastModeOf(app, agent) and capabilities.supports_fast_mode);
+        }
+
+        fn warnTokenPassFast(app: *App) !void {
+            try app.writeDomainNotice(.{
+                .topic = "",
+                .tone = .warning,
+                .body = "Fast mode bills AI Gateway credits, not Token Pass. Run /fast off to use Token Pass credit.",
+            }, true);
+        }
+
+        /// The model `/model <query>` switches to: the one the Models menu
+        /// and the inline suggestions list first for the same query.
+        fn resolveModelQueryFromIds(alloc: std.mem.Allocator, ids: []const []u8, query: []const u8) !?[]u8 {
+            if (std.mem.trim(u8, query, " \t\r\n").len == 0) return null;
+            const ranking: fuzzy_match.Ranking(ModelIdMatches) = .{
+                .context = .{ .ids = ids, .query = query },
+                .len = ids.len,
+            };
+            const position = ranking.at(0) orelse return null;
+            return try alloc.dupe(u8, ids[position]);
+        }
+    };
+}
+
+/// Model ids in catalog order, matched as the Models menu matches them.
+const ModelIdMatches = struct {
+    ids: []const []u8,
+    query: []const u8,
+
+    pub fn matchAt(self: ModelIdMatches, position: usize) ?fuzzy_match.Match {
+        return model_cache_runtime.modelIdMatch(self.query, self.ids[position]);
+    }
+};
+
+fn startsWithWord(text: []const u8, word: []const u8) bool {
+    if (!std.ascii.startsWithIgnoreCase(text, word)) return false;
+    if (text.len == word.len) return true;
+    return text[word.len] == ' ' or text[word.len] == '\t';
+}
+
+const AllowlistKind = enum {
+    command,
+    tool,
+    url,
+    web_fetch_domain,
+};
+
+const AllowlistTarget = struct {
+    kind: AllowlistKind,
+    category: []const u8,
+    pattern: []const u8,
+    pattern_owned: bool = false,
+
+    fn deinit(self: AllowlistTarget, alloc: std.mem.Allocator) void {
+        if (self.pattern_owned) alloc.free(self.pattern);
+    }
+};
+
+fn parseAllowlistTargetAlloc(
+    alloc: std.mem.Allocator,
+    tool_registry: tool_dispatch.Registry,
+    raw: []const u8,
+) !?AllowlistTarget {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    const kind_split = splitFirstWord(trimmed) orelse return null;
+    const pattern = parseQuotedOrRest(kind_split.rest);
+    if (pattern.len == 0) return null;
+
+    if (std.ascii.eqlIgnoreCase(kind_split.word, "web-fetch-domain")) {
+        const canonical = permissions.canonicalWebFetchDomainPattern(alloc, pattern) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        return .{
+            .kind = .web_fetch_domain,
+            .category = permissions.web_fetch_permission,
+            .pattern = canonical,
+            .pattern_owned = true,
+        };
+    }
+
+    return parseAllowlistTarget(tool_registry, raw);
+}
+
+fn parseAllowlistTarget(tool_registry: tool_dispatch.Registry, raw: []const u8) ?AllowlistTarget {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    const kind_split = splitFirstWord(trimmed) orelse return null;
+    const pattern = parseQuotedOrRest(kind_split.rest);
+    if (pattern.len == 0) return null;
+
+    if (std.ascii.eqlIgnoreCase(kind_split.word, "command")) {
+        return .{ .kind = .command, .category = "bash", .pattern = pattern };
+    }
+    if (std.ascii.eqlIgnoreCase(kind_split.word, "url")) {
+        return .{ .kind = .url, .category = "url", .pattern = pattern };
+    }
+    if (std.ascii.eqlIgnoreCase(kind_split.word, "tool")) {
+        if (std.mem.eql(u8, pattern, permissions.web_fetch_permission)) return null;
+        if (!isKnownAllowlistTool(tool_registry, pattern)) return null;
+        return .{ .kind = .tool, .category = permissions.permissionNameForTool(pattern), .pattern = "*" };
+    }
+
+    return null;
+}
+
+fn isKnownAllowlistTool(tool_registry: tool_dispatch.Registry, name: []const u8) bool {
+    if (tool_registry.lookup(name) != null) return true;
+
+    const categories = [_][]const u8{
+        "edit",
+        "read",
+        "glob",
+        "grep",
+        "skill",
+        permissions.web_search_permission,
+    };
+    for (categories) |category| {
+        if (std.mem.eql(u8, name, category)) return true;
+    }
+    return false;
+}
+
+const WordSplit = struct {
+    word: []const u8,
+    rest: []const u8,
+};
+
+fn splitFirstWord(text: []const u8) ?WordSplit {
+    const trimmed = std.mem.trim(u8, text, " \t");
+    if (trimmed.len == 0) return null;
+    for (trimmed, 0..) |c, idx| {
+        if (c == ' ' or c == '\t') {
+            return .{
+                .word = trimmed[0..idx],
+                .rest = std.mem.trimStart(u8, trimmed[idx + 1 ..], " \t"),
+            };
+        }
+    }
+    return .{ .word = trimmed, .rest = "" };
+}
+
+fn parseQuotedOrRest(raw: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len > 0 and trimmed[0] == '"') {
+        if (std.mem.findScalarPos(u8, trimmed, 1, '"')) |close| {
+            return trimmed[1..close];
+        }
+        return trimmed[1..];
+    }
+    return trimmed;
+}
+
+fn parseAllowlistResetScope(raw: []const u8) ?config_runtime.AllowlistResetScope {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (std.ascii.eqlIgnoreCase(trimmed, "all")) return .all;
+    if (std.ascii.eqlIgnoreCase(trimmed, "command") or std.ascii.eqlIgnoreCase(trimmed, "commands")) return .commands;
+    if (std.ascii.eqlIgnoreCase(trimmed, "tool") or std.ascii.eqlIgnoreCase(trimmed, "tools")) return .tools;
+    if (std.ascii.eqlIgnoreCase(trimmed, "url") or std.ascii.eqlIgnoreCase(trimmed, "urls")) return .urls;
+    if (std.ascii.eqlIgnoreCase(trimmed, "web-fetch-domain") or std.ascii.eqlIgnoreCase(trimmed, "web-fetch-domains")) return .web_fetch_domains;
+    return null;
+}
+
+const AllowlistView = enum {
+    effective,
+    local,
+    user,
+};
+
+fn parseAllowlistView(raw: []const u8) ?AllowlistView {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "effective")) return .effective;
+    const scope = allowlistScope(trimmed) orelse return null;
+    return switch (scope) {
+        .local => .local,
+        .user => .user,
+    };
+}
+
+/// The scope words `/allowlist` shows: `global` for the profile's
+/// top level, `workspace` for this folder's entry in the profile.
+fn allowlistScopeWord(scope: config_runtime.PermissionScope) []const u8 {
+    return switch (scope) {
+        .user => "global",
+        .local => "workspace",
+    };
+}
+
+/// The scope words `/allowlist` takes: `global` and `workspace`.
+fn allowlistScope(word: []const u8) ?config_runtime.PermissionScope {
+    if (std.ascii.eqlIgnoreCase(word, "global")) return .user;
+    if (std.ascii.eqlIgnoreCase(word, "workspace")) return .local;
+    return null;
+}
+
+fn allowlistViewWord(view: AllowlistView) []const u8 {
+    return switch (view) {
+        .effective => "effective",
+        .local => "workspace",
+        .user => "global",
+    };
+}
+
+fn permissionShadowLabel(
+    views: config_runtime.PermissionSourceViews,
+    permission_scope: config_runtime.PermissionScope,
+) []const u8 {
+    if (permission_scope != .user or views.user.rules.len == 0) return "";
+    if (views.user_shadowed_by_local) return "workspace settings";
+    return "";
+}
+
+fn allowlistResetScopeLabel(scope: config_runtime.AllowlistResetScope) []const u8 {
+    return switch (scope) {
+        .all => "all",
+        .commands => "commands",
+        .tools => "tools",
+        .urls => "urls",
+        .web_fetch_domains => "web-fetch-domains",
+    };
+}
+
+const AllowlistDisplayKind = enum {
+    tool,
+    command,
+    url,
+    web_fetch_domain,
+};
+
+const AllowlistRuleGroup = struct {
+    kind: AllowlistDisplayKind,
+    name: []const u8,
+};
+
+fn hasAllowlistRules(rules: []const types.PermissionRule) bool {
+    for (rules) |rule| {
+        if (allowlistRuleDisplayable(rule)) return true;
+    }
+    return false;
+}
+
+fn writeAllowlistRuleGroups(writer: *std.Io.Writer, rules: []const types.PermissionRule) !void {
+    try writeAllowlistSection(writer, rules, .tool);
+    try writeAllowlistSection(writer, rules, .command);
+    try writeAllowlistSection(writer, rules, .url);
+    try writeAllowlistSection(writer, rules, .web_fetch_domain);
+}
+
+fn writeAllowlistSection(writer: *std.Io.Writer, rules: []const types.PermissionRule, kind: AllowlistDisplayKind) !void {
+    if (!hasAllowlistKind(rules, kind)) return;
+
+    switch (kind) {
+        .tool => try writer.writeAll("  tools:\n"),
+        .command => try writer.writeAll("  commands:\n"),
+        .url => try writer.writeAll("  urls:\n"),
+        .web_fetch_domain => try writer.writeAll("  web-fetch domains:\n"),
+    }
+
+    for (rules, 0..) |rule, idx| {
+        if (!allowlistRuleDisplayable(rule)) continue;
+        const group = allowlistRuleGroup(rule);
+        if (group.kind != kind) continue;
+        if (allowlistGroupSeen(rules[0..idx], group)) continue;
+        try writeAllowlistGroupLine(writer, rules, group);
+    }
+}
+
+fn hasAllowlistKind(rules: []const types.PermissionRule, kind: AllowlistDisplayKind) bool {
+    for (rules) |rule| {
+        if (!allowlistRuleDisplayable(rule)) continue;
+        if (allowlistRuleGroup(rule).kind == kind) return true;
+    }
+    return false;
+}
+
+fn writeAllowlistGroupLine(writer: *std.Io.Writer, rules: []const types.PermissionRule, group: AllowlistRuleGroup) !void {
+    switch (group.kind) {
+        .tool => try writer.print("    {s}: ", .{group.name}),
+        .command, .url, .web_fetch_domain => try writer.writeAll("    "),
+    }
+
+    var first = true;
+    for (rules) |rule| {
+        if (!allowlistRuleDisplayable(rule)) continue;
+        if (!sameAllowlistGroup(allowlistRuleGroup(rule), group)) continue;
+        if (!first) try writer.writeAll(", ");
+        first = false;
+        try writeAllowlistPattern(writer, group, rule.pattern);
+    }
+    try writer.writeByte('\n');
+}
+
+fn writeAllowlistPattern(writer: *std.Io.Writer, group: AllowlistRuleGroup, pattern: []const u8) !void {
+    if (group.kind == .tool and std.mem.eql(u8, pattern, "*") and isWorkspacePathToolPermission(group.name)) {
+        try writer.writeAll("workspace");
+        return;
+    }
+    try writer.writeAll(pattern);
+}
+
+fn isWorkspacePathToolPermission(permission: []const u8) bool {
+    const path_permissions = [_][]const u8{
+        "edit",
+        "read",
+        "glob",
+        "grep",
+    };
+    for (path_permissions) |path_permission| {
+        if (std.mem.eql(u8, permission, path_permission)) return true;
+    }
+    return false;
+}
+
+fn allowlistGroupSeen(rules: []const types.PermissionRule, group: AllowlistRuleGroup) bool {
+    for (rules) |rule| {
+        if (!allowlistRuleDisplayable(rule)) continue;
+        if (sameAllowlistGroup(allowlistRuleGroup(rule), group)) return true;
+    }
+    return false;
+}
+
+fn allowlistRuleGroup(rule: types.PermissionRule) AllowlistRuleGroup {
+    if (std.mem.eql(u8, rule.permission, "bash")) {
+        return .{ .kind = .command, .name = "command" };
+    }
+    if (std.mem.eql(u8, rule.permission, "url")) {
+        return .{ .kind = .url, .name = "url" };
+    }
+    if (std.mem.eql(u8, rule.permission, permissions.web_fetch_permission)) {
+        return .{ .kind = .web_fetch_domain, .name = "web-fetch-domain" };
+    }
+    return .{ .kind = .tool, .name = rule.permission };
+}
+
+fn allowlistRuleDisplayable(rule: types.PermissionRule) bool {
+    if (rule.action != .allow) return false;
+    if (std.mem.eql(u8, rule.permission, permissions.web_fetch_permission)) {
+        return permissions.isCanonicalWebFetchDomainPattern(rule.pattern);
+    }
+    return true;
+}
+
+fn sameAllowlistGroup(a: AllowlistRuleGroup, b: AllowlistRuleGroup) bool {
+    return a.kind == b.kind and std.mem.eql(u8, a.name, b.name);
+}
+
+fn formatAllowlistChange(
+    alloc: std.mem.Allocator,
+    verb: []const u8,
+    target: AllowlistTarget,
+    permission_scope: config_runtime.PermissionScope,
+    detail: []const u8,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try out.writer.print("{s} ", .{verb});
+    switch (target.kind) {
+        .command => try out.writer.print("command: \"{s}\"", .{target.pattern}),
+        .url => try out.writer.print("url: \"{s}\"", .{target.pattern}),
+        .tool => try out.writer.print("tool {s}: \"{s}\"", .{ target.category, target.pattern }),
+        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{s}\"", .{target.pattern}),
+    }
+    try out.writer.print(" (scope={s})", .{allowlistScopeWord(permission_scope)});
+    if (detail.len > 0) try out.writer.print("; {s}", .{detail});
+    return out.toOwnedSlice();
+}
+
+const FakeSession = struct {
+    history_len: usize = 0,
+
+    fn historyLen(self: *FakeSession) usize {
+        return self.history_len;
+    }
+};
+
+const FakeWorker = struct {
+    synced_mode: ?types.PermissionMode = null,
+    synced_state_mode: ?types.PermissionMode = null,
+    synced_model: ?[]u8 = null,
+    synced_model_alloc: ?std.mem.Allocator = null,
+    synced_fast_mode: ?bool = null,
+    fast_sync_count: usize = 0,
+    agent_turn_settings: struct {
+        ultrafast_mode: bool = false,
+    } = .{},
+    synced_ultrafast_mode: ?bool = null,
+    ultrafast_sync_count: usize = 0,
+    synced_effort: ?types.ReasoningEffort = null,
+    effort_sync_count: usize = 0,
+
+    fn deinit(self: *FakeWorker) void {
+        if (self.synced_model) |model| self.synced_model_alloc.?.free(model);
+        self.* = .{};
+    }
+
+    pub fn syncQueuedPromptPermissionSnapshot(self: *FakeWorker, snapshot: worker_runtime.PermissionSnapshot) void {
+        self.synced_mode = snapshot.mode;
+    }
+
+    pub fn syncQueuedPromptPermissionState(self: *FakeWorker, alloc: std.mem.Allocator, grants: []const types.PermissionGrant, snapshot: worker_runtime.PermissionSnapshot) !void {
+        _ = alloc;
+        _ = grants;
+        self.synced_state_mode = snapshot.mode;
+    }
+
+    fn syncQueuedPromptModel(self: *FakeWorker, alloc: std.mem.Allocator, model: []const u8) !void {
+        if (self.synced_model) |old| {
+            self.synced_model_alloc.?.free(old);
+            self.synced_model = null;
+            self.synced_model_alloc = null;
+        }
+        self.synced_model = try alloc.dupe(u8, model);
+        self.synced_model_alloc = alloc;
+    }
+
+    fn syncQueuedPromptFastMode(self: *FakeWorker, enabled: bool) void {
+        self.synced_fast_mode = enabled;
+        self.fast_sync_count += 1;
+    }
+
+    fn syncQueuedPromptUltrafastMode(self: *FakeWorker, enabled: bool) void {
+        self.synced_ultrafast_mode = enabled;
+        self.ultrafast_sync_count += 1;
+    }
+
+    fn syncQueuedPromptEffort(self: *FakeWorker, effort: types.ReasoningEffort) void {
+        self.synced_effort = effort;
+        self.effort_sync_count += 1;
+    }
+};
+
+const FakeHistoryCommandApp = struct {
+    alloc: std.mem.Allocator,
+    workspace_root: []u8,
+    prompt_history: prompt_history_runtime.PromptHistoryRuntime = .{},
+    transcript: std.ArrayList(u8) = .empty,
+    last_tone: ?types.NoticeTone = null,
+
+    fn init(
+        alloc: std.mem.Allocator,
+        home: []const u8,
+        workspace_root: []const u8,
+    ) !FakeHistoryCommandApp {
+        var app = FakeHistoryCommandApp{
+            .alloc = alloc,
+            .workspace_root = try alloc.dupe(u8, workspace_root),
+        };
+        errdefer app.deinit();
+        _ = try app.prompt_history.initialize(alloc, home, true, true);
+        return app;
+    }
+
+    fn deinit(self: *FakeHistoryCommandApp) void {
+        self.prompt_history.deinit(self.alloc);
+        self.transcript.deinit(self.alloc);
+        self.alloc.free(self.workspace_root);
+        self.* = undefined;
+    }
+
+    fn writeDomainNotice(self: *FakeHistoryCommandApp, notice: types.SemanticNotice, _: bool) !void {
+        self.last_tone = notice.tone;
+        try self.transcript.appendSlice(self.alloc, notice.body);
+        try self.transcript.append(self.alloc, '\n');
+    }
+};
+
+const FakeApp = struct {
+    alloc: std.mem.Allocator,
+    workspace_root: []u8,
+    tool_registry: tool_dispatch.Registry = .{},
+    selected_model: std.ArrayList(u8) = .empty,
+    selected_provider: model_provider.ProviderId = .gateway,
+    auth: auth_runtime.Runtime = .{},
+    permission_engine: permissions.PermissionEngine = .{},
+    permission_state: app_permission_runtime.State = .{},
+    shell: struct {
+        render_requests: render_request.RenderRequestState = .{},
+    } = .{},
+    transcript: std.ArrayList(u8) = .empty,
+    agent_step_limit: usize = 24,
+    fast_mode: bool = false,
+    /// The fast mode a hidden subagent keeps, which `fastModeOf` reports for any agent that is not on screen.
+    hidden_fast_mode: bool = false,
+    main_agent: struct {
+        effort: types.ReasoningEffort = .auto,
+        session: FakeSession = .{},
+        worker: FakeWorker = .{},
+    } = .{},
+    cached_ids: ?[]const []const u8 = null,
+    gateway_metadata_model: ?[]const u8 = null,
+    gateway_metadata: model_capabilities.GatewayMetadata = .{},
+    fetch_ids: []const []const u8 = &.{},
+    fail_fetch: bool = false,
+    last_tone: ?types.NoticeTone = null,
+    model_cache_loading: bool = false,
+    catalog_misses_left: usize = 0,
+    capability_reads: usize = 0,
+    preference_commit_count: usize = 0,
+    last_preference_model: std.ArrayList(u8) = .empty,
+    last_preference_provider: ?model_provider.ProviderId = null,
+    last_preference_effort: ?types.ReasoningEffort = null,
+    last_preference_fast_mode: ?bool = null,
+    last_preference_ultrafast_mode: ?bool = null,
+    preference_settings_error: ?anyerror = null,
+    preference_session_error: ?anyerror = null,
+    preference_failure_cleanup: config_runtime.LegacyCleanup = .{},
+    post_commit_resolution_error: ?anyerror = null,
+    post_commit_resolution_diagnostic: ?config_runtime.ConfigDiagnosticCause = null,
+    post_commit_resolution_count: usize = 0,
+    permission_mode_preference_commit_count: usize = 0,
+    last_preference_permission_mode: ?types.PermissionMode = null,
+    semantic_write_count: usize = 0,
+    terminal_title_label: [128]u8 = undefined,
+    terminal_title_label_len: usize = 0,
+
+    fn init(alloc: std.mem.Allocator, workspace_root: []const u8, model: []const u8) !FakeApp {
+        var app = FakeApp{
+            .alloc = alloc,
+            .workspace_root = try alloc.dupe(u8, workspace_root),
+        };
+        errdefer app.deinit();
+        try app.selected_model.appendSlice(alloc, model);
+        return app;
+    }
+
+    fn deinit(self: *FakeApp) void {
+        self.selected_model.deinit(self.alloc);
+        self.auth.deinit(self.alloc);
+        self.permission_engine.deinit(self.alloc);
+        self.agent().worker.deinit();
+        self.transcript.deinit(self.alloc);
+        self.last_preference_model.deinit(self.alloc);
+        self.preference_failure_cleanup.deinit(self.alloc);
+        self.alloc.free(self.workspace_root);
+        self.* = undefined;
+    }
+
+    pub fn writeDomainNotice(self: *FakeApp, notice: types.SemanticNotice, _: bool) !void {
+        self.semantic_write_count += 1;
+        self.last_tone = notice.tone;
+        const rendered = if (notice.topic.len > 0)
+            try self.alloc.print("{s} {s}: {s}\n", .{
+                types.noticeGlyph(notice.tone),
+                notice.topic,
+                notice.body,
+            })
+        else
+            try self.alloc.print("{s} {s}\n", .{ types.noticeGlyph(notice.tone), notice.body });
+        defer self.alloc.free(rendered);
+        try self.transcript.appendSlice(self.alloc, rendered);
+    }
+
+    fn text(self: *const FakeApp) []const u8 {
+        return self.transcript.items;
+    }
+
+    fn clearTranscript(self: *FakeApp) void {
+        self.transcript.clearRetainingCapacity();
+    }
+
+    fn toolRegistry(self: *const FakeApp, _: anytype) tool_dispatch.Registry {
+        return self.tool_registry;
+    }
+
+    // Public so `@hasDecl` sees it from the session runtime, which is where
+    // the terminal title is now resolved.
+    pub fn terminalTitle(self: *FakeApp) host.TerminalTitle {
+        return .{
+            .context = self,
+            .set_fn = setTerminalTitleLabelForTest,
+            .clear_fn = clearTerminalTitleForTest,
+        };
+    }
+
+    fn setTerminalTitleLabelForTest(raw: ?*anyopaque, label: []const u8) void {
+        const self: *FakeApp = @ptrCast(@alignCast(raw.?));
+        self.terminal_title_label_len = @min(label.len, self.terminal_title_label.len);
+        @memcpy(
+            self.terminal_title_label[0..self.terminal_title_label_len],
+            label[0..self.terminal_title_label_len],
+        );
+    }
+
+    fn clearTerminalTitleForTest(raw: ?*anyopaque) void {
+        const self: *FakeApp = @ptrCast(@alignCast(raw.?));
+        self.terminal_title_label_len = 0;
+    }
+
+    fn terminalTitleLabelText(self: *const FakeApp) []const u8 {
+        return self.terminal_title_label[0..self.terminal_title_label_len];
+    }
+
+    fn snapshotCachedModelIds(self: *FakeApp, alloc: std.mem.Allocator) !?std.ArrayList([]u8) {
+        if (self.cached_ids) |ids| return try makeStringList(alloc, ids);
+        return null;
+    }
+
+    pub fn persistPermissionModePreference(self: *FakeApp, mode: types.PermissionMode) !void {
+        self.permission_mode_preference_commit_count += 1;
+        self.last_preference_permission_mode = mode;
+    }
+
+    pub fn resolvedModelCapabilities(self: *FakeApp, model: []const u8) model_capabilities.Capabilities {
+        self.capability_reads += 1;
+        // A catalog that lands while a command runs: the first reads still miss the entry, with the catalog loading.
+        if (self.catalog_misses_left > 0) {
+            self.catalog_misses_left -= 1;
+            var missed = model_capabilities.capabilitiesForModel(model);
+            missed.catalog_loading = true;
+            return missed;
+        }
+        var capabilities = model_capabilities.capabilitiesForModel(model);
+        if (self.gateway_metadata_model) |metadata_model| {
+            if (std.mem.eql(u8, metadata_model, model)) {
+                capabilities = model_capabilities.resolveCapabilities(model, self.gateway_metadata);
+            }
+        }
+        capabilities.catalog_loading = self.model_cache_loading;
+        return capabilities;
+    }
+
+    pub fn isModelCacheLoading(self: *const FakeApp) bool {
+        return self.model_cache_loading;
+    }
+
+    pub fn fastModeOf(self: *const FakeApp, who: *const @FieldType(FakeApp, "main_agent")) bool {
+        return if (who == &self.main_agent) self.fast_mode else self.hidden_fast_mode;
+    }
+
+    pub fn setFastModeFor(self: *FakeApp, who: *const @FieldType(FakeApp, "main_agent"), enabled: bool) void {
+        if (who == &self.main_agent) self.fast_mode = enabled else self.hidden_fast_mode = enabled;
+    }
+
+    fn setGatewayControls(
+        self: *FakeApp,
+        model: []const u8,
+        efforts: []const types.ReasoningEffort,
+        supports_fast_mode: bool,
+    ) void {
+        self.gateway_metadata_model = model;
+        self.gateway_metadata = .{
+            .reasoning_efforts = .fromSlice(efforts),
+            .supports_fast_mode = supports_fast_mode,
+        };
+    }
+
+    fn fetchModelIds(self: *FakeApp) !std.ArrayList([]u8) {
+        if (self.fail_fetch) return error.FetchFailed;
+        return makeStringList(self.alloc, self.fetch_ids);
+    }
+
+    pub fn loadDetailedSettingsForNotice(self: *FakeApp) !config_runtime.DetailedSettings {
+        self.post_commit_resolution_count += 1;
+        if (self.post_commit_resolution_error) |err| return err;
+        if (self.post_commit_resolution_diagnostic) |cause| {
+            const diagnostics = try self.alloc.alloc(config_runtime.ConfigDiagnostic, 1);
+            diagnostics[0] = .{ .layer = .user, .cause = cause };
+            return .{
+                .settings = .{},
+                .diagnostics = diagnostics,
+            };
+        }
+        return config_runtime.loadMergedSettingsDetailed(self.alloc, self.workspace_root);
+    }
+
+    pub fn persistRuntimePreferences(
+        self: *FakeApp,
+        _: anytype,
+        patch: app_session_runtime.SessionPreferencePatch,
+    ) app_session_runtime.PreferenceCommitResult {
+        self.preference_commit_count += 1;
+        self.last_preference_provider = patch.provider;
+        self.last_preference_model.clearRetainingCapacity();
+        if (patch.model) |model| {
+            self.last_preference_model.appendSlice(self.alloc, model) catch
+                return .{ .settings_error = error.OutOfMemory };
+        }
+        self.last_preference_effort = patch.effort;
+        self.last_preference_fast_mode = patch.fast_mode;
+        self.last_preference_ultrafast_mode = patch.ultrafast_mode;
+        if (self.preference_settings_error == null) {
+            const attempt = config_runtime.attemptUserPreferences(
+                self.alloc,
+                patch.userSettingsPatch(),
+            );
+            return switch (attempt) {
+                .outcome => |outcome| .{
+                    .settings_outcome = outcome,
+                    .session_error = self.preference_session_error,
+                },
+                .failure => |failure| .{
+                    .settings_error = failure.err,
+                    .settings_failure_cleanup = failure.cleanup,
+                    .session_error = self.preference_session_error,
+                },
+            };
+        }
+        const cleanup = self.preference_failure_cleanup;
+        self.preference_failure_cleanup = .{};
+        return .{
+            .settings_error = self.preference_settings_error,
+            .settings_failure_cleanup = cleanup,
+            .session_error = self.preference_session_error,
+        };
+    }
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+};
+
+fn makeStringList(alloc: std.mem.Allocator, ids: []const []const u8) !std.ArrayList([]u8) {
+    var list: std.ArrayList([]u8) = .empty;
+    errdefer freeStringList(alloc, &list);
+    for (ids) |id| {
+        try list.append(alloc, try alloc.dupe(u8, id));
+    }
+    return list;
+}
+
+fn expectTranscriptContains(app: *const FakeApp, needle: []const u8) !void {
+    try std.testing.expect(std.mem.find(u8, app.text(), needle) != null);
+}
+
+const SessionCommandTestHome = struct {
+    alloc: std.mem.Allocator,
+    map: std.process.Environ.Map,
+
+    fn install(alloc: std.mem.Allocator, home: ?[]const u8) !*SessionCommandTestHome {
+        const self = try alloc.create(SessionCommandTestHome);
+        errdefer alloc.destroy(self);
+
+        self.* = .{
+            .alloc = alloc,
+            .map = std.process.Environ.Map.init(alloc),
+        };
+        errdefer self.map.deinit();
+
+        if (home) |value| {
+            try self.map.put("HOME", value);
+        }
+        io_mod.setEnvironMap(&self.map);
+        return self;
+    }
+
+    fn deinit(self: *SessionCommandTestHome) void {
+        io_mod.resetEnvironForTest();
+        self.map.deinit();
+        const alloc = self.alloc;
+        alloc.destroy(self);
+    }
+};
+
+fn expectRule(rule: types.PermissionRule, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !void {
+    try std.testing.expectEqualStrings(permission, rule.permission);
+    try std.testing.expectEqualStrings(pattern, rule.pattern);
+    try std.testing.expectEqual(action, rule.action);
+}
+
+fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !void {
+    var file = try dir.createFile(io_mod.getIo(), sub_path, .{ .truncate = true });
+    defer file.close(io_mod.getIo());
+    try file.writeStreamingAll(io_mod.getIo(), text);
+}
+
+test "session_commands status snapshot builds the panel rows and writes no transcript" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home_root);
+    const env = try SessionCommandTestHome.install(alloc, home_root);
+    defer env.deinit();
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/test-model");
+    defer app.deinit();
+    app.permission_engine.mode = .auto;
+    app.agent().session.history_len = 7;
+
+    var snapshot = try Commands(FakeApp).openStatusSnapshot(&app, (&app).agent());
+    defer snapshot.deinit();
+    try expectStatusRow(snapshot, "Model", "anthropic/test-model");
+    try expectStatusRow(snapshot, "Auth", "missing");
+    try expectStatusRow(snapshot, "Permissions", "auto");
+    try expectStatusRow(snapshot, "Turns", "7");
+    try expectStatusRow(snapshot, "Step limit", "24");
+    try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
+    try std.testing.expect(try Commands(FakeApp).refreshedStatusSnapshot(&app, (&app).agent(), &snapshot) == null);
+
+    app.permission_engine.mode = .yolo;
+    app.agent().session.history_len = 8;
+    var refreshed = (try Commands(FakeApp).refreshedStatusSnapshot(&app, (&app).agent(), &snapshot)).?;
+    defer refreshed.deinit();
+    try expectStatusRow(refreshed, "Permissions", "full access");
+    try expectStatusRow(refreshed, "Turns", "8");
+}
+
+fn expectStatusRow(snapshot: info_panel.Snapshot, label: []const u8, value: []const u8) !void {
+    for (snapshot.rows) |row| {
+        if (std.mem.eql(u8, row.label, label)) return std.testing.expectEqualStrings(value, row.value);
+    }
+    return error.TestExpectedEqual;
+}
+
+test "session_commands history setting toggles durable input history" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(
+        alloc,
+        tmp.dir,
+        "workspace",
+    );
+    defer alloc.free(workspace_root);
+
+    const env = try SessionCommandTestHome.install(alloc, home_root);
+    defer env.deinit();
+    var app = try FakeHistoryCommandApp.init(
+        alloc,
+        home_root,
+        workspace_root,
+    );
+    defer app.deinit();
+    try Commands(FakeHistoryCommandApp).handleHistory(&app, "off");
+    try std.testing.expect(!app.prompt_history.enabled);
+    var disabled = try config_runtime.loadMergedSettings(
+        alloc,
+        workspace_root,
+    );
+    defer disabled.deinit(alloc);
+    try std.testing.expectEqual(false, disabled.prompt_history_enabled.?);
+
+    try Commands(FakeHistoryCommandApp).handleHistory(&app, "on");
+    try std.testing.expect(app.prompt_history.enabled);
+    var enabled = try config_runtime.loadMergedSettings(
+        alloc,
+        workspace_root,
+    );
+    defer enabled.deinit(alloc);
+    try std.testing.expectEqual(true, enabled.prompt_history_enabled.?);
+}
+
+test "session_commands handleSettings shows settings status" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"startup_scrollback\":false}");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/test-model");
+    defer app.deinit();
+    app.permission_engine.mode = .auto;
+    app.agent_step_limit = 12;
+
+    try Commands(FakeApp).handleSettings(&app, "");
+
+    try expectTranscriptContains(&app, "model: anthropic/test-model");
+    try expectTranscriptContains(&app, "permission_mode: auto");
+    try expectTranscriptContains(&app, "step_limit: 12");
+    try std.testing.expect(std.mem.find(u8, app.text(), "startup_scrollback") == null);
+}
+
+test "session_commands statusline shadow notice names the preference field" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    try appendShadowedUserSources(
+        &out.writer,
+        .{
+            .statusline_item = .{
+                .item = .context,
+                .enabled = false,
+            },
+        },
+        .{ .statusline_context = .project },
+    );
+
+    try std.testing.expectEqualStrings(
+        "; fresh sessions here use higher-precedence statusLine.context=project",
+        out.written(),
+    );
+}
+
+test "session_commands notification shadow notice preserves valid workspace scope" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    try appendShadowedUserSources(
+        &out.writer,
+        .{
+            .notification_turn_end = true,
+            .notification_max = true,
+        },
+        .{
+            .notification_turn_end = .user_workspace,
+            .notification_max = .user_workspace,
+        },
+    );
+
+    try std.testing.expectEqualStrings(
+        "; fresh sessions here use higher-precedence notifications.turn_end=user_workspace, notifications.max=user_workspace",
+        out.written(),
+    );
+}
+
+test "session_commands handleSettings reports usage" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const env = try SessionCommandTestHome.install(std.testing.allocator, null);
+    defer env.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/test-model");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleSettings(&app, "bogus");
+    try expectTranscriptContains(&app, "usage: /settings");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleSettings(&app, "startup-scrollback off extra");
+    try expectTranscriptContains(&app, "usage: /settings");
+    try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
+}
+
+test "session_commands handleModel reports current model for empty query" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "");
+
+    try std.testing.expectEqualStrings("* model: anthropic/claude-opus-4.6\n", app.text());
+    try std.testing.expect(app.agent().worker.synced_model == null);
+    try std.testing.expectEqualStrings("", app.terminalTitleLabelText());
+}
+
+test "session_commands handleModel resolves fuzzy cached model and syncs queued prompts" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{
+        "openai/gpt-4o-mini",
+        "anthropic/claude-sonnet-4-20250514",
+    };
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.cached_ids = &ids;
+    app.selected_provider = .codex;
+
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "claude sonnet");
+
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4-20250514", app.selected_model.items);
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4-20250514", app.agent().worker.synced_model.?);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, app.last_preference_provider.?);
+    try std.testing.expectEqualStrings(
+        "fx v" ++ build_options.app_version ++ " | workspace",
+        app.terminalTitleLabelText(),
+    );
+    try expectTranscriptContains(&app, "* Switched to anthropic/claude-sonnet-4-20250514");
+}
+
+test "session_commands handleModel picks the model the Models menu lists first" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{
+        "openai/gpt-4o-mini",
+        "openai/gpt-4o",
+        "anthropic/claude-sonnet-4.5",
+    };
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-sonnet-4.5");
+    defer app.deinit();
+    app.cached_ids = &ids;
+
+    // The model's own name ranks it above a longer id listed earlier.
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "GPT-4o");
+    try std.testing.expectEqualStrings("openai/gpt-4o", app.selected_model.items);
+
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "cs45");
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.5", app.selected_model.items);
+
+    // Every word must match, so a query no model matches is used as typed.
+    app.fail_fetch = true;
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/gpt-9");
+    try std.testing.expectEqualStrings("openai/gpt-9", app.selected_model.items);
+}
+
+test "session_commands handleModel falls back to raw query when model fetch fails" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.fail_fetch = true;
+
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "custom/provider-model");
+
+    try std.testing.expectEqualStrings("custom/provider-model", app.selected_model.items);
+    try std.testing.expectEqualStrings("custom/provider-model", app.agent().worker.synced_model.?);
+    try std.testing.expectEqualStrings(
+        "fx v" ++ build_options.app_version ++ " | workspace",
+        app.terminalTitleLabelText(),
+    );
+}
+
+test "session_commands handlePermissions persists modes and reset clears session grants" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
+    defer app.deinit();
+    try app.permission_engine.allow(alloc, "bash", "git *", 0);
+
+    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "auto");
+    try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
+    try std.testing.expectEqual(types.PermissionMode.auto, app.agent().worker.synced_mode.?);
+    try std.testing.expectEqual(@as(usize, 1), app.permission_mode_preference_commit_count);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.last_preference_permission_mode);
+    try expectTranscriptContains(&app, "mode set to auto");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "yolo");
+    try std.testing.expectEqual(types.PermissionMode.yolo, app.permission_engine.mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, app.agent().worker.synced_mode.?);
+    try std.testing.expectEqual(@as(usize, 2), app.permission_mode_preference_commit_count);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.last_preference_permission_mode);
+    try expectTranscriptContains(&app, "mode set to full access");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "ask");
+    try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
+    try std.testing.expectEqual(types.PermissionMode.ask, app.agent().worker.synced_mode.?);
+    try std.testing.expectEqual(@as(usize, 3), app.permission_mode_preference_commit_count);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.last_preference_permission_mode);
+    try expectTranscriptContains(&app, "mode set to ask");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "reset");
+    try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
+    try std.testing.expectEqual(@as(usize, 0), app.permission_engine.grants.items.len);
+    try std.testing.expectEqual(types.PermissionMode.ask, app.agent().worker.synced_state_mode.?);
+    try std.testing.expectEqual(@as(usize, 4), app.permission_mode_preference_commit_count);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.last_preference_permission_mode);
+    try expectTranscriptContains(&app, "permissions reset to ask, session grants cleared");
+}
+
+test "session_commands permissions snapshot shows the mode and grants and changes nothing" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
+    defer app.deinit();
+    app.permission_engine.mode = .auto;
+    try app.permission_engine.allow(alloc, "bash", "git *", 0);
+
+    var snapshot = try Commands(FakeApp).openPermissionsSnapshot(&app, (&app).agent());
+    defer snapshot.deinit();
+    try expectStatusRow(snapshot, "Mode", "auto");
+    try expectStatusRow(snapshot, "Configured rules", "none");
+    try expectStatusRow(snapshot, "Session grants", "1");
+    const grants_at = for (snapshot.rows, 0..) |row, at| {
+        if (std.mem.eql(u8, row.label, "Session grants")) break at;
+    } else return error.TestExpectedEqual;
+    try std.testing.expect(snapshot.rows[grants_at + 1].item);
+    try std.testing.expectEqualStrings("bash → git *", snapshot.rows[grants_at + 1].value);
+    try expectStatusRow(snapshot, "Change mode", "/permissions ask, auto, full-access, or reset");
+    try std.testing.expect(try Commands(FakeApp).refreshedPermissionsSnapshot(&app, (&app).agent(), &snapshot) == null);
+
+    try std.testing.expectEqual(@as(usize, 0), app.semantic_write_count);
+    try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
+    try std.testing.expectEqual(@as(usize, 1), app.permission_engine.grants.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
+    try std.testing.expectEqual(@as(?types.PermissionMode, null), app.agent().worker.synced_mode);
+    try std.testing.expectEqual(@as(?types.PermissionMode, null), app.agent().worker.synced_state_mode);
+
+    try app.permission_engine.allow(alloc, "read_file", "src/**", 0);
+    var refreshed = (try Commands(FakeApp).refreshedPermissionsSnapshot(&app, (&app).agent(), &snapshot)).?;
+    defer refreshed.deinit();
+    try expectStatusRow(refreshed, "Session grants", "2");
+}
+
+test "session_commands handlePermissions reports usage and invalid action before touching settings" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
+    defer app.deinit();
+
+    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "add");
+    try expectTranscriptContains(&app, "usage: /permissions [ask|auto|full-access|reset]");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handlePermissions(&app, (&app).agent(), "remove");
+    try expectTranscriptContains(&app, "usage: /permissions [ask|auto|full-access|reset]");
+    try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
+}
+
+test "session_commands handleAllowlist adds lists and removes workspace rules" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
+    defer app.deinit();
+    app.tool_registry = .{ .tools = &.{builtin_tools.read_file} };
+
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add command \"git *\"");
+    try expectTranscriptContains(&app, "* allowlist: added command: \"git *\"");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool read_file");
+    try expectTranscriptContains(&app, "* allowlist: added tool read: \"*\"");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add url \"https://example.com/*\"");
+    try expectTranscriptContains(&app, "* allowlist: added url: \"https://example.com/*\"");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add command echo");
+    try expectTranscriptContains(&app, "* allowlist: added command: \"echo\"");
+
+    _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "read", "docs/*", .allow);
+
+    var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
+    defer settings.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 5), settings.permission_rules.rules.len);
+    try expectRule(settings.permission_rules.rules[0], "bash", "git *", .allow);
+    try expectRule(settings.permission_rules.rules[1], "bash", "echo", .allow);
+    try expectRule(settings.permission_rules.rules[2], "read", "*", .allow);
+    try expectRule(settings.permission_rules.rules[3], "read", "docs/*", .allow);
+    try expectRule(settings.permission_rules.rules[4], "url", "https://example.com/*", .allow);
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "");
+    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules:");
+    try expectTranscriptContains(&app, "  tools:\n    read: workspace, docs/*");
+    try expectTranscriptContains(&app, "  commands:\n    git *, echo");
+    try expectTranscriptContains(&app, "  urls:\n    https://example.com/*");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
+    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules:");
+    try expectTranscriptContains(&app, "  commands:\n    git *, echo");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove command \"git *\"");
+    try expectTranscriptContains(&app, "* allowlist: removed command: \"git *\"");
+
+    var after_remove = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
+    defer after_remove.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 4), after_remove.permission_rules.rules.len);
+    try expectRule(after_remove.permission_rules.rules[0], "bash", "echo", .allow);
+    try expectRule(after_remove.permission_rules.rules[1], "read", "*", .allow);
+    try expectRule(after_remove.permission_rules.rules[2], "read", "docs/*", .allow);
+    try expectRule(after_remove.permission_rules.rules[3], "url", "https://example.com/*", .allow);
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset tools");
+    try expectTranscriptContains(&app, "* allowlist: reset tools: removed 2 rules");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset all");
+    try expectTranscriptContains(&app, "* allowlist: reset all: removed 2 rules");
+
+    var after_reset = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
+    defer after_reset.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), after_reset.permission_rules.rules.len);
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
+    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules: (none)");
+}
+
+test "allowlist scopes are global and workspace, and the older user and local still work" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
+    defer app.deinit();
+
+    // `global` is the profile's top level, `workspace` this folder's entry.
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "global add command \"global *\"");
+    try expectTranscriptContains(&app, "command: \"global *\" (scope=global)");
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "workspace add command \"workspace *\"");
+    try expectTranscriptContains(&app, "command: \"workspace *\" (scope=workspace)");
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
+    try expectTranscriptContains(&app, "* allowlist: global persistent allow rules:");
+    try expectTranscriptContains(&app, "global *");
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
+    try expectTranscriptContains(&app, "* allowlist: workspace persistent allow rules:");
+    try expectTranscriptContains(&app, "workspace *");
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "nowhere add command \"x *\"");
+    try expectTranscriptContains(&app, "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]");
+}
+
+test "session_commands allowlist scopes expose and mutate hidden user rules independently" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "global add command \"user *\"");
+    try expectTranscriptContains(&app, "(scope=global)");
+    try std.testing.expect(std.mem.find(u8, app.text(), "shadowed") == null);
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add command \"local *\"");
+    try expectTranscriptContains(&app, "(scope=workspace)");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
+    try expectTranscriptContains(&app, "* allowlist: global persistent allow rules:");
+    try expectTranscriptContains(&app, "user *");
+    try expectTranscriptContains(&app, "global rules are shadowed by workspace settings");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
+    try expectTranscriptContains(&app, "* allowlist: workspace persistent allow rules:");
+    try expectTranscriptContains(&app, "local *");
+    try std.testing.expect(std.mem.find(u8, app.text(), "user *") == null);
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view effective");
+    try expectTranscriptContains(&app, "* allowlist: effective persistent allow rules:");
+    try expectTranscriptContains(&app, "local *");
+    try std.testing.expect(std.mem.find(u8, app.text(), "user *") == null);
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "global remove command \"user *\"");
+    try expectTranscriptContains(&app, "(scope=global)");
+    try std.testing.expect(std.mem.find(u8, app.text(), "shadowed") == null);
+
+    var after_remove = try config_runtime.loadMergedSettingsDetailed(
+        std.testing.allocator,
+        workspace_root,
+    );
+    defer after_remove.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), after_remove.permission_sources.user.rules.len);
+    try std.testing.expectEqual(@as(usize, 1), after_remove.permission_sources.local.rules.len);
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "global add command \"user-again *\"");
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "global reset all");
+    try expectTranscriptContains(&app, "reset all: removed 1 rule (scope=global)");
+    try std.testing.expect(std.mem.find(u8, app.text(), "shadowed") == null);
+
+    var after_reset = try config_runtime.loadMergedSettingsDetailed(
+        std.testing.allocator,
+        workspace_root,
+    );
+    defer after_reset.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), after_reset.permission_sources.user.rules.len);
+    try std.testing.expectEqual(@as(usize, 1), after_reset.permission_sources.local.rules.len);
+}
+
+test "session_commands allowlist view reports unsafe settings without returning an error" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    tmp.dir.symLink(io_mod.getIo(), "../outside", "home/.fx", .{
+        .is_directory = true,
+    }) catch |err| switch (err) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
+    try expectTranscriptContains(&app, "Failed to load settings: DurablePathUnsafe");
+}
+
+test "web_fetch allowlist add remove view and reset persist exact canonical domains" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add web-fetch-domain Example.COM.");
+    try expectTranscriptContains(&app, "* allowlist: added web-fetch-domain: \"domain:example.com\"");
+
+    var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
+    defer settings.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), settings.permission_rules.rules.len);
+    try expectRule(settings.permission_rules.rules[0], "web_fetch", "domain:example.com", .allow);
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
+    try expectTranscriptContains(&app, "  web-fetch domains:\n    domain:example.com");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove web-fetch-domain EXAMPLE.com");
+    try expectTranscriptContains(&app, "* allowlist: removed web-fetch-domain: \"domain:example.com\"");
+
+    _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "web_fetch", "domain:example.com", .allow);
+    _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "web_fetch", "domain:example.org", .allow);
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset web-fetch-domains");
+    try expectTranscriptContains(&app, "* allowlist: reset web-fetch-domains: removed 2 rules");
+}
+
+test "web_fetch allowlist rejects wildcard url shaped and tool wide authorization" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add web-fetch-domain *");
+    try expectTranscriptContains(&app, "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add web-fetch-domain https://example.com");
+    try expectTranscriptContains(&app, "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool web_fetch");
+    try expectTranscriptContains(&app, "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>");
+}
+
+test "web_fetch malformed hand edited rules render bounded allowlist warnings" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
+    defer app.deinit();
+
+    _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "web_fetch", "*", .allow);
+    _ = try config_runtime.addPermissionRule(std.testing.allocator, .local, workspace_root, "read", "*", .allow);
+
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view");
+    try expectTranscriptContains(&app, "ignored 1 malformed web_fetch rule");
+    try expectTranscriptContains(&app, "  tools:\n    read: workspace");
+}
+
+test "session_commands handleAllowlist reports usage for invalid input" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add");
+    try expectTranscriptContains(&app, "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove nope value");
+    try expectTranscriptContains(&app, "usage: /allowlist remove [command|tool|url|web-fetch-domain] <pattern>");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool not_a_tool");
+    try expectTranscriptContains(&app, "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove tool not_a_tool");
+    try expectTranscriptContains(&app, "usage: /allowlist remove [command|tool|url|web-fetch-domain] <pattern>");
+
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "reset");
+    try expectTranscriptContains(&app, "usage: /allowlist reset [commands|tools|urls|web-fetch-domains|all]");
+}
+
+test "session_commands allowlist recognizes whole-tool web_search grant" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const tool_registry = tool_dispatch.Registry{ .tools = &.{builtin_tools.web_search} };
+    const target = parseAllowlistTarget(tool_registry, "tool web_search") orelse return error.TestExpectedEqual;
+
+    try std.testing.expectEqual(AllowlistKind.tool, target.kind);
+    try std.testing.expectEqualStrings("web_search", target.category);
+    try std.testing.expectEqualStrings("*", target.pattern);
+    try std.testing.expect(parseAllowlistTarget(tool_registry, "tool web_search current news") == null);
+}
+
+test "session_commands handleAllowlist recognizes tools from the active registry" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    const provider_tool = blk: {
+        var tool = builtin_tools.read_file;
+        tool.name = "provider_custom";
+        break :blk tool;
+    };
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "test-model");
+    defer app.deinit();
+    app.tool_registry = .{ .tools = &.{provider_tool} };
+
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "add tool provider_custom");
+    try expectTranscriptContains(&app, "* allowlist: added tool provider_custom: \"*\"");
+
+    var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
+    defer settings.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), settings.permission_rules.rules.len);
+    try expectRule(settings.permission_rules.rules[0], "provider_custom", "*", .allow);
+
+    app.tool_registry = .{};
+    app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "remove tool provider_custom");
+    try expectTranscriptContains(&app, "usage: /allowlist remove [command|tool|url|web-fetch-domain] <pattern>");
+    try std.testing.expect(parseAllowlistTarget(.{}, "tool read") != null);
+    try std.testing.expect(parseAllowlistTarget(.{}, "tool memory") == null);
+}
+
+test "session_commands rejects invalid ultrafast payloads without changing the requested state" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "status on");
+
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try expectTranscriptContains(&app, "usage: /ultrafast [on|off|status]");
+}
+
+test "session_commands /ultrafast on a model without Ultrafast says so once instead of a request state" {
+    const alloc = std.testing.allocator;
+    const unavailable = "* ultrafast: This model does not come with an Ultrafast mode.";
+    for ([_][]const u8{ "", "status", "on" }) |payload| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", "google/gemini-4-neon");
+        defer app.deinit();
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
+
+        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), unavailable));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "ultrafast:"));
+        try std.testing.expect(std.mem.find(u8, app.text(), "requested") == null);
+    }
+}
+
+test "session_commands /ultrafast status on a model with Ultrafast keeps the request state" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("xhigh")};
+    app.setGatewayControls("openai/gpt-6-astra", &efforts, true);
+    app.gateway_metadata.supports_ultrafast_mode = true;
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "status");
+
+    try expectTranscriptContains(&app, "* ultrafast: requested: off");
+    try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+}
+
+test "session_commands /ultrafast status never hides an active request" {
+    const alloc = std.testing.allocator;
+    // A model fx knows has no Ultrafast, and an OpenAI model whose catalog entry has not loaded.
+    for ([_][]const u8{ "google/gemini-4-neon", "openai/gpt-6-astra" }) |model| {
+        for ([_][]const u8{ "", "status" }) |payload| {
+            var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+            defer app.deinit();
+            app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+
+            try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
+
+            try std.testing.expect(app.agent().worker.agent_turn_settings.ultrafast_mode);
+            try expectTranscriptContains(&app, "* ultrafast: requested: on");
+            try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+        }
+    }
+}
+
+test "session_commands /ultrafast on with a request already on reports it instead of refusing" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "google/gemini-4-neon", "openai/gpt-6-astra" }) |model| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+        defer app.deinit();
+        app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
+
+        try std.testing.expect(app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: requested on"));
+        try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+        try std.testing.expect(std.mem.find(u8, app.text(), "cannot confirm") == null);
+        try std.testing.expect(std.mem.find(u8, app.text(), "still loading") == null);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    }
+}
+
+test "session_commands /ultrafast does not say an OpenAI model lacks Ultrafast before its catalog entry loads" {
+    const alloc = std.testing.allocator;
+    var status_app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer status_app.deinit();
+    try Commands(FakeApp).handleUltrafast(&status_app, (&status_app).agent(), "status");
+    try expectTranscriptContains(&status_app, "* ultrafast: requested: off");
+    try std.testing.expect(std.mem.find(u8, status_app.text(), "does not come with") == null);
+
+    const cases = [_]struct { loading: bool, notice: []const u8 }{
+        .{ .loading = true, .notice = "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment." },
+        .{ .loading = false, .notice = "* ultrafast: fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off." },
+    };
+    for (cases) |case| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+        defer app.deinit();
+        app.model_cache_loading = case.loading;
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
+
+        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), case.notice));
+        try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    }
+}
+
+test "session_commands /ultrafast on an OpenAI model whose loaded catalog entry has no Ultrafast says it has none" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "status", "on" }) |payload| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-5.6-sol");
+        defer app.deinit();
+        app.setGatewayControls("openai/gpt-5.6-sol", &.{}, true);
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
+
+        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
+    }
+}
+
+test "session_commands /ultrafast on refuses a model off the Ultrafast route even when its catalog entry has the tier" {
+    const alloc = std.testing.allocator;
+    // The Gateway catalog marks an OpenAI-owned model with an Ultrafast price, but fx sends Ultrafast only to
+    // `openai/` models, so the request would fail every prompt.
+    for ([_][]const u8{ "on", "status" }) |payload| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", "partner/gpt-6-astra");
+        defer app.deinit();
+        app.setGatewayControls("partner/gpt-6-astra", &.{}, false);
+        app.gateway_metadata.supports_ultrafast_mode = true;
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
+
+        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
+        try std.testing.expect(std.mem.find(u8, app.text(), "requested") == null);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    }
+}
+
+test "session_commands /ultrafast on decides and explains from one read of the catalog" {
+    const alloc = std.testing.allocator;
+    // The catalog entry lands while the command runs: its first reads miss the entry, later ones find it. The
+    // refusal must explain the read it decided on, never call the model one without Ultrafast.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, false);
+    app.gateway_metadata.supports_ultrafast_mode = true;
+    app.model_cache_loading = true;
+    app.catalog_misses_left = 2;
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
+
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(
+        u8,
+        app.text(),
+        "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+    ));
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+}
+
+test "session_commands /ultrafast on asks its hook and applies from the same read" {
+    const alloc = std.testing.allocator;
+    // The ConfigChange check is asked only for a change that can apply. When the check and the apply read the catalog
+    // apart, a catalog that lands between them turns Ultrafast on with no check asked. One read decides both.
+    var supported = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer supported.deinit();
+    supported.setGatewayControls("openai/gpt-6-astra", &.{}, false);
+    supported.gateway_metadata.supports_ultrafast_mode = true;
+    try Commands(FakeApp).handleUltrafast(&supported, (&supported).agent(), "on");
+    try std.testing.expect(supported.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expectEqual(@as(usize, 1), supported.capability_reads);
+
+    var landing = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer landing.deinit();
+    landing.setGatewayControls("openai/gpt-6-astra", &.{}, false);
+    landing.gateway_metadata.supports_ultrafast_mode = true;
+    landing.catalog_misses_left = 1;
+    try Commands(FakeApp).handleUltrafast(&landing, (&landing).agent(), "on");
+    try std.testing.expect(!landing.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expectEqual(@as(usize, 1), landing.capability_reads);
+    try std.testing.expectEqual(@as(usize, 0), landing.preference_commit_count);
+}
+
+test "session_commands /ultrafast on says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    // The refused read found the catalog still loading. By the time the notice is written the catalog has landed
+    // without this entry, so a second look at the loading state would say fx cannot confirm instead.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.catalog_misses_left = 2;
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
+
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(
+        u8,
+        app.text(),
+        "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+    ));
+    try std.testing.expect(std.mem.find(u8, app.text(), "cannot confirm") == null);
+}
+
+test "session_commands /ultrafast off on a model without Ultrafast still turns an active request off" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "google/gemini-4-neon");
+    defer app.deinit();
+    app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "off");
+
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try expectTranscriptContains(&app, "* ultrafast: requested off");
+    try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+}
+
+test "session_commands /effort says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    // The one read found the catalog still loading. By the time the notice is written the catalog has landed
+    // without this model, so a second look at the loading state would say the model has no levels.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.catalog_misses_left = 1;
+    app.model_cache_loading = false;
+
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+    try std.testing.expectEqualStrings(
+        "* effort: levels for openai/gpt-6-astra are still loading; try /effort again in a moment\n",
+        app.text(),
+    );
+}
+
+test "session_commands /fast on says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    // The refused read found the catalog still loading, so fx says so instead of calling the model unable to take fast mode.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, true);
+    app.catalog_misses_left = 1;
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqualStrings(
+        "* fast: Fast mode availability for this model is still loading; try /fast again in a moment.\n",
+        app.text(),
+    );
+}
+
+test "session_commands /fast on decides and applies from one capability read" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, true);
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands applyFastChange refuses fast mode on an unlisted Gateway model once its catalog has settled" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).applyFastChange(&app, (&app).agent(), true);
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(app.agent().worker.synced_fast_mode == null);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try expectTranscriptContains(&app, "* fast: fx cannot confirm that this model has a fast mode, so fast mode stays off.");
+}
+
+test "session_commands /fast on a Token Pass model reads capabilities once" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(app.fast_mode);
+    try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands picker choice for a hidden subagent warns about Token Pass fast from the subagent's fast mode" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is off fast mode and the hidden subagent is on it, so the warning must follow the subagent.
+    app.fast_mode = false;
+    app.hidden_fast_mode = true;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
+
+    try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
+}
+
+test "session_commands picker choice for a hidden subagent does not warn from the screen's fast mode" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is on fast mode and the hidden subagent is off it, so the warning must not follow the screen.
+    app.fast_mode = true;
+    app.hidden_fast_mode = false;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode bills AI Gateway credits, not Token Pass.") == null);
+}
+
+test "session_commands adoptStartModel keeps a hidden subagent's fast mode when it already matches" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is off fast mode and the hidden subagent is on it, so asking for fast mode changes nothing.
+    app.fast_mode = false;
+    app.hidden_fast_mode = true;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expect(app.hidden_fast_mode);
+    try std.testing.expectEqual(@as(usize, 0), app.capability_reads);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode") == null);
+}
+
+test "session_commands adoptStartModel changes only the hidden subagent's fast mode when it differs" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is on fast mode and the hidden subagent is off it, so only the subagent's mode may change.
+    app.fast_mode = true;
+    app.hidden_fast_mode = false;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expect(app.hidden_fast_mode);
+}
+
+test "session_commands selectModelFromPicker with a speed reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.setGatewayControls("anthropic/claude-opus-4.6", &.{}, true);
+
+    try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "anthropic/claude-opus-4.6", .auto, true, false);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands fast on for a hidden subagent warns about Token Pass fast from the subagent's fast mode" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is off fast mode, and so is the hidden subagent until this turns it on.
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).applyFastChange(&app, &hidden, true);
+
+    try std.testing.expect(app.hidden_fast_mode);
+    try std.testing.expect(!app.fast_mode);
+    try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
+}
+
+test "session_commands picker choice for fast mode and a Token Pass model reads capabilities once" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+
+    try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
+
+    try std.testing.expect(app.fast_mode);
+    try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands picker choice for Ultrafast reads capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, false);
+    app.gateway_metadata.supports_ultrafast_mode = true;
+
+    try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "openai/gpt-6-astra", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = true });
+
+    try std.testing.expect(app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands toggleFast reports unsupported model and redraws footer" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    // The catalog lists this model without fast mode, so the notice is the model's answer, not a missing catalog entry.
+    app.setGatewayControls("openai/gpt-4o", &.{}, false);
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+    try std.testing.expect(app.agent().worker.synced_fast_mode == null);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.fast_sync_count);
+    try expectTranscriptContains(&app, "* fast: This model does not come with a fast mode.");
+}
+
+test "session_commands toggleFast disables stale fast mode for unsupported model" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+    var fast_outcome = try config_runtime.setUserPreferences(
+        std.testing.allocator,
+        .{ .fast_mode = true },
+    );
+    defer fast_outcome.deinit(std.testing.allocator);
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "openai/gpt-4o");
+    defer app.deinit();
+    app.fast_mode = true;
+    app.agent().worker.synced_fast_mode = true;
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqual(@as(?bool, false), app.agent().worker.synced_fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.fast_sync_count);
+
+    var settings = try config_runtime.loadMergedSettings(std.testing.allocator, workspace_root);
+    defer settings.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?bool, false), settings.fast_mode);
+}
+
+test "session_commands toggleFast syncs queued fast mode for supported models" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
+    defer app.deinit();
+    app.setGatewayControls("anthropic/claude-opus-4.6", &.{}, true);
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), app.agent().worker.synced_fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.fast_sync_count);
+    try expectTranscriptContains(&app, "* fast: on");
+}
+
+test "session_commands selectModelFromPicker skips effort changes for models without reasoning support" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
+    defer app.deinit();
+    app.agent().effort = types.ReasoningEffort.literal("high");
+
+    try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "openai/gpt-4o", types.ReasoningEffort.literal("low"), true, false);
+
+    try std.testing.expectEqualStrings("openai/gpt-4o", app.selected_model.items);
+    try std.testing.expectEqualStrings("openai/gpt-4o", app.agent().worker.synced_model.?);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
+    try std.testing.expect(!app.fast_mode);
+}
+
+test "session_commands model picker accepts the current selected model slice" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-opus-4.6", &efforts, true);
+
+    try Commands(FakeApp).selectModelFromPicker(
+        &app,
+        (&app).agent(),
+        app.selected_model.items,
+        types.ReasoningEffort.literal("high"),
+        false,
+        false,
+    );
+
+    try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", app.selected_model.items);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", app.agent().worker.synced_model.?);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", app.last_preference_model.items);
+    try std.testing.expectEqualStrings(
+        "fx v" ++ build_options.app_version ++ " | workspace",
+        app.terminalTitleLabelText(),
+    );
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
+}
+
+test "session_commands selectModelFromPicker persists portable Gateway reasoning effort" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
+    defer app.deinit();
+    app.agent().effort = types.ReasoningEffort.literal("high");
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("low")};
+    app.setGatewayControls("provider/new-reasoning-model", &efforts, false);
+
+    try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "provider/new-reasoning-model", types.ReasoningEffort.literal("low"), true, false);
+
+    try std.testing.expectEqualStrings("provider/new-reasoning-model", app.selected_model.items);
+    try std.testing.expectEqualStrings("provider/new-reasoning-model", app.agent().worker.synced_model.?);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), app.agent().effort);
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, types.ReasoningEffort.literal("low")), app.agent().worker.synced_effort);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.effort_sync_count);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), app.last_preference_effort.?);
+    try std.testing.expectEqual(false, app.last_preference_fast_mode.?);
+}
+
+test "session_commands /effort and ctrl+t say why a model offers no levels" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "provider/plain");
+    defer app.deinit();
+
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+
+    // Until the catalog loads, each names what to try again.
+    app.model_cache_loading = true;
+    app.clearTranscript();
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "high") == .done);
+    try std.testing.expectEqualStrings(
+        "* effort: levels for provider/plain are still loading; try /effort again in a moment\n",
+        app.text(),
+    );
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+    try std.testing.expectEqualStrings(
+        "* effort: levels for provider/plain are still loading; try ctrl+t again in a moment\n",
+        app.text(),
+    );
+
+    try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.effort_sync_count);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+}
+
+test "session_commands /effort and ctrl+t say a listed model has no levels while its catalog reloads" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "provider/plain");
+    defer app.deinit();
+    // The catalog lists this model with no levels, and another catalog read is still in flight.
+    app.setGatewayControls("provider/plain", &.{}, false);
+    app.model_cache_loading = true;
+
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+}
+
+test "session_commands effort cycle via ctrl+t says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.catalog_misses_left = 1;
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+    try std.testing.expectEqualStrings(
+        "* effort: levels for openai/gpt-6-astra are still loading; try ctrl+t again in a moment\n",
+        app.text(),
+    );
+}
+
+test "session_commands cycleEffort steps through default and the model's levels, syncs queued prompts, and saves each one" {
+    const alloc = std.testing.allocator;
+    const model = "provider/new-reasoning-model";
+    var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{
+        types.ReasoningEffort.literal("low"),
+        types.ReasoningEffort.literal("high"),
+    };
+    app.setGatewayControls(model, &efforts, false);
+
+    // `default` steps to the first level, and the last one back to `default`.
+    for ([_]types.ReasoningEffort{ efforts[0], efforts[1], .auto, efforts[0] }, 1..) |effort, press| {
+        try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+
+        try std.testing.expectEqual(effort, app.agent().effort);
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, effort), app.agent().worker.synced_effort);
+        try std.testing.expectEqual(press, app.agent().worker.effort_sync_count);
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, effort), app.last_preference_effort);
+        try std.testing.expectEqual(press, app.preference_commit_count);
+    }
+    // Only the effort is saved: the model stays the one in use.
+    try std.testing.expectEqualStrings(model, app.selected_model.items);
+    try std.testing.expectEqualStrings("", app.last_preference_model.items);
+    try std.testing.expect(app.agent().worker.synced_model == null);
+}
+
+test "session_commands model selection clears fast mode when the selected model has no fast control" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "anthropic/claude-opus-4.6");
+    defer app.deinit();
+    app.fast_mode = true;
+    app.agent().worker.synced_fast_mode = true;
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("max")};
+    app.setGatewayControls("zai/glm-5.3", &efforts, false);
+
+    try Commands(FakeApp).selectModelFromPicker(
+        &app,
+        (&app).agent(),
+        "zai/glm-5.3",
+        types.ReasoningEffort.literal("max"),
+        true,
+        false,
+    );
+
+    try std.testing.expectEqualStrings("zai/glm-5.3", app.selected_model.items);
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqual(@as(?bool, false), app.agent().worker.synced_fast_mode);
+    try std.testing.expectEqual(false, app.last_preference_fast_mode.?);
+}
+
+test "session_commands selectModelFromPicker syncs queued fast mode and effort for supported models" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-opus-4.6", &efforts, true);
+
+    try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "anthropic/claude-opus-4.6", types.ReasoningEffort.literal("high"), true, false);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
+    try std.testing.expectEqual(@as(?bool, true), app.agent().worker.synced_fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.fast_sync_count);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, types.ReasoningEffort.literal("high")), app.agent().worker.synced_effort);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.effort_sync_count);
+}
+
+test "session_commands model picker follows mock catalog controls independent of provider" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "provider/model");
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("future-tier")};
+    app.setGatewayControls("provider/model", &efforts, true);
+
+    try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "provider/model", types.ReasoningEffort.literal("future-tier"), true, false);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqualStrings("future-tier", app.agent().effort.label());
+    try std.testing.expectEqual(@as(?bool, true), app.agent().worker.synced_fast_mode);
+    try std.testing.expectEqualStrings("future-tier", app.agent().worker.synced_effort.?.label());
+}
+
+test "model switch notice reports the final chosen effort and Ultrafast speed" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("xhigh")};
+    app.setGatewayControls("openai/gpt-6-astra", &efforts, true);
+    app.gateway_metadata.supports_ultrafast_mode = true;
+    try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "openai/gpt-6-astra", types.ReasoningEffort.literal("xhigh"), false, true);
+    try expectTranscriptContains(&app, "Switched to openai/gpt-6-astra (effort: xhigh, speed: ultrafast)");
+    try std.testing.expect(std.mem.find(u8, app.text(), "effort: default") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "Switched to "));
+    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+}
+
+test "plain model switch notice does not report the previous model's speed" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+    app.fail_fetch = true;
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/gpt-6-astra");
+    try expectTranscriptContains(&app, "Switched to openai/gpt-6-astra (effort: default, speed: normal)");
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+}
+
+test "session_commands model picker emits one combined preference transaction" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(
+        alloc,
+        "/tmp/workspace",
+        "anthropic/claude-opus-4.7",
+    );
+    defer app.deinit();
+    app.selected_provider = .codex;
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("anthropic/claude-opus-4.7", &efforts, true);
+
+    try Commands(FakeApp).selectModelFromPicker(
+        &app,
+        (&app).agent(),
+        "anthropic/claude-opus-4.7",
+        types.ReasoningEffort.literal("high"),
+        true,
+        false,
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, app.last_preference_provider.?);
+    try std.testing.expectEqualStrings(
+        "anthropic/claude-opus-4.7",
+        app.last_preference_model.items,
+    );
+    try std.testing.expectEqual(
+        types.ReasoningEffort.literal("high"),
+        app.last_preference_effort.?,
+    );
+    try std.testing.expectEqual(true, app.last_preference_fast_mode.?);
+}
+
+test "session_commands user save notice uses one post-commit load after legacy cleanup" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+    const fixture = try std.testing.allocator.print(
+        "{{\"model\":\"user/old\",\"workspaces\":{{\"{s}\":{{\"model\":\"legacy/local\"}}}}}}\n",
+        .{workspace_root},
+    );
+    defer std.testing.allocator.free(fixture);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", fixture);
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"model\":\"project/model\"}\n");
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "old/runtime");
+    defer app.deinit();
+    app.fail_fetch = true;
+
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "user/new");
+
+    try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
+    try expectTranscriptContains(&app, "* model: saved to global settings (scope=global)");
+    try std.testing.expect(std.mem.find(u8, app.text(), "model=project") == null);
+    try expectTranscriptContains(&app, "normalized 1 legacy value across 1 workspace");
+    try expectTranscriptContains(&app, "settings.json.preference-migration.model.");
+}
+
+test "session_commands durable user save survives post-commit resolver failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+    const fixture = try std.testing.allocator.print(
+        "{{\"workspaces\":{{\"{s}\":{{\"model\":\"legacy/local\"}}}}}}\n",
+        .{workspace_root},
+    );
+    defer std.testing.allocator.free(fixture);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", fixture);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "old/runtime");
+    defer app.deinit();
+    app.fail_fetch = true;
+    app.post_commit_resolution_error = error.InjectedPostCommitResolutionFailure;
+
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "user/new");
+
+    try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
+    try expectTranscriptContains(&app, "⚠ model: saved to global settings (scope=global)");
+    try expectTranscriptContains(&app, "next-startup source unknown");
+    try expectTranscriptContains(&app, "normalized 1 legacy value across 1 workspace");
+    try expectTranscriptContains(&app, "settings.json.preference-migration.model.");
+
+    var settings = try config_runtime.loadMergedSettings(
+        std.testing.allocator,
+        workspace_root,
+    );
+    defer settings.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("user/new", settings.models.get(.gateway).?);
+}
+
+test "session_commands durable user save survives post-commit resolver diagnostic" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "old/runtime");
+    defer app.deinit();
+    app.fail_fetch = true;
+    app.post_commit_resolution_diagnostic = .durable_path_unsafe;
+
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "user/new");
+
+    try std.testing.expectEqual(@as(usize, 1), app.post_commit_resolution_count);
+    try expectTranscriptContains(&app, "⚠ model: saved to global settings (scope=global)");
+    try expectTranscriptContains(&app, "next-startup source unknown (DurablePathUnsafe)");
+}
+
+test "session_commands allowlist refuses the removed user and local words with a usage line" {
+    const home = try SessionCommandTestHome.install(std.testing.allocator, null);
+    defer home.deinit();
+    var app = try FakeApp.init(std.testing.allocator, "/tmp/workspace", "model");
+    defer app.deinit();
+
+    for ([_][]const u8{
+        "user add command \"git status *\"",
+        "local add command \"git status *\"",
+        "user",
+        "local remove command \"git status *\"",
+    }) |rest| {
+        app.clearTranscript();
+        try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), rest);
+        try expectTranscriptContains(&app, "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]");
+        try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
+    }
+}
+
+test "session_commands allowlist failures retain explicit scope and error" {
+    const home = try SessionCommandTestHome.install(std.testing.allocator, null);
+    defer home.deinit();
+    var app = try FakeApp.init(std.testing.allocator, "/tmp/workspace", "model");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleAllowlist(
+        &app,
+        (&app).agent(),
+        "global add command \"git status *\"",
+    );
+
+    try expectTranscriptContains(
+        &app,
+        "✗ allowlist: failed to add rule to settings (scope=global, error=HomeNotSet)",
+    );
+    try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
+}
+
+test "session_commands allowlist durable save survives post-commit resolver diagnostic" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "model");
+    defer app.deinit();
+    app.post_commit_resolution_diagnostic = .durable_path_unsafe;
+
+    try Commands(FakeApp).handleAllowlist(
+        &app,
+        (&app).agent(),
+        "global add command \"git status *\"",
+    );
+
+    try expectTranscriptContains(&app, "⚠ allowlist: added command");
+    try expectTranscriptContains(&app, "(scope=global)");
+    try expectTranscriptContains(
+        &app,
+        "saved but effective source unknown and runtime reload failed (DurablePathUnsafe)",
+    );
+    try std.testing.expectEqual(types.NoticeTone.warning, app.last_tone.?);
+}
+
+test "session_commands runtime-first model keeps runtime state when both durable targets fail" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "old/model");
+    defer app.deinit();
+    app.fail_fetch = true;
+    app.preference_settings_error = error.SettingsWriteFailed;
+    app.preference_session_error = error.SessionPersistenceDegraded;
+
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "new/model");
+
+    try std.testing.expectEqualStrings("new/model", app.selected_model.items);
+    try std.testing.expectEqualStrings("new/model", app.agent().worker.synced_model.?);
+    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+    try expectTranscriptContains(
+        &app,
+        "✗ model: active for this process but not saved to global settings",
+    );
+    try expectTranscriptContains(
+        &app,
+        "✗ model: failed to persist current session",
+    );
+}
+
+test "session_commands report indeterminate settings and session failures independently" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "old/model");
+    defer app.deinit();
+    app.fail_fetch = true;
+    app.preference_settings_error = error.SettingsCommitIndeterminate;
+    app.preference_session_error = error.SessionPersistenceDegraded;
+    const recovery_paths = try alloc.alloc([]const u8, 1);
+    recovery_paths[0] = try alloc.dupe(u8, "/tmp/settings.json.preference-migration.model.json");
+    app.preference_failure_cleanup = .{
+        .fields_removed = 1,
+        .workspaces_changed = 1,
+        .recovery_paths = recovery_paths,
+    };
+
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "new/model");
+
+    try expectTranscriptContains(&app, "global settings persistence uncertain");
+    try expectTranscriptContains(&app, "normalized 1 legacy value across 1 workspace");
+    try expectTranscriptContains(&app, "recovery=/tmp/settings.json.preference-migration.model.json");
+    try expectTranscriptContains(&app, "✗ model: failed to persist current session");
+}
+
+test "session_commands no-op model still attempts its durable targets" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "same/model");
+    defer app.deinit();
+    app.fail_fetch = true;
+
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "same/model");
+
+    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+    try std.testing.expectEqualStrings(
+        "same/model",
+        app.last_preference_model.items,
+    );
+}
+
+test "session_commands model controls remain catalog validated and clear unsupported fast state" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "anthropic/claude-opus-4.6");
+    defer app.deinit();
+    app.fast_mode = true;
+    app.agent().worker.synced_fast_mode = true;
+
+    try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "openai/gpt-4o", types.ReasoningEffort.literal("low"), false, false);
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.fast_sync_count);
+    try std.testing.expectEqual(@as(?bool, false), app.agent().worker.synced_fast_mode);
+    const unsupported_options = model_capabilities.resolveProviderOptionsForCapabilities(
+        app.resolvedModelCapabilities(app.selected_model.items),
+        app.agent().effort,
+        app.agent().worker.synced_fast_mode.?,
+    );
+    try std.testing.expect(unsupported_options.reasoning == null);
+    try std.testing.expect(!unsupported_options.fast);
+
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.gateway_metadata_model = "anthropic/claude-opus-4.6";
+    app.gateway_metadata = .{
+        .reasoning_efforts = .fromSlice(&efforts),
+        .supports_fast_mode = true,
+    };
+
+    try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "anthropic/claude-opus-4.6", types.ReasoningEffort.literal("high"), true, false);
+
+    try std.testing.expectEqual(@as(?bool, true), app.agent().worker.synced_fast_mode);
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.fast_sync_count);
+    const supported_options = model_capabilities.resolveProviderOptionsForCapabilities(
+        app.resolvedModelCapabilities(app.selected_model.items),
+        app.agent().effort,
+        app.agent().worker.synced_fast_mode.?,
+    );
+    try std.testing.expectEqualStrings("high", supported_options.reasoning.?.label());
+    try std.testing.expect(supported_options.fast);
+}
+
+test "session_commands startsWithWord matches word boundary" {
+    try std.testing.expect(startsWithWord("add bash gh", "add"));
+    try std.testing.expect(startsWithWord("remove bash gh", "remove"));
+    try std.testing.expect(startsWithWord("add\tbash", "add"));
+    try std.testing.expect(!startsWithWord("addition", "add"));
+    try std.testing.expect(!startsWithWord("ad", "add"));
+    try std.testing.expect(startsWithWord("add", "add"));
+    try std.testing.expect(startsWithWord("Add bash", "add"));
+}
+
+/// Just what the picker's target needs: the screen's agent and the agent a
+/// view opened the picker for.
+const ModelTargetFakeApp = struct {
+    main_agent: agents.Agent = .{},
+    model_choice_target: ?*agents.Agent = null,
+};
+
+test "wait card: the picker's target holds while it is open, and the choice clears it" {
+    var app = ModelTargetFakeApp{};
+    var child: agents.Agent = .{};
+    try std.testing.expect(Commands(ModelTargetFakeApp).modelChoiceTarget(&app) == null);
+    app.model_choice_target = &child;
+    // The picker stays open after its first stage, so its target stays with
+    // it: the card waits behind the picker for as long as it shows.
+    try std.testing.expect(Commands(ModelTargetFakeApp).modelChoiceTarget(&app).? == &child);
+    try std.testing.expect(app.model_choice_target == &child);
+    Commands(ModelTargetFakeApp).clearModelChoiceTarget(&app);
+    try std.testing.expect(Commands(ModelTargetFakeApp).modelChoiceTarget(&app) == null);
+}
+
+/// Just what a model change's line needs: the agent on screen, a subagent
+/// whose own speed differs from the screen's, and the app's name for it.
+const ModelNoticeFakeApp = struct {
+    alloc: std.mem.Allocator,
+    main_agent: agents.Agent = .{},
+    child_agent: agents.Agent = .{},
+    fast_mode: bool = false,
+    child_fast: bool = true,
+
+    pub fn agent(self: *ModelNoticeFakeApp) *agents.Agent {
+        return &self.main_agent;
+    }
+
+    pub fn fastModeOf(self: *ModelNoticeFakeApp, who: *const agents.Agent) bool {
+        return if (who == &self.main_agent) self.fast_mode else self.child_fast;
+    }
+
+    pub fn agentNameOf(self: *ModelNoticeFakeApp, who: *const agents.Agent) []const u8 {
+        return if (who == &self.main_agent) "main" else "payer";
+    }
+};
+
+test "wait card: a model change for a subagent is told in its name and its own speed" {
+    const alloc = std.testing.allocator;
+    var app = ModelNoticeFakeApp{ .alloc = alloc };
+    const model = "openai/gpt-5-mini";
+
+    // The subagent's choice is not the screen's: the line names it, and the
+    // speed is the subagent's, not the screen's.
+    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
+    defer alloc.free(line);
+    try std.testing.expectEqualStrings("payer continues with openai/gpt-5-mini (effort: default, speed: fast)", line);
+
+    // The screen's own notice keeps its wording and its speed.
+    app.fast_mode = true;
+    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
+    defer alloc.free(screen_line);
+    try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+}

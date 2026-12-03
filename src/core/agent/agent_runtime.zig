@@ -60,7 +60,7 @@ test {
     _ = @import("runtime/observation.zig");
     _ = @import("runtime/gateway_step.zig");
     _ = @import("stream_provider.zig");
-    _ = @import("../compactor/compactor.zig");
+    _ = @import("../../libfx/compactor/compactor.zig");
     _ = @import("runtime/parallel_execution.zig");
     _ = @import("runtime/tests/gateway_flow.zig");
     _ = @import("runtime/tests/tool_flow.zig");

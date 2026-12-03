@@ -337,11 +337,21 @@ pub const TurnUpdates = struct {
 
     /// The params of an agent text chunk, with ANSI stripped. The caller frees them.
     fn agentTextParams(self: *TurnUpdates, message_id: []const u8, text: []const u8) ![]u8 {
+        return self.textParams(message_id, text, false);
+    }
+
+    /// The params of an agent text chunk, with ANSI stripped; `marked` makes it a context notice's
+    /// chunk, which carries `sh.fx/contextNotice`. The caller frees them.
+    fn textParams(self: *TurnUpdates, message_id: []const u8, text: []const u8, marked: bool) ![]u8 {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
         var update: std.Io.Writer.Allocating = .init(self.alloc);
         defer update.deinit();
-        try acp_types.writeAgentMessageChunk(&update.writer, message_id, plain);
+        if (marked) {
+            try acp_types.writeContextNoticeChunk(&update.writer, message_id, plain);
+        } else {
+            try acp_types.writeAgentMessageChunk(&update.writer, message_id, plain);
+        }
         return self.updateParams(update.writer.buffered());
     }
 
@@ -1079,6 +1089,40 @@ pub fn deliverNotice(ctx: *TurnUpdates, with: ?[]const u8, text: []const u8, fal
     if (audience.reachedNobody()) {
         debug_trace.logf("acp", "dropped {s} for ACP: bytes={d}: {s}", .{ what, text.len, @errorName(error.BrokenPipe) });
     }
+}
+
+/// Sends a context notice as `deliverNotice` does with `.shared`. A member that shows notices takes
+/// `with`. A member that lists `sh.fx/contextNotice` and shows none takes the text as agent text marked
+/// with that capability, so a client that hides the marked text keeps the model's own text. Any other
+/// member that shows no notices takes the text it took before. Display only: a failed send is traced
+/// and the turn goes on.
+pub fn deliverContextNotice(ctx: *TurnUpdates, with: ?[]const u8, text: []const u8) void {
+    const audience = ctx.sink.hold();
+    defer audience.release();
+    var fresh: acp_types.MessageIdBuffer = undefined;
+    const message_id: ?[]const u8 = if (!audience.lacks(.notices)) null else ctx.fallbackMessageId(audience, &fresh, .notices);
+    if (with) |notice| {
+        audience.deliver(ctx.alloc, "session/update", .notices, notice, null) catch |err| {
+            debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        };
+    }
+    const id = message_id orelse return;
+    const marked = ctx.textParams(id, text, true) catch |err| {
+        debug_trace.logf("acp", "dropped context notice message for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        return;
+    };
+    defer ctx.alloc.free(marked);
+    const plain = ctx.agentTextParams(id, text) catch |err| {
+        debug_trace.logf("acp", "dropped context notice message for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        return;
+    };
+    defer ctx.alloc.free(plain);
+    audience.deliver(ctx.alloc, "session/update", .{ .context_text = .{ .listed = true } }, marked, null) catch |err| {
+        debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    };
+    audience.deliver(ctx.alloc, "session/update", .{ .context_text = .{ .listed = false } }, plain, null) catch |err| {
+        debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    };
 }
 
 /// The text that ends a turn on an error, such as a provider's error event or

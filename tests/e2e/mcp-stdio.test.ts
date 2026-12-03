@@ -3029,7 +3029,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
 
   // The alias of `tool` on `server`, as fx spells it: every byte outside
   // letters, digits, "_", and "-" becomes "_", cut at 64 bytes
-  // (src/core/mcp/tool_names.zig).
+  // (src/libfx/mcp/tool_names.zig).
   function aliasOf(server: string, tool: string): string {
     const spell = (text: string) => Array.from(new TextEncoder().encode(text)).map((byte) => (byte < 128 && /[A-Za-z0-9_-]/.test(String.fromCharCode(byte)) ? String.fromCharCode(byte) : "_")).join("");
     return `mcp_${spell(server)}_${spell(tool)}`.slice(0, 64);
@@ -5593,7 +5593,7 @@ describe("MCP stdio servers", () => {
   }, 25_000);
 
   // A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so fx
-  // refuses a result or a listed tool nested past 128 levels (`src/core/mcp/server_json_depth.zig`).
+  // refuses a result or a listed tool nested past 128 levels (`src/libfx/mcp/server_json_depth.zig`).
   const DEEP_WORDS = "the server's reply is nested deeper than fx accepts (128 levels)";
   // What the toolbox says of a tool it does not list, and what it shows of one it does (the deep tool's description).
   const NOT_LISTED = "Nothing named mcp_fixture_deep is in the toolbox menu";

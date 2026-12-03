@@ -27,9 +27,9 @@ const runtime_tool_contracts = @import("../tool_contracts.zig");
 const context_limits = @import("../../../config/context_limits.zig");
 const vision_executor = @import("../vision_executor.zig");
 const diagnostics = @import("../../../workspace/diagnostics.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
-const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
-const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
+const lifecycle_hooks = @import("../../../../libfx/hooks/hooks.zig");
+const tool_dispatch = @import("../../../tooling/tooling.zig").tool_dispatch;
+const model_tool_schema = @import("../../../tooling/tooling.zig").model_tool_schema;
 const prompt_context = @import("../prompt_context.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
 const cache_warmer = @import("../cache_warmer.zig");
@@ -5573,7 +5573,7 @@ test "a named skill's text stays in the turn once after an in-turn compaction cu
     try file.writeStreamingAll(std.testing.io, "---\nname: requested-workflow\ndescription: Requested workflow\n---\nREQUESTED_SKILL_CONTENT\n");
     const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "requested-workflow");
     defer alloc.free(path);
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = path,
@@ -6801,7 +6801,7 @@ test "processQueuedPrompt prepares skill metadata from the supplied inventory" {
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var config = fixture.config();
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "release",
         .description = "Release the package",
         .path = "/tmp/skills/release",
@@ -6822,7 +6822,7 @@ test "explicit skill loads publish one interactive summary without extra tool ca
     try file.writeStreamingAll(std.testing.io, "---\nname: requested-workflow\ndescription: Requested workflow\n---\nREQUESTED_SKILL_CONTENT\n");
     const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "requested-workflow");
     defer alloc.free(path);
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = path,
@@ -7039,7 +7039,7 @@ test "processQueuedPrompt waits out a 503 Retry-After, capped at 30 seconds" {
 
 test "unchanged skill catalog keeps its request prefix across user turns" {
     const alloc = std.testing.allocator;
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "release",
         .description = "Release the package",
         .path = "/tmp/skills/release",
@@ -7082,7 +7082,7 @@ test "processQueuedPrompt reports a retained skill binding when discovery become
 
 test "processQueuedPrompt skill catalog is invariant under harmless request expansion" {
     const alloc = std.testing.allocator;
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{
         .{ .name = "alpha", .description = "Unrelated instructions", .path = "/tmp/skills/alpha", .source = .global_fx },
         .{ .name = "release", .description = "Release the package", .path = "/tmp/skills/release", .source = .global_fx },
     };
@@ -7117,7 +7117,7 @@ test "processQueuedPrompt skill catalog is invariant under harmless request expa
 
 test "processQueuedPrompt prepares each origin skill catalog with its supplied model and workspace" {
     const alloc = std.testing.allocator;
-    const Skill = @import("../../../skills/skill_runtime.zig").Skill;
+    const Skill = @import("../../../../libfx/skills/skills.zig").skill_runtime.Skill;
     // Short enough for the catalog to show it whole, and enough skills that
     // only the smaller window's budget has to shorten them.
     const description = text_utils.repeat("Instruction detail. ", 9);
@@ -7203,7 +7203,7 @@ test "processQueuedPrompt keeps supplied system prompt components in stable orde
     var config = fixture.config();
     config.system_prompt = "base guidance-order prompt";
     config.custom_tool_guidance = "custom tool guidance unique needle";
-    const skills = [_]@import("../../../skills/skill_runtime.zig").Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "order",
         .description = "skills guidance-order section",
         .path = "/tmp/skills/order",

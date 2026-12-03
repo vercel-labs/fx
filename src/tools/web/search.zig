@@ -1,11 +1,11 @@
 const std = @import("std");
-const permission_gate = @import("../../core/permissions/permission_gate.zig");
+const permission_gate = @import("../../libfx/permissions/permissions.zig").permission_gate;
 const search_args = @import("search_args.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
-const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
-const web_search_contract = @import("../../core/tooling/web_search_contract.zig");
-const web_search_runtime = @import("../../core/tooling/web_search_runtime.zig");
+const tool_dispatch = @import("../../core/tooling/tooling.zig").tool_dispatch;
+const tool_result_errors = @import("../../core/tooling/tooling.zig").tool_result_errors;
+const web_search_contract = @import("../../host/tools/web_search_contract.zig");
+const web_search_runtime = @import("../../host/tools/web_search_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -55,7 +55,7 @@ fn backendFailure(alloc: Allocator, err: anyerror) tool_dispatch.DispatchError!t
 
 /// A search that cannot run because `configure` refused a value over its cap
 /// says which value and which cap, instead of leaving the provider to send
-/// nothing of it (`src/core/tooling/web_search_runtime.zig` "a refused
+/// nothing of it (`src/host/tools/web_search_runtime.zig` "a refused
 /// configured value fails the search before the provider runs").
 fn configuredValueMessage(alloc: Allocator, err: anyerror) !?[]u8 {
     const RefusedValue = struct { what: []const u8, cap: usize };

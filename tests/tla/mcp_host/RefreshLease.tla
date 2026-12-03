@@ -6,7 +6,7 @@
 \* The refresher, one fx, holds the refresh lock across three steps: it looks
 \* the saved login up in the store (one Keychain call under the store's
 \* lock), sends the refresh and waits up to RefreshMax for the answer
-\* (src/mcp/core/request.zig refresh_ms), and saves the answer in the store
+\* (src/libfx/mcp/core/request.zig refresh_ms), and saves the answer in the store
 \* (a read and a write under the store's lock). Other fx processes use the
 \* store meanwhile; the store's lock is leased as in StoreLockBudget.tla: a
 \* stamp before each Keychain call, each call within CallMax <= Budget of it,

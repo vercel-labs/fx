@@ -1,5 +1,5 @@
-// U05 tool catalog, step 6: the catalog core (src/mcp/core/catalog.zig) and
-// the tool store (src/mcp/protocol/tools.zig), driven by
+// U05 tool catalog, step 6: the catalog core (src/libfx/mcp/core/catalog.zig) and
+// the tool store (src/libfx/mcp/protocol/tools.zig), driven by
 // tests/tla/drivers/mcp/labs/stdio_lab.zig against the scripted fake server after real era
 // detection. Every scenario checks the catalog, era, stdio, and request
 // traces against their models, and the requests the server actually received.

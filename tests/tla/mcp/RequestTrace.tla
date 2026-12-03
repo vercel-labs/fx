@@ -1,7 +1,7 @@
 ---- MODULE RequestTrace ----
 \* Trace wrapper for Request.tla (U02). tests/bun/bridge.ts generates TraceObs.
 \*
-\* Mapping from the Zig core (src/mcp/core/request.zig) to the model:
+\* Mapping from the Zig core (src/libfx/mcp/core/request.zig) to the model:
 \*   - Ids are the request ids in the trace; InitIds the ones sent as
 \*     initialize, and ListenIds the ones sent as a listen (U10).
 \*   - progress[id] is the number of progress notifications the core accepted.

@@ -621,7 +621,7 @@ fn textField(writer: *std.Io.Writer, comptime key: []const u8, value: []const u8
 
 /// Server-provided JSON travels as a JSON string, never as a value, so a
 /// deeply nested tool or answer is copied and never walked by whatever reads
-/// the frame (`src/core/mcp/server_json_depth.zig`).
+/// the frame (`src/libfx/mcp/server_json_depth.zig`).
 fn raw(writer: *std.Io.Writer, comptime key: []const u8, json: []const u8) std.Io.Writer.Error!void {
     try textField(writer, key, json);
 }
@@ -852,7 +852,7 @@ test "server JSON nested 3000 levels deep crosses the wire as text" {
     // A server may list a tool, answer a call, or ask a question with JSON
     // nested past any limit fx keeps. The frame copies it, so reading the
     // frame never walks its levels; no writer here aborts on its depth
-    // (`src/core/mcp/server_json_depth.zig`).
+    // (`src/libfx/mcp/server_json_depth.zig`).
     const nested = text_utils.repeat("[", 3000) ++ text_utils.repeat("]", 3000);
     const deep = try a.print("{{\"name\":\"deep\",\"_meta\":{s}}}", .{nested[0..]});
     const page = try a.print("[{s}]", .{deep});

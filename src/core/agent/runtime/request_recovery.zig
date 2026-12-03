@@ -1,4 +1,4 @@
-//! Carries out `src/core/recovery/` plans for one model request.
+//! Carries out `src/libfx/recovery/` plans for one model request.
 //!
 //! The recovery module decides and this file acts. The turn loop reports what
 //! happened to the request (`start`, `failed`, `responding`, `succeeded`,
@@ -36,7 +36,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const recovery = @import("../../recovery/recovery.zig");
+const recovery = @import("../../../libfx/recovery/recovery.zig");
 const types = @import("../../shared/types.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");

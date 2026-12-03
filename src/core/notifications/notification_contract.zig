@@ -1,5 +1,5 @@
 const std = @import("std");
-const hooks = @import("../hooks/hooks.zig");
+const hooks = @import("../../libfx/hooks/hooks.zig");
 
 pub const ConfigureError = std.mem.Allocator.Error || hooks.RegistrationError;
 
