@@ -23,6 +23,8 @@ if (backend === "wasm" && !supportsJspi()) {
 }
 
 const STEER = "keep this for next";
+// A `two` mode sends this second steer right after the first, and both must run next turn, in call order.
+const STEER_TWO = "and this one too";
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const addon = resolve(scriptDir, "../../zig-out/lib/libfx.node");
 const wasm = backend === "wasm" ? await readFile(resolve(scriptDir, "../../zig-out/bin/fx-core.wasm")) : undefined;
@@ -96,18 +98,26 @@ async function scenario(mode) {
 
   const turn = agent.prompt("start work");
   let steer = null;
+  let steerTwo = null;
   for await (const event of turn) {
     if (!steer && event.type === "text_delta" && event.delta === "before") {
       steer = turn.steer(STEER).then(
         (value) => ({ outcome: "resolved", value }),
         (error) => ({ outcome: "rejected", message: error.message }),
       );
+      if (mode.includes("two")) {
+        steerTwo = turn.steer(STEER_TWO).then(
+          (value) => ({ outcome: "resolved", value }),
+          (error) => ({ outcome: "rejected", message: error.message }),
+        );
+      }
       if (mode.endsWith("cancel-now")) turn.cancel();
       else if (mode.endsWith("cancel-later")) setTimeout(() => turn.cancel(), 300);
     }
   }
   const first = await turn.result;
   const steerOutcome = await steer;
+  const secondOutcome = steerTwo ? await steerTwo : null;
   assert.ok(steer, `${mode}: the steer was never sent`);
 
   const next = agent.prompt("next please");
@@ -135,6 +145,12 @@ async function scenario(mode) {
   const copies = lastBody.split(STEER).length - 1;
   assert.equal(copies, 1, `${mode}: the next request carries the steer ${copies} times, not once`);
   assert.ok(report.nextRequestHasSteer, `${mode}: the next turn's request does not carry the steer`);
+  if (secondOutcome) {
+    assert.equal(secondOutcome.outcome, "resolved", `${mode}: the second steer settles as accepted`);
+    const copiesTwo = lastBody.split(STEER_TWO).length - 1;
+    assert.equal(copiesTwo, 1, `${mode}: the next request carries the second steer ${copiesTwo} times, not once`);
+    assert.ok(lastBody.indexOf(STEER) < lastBody.indexOf(STEER_TWO), `${mode}: the steers do not run in call order`);
+  }
 
   await agent.close();
   server.close();
