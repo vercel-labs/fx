@@ -7520,11 +7520,11 @@ test.skipIf(!tmuxAvailable())(
         isolated: true,
         cmd: `/bin/sh -c ${shellQuote(cmd)}`,
         cwd: root,
-        env: fxChildEnv({
+        env: {
           HOME: home,
           FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
           NO_COLOR: undefined,
-        }),
+        },
         width: 96,
         height: 24,
         remainOnExit: true,
@@ -17555,8 +17555,11 @@ function writeGeminiSettings(home: string, workspaceCapture: boolean): void {
   );
 }
 
-function geminiEnv(home: string, baseUrl: string): Record<string, string | undefined> {
-  return fxChildEnv({
+// The variables these tests give fx. TmuxSession adds the rest of the
+// environment itself, and it writes each variable it is given into the tmux
+// command, which tmux caps at 16 KiB, so it gets only these.
+function geminiVars(home: string, baseUrl: string): Record<string, string> {
+  return {
     HOME: home,
     GEMINI_API_KEY: GEMINI_KEY,
     FX_TEST_GEMINI_BASE_URL: baseUrl,
@@ -17566,7 +17569,11 @@ function geminiEnv(home: string, baseUrl: string): Record<string, string | undef
     FX_TEST_SKIP_ONBOARDING: "1",
     FX_E2E_DISABLE_DOTENV: "1",
     NO_COLOR: "1",
-  });
+  };
+}
+
+function geminiEnv(home: string, baseUrl: string): Record<string, string | undefined> {
+  return fxChildEnv(geminiVars(home, baseUrl));
 }
 
 async function launchGeminiFx(root: string, home: string, workspace: string, baseUrl: string, args: string, name: string) {
@@ -17575,7 +17582,7 @@ async function launchGeminiFx(root: string, home: string, workspace: string, bas
   const session = await TmuxSession.create({
     cmd: `${shellQuote(FX_BIN)} ${args}`.trim(),
     cwd: workspace,
-    env: geminiEnv(home, baseUrl),
+    env: geminiVars(home, baseUrl),
     stderrPath,
     width: 100,
     height: 32,

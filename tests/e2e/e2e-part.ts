@@ -36,6 +36,11 @@ const selected = parsePart(process.env.FX_E2E_PART);
 // tests/e2e/ci-shards.test.ts can check that the parts split the tests exactly.
 const listPath = process.env.FX_E2E_PART_LIST || undefined;
 
+// Neither name reaches fx. Tests build fx's environment from process.env, and
+// TmuxSession writes each name into the tmux command, which tmux caps at 16 KiB.
+delete process.env.FX_E2E_PART;
+delete process.env.FX_E2E_PART_LIST;
+
 function onlyInPart(register: Register): Register {
   return (name, ...rest) => {
     if (selected !== undefined && testPart(name, selected.parts) !== selected.part) return;

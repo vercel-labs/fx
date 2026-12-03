@@ -234,7 +234,7 @@ describe("macOS platform E2E list", () => {
       jobs: {
         e2e: {
           "timeout-minutes": number;
-          env: Record<string, string>;
+          steps: Array<{ name?: string; run?: string }>;
           strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
         };
       };
@@ -242,7 +242,8 @@ describe("macOS platform E2E list", () => {
     const job = workflow.jobs.e2e;
     const shards = job.strategy.matrix.shard;
     expect(shards.map((shard) => shard.index)).toEqual(shards.map((_, index) => index));
-    expect(job.env.SHARD_COUNT).toBe("${{ strategy.job-total }}");
+    const runStep = job.steps.find((step) => step.run?.includes("bun ci-shards.ts"));
+    expect(runStep?.run).toContain('--shard-count "${{ strategy.job-total }}"');
     const limitSeconds = job["timeout-minutes"] * 60;
 
     const weights = JSON.parse(
@@ -284,6 +285,39 @@ describe("macOS platform E2E list", () => {
     }
 
     expect(overLimit).toEqual([]);
+  });
+
+  // TmuxSession writes every name of fx's environment into a tmux command,
+  // which tmux caps at 16 KiB, and tests build that environment from
+  // process.env. So the part's names must not stay in it.
+  test("e2e-part.ts reads FX_E2E_PART and FX_E2E_PART_LIST, then removes them from the environment", () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-e2e-part-env-"));
+    try {
+      const listPath = join(root, "tests.jsonl");
+      const seenPath = join(root, "seen.json");
+      writeFileSync(listPath, "");
+      writeFileSync(
+        join(root, "probe.test.ts"),
+        [
+          `import { writeFileSync } from "node:fs";`,
+          `import { test } from ${JSON.stringify(join(import.meta.dir, "e2e-part.ts"))};`,
+          `writeFileSync(${JSON.stringify(seenPath)}, JSON.stringify([process.env.FX_E2E_PART ?? null, process.env.FX_E2E_PART_LIST ?? null]));`,
+          `test("probe", () => {});`,
+        ].join("\n"),
+      );
+      const result = Bun.spawnSync({
+        cmd: [process.execPath, "test", join(root, "probe.test.ts")],
+        cwd: root,
+        env: { ...process.env, FX_E2E_PART: "1/1", FX_E2E_PART_LIST: listPath },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(result.exitCode).toBe(0);
+      expect(readFileSync(listPath, "utf8")).toBe(`${JSON.stringify("probe")}\n`);
+      expect(JSON.parse(readFileSync(seenPath, "utf8"))).toEqual([null, null]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   // e2e-part.ts lists the tests of a part instead of running them when

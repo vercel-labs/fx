@@ -20,6 +20,16 @@ tmux_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fx-e2e-tmux"
 status=0
 index=0
 
+# FX_E2E_PART is set only for a part, so a whole file's environment has
+# nothing more than it had before parts existed.
+run_unit() {
+  if [ -n "$part" ]; then
+    FX_E2E_PART="$part" TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file"
+  else
+    env -u FX_E2E_PART TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file"
+  fi
+}
+
 for unit in "$@"; do
   test_file="${unit%%#*}"
   part=""
@@ -28,10 +38,10 @@ for unit in "$@"; do
   fi
   tmux_dir="$tmux_root-$index"
   mkdir -p "$tmux_dir"
-  if ! FX_E2E_PART="$part" TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file"; then
+  if ! run_unit; then
     printf 'Retrying failed E2E file after resetting tmux: %s\n' "$unit"
     TMUX_TMPDIR="$tmux_dir" tmux kill-server 2>/dev/null || true
-    if FX_E2E_PART="$part" TMUX_TMPDIR="$tmux_dir" bun test --max-concurrency 1 "./$test_file"; then
+    if run_unit; then
       printf '::warning title=E2E passed only on retry::%s failed and then passed on retry. Investigate it as a possible race.\n' "$unit"
     else
       status=1
