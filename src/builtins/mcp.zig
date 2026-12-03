@@ -1734,3 +1734,67 @@ test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {
     defer alloc.free(enabled_trace);
     try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] workspace MCP choice diagnostic cause=approved_rejected_overlap server=overlap-srv") != null);
 }
+
+test "composeHostConfigs expands mod command templates before resolving and handles ${...} in FX_HOME" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Put `${TAG}` in HOME so the resolved mod version path itself contains `${TAG}` while TAG is unset.
+    try tmp.dir.createDirPath(io, "home-${TAG}/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+    try tmp.dir.createDirPath(io, "tools-dir");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home-${TAG}");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home-${TAG}/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+    const tools_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "tools-dir");
+    defer alloc.free(tools_dir);
+
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"norm\":{\"command\":\"bin/srv\"},\"varcmd\":{\"command\":\"${TOOL_DIR}/srv\"},\"rtesc\":{\"command\":\"${ESC_A}/${ESC_B}/outside\"}}}",
+    });
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+
+    var loaded = try loadNativeConfigs(alloc, workspace);
+    defer loaded.deinit(alloc);
+
+    var inherited = std.process.Environ.Map.init(alloc);
+    defer inherited.deinit();
+    try inherited.put("TOOL_DIR", tools_dir);
+    try inherited.put("ESC_A", "..");
+    try inherited.put("ESC_B", "..");
+
+    try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
+
+    // `norm` and `varcmd` survive; `rtesc` is refused after expanding `ESC_A`/`ESC_B` to `..`.
+    try std.testing.expectEqual(@as(usize, 2), loaded.configs.items.len);
+    try std.testing.expectEqualStrings("norm", loaded.configs.items[0].name);
+    try std.testing.expect(std.mem.find(u8, loaded.configs.items[0].command.?, "/home-${TAG}/.fx/mods/.store/alpha-") != null);
+    try std.testing.expect(std.mem.endsWith(u8, loaded.configs.items[0].command.?, "/bin/srv"));
+
+    try std.testing.expectEqualStrings("varcmd", loaded.configs.items[1].name);
+    const want_varcmd = try std.Io.Dir.path.join(alloc, &.{ tools_dir, "srv" });
+    defer alloc.free(want_varcmd);
+    try std.testing.expectEqualStrings(want_varcmd, loaded.configs.items[1].command.?);
+
+    const notes = try renderNotes(alloc, loaded.diagnostics.items);
+    defer {
+        for (notes) |note| alloc.free(note);
+        alloc.free(notes);
+    }
+    try std.testing.expectEqual(@as(usize, 1), notes.len);
+    try std.testing.expect(std.mem.find(u8, notes[0], "rtesc") != null);
+    try std.testing.expect(std.mem.find(u8, notes[0], "must stay inside the mod") != null);
+}

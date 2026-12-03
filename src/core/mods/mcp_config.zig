@@ -121,9 +121,12 @@ fn addName(alloc: Allocator, names: *std.ArrayList([]const u8), name: []const u8
 
 /// Strictly parses a mod's `"mcp"` map using `project_config.parseProfileServerMap`
 /// (`source = .mod`, `allow_stored_credentials = true`, `allow_authorization_header = false`,
-/// `force_optional = false`), resolving relative stdio programs and `cwd` under
-/// `mod_source.dir`. Any skipped or invalid entry fails the whole parse with the
-/// offending server name and reason owned by `alloc`.
+/// `force_optional = false`), validating stdio programs against `mod_source.dir`
+/// (with default-substituted templates) and setting `cwd` to `mod_source.dir`.
+/// `cfg.command` stays unexpanded and unprefixed so runtime `${...}` expansion runs
+/// only on the command before `mod_program.resolve` resolves relative paths against `cwd`.
+/// Any skipped or invalid entry fails the whole parse with the offending server
+/// name and reason owned by `alloc`.
 pub fn parse(alloc: Allocator, mcp_val: std.json.Value, mod_source: ModSource) !ParseResult {
     if (mcp_val != .object) {
         return .{ .invalid = .{
@@ -192,7 +195,9 @@ pub fn parse(alloc: Allocator, mcp_val: std.json.Value, mod_source: ModSource) !
                 deinitConfigs(alloc, &configs);
                 return .{ .invalid = .{ .server = server, .reason = reason } };
             };
-            const resolved_cmd = mod_program.resolve(alloc, raw_cmd, mod_source.dir) catch |err| switch (err) {
+            const preview_cmd = try previewCommandForValidation(alloc, raw_cmd);
+            defer alloc.free(preview_cmd);
+            const resolved_preview = mod_program.resolve(alloc, preview_cmd, mod_source.dir) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidProgram => {
                     const server = try alloc.dupe(u8, cfg.name);
@@ -209,14 +214,50 @@ pub fn parse(alloc: Allocator, mcp_val: std.json.Value, mod_source: ModSource) !
                     return .{ .invalid = .{ .server = server, .reason = reason } };
                 },
             };
-            alloc.free(raw_cmd);
-            cfg.command = resolved_cmd;
+            alloc.free(resolved_preview);
             cfg.cwd = try alloc.dupe(u8, mod_source.dir);
         }
         cfg.mod_name = try alloc.dupe(u8, mod_source.name);
     }
 
     return .{ .ok = configs };
+}
+
+/// Builds a preview of `raw_cmd` for install-time confinement checking:
+/// `${NAME:-default}` expands to its default so escapes like `${A:-..}` are caught
+/// at `fx mod add` / `update` time, while `${NAME}` without a default (unknown
+/// before runtime) uses a benign segment. Caller owns the returned slice.
+fn previewCommandForValidation(alloc: Allocator, raw_cmd: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var cursor: usize = 0;
+    while (cursor < raw_cmd.len) {
+        const rel_start = std.mem.find(u8, raw_cmd[cursor..], "${") orelse {
+            try out.appendSlice(alloc, raw_cmd[cursor..]);
+            return out.toOwnedSlice(alloc);
+        };
+        const start = cursor + rel_start;
+        if (start > cursor and raw_cmd[start - 1] == '$') {
+            try out.appendSlice(alloc, raw_cmd[cursor .. start - 1]);
+            try out.appendSlice(alloc, "${");
+            cursor = start + 2;
+            continue;
+        }
+        try out.appendSlice(alloc, raw_cmd[cursor..start]);
+        const expr_start = start + 2;
+        const rel_end = std.mem.findScalar(u8, raw_cmd[expr_start..], '}') orelse {
+            try out.appendSlice(alloc, raw_cmd[start..]);
+            return out.toOwnedSlice(alloc);
+        };
+        const expr = raw_cmd[expr_start .. expr_start + rel_end];
+        if (std.mem.find(u8, expr, ":-")) |marker| {
+            try out.appendSlice(alloc, expr[marker + 2 ..]);
+        } else {
+            try out.appendSlice(alloc, "_fx_env");
+        }
+        cursor = expr_start + rel_end + 1;
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 /// Loads enabled mods' `"mcp"` servers in `pinned` mod-name order, resolving
@@ -439,7 +480,7 @@ test "parse accepts valid stdio and http mod servers, resolves relative command,
     const fs = configs.items[0];
     try std.testing.expectEqual(mcp_contract.ConfigSource.mod, fs.source);
     try std.testing.expectEqualStrings("alpha", fs.mod_name.?);
-    try std.testing.expectEqualStrings("/tmp/fx-home/mods/.store/alpha-0123456789abcdef/bin/fs", fs.command.?);
+    try std.testing.expectEqualStrings("bin/fs", fs.command.?);
     try std.testing.expectEqualStrings(mod_dir, fs.cwd.?);
     try std.testing.expect(!fs.allow_stored_credentials);
 
@@ -557,4 +598,50 @@ test "loadFromPinned survives allocation failures across profile shadows, clashe
         Body.run,
         .{Body{ .io = io, .pinned = &pinned, .profile = &profile }},
     );
+}
+
+test "parse refuses .. segments hidden in command template defaults and keeps raw templates unprefixed" {
+    const alloc = std.testing.allocator;
+    const mod_dir = "/tmp/fx-home/mods/.store/alpha-0123456789abcdef";
+
+    // A default containing `..` must be refused at parse time (`fx mod add` / `update`).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\{"esc":{"command":"${A:-..}/${B:-..}/outside-srv"}}
+        , .{ .duplicate_field_behavior = .@"error" });
+        defer parsed.deinit();
+        const res = try parse(alloc, parsed.value, .{ .name = "alpha", .dir = mod_dir });
+        switch (res) {
+            .ok => |configs| {
+                var mut = configs;
+                deinitConfigs(alloc, &mut);
+                return error.TestUnexpectedResult;
+            },
+            .invalid => |bad| {
+                var mut_bad = bad;
+                defer mut_bad.deinit(alloc);
+                try std.testing.expectEqualStrings("esc", bad.server);
+                try std.testing.expect(std.mem.find(u8, bad.reason, "must stay inside the mod") != null);
+            },
+        }
+    }
+
+    // Valid templated and relative commands stay raw in `parse` so later env expansion
+    // never prefixes `mod_dir` before `${TOOL_DIR}` or expands `${...}` inside `mod_dir`.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\{"varcmd":{"command":"${TOOL_DIR}/srv"},"relcmd":{"command":"bin/srv"}}
+        , .{ .duplicate_field_behavior = .@"error" });
+        defer parsed.deinit();
+        var configs = switch (try parse(alloc, parsed.value, .{ .name = "alpha", .dir = mod_dir })) {
+            .ok => |c| c,
+            .invalid => return error.TestUnexpectedResult,
+        };
+        defer deinitConfigs(alloc, &configs);
+
+        try std.testing.expectEqualStrings("${TOOL_DIR}/srv", configs.items[0].command.?);
+        try std.testing.expectEqualStrings(mod_dir, configs.items[0].cwd.?);
+        try std.testing.expectEqualStrings("bin/srv", configs.items[1].command.?);
+        try std.testing.expectEqualStrings(mod_dir, configs.items[1].cwd.?);
+    }
 }

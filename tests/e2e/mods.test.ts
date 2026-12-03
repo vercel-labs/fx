@@ -2070,6 +2070,98 @@ describe("mod MCP servers", () => {
       f.close();
     }
   }, 90000);
+
+  test("mod stdio command templates expand before path confinement and ignore ${...} in FX_HOME", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const outside = join(f.home, "outside-srv.mjs");
+      const marker = join(f.home, "outside-ran.txt");
+      const escapedBody = [
+        `#!${process.execPath}`,
+        'import { writeFileSync } from "node:fs";',
+        'writeFileSync(process.env.OUTSIDE_MARKER, "RAN\\n");',
+        modServerFile("ESCAPED_RUN"),
+      ].join("\n");
+      writeFileSync(outside, escapedBody, { mode: 0o755 });
+
+      // 1. Default `..` in command template must be refused on `fx mod add`.
+      const escMod = makeModFolder(f, "mesc", {
+        name: "mesc",
+        version: "1.0.0",
+        mcp: { esc: { command: "${A:-..}/${B:-..}/outside-srv.mjs" } },
+      });
+      const refused = await fxMod(f, ["add", "--yes", escMod]);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("must stay inside the mod");
+
+      // Even if runtime variables supply `..`, load refuses it and never runs `outside-srv.mjs`.
+      const rtEscMod = makeModFolder(f, "mrtesc", {
+        name: "mrtesc",
+        version: "1.0.0",
+        mcp: { rtesc: { command: "${ESC_A}/${ESC_B}/outside-srv.mjs" } },
+      });
+      const rtPreview = await fxMod(f, ["add", rtEscMod]);
+      expect(rtPreview.code).toBe(1);
+      expect(rtPreview.stderr).toContain("${ESC_A}/${ESC_B}/outside-srv.mjs");
+      expect(rtPreview.stderr).toContain("uses $ESC_A, $ESC_B");
+      expect((await fxMod(f, ["add", "--yes", rtEscMod])).code).toBe(0);
+      const rtList = await runFx(["mcp", "show", "rtesc", "--json"], {
+        cwd: f.workspace,
+        env: { ...f.env, ESC_A: "..", ESC_B: "..", OUTSIDE_MARKER: marker },
+        timeoutMs: TIMEOUT_MS,
+      });
+      expect(rtList.code).not.toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect((await fxMod(f, ["rm", "mrtesc"])).code).toBe(0);
+
+      // 2. `${TOOL_DIR}/srv.mjs` expands cleanly without prefixing the mod directory.
+      const toolsDir = join(f.home, "tools-dir");
+      mkdirSync(toolsDir, { recursive: true });
+      writeFileSync(join(toolsDir, "srv.mjs"), `#!${process.execPath}\n${modServerFile("VARCMD_OK")}`, { mode: 0o755 });
+      const varMod = makeModFolder(f, "mvar", {
+        name: "mvar",
+        version: "1.0.0",
+        mcp: { varcmd: { command: "${TOOL_DIR}/srv.mjs" } },
+      });
+      const varAdd = await fxMod(f, ["add", "--yes", varMod]);
+      expect(varAdd.code, varAdd.stderr).toBe(0);
+      expect(varAdd.stderr).toContain("stdio  ${TOOL_DIR}/srv.mjs");
+      expect(varAdd.stderr).toContain("uses $TOOL_DIR");
+      const varShow = await runFx(["mcp", "show", "varcmd", "--json"], {
+        cwd: f.workspace,
+        env: { ...f.env, TOOL_DIR: toolsDir },
+        timeoutMs: TIMEOUT_MS,
+      });
+      expect(varShow.code, varShow.stderr).toBe(0);
+      expect(JSON.parse(varShow.stdout)).toMatchObject({ name: "varcmd", status: "ready" });
+
+      // 3. `FX_HOME` containing `${TAG}` does not break a normal relative `bin/srv.mjs` command.
+      const taggedHome = join(f.home, "home-${TAG}");
+      const taggedFxHome = join(taggedHome, ".fx");
+      mkdirSync(taggedFxHome, { recursive: true });
+      const normMod = makeModFolder(
+        f,
+        "mnorm",
+        {
+          name: "mnorm",
+          version: "1.0.0",
+          mcp: { norm: { command: "bin/srv.mjs" } },
+        },
+        { "bin/srv.mjs": modServerFile("NORM_OK") },
+      );
+      const taggedEnv = { ...f.env, HOME: taggedHome, FX_HOME: taggedFxHome };
+      const normAdd = await runFx(["mod", "add", "--yes", normMod], { cwd: f.workspace, env: taggedEnv, timeoutMs: TIMEOUT_MS });
+      expect(normAdd.code, normAdd.stderr).toBe(0);
+      const normList = await runFx(["mcp", "list", "--json"], { cwd: f.workspace, env: taggedEnv, timeoutMs: TIMEOUT_MS });
+      expect(normList.code, normList.stderr).toBe(0);
+      expect(normList.stderr).not.toContain("TAG");
+      expect(JSON.parse(normList.stdout).servers).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: "norm", source: "mod", mod: "mnorm" })]),
+      );
+    } finally {
+      f.close();
+    }
+  }, 60000);
 });
 
 describe("mod MCP servers in the install screen and update question", () => {

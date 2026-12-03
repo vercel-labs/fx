@@ -9,6 +9,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_contract = @import("mcp_contract.zig");
 const http_config = @import("http_config.zig");
+const mod_program = @import("../shared/mod_program.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 
@@ -96,6 +97,8 @@ pub const EntryProblem = enum {
     not_object,
     url_without_type,
     command,
+    /// A mod stdio command that escaped its mod folder after `${...}` expansion.
+    command_escape,
     type,
     url,
     /// Plain http to a host other than localhost, 127.0.0.1 and [::1].
@@ -269,6 +272,7 @@ pub fn entryProblemWords(problem: EntryProblem) []const u8 {
         .not_object => "it isn't a JSON object",
         .url_without_type => "it has a \"url\" but no \"type\"; add \"type\": \"http\"",
         .command => "it needs a \"command\", with any \"args\" as strings",
+        .command_escape => "its \"command\" must stay inside the mod",
         .variable => "a ${...} in it isn't valid",
         .name => "its name has a character fx won't print",
         .authorization => "fx won't send its Authorization header; put the token in \"bearer_token_env\", or sign in with login",
@@ -893,6 +897,13 @@ fn expandConfigs(
                 .cause = .invalid_entry,
                 .problem = .variable,
             }),
+            .command_escape => try diagnostics.append(alloc, .{
+                .profile = profile,
+                .mod_name = mod_name,
+                .server_name = server_name,
+                .cause = .invalid_entry,
+                .problem = .command_escape,
+            }),
             .limit_exceeded => try diagnostics.append(alloc, .{
                 .profile = profile,
                 .mod_name = mod_name,
@@ -1037,6 +1048,7 @@ const WorkspaceExpansionFailure = union(enum) {
         variable_name: []u8,
     },
     invalid,
+    command_escape,
     limit_exceeded,
 };
 
@@ -1049,6 +1061,17 @@ fn expandWorkspaceConfig(
     if (config.command) |*command| {
         if (try expandOwnedConstWorkspaceValue(alloc, command, environment, .command, budget)) |failure| {
             return failure;
+        }
+        // Expand raw mod commands before resolving relative paths against `cwd`, so
+        // `${VAR}` in `command` cannot sneak `..` segments past confinement and
+        // `${...}` in `FX_HOME` / `cwd` is never expanded (`src/core/mods/mcp_config.zig`).
+        if (config.source == .mod and config.transport == .stdio) {
+            const resolved = mod_program.resolve(alloc, command.*, config.cwd) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidProgram, error.PathTooLong => return .command_escape,
+            };
+            alloc.free(command.*);
+            command.* = resolved;
         }
     }
     for (@constCast(config.args)) |*argument| {
