@@ -19,6 +19,7 @@ const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 /// records and notices compile out of all wasm builds under that shared rule.
 pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("jsonrpc.zig");
+const input_watch = @import("input_watch.zig");
 const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
 const prompt_handler = @import("prompt.zig");
@@ -364,6 +365,11 @@ pub const ServerState = struct {
     alloc: Allocator,
     cfg: Config,
     writer: jsonrpc.Writer,
+    /// The client's input while `runWithTransport` reads it, and the request
+    /// it handles, so a wait on the reader's thread can watch the input
+    /// (`inputWatch`).
+    input_reader: ?*jsonrpc.Reader = null,
+    handled_request: ?*const jsonrpc.Message = null,
     initialized: bool = false,
     /// The startup notes, owned here, until the first session shows them.
     startup_notes: std.ArrayList(StartupNote) = .empty,
@@ -1309,6 +1315,10 @@ fn serve(
     }
 
     var reader = reader_value;
+    // Frees a buffer a read ahead grew when the input ends before its lines
+    // are taken.
+    defer reader.deinit();
+    state.input_reader = &reader;
     while (!state.terminate_connection) {
         reapActivePrompt(&state, false);
         const line_result = reader.readLine(alloc) catch break;
@@ -1354,13 +1364,18 @@ fn serve(
             continue;
         }
 
+        state.handled_request = &msg;
         dispatch(&state, alloc, &msg) catch |err| {
             const auth_notice = auth_runtime.preparationFailureNotice(err);
-            state.writer.writeError(alloc, msg.id, .{
+            state.writer.writeError(alloc, msg.id, if (err == error.Cancelled) .{
+                .code = ErrorCode.request_cancelled,
+                .message = "Request cancelled",
+            } else .{
                 .code = if (auth_notice != null) ErrorCode.invalid_request else ErrorCode.internal_error,
                 .message = auth_notice orelse @errorName(err),
             }) catch break;
         };
+        state.handled_request = null;
         if (state.terminate_connection) break;
     }
     endOfInput(&state);
@@ -4173,19 +4188,30 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 /// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
 /// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
 /// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
+/// EOF or a cancel of the request ends the wait with `error.Cancelled`.
 fn resolveSelectedModelCapabilities(
     state: *ServerState,
     provider: model_catalog.Provider,
 ) model_capabilities.ResolveError!model_capabilities.Capabilities {
-    var cancel_flag = std.atomic.Value(bool).init(false);
+    var watch = inputWatch(state);
+    // Only a catalog that has not loaded waits (`resolveWithin`).
+    if (state.capability_resolver.state == .idle) watch.start();
+    defer watch.stop();
     return state.capability_resolver.resolveWithin(
         state.alloc,
         provider,
-        serverCatalogInput(state, &cancel_flag),
+        serverCatalogInput(state, &watch.cancelled),
         state.selected_model,
         state.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
+}
+
+/// Watches the client's input while the reader's thread waits for the
+/// request it handles, so EOF or a cancel of that request ends the wait. A
+/// wait outside the read loop gets a watch that starts nothing.
+fn inputWatch(state: *const ServerState) input_watch.Watch {
+    return .{ .alloc = state.alloc, .reader = state.input_reader, .request = state.handled_request };
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
@@ -4216,17 +4242,20 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 
 /// Takes the catalog's first load once it ends, or loads the catalog when
 /// none ran, for the server's own provider and credential, as `initialize`
-/// did before it stopped waiting. Bounded as
+/// did before it stopped waiting. Bounded, and ended by EOF or a cancel, as
 /// `resolveSelectedModelCapabilities` says. Replies that list models wait on
 /// the same load through `refreshModelCatalogForOptions`. A libfx core loads
 /// no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(state, state.provider) orelse return;
-    const input = serverCatalogInput(state, null);
+    var watch = inputWatch(state);
+    const input = serverCatalogInput(state, &watch.cancelled);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
     if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
+    watch.start();
+    defer watch.stop();
     try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
 }
 
@@ -5063,7 +5092,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
 /// `gateway_provider.catalog_connect_wait_ms` and keeps the catalog fx
 /// already has (`CapabilityResolver.refreshWithin`), so a dead network does
 /// not hold up the reply, or the prompt sent after it, for the 20 to 30
-/// seconds its DNS lookup or connect takes to fail.
+/// seconds its DNS lookup or connect takes to fail. EOF or a cancel of the
+/// request gives up the wait the same way: the request has done its work,
+/// such as opening a chat, so its reply goes out with the catalog fx has.
 pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
@@ -5082,9 +5113,10 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
         debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
         return;
     };
-    // Restoring the same session can leave its previous cancellation flag set.
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    try state.capability_resolver.refreshWithin(state.alloc, provider, .{
+    // Not the session's own cancel flag: restoring the same session can leave
+    // it set.
+    var watch = inputWatch(state);
+    const input: model_catalog.FetchInput = .{
         .access = if (state.cfg.auth_mode == .host_managed)
             .host_managed
         else
@@ -5095,8 +5127,13 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
                 active.account_id,
             ),
         .endpoint = state.cfg.gateway_models_path,
-        .cancel_flag = &cancel_flag,
-    }, gateway_provider.catalog_connect_wait_ms);
+        .cancel_flag = &watch.cancelled,
+    };
+    if (state.capability_resolver.refreshDue(provider, input.access)) watch.start();
+    defer watch.stop();
+    state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms) catch |err| switch (err) {
+        error.Cancelled => debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s}", .{active.session_id}),
+    };
 }
 
 fn commitActiveSessionProvider(
@@ -7073,6 +7110,9 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
         }
     };
     state.cfg.auth_mode = .local;
+    // `cfg` starts undefined, so the provider switch must not find a
+    // host-managed route in whatever bytes the stack held (`hostManagesRoute`).
+    state.cfg.provider_auth_mode = .local;
     state.cfg.credential_override = null;
     state.cfg.minimal_kernel = false;
     state.cfg.gateway_provider = .{
