@@ -582,7 +582,6 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
     var offset: usize = 0;
     while (command_classification.nextCommandArgument(rest, offset, digits)) |token| {
         offset = token.end;
-        if (token_starts_shell_comment(token.text)) break;
         if (options and std.mem.eql(u8, token.text, "--")) {
             options = false;
             continue;
@@ -604,10 +603,6 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
                         args.supported = false;
                         break;
                     };
-                    if (token_starts_shell_comment(pattern.text)) {
-                        args.supported = false;
-                        break;
-                    }
                     offset = pattern.end;
                 }
                 continue;
@@ -617,10 +612,6 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
                     args.supported = false;
                     break;
                 };
-                if (token_starts_shell_comment(pattern.text)) {
-                    args.supported = false;
-                    break;
-                }
                 offset = pattern.end;
                 continue;
             }
@@ -641,7 +632,6 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8, digits: command_cla
             !std.mem.eql(u8, subcommand, "clean"))
         {
             const path = command_classification.nextCommandArgument(rest, offset, digits) orelse break;
-            if (token_starts_shell_comment(path.text)) break;
             args.has_operand = true;
             offset = path.end;
             continue;
@@ -674,15 +664,12 @@ fn short_option_contains(option: []const u8, needle: u8) bool {
 fn git_subcommand(rest: []const u8, digits: command_classification.RedirectDigits) ?command_classification.Token {
     var offset: usize = 0;
     while (command_classification.nextCommandArgument(rest, offset, digits)) |token| {
-        if (token_starts_shell_comment(token.text)) return null;
         if (std.mem.eql(u8, token.text, "--")) {
-            const subcommand = command_classification.nextCommandArgument(rest, token.end, digits) orelse return null;
-            return if (token_starts_shell_comment(subcommand.text)) null else subcommand;
+            return command_classification.nextCommandArgument(rest, token.end, digits);
         }
         if (!std.mem.startsWith(u8, token.text, "-")) return token;
         if (git_global_option_takes_value(token.text)) {
             const value = command_classification.nextCommandArgument(rest, token.end, digits) orelse return null;
-            if (token_starts_shell_comment(value.text)) return null;
             offset = value.end;
             continue;
         }
@@ -749,18 +736,15 @@ fn removal_has_operand(executable: []const u8, rest: []const u8, digits: command
     var offset: usize = 0;
     while (command_classification.nextCommandArgument(rest, offset, digits)) |token| {
         offset = token.end;
-        if (token_starts_shell_comment(token.text)) return false;
         if (std.mem.eql(u8, token.text, "--help") or
             std.mem.eql(u8, token.text, "--version")) return false;
         if (std.mem.eql(u8, token.text, "--")) {
-            const operand = command_classification.nextCommandArgument(rest, offset, digits) orelse return false;
-            return !token_starts_shell_comment(operand.text);
+            return command_classification.nextCommandArgument(rest, offset, digits) != null;
         }
         if (std.mem.eql(u8, executable, "shred") and
             shred_option_takes_value(token.text))
         {
             const value = command_classification.nextCommandArgument(rest, offset, digits) orelse return false;
-            if (token_starts_shell_comment(value.text)) return false;
             offset = value.end;
             continue;
         }
@@ -776,10 +760,6 @@ fn shred_option_takes_value(option: []const u8) bool {
         std.mem.eql(u8, option, "--iterations") or
         std.mem.eql(u8, option, "--size") or
         std.mem.eql(u8, option, "--random-source");
-}
-
-fn token_starts_shell_comment(token: []const u8) bool {
-    return token.len > 0 and token[0] == '#';
 }
 
 fn is_pattern_matcher(command: []const u8) bool {
