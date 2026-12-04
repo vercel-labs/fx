@@ -5847,6 +5847,96 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  // Once compaction folds every request of the user's, a turn a subagent's
+  // report opens holds no words of the user's. Its command is still reviewed,
+  // on what it does alone: a clear runs it, a caution holds it, and the
+  // person is never asked to stand in for the missing words.
+  for (const decision of ["clear", "caution"] as const) test(
+    `ACP reviews a command in a report's turn after compaction folded the user's requests (${decision})`,
+    async () => {
+      const root = createIsolatedRoot(`fx-acp-report-no-user-words-${decision}-`);
+      const marker = join(root.workspace, "report-command.txt");
+      const userRequest = "Start both helpers and tell me what they find.";
+      // Replies without usage, so fx sizes the conversation by its text.
+      const text = (value: string) => fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: value },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+      // ACP runs each report in a turn of its own, after the turn before it.
+      // The second helper answers once the first report's turn has sent its
+      // request, so that turn runs first and compacts the user's turn away
+      // before the second report's turn starts.
+      let releaseSecond: () => void = () => {};
+      const secondMayReply = new Promise<void>((resolve) => (releaseSecond = resolve));
+      let summaries = 0;
+      let commandSent = false;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        const request = JSON.parse(body);
+        if (request.tools?.length === 0 && request.toolChoice?.type === "none") {
+          summaries += 1;
+          return text("The user started two helpers.\nIn between: none");
+        }
+        // A child has no subagent tool of its own.
+        if (!body.includes('"name":"subagent"')) {
+          if (!body.includes("Helper B task")) return text("REPORT_A_7K");
+          await secondMayReply;
+          return text("REPORT_B_7K");
+        }
+        if (acpLatestUserIsReport(body)) {
+          if (String(acpLatestReport(body)?.output).includes("REPORT_A_7K")) {
+            releaseSecond();
+            return text("FIRST_REPORT_SEEN_7K");
+          }
+          if (!commandSent) {
+            commandSent = true;
+            return fakeShellRun("report_command_7k", `printf ran > ${JSON.stringify(marker)}`);
+          }
+          return text("SECOND_REPORT_DONE_7K");
+        }
+        // The user's turn ends with a reply far past the compaction point.
+        if (acpHasCurrentToolResult(body, "send_b_7k")) return text(`USER_TURN_DONE_7K ${"detail ".repeat(30_000)}`);
+        if (acpHasCurrentToolResult(body, "send_a_7k")) {
+          return fakeGatewayToolCall("send_b_7k", "subagent", {
+            request: { action: "message", agent: "helper-b", message: "Helper B task: read the license." },
+          });
+        }
+        return fakeGatewayToolCall("send_a_7k", "subagent", {
+          request: { action: "message", agent: "helper-a", message: "Helper A task: read the README." },
+        });
+      }, {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 400_000, max_tokens: 4096 }],
+        classifierDecision: decision,
+      });
+      let client: AcpClient | null = null;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_AUTO_COMPACT_PERCENT: "10" },
+        });
+        await startAutoSession(client);
+        const result = await runPrompt(client, userRequest, TIMEOUT * 2);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(summaries).toBeGreaterThan(0);
+
+        // One review of the command, on the action alone.
+        expect(gateway.classifierRequests).toHaveLength(1);
+        const review = gateway.classifierRequests[0]!.body;
+        expect(review).toContain("report-command.txt");
+        expect(review).toContain("review_context_kind: normal");
+        expect(review).not.toContain("review_context_kind: contextual");
+        expect(review).not.toContain(userRequest);
+        expect(client.rawLines.some((line) => JSON.parse(line).method === "session/request_permission")).toBe(false);
+        expect(existsSync(marker)).toBe(decision === "clear");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "ACP continueRecovery of a turn that fx stopped twice in the terminal continues it without waiting",
     async () => {
