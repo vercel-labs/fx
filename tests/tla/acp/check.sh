@@ -349,6 +349,7 @@ AcpCatalogLoad AcpCatalogLoad-wait-under-lock-others -
 AcpCatalogLoad AcpCatalogLoad-install-stale NoStaleInstall
 AcpCatalogLoad AcpCatalogLoad-install-stale-others -
 AcpCatalogLoad AcpCatalogLoad-witness-overlap WitnessOverlap
+AcpCatalogLoad AcpCatalogLoad-witness-joiner WitnessJoinerWaits
 AcpTakeover AcpTakeover -
 AcpTakeover AcpTakeover-today temporal
 AcpTakeover AcpTakeover-today-rest -
