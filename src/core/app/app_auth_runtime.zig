@@ -24,6 +24,7 @@ const grok_oauth = @import("../auth/grok_oauth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const auth_transition = @import("../auth/auth_transition.zig");
+const experiments = @import("../config/experiments.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const catalog_failure_text = @import("../gateway/catalog_failure_text.zig");
@@ -599,12 +600,16 @@ pub fn Runtime(comptime App: type) type {
                 try app.auth.refreshSourceInventory(app.alloc);
                 break :inventory app.auth.pickerView().available_sources;
             } else @as(auth_runtime.SourceSet, .empty);
-            const logout_provider = auth_transition.decideLogoutProvider(.{
+            const logout_facts: auth_transition.LogoutFacts = .{
                 .requested = requested_provider,
                 .selected = selected_provider,
                 .active_source = app.auth.credentialSource(),
                 .available_sources = provider_inventory,
-            });
+            };
+            const logout_provider = auth_transition.decideLogoutProvider(if (experiments.on(.google))
+                logout_facts
+            else
+                auth_transition.withoutGoogle(logout_facts));
             if (logout_args.disconnect and logout_provider != .google) {
                 try writeAuthNotice(app, .{
                     .topic = "",

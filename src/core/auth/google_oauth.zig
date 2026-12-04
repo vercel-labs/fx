@@ -1208,6 +1208,10 @@ pub fn revokeToken(
     transport: oauth_transport.Provider,
     token: []const u8,
 ) !void {
+    if (!experiments.on(.google)) {
+        debug_trace.logf("auth", "Google token revoke skipped: experimental.google is off", .{});
+        return error.GoogleRevokeFailed;
+    }
     const endpoint_url = try configuredEndpoint(alloc, e2e_revoke_url_env, revoke_url);
     defer alloc.free(endpoint_url);
 
@@ -2656,6 +2660,33 @@ test "Google OAuth callback parsers handle fuzzed URLs and targets cleanly" {
 
 test "every saved input of the google_oauth_callback fuzz target starts with the length of the bytes it holds" {
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_oauth_callback);
+}
+
+test "with the google experiment off, sign-out keeps the saved Google login and sends nothing" {
+    const alloc = testing.allocator;
+    var home = try TestHome.init(alloc, &.{.{ e2e_revoke_url_env, "http://127.0.0.1:1/revoke" }});
+    defer home.deinit();
+
+    try saveTestAccount(alloc, "sub-kept", "ya29.kept", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+
+    try testing.expect(!try signOutOnDevice(alloc, null));
+    const local = try disconnectLocally(alloc, null);
+    try testing.expect(!local.local_deleted);
+    try testing.expect(local.refresh_token == null);
+    var transport = ErrorTransport(error.UnexpectedTransportCall){};
+    try testing.expectError(error.GoogleRevokeFailed, revokeToken(alloc, transport.provider(), "1//kept-refresh"));
+    const res = try disconnectAccount(alloc, transport.provider(), null);
+    try testing.expect(!res.local_deleted);
+    try testing.expect(!res.remote_revoked);
+    try testing.expectEqual(@as(usize, 0), transport.calls);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.google), &.{});
+
+    experiments.forceForTest(.google, true);
+    var kept = (try google_session.loadActiveAccount(alloc)) orelse return error.TestExpectedSavedAccount;
+    defer kept.deinit(alloc);
+    try testing.expectEqualStrings("sub-kept", kept.subject);
 }
 
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {
