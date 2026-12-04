@@ -108,7 +108,6 @@ src/libfx/agent/runtime/tests/tool_flow.zig -> src/tools/agent/ask_user_question
 src/libfx/agent/runtime/text_completion.zig -> src/core/auth/secret.zig
 src/libfx/agent/runtime/text_completion.zig -> src/core/config/model_capabilities.zig
 src/libfx/agent/runtime/text_completion.zig -> src/core/config/model_provider.zig
-src/libfx/agent/runtime/text_completion.zig -> src/core/shared/token_pass.zig
 src/libfx/agent/runtime/text_completion.zig -> src/core/gateway/token_pass_team.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/core/terminal/shell_snapshot.zig
 src/libfx/agent/runtime/tool_admission.zig -> src/core/workspace/pathing.zig
