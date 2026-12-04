@@ -2434,7 +2434,8 @@ const PickerLine = struct {
     /// The lines the row takes on a terminal `cols` columns wide that wraps
     /// it. A character that does not fit in what is left of a line starts
     /// the next one, so a wide one, such as 漢 or an emoji, can leave the
-    /// last column of a line empty.
+    /// last column of a line empty. A mark that takes no column, such as a
+    /// combining accent, stays with the character before it.
     fn wrappedLines(self: PickerLine, cols: usize) usize {
         if (cols == 0) return 1;
         var lines: usize = 1;
@@ -2444,6 +2445,7 @@ const PickerLine = struct {
             while (index < part.len) {
                 const unit = display_width.displayUnitAt(part, index);
                 index += @max(unit.byte_len, 1);
+                if (unit.cell_width == 0) continue;
                 if (col > 0 and col + unit.cell_width > cols) {
                     lines += 1;
                     col = 0;
@@ -2526,6 +2528,23 @@ test "the row picker keeps each row on one line, so Down and Up draw it again in
     const whole = try pickerFrame(alloc, &rows, 0, null, 1000);
     defer alloc.free(whole);
     try std.testing.expect(std.mem.startsWith(u8, whole, "\x1b[2K  › 1. " ++ long ++ "\n"));
+}
+
+test "the row picker counts no line for a mark that takes no column, also on a 1-column terminal" {
+    // A 2-column character overfills a 1-column line, and the accent after
+    // it still belongs to that line.
+    const accented: PickerLine = .{ .head = "", .row = "漢\u{0301}", .cut = false };
+    try std.testing.expectEqual(@as(usize, 1), accented.wrappedLines(1));
+    try std.testing.expectEqual(@as(usize, 1), accented.wrappedLines(2));
+    // Each 2-column character takes its own line, with the accent after the
+    // first one on the first line.
+    const two: PickerLine = .{ .head = "", .row = "漢\u{0301}漢", .cut = false };
+    try std.testing.expectEqual(@as(usize, 2), two.wrappedLines(1));
+    try std.testing.expectEqual(@as(usize, 2), two.wrappedLines(2));
+    // An accent on an ASCII letter at the end of a full line starts no line.
+    const ascii: PickerLine = .{ .head = "1. ", .row = "ab\u{0301}", .cut = false };
+    try std.testing.expectEqual(@as(usize, 1), ascii.wrappedLines(5));
+    try std.testing.expectEqual(@as(usize, 5), ascii.wrappedLines(1));
 }
 
 test "the row picker shows a row that fits whole and cuts a row one column longer" {
