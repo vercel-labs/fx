@@ -4683,8 +4683,12 @@ pub fn Runtime(comptime App: type) type {
             agent.session_title.deinit(app.alloc);
             app_session_runtime.Runtime(App).deinitPersistence(app, agent);
             agent.session.deinit(app.alloc);
-            agent_prompts.of(app, agent).approval.deinit(app.alloc);
-            agent_prompts.of(app, agent).question.deinit(app.alloc);
+            // Main's prompts outlive the close of the first instance, and the
+            // exit frees them again, so they go back to empty here.
+            const prompts = agent_prompts.of(app, agent);
+            prompts.approval.deinit(app.alloc);
+            prompts.question.deinit(app.alloc);
+            prompts.* = .{};
             app_permission_runtime.Runtime(App).deinitSessionGrants(app, agent);
             agent.change_tracker.deinit(std.heap.c_allocator);
             for (agent.diff_entries.items) |*entry| entry.deinit(std.heap.c_allocator);
