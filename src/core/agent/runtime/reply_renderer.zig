@@ -14,6 +14,8 @@ const Allocator = std.mem.Allocator;
 const TablePayload = assistant_presentation.TablePayload;
 const CodeBlockPayload = assistant_presentation.CodeBlockPayload;
 
+/// Whether this build renders tail previews at all.
+pub const builds_previews = assistant_presentation.builds_previews;
 pub const max_word_steps_per_chunk: usize = 32;
 pub const max_paced_tail_bytes: usize = 8 * 1024;
 

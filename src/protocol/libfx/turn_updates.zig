@@ -1043,6 +1043,8 @@ pub fn pushText(ctx: *TurnUpdates, emission: agent_runtime.TextEmission) !void {
             sendTextChunk(ctx, emission, message_id, text, null);
         },
         .assistant_rendered => {},
+        // Local to the host: no client, joiner or not, gets the held text.
+        .staged_source, .staged_dropped => {},
         .assistant_restarted => |text| deliverRestartNotice(ctx, text),
         // fx's own text about the turn is a notice for a client that shows
         // them (`tests/tla/acp/AcpNotices.tla` OperationalAsNotice).

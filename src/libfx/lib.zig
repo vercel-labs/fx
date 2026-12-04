@@ -161,6 +161,7 @@ pub const agent_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 pub const agent_tool_admission = @import("../core/agent/runtime/tool_admission.zig");
 pub const agent_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
 pub const assistant_stream = @import("../core/agent/runtime/assistant_stream.zig");
+pub const reply_renderer = @import("../core/agent/runtime/reply_renderer.zig");
 pub const cache_warmer = @import("../core/agent/runtime/cache_warmer.zig");
 pub const effort_anchor = @import("../core/agent/runtime/effort_anchor.zig");
 pub const prompt_context = @import("../core/agent/runtime/prompt_context.zig");

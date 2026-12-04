@@ -339,6 +339,14 @@ try {
     failed = true;
     console.log(`the TUI's screen says "${UNREPORTED_EDIT}": the shadow changed what the TUI shows`);
   }
+  // DrawnOnce: the TUI draws each reply once, from its messages, never also from its engine.
+  for (const marker of [LARGE_END, FINAL]) {
+    const drawn = built.screen.split(marker).length - 1;
+    if (drawn !== 1) {
+      failed = true;
+      console.log(`the TUI's screen shows ${marker} ${drawn} times: DrawnOnce needs once`);
+    }
+  }
   console.log(`fx acp sent ${acp.length} turn messages and ${session.length} from its session code; the TUI built ${tui.length}`);
   for (const message of session) console.log(`  session code, not compared: ${brief(message.params?.update ?? message.params)}`);
   const found = differences(acp.map((m) => JSON.stringify(m)), tui.map((m) => JSON.stringify(m)));

@@ -319,6 +319,13 @@ pub const StreamChunkContext = struct {
                 .{self.raw_text.items.len},
             );
         }
+        self.hooks.emit(.{ .text = .staged_dropped }) catch |err| {
+            debug_trace.logf(
+                "agent",
+                "staged assistant tail dropped kind=staged_dropped size=1 reason=emit_failed err={s}",
+                .{@errorName(err)},
+            );
+        };
         self.raw_text.clearRetainingCapacity();
         self.renderer.forgetLines();
         self.saw_visible_text = false;
@@ -524,6 +531,7 @@ fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !voi
                 );
             }
         }
+        try stream_ctx.hooks.emit(.{ .text = .{ .staged_source = chunk } });
         try pushStagedAssistantTail(stream_ctx, chunk);
         return;
     }
@@ -627,10 +635,13 @@ pub fn finishLengthLimitedToolCallCompletion(
     return rendered;
 }
 
-// Pins what a reply cut at its output limit shows when none of its text
-// streamed: the source keeps the markdown, while the shown text is the
-// normalized one, not the rendered markdown. A streamed reply shows nothing
-// more than the blocker here.
+// Pins what the engine sends for a reply cut at its output limit when none
+// of its text streamed: the source keeps the markdown, while the rendered
+// text, which fx ask shows, is the normalized one. The TUI draws no rendered
+// text: it renders the source as markdown, as for every other reply and as
+// ACP clients get it (Pranit's choice, `src/core/app/tui_reply_reader.zig`
+// "the reader renders a cut reply that streamed no text as markdown"). A
+// streamed reply sends nothing more than the blocker here.
 test "a cut reply that streamed no text shows its normalized text, and its source keeps the markdown" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -960,6 +971,7 @@ const StreamCapture = struct {
                 self.source_spans.appendAssumeCapacity(owned);
                 return;
             },
+            .staged_source, .staged_dropped => return,
             .assistant_rendered, .assistant_restarted, .operational, .turn_failure, .saved_reply => {},
         }
 
@@ -969,6 +981,7 @@ const StreamCapture = struct {
         const text = switch (emission) {
             .assistant_started => unreachable,
             .assistant_source => unreachable,
+            .staged_source, .staged_dropped => unreachable,
             .assistant_rendered => |text| text,
             .assistant_restarted => |text| text,
             .operational, .turn_failure, .saved_reply => |text| text,

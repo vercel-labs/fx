@@ -1,11 +1,12 @@
 //! The TUI's own turns as the protocol messages a joining client reads
 //! (S14c). The main agent's turns build their messages with the same
 //! functions fx acp uses (`src/protocol/libfx/turn_messages.zig`), at the
-//! same hook points, in the order the turn sends them. The TUI still draws
-//! from its own worker events (`tests/tla/acp/AcpTuiClient.tla` Mode
-//! "shadow"). The one thing the messages put on the TUI's turn is a file
-//! edit's deferred completion, so the loop reaches the point where fx acp
-//! sends that edit's completed update (`ReachesDeferred`).
+//! same hook points, in the order the turn sends them. The main agent's
+//! reply is drawn from them (`tui_reply_reader.zig`, S14c-3); its tool cards
+//! and the rest still come from its own worker events (`tests/tla/acp/
+//! AcpTuiClient.tla` Mode "shadow"). The messages also put a file edit's
+//! deferred completion on the TUI's turn, so the loop reaches the point
+//! where fx acp sends that edit's completed update (`ReachesDeferred`).
 //!
 //! With `FX_TEST_TUI_MESSAGES` set to an absolute path, each message is also
 //! written to that file as one JSON line, `{"method":...,"params":...}`, for
@@ -34,18 +35,28 @@ const libfx_steering = @import("../../protocol/libfx/libfx_steering.zig");
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const catalog_state = @import("../../libfx/lib.zig").catalog_state;
 const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
+const fx_messages = @import("../../protocol/libfx/fx_messages.zig");
+const tui_reply_reader = @import("tui_reply_reader.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
 
-/// What only the TUI knows for a turn's messages, all reads: its tool
-/// registry and the MCP tool a call runs, for a call's card, and its
-/// history, for the next compaction's number.
+/// What only the TUI knows for a turn's messages: its tool registry and the
+/// MCP tool a call runs, for a call's card, its history, for the next
+/// compaction's number, and where the reply the messages carry is drawn.
 pub const Reads = struct {
     context: *anyopaque,
     tool_registry: *const fn (context: *anyopaque) tool_dispatch.Registry,
     mcp_tool: *const fn (context: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8) ?types.McpToolName,
     history: *const fn (context: *anyopaque) []const types.HistoryTurn,
+    draw: tui_reply_reader.Draw,
+};
+
+/// How the turn ended, kept from its end until its finished prompt brings the summary.
+const TurnEnd = struct {
+    outcome: types.TurnPresentationOutcome,
+    disposition: ?types.ProviderCompletionDisposition,
+    cancel_requested: bool,
 };
 
 const State = struct {
@@ -61,6 +72,10 @@ const State = struct {
     notices: std.StringHashMapUnmanaged(void) = .empty,
     /// The running compaction's operation, as the turn's messages number it.
     compaction: ?compaction_activity.OperationId = null,
+    /// Draws the reply from the messages. Held with `write_mutex`.
+    reader: tui_reply_reader.Reader = .{},
+    /// The last turn's end, until its finished prompt.
+    turn_end: ?TurnEnd = null,
 };
 
 var state: ?*State = null;
@@ -164,6 +179,7 @@ fn takes(need: turn_sink.Need) bool {
 fn sinkDeliver(context: *anyopaque, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) anyerror!void {
     const self = stateOf(context);
     const params = if (takes(need)) with else without orelse return;
+    if (self.reads) |reads| self.reader.message(alloc, reads.draw, method, params);
     const file = self.file orelse return;
     const line = try alloc.print("{{\"method\":\"{s}\",\"params\":{s}}}\n", .{ method, params });
     defer alloc.free(line);
@@ -230,8 +246,43 @@ fn hostOf(self: *State) turn_messages.Host {
 fn noteSteeringPhase(_: *anyopaque, _: u64, _: libfx_steering.Phase) void {}
 fn noteSteeringToolsPhase(_: *anyopaque) void {}
 fn noteSteeringTool(_: *anyopaque, _: []const u8, _: bool) void {}
-fn keepTurnSummary(_: *anyopaque, _: ?types.TurnSummary) void {}
 fn noteContentFilter(_: *anyopaque) void {}
+
+/// The turn's finished prompt: the prompt's answer, which fx acp sends its
+/// client, is built here in memory, with the stop reason the turn's end gave
+/// and the summary's usage, for the reader to end the reply. It goes to no
+/// other client: a joiner gets its turn's end from the session (S14a-3).
+fn keepTurnSummary(context: *anyopaque, summary: ?types.TurnSummary) void {
+    const self = stateOf(context);
+    const reads = self.reads orelse return;
+    const ended = self.turn_end orelse return;
+    self.turn_end = null;
+    var reason = turn_messages.turnStopReason(.end_turn, ended.outcome, ended.disposition);
+    if (ended.cancel_requested) reason = .cancelled;
+    var answer: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    defer answer.deinit();
+    fx_messages.writePromptResponseWithUsage(&answer.writer, reason, .{}, summary, true, .acp) catch |err| return traced("prompt_answer", err);
+    self.write_mutex.lockUncancelable(io_mod.getIo());
+    defer self.write_mutex.unlock(io_mod.getIo());
+    self.reader.turnEnds(std.heap.c_allocator, reads.draw, answer.written());
+}
+
+/// A chunk of the reply that the response-language check holds back, local
+/// to the TUI (`tests/tla/acp/AcpTuiClient.tla` LocalStaysLocal).
+pub fn stagedSource(reads: Reads, chunk: []const u8) void {
+    const self = active() orelse return;
+    self.write_mutex.lockUncancelable(io_mod.getIo());
+    defer self.write_mutex.unlock(io_mod.getIo());
+    self.reader.stagedSource(std.heap.c_allocator, reads.draw, chunk);
+}
+
+/// The held reply was dropped, local to the TUI like `stagedSource`.
+pub fn stagedDropped(reads: Reads) void {
+    const self = active() orelse return;
+    self.write_mutex.lockUncancelable(io_mod.getIo());
+    defer self.write_mutex.unlock(io_mod.getIo());
+    self.reader.stagedDropped(std.heap.c_allocator, reads.draw);
+}
 
 /// The shadow's own record of the notices it showed, so the TUI's own record is untouched.
 fn claimContextNotice(context: *anyopaque, _: Allocator, text: []const u8) anyerror!bool {
@@ -393,8 +444,9 @@ pub fn settleCompaction(feedback: compaction_activity.Feedback) void {
 }
 
 /// The turn's end: its open cards close (`turn_messages.endTurn`), and its messages' state goes.
-pub fn endTurn(outcome: types.TurnPresentationOutcome, cancel_requested: bool) void {
+pub fn endTurn(outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition, cancel_requested: bool) void {
     const self = active() orelse return;
+    self.turn_end = .{ .outcome = outcome, .disposition = disposition, .cancel_requested = cancel_requested };
     self.turn_mutex.lockUncancelable(io_mod.getIo());
     const updates = self.updates orelse {
         self.turn_mutex.unlock(io_mod.getIo());
@@ -409,6 +461,6 @@ pub fn endTurn(outcome: types.TurnPresentationOutcome, cancel_requested: bool) v
 
 test "a unit test build makes no messages, and every hook does nothing" {
     try std.testing.expect(!enabled());
-    endTurn(.completed, false);
+    endTurn(.completed, null, false);
     commandOutput(null, .stdout, "x");
 }

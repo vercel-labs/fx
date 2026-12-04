@@ -460,6 +460,8 @@ pub fn Bindings(comptime App: type) type {
                     .record_tool_call_failed = agentRecordToolCallFailed,
                 },
                 .presentation = .{
+                    // The main agent's reply is drawn from its turn's messages (`tui_reply_reader.zig`).
+                    .render_assistant_text = !readsReplyFromMessages(agent),
                     .resolve_tool_action_display_target = if (comptime @hasDecl(App, "resolveToolActionDisplayTarget")) agentResolveToolActionDisplayTarget else null,
                     .resolve_command_placement = if (comptime @hasDecl(App, "resolveCommandPlacement")) agentResolveCommandPlacement else null,
                     .describe_tool_action = agentDescribeToolAction,
@@ -990,7 +992,7 @@ pub fn Bindings(comptime App: type) type {
         fn agentFinalizeTurn(ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             if (comptime shows_messages) if (messageReads(agent) != null) {
-                tui_messages.endTurn(outcome, agent.worker.turn_cancel_requested.load(.seq_cst));
+                tui_messages.endTurn(outcome, disposition, agent.worker.turn_cancel_requested.load(.seq_cst));
             };
             try agent.worker.pushTurnFinished(std.heap.c_allocator, .{
                 .turn_id = turn_id,
@@ -1549,7 +1551,21 @@ pub fn Bindings(comptime App: type) type {
                 .tool_registry = messageToolRegistry,
                 .mcp_tool = messageMcpTool,
                 .history = messageHistory,
+                .draw = .{ .ctx = agent, .text = messagePushReplyText, .semantic = semanticPresentationSink(agent) },
             };
+        }
+
+        /// Whether `agent`'s reply is drawn from its turn's messages, not by
+        /// its engine's render path: the main agent's is. A subagent's reply
+        /// stays on its own worker path.
+        pub fn readsReplyFromMessages(agent: *AppAgent) bool {
+            return messageReads(agent) != null;
+        }
+
+        /// The reply's rendered text, which the reader sends where the engine's render path did.
+        fn messagePushReplyText(context: *anyopaque, text: []const u8) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            try app_worker_runtime.Runtime(App).pushText(appOf(agent), agent, text);
         }
 
         fn messageToolRegistry(context: *anyopaque) @import("../../libfx/lib.zig").tool_dispatch.Registry {
@@ -1626,7 +1642,12 @@ pub fn Bindings(comptime App: type) type {
                     .assistant_presentation = .attempt_start,
                 }),
                 .assistant_source => {},
-                .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
+                // The main agent's reply comes from its messages; the engine renders only a subagent's.
+                .assistant_rendered => |text| if (!readsReplyFromMessages(agent)) {
+                    try app_worker_runtime.Runtime(App).pushText(app, agent, text);
+                },
+                .staged_source => |text| if (messageReads(agent)) |reads| tui_messages.stagedSource(reads, text),
+                .staged_dropped => if (messageReads(agent)) |reads| tui_messages.stagedDropped(reads),
                 // pushEvent copies the payload into the queue's ownership.
                 .assistant_restarted => |text| try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                     .assistant_presentation = .{ .attempt_restart = @constCast(text) },
