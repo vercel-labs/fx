@@ -65,7 +65,8 @@ def string_value(literal: str) -> str:
     """The text of a Zig string literal's contents, with its escapes decoded as
     Zig reads them: `\\xNN` is one byte and `\\u{...}` is the UTF-8 of a code
     point. An escape Zig rejects, such as a code point past U+10FFFF or a
-    surrogate, stays as written, so the path names no file."""
+    surrogate, stays as written, so the path names no file. A byte of the
+    source that is not UTF-8 stays the same byte."""
 
     def escape_bytes(match: re.Match[str]) -> bytes:
         escape = match.group(1)
@@ -74,17 +75,17 @@ def string_value(literal: str) -> str:
         if escape[0] == "u" and len(escape) > 1:
             code_point = int(escape[2:-1], 16)
             if code_point <= 0x10FFFF and not 0xD800 <= code_point <= 0xDFFF:
-                return chr(code_point).encode("utf-8")
-            return match.group(0).encode("utf-8")
-        return SIMPLE_ESCAPES.get(escape, match.group(0)).encode("utf-8")
+                return chr(code_point).encode("utf-8", "surrogateescape")
+            return match.group(0).encode("utf-8", "surrogateescape")
+        return SIMPLE_ESCAPES.get(escape, match.group(0)).encode("utf-8", "surrogateescape")
 
     out = bytearray()
     written = 0
     for match in ESCAPE.finditer(literal):
-        out += literal[written : match.start()].encode("utf-8")
+        out += literal[written : match.start()].encode("utf-8", "surrogateescape")
         out += escape_bytes(match)
         written = match.end()
-    out += literal[written:].encode("utf-8")
+    out += literal[written:].encode("utf-8", "surrogateescape")
     # Bytes that are not UTF-8 stay as the same bytes in a file name.
     return out.decode("utf-8", errors="surrogateescape")
 

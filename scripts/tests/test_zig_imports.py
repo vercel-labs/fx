@@ -85,6 +85,8 @@ class ShellScriptTests(unittest.TestCase):
             for rules in check_boundaries.RULES.values():
                 for rule in rules:
                     names = [f"{rule.folder}/{rule.door}"] if hasattr(rule, "door") else []
+                    if hasattr(rule, "module"):
+                        names.append(rule.module)
                     for sources in (getattr(rule, "sources", None), getattr(rule, "folder", None)):
                         if isinstance(sources, tuple):
                             names += list(sources)
@@ -199,6 +201,12 @@ class ReaderTests(unittest.TestCase):
         for literal, path in cases.items():
             with self.subTest(literal):
                 self.assertEqual([(1, path)], zig_imports.import_paths("const a = @import(" + literal + ");\n"))
+
+    def test_a_source_byte_that_is_not_utf8_stays_that_byte(self) -> None:
+        # Source read with surrogateescape holds such a byte as a surrogate;
+        # the decoder raised UnicodeEncodeError on it.
+        self.assertEqual("a\udcffb", zig_imports.string_value("a\udcffb"))
+        self.assertEqual([(1, "a\udcff.zig")], zig_imports.import_paths('const x = @import("a\udcff.zig");\n'))
 
     def test_a_hex_escape_that_is_not_utf8_keeps_its_byte(self) -> None:
         [(line, path)] = zig_imports.import_paths('const a = @import("\\xff.zig");\n')
