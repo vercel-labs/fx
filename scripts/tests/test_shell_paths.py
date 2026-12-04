@@ -132,11 +132,13 @@ class ShellPathTests(unittest.TestCase):
         (self.root / "elsewhere").mkdir()
         (spool / "job-1.cwd").write_text("-\n")
         (spool / "job-1.cmd").write_text("pwd > ../spool/job-1.out\n")
-        daemon = subprocess.Popen(
-            ["sh", str(TLA / "drivers" / "sandbox" / "sandbox-daemon.sh"), str(spool)],
-            cwd=self.root, env={**self.env, "OLDPWD": str(self.root / "elsewhere")},
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        )
+        errors = self.root / "daemon.err"
+        with errors.open("w") as stderr:
+            daemon = subprocess.Popen(
+                ["sh", str(TLA / "drivers" / "sandbox" / "sandbox-daemon.sh"), str(spool)],
+                cwd=self.root, env={**self.env, "OLDPWD": str(self.root / "elsewhere")},
+                stdout=subprocess.DEVNULL, stderr=stderr,
+            )
         try:
             deadline = time.monotonic() + 20
             while not (spool / "job-1.status").exists() and time.monotonic() < deadline:
@@ -144,7 +146,7 @@ class ShellPathTests(unittest.TestCase):
         finally:
             daemon.terminate()
             daemon.wait(timeout=10)
-        self.assertTrue((spool / "job-1.status").exists(), daemon.stderr.read().decode())
+        self.assertTrue((spool / "job-1.status").exists(), errors.read_text())
         self.assertEqual("0", (spool / "job-1.status").read_text().strip())
         self.assertEqual(os.path.realpath(self.root / "-"), os.path.realpath((spool / "job-1.out").read_text().strip()))
 
