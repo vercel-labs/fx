@@ -2922,29 +2922,50 @@ for (const [label, savedTeam] of [
 }
 
 tmuxTest(
-  "fx login draws a team whose name is longer than 512 bytes and signs in to it on Enter",
+  "fx login draws a team whose name is longer than 512 bytes on one line and moves over it with Down and Up",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-login-long-team-"));
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
-    // Each row was drawn through a 512-byte buffer, so a long name stopped
-    // the picker before it drew.
+    // A long name once stopped the picker before it drew, and then wrapped,
+    // so each arrow key drew the rows again below the old ones.
     oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: [
       { id: "team_123", slug: "long-team", name: `Long ${"n".repeat(600)} Team` },
       { id: "team_456", slug: "other-team", name: "Other Team" },
     ] });
+    // The lines under the picker's heading: one for each team, one marked.
+    const pickerLines = (pane: string) =>
+      pane
+        .slice(pane.lastIndexOf("Gateway access may still require"))
+        .split("\n")
+        .slice(1)
+        .map((line) => line.trimEnd())
+        .filter((line) => line.length > 0);
+    const expectPicked = (pane: string, picked: number) => {
+      const lines = pickerLines(pane);
+      expect(lines).toHaveLength(2);
+      expect(lines.filter((line) => line.includes("›"))).toEqual([lines[picked - 1]!]);
+      expect(lines[0]).toMatch(/ 1\. Long n+…$/);
+      expect(lines[1]).toMatch(/ 2\. Other Team \(other-team\)$/);
+    };
 
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
       AI_GATEWAY_API_KEY: undefined,
     }, undefined, undefined, ["login"]);
     await chooseVercelLogin(session);
     await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
-    await session.waitForPane((pane) => pane.includes("› 1. Long nnnn") && pane.includes("2. Other Team (other-team)"), TIMEOUT);
+    expectPicked(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 1. Long nnnn")), TIMEOUT), 1);
+    await session.sendKeys("Down");
+    expectPicked(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT), 2);
+    await session.sendKeys("Up");
+    expectPicked(await session.waitForPane((pane) => !pickerLines(pane).some((line) => line.includes("› 2.")), TIMEOUT), 1);
+    await session.sendKeys("Down");
+    expectPicked(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT), 2);
     await session.sendKeys("Enter");
     const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
-    expect(saved.team_id).toBe("team_123");
-    expect(saved.team_slug).toBe("long-team");
+    expect(saved.team_id).toBe("team_456");
+    expect(saved.team_slug).toBe("other-team");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,

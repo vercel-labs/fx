@@ -7,6 +7,7 @@ const chatgpt_session = @import("chatgpt_session.zig");
 const google_session = @import("google_session.zig");
 const grok_session = @import("grok_session.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const display_width = @import("../shared/display_width.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
@@ -18,11 +19,16 @@ const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
+else
+    struct {};
+const test_vt = if (builtin.is_test)
+    @import("../terminal/engine.zig")
 else
     struct {};
 
@@ -2383,38 +2389,85 @@ fn renderPickerRows(
     selected: usize,
     first_render: *bool,
 ) !void {
-    const frame = try pickerFrame(alloc, rows, selected, first_render.*);
+    const cols = terminal_env.stdoutColumns() orelse 80;
+    const frame = try pickerFrame(alloc, rows, selected, first_render.*, cols);
     defer alloc.free(frame);
     try writeStdout(frame);
     first_render.* = false;
 }
 
 /// The picker's numbered rows, with `selected` marked. After the first
-/// frame, it starts by moving the cursor back up over the rows. A row can be
-/// any length, such as a team's long name. The caller owns the returned text.
-fn pickerFrame(alloc: Allocator, rows: []const []const u8, selected: usize, first_render: bool) Allocator.Error![]u8 {
+/// frame, it starts by moving the cursor back up over the rows. The terminal
+/// counts that move in lines, so each row is cut with "…" to fit on one line
+/// of `cols` columns, such as a team's long or wide name. The caller owns
+/// the returned text.
+fn pickerFrame(alloc: Allocator, rows: []const []const u8, selected: usize, first_render: bool, cols: usize) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     if (!first_render) out.writer.print("\x1b[{d}A\r", .{rows.len}) catch return error.OutOfMemory;
+    // The last column stays empty: a line that fills it leaves the cursor
+    // waiting to wrap on some terminals.
+    const line_width = cols -| 1;
     for (rows, 0..) |row, i| {
-        const prefix = if (i == selected) "  › " else "    ";
-        out.writer.print("\x1b[2K{s}{d}. {s}\n", .{ prefix, i + 1, row }) catch return error.OutOfMemory;
+        var head_buf: [32]u8 = undefined;
+        var head: std.Io.Writer = .fixed(&head_buf);
+        head.print("{s}{d}. ", .{ if (i == selected) "  › " else "    ", i + 1 }) catch unreachable;
+        const row_width = line_width -| display_width.visibleWidth(head.buffered());
+        const shown = if (display_width.visibleWidth(row) <= row_width) row else display_width.prefixByWidth(row, row_width -| 1);
+        out.writer.print("\x1b[2K{s}{s}{s}\n", .{ head.buffered(), shown, if (shown.len < row.len) "…" else "" }) catch return error.OutOfMemory;
     }
     return out.toOwnedSlice();
 }
 
-test "the row picker draws a row longer than 512 bytes and moves back up over its rows to draw again" {
+/// Feeds `frame` to `grid` as a terminal gets it: the tty turns each "\n"
+/// into "\r\n".
+fn feedPickerFrameForTest(alloc: Allocator, grid: *test_vt.Grid, frame: []const u8) !void {
+    const bytes = try std.mem.replaceOwned(u8, alloc, frame, "\n", "\r\n");
+    defer alloc.free(bytes);
+    try grid.feed(bytes);
+}
+
+test "the row picker keeps each row on one line, so Down and Up draw it again in place" {
     const alloc = std.testing.allocator;
     const long = "Labs " ++ text_utils.repeat("x", 600) ++ " (labs)";
-    const rows = [_][]const u8{ long, "Beta (beta)" };
+    // 315 bytes and 210 columns wide.
+    const wide = text_utils.repeat("漢", 105);
+    const rows = [_][]const u8{ long, "Beta (beta)", wide };
+    var grid = try test_vt.Grid.init(alloc, 80, 10);
+    defer grid.deinit();
 
-    const first = try pickerFrame(alloc, &rows, 0, true);
-    defer alloc.free(first);
-    try std.testing.expectEqualStrings("\x1b[2K  › 1. " ++ long ++ "\n\x1b[2K    2. Beta (beta)\n", first);
+    // The first frame, then Down, Up, and Up again to the last row.
+    for ([_]struct { selected: usize, first: bool }{
+        .{ .selected = 0, .first = true },
+        .{ .selected = 1, .first = false },
+        .{ .selected = 0, .first = false },
+        .{ .selected = 2, .first = false },
+    }) |step| {
+        const frame = try pickerFrame(alloc, &rows, step.selected, step.first, 80);
+        defer alloc.free(frame);
+        try feedPickerFrameForTest(alloc, &grid, frame);
 
-    const moved = try pickerFrame(alloc, &rows, 1, false);
-    defer alloc.free(moved);
-    try std.testing.expectEqualStrings("\x1b[2A\r\x1b[2K    1. " ++ long ++ "\n\x1b[2K  › 2. Beta (beta)\n", moved);
+        var lines: [4]std.ArrayList(u8) = @splat(.empty);
+        defer {
+            for (&lines) |*line| line.deinit(alloc);
+        }
+        for (&lines, 1..) |*line, row| try grid.rowTextTrimmed(@intCast(row), line);
+        // One line for each row, with one marker, on the row picked.
+        for (lines[0..3], 0..) |line, i| {
+            const marker = if (i == step.selected) "  › " else "    ";
+            try std.testing.expect(std.mem.startsWith(u8, line.items, marker));
+            try std.testing.expect(display_width.visibleWidth(line.items) <= 79);
+        }
+        try std.testing.expect(std.mem.endsWith(u8, lines[0].items, " 1. Labs " ++ text_utils.repeat("x", 66) ++ "…"));
+        try std.testing.expect(std.mem.endsWith(u8, lines[1].items, " 2. Beta (beta)"));
+        try std.testing.expect(std.mem.endsWith(u8, lines[2].items, " 3. " ++ text_utils.repeat("漢", 35) ++ "…"));
+        try std.testing.expectEqualStrings("", lines[3].items);
+    }
+
+    // A terminal wide enough shows the whole row, past 512 bytes.
+    const whole = try pickerFrame(alloc, &rows, 0, true, 1000);
+    defer alloc.free(whole);
+    try std.testing.expect(std.mem.startsWith(u8, whole, "\x1b[2K  › 1. " ++ long ++ "\n"));
 }
 
 const TeamPickerKey = union(enum) {
