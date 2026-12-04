@@ -3,7 +3,7 @@
 // two widths and across a resize, and the places where the TUI's text meets
 // something else: a tool call after text with no final newline, a steer that
 // cuts a reply short, a reply that is restarted, a saved reply ("Done."),
-// and the same turns after a resume. The TUI is moving from the text its
+// and the same turns after a resume; and a reply that carries escape bytes. The TUI is moving from the text its
 // engine renders to text it renders itself from the protocol messages
 // (`docs/fx-architect-build/slices.md` S14c), and these screens must not
 // change on the way. Run with UPDATE_TUI_REPLY_SCREEN=1 to write the goldens.
@@ -241,6 +241,36 @@ test.skipIf(!tmuxAvailable())(
     const screen = await session.waitForReplyAndTurnEnd("PIN_REPLY_DONE", TIMEOUT);
 
     expectGolden("reply-60", normalizeScreen(screen, root.root));
+  },
+  TIMEOUT * 2,
+);
+
+// A reply that carries escape bytes: a color, a cursor move, a window title
+// and a bare control byte. The protocol's text has ANSI taken out, while the
+// engine's renderer reads the raw reply, so the screen is pinned before the
+// TUI reads the protocol's text.
+const ESCAPE_REPLY = [
+  "Plain words, then \u001b[31mred words\u001b[0m and a \u001b[2Kcleared line.",
+  "A title \u001b]0;PIN_TITLE\u0007 sequence and a bell \u0007 byte.",
+  "A cursor move \u001b[5A up, and a tab\tbetween words.",
+  "",
+  "PIN_ESCAPE_DONE",
+].join("\n");
+
+test.skipIf(!tmuxAvailable())(
+  "the TUI draws a reply that carries escape bytes the same way",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    const gateway = startDynamicFakeGateway(() => sse(chunkedReply(ESCAPE_REPLY, 5)));
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: pinEnv(root, gateway), width: 100, height: 40 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("PIN_ESCAPE write the reply");
+    const screen = await session.waitForReplyAndTurnEnd("PIN_ESCAPE_DONE", TIMEOUT);
+
+    expectGolden("escape-bytes", normalizeScreen(screen, root.root));
   },
   TIMEOUT * 2,
 );
