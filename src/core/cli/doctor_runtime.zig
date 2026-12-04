@@ -827,8 +827,8 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
     const fx_dir = home_fx_dir orelse return;
     const mods_dir = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mods" });
     defer alloc.free(mods_dir);
-    const home_agents = if (io_mod.homeDir()) |h| try profile_paths.agentsDir(alloc, h) else null;
-    defer if (home_agents) |dir| alloc.free(dir);
+    const home_agents = try std.Io.Dir.path.join(alloc, &.{ fx_dir, profile_paths.agents_dir_name });
+    defer alloc.free(home_agents);
     const user_themes = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "themes" });
     defer alloc.free(user_themes);
 
@@ -838,14 +838,14 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
         alloc.free(profile_clashes);
     }
     for (profile_clashes) |clash| {
-        try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
+        try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, profile_paths.displayText("disable or remove one of those mods, or define the profile in ~/.fx/agents"));
     }
 
     // The list /theme reads, so doctor names the same broken files.
     var theme_list = try themes.scanIn(alloc, .{ .user = user_themes, .mods = mods_dir });
     defer theme_list.deinit();
     for (theme_list.clashes) |clash| {
-        try appendModClashCheck(checks, alloc, "themes", "theme", clash.name, clash.mods, "disable or remove one of those mods, or place the theme in ~/.fx/themes");
+        try appendModClashCheck(checks, alloc, "themes", "theme", clash.name, clash.mods, profile_paths.displayText("disable or remove one of those mods, or place the theme in ~/.fx/themes"));
     }
     for (theme_list.entries) |*entry| {
         var broken = themes.brokenOf(entry) orelse continue;
@@ -877,7 +877,7 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
         alloc.free(mcp_clashes);
     }
     for (mcp_clashes) |clash| {
-        try appendModClashCheck(checks, alloc, "mcp", "MCP server", clash.server, clash.mods, "disable or remove one of those mods, or define the server in ~/.fx/mcp.json");
+        try appendModClashCheck(checks, alloc, "mcp", "MCP server", clash.server, clash.mods, profile_paths.displayText("disable or remove one of those mods, or define the server in ~/.fx/mcp.json"));
     }
 }
 
@@ -1874,4 +1874,106 @@ test "appendModAssetChecks warns on mod MCP clashes and skips profile-shadowed n
     try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
     try std.testing.expectEqualStrings("MCP server 'clash' is defined by multiple mods (alpha, beta), so neither loads", checks.items[0].detail);
     try std.testing.expectEqualStrings("disable or remove one of those mods, or define the server in ~/.fx/mcp.json", checks.items[0].fix.?);
+}
+
+test "appendModAssetChecks reads the profile folder it was given, not the ambient HOME" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "fx/mods");
+    try tmp.dir.createDirPath(io, "fx/agents/helper");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "alpha/agents/helper");
+    try tmp.dir.createDirPath(io, "beta/agents/helper");
+    const fx_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx");
+    defer alloc.free(fx_dir);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx/mods");
+    defer alloc.free(mods_dir);
+    const home_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "alpha");
+    defer alloc.free(alpha_src);
+    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "beta");
+    defer alloc.free(beta_src);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "fx/agents/helper/profile.json", .data = "{\"description\":\"user helper\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/agents/helper/profile.json", .data = "{\"description\":\"alpha helper\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/mod.json", .data = "{\"name\":\"beta\",\"version\":\"1.0.0\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/agents/helper/profile.json", .data = "{\"description\":\"beta helper\"}" });
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_dir);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var checks: std.ArrayList(Check) = .empty;
+    defer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+    // The user's helper in fx_dir shadows both mods' helper, so no clash is reported,
+    // even though HOME has no profile of that name.
+    try appendModAssetChecks(&checks, alloc, fx_dir);
+    try std.testing.expectEqual(@as(usize, 0), checks.items.len);
+}
+
+test "doctor's mod clash fixes name $FX_HOME for each folder FX_HOME moves" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "fx/mods");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "alpha/agents/helper");
+    try tmp.dir.createDirPath(io, "alpha/themes");
+    try tmp.dir.createDirPath(io, "beta/agents/helper");
+    try tmp.dir.createDirPath(io, "beta/themes");
+    const fx_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx");
+    defer alloc.free(fx_dir);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx/mods");
+    defer alloc.free(mods_dir);
+    const home_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "alpha");
+    defer alloc.free(alpha_src);
+    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "beta");
+    defer alloc.free(beta_src);
+
+    const theme = "{\"type\":\"dark\",\"colors\":{\"inline_code\":\"#FF0000\",\"dim\":\"#FF0000\",\"hint\":\"#FF0000\"}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"web\":{\"command\":\"bin/a\"}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/mod.json", .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"mcp\":{\"web\":{\"command\":\"bin/b\"}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/agents/helper/profile.json", .data = "{\"description\":\"alpha helper\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/agents/helper/profile.json", .data = "{\"description\":\"beta helper\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/themes/clash.json", .data = theme });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/themes/clash.json", .data = theme });
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_dir);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try profile_paths.useFxHome(fx_dir, home_dir);
+    defer profile_paths.resetFxHomeForTest();
+
+    var checks: std.ArrayList(Check) = .empty;
+    defer {
+        for (checks.items) |*entry| entry.deinit(alloc);
+        checks.deinit(alloc);
+    }
+    try appendModAssetChecks(&checks, alloc, fx_dir);
+    try std.testing.expectEqual(@as(usize, 3), checks.items.len);
+    try std.testing.expectEqualStrings("disable or remove one of those mods, or define the profile in $FX_HOME/agents", checks.items[0].fix.?);
+    try std.testing.expectEqualStrings("disable or remove one of those mods, or place the theme in $FX_HOME/themes", checks.items[1].fix.?);
+    try std.testing.expectEqualStrings("disable or remove one of those mods, or define the server in $FX_HOME/mcp.json", checks.items[2].fix.?);
 }
