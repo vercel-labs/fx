@@ -8723,14 +8723,15 @@ fn appendAuthorizedVisionAttemptIds(
     {
         return false;
     }
+    var request_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer request_arena.deinit();
     const request = runtime_vision_contracts.parse_vision_request(
-        alloc,
+        request_arena.allocator(),
         call.arguments_json,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
-    defer request.deinit(alloc);
     const image_ids = request.image_ids() orelse return false;
     const authorized = image_attachments.resolve_authorized_images(
         alloc,
@@ -16481,6 +16482,29 @@ test "malformed duplicate unauthorized and path Vision calls settle no image ids
         &catalog,
     ));
     try std.testing.expectEqual(@as(usize, 0), settled_ids.items.len);
+}
+
+test "Vision attempt ids keep the parsed request out of the turn arena" {
+    const padded = "{\"focus\":\"x\",\"paths\":[\"a.png\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    var settled_ids: std.ArrayList(usize) = .empty;
+    defer settled_ids.deinit(std.testing.allocator);
+
+    const refused = ToolCall{
+        .id = "vision-padded",
+        .name = "vision",
+        .arguments_json = padded,
+        .argument_integrity = .valid,
+        .provenance = .fx_local,
+    };
+    try std.testing.expect(!try appendAuthorizedVisionAttemptIds(
+        turn.allocator(),
+        &settled_ids,
+        refused,
+        &.{},
+    ));
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "eb03: append_steering_guidance carries SteeringMessage.input_id onto ChatMessage" {
