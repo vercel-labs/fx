@@ -1952,20 +1952,22 @@ fn updateNoticeHyperlinkState(fragment: []const u8, active: *?[]const u8) void {
     while (std.mem.findPos(u8, fragment, offset, notice_osc8_prefix)) |start| {
         const sequence_end = display_width.ansiSequenceEnd(fragment, start);
         if (sequence_end <= start or sequence_end > fragment.len) return;
+        offset = sequence_end;
         const sequence = fragment[start..sequence_end];
+        // A sequence that the terminal reads as no link, with no terminator
+        // or no second `;`, changes nothing, and the links after it still count.
         const terminator_len: usize = if (sequence[sequence.len - 1] == 0x07)
             1
         else if (sequence.len >= 2 and sequence[sequence.len - 2] == 0x1b and sequence[sequence.len - 1] == '\\')
             2
         else
-            return;
+            continue;
         const payload = sequence[notice_osc8_prefix.len .. sequence.len - terminator_len];
-        const separator = std.mem.findScalar(u8, payload, ';') orelse return;
+        const separator = std.mem.findScalar(u8, payload, ';') orelse continue;
         active.* = if (separator + 1 == payload.len)
             null
         else
             sequence;
-        offset = sequence_end;
     }
 }
 
@@ -4417,6 +4419,42 @@ test "tool status preview closes a link that its cut leaves open before the mark
         defer alloc.free(out);
         try std.testing.expectEqualStrings(case.want, out);
     }
+}
+
+test "a malformed link escape does not stop the link tracker" {
+    // No second `;`: the terminal reads no link, and the link after it counts.
+    try std.testing.expect(linkOpenAfter("\x1b]8;https://bad\x1b\\aa\x1b]8;;https://example.com\x1b\\bb"));
+    // A link that closes after a malformed escape is closed.
+    try std.testing.expect(!linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad\x07bb\x1b]8;;\x1b\\cc"));
+    // The malformed escape itself opens and closes nothing.
+    try std.testing.expect(linkOpenAfter("\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad\x1b\\bb"));
+    try std.testing.expect(!linkOpenAfter("aa\x1b]8;bad\x1b\\bb"));
+}
+
+test "tool status cuts read past a malformed link escape" {
+    const alloc = std.testing.allocator;
+    // The preview still closes the link that opens after a malformed escape.
+    const preview = try formatToolStatusPreview(
+        alloc,
+        "first\n\x1b]8;bad\x1b\\\x1b]8;;https://example.com\x1b\\aaaaaaaaaaaaaaaaaaaa done",
+        11,
+    );
+    defer alloc.free(preview);
+    try std.testing.expectEqualStrings(
+        "first\n  \x1b]8;bad\x1b\\\x1b]8;;https://example.com\x1b\\aaaaaa\x1b]8;;\x1b\\...\x1b[0m",
+        preview,
+    );
+    // The compact row does not close again a link that closed after one.
+    const compact = try formatCompactCommandStatus(
+        alloc,
+        "\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad\x1b\\\x1b]8;;\x1b\\ bbbbbbbbbb",
+        6,
+    );
+    defer alloc.free(compact);
+    try std.testing.expectEqualStrings(
+        "\x1b]8;;https://example.com\x1b\\aa\x1b]8;bad\x1b\\\x1b]8;;\x1b\\ bb\u{2026}\x1b[0m",
+        compact,
+    );
 }
 
 test "compact tool status closes a link that its cut leaves open before the marker" {
