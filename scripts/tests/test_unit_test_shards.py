@@ -13,6 +13,7 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 from scripts import unit_test_shards as shards
+from scripts import zig_facts
 from scripts.tests.workflow_text import workflow_files
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -184,27 +185,43 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertEqual({"a": 3}, shards.test_files(src))
 
     def test_only_the_white_space_zig_reads_separates_test_from_its_name(self) -> None:
-        # Python's \s also takes a form feed, a vertical tab, and a no-break
-        # space, which Zig rejects (scripts/zig_imports.py WHITESPACE).
+        # Zig reads a space, a tab, a carriage return, or a line feed there,
+        # and rejects a file with a form feed, a vertical tab, or a no-break
+        # space, which Python's \s also takes.
         with tempfile.TemporaryDirectory() as tmp:
-            path = pathlib.Path(tmp) / "a.zig"
-            path.write_text('test\x0c"ff" {}\ntest\x0b"vt" {}\ntest\u00a0"nbsp" {}\ntest\t"tab" {}\ntest\r\n"crlf" {}\n', encoding="utf-8")
-            self.assertEqual(["tab", "crlf"], shards._named_tests(path))
+            root = pathlib.Path(tmp)
+            path = root / "a.zig"
+            path.write_text('test\t"tab" {}\ntest\r\n"crlf" {}\ntest \n  "lf" {}\n', encoding="utf-8")
+            self.assertEqual(["tab", "crlf", "lf"], shards.named_tests(root, [path])[path])
+            for space in ("\x0c", "\x0b", "\u00a0"):
+                with self.subTest(space=repr(space)):
+                    path.write_text(f'test{space}"x" {{}}\n', encoding="utf-8")
+                    with self.assertRaisesRegex(shards.SourceError, r"^src/a\.zig: Zig cannot parse it"):
+                        shards.named_tests(root, [path])
 
-    def test_an_unclosed_test_name_ends_at_its_line(self) -> None:
+    def test_a_test_is_named_as_zig_names_it_in_any_container(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            path = pathlib.Path(tmp) / "a.zig"
-            path.write_text('test "abc\nconst x = 1;\ntest "real" {}\ntest "a\\\ntest "b" {}\n', encoding="utf-8")
-            self.assertEqual(["real", "b"], shards._named_tests(path))
+            root = pathlib.Path(tmp)
+            path = root / "a.zig"
+            path.write_text('const S = struct {\n    test "nested" {}\n};\ntest "a \\"b\\" \\x41" {}\ntest @"quoted name" {}\ntest {}\n', encoding="utf-8")
+            self.assertEqual(["nested", 'a "b" A', "quoted name"], shards.named_tests(root, [path])[path])
+
+    def test_a_file_zig_cannot_parse_fails_with_its_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            path = root / "a.zig"
+            path.write_text('test "abc\nconst x = 1;\ntest "real" {}\n', encoding="utf-8")
+            with self.assertRaisesRegex(shards.SourceError, r"^src/a\.zig: Zig cannot parse it: line 1: "):
+                shards.named_tests(root, [path])
 
     def test_finding_named_tests_is_linear_on_blank_lines(self) -> None:
-        # An indent pattern that may cross lines scans every blank line after
-        # each line start, which is quadratic: seconds at this size.
+        zig_facts.tool()
         with tempfile.TemporaryDirectory() as tmp:
-            path = pathlib.Path(tmp) / "a.zig"
+            root = pathlib.Path(tmp)
+            path = root / "a.zig"
             path.write_text(" \n" * 40_000 + "const x = 1;\n", encoding="utf-8")
             start = time.perf_counter()
-            self.assertEqual([], shards._named_tests(path))
+            self.assertEqual([], shards.named_tests(root, [path])[path])
             elapsed = time.perf_counter() - start
         self.assertLess(elapsed, 1.0, f"took {elapsed:.2f} s")
 
@@ -365,7 +382,7 @@ class UnitTestShardTests(unittest.TestCase):
                 # A stale entry would hide a file's tests from every shard.
                 path = REPO_ROOT / "src" / f"{namespace}.zig"
                 self.assertTrue(path.is_file())
-                self.assertTrue(shards._named_tests(path))
+                self.assertTrue(shards.named_tests(REPO_ROOT / "src", [path])[path])
                 self.assertNotIn(f'@import("{namespace}.zig")', text)
         main = (REPO_ROOT / "src" / "main.zig").read_text(encoding="utf-8")
         self.assertRegex(main, r'(?m)^test \{\n(?:    .*\n)*?    _ = @import\("unit_test_files\.zig"\);')
@@ -535,6 +552,16 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertNotIn("\x1b", stderr.getvalue())
         self.assertNotIn("\x07", stderr.getvalue())
         self.assertIn("imports src/missing\\x1b]52;c;aGk=\\x07.zig, which is gone", stderr.getvalue())
+
+    def test_a_file_zig_cannot_read_stops_every_command_with_its_reason(self) -> None:
+        error = shards.SourceError("src/a\x1b[2J.zig: Zig cannot parse it: line 1: expected 'an identifier', found invalid bytes")
+        for command in (["filters", "0", "3"], ["check", "3"], ["imports"]):
+            with self.subTest(command=command):
+                stderr = io.StringIO()
+                with mock.patch.object(shards, "test_names", side_effect=error), redirect_stderr(stderr):
+                    status = shards.run(["unit_test_shards", *command])
+                self.assertEqual(2, status)
+                self.assertEqual("error: src/a\\x1b[2J.zig: Zig cannot parse it: line 1: expected 'an identifier', found invalid bytes\n", stderr.getvalue())
 
     def test_a_list_line_that_is_not_utf8_is_checked_and_printed_safely(self) -> None:
         # The list file keeps its bytes, so check names the line instead of crashing.

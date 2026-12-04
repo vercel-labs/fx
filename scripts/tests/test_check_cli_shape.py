@@ -180,59 +180,85 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertIn(fragment, problems[0].message)
 
     def test_only_the_white_space_zig_reads_separates_tokens(self) -> None:
-        # Python's \s also takes a form feed, a vertical tab, and a no-break
-        # space, which Zig rejects (scripts/zig_imports.py WHITESPACE).
-        for space in ("\t", "\r\n    ", " "):
-            with self.subTest(space=repr(space)):
-                self.assertEqual(["--x"], check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}))
-                self.assertIsNotNone(check_cli_shape.TEST_START.match(f'{space.strip(" ")}test "x" {{'))
-        for space in ("\x0c", "\x0b", "\u00a0"):
-            with self.subTest(space=repr(space)):
-                self.assertEqual([], check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}))
-                self.assertIsNone(check_cli_shape.TEST_START.match(f'{space}test "x" {{'))
+        # Python's \s also takes a form feed, a vertical tab, a no-break space,
+        # and other Unicode spaces, which Zig rejects (scripts/zig_imports.py
+        # WHITESPACE).
+        def fn_lines(space: str) -> list[check_cli_shape.Line]:
+            header = f"pub{space}fn{space}collect{space}() void {{"
+            return [check_cli_shape.Line("a.zig", 1, header, header), check_cli_shape.Line("a.zig", 2, "}", "}")]
 
-    def test_code_only_is_linear_on_unclosed_quotes(self) -> None:
-        # One line of 20,000 unclosed quote pairs. A closed-only pattern
-        # retries from every quote, which is quadratic: seconds here.
-        cases = {
-            "double": '"\\' * 20_000,
-            "single then double": "'\"\\" * 20_000,
-            # A closed-only char pattern backtracks over each way to pair these.
-            "backslashes in a char": "'" + "\\" * 40,
-            "backslashes in a string": '"' + "\\" * 40,
-        }
-        for label, line in cases.items():
+        def found(space: str) -> dict[str, object]:
+            flags = {"flag": "--x"}
+            return {
+                "literal first": check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x"{space}, arg)', {}),
+                "literal second": check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}arg,{space}"--x")', {}),
+                "startsWith": check_cli_shape.compared_flags(f'std.mem.startsWith(u8,{space}arg,{space}"--x=")', {}),
+                "constant second": check_cli_shape.compared_flags(f"std.mem.eql(u8,{space}arg,{space}flag)", flags),
+                "constant first": check_cli_shape.compared_flags(f"std.mem.eql(u8,{space}flag{space}, arg)", flags),
+                "flag constant": check_cli_shape.FLAG_CONSTANT.findall(f'const{space}flag{space}={space}"--x";'),
+            }
+
+        for space in (" ", "\t", " \t  "):
+            with self.subTest(space=repr(space)):
+                self.assertEqual(
+                    {
+                        "literal first": ["--x"],
+                        "literal second": ["--x"],
+                        "startsWith": ["--x="],
+                        "constant second": ["--x"],
+                        "constant first": ["--x"],
+                        "flag constant": [("flag", "--x")],
+                    },
+                    found(space),
+                )
+                self.assertEqual(2, len(check_cli_shape.function_body(fn_lines(space), "collect")))
+        for space in ("\x0c", "\x0b", "\x1c", "\x1f", "\x85", "\u00a0", "\u2003", "\u3000"):
+            with self.subTest(space=repr(space)):
+                self.assertEqual({name: [] for name in found(" ")}, found(space))
+                with self.assertRaises(check_cli_shape.ShapeSourceError):
+                    check_cli_shape.function_body(fn_lines(space), "collect")
+
+    def test_a_line_ends_only_where_zig_ends_it(self) -> None:
+        # Zig reads U+2028 and U+0085 in a comment as text, where Python's
+        # str.splitlines() starts a line, which moved every line after it.
+        path = "src/core/cli/extra.zig"
+        self.files[path] = '// a note\u2028that Zig reads\u0085as one line\nfn f(arg: []const u8) bool {\n    return std.mem.eql(u8, arg, "--other");\n}\n'
+        problems = self.run_check()
+        self.assertOnly(problems, "parsing", "--other is compared with an argument by hand")
+        self.assertEqual((path, 3), (problems[0].path, problems[0].number))
+
+    def test_a_file_zig_cannot_parse_stops_the_check_with_its_reason(self) -> None:
+        # Zig rejects a form feed or a vertical tab even in a comment, so the
+        # check reads such a file no further than Zig does.
+        path = "src/core/cli/extra.zig"
+        for label, text in {
+            "form feed": "// a\x0cb\nfn f() void {}\n",
+            "vertical tab": "fn\x0bf() void {}\n",
+            "no-break space": "fn\u00a0f() void {}\n",
+            "unclosed strings": 'const s = "\\' * 20_000 + "\n",
+        }.items():
             with self.subTest(label):
+                self.files[path] = text
                 start = time.perf_counter()
-                check_cli_shape.code_only(line)
-                elapsed = time.perf_counter() - start
-                self.assertLess(elapsed, 1.0, f"{label} took {elapsed:.2f} s")
+                with self.assertRaisesRegex(check_cli_shape.ShapeSourceError, r"^src/core/cli/extra\.zig: Zig cannot parse it: line 1: "):
+                    self.run_check()
+                self.assertLess(time.perf_counter() - start, 5.0)
 
-    def test_code_only_drops_strings_chars_and_comments_and_keeps_code(self) -> None:
-        self.assertEqual('f("", \' \') {', check_cli_shape.code_only('f("{", \'}\') {'))
-        self.assertEqual('x = ""; {', check_cli_shape.code_only('x = "a\\\\"; {'))
-        self.assertEqual("x = 1; ", check_cli_shape.code_only('x = 1; // "{'))
-        self.assertEqual('x = ""', check_cli_shape.code_only('x = "a { b'))
-        self.assertEqual("x = ' '", check_cli_shape.code_only("x = 'a { b"))
-        self.assertEqual("if (c == ' ') {", check_cli_shape.code_only("if (c == '\"') {"))
-        self.assertEqual('x = ""; {', check_cli_shape.code_only('x = "\'"; {'))
+    def test_a_test_in_a_nested_container_is_skipped_too(self) -> None:
+        self.files["src/core/cli/extra.zig"] = 'const S = struct {\n    test "nested" {\n        _ = std.mem.eql(u8, arg, "--in-a-nested-test");\n    }\n};\n'
+        self.assertEqual([], self.run_check())
 
-    def test_code_only_reads_a_quote_inside_a_char_before_a_string(self) -> None:
-        self.assertEqual("if (c == ' ') f(\"\"); {", check_cli_shape.code_only("if (c == '\"') f(\"}\"); {"))
-
-    def test_code_only_ends_an_unclosed_literal_after_a_backslash(self) -> None:
-        self.assertEqual('x = ""', check_cli_shape.code_only('x = "a\\'))
-        self.assertEqual("x = ' '", check_cli_shape.code_only("x = 'a\\"))
-        self.assertEqual("    ", check_cli_shape.code_only("    \\\\ {"))
-
-    def test_code_only_drops_a_multiline_string_line_only_to_its_end(self) -> None:
-        self.assertEqual("\ny = {", check_cli_shape.code_only("\\\\ x\ny = {"))
-        self.assertEqual("const s = ", check_cli_shape.code_only("const s = \\\\ab {"))
-        self.assertEqual('x = ""', check_cli_shape.code_only('x = "\\\\ {"'))
-
-    def test_code_only_never_crosses_a_line(self) -> None:
-        self.assertEqual('x = ""\ny = {', check_cli_shape.code_only('x = "a\ny = {'))
-        self.assertEqual("x = ' '\ny = {", check_cli_shape.code_only("x = 'a\ny = {"))
+    def test_a_function_body_ends_at_its_own_brace_whatever_its_literals_and_comments_hold(self) -> None:
+        # Zig's tokenizer says which text is code (scripts/zig_facts.py), so a
+        # brace in a string, a char, a comment, or a multiline string counts
+        # for nothing: the body neither ends early nor runs into the next one.
+        self.edit(
+            check_cli_shape.CONFIG_RUNTIME,
+            '    if (root.object.get("model")) |value| {\n',
+            "    const open = \"{\";\n    const close = '}';\n    // a } in a comment\n    const doc =\n        \\\\ } {\n    ;\n"
+            '    _ = .{ open, close, doc };\n    if (root.object.get("theme")) |_| {}\n    if (root.object.get("model")) |value| {\n',
+        )
+        self.assertOnly(self.run_check(), "warnings", '"theme" is profile-only')
 
     def test_clean_tree_passes_and_test_blocks_are_ignored(self) -> None:
         self.assertEqual([], self.run_check())

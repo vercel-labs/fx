@@ -2,12 +2,12 @@
 
 Every repository script that reads Zig source gets its facts here, so it
 reads the source the way Zig does: scripts/zig_facts.zig parses each file
-with std.zig.Ast and reports its imports, top-level tests, container-level
-variables, std.mem.eql calls, and the file with its comments and strings
-blanked (see that file for the exact facts). The first use builds the tool
-once, in ReleaseSafe, into fx-zig-facts/ in Zig's global cache, keyed by its
-source and the Zig version, so every checkout shares the build; later uses
-run that binary.
+with std.zig.Ast and reports its imports, its tests with their names,
+container-level variables, std.mem.eql calls, and the file with its comments
+and strings blanked (see that file for the exact facts). The first use builds
+the tool once, in ReleaseSafe, into fx-zig-facts/ in Zig's global cache, keyed
+by its source and the Zig version, so every checkout shares the build; later
+uses run that binary.
 
 Each name, path, and text keeps its exact bytes: a byte that is not UTF-8
 is held as a surrogate, as os.fsdecode holds it.
@@ -48,6 +48,16 @@ class EqlCall:
 
 
 @dataclass(frozen=True)
+class Test:
+    """One test block, in any container: its first and last lines, and its
+    name as Zig names it, or None for a test with no name."""
+
+    first: int
+    last: int
+    name: str | None
+
+
+@dataclass(frozen=True)
 class Facts:
     """What Zig reads in one file. `error` is set when Zig cannot parse it or
     rejects an @import path in it, and the other facts are then empty."""
@@ -55,7 +65,7 @@ class Facts:
     path: str
     error: str | None
     imports: tuple[tuple[int, str], ...] = ()
-    tests: tuple[tuple[int, int], ...] = ()
+    tests: tuple[Test, ...] = ()
     globals: tuple[int, ...] = ()
     eql: tuple[EqlCall, ...] = ()
     code: str | None = None
@@ -157,7 +167,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False) -> dict[str, Fact
             path,
             None,
             imports=tuple((number, text(target)) for number, target in entry["imports"]),
-            tests=tuple((first, last) for first, last in entry["tests"]),
+            tests=tuple(Test(first, last, None if name is None else text(name)) for first, last, name in entry["tests"]),
             globals=tuple(entry["globals"]),
             eql=tuple(
                 EqlCall(number, bool(in_test), tuple((value[0], *(text(part) for part in value[1:])) for value in values))

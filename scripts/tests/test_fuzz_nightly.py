@@ -5,7 +5,6 @@ import io
 import json
 import pathlib
 import posixpath
-import re
 import tempfile
 import unittest
 from unittest import mock
@@ -154,8 +153,11 @@ class RegistryTests(unittest.TestCase):
         # `zig build fuzz` keeps each test whose name contains a registered
         # name, and confirm_reproducer replays raw candidates that way, so any
         # other test it keeps can fail on a harmless candidate and be blamed.
-        named_test = re.compile(r'^[ \t]*test\s+"((?:[^"\\\n]|\\.)*)"', re.MULTILINE)
-        names = [name for path in (fuzz_nightly.REPO_ROOT / "src").rglob("*.zig") for name in named_test.findall(path.read_text())]
+        # Each test named as Zig names it, read by Zig's own parser.
+        src = fuzz_nightly.REPO_ROOT / "src"
+        facts = zig_facts.read(src, [path.relative_to(src).as_posix() for path in sorted(src.rglob("*.zig"))])
+        names = [test.name for found in facts.values() for test in found.tests if test.name is not None]
+        self.assertEqual([], [found.path for found in facts.values() if found.error is not None])
         for target in load_targets():
             with self.subTest(target=target.name):
                 self.assertEqual([target.test], [name for name in names if target.test in name])

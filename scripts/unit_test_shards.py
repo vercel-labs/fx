@@ -38,7 +38,7 @@ import sys
 from collections import defaultdict
 
 from scripts import zig_facts
-from scripts.zig_imports import WHITESPACE, display
+from scripts.zig_imports import display
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -105,30 +105,35 @@ OUTSIDE_FX_TESTS = {
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
 
-# A named test: `test "description"` or `test identifier`. A description that
-# is not closed on its line names no test, and the indent before `test` stays
-# on its line: one that crossed lines would rescan every blank line after each
-# line start, which is quadratic.
-_NAMED_TEST = re.compile(rf'^[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+class SourceError(Exception):
+    """A file Zig cannot read, with Zig's reason."""
 
 
-def _named_tests(path: pathlib.Path) -> list[str]:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return [described or identifier for described, identifier in _NAMED_TEST.findall(text)]
+def named_tests(src: pathlib.Path, paths: list[pathlib.Path]) -> dict[pathlib.Path, list[str]]:
+    """The name of each named test in each file of `paths`, in any container,
+    as Zig names it: `test "description"` decoded, or `test identifier`. Zig's
+    own parser reads every file in one run (scripts/zig_facts.py)."""
+    facts = zig_facts.read(src, [path.relative_to(src).as_posix() for path in paths])
+    found = {}
+    for path in paths:
+        read = facts[path.relative_to(src).as_posix()]
+        if read.error is not None:
+            raise SourceError(f"src/{path.relative_to(src).as_posix()}: {read.error}")
+        found[path] = [test.name for test in read.tests if test.name is not None]
+    return found
 
 
 def test_names(src: pathlib.Path = SRC) -> dict[str, list[str]]:
     """Maps each file with named tests in fx's own test binary, as its path
     from src/ without `.zig`, to its test descriptions."""
-    names = {}
-    for path in sorted(src.rglob("*.zig")):
-        namespace = path.relative_to(src).with_suffix("").as_posix()
-        if namespace in OUTSIDE_FX_TESTS:
-            continue
-        found = _named_tests(path)
-        if found:
-            names[namespace] = found
-    return names
+    # The list this script writes holds one unnamed test, and imports_problems
+    # reads it line by line.
+    paths = [
+        path
+        for path in sorted(src.rglob("*.zig"))
+        if path.relative_to(src).with_suffix("").as_posix() not in OUTSIDE_FX_TESTS and path != src / IMPORTS_FILE
+    ]
+    return {path.relative_to(src).with_suffix("").as_posix(): found for path, found in named_tests(src, paths).items() if found}
 
 
 def test_files(src: pathlib.Path = SRC) -> dict[str, int]:
@@ -371,7 +376,7 @@ def outside_problems(
         if not path.is_file():
             found.append(f"OUTSIDE_FX_TESTS names src/{namespace}.zig, which is missing")
             continue
-        if not _named_tests(path):
+        if not named_tests(src, [path])[path]:
             found.append(f"OUTSIDE_FX_TESTS names src/{namespace}.zig, which has no named tests")
             continue
         if build_name not in TEST_STEP_BUILDS:
@@ -429,6 +434,14 @@ def main(argv: list[str]) -> int:
 
 
 def run(argv: list[str]) -> int:
+    try:
+        return run_command(argv)
+    except (SourceError, zig_facts.FactsError) as error:
+        print(f"error: {display(str(error))}", file=sys.stderr)
+        return 2
+
+
+def run_command(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "filters":
         for value in filters(test_files(), int(argv[2]), int(argv[3])):
             print(f"-Dtest-filter={value}")
@@ -436,12 +449,7 @@ def run(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "check":
         names = test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
-        try:
-            outside = outside_problems()
-        except zig_facts.FactsError as error:
-            print(f"error: {display(str(error))}", file=sys.stderr)
-            return 2
-        found = imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
+        found = imports_problems(SRC, files) + outside_problems() + problems(files, int(argv[2]), names)
         # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)

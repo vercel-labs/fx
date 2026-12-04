@@ -32,6 +32,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts import zig_facts
 from scripts.zig_imports import WHITESPACE
 
 REGISTRY = "scripts/cli_shape_registry.json"
@@ -78,7 +79,6 @@ LIBFX_MODEL_FIELD = re.compile(r"^\s+([a-z][A-Za-z]*)\??:")
 LIBFX_PROVIDER_TYPES = ("FxGatewayProvider", "FxSubscriptionProvider", "FxCustomProvider")
 TOP_LEVEL_KEY_READ = re.compile(r'\broot\.object\.(?:get|getPtr|contains)\("([^"]+)"\)')
 SETTING_ENTRY = re.compile(r'\.name = "([^"]+)", \.where = \.([a-z_]+)')
-TEST_START = re.compile(rf"^{WHITESPACE}*test\b")
 HAND_FLAG = r'(-{1,2}[A-Za-z][A-Za-z0-9-]*=?)'
 # `eql(u8, arg, "--x")` and `eql(u8, "--x", arg)`.
 HAND_COMPARE = re.compile(rf'(?:eql|startsWith)\(u8,{WHITESPACE}*[^,"]+,{WHITESPACE}*"' + HAND_FLAG + '"')
@@ -86,15 +86,6 @@ HAND_COMPARE_FIRST = re.compile(rf'(?:eql|startsWith)\(u8,{WHITESPACE}*"' + HAND
 # A flag kept in a named constant, such as `const resume_short_flag = "-r";`.
 FLAG_CONSTANT = re.compile(rf'\bconst{WHITESPACE}+(\w+){WHITESPACE}*={WHITESPACE}*"' + HAND_FLAG + '";')
 CLI_DIR = "src/core/cli"
-# A string, a char literal, a multiline string line, or a line comment, read
-# left to right in one pass so a quote inside one cannot start another. None
-# runs past its line. A string or char literal that is not closed runs to the
-# line's end: a closed-only pattern would retry from each quote in the line,
-# which is quadratic.
-LITERAL_OR_COMMENT = re.compile(
-    r'"(?:[^"\\\n]|\\.?)*(?:"|$)|\'(?:[^\'\\\n]|\\.?)*(?:\'|$)|\\\\.*|//.*',
-    re.MULTILINE,
-)
 
 
 @dataclass(frozen=True)
@@ -120,33 +111,19 @@ class ShapeSourceError(Exception):
     """The source no longer has the structure the check reads."""
 
 
-def code_only(text: str) -> str:
-    """Drop strings, character literals, multiline string lines, and comments
-    so braces can be counted."""
-    def blank(match: re.Match[str]) -> str:
-        return {'"': '""', "'": "' '"}.get(match.group(0)[0], "")
-
-    return LITERAL_OR_COMMENT.sub(blank, text)
-
-
-def non_test_lines(path: str, text: str) -> list[Line]:
-    """Every line outside `test` blocks, which use odd arguments on purpose."""
-    lines: list[Line] = []
-    depth = 0
-    in_test = False
-    opened = False
-    for number, raw in enumerate(text.splitlines(), 1):
-        code = code_only(raw)
-        if not in_test and TEST_START.match(raw):
-            in_test, depth, opened = True, 0, False
-        if in_test:
-            depth += code.count("{") - code.count("}")
-            opened = opened or depth > 0
-            if opened and depth <= 0:
-                in_test = False
-            continue
-        lines.append(Line(path, number, raw, code))
-    return lines
+def non_test_lines(path: str, text: str, facts: zig_facts.Facts) -> list[Line]:
+    """Every line outside `test` blocks, which use odd arguments on purpose,
+    with its code: Zig's parser finds the test blocks and its tokenizer the
+    code (scripts/zig_facts.py), and a line ends at a line feed, as Zig
+    counts lines."""
+    if facts.error is not None or facts.code is None:
+        raise ShapeSourceError(f"{path}: {facts.error or 'Zig gave no code view'}")
+    in_test = {number for test in facts.tests for number in range(test.first, test.last + 1)}
+    return [
+        Line(path, number, raw, code)
+        for number, (raw, code) in enumerate(zip(text.split("\n"), facts.code.split("\n")), 1)
+        if number not in in_test
+    ]
 
 
 def compared_flags(text: str, constants: dict[str, str]) -> list[str]:
@@ -211,8 +188,19 @@ class Checker:
 
     def lines(self, path: str) -> list[Line]:
         if path not in self.cache:
-            self.cache[path] = non_test_lines(path, (self.root / path).read_text())
+            self.load([path])
         return self.cache[path]
+
+    def load(self, paths: list[str]) -> None:
+        """Reads each Zig file of `paths` not read yet, all in one run of Zig's
+        parser."""
+        missing = [path for path in dict.fromkeys(paths) if path not in self.cache]
+        if not missing:
+            return
+        facts = zig_facts.read(self.root, missing, code=True)
+        for path in missing:
+            text = (self.root / path).read_bytes().decode("utf-8", "surrogateescape")
+            self.cache[path] = non_test_lines(path, text, facts[path])
 
     def report(self, line: Line | None, check: str, message: str, path: str = REGISTRY) -> None:
         if line is None:
@@ -227,6 +215,8 @@ class Checker:
         return False
 
     def run(self) -> list[Problem]:
+        # Every check reads src/, so Zig's parser reads it all in one run.
+        self.load([source.relative_to(self.root).as_posix() for source in sorted((self.root / "src").rglob("*.zig"))])
         self.check_env()
         self.check_documented_overrides()
         self.check_flags()
@@ -531,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         problems = Checker(args.root).run()
-    except (OSError, ValueError, ShapeSourceError) as err:
+    except (OSError, ValueError, ShapeSourceError, zig_facts.FactsError) as err:
         print(f"check_cli_shape: {err}", file=sys.stderr)
         return 2
     for problem in problems:

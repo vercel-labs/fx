@@ -10,7 +10,7 @@
 //!
 //!     {"path": HEX, "error": HEX or null,
 //!      "imports": [[LINE, HEX], ...],      each @import and its decoded path
-//!      "tests": [[FIRST, LAST], ...],      the lines of each top-level test
+//!      "tests": [[FIRST, LAST, NAME], ...], each test block's lines and name
 //!      "globals": [LINE, ...],             each container-level var
 //!      "eql": [[LINE, IN_TEST, [VALUE, ...]], ...],
 //!      "code": HEX}                        only with --code
@@ -23,6 +23,11 @@
 //! as the value it is declared with: a var given a value later, a value from
 //! a labeled block or a function call, or a chain of more than 64 names
 //! reads as ["other"].
+//!
+//! `tests` holds every test block, in a nested container too, in source
+//! order, with its name as Zig names it: the string decoded, or the
+//! identifier of a decltest; null for a test with no name. A line is what
+//! ends at a line feed, as Zig counts lines.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -98,7 +103,7 @@ const Source = struct {
     line_starts: []const u32,
     /// Each declared name, with every declaration of it.
     decls: std.StringHashMapUnmanaged(std.ArrayList(Decl)) = .empty,
-    /// The token spans of the top-level test blocks.
+    /// The token spans of the test blocks, in any container, in source order.
     tests: std.ArrayList([2]Ast.TokenIndex) = .empty,
 
     fn line(source: *const Source, token: Ast.TokenIndex) u32 {
@@ -309,8 +314,38 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
     }
     std.mem.sort(u32, globals.items, {}, std.sort.asc(u32));
 
-    for (tree.rootDecls()) |decl| {
-        if (tree.nodeTag(decl) == .test_decl) try source.tests.append(gpa, .{ tree.firstToken(decl), tree.lastToken(decl) });
+    // Every test block, in a nested container too, as Zig compiles each, in
+    // source order: the parser stores nodes in no such order.
+    var test_nodes: std.ArrayList(Ast.Node.Index) = .empty;
+    for (0..node_count) |i| {
+        const node = nodeAt(i);
+        if (tree.nodeTag(node) == .test_decl) try test_nodes.append(gpa, node);
+    }
+    std.mem.sort(Ast.Node.Index, test_nodes.items, tree, struct {
+        fn lessThan(parsed: *const Ast, a: Ast.Node.Index, b: Ast.Node.Index) bool {
+            return parsed.firstToken(a) < parsed.firstToken(b);
+        }
+    }.lessThan);
+    // Each test's name as Zig names it: its string decoded, or its
+    // identifier; null for a test with no name.
+    var test_names: std.ArrayList(?[]const u8) = .empty;
+    for (test_nodes.items) |node| {
+        try source.tests.append(gpa, .{ tree.firstToken(node), tree.lastToken(node) });
+        const name_token = tree.nodeData(node).opt_token_and_node[0].unwrap() orelse {
+            try test_names.append(gpa, null);
+            continue;
+        };
+        const test_name = switch (tree.tokenTag(name_token)) {
+            .string_literal => std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(name_token)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidLiteral => {
+                    const message = try gpa.print("Zig rejects the test name on line {d}: it has an escape that is not valid", .{source.line(name_token)});
+                    return writeError(out, path, message);
+                },
+            },
+            else => try source.name(name_token),
+        };
+        try test_names.append(gpa, test_name);
     }
 
     // The nodes that can name a value, by their main token, so the ones in
@@ -336,9 +371,11 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         try out.writeByte(']');
     }
     try out.writeAll("],\"tests\":[");
-    for (source.tests.items, 0..) |span, n| {
+    for (source.tests.items, test_names.items, 0..) |span, test_name, n| {
         if (n > 0) try out.writeByte(',');
-        try out.print("[{d},{d}]", .{ source.line(span[0]), source.line(span[1]) });
+        try out.print("[{d},{d},", .{ source.line(span[0]), source.line(span[1]) });
+        if (test_name) |name_bytes| try writeHex(out, name_bytes) else try out.writeAll("null");
+        try out.writeByte(']');
     }
     try out.writeAll("],\"globals\":[");
     for (globals.items, 0..) |line_number, n| {
