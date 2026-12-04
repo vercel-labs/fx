@@ -41,7 +41,7 @@ CLI_ASK = "src/core/cli/cli_ask.zig"
 CONFIG_RUNTIME = "src/core/config/config_runtime.zig"
 ENV_SETTINGS = "src/core/config/env_settings.zig"
 SETTINGS_KEYS = "src/core/config/settings_keys.zig"
-ACP_SESSIONS = "src/acp/sessions.zig"
+ACP_CONFIG_OPTIONS = "src/protocol/libfx/session_info.zig"
 ACP_SERVER = "src/acp/server.zig"
 LIBFX_TYPES = "sdk/types/libfx.d.cts"
 
@@ -64,7 +64,7 @@ FX_LITERAL = re.compile(r'"(FX_[A-Z0-9_]+)"')
 GETENV_LITERAL = re.compile(r'getenv\("([A-Za-z_][A-Za-z0-9_]*)"\)')
 FLAG_LITERAL = re.compile(r'"(--?[A-Za-z0-9][A-Za-z0-9_<>-]*)=?"')
 KEY_READ = re.compile(r'\.(?:get|getPtr|contains)\("([^"]+)"\)')
-# An ACP config option as sessions.zig writes it: {\"id\":\"model\",\"name\":...
+# An ACP config option as session_info.zig writes it: {\"id\":\"model\",\"name\":...
 ACP_CONFIG_ID = re.compile(r'\\"id\\":\\"([a-z_]+)\\",\\"name\\"')
 # fx's version, and the release that drops the old spellings.
 VERSION = re.compile(r'^pub const version = "(\d+)\.(\d+)\.(\d+)";', re.M)
@@ -443,7 +443,7 @@ class Checker:
                         self.report(None, "names", f'run_options "{name}" names libfx option {option}, which {type_name} in {LIBFX_TYPES} doesn\'t declare')
 
         acp_ids: dict[str, Line] = {}
-        for line in self.lines(ACP_SESSIONS):
+        for line in self.lines(ACP_CONFIG_OPTIONS):
             for config_id in ACP_CONFIG_ID.findall(line.text):
                 acp_ids.setdefault(config_id, line)
         named_acp = {row["acp"] for row in rows.values() if "acp" in row}
@@ -451,7 +451,7 @@ class Checker:
             if config_id not in named_acp:
                 self.report(line, "names", f'ACP config option "{config_id}" needs a run_options row in {REGISTRY} naming its flag, setting, and variable')
         for config_id in sorted(named_acp - acp_ids.keys()):
-            self.report(None, "names", f'run_options names ACP config option "{config_id}", which {ACP_SESSIONS} doesn\'t offer')
+            self.report(None, "names", f'run_options names ACP config option "{config_id}", which {ACP_CONFIG_OPTIONS} doesn\'t offer')
         set_ids: dict[str, Line] = {}
         for line in self.lines(ACP_SERVER):
             for config_id in ACP_SET_ID.findall(line.text):
