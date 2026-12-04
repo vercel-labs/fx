@@ -9502,13 +9502,13 @@ const ShortTextScan = struct {
     /// Whether a `(` follows a word with no space, as a zsh glob qualifier or
     /// a ksh pattern does, and is no function's empty `()`, which may hold
     /// blanks and line continuations, as in `f( )`. After a ksh pattern's
-    /// `@`, `?`, `*`, `+`, or `!`, bash with extglob reads `( )` and `()` as
-    /// a pattern too. The words before the `(` end at `before`, and `after`
-    /// is the byte after it.
+    /// `@`, `?`, `*`, `+`, or `!` that no `\` quotes, bash with extglob reads
+    /// `( )` and `()` as a pattern too. The words before the `(` end at
+    /// `before`, and `after` is the byte after it.
     fn qualifiesWordAt(command: []const u8, before: usize, after: usize) bool {
         if (before == 0) return false;
         if (std.mem.findScalar(u8, command_lex.word_delimiters, command[before - 1]) != null) return false;
-        if (std.mem.findScalar(u8, command_lex.ksh_pattern_operators, command[before - 1]) != null) return true;
+        if (command_lex.followsPatternOperator(command, before)) return true;
         var next = after;
         while (true) {
             var at = command_lex.skipLineContinuations(command, next);
@@ -17451,6 +17451,30 @@ test "a comment's last \\ joins no line, and a ksh pattern of blanks or of nothi
         "shopt -s extglob\necho @()#2; ls -la",
         "shopt -s extglob\necho ${x#@( )#2}; ls -la",
         "shopt -s extglob\necho $(( $(printf %s @( )#2 | wc -c) ))\nls -la",
+    }) |command| {
+        std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
+    }
+}
+
+test "a \\ before a ksh pattern's operator makes its ( a function's (), so the # after its ) starts a comment" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        // bash reads `f\@()`, `f\@( )`, and `f\*( )` as a function's empty
+        // `()`, also past a line continuation, so the `#` after the `)`
+        // starts a comment, in arithmetic's `$( )` and outside it.
+        "echo $(f\\@()# don't\n{ echo 2; }; f@)\nls -la",
+        "echo $(f\\@( )# don't\n{ echo 2; }; f@)\nls -la",
+        "echo $(f\\*\\\n( )# don't\n{ echo 2; }; f\\*)\nls -la",
+        "echo $(( $(f\\@( )# don't\n{ echo 2; }; f@) ))\nls -la",
+        // After `\\`, the `@` is an operator again, so bash with extglob
+        // reads `@( )` as a pattern and the `#2` after it as part of the word.
+        "shopt -s extglob\necho f\\\\@( )#2; ls -la",
+        "shopt -s extglob\necho $(( $(printf %s f\\\\@( )#2 | wc -c) ))\nls -la",
     }) |command| {
         std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, command)) orelse "null") catch |err| {
             std.debug.print("command: {s}\n", .{command});

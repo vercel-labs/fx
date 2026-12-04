@@ -628,11 +628,12 @@ const ShellCommand = struct {
         return !self.word_start and !command_lex.opensArrayAt(self.joined[0..self.joined_len], self.joined_len);
     }
 
-    /// Whether the byte read last is a ksh pattern's operator, so a `(` next
-    /// opens a pattern even when only blanks or nothing come before its `)`,
-    /// as bash with extglob reads `@( )` and `*()`.
+    /// Whether the byte read last is a ksh pattern's operator that no `\`
+    /// quotes, so a `(` next opens a pattern even when only blanks or
+    /// nothing come before its `)`, as bash with extglob reads `@( )` and
+    /// `*()`. `joined` keeps each `\` and the byte it quotes.
     fn followsPatternOperator(self: *const ShellCommand) bool {
-        return self.joined_len > 0 and std.mem.findScalar(u8, command_lex.ksh_pattern_operators, self.joined[self.joined_len - 1]) != null;
+        return command_lex.followsPatternOperator(self.joined[0..self.joined_len], self.joined_len);
     }
 
     /// Adds `bytes` to the end of `joined`. When it is full, the older half
@@ -1793,6 +1794,29 @@ test "a # in a pattern or right after its ) starts no comment, and a newline in 
             "a+=(3)#x 'q\n" ++
             "f()# don't\n" ++
             "f( )# don't\n" ++
+            "echo next\n",
+    );
+}
+
+test "a \\ before a ksh pattern's operator makes its ( a function's (), so the # after its ) starts a comment" {
+    // bash reads `f\@()`, `f\@( )`, and `f\*()` as a function's empty `()`,
+    // also past a line continuation, so the `#` after the `)` starts a
+    // comment and its `'` opens no quote. zsh reads `f\@()` so too. After
+    // `\\`, the `@` is an operator again: bash with extglob reads
+    // `f\\@()#'q` as a pattern, whose `'` opens a quote that the next line
+    // closes. The other lines are output.
+    try expectPromptedCommands(
+        "$ f\\@()# don't\nout\n" ++
+            "$ f\\@( )# don't\nout\n" ++
+            "$ f\\*()# don't\nout\n" ++
+            "$ f\\@\\\n()# don't\nout\n" ++
+            "$ echo f\\\\@()#'q\nr'\nf\\@()#q\nr\n" ++
+            "$ echo next\nnext\n",
+        "f\\@()# don't\n" ++
+            "f\\@( )# don't\n" ++
+            "f\\*()# don't\n" ++
+            "f\\@\\\n()# don't\n" ++
+            "echo f\\\\@()#'q\nr'\n" ++
             "echo next\n",
     );
 }

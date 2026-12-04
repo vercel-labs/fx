@@ -442,9 +442,21 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
             if (!app.mcp.hostMenuActive()) return false;
             // A server's screen moves within the lines the terminal draws.
-            app.mcp.host_menu.window = mcp_host_menu_presentation.serverWindow(try inlineMenuRowBudget(app, agent, mcp_host_menu_presentation.max_inline_rows));
+            syncMcpHostMenuWindow(app, agent);
             try app.mcpHostMenuKey(if (delta < 0) .up else .down);
             return true;
+        }
+
+        /// Gives the `/mcp` menu the lines its server screen draws now, so a
+        /// move, a tool filter, and a refresh each keep the selection in view
+        /// in the lines on screen, also after the terminal changed size.
+        pub fn syncMcpHostMenuWindow(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasDecl(@TypeOf(app.mcp), "fitHostMenuWindow")) return;
+            const budget = inlineMenuRowBudget(app, agent, mcp_host_menu_presentation.max_inline_rows) catch |err| {
+                debug_trace.logf("mcp", "MCP menu kept its last window err={s}", .{@errorName(err)});
+                return;
+            };
+            app.mcp.fitHostMenuWindow(mcp_host_menu_presentation.serverWindow(budget));
         }
 
         fn routeSettingsMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {

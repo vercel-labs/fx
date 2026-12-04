@@ -12704,8 +12704,10 @@ function fakeBrowserOpener(testHome: string): { env: Record<string, string>; log
 }
 
 /** `labsLost`: a SAML grant belongs to one login, so the new login loses
- * Labs Team, which the old one could use, as a real step-up did. */
-async function startPlaygroundCase(ssoLiftsLimit: boolean, labsLost = false) {
+ * Labs Team, which the old one could use, as a real step-up did.
+ * `newLoginAnswer`: what AI Gateway answers for Internal Playground with the
+ * new login once the sign-in lifts its limit. */
+async function startPlaygroundCase(ssoLiftsLimit: boolean, labsLost = false, newLoginAnswer: number | "ok" = "ok") {
   let approved = false;
   const newLogin = (authorization: string | null) => authorization === `Bearer ${ACQUIRED_LOGIN_TOKEN}`;
   const limitedFor = (authorization: string | null) => !(ssoLiftsLimit && newLogin(authorization));
@@ -12718,7 +12720,7 @@ async function startPlaygroundCase(ssoLiftsLimit: boolean, labsLost = false) {
   const opener = fakeBrowserOpener(tempHome);
   const started = await startTeamReadiness(
     {
-      team_playground: (authorization) => (limitedFor(authorization) ? 401 : "ok"),
+      team_playground: (authorization) => (limitedFor(authorization) ? 401 : newLogin(authorization) ? newLoginAnswer : "ok"),
       team_labs: (authorization) => (labsLimitedFor(authorization) ? 401 : "ok"),
     },
     teamsFor(null),
@@ -12807,7 +12809,68 @@ tmuxTest("an SSO sign-in that leaves the team limited keeps the old login and sa
     expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
     // fx revokes the login it did not keep: its refresh and access tokens.
     expect(oauth!.requests.filter((request) => request.path === "/oauth/revoke")).toHaveLength(2);
+    // A login fx revokes checks no other team.
+    expect(newLoginModelRequests()).toBe(0);
     expect(collapsedText(await session!.captureFullScrollback())).not.toContain("Changed Vercel team");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  } finally {
+    rmSync(tempHome, { recursive: true, force: true });
+  }
+}, 60_000);
+
+/** Model list requests fx sent with the sign-in's new login. */
+function newLoginModelRequests(): number {
+  return gateway!.modelRequests.filter((request) => request.headers.get("authorization") === `Bearer ${ACQUIRED_LOGIN_TOKEN}`).length;
+}
+
+/** Picks Internal Playground, approves its SSO sign-in, waits until `ended`,
+ * and returns the `/trace` rows about Internal Playground's checks. */
+async function signInToPlayground(approve: () => void, traceDir: string, ended: (pane: string) => boolean): Promise<string[]> {
+  await openTeamColumnFromLogin("labs-team");
+  await session!.waitForPane((pane) => /internal-playground.*needs SSO sign-in/.test(pane), TIMEOUT);
+  await session!.sendKeys("Up");
+  await session!.sendKeys("Enter");
+  await session!.waitForText("TEST-CODE", TIMEOUT);
+  approve();
+  await session!.waitForPane((pane) => ended(collapsedText(pane)), TIMEOUT);
+  // A refusal keeps the team list open; close it so /trace reaches the composer.
+  if ((await session!.capturePane()).includes("labs-team")) {
+    await session!.sendKeys("Escape");
+    await session!.waitForPane((pane) => !pane.includes("labs-team"), TIMEOUT);
+  }
+  const before = new Set(traceReportNames(traceDir));
+  await session!.sendText("/trace");
+  const report = await waitForNewTraceReport(traceDir, before);
+  return report.all("sign_in_event")
+    .map((record) => `${record.event} ${record.detail}`)
+    .filter((detail) => detail.startsWith("team_check team=1 ") && !detail.includes("outcome=needs_sso"));
+}
+
+tmuxTest("an SSO sign-in whose new login AI Gateway refuses checks no other team and records the team once", async () => {
+  const { approve, authPath, beforeAuth, traceDir, tempHome } = await startPlaygroundCase(true, false, 403);
+  try {
+    const rows = await signInToPlayground(approve, traceDir, (pane) => pane.includes(
+      "Internal Playground (internal-playground) cannot use AI Gateway: this login has no access to the team (HTTP 403).",
+    ));
+    expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+    // fx revokes the login it did not keep: its refresh and access tokens.
+    expect(oauth!.requests.filter((request) => request.path === "/oauth/revoke")).toHaveLength(2);
+    // Only the team's own check; Labs Team is not asked with a login fx revokes.
+    expect(newLoginModelRequests()).toBe(1);
+    expect(rows).toEqual(["team_check team=1 outcome=refused reason=no_access http_status=403 tries=1"]);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  } finally {
+    rmSync(tempHome, { recursive: true, force: true });
+  }
+}, 60_000);
+
+tmuxTest("an SSO sign-in that AI Gateway is busy for keeps the login and records the team once", async () => {
+  const { approve, authPath, traceDir, tempHome } = await startPlaygroundCase(true, false, 503);
+  try {
+    const rows = await signInToPlayground(approve, traceDir, (pane) => pane.includes("Changed Vercel team to Internal Playground"));
+    expect(savedTeamId(authPath)).toBe(PLAYGROUND.id);
+    // The sign-in's own check, with every try, and no second row with tries=0.
+    expect(rows).toEqual(["team_check team=1 outcome=busy reason=passing http_status=503 tries=2"]);
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
   } finally {
     rmSync(tempHome, { recursive: true, force: true });

@@ -11,6 +11,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const wildcard = @import("../shared/wildcard.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const types = @import("../shared/types.zig");
@@ -250,7 +251,7 @@ pub fn permissionTargetsForCall(
         return error.TypedFileMutationTargetRequired;
     }
 
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
 
@@ -2272,6 +2273,19 @@ test "permissionTargetsForCall exposes every canonical Vision path" {
     defer id_targets.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), id_targets.items.len);
     try std.testing.expectEqualStrings("vision", id_targets.items[0].path);
+}
+
+test "permissionTargetsForCall keeps the parsed Vision request out of the turn arena" {
+    const padded = "{\"focus\":\"x\",\"paths\":[\"a.png\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try std.testing.expectError(error.InvalidToolArguments, permissionTargetsForCall(
+        turn.allocator(),
+        "/tmp/workspace",
+        .{ .id = "vision-padded", .name = "vision", .arguments_json = padded },
+        .path_existing,
+    ));
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "permissionTargetsForCall rejects duplicate canonical Vision paths" {

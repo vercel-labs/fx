@@ -16059,16 +16059,19 @@ describe("acp: model-independent", () => {
           { type: "text", text: "Describe the image." },
           { type: "image", data: imageData, mimeType: "image/png" },
         ], TIMEOUT);
+        expect(prompt.promptResult.error).toBeUndefined();
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(3);
         const vision = gateway.requests[1]!;
         expect(vision.body).toContain('"type":"file"');
+        expect(vision.headers.get("ai-language-model-id")).toBe("google/gemini-2.5-flash");
         expect({
           session: vision.headers.get("x-session-id"),
           trace: vision.headers.get("x-ai-trace-id"),
           kind: vision.headers.get("x-ai-trace-kind"),
           parent: vision.headers.get("x-ai-parent-trace-id"),
         }).toEqual({ session: sessionId, trace: sessionId, kind: "main", parent: null });
+        expect(traceClient.stderr).toBe("");
       } finally {
         await traceClient?.close();
         gateway.stop();
@@ -17323,6 +17326,44 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an su -c script's note reads its words past redirections and with process substitutions",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-su-redirect-words-note-");
+      // bash and zsh run `rm -rf /tmp/x` or `git reset --hard` in each of the first four: a redirection is no
+      // word of the command, and a `<( )` stays in its word. In the last, rm gets no operand.
+      const commands = [
+        "su -c 'sudo --prompt=<(echo hello) rm -rf /tmp/x'",
+        "su -c 'CI=a<(echo 1) rm -rf /tmp/x'",
+        "su -c 'git &>/dev/null reset --hard'",
+        "su -c 'sudo &>/dev/null rm -rf /tmp/x'",
+        "su -c 'rm -rf &>/dev/null'",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`su_redirect_words_${index}`, command)),
+        finalText("all five commands refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the five commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) => String(message.params.toolCall.title).includes("(risk: "));
+        expect(notes).toEqual([true, true, true, true, false]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a removal after nice -n 10>/dev/null gets its note, as dash runs it",
     async () => {
       const root = createIsolatedRoot("fx-acp-digits-risk-note-");
@@ -17418,6 +17459,52 @@ describe("acp: model-independent", () => {
       ];
       const gateway = startFakeGateway([
         ...commands.map((command, index) => fakeShellRun(`env_timeout_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a removal after an assignment or nohup, time, or unbuffer and a redirection gets its note, also after a joined name",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-prefix-redirect-note-");
+      // Every shell runs `rm` after the redirections that follow an assignment or one of these prefixes, and
+      // reads `NODE\\<newline>_ENV=test` as `NODE_ENV=test`, also after a `$`. bash reads `10>/dev/null` as a
+      // redirection only.
+      const commands = [
+        "nohup >/dev/null rm -rf /tmp/x",
+        "time 2>/dev/null rm -rf /tmp/x",
+        "unbuffer >/dev/null 2>&1 rm -rf /tmp/x",
+        "CI=1 >/dev/null rm -rf /tmp/x",
+        "env CI=1 NODE_ENV=test >/dev/null rm -rf /tmp/x",
+        "CI=$(echo 1) NODE\\\n_ENV=test rm -rf /tmp/x",
+        "nohup 10>/dev/null rm -rf /tmp/x",
+        "CI=1 10>/dev/null rm -rf /tmp/x",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`prefix_redirect_note_${index}`, command)),
         finalText("every command refused"),
       ]);
       try {
