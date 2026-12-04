@@ -615,13 +615,41 @@ pub fn jsonText(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[
     };
 }
 
-/// Whether a value of `T` holds text.
+/// Whether a value of `T` holds text: a byte slice or a byte array, at any
+/// depth of slices, arrays, pointers, optionals, structs and tagged unions,
+/// the shapes the full parse reads. A type with its own `jsonParse` reads
+/// its text its own way, which `textFromStrings` can't follow, so it does
+/// not compile here.
 fn holdsText(comptime T: type) bool {
+    return comptime holdsTextBeyond(T, &.{});
+}
+
+/// `holdsText` for a `T` that the walk reached through the types in
+/// `outer`. A type that refers to itself, such as a list node with a
+/// pointer to the next, comes back to a type in `outer`: its text, if any,
+/// counts where the walk first reached it, so the walk ends there.
+fn holdsTextBeyond(comptime T: type, comptime outer: []const type) bool {
+    inline for (outer) |seen| if (seen == T) return false;
+    const path: []const type = outer ++ &[1]type{T};
     switch (@typeInfo(T)) {
-        .pointer => |ptr| return ptr.size == .slice and (ptr.child == u8 or holdsText(ptr.child)),
-        .optional => |optional| return holdsText(optional.child),
+        .@"struct", .@"union", .@"enum" => if (@hasDecl(T, "jsonParse"))
+            @compileError(@typeName(T) ++ " parses itself, so Fields.opt can't check that its text came from JSON strings"),
+        else => {},
+    }
+    switch (@typeInfo(T)) {
+        .pointer => |ptr| return switch (ptr.size) {
+            .slice => ptr.child == u8 or holdsTextBeyond(ptr.child, path),
+            .one => holdsTextBeyond(ptr.child, path),
+            else => false,
+        },
+        .array => |array| return array.child == u8 or holdsTextBeyond(array.child, path),
+        .optional => |optional| return holdsTextBeyond(optional.child, path),
         .@"struct" => |info| {
-            inline for (info.field_types) |field_type| if (holdsText(field_type)) return true;
+            inline for (info.field_types) |field_type| if (holdsTextBeyond(field_type, path)) return true;
+            return false;
+        },
+        .@"union" => |info| {
+            inline for (info.field_types) |field_type| if (holdsTextBeyond(field_type, path)) return true;
             return false;
         },
         else => return false,
@@ -630,16 +658,16 @@ fn holdsText(comptime T: type) bool {
 
 /// Whether every text in a `T` that the full parse read from `tree` came
 /// from a JSON string. That parse checked the rest of the shape, and it
-/// also takes an array of numbers as the bytes of a text.
+/// also takes an array of numbers as the bytes of a text, in a byte slice
+/// and in a byte array alike.
 fn textFromStrings(comptime T: type, tree: std.json.Value) bool {
     switch (@typeInfo(T)) {
-        .pointer => |ptr| {
-            if (ptr.size != .slice) return true;
-            if (ptr.child == u8) return tree == .string;
-            if (tree != .array) return false;
-            for (tree.array.items) |item| if (!textFromStrings(ptr.child, item)) return false;
-            return true;
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => return itemsFromStrings(ptr.child, tree),
+            .one => return textFromStrings(ptr.child, tree),
+            else => return true,
         },
+        .array => |array| return itemsFromStrings(array.child, tree),
         .optional => |optional| return tree == .null or textFromStrings(optional.child, tree),
         .@"struct" => |info| {
             if (tree != .object) return false;
@@ -648,8 +676,28 @@ fn textFromStrings(comptime T: type, tree: std.json.Value) bool {
             }
             return true;
         },
+        // A tagged union is an object with one member, named for its field.
+        .@"union" => |info| {
+            if (tree != .object or tree.object.count() != 1) return false;
+            const name = tree.object.keys()[0];
+            const field = tree.object.values()[0];
+            inline for (info.field_names, info.field_types) |field_name, field_type| {
+                if (std.mem.eql(u8, name, field_name)) return textFromStrings(field_type, field);
+            }
+            return false;
+        },
         else => return true,
     }
+}
+
+/// `textFromStrings` for a slice or array of `Child` read from `tree`: the
+/// bytes of a text come only from a JSON string, and a list's items each
+/// pass.
+fn itemsFromStrings(comptime Child: type, tree: std.json.Value) bool {
+    if (Child == u8) return tree == .string;
+    if (tree != .array) return false;
+    for (tree.array.items) |item| if (!textFromStrings(Child, item)) return false;
+    return true;
 }
 
 const FieldWriter = struct {
@@ -1357,6 +1405,41 @@ test "a text field reads only from a JSON string of valid UTF-8, at any depth" {
     try std.testing.expectEqualStrings("p", (try f.opt(ForkOrigin, "origin_text")).?.id);
     try std.testing.expectError(error.BadBody, f.opt([]const Body.InputAcceptedImage, "images"));
     try std.testing.expectEqualStrings("/w", (try f.opt([]const Body.InputAcceptedImage, "images_text")).?[0].path);
+}
+
+test "a text in a byte array, a fixed list, a pointer or a tagged union reads only from a JSON string" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Choice = union(enum) { name: []const u8, count: u64 };
+    // Each as fx writes it, then with its text as an array of numbers.
+    const f = try Fields.parseObject(arena, "{\"code\":\"abcd\",\"code_bytes\":[97,98,99,100],\"pair\":[\"a\",\"b\"],\"pair_bytes\":[[97],\"b\"],\"name\":{\"name\":\"x\"},\"name_bytes\":{\"name\":[120]},\"count\":{\"count\":3},\"boxed\":\"p\",\"boxed_bytes\":[112]}");
+    const code = (try f.opt([4]u8, "code")).?;
+    try std.testing.expectEqualStrings("abcd", &code);
+    try std.testing.expectError(error.BadBody, f.opt([4]u8, "code_bytes"));
+    try std.testing.expectEqualStrings("b", (try f.opt([2][]const u8, "pair")).?[1]);
+    try std.testing.expectError(error.BadBody, f.opt([2][]const u8, "pair_bytes"));
+    try std.testing.expectEqualStrings("x", (try f.opt(Choice, "name")).?.name);
+    try std.testing.expectError(error.BadBody, f.opt(Choice, "name_bytes"));
+    try std.testing.expectEqual(@as(u64, 3), (try f.opt(Choice, "count")).?.count);
+    try std.testing.expectEqualStrings("p", (try f.opt(*const []const u8, "boxed")).?.*);
+    try std.testing.expectError(error.BadBody, f.opt(*const []const u8, "boxed_bytes"));
+}
+
+test "a type that refers to itself is checked at every depth it reaches" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A list with no text, a list with a name in each node, and a tree.
+    const Link = struct { n: u8, next: ?*const @This() = null };
+    const Named = struct { name: []const u8, next: ?*const @This() = null };
+    const Tree = union(enum) { leaf: []const u8, branch: []const @This() };
+    const f = try Fields.parseObject(arena, "{\"links\":{\"n\":1,\"next\":{\"n\":2}},\"names\":{\"name\":\"a\",\"next\":{\"name\":\"b\"}},\"names_bytes\":{\"name\":\"a\",\"next\":{\"name\":[98]}},\"tree\":{\"branch\":[{\"leaf\":\"a\"},{\"branch\":[{\"leaf\":\"b\"}]}]},\"tree_bytes\":{\"branch\":[{\"leaf\":\"a\"},{\"branch\":[{\"leaf\":[98]}]}]}}");
+    try std.testing.expectEqual(@as(u8, 2), (try f.opt(Link, "links")).?.next.?.n);
+    try std.testing.expectEqualStrings("b", (try f.opt(Named, "names")).?.next.?.name);
+    try std.testing.expectError(error.BadBody, f.opt(Named, "names_bytes"));
+    try std.testing.expectEqualStrings("b", (try f.opt(Tree, "tree")).?.branch[1].branch[0].leaf);
+    try std.testing.expectError(error.BadBody, f.opt(Tree, "tree_bytes"));
 }
 
 test "jsonText reads one whole JSON string, and nothing else" {
