@@ -1909,6 +1909,17 @@ const NoticeLine = struct {
 
 const notice_osc8_prefix = "\x1b]8;";
 const notice_osc8_close = "\x1b]8;;\x1b\\";
+
+/// Whether an OSC 8 link is still open at the end of `text`. A cut that adds
+/// an omission marker after such text writes `link_close` first, so the
+/// marker and what the terminal draws after it stay out of the link.
+pub fn linkOpenAfter(text: []const u8) bool {
+    var link: ?[]const u8 = null;
+    updateNoticeHyperlinkState(text, &link);
+    return link != null;
+}
+
+pub const link_close = notice_osc8_close;
 const notice_link_underline = "\x1b[4m";
 const notice_link_underline_off = "\x1b[24m";
 
