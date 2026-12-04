@@ -412,6 +412,27 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertEqual(1, len(found), found)
             self.assertIn(f"{namespace}.zig, which has no named tests", found[0])
 
+    def test_a_shared_module_file_runs_in_its_own_build_not_in_fx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), {"core/one/file": 5, "core/shared/text": 3})
+            files = shards.test_files(src)
+            self.assertEqual({"core/one/file": 5}, files)
+            self.assertNotIn("core/shared/text", shards.imports_text(files))
+        self.assertEqual("zig build test-shared", shards.outside_build("core/shared/types"))
+        self.assertIsNone(shards.outside_build("core/one/file"))
+
+    def test_a_shared_test_file_its_root_does_not_reach_is_a_problem(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/shared/shared.zig", 'pub const a = @import("a.zig");\ntest {}\n')
+            write_zig(src, "core/shared/a.zig", 'test "a" {}\n')
+            write_zig(src, "core/shared/b.zig", 'test "b" {}\n')
+            build_zig = "\n".join(shards.TEST_STEP_BUILDS["zig build test-shared"][1])
+            ci_yml = 'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n'
+            found = shards.outside_problems({}, src=src, build_zig_text=build_zig, ci_yml_text=ci_yml)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("core/shared/b.zig", found[0])
+
     def test_ci_runs_each_shard_and_the_check(self) -> None:
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertEqual([], shard_run_problems(ci))
