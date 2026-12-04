@@ -24,6 +24,7 @@ const tls_roots = @import("tls_roots.zig");
 const net_connect = @import("net_connect.zig");
 const poll_once = @import("poll_once.zig");
 const ipv6_loopback = @import("ipv6_loopback.zig");
+const close_latch = @import("close_latch.zig");
 
 const HostName = std.Io.net.HostName;
 const Protocol = std.http.Client.Protocol;
@@ -343,12 +344,21 @@ pub fn connect(client: *std.http.Client, host: HostName, port: u16, protocol: Pr
 /// Opens a request, as `std.http.Client.request` does, on a connection that
 /// follows the proxy rules of `connect`. A direct request goes through
 /// `ipv6_loopback.request`, so plain http to `[::1]` still opens.
+///
+/// Every request fx sends opens here, a kept connection's too: each model
+/// request of every agent and provider, the safety reviewer's, and the MCP
+/// servers' and sign-in's around them (`scripts/check-request-door.sh`). So
+/// once a close saved the turns, no request leaves: each holds here until
+/// the closer ends fx (`tests/tla/recovery/HeadlessClose.tla`
+/// NoStepAfterClose). A request whose open runs on a job of its own holds on
+/// that job, and fx ends long before its caller's setup deadline.
 pub fn open(
     client: *std.http.Client,
     method: std.http.Method,
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
 ) OpenError!std.http.Client.Request {
+    close_latch.holdWhileClosing("request");
     if (options.connection != null) return ipv6_loopback.request(client, method, uri, options);
     const protocol = Protocol.fromUri(uri) orelse return ipv6_loopback.request(client, method, uri, options);
     var host_buf: [HostName.max_len]u8 = undefined;
@@ -946,6 +956,56 @@ fn testClient() std.http.Client {
     var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     client.now = std.Io.Clock.real.now(std.testing.io);
     return client;
+}
+
+test "once a close saved, a request holds before it connects, and connects only when the hold ends" {
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    var client = testClient();
+    defer client.deinit();
+    const Opener = struct {
+        client: *std.http.Client,
+        uri: std.Uri,
+        opened: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var request = open(self.client, .GET, self.uri, .{ .keep_alive = false }) catch |err| {
+                self.failure = err;
+                return;
+            };
+            request.deinit();
+            self.opened.store(true, .seq_cst);
+        }
+    };
+    var opener = Opener{
+        .client = &client,
+        .uri = .{ .scheme = "http", .host = .{ .raw = "127.0.0.1" }, .port = server.socket.address.getPort(), .path = .{ .raw = "/" } },
+    };
+    close_latch.close();
+    const thread = try std.Thread.spawn(.{}, Opener.run, .{&opener});
+    while (close_latch.heldForTest() == 0) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    // No connection waits at the server while the request holds.
+    var fds = [_]std.posix.pollfd{.{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const while_held = try poll_once.pollOnce(&fds, 100);
+    const opened_while_held = opener.opened.load(.seq_cst);
+    close_latch.resetForTest();
+    thread.join();
+    try std.testing.expectEqual(poll_once.Outcome.timed_out, while_held);
+    try std.testing.expect(!opened_while_held);
+    try std.testing.expectEqual(@as(?anyerror, null), opener.failure);
+    try std.testing.expect(opener.opened.load(.seq_cst));
+    // The request connected once the hold ended.
+    const stream = try server.accept(io);
+    stream.close(io);
 }
 
 test "a proxy that takes the connection and never answers CONNECT fails the tunnel by its deadline" {

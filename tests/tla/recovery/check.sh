@@ -132,6 +132,9 @@
 #                       but is still sent                                  NoStepAfterClose
 #   replay-skips-hold   the request a refreshed sign-in sends again skips
 #                       the hold                                           NoStepAfterClose
+#   review-skips-hold   the safety review's request skips the hold         NoStepAfterClose
+#   hook-skips-hold     the hooks before a send and before the tools run
+#                       after the save                                     NoStepAfterClose
 #   exit-checks-latch-only  the host's exit looks only at the save's
 #                       latch, so a run that ends between the handler and
 #                       the save ends fx itself                            OneEnd
@@ -247,6 +250,8 @@ HeadlessClose headless-close-mutation-no-latch NoStepAfterClose
 HeadlessClose headless-close-mutation-no-latch-crash NoFalseCrash
 HeadlessClose headless-close-mutation-latch-skips-record-only NoStepAfterClose
 HeadlessClose headless-close-mutation-replay-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-review-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-hook-skips-hold NoStepAfterClose
 HeadlessClose headless-close-mutation-exit-checks-latch-only OneEnd
 HeadlessClose headless-close-mutation-eof-skips-claim OneEnd
 EOF

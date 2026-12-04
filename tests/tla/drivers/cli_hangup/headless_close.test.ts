@@ -11,6 +11,10 @@
 //   own (CloseResumes);
 // - SIGINT cancels: the turn is ended `cancel` (InterruptCancels).
 //
+// Two more runs close while the request is on the wire and answer it after
+// the save: no request of any kind, the safety review's included, reaches
+// the server, and no hook runs, until the closer ends fx (NoStepAfterClose).
+//
 //   bun test ./tests/tla/drivers/cli_hangup/headless_close.test.ts
 //
 // Needs tmux, Java with tla2tools.jar, and a built fx (FX_BIN or
@@ -227,6 +231,147 @@ for (const signal of ["SIGTERM", "SIGHUP"] as const) {
       rmSync(run.root, { recursive: true, force: true });
     }
   }, TIMEOUT * 4);
+}
+
+function lines(path: string): string[] {
+  return existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : [];
+}
+
+async function eventually(ready: () => boolean, ms: number): Promise<boolean> {
+  const start = Date.now();
+  while (!ready()) {
+    if (Date.now() - start >= ms) return false;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return true;
+}
+
+// NoStepAfterClose for the steps beside the turn's own sends. The close
+// saves while the first request is on the wire; its reply, a shell call that
+// auto mode reviews, arrives after the save. Without hooks the turn's next
+// step is the safety review's request; with hooks it is the PostModelRequest
+// hook. Each must hold, so no request reaches the server and no hook runs
+// after the save, until the closer ends fx by the signal.
+for (const hooked of [false, true]) {
+  const name = hooked ? "hooks" : "review";
+  test(`fx ask sends no model request and runs no hook once its close saved (${name})`, async () => {
+    const helpers = await targetHelpers();
+    const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tla-headless-after-close-${name}-`)));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace);
+    const settings: object = { sandbox: "none", permission_mode: "auto", permission: {}, ...(hooked ? { experimental: { hooks: true } } : {}) };
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
+    const hookLog = join(root, "hooks.log");
+    const env = {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-headless-after-close-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      NO_COLOR: "1",
+    };
+    if (hooked) {
+      const hook = (event: string) => [{ hooks: [{ type: "command", command: `echo ${event} >> ${shellQuote(hookLog)}` }] }];
+      mkdirSync(join(workspace, ".fx"));
+      writeFileSync(
+        join(workspace, ".fx", "hooks.json"),
+        JSON.stringify({ hooks: { PreModelRequest: hook("PreModelRequest"), PostModelRequest: hook("PostModelRequest"), PreToolUse: hook("PreToolUse") } }),
+      );
+      execFileSync(binary, ["hook", "trust", "--all"], { cwd: workspace, env: testEnvironment(env), stdio: "ignore" });
+    }
+    const held = join(root, "closer-held");
+    const release = join(root, "closer-release");
+    const trace = join(root, "trace.log");
+    const prompt = `Clean up the scratch folder (${name}).`;
+    const target = join(root, "scratch");
+    mkdirSync(target);
+    // Every request the server gets once the close saved, of any kind.
+    const afterClose: string[] = [];
+    let closed = false;
+    let seeFirst = () => {};
+    const firstSeen = new Promise<void>((resolve) => (seeFirst = resolve));
+    let answerFirst = () => {};
+    const firstAnswered = new Promise<void>((resolve) => (answerFirst = resolve));
+    let turnRequests = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      idleTimeout: 0,
+      async fetch(req) {
+        const body = req.method === "POST" ? await req.text() : "";
+        const kind = body.includes("\"permission_decision\"")
+          ? "review"
+          : body.includes(helpers.TITLE_GENERATION_MARKER)
+            ? "title"
+            : `${req.method} ${new URL(req.url).pathname}`;
+        if (closed) afterClose.push(kind);
+        if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+          return Response.json({ data: [{ id: helpers.FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+        }
+        if (kind === "review") return helpers.fakeGatewayPermissionDecision("clear");
+        if (kind === "title") return helpers.fakeGatewayTitleDefault();
+        if (req.method === "POST" && body.includes(prompt)) {
+          turnRequests += 1;
+          if (turnRequests === 1) {
+            seeFirst();
+            await firstAnswered;
+            return helpers.fakeShellRun("call_after_close", `rm -rf ${shellQuote(target)}`);
+          }
+          return helpers.fakeGatewayFinalText("MUST_NOT_SEND");
+        }
+        if (req.method === "POST") return helpers.fakeGatewayFinalText("UNRELATED");
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    try {
+      const child = spawn(binary, ["ask", "--permission-mode", "auto", prompt], {
+        cwd: workspace,
+        env: testEnvironment({
+          ...env,
+          FX_GATEWAY_BASE_URL: baseUrl,
+          FX_GATEWAY_CHAT_URL: `${baseUrl}/v4/ai/language-model`,
+          FX_TRACE_LOG: trace,
+          FX_TEST_CLOSER_FINISH_HELD: held,
+          FX_TEST_CLOSER_FINISH_RELEASE: release,
+        }),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      child.stderr!.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
+      const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) =>
+        child.on("exit", (code, sig) => resolve({ code, signal: sig })),
+      );
+      await within(firstSeen, "fx ask's first request");
+      child.kill("SIGTERM");
+      await within(eventually(() => existsSync(held), TIMEOUT), "the closer's save");
+      closed = true;
+      const hooksAtClose = lines(hookLog);
+      if (hooked) expect(hooksAtClose).toEqual(["PreModelRequest"]);
+      answerFirst();
+      // Waits until the turn holds at its next step, or a step got past the
+      // hold: a request reached the server or a hook ran.
+      const holds = () => lines(trace).some((line) => line.includes("event=close_hold"));
+      await eventually(() => holds() || afterClose.length > 0 || lines(hookLog).length > hooksAtClose.length, 10_000);
+      const stepped = { requests: [...afterClose], hooks: lines(hookLog).slice(hooksAtClose.length) };
+      writeFileSync(release, "");
+      const end = await within(exited, "the closer to end fx");
+      mkdirSync(join(artifacts, "headless-close"), { recursive: true });
+      writeFileSync(join(artifacts, "headless-close", `after-close-${name}.trace.log`), lines(trace).join("\n"));
+      expect({ rule: "NoStepAfterClose", ...stepped }).toEqual({ rule: "NoStepAfterClose", requests: [], hooks: [] });
+      expect(holds()).toBe(true);
+      expect(end.signal).toBe("SIGTERM");
+      expect(stderr).not.toContain("panic");
+      // The reviewed shell call never ran.
+      expect(existsSync(target)).toBe(true);
+    } finally {
+      server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
 }
 
 test("fx ask cancels on SIGINT: the turn ends and nothing resumes it", async () => {

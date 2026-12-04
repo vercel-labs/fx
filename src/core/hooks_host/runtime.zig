@@ -8,6 +8,7 @@ const loader = @import("loader.zig");
 const NativeHost = @import("native.zig").NativeHost;
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const trust = @import("trust.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const process = @import("process.zig");
@@ -326,6 +327,10 @@ pub const Runtime = struct {
     }
 
     /// `dispatch` through `host`, which starts the hook processes. The exit path passes an `ExitBudget` host.
+    ///
+    /// Every hook fx runs, a user's or a builtin, in the foreground or the background, runs here. So once a
+    /// close saved the turns, no hook runs: each dispatch holds here, before it takes any lock, until the
+    /// closer ends fx (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
     fn dispatchOn(
         self: *Runtime,
         alloc: std.mem.Allocator,
@@ -334,6 +339,7 @@ pub const Runtime = struct {
         cancel: ?*const std.atomic.Value(bool),
         host: hooks.Host,
     ) std.mem.Allocator.Error!?hooks.Outcome {
+        close_latch.holdWhileClosing("hook");
         const shared = if (self.enabled) self.acquire() else null;
         defer if (shared) |value| self.release(value);
 

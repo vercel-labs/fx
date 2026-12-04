@@ -102,6 +102,8 @@ Key rules:
 
 * `src/gateway/` owns provider transport. It must not absorb product-state logic.
 
+* Every request fx sends opens through `net_proxy.open` in `src/core/shared/net_proxy.zig`: each model request of every agent and provider, the safety reviewer's, and the requests around them. Once a close saved the turns, it holds every request until the closer ends fx, as the hooks host holds every hook (`tests/tla/recovery/HeadlessClose.tla` `NoStepAfterClose`). `scripts/check-request-door-boundary.sh` enforces in CI that no other production code opens a request with `std.http.Client`.
+
 * `src/acp/` owns the ACP (Agent Client Protocol) JSON-RPC 2.0 server.
 
 * `src/wasm_core_main.zig`, `src/wasm_term_main.zig`, and `src/napi_core_main.zig` are the libfx SDK entry points. Read `sdk/AGENTS.md` before changing them or anything under `sdk/`.

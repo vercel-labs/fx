@@ -77,13 +77,15 @@ class NoReach:
 class Scan:
     """No line of the files of `sources`, a folder or a list of files, holds
     one of `patterns`: above each file's first test when `until_test` is set,
-    and outside line comments when `skip_comments` is set."""
+    and outside line comments when `skip_comments` is set. The files and
+    folders `allowed`, each of which must be in the tree, may hold them."""
 
     sources: str | tuple[str, ...]
     patterns: tuple[str, ...]
     message: str
     until_test: bool = True
     skip_comments: bool = True
+    allowed: tuple[str, ...] = ()
 
 
 # A container-level variable: mutable global state, per thread or not.
@@ -194,6 +196,27 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
         FrontDoor("src/core/recovery", "recovery.zig", "Only src/core/recovery/recovery.zig may be imported from outside the recovery module:"),
         OwnImports("src/core/recovery", "The recovery module may import only std and its own files:"),
         Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:"),
+    ),
+    "request-door": (
+        Scan(
+            "src",
+            (
+                # std.http.Client.request and std.http.Client.fetch, which
+                # opens through it.
+                r"\.request\((?:\.[A-Z]+|[A-Za-z_.]*method)\s*,",
+                r"\.fetch\(\.\{",
+            ),
+            "Every request fx sends opens through net_proxy.open, which holds it once a close saved the turns "
+            "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose); open requests there, not with std.http.Client:",
+            allowed=(
+                "src/core/shared/net_proxy.zig",
+                "src/core/shared/ipv6_loopback.zig",
+                # The MCP engine imports only std. Its host hands in how a
+                # request opens, and fx's hands in net_proxy.open; this is
+                # the default for the engine's own lab.
+                "src/mcp/host.zig",
+            ),
+        ),
     ),
     "toolbox": (
         NameFrontDoor(
@@ -393,7 +416,12 @@ def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
 def scan(tree: Tree, rule: Scan) -> list[str]:
     patterns = [re.compile(pattern) for pattern in rule.patterns]
     found = []
-    for source in tree.sources(rule.sources):
+    sources = tree.sources(rule.sources)
+    for place in rule.allowed:
+        tree.need(place, folder=not place.endswith(".zig"))
+    for source in sources:
+        if any(inside(source, place) for place in rule.allowed):
+            continue
         for number, line in enumerate(tree.text(source).split("\n"), start=1):
             if rule.until_test and TEST_START.match(line):
                 break
