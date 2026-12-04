@@ -10,6 +10,7 @@ const image_provider = @import("image_provider.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const vision_contracts = @import("vision_contracts.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -41,6 +42,8 @@ pub const Config = struct {
     output_limit: context_limits.Resolved,
     /// The model that reads the images.
     model: []const u8 = image_provider.default_model,
+    /// The provider JSON parse tree lives here and is freed before each batch returns.
+    scratch_allocator: Allocator = std.heap.c_allocator,
 };
 
 pub fn execute(
@@ -360,8 +363,9 @@ fn runBatchAttempt(
             .configured_bytes = output_limit_bytes,
         } };
     }
-    const parsed = vision_contracts.parse_vision_provider_result(
+    const parsed = vision_contracts.parse_vision_provider_result_with_scratch(
         alloc,
+        config.scratch_allocator,
         provider_result.text,
         output_limit_bytes,
     ) catch |err| switch (err) {
@@ -521,6 +525,45 @@ fn retryableAttemptForTest(attempt: anyerror!BatchAttempt) !bool {
 
 fn modeledProviderCallCount(attempt: BatchAttempt) usize {
     return if (attempt.retryable()) 2 else 1;
+}
+
+test "provider JSON parse tree stays out of the turn arena" {
+    const reply = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"s\",\"visible_text\":[],\"details\":[],\"pad\":[" ++ text_utils.repeat("0,", 4096) ++ "0]}]}";
+    const Fake = struct {
+        reply: []const u8,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = self.reply } } };
+        }
+    };
+    var fake: Fake = .{ .reply = reply };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var usage: types.ToolUsage = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const attempt = try runBatchAttempt(
+        turn.allocator(),
+        "describe the image",
+        "{}",
+        &.{},
+        &.{1},
+        &cancel,
+        &usage,
+        .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .api_key = "test-key",
+            .gateway_team = null,
+            .retry_count = 0,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+            .output_limit = .{ .value = .{ .bytes = 20 * 1024 }, .source = .compiled_default },
+            .scratch_allocator = std.testing.allocator,
+        },
+    );
+    try std.testing.expect(attempt == .invalid_response);
+    try std.testing.expect(turn.requested_bytes < reply.len + 4096);
 }
 
 test "executor retry transitions preserve every terminal category" {

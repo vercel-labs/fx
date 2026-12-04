@@ -2393,8 +2393,9 @@ fn canonicalVisionPathCall(
     call: ToolCall,
     authority: command_admission.VisionPathExecutionAuthority,
 ) !ToolCall {
-    var request = try vision_contracts.parse_vision_request(arena, call.arguments_json);
-    defer request.deinit(arena);
+    var request_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer request_arena.deinit();
+    const request = try vision_contracts.parse_vision_request(request_arena.allocator(), call.arguments_json);
     const paths = request.paths() orelse return error.InvalidToolArguments;
     if (paths.len != authority.targets.len) return error.InvalidToolArguments;
 
@@ -12173,4 +12174,19 @@ test "FXC-2245: remote runner cwd refusal traces plain workspace_root while keep
     try std.testing.expect(std.mem.find(u8, trace_text, "event=shell_refused site=admission") != null);
     try std.testing.expect(std.mem.find(u8, trace_text, "bad\"ws.") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, trace_text, "bad&quot;ws."));
+}
+
+test "canonical Vision path call keeps the parsed request out of the turn arena" {
+    const padded = "{\"focus\":\"x\",\"paths\":[\"a.png\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try std.testing.expectError(
+        error.InvalidVisionRequest,
+        canonicalVisionPathCall(
+            turn.allocator(),
+            .{ .id = "vision-padded", .name = "vision", .arguments_json = padded },
+            .{ .targets = &.{} },
+        ),
+    );
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
