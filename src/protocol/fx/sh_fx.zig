@@ -101,6 +101,8 @@ pub const FxTextKind = enum {
     diff_preview,
     /// The HTTP failure that ended a model request.
     http_failure,
+    /// A reply that starts again: the text of the attempt before it is dropped.
+    restart,
 
     pub fn jsonName(self: FxTextKind) []const u8 {
         return switch (self) {
@@ -108,6 +110,7 @@ pub const FxTextKind = enum {
             .saved_reply => "savedReply",
             .diff_preview => "diffPreview",
             .http_failure => "httpFailure",
+            .restart => "restart",
         };
     }
 };

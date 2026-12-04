@@ -155,6 +155,7 @@ fn takes(need: turn_sink.Need) bool {
         .prompt_chunk => |chunk| chunk.listed and chunk.sender != null,
         .steer_chunk => |chunk| chunk.listed and !chunk.steer_input,
         .context_text => false,
+        .fx_text_notice => |text| text.notices and listed_extensions.contains(.fx_text) == text.listed,
         .except_sender => true,
     };
 }

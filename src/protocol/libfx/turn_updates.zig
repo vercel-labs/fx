@@ -124,6 +124,9 @@ pub const TurnUpdates = struct {
     on_pending_wait_ctx: if (std_builtin.is_test) ?*anyopaque else void = if (std_builtin.is_test) null else {},
     message_id: acp_types.MessageIdBuffer = undefined,
     message_kind: ?AgentMessageKind = null,
+    /// The id of the message that took the reply's last text, which a restart names as the text
+    /// it drops. Null before the reply's first text, and after a restart.
+    reply_message_id: ?acp_types.MessageIdBuffer = null,
     /// The turn's progress, which `_sh.fx/session/turn_progress` sends whole
     /// each time it changes. Its provider is owned.
     progress: fx_messages.TurnProgress = .{},
@@ -357,7 +360,7 @@ pub const TurnUpdates = struct {
     /// Sends text that fx wrote, not the model: a member that lists `sh.fx/fxText` gets the chunk
     /// with its kind, every other member the plain chunk.
     pub fn sendFxText(self: *TurnUpdates, message_id: []const u8, text: []const u8, kind: sh_fx.FxTextKind) !void {
-        const marked = try self.textParams(message_id, text, .{ .fx_text = kind });
+        const marked = try self.textParams(message_id, text, .{ .fx_text = .{ .kind = kind } });
         defer self.alloc.free(marked);
         const plain = try self.agentTextParams(message_id, text);
         defer self.alloc.free(plain);
@@ -378,7 +381,7 @@ pub const TurnUpdates = struct {
         /// A context notice's chunk, which carries `sh.fx/contextNotice`.
         context_notice,
         /// Text fx wrote, which carries `sh.fx/fxText` with its kind.
-        fx_text: sh_fx.FxTextKind,
+        fx_text: acp_types.FxTextMeta,
     };
 
     /// The params of an agent text chunk, with ANSI stripped and marked by `mark`. The caller
@@ -391,7 +394,7 @@ pub const TurnUpdates = struct {
         switch (mark) {
             .plain => try acp_types.writeAgentMessageChunk(&update.writer, message_id, plain),
             .context_notice => try acp_types.writeContextNoticeChunk(&update.writer, message_id, plain),
-            .fx_text => |kind| try acp_types.writeFxTextChunk(&update.writer, message_id, plain, kind),
+            .fx_text => |meta| try acp_types.writeFxTextChunk(&update.writer, message_id, plain, meta),
         }
         return self.updateParams(update.writer.buffered());
     }
@@ -400,12 +403,22 @@ pub const TurnUpdates = struct {
     /// or null for text that is only whitespace, which sends nothing. The caller
     /// frees them.
     pub fn noticeParams(self: *TurnUpdates, severity: NoticeSeverity, text: []const u8) !?[]u8 {
+        return self.markedNoticeParams(severity, text, null);
+    }
+
+    /// The params of a notice as `noticeParams` builds them, with `sh.fx/fxText` in its `_meta`
+    /// when `meta` is set. The caller frees them.
+    fn markedNoticeParams(self: *TurnUpdates, severity: NoticeSeverity, text: []const u8, meta: ?acp_types.FxTextMeta) !?[]u8 {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
         const title = noticeTitle(plain) orelse return null;
         var update: std.Io.Writer.Allocating = .init(self.alloc);
         defer update.deinit();
-        try acp_types.writeNotice(&update.writer, @tagName(severity), title);
+        if (meta) |fx_text| {
+            try acp_types.writeFxTextNotice(&update.writer, @tagName(severity), title, fx_text);
+        } else {
+            try acp_types.writeNotice(&update.writer, @tagName(severity), title);
+        }
         return try self.updateParams(update.writer.buffered());
     }
 
@@ -1024,19 +1037,23 @@ fn compactionFailureText(feedback: compaction_activity.Feedback) []const u8 {
 pub fn pushText(ctx: *TurnUpdates, emission: agent_runtime.TextEmission) !void {
     switch (emission) {
         .assistant_started => ctx.message_kind = null,
-        .assistant_source => |text| sendTextChunk(ctx, emission, ctx.assistantMessageId(), text, null),
+        .assistant_source => |text| {
+            const message_id = ctx.assistantMessageId();
+            if (text.len > 0) ctx.reply_message_id = ctx.message_id;
+            sendTextChunk(ctx, emission, message_id, text, null);
+        },
         .assistant_rendered => {},
+        .assistant_restarted => |text| deliverRestartNotice(ctx, text),
         // fx's own text about the turn is a notice for a client that shows
         // them (`tests/tla/acp/AcpNotices.tla` OperationalAsNotice).
-        .assistant_restarted, .operational => |text| {
+        .operational => |text| {
             if (text.len == 0) return;
             const with = ctx.noticeParams(.info, text) catch |err| {
                 debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
                 return;
             };
             defer if (with) |params| ctx.alloc.free(params);
-            const what = if (emission == .operational) "operational notice" else "assistant_restarted notice";
-            deliverNotice(ctx, with, text, .operational, what);
+            deliverNotice(ctx, with, text, .operational, "operational notice");
         },
         // Why a turn failed and the reply fx saves stay in the conversation:
         // ACP v1 says an agent must not rely on a notice to report a fatal
@@ -1057,6 +1074,50 @@ fn sendTextChunk(ctx: *TurnUpdates, emission: agent_runtime.TextEmission, messag
     sent catch |err| {
         debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
     };
+}
+
+/// Sends a reply's restart as `deliverNotice` does with `.operational`: a notice to each member that
+/// shows notices, and agent text under the operational id to the others. A member that lists
+/// `sh.fx/fxText` also gets the restart's kind and the id of the message whose text it drops, so it
+/// can take that text away (`tests/tla/acp/AcpNotices.tla` OperationalAsNotice). Display only: a
+/// failed send is traced and the turn goes on.
+fn deliverRestartNotice(ctx: *TurnUpdates, text: []const u8) void {
+    if (text.len == 0) return;
+    const replaced = ctx.reply_message_id;
+    ctx.reply_message_id = null;
+    const meta: acp_types.FxTextMeta = .{
+        .kind = .restart,
+        .replaces_message_id = if (replaced) |*id| id else null,
+    };
+    const what = "assistant_restarted notice";
+    const plain_notice = ctx.noticeParams(.info, text) catch |err| return dropRestart(what, text, err);
+    defer if (plain_notice) |params| ctx.alloc.free(params);
+    const marked_notice = ctx.markedNoticeParams(.info, text, meta) catch |err| return dropRestart(what, text, err);
+    defer if (marked_notice) |params| ctx.alloc.free(params);
+    // The id is taken for every member, so the reply after the restart starts a new message
+    // (`tests/tla/acp/AcpNotices.tla` AssistantSplit).
+    const operational_id = ctx.operationalMessageId();
+    const audience = ctx.sink.hold();
+    defer audience.release();
+    if (plain_notice) |plain| {
+        audience.deliver(ctx.alloc, "session/update", .{ .fx_text_notice = .{ .notices = true, .listed = false } }, plain, null) catch |err| return dropRestart(what, text, err);
+        audience.deliver(ctx.alloc, "session/update", .{ .fx_text_notice = .{ .notices = true, .listed = true } }, marked_notice.?, null) catch |err| return dropRestart(what, text, err);
+    }
+    // Only a member that shows no notices reads the text, so it is built only when one does.
+    if (audience.lacks(.notices)) {
+        const plain_text = ctx.agentTextParams(operational_id, text) catch |err| return dropRestart(what, text, err);
+        defer ctx.alloc.free(plain_text);
+        const marked_text = ctx.textParams(operational_id, text, .{ .fx_text = meta }) catch |err| return dropRestart(what, text, err);
+        defer ctx.alloc.free(marked_text);
+        audience.deliver(ctx.alloc, "session/update", .{ .fx_text_notice = .{ .notices = false, .listed = false } }, plain_text, null) catch |err| return dropRestart(what, text, err);
+        audience.deliver(ctx.alloc, "session/update", .{ .fx_text_notice = .{ .notices = false, .listed = true } }, marked_text, null) catch |err| return dropRestart(what, text, err);
+    }
+    // Every client closed its output, and its writer dropped this notice without an error.
+    if (audience.reachedNobody()) dropRestart(what, text, error.BrokenPipe);
+}
+
+fn dropRestart(what: []const u8, text: []const u8, err: anyerror) void {
+    debug_trace.logf("acp", "dropped {s} for ACP: bytes={d}: {s}", .{ what, text.len, @errorName(err) });
 }
 
 pub fn pushReasoningDelta(ctx: *TurnUpdates, delta: []const u8) !void {
