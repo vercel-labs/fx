@@ -1170,6 +1170,9 @@ test("configured provider ACP shows the served-model notice once per session, ac
 
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
+  // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
+  Object.assign(fixture.settings, { experimental: { google: true } });
+  fixture.save();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
   try {
     const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
@@ -1185,6 +1188,31 @@ test("ACP lists the providers in catalog order, Google second, then configured c
       { value: "local", name: "local" },
       { value: "remote", name: "remote" },
     ]);
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client.close();
+    fixture.close();
+  }
+});
+
+test("with experimental.google off, ACP offers no Google and refuses it like an unknown provider", async () => {
+  const fixture = createConfiguredProviderFixture();
+  const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, GEMINI_API_KEY: "gemini-key-that-does-nothing" } });
+  try {
+    const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+    expect(initialized.error).toBeUndefined();
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const sessionId = created.result.sessionId;
+    const provider = created.result.configOptions.find((option: any) => option.id === "provider");
+    expect(provider.options.map((option: any) => option.value)).toEqual(["gateway", "codex", "grok", "local", "remote"]);
+
+    const google = await client.request("session/set_config_option", { sessionId, configId: "provider", value: "google" }) as any;
+    const unknown = await client.request("session/set_config_option", { sessionId, configId: "provider", value: "zzzprov" }) as any;
+    expect(google.error).toBeDefined();
+    expect(google.error).toEqual(unknown.error);
     client.endStdin();
     expect(await client.waitForExit()).toBe(0);
     expect(client.stderr).toBe("");
@@ -17909,6 +17937,78 @@ describe("acp: model-independent", () => {
         expect(child.turnId).toBe(dispatched.data.workId);
         expect(client.hookEvents.some(event => event.type === "model.start" && event.sessionId === child.sessionId)).toBe(true);
         expect(client.hookEvents.some(event => event.type === "delegation" && event.data.phase === "completed")).toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // The profile's gateway routing reaches each request of a prompt, its
+  // subagent's too, as in the terminal and `fx ask`.
+  for (const strict of [false, true]) {
+    test(
+      `ACP sends the profile's provider_order ${strict ? "as only, with provider_strict," : "as order"} on its prompt's and its subagent's requests`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-provider-routing-");
+        const order = ["azure", "anthropic"];
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ provider_order: order, provider_strict: strict }));
+        const createId = "acp_routing_child";
+        const route = (body: string) => {
+          if (!body.includes('"name":"subagent"')) return finalText("child routing check done");
+          if (acpLatestUserIsReport(body)) return finalText("ACP_ROUTING_REPORT_DONE");
+          if (body.includes(createId)) return finalText("ACP_ROUTING_TURN_DONE");
+          return fakeGatewayToolCall(createId, "subagent", {
+            request: { action: "message", agent: "router", message: "Say that the routing check is done." },
+          });
+        };
+        const gateway = startFakeGateway([route, route, route, route]);
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await startAutoSession(client);
+          const result = await runPrompt(client, "Delegate the routing check.", TIMEOUT);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+          // The parent's call, the child, the parent after its receipt, and the report turn.
+          expect(gateway.requests).toHaveLength(4);
+          expect(gateway.requests.filter((request) => !request.body.includes('"name":"subagent"'))).toHaveLength(1);
+          const routing = gateway.requests.map((request) => {
+            const options = JSON.parse(request.body).providerOptions?.gateway ?? {};
+            return { order: options.order, only: options.only };
+          });
+          const expected = strict ? { order: undefined, only: order } : { order, only: undefined };
+          expect(routing).toEqual([expected, expected, expected, expected]);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "ACP reviews an action with the profile's review_model",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-review-model-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ review_model: "openai/test-review-model" }));
+      const marker = join(root.workspace, "reviewed.txt");
+      const gateway = startFakeGateway([
+        fakeShellRun("acp_review_model_command", `printf reviewed > ${JSON.stringify(marker)}`),
+        finalText("ACP_REVIEW_MODEL_DONE"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Run the reviewed command.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.classifierRequests).toHaveLength(1);
+        expect(gateway.classifierRequests[0]!.headers.get("ai-language-model-id")).toBe("openai/test-review-model");
+        expect(readFileSync(marker, "utf8")).toBe("reviewed");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

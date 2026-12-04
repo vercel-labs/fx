@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -75,7 +76,9 @@ pub const Set = struct {
             .gateway => named(self.gateway, provider.label()),
             .codex => named(self.codex, provider.label()),
             .grok => named(self.grok, provider.label()),
-            .google => named(self.google, provider.label()),
+            // While `experimental.google` is off, a resumed Google session gets
+            // no stream, catalog, or reviewer, so nothing reaches Google.
+            .google => named(if (experiments.on(.google)) self.google else .{}, provider.label()),
             .configured => blk: {
                 const factory = self.configured_fn orelse break :blk .{};
                 const registry = @import("../config/configured_provider.zig").Registry{ .definitions = self.definitions };
@@ -232,4 +235,20 @@ test "a custom connection's stream carries its id for the trace" {
     try std.testing.expectEqualStrings("local-llama", selected.agent_stream.?.trace_name);
     // The name borrows the definition, not the caller's provider value.
     try std.testing.expect(selected.agent_stream.?.trace_name.ptr == definitions[0].id.ptr);
+}
+
+test "with experimental.google off, the Google bundle is empty so nothing can reach Google" {
+    var providers = gateway_only(.{});
+    providers.google = .{ .title_model = "gemini-title", .presentation = provider_catalog.find(.google) };
+    try std.testing.expectEqualStrings("gemini-title", providers.select(.google).title_model.?);
+
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    const dark = providers.select(.google);
+    try std.testing.expect(dark.agent_stream == null);
+    try std.testing.expect(dark.model_catalog == null);
+    try std.testing.expect(dark.cli_model_catalog == null);
+    try std.testing.expect(dark.permission_reviewer == null);
+    try std.testing.expect(dark.title_model == null);
+    try std.testing.expect(dark.presentation == null);
 }

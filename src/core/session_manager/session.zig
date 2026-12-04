@@ -4585,12 +4585,15 @@ const session_tests = struct {
         try testing.fuzz({}, fuzzChildCopy, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_child_copy.*) });
     }
 
-    test "every saved input of the session_child_copy fuzz target starts with the length of the bytes it holds" {
-        try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_child_copy);
+    test "every saved input of the session_child_copy fuzz target starts with the length of the bytes it holds, within its buffer" {
+        try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_child_copy, child_copy_buffer_bytes);
     }
 
+    /// The most bytes of a saved child line `fuzzChildCopy` reads. A longer one reads as empty.
+    const child_copy_buffer_bytes = 512;
+
     fn fuzzChildCopy(_: void, smith: *testing.Smith) anyerror!void {
-        var buffer: [512]u8 = undefined;
+        var buffer: [child_copy_buffer_bytes]u8 = undefined;
         const len = smith.slice(&buffer);
         const tail = buffer[0..len];
         var t: TestEnv = undefined;

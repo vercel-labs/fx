@@ -1738,6 +1738,8 @@ function writeExpiredPlanLogin(home: string, provider: "codex" | "grok" | "googl
   }
   const fxDir = join(home, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+  // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
+  writeFileSync(join(fxDir, "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n", { mode: 0o600 });
   // fx's DPoP key is the 32-byte P-256 scalar in base64url, which is the JWK `d` member.
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const dpopPrivateKey = privateKey.export({ format: "jwk" }).d;

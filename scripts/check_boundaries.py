@@ -23,6 +23,7 @@ when an import path holds a NUL byte.
 
 from __future__ import annotations
 
+import bisect
 import os
 import re
 import stat
@@ -31,7 +32,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import WHITESPACE, ImportPathError, display, import_path, import_paths, real_path
+from scripts.zig_imports import OPEN_CHAR, OPEN_STRING, WHITESPACE, ImportPathError, display, import_path, import_paths, real_path, string_value
 
 # A generated, test-only list that imports every file with tests for the unit
 # test shards; it is not a dependency.
@@ -87,6 +88,19 @@ class Scan:
 
 # A container-level variable: mutable global state, per thread or not.
 MUTABLE_GLOBAL = r"^(?:pub )?(?:export |extern )?(?:threadlocal )?var "
+@dataclass(frozen=True)
+class NameFrontDoor:
+    """Production code outside `module`, everything outside its files'
+    top-level test blocks, compares no name with the module's `constant`, through any import
+    of the module or a constant bound to it, or with the text `value`: only
+    the module's own functions read such a name."""
+
+    module: str
+    constant: str
+    value: str
+    message: str
+
+
 # What a module that decides and never acts may not hold in its production
 # code: I/O, clocks, threads, allocation, or mutable globals.
 ACTS = (
@@ -96,7 +110,7 @@ ACTS = (
     MUTABLE_GLOBAL,
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -180,6 +194,14 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan, ...]] = {
         FrontDoor("src/core/recovery", "recovery.zig", "Only src/core/recovery/recovery.zig may be imported from outside the recovery module:"),
         OwnImports("src/core/recovery", "The recovery module may import only std and its own files:"),
         Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:"),
+    ),
+    "toolbox": (
+        NameFrontDoor(
+            "src/core/tooling/toolbox.zig",
+            "tool_name",
+            "toolbox",
+            "Only src/core/tooling/toolbox.zig compares a name with the toolbox tool's; ask toolbox.isCall or toolbox.isAdvertised, which a build without toolbox answers too:",
+        ),
     ),
     "team-readiness": (
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
@@ -280,8 +302,10 @@ class Tree:
         """The files of a folder, or the files a rule lists by name, each of
         which must be there."""
         if isinstance(sources, str):
+            # git is asked first, so outside a repository its error is the one shown.
+            files = self.files(sources)
             self.need(sources, folder=True)
-            return self.files(sources)
+            return files
         for name in sources:
             self.need(name)
         return list(sources)
@@ -313,10 +337,11 @@ class Tree:
 
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
+    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}")
     tree.need(rule.folder, folder=True)
     tree.need(door)
     found = []
-    for source in tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}"):
+    for source in sources:
         for imported in tree.imports(source):
             crossing = next((p for p in imported.paths() if inside(p, rule.folder) and p != door), None)
             if crossing is not None:
@@ -379,6 +404,173 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     return found
 
 
+class Code:
+    """A Zig file's text read as Zig's tokenizer reads it, with the same
+    string, char literal, and comment rules as the reader. `code` is the text
+    with every string, char literal, comment, and multiline string line
+    blanked, offsets and line breaks kept, so brackets and names in it are
+    code; a quoted name such as @"tb" stays. `strings` holds each string's
+    offset and decoded value. `tests` holds each top-level test block's span."""
+
+    TOKEN = re.compile(
+        rf"(?P<name>@{OPEN_STRING})|(?P<string>{OPEN_STRING})|{OPEN_CHAR}|//[^\n]*|\\\\[^\n]*",
+        re.MULTILINE,
+    )
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        parts = []
+        self.strings: list[tuple[int, str]] = []
+        written = 0
+        for token in self.TOKEN.finditer(text):
+            if token.group("name") is not None:
+                continue
+            if token.group("string") is not None:
+                literal = token.group("string")
+                closed = len(literal) > 1 and literal.endswith('"')
+                self.strings.append((token.start(), string_value(literal[1:-1] if closed else literal[1:])))
+            parts.append(text[written : token.start()])
+            parts.append(" " * (token.end() - token.start()))
+            written = token.end()
+        parts.append(text[written:])
+        self.code = "".join(parts)
+        self.tests: list[tuple[int, int]] = []
+        for test in re.finditer(r"(?m)^test(?![A-Za-z0-9_])", self.code):
+            if self.tests and test.start() < self.tests[-1][1]:
+                continue
+            brace = self.code.find("{", test.end())
+            self.tests.append((test.start(), len(self.code) if brace < 0 else self.closing(brace, "{", "}")))
+
+    BRACKETS = {"(": re.compile(r"[()]"), "{": re.compile(r"[{}]")}
+
+    def closing(self, opening_at: int, opening: str, closer: str) -> int:
+        """Where the bracket that closes the one at `opening_at` ends."""
+        depth = 0
+        for bracket in self.BRACKETS[opening].finditer(self.code, opening_at):
+            depth += 1 if bracket.group() == opening else -1
+            if depth == 0:
+                return bracket.end()
+        return len(self.code)
+
+    def block(self, offset: int) -> tuple[int, int]:
+        """The span of the innermost block that holds `offset`: the braces of a
+        function, a struct, or any other block, or the whole file."""
+        opened: list[int] = []
+        for brace in self.BRACKETS["{"].finditer(self.code, 0, offset):
+            if brace.group() == "{":
+                opened.append(brace.start())
+            elif opened:
+                opened.pop()
+        if not opened:
+            return (0, len(self.code))
+        return (opened[-1], self.closing(opened[-1], "{", "}"))
+
+    def in_test(self, offset: int) -> bool:
+        index = bisect.bisect_right(self.tests, (offset, len(self.code))) - 1
+        return index >= 0 and self.tests[index][0] <= offset < self.tests[index][1]
+
+    def line(self, offset: int) -> int:
+        return self.text.count("\n", 0, offset) + 1
+
+
+IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_]*|@"[^"\n]*")'
+# The start of a declaration: `const` or `var` where a statement starts, at
+# the start of the file or after `;`, `{`, or `}`, as in `pub const x = ...`
+# or `comptime var i = ...`. In `[]const u8` or `*const T`, const qualifies a
+# pointer and declares nothing.
+DECLARES = rf"(?:\A|(?<=[;{{}}])){WHITESPACE}*(?:(?:pub|export|threadlocal|comptime){WHITESPACE}+)*(?:const|var){WHITESPACE}+({IDENTIFIER}){WHITESPACE}*(?::[^=;]*)?={WHITESPACE}*"
+# A declaration `const name = value;` whose value is a short path such as
+# std.mem or toolbox.tool_name.
+DECLARATION = re.compile(rf"{DECLARES}([A-Za-z0-9_@\"{WHITESPACE[1:-1]}.]{{1,200}}?){WHITESPACE}*;")
+
+
+def declarations(code: str) -> dict[str, list[tuple[str, int]]]:
+    """Each short value a file declares a constant as, with no white space,
+    and the names it declares as it, with each declaration's offset."""
+    found: dict[str, list[tuple[str, int]]] = {}
+    for declaration in DECLARATION.finditer(code):
+        found.setdefault(re.sub(WHITESPACE, "", declaration.group(2)), []).append((declaration.group(1), declaration.start()))
+    return found
+
+
+def spells(text: str, value: str) -> bool:
+    """Whether a string in `text` may hold `value`, written as it is or with
+    escapes. Only a string made of escapes and the letters of `value` can, so
+    only those are decoded."""
+    if f'"{value}"' in text:
+        return True
+    letters = re.escape("".join(sorted(set(value))))
+    candidates = re.finditer(rf'"((?:\\(?:x[0-9a-fA-F]{{2}}|u\{{[0-9a-fA-F]*\}}|.)|[{letters}])*)"', text)
+    return any("\\" in match.group(1) and string_value(match.group(1)) == value for match in candidates)
+
+
+def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
+    sources = tree.files(".", f":(exclude){rule.module}")
+    tree.need(rule.module)
+    found = []
+    for source in sources:
+        imports = [i for i in tree.imports(source) if rule.module in i.paths()]
+        text = tree.text(source)
+        if not imports and not spells(text, rule.value):
+            continue
+        code = Code(text)
+        declared = declarations(code.code)
+        line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
+        # Each name the file gives the module or its constant, with the block
+        # it holds in: a name declared in a function holds only there.
+        aliases: list[tuple[str, tuple[int, int]]] = []
+        constants: list[tuple[str, tuple[int, int]]] = []
+        spans: list[tuple[int, int]] = []
+        for imported in imports:
+            at = code.code.find("@import", line_starts[imported.line - 1])
+            if at < 0:
+                continue
+            after = code.closing(code.code.find("(", at), "(", ")")
+            field = re.compile(rf"{WHITESPACE}*\.{WHITESPACE}*{re.escape(rule.constant)}(?![A-Za-z0-9_])").match(code.code, after)
+            statement = max(code.code.rfind(mark, 0, at) for mark in ";{}") + 1
+            bound = re.match(rf"{DECLARES}$", code.code[statement:at])
+            if field is None:
+                if bound is not None:
+                    aliases.append((bound.group(1), code.block(at)))
+            elif bound is not None:
+                constants.append((bound.group(1), code.block(at)))
+            else:
+                spans.append((at, field.end()))
+        for alias, _ in aliases:
+            constants += [(name, code.block(offset)) for name, offset in declared.get(f"{alias}.{rule.constant}", [])]
+        # A constant bound to one of those constants, as in `const b = a;`.
+        known = {name for name, _ in constants}
+        while True:
+            more = [(name, code.block(offset)) for value in known for name, offset in declared.get(value, []) if name not in known]
+            if not more:
+                break
+            constants += more
+            known |= {name for name, _ in more}
+        names = [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(alias)}{WHITESPACE}*\.{WHITESPACE}*{re.escape(rule.constant)}(?![A-Za-z0-9_])"), block) for alias, block in aliases]
+        names += [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(constant)}(?![A-Za-z0-9_])"), block) for constant, block in constants]
+        named = [at for at, value in code.strings if value == rule.value]
+        # std.mem.eql, and the names the file gives std.mem or std.mem.eql,
+        # each in its block. std.mem.eql has a dot before mem; a name the file
+        # gives it has none.
+        callees = [(re.compile(rf"(?<![A-Za-z0-9_@])mem{WHITESPACE}*\.{WHITESPACE}*eql{WHITESPACE}*\("), (0, len(code.code)))]
+        callees += [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(m)}{WHITESPACE}*\.{WHITESPACE}*eql{WHITESPACE}*\("), code.block(offset)) for m, offset in declared.get("std.mem", [])]
+        callees += [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(e)}{WHITESPACE}*\("), code.block(offset)) for e, offset in declared.get("std.mem.eql", [])]
+        calls = sorted({call.end() - 1: call.start() for callee, (low, high) in callees for call in callee.finditer(code.code, low, high)}.items())
+        for opening, start in calls:
+            if code.in_test(start):
+                continue
+            closing = code.closing(opening, "(", ")")
+            hit = (
+                any(low <= start < high and pattern.search(code.code, opening, closing) for pattern, (low, high) in names)
+                or any(opening <= at < closing for at, _ in spans)
+                or any(opening <= at < closing for at in named)
+            )
+            if hit:
+                number = code.line(start)
+                found.append(f"{display(source)}:{number}: {display(text[line_starts[number - 1] :].split(chr(10), 1)[0].strip())}")
+    return found
+
+
 def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
     """Each broken rule of the boundary `name`, with its message and findings."""
     broken = []
@@ -390,6 +582,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
         elif isinstance(rule, NoReach):
             direct, one_step = no_reach(tree, rule)
             broken += [(rule.message, direct), (rule.step_message, one_step)]
+        elif isinstance(rule, NameFrontDoor):
+            broken.append((rule.message, name_front_door(tree, rule)))
         else:
             broken.append((rule.message, scan(tree, rule)))
     return [(message, found) for message, found in broken if found]

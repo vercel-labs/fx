@@ -42,6 +42,7 @@ NAMED_FILES = (
     "src/core/mods/store.zig",
     "src/core/mods/pins.zig",
     "src/core/mods/manifest.zig",
+    "src/core/tooling/toolbox.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -106,7 +107,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -186,6 +187,19 @@ class BoundaryCheckTests(unittest.TestCase):
         # The callers found the root with git rev-parse, which exited 128.
         shutil.rmtree(self.repo.path / ".git")
         for name in FRONT_DOORS:
+            with self.subTest(name):
+                result = self.repo.check(name, add=False)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(b"boundary check: git ls-files failed", result.stderr)
+
+    def test_outside_a_repository_git_s_error_is_the_one_shown(self) -> None:
+        # The gate of #4220: with the module folders gone too, the check named
+        # a missing folder instead of the missing repository.
+        shutil.rmtree(self.repo.path / ".git")
+        shutil.rmtree(self.repo.path / "src" / "core")
+        # mods-store reads the files it names without git, so it has no git
+        # error to show.
+        for name in ("agents", "recovery", "toolbox"):
             with self.subTest(name):
                 result = self.repo.check(name, add=False)
                 self.assertEqual(2, result.returncode, result.stderr)
@@ -529,6 +543,100 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"src/core/indexer/walk.zig:2:     // fork(", result.stderr)
         self.assertIn(b"src/tools/filesystem/glob_files.zig:1: const c = std.process.Child;", result.stderr)
+
+
+class NameFrontDoorTests(unittest.TestCase):
+    """Only toolbox.zig compares a name with the toolbox tool's (the #3890
+    deep review): everyone else asks isCall or isAdvertised."""
+
+    def found(self, text: str, path: str = "src/core/agent/pick.zig") -> subprocess.CompletedProcess[bytes]:
+        repo = Repo(self)
+        repo.write({path: text})
+        return repo.check("toolbox")
+
+    def test_a_compare_with_the_toolbox_name_is_found(self) -> None:
+        cases = {
+            "through the import": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, toolbox.tool_name);\n}\n',
+            "through another name": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return mem.eql(u8, tb.tool_name, n);\n}\n',
+            "through a bound constant": 'const toolbox = @import("../tooling/toolbox.zig");\nconst own_name = toolbox.tool_name;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, own_name);\n}\n',
+            "with the text": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox");\n}\n',
+            "over lines, as zig fmt splits it": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(\n        u8,\n        n,\n        toolbox.tool_name,\n    );\n}\n',
+            "after a test that holds braces in strings": 'test "x" {\n    const s = "{s}";\n    _ = s;\n}\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox");\n}\n',
+            # The test-review of #4227 found the ones below missed.
+            "through a quoted name": 'const @"tb" = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, @"tb".tool_name);\n}\n',
+            "through an import on the next line": 'const tb =\n    @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
+            "through a constant bound to the import's field": 'const own_name = @import("../tooling/toolbox.zig").tool_name;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, own_name);\n}\n',
+            "through the import's field in the call": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, @import("../tooling/toolbox.zig").tool_name);\n}\n',
+            "with the text written with an escape": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "\\x74oolbox");\n}\n',
+            "through a name for std.mem": 'const m = std.mem;\nfn f(n: []const u8) bool {\n    return m.eql(u8, n, "toolbox");\n}\n',
+            "through a name for std.mem.eql": 'const same = std.mem.eql;\nfn f(n: []const u8) bool {\n    return same(u8, n, "toolbox");\n}\n',
+            "with std.mem on its own line": 'fn f(n: []const u8) bool {\n    return std.mem\n        .eql(u8, n, "toolbox");\n}\n',
+            # Its second run found the ones below missed.
+            "with the text written with a long escape": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "\\u{' + "0" * 60 + '74}oolbox");\n}\n',
+            "through a constant bound to a bound constant": 'const toolbox = @import("../tooling/toolbox.zig");\nconst a = toolbox.tool_name;\nconst b = a;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, b);\n}\n',
+            # The gate of #4227 found a var missed: only const counted.
+            "through a var": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    var own = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, n, own);\n}\n',
+            # The type is not []const u8 here: with u8 the old check took u8
+            # as the name, and every compare names u8, so it passed by chance.
+            "through a typed var": 'const toolbox = @import("../tooling/toolbox.zig");\nconst Byte = u8;\nfn f(n: []const u8) bool {\n    var own: []const Byte = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, own, n);\n}\n',
+            "through a comptime var": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    comptime var own = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, n, own);\n}\n',
+            "through a var bound to the import": 'fn f(n: []const u8) bool {\n    var tb = @import("../tooling/toolbox.zig");\n    _ = &tb;\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                result = self.found(text)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(b"\nsrc/core/agent/pick.zig:", result.stderr)
+                self.assertIn(b": return ", result.stderr)
+
+    def test_what_is_no_compare_with_the_toolbox_name_passes(self) -> None:
+        cases = {
+            "isCall": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return toolbox.isCall(n);\n}\n',
+            "a test": 'test "x" {\n    try std.testing.expect(std.mem.eql(u8, "toolbox", "toolbox"));\n}\n',
+            "a comment": '// std.mem.eql(u8, n, "toolbox")\nfn f() void {}\n',
+            "another text": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox_x");\n}\n',
+            "another file's field of that name": 'fn f(call: anytype, n: []const u8) bool {\n    return std.mem.eql(u8, n, call.tool_name);\n}\n',
+            "the name as data": 'const toolbox = @import("../tooling/toolbox.zig");\nconst names = [_][]const u8{toolbox.tool_name};\n',
+            # The test-review of #4227 found the ones below flagged.
+            "a comment in a call": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    return std.mem.eql(\n        u8,\n        a, // toolbox.tool_name is not compared here\n        b,\n    );\n}\n',
+            "a call written in a string": 'const doc = "std.mem.eql(u8, n, toolbox.tool_name) and \\"toolbox\\"";\n',
+            "a call written in a multiline string": 'const doc =\n    \\\\std.mem.eql(u8, n, "toolbox")\n;\n',
+            # Its second run found the one below flagged: a constant bound in
+            # one function holds only there.
+            "a name bound in another function": 'const toolbox = @import("../tooling/toolbox.zig");\nfn a(n: []const u8) bool {\n    const tn = toolbox.tool_name;\n    return toolbox.isCall(n) and tn.len > 0;\n}\nfn b(tn: []const u8) bool {\n    return std.mem.eql(u8, tn, "x");\n}\n',
+            # The gate of #4227 found the ones below flagged: in `[]const u8`
+            # const qualifies the pointer, and the check took u8 as the name.
+            "a typed constant, and a compare of other names": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    const own: []const u8 = toolbox.tool_name;\n    return toolbox.isCall(own) and std.mem.eql(u8, a, b);\n}\n',
+            "a typed var, and a compare of other names": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    var own: []const u8 = toolbox.tool_name;\n    _ = &own;\n    return toolbox.isCall(own) and std.mem.eql(u8, a, b);\n}\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                result = self.found(text)
+                self.assertEqual(0, result.returncode, result.stderr)
+        result = self.found('pub const tool_name = "toolbox";\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tool_name);\n}\n', "src/core/tooling/toolbox.zig")
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_byte_that_is_not_utf8_in_a_string_or_a_path_is_read_as_a_byte(self) -> None:
+        # The second test-review run of #4227: the decoder raised
+        # UnicodeEncodeError and the check exited with a traceback.
+        for text, code in (
+            (b'const toolbox = @import("../tooling/toolbox.zig");\nconst s = "a\xffb";\n', 0),
+            (b'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, toolbox.tool_name) and n[0] == "\xff"[0];\n}\n', 1),
+            (b'const x = @import("a\xff.zig");\nconst toolbox = @import("../tooling/toolbox.zig");\n', 0),
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/agent/pick.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(code, result.returncode, result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_the_rule_needs_toolbox_zig(self) -> None:
+        repo = Repo(self)
+        (repo.path / "src" / "core" / "tooling" / "toolbox.zig").unlink()
+        result = repo.check("toolbox")
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(b"src/core/tooling/toolbox.zig is named in a boundary rule but is not in the tree", result.stderr)
 
 
 class RulesTests(unittest.TestCase):

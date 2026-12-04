@@ -406,6 +406,12 @@ function writeSeededFxLogin(
   chmodSync(authPath, 0o600);
 }
 
+/** The Google provider ships dark; this turns it on in `testHome`'s profile (`src/core/config/experiments.zig`). */
+function turnOnGoogle(testHome: string): void {
+  mkdirSync(join(testHome, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(testHome, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n", { mode: 0o600 });
+}
+
 async function startFx(
   testHome: string,
   testStderrPath: string,
@@ -1611,6 +1617,7 @@ for (const provider of ["codex", "grok"] as const) {
 
   tmuxTest(`provider recovery activates ${provider} sign-in after a cancelled turn`, async () => {
     home = mkdtempSync(join(tmpdir(), `fx-cancel-login-${provider}-`));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     let release!: () => void;
@@ -2922,29 +2929,101 @@ for (const [label, savedTeam] of [
 }
 
 tmuxTest(
-  "fx login draws a team whose name is longer than 512 bytes and signs in to it on Enter",
+  "fx login draws a team whose name is longer than 512 bytes on one line and moves over it with Down and Up",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-login-long-team-"));
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
-    // Each row was drawn through a 512-byte buffer, so a long name stopped
-    // the picker before it drew.
+    // A long name once stopped the picker before it drew, and then wrapped,
+    // so each arrow key drew the rows again below the old ones.
     oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: [
       { id: "team_123", slug: "long-team", name: `Long ${"n".repeat(600)} Team` },
       { id: "team_456", slug: "other-team", name: "Other Team" },
     ] });
+    // The lines under the picker's heading: one for each team, one marked.
+    const pickerLines = (pane: string) =>
+      pane
+        .slice(pane.lastIndexOf("Gateway access may still require"))
+        .split("\n")
+        .slice(1)
+        .map((line) => line.trimEnd())
+        .filter((line) => line.length > 0);
+    const expectPicked = (pane: string, picked: number) => {
+      const lines = pickerLines(pane);
+      expect(lines).toHaveLength(2);
+      expect(lines.filter((line) => line.includes("›"))).toEqual([lines[picked - 1]!]);
+      expect(lines[0]).toMatch(/ 1\. Long n+…$/);
+      expect(lines[1]).toMatch(/ 2\. Other Team \(other-team\)$/);
+    };
 
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
       AI_GATEWAY_API_KEY: undefined,
     }, undefined, undefined, ["login"]);
     await chooseVercelLogin(session);
     await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
-    await session.waitForPane((pane) => pane.includes("› 1. Long nnnn") && pane.includes("2. Other Team (other-team)"), TIMEOUT);
+    expectPicked(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 1. Long nnnn")), TIMEOUT), 1);
+    await session.sendKeys("Down");
+    expectPicked(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT), 2);
+    await session.sendKeys("Up");
+    expectPicked(await session.waitForPane((pane) => !pickerLines(pane).some((line) => line.includes("› 2.")), TIMEOUT), 1);
+    await session.sendKeys("Down");
+    expectPicked(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT), 2);
     await session.sendKeys("Enter");
     const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
-    expect(saved.team_id).toBe("team_123");
-    expect(saved.team_slug).toBe("long-team");
+    expect(saved.team_id).toBe("team_456");
+    expect(saved.team_slug).toBe("other-team");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// The first row wraps onto more lines at 50 columns: an ASCII name drawn
+// 100 columns wide onto two, and a name of wide characters drawn 102
+// columns wide onto three, because a line ends early when a 漢 does not
+// fit. tmux wraps wide characters again in its own way at some widths;
+// at 102 to 50 it agrees with other terminals.
+for (const [label, name, drawCols, firstRow] of [
+  ["", `Long ${"n".repeat(600)} Team`, 100, /^ {4}1\. Long n+…$/],
+  [" with a wide team name", "漢".repeat(100), 102, /^ {4}1\. 漢+…$/],
+] as const) tmuxTest(
+  `fx login draws the team picker again in place after the terminal gets narrower${label}`,
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-login-narrower-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: [
+      { id: "team_123", slug: "long-team", name },
+      { id: "team_456", slug: "other-team", name: "Other Team" },
+    ] });
+    // The lines after the picker's heading, which ends "API setup.".
+    const pickerLines = (pane: string) =>
+      pane
+        .slice(pane.lastIndexOf("API setup."))
+        .split("\n")
+        .slice(1)
+        .map((line) => line.trimEnd())
+        .filter((line) => line.length > 0);
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    }, undefined, undefined, ["login"]);
+    if (drawCols !== 100) await session.resizeWindow(drawCols, 30);
+    await chooseVercelLogin(session);
+    await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
+    await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes(`› 1. ${name.slice(0, 2)}`)), TIMEOUT);
+    await session.resizeWindow(50, 30);
+    await session.sendKeys("Down");
+    const lines = pickerLines(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(firstRow);
+    // One column a character for the ASCII name: the line leaves the last one empty.
+    if (!label) expect(lines[0]!.length).toBeLessThanOrEqual(49);
+    expect(lines[1]).toBe("  › 2. Other Team (other-team)");
+    await session.sendKeys("Enter");
+    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    expect(saved.team_id).toBe("team_456");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
@@ -2954,6 +3033,7 @@ tmuxTest(
   "fx login in a terminal asks which provider and signs in to none when the question is left",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-login-provider-question-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
@@ -2984,6 +3064,7 @@ tmuxTest(
   "fx login in a terminal signs in to the provider picked by its number",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-login-provider-number-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
@@ -4295,6 +4376,7 @@ tmuxTest(
   "Codex sign-in renders browser OAuth without a device code and cancels cleanly",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-chatgpt-cancel-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
@@ -4496,7 +4578,8 @@ tmuxTest(
     writeSeededChatGptLogin(home, chatgptOauth.accessToken);
     writeFileSync(
       join(home, ".fx", "settings.json"),
-      JSON.stringify({ credential_source: "fx_login" }) + "\n",
+      // The provider rows below count Google, so this profile turns it on (`src/core/config/experiments.zig`).
+      JSON.stringify({ credential_source: "fx_login", experimental: { google: true } }) + "\n",
       { mode: 0o600 },
     );
 
@@ -4529,6 +4612,7 @@ tmuxTest(
   "provider switch reauthenticates current Codex and replaces an unavailable model",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-chatgpt-success-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([], {
@@ -4709,6 +4793,7 @@ tmuxTest(
   "interactive Codex login activates a Codex catalog model",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-chatgpt-login-activation-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
@@ -8108,6 +8193,7 @@ tmuxTest(
   "interactive Grok login activates Grok and setup round-trips without reauthentication",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-grok-tui-switch-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_AFTER_GROK")]);
     const grok = startFakeGrokOAuth();
@@ -8194,6 +8280,7 @@ tmuxTest(
   "interactive Grok login auto-expands for a bracketed-paste authorization code",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-grok-tui-code-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     gateway = startFakeGateway([]);
     const grok = startFakeGrokOAuth();
@@ -12509,6 +12596,7 @@ tmuxTest(
   async () => {
     const TEST_GEMINI_KEY = "AIza-e2e-gemini-secret-key-1234";
     home = mkdtempSync(join(tmpdir(), "fx-tui-google-api-key-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);

@@ -917,11 +917,16 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         fn maybeOpenPastedSkillMenu(app: *App, start: usize, end: usize) void {
             if (comptime !@hasField(App, "skills")) return;
-            if (app.skills.menu.active) return;
             // A pasted `$name` is part of a borrowed query, not a mention.
             if (composerBorrowedAsQuery(app)) return;
-
             const input = app.input_runtime.edit_state.input.items;
+            // The paste can end the `$` mention a menu follows, as `. $beta`
+            // after `$alpha` does, so the menu follows the text first.
+            app.skills.syncMentionMenu(app.alloc, input);
+            // A `$` mention can keep the menu open with nothing drawn; a
+            // pasted `$name` takes its place, as a typed one does.
+            if (app.skills.menuVisible()) return;
+
             var index = @min(start, input.len);
             const limit = @min(end, input.len);
             var paths: file_picker_path.Iterator = .{ .text = input };
@@ -939,23 +944,16 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 }
                 if (input[index] != '$') continue;
                 const query_start = index + 1;
-                const query_end = skillTokenEnd(input, query_start);
+                const query_end = skill_runtime.skillTokenEnd(input, query_start);
                 if (query_end == query_start) continue;
 
                 const query = input[query_start..query_end];
-                if (skill_runtime.skillMenuFilterQueryCount(app.skills.items, .all, query) == 0) continue;
+                // A finished mention, such as `$alpha.`, opens no menu, so
+                // the scan goes on to the next `$`.
+                if (!skill_runtime.mentionMenuOpen(app.skills.items, query)) continue;
                 app.skills.openMenuWithQuery(.paste, .{ .start = index, .end = query_end }, query);
                 return;
             }
-        }
-
-        fn skillTokenEnd(input: []const u8, start: usize) usize {
-            var end = start;
-            while (end < input.len) : (end += 1) {
-                const byte = input[end];
-                if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
-            }
-            return end;
         }
     };
 }
