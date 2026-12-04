@@ -460,6 +460,18 @@ class RepositoryCopyTests(unittest.TestCase):
                 self.fail("the block ran")
         self.assertEqual([], list(self.temp.iterdir()))
 
+    def test_a_staged_rename_is_refused_by_both_names(self) -> None:
+        # The test-review of #4267: the old name lost its first three letters.
+        subprocess.run(("git", "-C", str(self.repo), "mv", "sdk/tests/a.mjs", "sdk/tests/renamed.mjs"), check=True)
+        with self.assertRaisesRegex(PgsoError, r"not committed: sdk/tests/renamed\.mjs, sdk/tests/a\.mjs; commit"):
+            with self.snapshot():
+                self.fail("the block ran")
+
+    def test_a_placed_file_at_a_linked_folder_s_own_path_takes_its_place(self) -> None:
+        # The test-review of #4267: this raised IndexError.
+        with self.snapshot({"zig-out": self.candidate}) as copy:
+            self.assertEqual(b"CANDIDATE", (copy / "zig-out").read_bytes())
+
     def test_the_other_build_outputs_are_links_to_the_repository_s_and_the_addon_its_own_file(self) -> None:
         core = self.repo / "zig-out" / "bin" / "fx-core.wasm"
         core.parent.mkdir(parents=True)

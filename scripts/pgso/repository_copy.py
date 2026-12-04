@@ -64,7 +64,16 @@ def require_committed(repo_root: pathlib.Path) -> None:
         raise PgsoError(f"could not read the repository's status: {error}") from error
     if result.returncode != 0:
         raise PgsoError(f"git status failed in {repo_root}: {os.fsdecode(result.stderr).strip()}")
-    changed = [os.fsdecode(entry[3:]) for entry in result.stdout.split(b"\0") if len(entry) > 3]
+    changed = []
+    entries = iter(result.stdout.split(b"\0"))
+    for entry in entries:
+        if len(entry) > 3:
+            changed.append(os.fsdecode(entry[3:]))
+            # A rename or a copy is followed by its old name, with no status.
+            if entry[:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):
+                old = next(entries, b"")
+                if old:
+                    changed.append(os.fsdecode(old))
     if changed:
         shown = ", ".join(changed[:10]) + (f", and {len(changed) - 10} more" if len(changed) > 10 else "")
         raise PgsoError(f"tracked files have changes that are not committed: {shown}; commit or stash them; the pipeline runs on HEAD")
@@ -150,8 +159,10 @@ def repository_copy(
         _extract(repo_root, commit, folder)
         for name in linked:
             parts = placed_parts(name)
-            if (repo_root / name).is_dir():
-                _link_outputs(repo_root / name, folder / name, {key[len(parts):] for key in wanted if key[: len(parts)] == parts})
+            inside = {key[len(parts):] for key in wanted if key[: len(parts)] == parts}
+            # A placed file at the folder's own path takes its place whole.
+            if (repo_root / name).is_dir() and () not in inside:
+                _link_outputs(repo_root / name, folder / name, inside)
         for parts, source in wanted.items():
             _place(folder, parts, source)
         yield folder
