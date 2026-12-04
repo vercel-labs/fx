@@ -1991,10 +1991,11 @@ fn handleManualCompact(
 
     const deps = agentRuntimeDeps(&ctx);
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
-    const provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities;
     const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
-    var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, session.effort, session.fast_mode);
-    provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
+    // The summary request takes the session's settings from the builder its
+    // prompts use, so it sends their routing too.
+    const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
+    const provider_options = turn_config.requestProviderOptions(model_capabilities.resolveProviderOptionsForCapabilities(capabilities, turn_config.effort, turn_config.fast_mode));
 
     var compact_usage: types.Usage = .{};
     defer {
