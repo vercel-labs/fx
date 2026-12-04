@@ -21,6 +21,7 @@ HOSTILE = "src/;touch pwned_marker|"
 # outside may import.
 FRONT_DOORS = {
     "agents": ("src/core/agents", "agents.zig"),
+    "child-env": ("src/core/child_env", "child_env.zig"),
     "compactor": ("src/core/compactor", "compactor.zig"),
     "continuation": ("src/core/continuation", "continuation.zig"),
     "hooks": ("src/hooks", "hooks.zig"),
@@ -30,7 +31,7 @@ FRONT_DOORS = {
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
-OWN_ONLY = ("continuation", "hooks", "indexer", "recovery", "team-readiness")
+OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "recovery", "team-readiness")
 ACTING = ("continuation", "hooks", "recovery", "team-readiness")
 # The files that the rules name one by one, which every case's tree holds.
 NAMED_FILES = (
