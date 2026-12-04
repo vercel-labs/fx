@@ -200,7 +200,10 @@ const FakeTurn = struct {
     lease: *TurnLease,
     turn: u64,
     shown: std.atomic.Value(u32) = .init(0),
-    taken_back: std.atomic.Value(bool) = .init(false),
+    /// Set once a question shows.
+    showed: std.Io.Event = .unset,
+    /// Set by the revoke's withdraw, after the turn has ended.
+    taken_back: std.Io.Event = .unset,
 
     fn prompter(self: *FakeTurn) permission_prompter.Prompter {
         return .{ .context = @ptrCast(self), .request_fn = request, .person_answers = true };
@@ -211,13 +214,14 @@ const FakeTurn = struct {
         if (!self.lease.startQuestion(self.turn)) return error.PermissionPromptUnavailable;
         _ = self.shown.fetchAdd(1, .acq_rel);
         self.lease.questionShown();
-        while (!self.taken_back.load(.acquire)) io_mod.sleep(1 * std.time.ns_per_ms);
+        self.showed.set(io_mod.getIo());
+        self.taken_back.waitUncancelable(io_mod.getIo());
         return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
     }
 
     fn withdraw(ctx: *anyopaque) void {
         const self: *FakeTurn = @ptrCast(@alignCast(ctx));
-        self.taken_back.store(true, .release);
+        self.taken_back.set(io_mod.getIo());
     }
 };
 
@@ -250,7 +254,7 @@ test "a turn's prompter asks only while the turn runs, and a revoke takes its qu
     };
     var outcome: ?anyerror = null;
     const thread = try std.Thread.spawn(.{}, Asker.run, .{ asker, call, &outcome });
-    while (fake.shown.load(.acquire) == 0) io_mod.sleep(1 * std.time.ns_per_ms);
+    fake.showed.waitUncancelable(io_mod.getIo());
     // The turn ends with the question open: it is taken back, and the call
     // hears that it needs a turn, not a refusal.
     lease.revoke(FakeTurn.withdraw, @ptrCast(&fake));
@@ -274,8 +278,10 @@ test "a question of a turn that ended is never shown, even when it started to as
         }
     };
     const thread = try std.Thread.spawn(.{}, Revoker.run, .{ &lease, &fake, &revoke_done });
-    // The revoke waits for the request inside the prompter.
-    while (lentTurn(&lease) != 0) io_mod.sleep(1 * std.time.ns_per_ms);
+    // The revoke has ended the turn and withdrawn its questions, and waits
+    // for the request inside the prompter.
+    fake.taken_back.waitUncancelable(io_mod.getIo());
+    try std.testing.expectEqual(@as(u64, 0), lentTurn(&lease));
     try std.testing.expect(!revoke_done.load(.acquire));
     try std.testing.expectError(error.PermissionPromptUnavailable, use.prompter.request(std.testing.allocator, .{ .label = "x" }, .{ .id = "fx-mcp-call-2", .name = "mcp_s_t", .arguments_json = "{}" }, null, null));
     try std.testing.expectEqual(@as(u32, 0), fake.shown.load(.acquire));

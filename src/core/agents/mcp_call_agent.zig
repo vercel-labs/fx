@@ -114,10 +114,23 @@ pub const McpCallAgent = struct {
     }
 };
 
+/// Set when a build is queued: the app's wake, as a test sees it.
+const TestWake = struct {
+    var queued: std.Io.Event = .unset;
+
+    fn signal() void {
+        queued.set(io_mod.getIo());
+    }
+};
+
 test "a build waits for the app's thread, and the agent's end fails it and every later one" {
+    const io = io_mod.getIo();
     var agent: McpCallAgent = .{};
     try std.testing.expect(agent.agentId() != 0);
     try std.testing.expectEqual(agent.agentId(), agent.agentId());
+    const previous_wake = wake_loop;
+    setWake(TestWake.signal);
+    defer wake_loop = previous_wake;
 
     const Requester = struct {
         fn run(target: *McpCallAgent, build: *Build, outcome: *?error{AgentEnded}) void {
@@ -132,13 +145,10 @@ test "a build waits for the app's thread, and the agent's end fails it and every
     var built: u32 = 7;
     var first: Build = .{ .arena = arena_state.allocator() };
     var first_outcome: ?error{AgentEnded} = null;
+    TestWake.queued.reset();
     const thread = try std.Thread.spawn(.{}, Requester.run, .{ &agent, &first, &first_outcome });
-    var taken: ?*Build = null;
-    var attempts: usize = 0;
-    while (taken == null and attempts < 1000) : (attempts += 1) {
-        taken = agent.take();
-        if (taken == null) io_mod.sleep(1 * std.time.ns_per_ms);
-    }
+    TestWake.queued.waitUncancelable(io);
+    const taken = agent.take();
     try std.testing.expectEqual(@as(?*Build, &first), taken);
     first.result = &built;
     agent.finish(&first);
@@ -148,15 +158,9 @@ test "a build waits for the app's thread, and the agent's end fails it and every
 
     var second: Build = .{ .arena = arena_state.allocator() };
     var second_outcome: ?error{AgentEnded} = null;
+    TestWake.queued.reset();
     const waiting = try std.Thread.spawn(.{}, Requester.run, .{ &agent, &second, &second_outcome });
-    attempts = 0;
-    while (attempts < 1000) : (attempts += 1) {
-        agent.mutex.lockUncancelable(io_mod.getIo());
-        const queued = agent.pending != null;
-        agent.mutex.unlock(io_mod.getIo());
-        if (queued) break;
-        io_mod.sleep(1 * std.time.ns_per_ms);
-    }
+    TestWake.queued.waitUncancelable(io);
     agent.end();
     waiting.join();
     try std.testing.expectEqual(@as(?error{AgentEnded}, error.AgentEnded), second_outcome);

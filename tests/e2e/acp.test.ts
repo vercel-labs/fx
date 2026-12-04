@@ -19134,7 +19134,8 @@ describe("acp: model-independent", () => {
           && message.params?.requestId === question.id)).toBe(true);
         expect(await waitForTrace(root, MCP_CALL_WAITS_FOR_TURN, 15_000)).toBe(true);
         expect(fileValue(root.code)).toBe("");
-        // A late answer to the question that was taken back runs nothing.
+        // A late answer to the question that was taken back runs nothing. A
+        // fixed window is the point: nothing announces a call that never runs.
         acp.send({ jsonrpc: "2.0", id: question.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
         await Bun.sleep(300);
         expect(fileValue(root.code)).toBe("");

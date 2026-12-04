@@ -4054,6 +4054,8 @@ pub const WorkerRuntime = struct {
         // One request is asked at a time: a later one waits for the earlier
         // one's answer, so no answer reaches the wrong asker.
         _ = self.permission_requests_in_line.fetchAdd(1, .release);
+        // Tells a waiter on the worker that one more request is in line.
+        self.worker_cond.broadcast(io_mod.getIo());
         while (self.pending_permission_waiting and !self.worker_stop_requested) {
             self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch break;
         }
@@ -10255,13 +10257,21 @@ test "permission blocking handles submit and stop" {
     try std.testing.expect(shutdown_snapshot.pending_permission_request == null);
 }
 
+/// Waits until `expected` requests wait in line, on the broadcast a request
+/// sends when it joins the line, for at most 5 s.
 fn waitForPermissionsInLine(worker: *WorkerRuntime, expected: u32) !void {
-    var attempts: usize = 0;
-    while (attempts < 1000) : (attempts += 1) {
-        if (worker.permission_requests_in_line.load(.acquire) == expected) return;
-        io_mod.sleep(1 * std.time.ns_per_ms);
+    const io = io_mod.getIo();
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    worker.worker_mutex.lockUncancelable(io);
+    defer worker.worker_mutex.unlock(io);
+    while (worker.permission_requests_in_line.load(.acquire) != expected) {
+        const left = deadline - io_mod.awakeMilliTimestamp();
+        if (left <= 0) return error.TestExpectedEqual;
+        worker.worker_cond.waitTimeout(io, &worker.worker_mutex, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
     }
-    return error.TestExpectedEqual;
 }
 
 test "a second permission request waits for the first one's answer, so each asker gets its own" {

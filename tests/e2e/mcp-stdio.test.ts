@@ -6500,6 +6500,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       join(root.home, ".fx", "agents", "limited", "profile.json"),
       JSON.stringify({ description: "No MCP access", mcp_servers: [] }),
     );
+    // The command makes its call once the file go exists, which the test
+    // writes as it hands the parent its interact, so the call comes while the
+    // parent's shell call follows the command.
     const childCommand = `while [ ! -f go ]; do sleep 0.1; done; "${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"escalated"}' > out.json 2> err.txt; echo $? > call.code; while [ ! -f done ]; do sleep 0.1; done`;
     let childSessionId = "";
     let callCode = "";
@@ -6509,8 +6512,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         return fakeGatewayFinalText("BRIDGE_PARENT_DONE");
       }
       if (body.includes("Subagent report")) {
-        // The parent follows the subagent's command while its call is made.
-        setTimeout(() => writeFileSync(join(root.workspace, "go"), ""), 500);
+        writeFileSync(join(root.workspace, "go"), "");
         return fakeGatewayToolCall("parent_interact", "shell", {
           action: "interact",
           session_id: childSessionId,
@@ -6527,7 +6529,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       }
       if (body.includes("BRIDGE_PARENT_TASK")) {
         return fakeGatewayToolCall("create_bridge_child", "subagent", {
-          request: { action: "message", agent: "limited", message: "BRIDGE_CHILD_TASK" },
+          request: { action: "message", agent: "limited", profile: "limited", message: "BRIDGE_CHILD_TASK" },
         });
       }
       return fakeGatewayFinalText("unexpected bridge subagent request");
