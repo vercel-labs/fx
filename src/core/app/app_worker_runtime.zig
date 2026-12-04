@@ -2237,7 +2237,7 @@ const FakeApprovalPrompt = struct {
     }
 };
 
-const question_prompt = @import("../../host/agent/question_prompt.zig");
+const question_prompt = @import("../../ui/agent/question_prompt.zig");
 const question_answer = @import("../../libfx/lib.zig").question_answer;
 
 const FakeQuestionPrompt = struct {

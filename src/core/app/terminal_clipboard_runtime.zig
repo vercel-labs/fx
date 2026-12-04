@@ -346,13 +346,13 @@ pub fn Runtime(comptime App: type) type {
 }
 
 const TestStd = @import("std");
-const TestApprovalPrompt = @import("../../host/permissions/approval_prompt.zig");
+const TestApprovalPrompt = @import("../../ui/permissions/approval_prompt.zig");
 const TestSessionAdapter = @import("../../libfx/lib.zig").session_adapter;
 const TestSessionRuntime = @import("app_session_runtime.zig");
 const TestAuthRuntime = @import("../auth/auth_runtime.zig");
 const TestCoreInputRuntime = @import("../input/runtime.zig");
-const TestQuestionPrompt = @import("../../host/agent/question_prompt.zig");
-const TestWaitCard = @import("../../host/agent/wait_card.zig");
+const TestQuestionPrompt = @import("../../ui/agent/question_prompt.zig");
+const TestWaitCard = @import("../../ui/agent/wait_card.zig");
 const TestShellRuntime = @import("../../ui/shell_runtime.zig");
 const TestTranscriptRuntime = @import("../../ui/transcript/runtime.zig");
 const TestTypes = @import("../shared/types.zig");

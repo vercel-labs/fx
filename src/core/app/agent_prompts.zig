@@ -3,9 +3,9 @@
 //! and in each `ChildAgent`, so `Agent` holds no screen state (X131).
 
 const std = @import("std");
-const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
-const question_prompt = @import("../../host/agent/question_prompt.zig");
-const wait_card = @import("../../host/agent/wait_card.zig");
+const approval_prompt = @import("../../ui/permissions/approval_prompt.zig");
+const question_prompt = @import("../../ui/agent/question_prompt.zig");
+const wait_card = @import("../../ui/agent/wait_card.zig");
 
 /// One agent's prompts. Main loop only.
 pub const AgentPrompts = struct {

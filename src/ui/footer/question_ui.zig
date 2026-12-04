@@ -1,5 +1,5 @@
 const std = @import("std");
-const question_prompt = @import("../../host/agent/question_prompt.zig");
+const question_prompt = @import("../agent/question_prompt.zig");
 const question_answer = @import("../../libfx/lib.zig").question_answer;
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");

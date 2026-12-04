@@ -34,7 +34,7 @@ test {
     _ = @import("host/agent/presentation/inline_render.zig");
     _ = @import("core/shared/unicode_classes.zig");
     _ = @import("libfx/agent/question_answer.zig");
-    _ = @import("host/agent/question_prompt.zig");
+    _ = @import("ui/agent/question_prompt.zig");
     _ = @import("libfx/agent/runtime/agent.zig");
     _ = @import("libfx/agent/runtime/assistant_stream.zig");
     _ = @import("libfx/agent/runtime/cache_warmer.zig");
@@ -76,7 +76,7 @@ test {
     _ = @import("libfx/agent/runtime/vision_executor.zig");
     _ = @import("libfx/agent/stream_provider.zig");
     _ = @import("libfx/agent/tool_preparation.zig");
-    _ = @import("host/agent/wait_card.zig");
+    _ = @import("ui/agent/wait_card.zig");
     _ = @import("libfx/agent/worker_runtime.zig");
     _ = @import("core/agents/agents.zig");
     _ = @import("core/agents/child_run.zig");
@@ -372,7 +372,7 @@ test {
     _ = @import("core/output/worker_status.zig");
     _ = @import("libfx/permissions/approval_amendment.zig");
     _ = @import("libfx/permissions/approval_decision.zig");
-    _ = @import("host/permissions/approval_prompt.zig");
+    _ = @import("ui/permissions/approval_prompt.zig");
     _ = @import("host/permissions/auto_classifier.zig");
     _ = @import("host/permissions/auto_classifier_context.zig");
     _ = @import("libfx/permissions/command_admission.zig");
