@@ -34,7 +34,6 @@ const file_mutation_contract = @import("../../../host/tools/file_mutation_contra
 const io_mod = @import("shared").io;
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("shared").target;
-const runtime_profile = @import("../../../core/hosts/runtime_profile.zig");
 const secret = @import("../../../core/auth/secret.zig");
 const auth_transition = @import("../../../core/auth/auth_transition.zig");
 const credentials = @import("../../../core/auth/credentials.zig");
@@ -6972,7 +6971,7 @@ fn restorePromptAfterTerminalFailure(
         debug_trace.logf("agent", "failed to restore terminal-failure prompt err={s}", .{@errorName(err)});
         return;
     };
-    if (comptime runtime_profile.host.durable_sessions) {
+    if (comptime build_options.durable_sessions) {
         if (job.input_id) |input_id| {
             if (deps.withdraw_accepted_input) |withdraw| {
                 withdraw(deps.ctx, input_id) catch |err| {

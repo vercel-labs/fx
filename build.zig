@@ -65,6 +65,10 @@ pub fn build(b: *std.Build) void {
     // Whether this is a libfx artifact, which leaves out what only the fx
     // binary uses, such as its E2E test controls.
     build_options.addOption(bool, "libfx", false);
+    // Whether sessions are saved and resumed. The engine reads it, and
+    // src/core/hosts/runtime_profile.zig checks it against the artifact's
+    // profile, so the two cannot disagree.
+    build_options.addOption(bool, "durable_sessions", true);
     build_options.addOption(bool, "trace_log", true);
     build_options.addOption(bool, "builtin_tools", true);
     // Whether this build runs libfx's ACP kernel (fx-core.wasm and the
@@ -531,6 +535,7 @@ fn addWasmArtifact(
     wasm_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     wasm_options.addOption(WasmSurface, "wasm_surface", surface);
     wasm_options.addOption(bool, "libfx", true);
+    wasm_options.addOption(bool, "durable_sessions", false);
     // The core surface starts with `minimal_kernel`, which never reads
     // `FX_TRACE*`; only the term surface runs the full app, and the SDK tests
     // turn tracing on there through `env:`.
@@ -587,6 +592,7 @@ fn addNapiArtifact(
     napi_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     napi_options.addOption(NapiSurface, "napi_surface", surface);
     napi_options.addOption(bool, "libfx", true);
+    napi_options.addOption(bool, "durable_sessions", true);
     // The addon starts with `minimal_kernel`, so startup never calls
     // `configureFromEnv` and nothing sets a log file
     // (`sdk/tests/test-native-core-misuse.mjs` holds that). The trace log

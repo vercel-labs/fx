@@ -37,6 +37,7 @@
 //! - `tests/tla/session_manager/rollout/pr-1116/PR1116Terminal.tla`: hosted terminal state
 
 const std = @import("std");
+const build_options = @import("build_options");
 const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const sm = @import("session_manager");
@@ -75,9 +76,8 @@ const text_utils = @import("shared").text_utils;
 const history_range = @import("shared").history_range;
 const json_decode = @import("shared").json_decode;
 const continuation_rule = @import("../continuation/continuation.zig");
-const runtime_profile = @import("../../core/hosts/runtime_profile.zig");
 
-const durable_sessions_enabled = runtime_profile.host.durable_sessions;
+const durable_sessions_enabled = build_options.durable_sessions;
 
 const Allocator = std.mem.Allocator;
 const Event = session_event.ConversationEvent;

@@ -1381,6 +1381,7 @@ function buildServeLab(
     "pub const libfx = false;",
     "pub const trace_log = true;",
     "pub const builtin_tools = true;",
+    "pub const durable_sessions = true;",
     "",
   ].join("\n"));
   writeFileSync(smBoPath, [

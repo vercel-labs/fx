@@ -74,7 +74,6 @@ pub const json_depth = @import("shared").json_depth;
 pub const local_time = @import("shared").local_time;
 pub const hold_marker = @import("shared").hold_marker;
 pub const host_target = @import("shared").target;
-pub const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 pub const command_contract = @import("../core/execution/command_contract.zig");
 pub const catalog_state = @import("mcp/mcp.zig").catalog_state;
 pub const tool_dispatch = @import("tools/tools.zig").tool_dispatch;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const testing_allocator = @import("shared").testing_allocator;
 const credentials = @import("../../core/auth/credentials.zig");
 const secret = @import("../../core/auth/secret.zig");
@@ -24,7 +25,6 @@ const types = @import("shared").types;
 const route_recovery_status = @import("route_recovery_status.zig");
 const agent_frame = @import("shared").agent_frame;
 const model_provider = @import("../../core/config/model_provider.zig");
-const runtime_profile = @import("../../core/hosts/runtime_profile.zig");
 const host_target = @import("shared").target;
 const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const compaction_activity = @import("../../core/output/compaction_activity.zig");
@@ -1533,7 +1533,7 @@ pub const WorkerRuntime = struct {
                 index += 1;
                 continue;
             }
-            if (comptime runtime_profile.host.durable_sessions) {
+            if (comptime build_options.durable_sessions) {
                 if (self.queued_prompts.items[index].input_id) |input_id| {
                     // Lock order: worker_mutex before write_mutex; session teardown clears hooks before locking write_mutex.
                     if (self.accepted_input_hooks) |hooks| hooks.record_withdrawn(hooks.ctx, input_id);
@@ -1794,12 +1794,12 @@ pub const WorkerRuntime = struct {
             self.worker_mutex.unlock(io_mod.getIo());
             return error.RecoveryBusy;
         }
-        const accepted_hooks: ?AcceptedInputHooks = if (comptime runtime_profile.host.durable_sessions) self.accepted_input_hooks else null;
+        const accepted_hooks: ?AcceptedInputHooks = if (comptime build_options.durable_sessions) self.accepted_input_hooks else null;
         self.worker_mutex.unlock(io_mod.getIo());
 
         // Record accepted input outside worker_mutex because the host writes to
         // storage and must not stall UI snapshots (R2.1).
-        if (comptime runtime_profile.host.durable_sessions) {
+        if (comptime build_options.durable_sessions) {
             if (queued.input_id == null and
                 queued.author == .user and
                 queued.work_id == null and
@@ -1890,7 +1890,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn withdrawUnadmittedInput(accepted_hooks: ?AcceptedInputHooks, maybe_id: ?u64) void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         const input_id = maybe_id orelse return;
         const hooks = accepted_hooks orelse return;
         hooks.record_withdrawn(hooks.ctx, input_id);
@@ -2653,7 +2653,7 @@ pub const WorkerRuntime = struct {
         var removed: ?QueuedPrompt = null;
         for (self.queued_prompts.items, 0..) |queued, index| {
             if (queued.turn_id != turn_id) continue;
-            if (comptime runtime_profile.host.durable_sessions) {
+            if (comptime build_options.durable_sessions) {
                 if (queued.input_id) |input_id| {
                     // Lock order: worker_mutex before write_mutex; session teardown clears hooks before locking write_mutex.
                     if (self.accepted_input_hooks) |hooks| hooks.record_withdrawn(hooks.ctx, input_id);
@@ -2712,7 +2712,7 @@ pub const WorkerRuntime = struct {
 
         const text = try alloc.dupe(u8, self.queued_prompts.items[remove_index].prompt);
         errdefer alloc.free(text);
-        if (comptime runtime_profile.host.durable_sessions) {
+        if (comptime build_options.durable_sessions) {
             if (self.queued_prompts.items[remove_index].input_id) |input_id| {
                 // Lock order: worker_mutex before write_mutex; session teardown clears hooks before locking write_mutex.
                 if (self.accepted_input_hooks) |hooks| hooks.record_withdrawn(hooks.ctx, input_id);
@@ -3290,14 +3290,14 @@ pub const WorkerRuntime = struct {
     }
 
     pub fn setAcceptedInputHooks(self: *WorkerRuntime, hooks: ?AcceptedInputHooks) void {
-        if (comptime !runtime_profile.host.durable_sessions) return;
+        if (comptime !build_options.durable_sessions) return;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.accepted_input_hooks = hooks;
     }
 
     pub fn countPendingAcceptedUserPrompts(self: *WorkerRuntime) usize {
-        if (comptime !runtime_profile.host.durable_sessions) return 0;
+        if (comptime !build_options.durable_sessions) return 0;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         var count: usize = 0;
@@ -3316,7 +3316,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.queued_context_compaction != null) return false;
         for (self.queued_prompts.items) |queued| {
-            if (comptime !runtime_profile.host.durable_sessions) return false;
+            if (comptime !build_options.durable_sessions) return false;
             if (queued.author != .user or queued.input_id == null) return false;
             if (queued.images.len > 0 or queued.skill_bindings.len > 0) return false;
         }

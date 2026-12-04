@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const host_target = @import("shared").target;
 
 pub const Profile = struct {
@@ -84,7 +85,22 @@ pub const wasm = Profile{
     .js_host_workspace = true,
 };
 
-pub const host: Profile = if (host_target.is_wasm) wasm else native;
+/// This artifact's profile. Its `durable_sessions` is the build option that
+/// build.zig sets for each artifact, which the engine reads too.
+pub const host: Profile = blk: {
+    var profile = if (host_target.is_wasm) wasm else native;
+    profile.durable_sessions = build_options.durable_sessions;
+    break :blk profile;
+};
+
+// The build stops when an artifact's durable_sessions option differs from
+// its table entry, which host held before the option existed.
+comptime {
+    const table = if (host_target.is_wasm) wasm else native;
+    if (table.durable_sessions != build_options.durable_sessions) {
+        @compileError("build.zig's durable_sessions option for this artifact differs from its runtime profile");
+    }
+}
 
 test "apps without a host profile retain native capabilities" {
     const App = struct {};

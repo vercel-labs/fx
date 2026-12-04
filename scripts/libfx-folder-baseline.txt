@@ -43,7 +43,6 @@ src/libfx/agent/runtime/orchestrator.zig -> src/core/config/model_provider.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/config/served_model.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/execution/command_environment.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/gateway/model_catalog.zig
-src/libfx/agent/runtime/orchestrator.zig -> src/core/hosts/runtime_profile.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_data.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_route.zig
@@ -135,7 +134,6 @@ src/libfx/agent/tool_preparation.zig -> src/host/tools/tool_admission.zig
 src/libfx/agent/worker_runtime.zig -> src/core/auth/credentials.zig
 src/libfx/agent/worker_runtime.zig -> src/core/auth/secret.zig
 src/libfx/agent/worker_runtime.zig -> src/core/config/model_provider.zig
-src/libfx/agent/worker_runtime.zig -> src/core/hosts/runtime_profile.zig
 src/libfx/agent/worker_runtime.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/worker_runtime.zig -> src/core/notifications/notification_contract.zig
 src/libfx/agent/worker_runtime.zig -> src/core/output/compaction_activity.zig
@@ -164,7 +162,6 @@ src/libfx/lib.zig -> src/core/gateway/model_catalog.zig
 src/libfx/lib.zig -> src/core/gateway/provider_set.zig
 src/libfx/lib.zig -> src/core/hosts/host.zig
 src/libfx/lib.zig -> src/core/hosts/host_attachments.zig
-src/libfx/lib.zig -> src/core/hosts/runtime_profile.zig
 src/libfx/lib.zig -> src/core/hosts/wasm_panic.zig
 src/libfx/lib.zig -> src/core/output/activity_status.zig
 src/libfx/lib.zig -> src/core/output/compaction_activity.zig
@@ -226,7 +223,6 @@ src/libfx/session/session.zig -> src/core/execution/command_contract.zig
 src/libfx/session/session.zig -> src/core/execution/managed_execution.zig
 src/libfx/session/session.zig -> src/core/images/image_attachments.zig
 src/libfx/session/session_adapter.zig -> src/core/config/model_provider.zig
-src/libfx/session/session_adapter.zig -> src/core/hosts/runtime_profile.zig
 src/libfx/session/session_adapter.zig -> src/core/images/image_attachments.zig
 src/libfx/session/session_adapter.zig -> src/core/images/image_data.zig
 src/libfx/session/session_child_store.zig -> src/core/config/config_runtime.zig
@@ -242,7 +238,6 @@ src/libfx/session/session_json.zig -> src/core/images/image_data.zig
 src/libfx/session/session_log.zig -> src/core/config/model_provider.zig
 src/libfx/session/session_migration.zig -> src/core/config/config_runtime.zig
 src/libfx/session/session_persistence.zig -> src/core/config/model_provider.zig
-src/libfx/session/session_persistence.zig -> src/core/hosts/runtime_profile.zig
 src/libfx/session/session_persistence.zig -> src/core/images/image_attachments.zig
 src/libfx/session/session_persistence.zig -> src/core/workspace/turn_capture.zig
 src/libfx/session/session_persistence.zig -> src/host/subagent/tool_host.zig
