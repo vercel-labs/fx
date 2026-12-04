@@ -5066,6 +5066,196 @@ test "a joiner's answer comes before an owner update sent right after the join" 
     try expectOccurrences(owner_frames.bytes.items, "right after the join", 1);
 }
 
+/// The bytes of a joiner's frames, with the session id as `<sid>` and each random id as `<id>`.
+fn joinStreamForTest(alloc: Allocator, bytes: []const u8) ![]u8 {
+    const named = try std.mem.replaceOwned(u8, alloc, bytes, "session_joined", "<sid>");
+    defer alloc.free(named);
+    return hideRandomIdsForTest(alloc, named);
+}
+
+/// A joiner's frames on `session/load` of the pinned session: a saved turn, a prompt that starts a
+/// turn, a kept thought, an oversized thought that the copy drops, and one more thought after the
+/// drop. A rich joiner lists `sh.fx/sessionClients` with `sh.fx/promptDelivery`, and shows notices
+/// and compactions; a plain one does none of those.
+fn pinnedJoinStream(alloc: Allocator, rich: bool) ![]u8 {
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    owner.extensions = .initMany(&.{.session_clients});
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+    try commitJoinTestTurn(alloc, session, "question one", "answer one");
+    try server.announcePromptTurn(session, owner.connection_id, alloc, "joined-prompt", "JOINED_PROMPT", &.{});
+    try deliverOwnerThought(alloc, session, "kept start");
+
+    const prefix = "{\"sessionId\":\"session_joined\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"";
+    const suffix = "\"}}}";
+    const body_len = server.RunningCopy.limit_bytes + 1;
+    const oversized = try alloc.alloc(u8, prefix.len + body_len + suffix.len);
+    defer alloc.free(oversized);
+    @memcpy(oversized[0..prefix.len], prefix);
+    @memset(oversized[prefix.len..][0..body_len], 'x');
+    @memcpy(oversized[prefix.len + body_len ..], suffix);
+    {
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        try audience.deliver(alloc, "session/update", .none, oversized, null);
+    }
+    try deliverOwnerThought(alloc, session, "after the drop");
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    defer joiner.deinit();
+    joiner.connection_id = 2;
+    if (rich) {
+        joiner.extensions = .initMany(&.{ .session_clients, .prompt_delivery });
+        joiner.client_notices = true;
+        joiner.client_compaction = true;
+    }
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"cwd\":\"/elsewhere\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    return joinStreamForTest(alloc, joiner_frames.bytes.items);
+}
+
+// P1 and P2 pin the joiner's whole load stream and its answer. P4 pins the clients list. Each
+// expected string is what `pinnedJoinStream` sends, reviewed by hand.
+
+test "pin: a joiner's load stream has these exact bytes for a rich client" {
+    const alloc = std.testing.allocator;
+    const actual = try pinnedJoinStream(alloc, true);
+    defer alloc.free(actual);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"question one"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"answer one"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"joined-prompt","content":{"type":"text","text":"JOINED_PROMPT"},"_meta":{"sh.fx/client":"c1"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"kept start"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"notice","severity":"info","title":"fx kept only the start of this turn's output, so part of it isn't shown."}}}
+        \\{"jsonrpc":"2.0","method":"_sh.fx/session/clients_update","params":{"sessionId":"<sid>","clients":[{"clientId":"c1","main":true},{"clientId":"c2","main":false}]}}
+        \\{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]},"_meta":{"sh.fx/cwd":"/tmp/workspace"}}}
+        \\
+    , actual);
+}
+
+test "pin: a joiner's load stream has these exact bytes for a plain client" {
+    const alloc = std.testing.allocator;
+    const actual = try pinnedJoinStream(alloc, false);
+    defer alloc.free(actual);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"question one"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"answer one"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"joined-prompt","content":{"type":"text","text":"JOINED_PROMPT"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"kept start"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"fx kept only the start of this turn's output, so part of it isn't shown."}}}}
+        \\{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]},"_meta":{"sh.fx/cwd":"/tmp/workspace"}}}
+        \\
+    , actual);
+}
+
+test "pin: a joiner's session/load answer has these exact bytes" {
+    const alloc = std.testing.allocator;
+    const actual = try pinnedJoinStream(alloc, true);
+    defer alloc.free(actual);
+    const marker = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":";
+    const start = std.mem.find(u8, actual, marker) orelse return error.TestExpectedEqual;
+    const end = (std.mem.findScalarPos(u8, actual, start, '\n') orelse return error.TestExpectedEqual) + 1;
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]},"_meta":{"sh.fx/cwd":"/tmp/workspace"}}}
+        \\
+    , actual[start..end]);
+}
+
+test "pin: a joiner's clients list has these exact bytes" {
+    const alloc = std.testing.allocator;
+    const actual = try pinnedJoinStream(alloc, true);
+    defer alloc.free(actual);
+    var lines: std.ArrayList(u8) = .empty;
+    defer lines.deinit(alloc);
+    var rest = actual;
+    while (std.mem.findScalar(u8, rest, '\n')) |end| {
+        const line = rest[0..end];
+        if (std.mem.find(u8, line, "_sh.fx/session/clients_update") != null) {
+            try lines.appendSlice(alloc, line);
+            try lines.append(alloc, '\n');
+        }
+        rest = rest[end + 1 ..];
+    }
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"_sh.fx/session/clients_update","params":{"sessionId":"<sid>","clients":[{"clientId":"c1","main":true},{"clientId":"c2","main":false}]}}
+        \\
+    , lines.items);
+}
+
+/// A joiner's frames on `session/load` after the owner's steer, which sits in the running copy:
+/// a plain client, or a listing one with `sh.fx/promptDelivery`.
+fn steerReplayStream(alloc: Allocator, listing: bool) ![]u8 {
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    owner.extensions = .initMany(&.{.session_clients});
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+    {
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        _ = try server.deliverUserChunk(&audience, alloc, "session_joined", .{
+            .sender = owner.connection_id,
+            .message_id = "steer-1",
+            .content = .{ .steer = .{ .text = "STEER_COPY", .request_id = null, .input_id = "input-1" } },
+        });
+    }
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    defer joiner.deinit();
+    joiner.connection_id = 2;
+    if (listing) {
+        joiner.extensions = .initMany(&.{ .session_clients, .prompt_delivery });
+        joiner.client_notices = true;
+    }
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"cwd\":\"/elsewhere\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    return joinStreamForTest(alloc, joiner_frames.bytes.items);
+}
+
+test "pin: a plain joiner's replay of a steer in the running copy has these exact bytes" {
+    const alloc = std.testing.allocator;
+    const actual = try steerReplayStream(alloc, false);
+    defer alloc.free(actual);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"steer-1","content":{"type":"text","text":"STEER_COPY"}}}}
+        \\{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]},"_meta":{"sh.fx/cwd":"/tmp/workspace"}}}
+        \\
+    , actual);
+}
+
+test "pin: a listing joiner's replay of a steer in the running copy has these exact bytes" {
+    const alloc = std.testing.allocator;
+    const actual = try steerReplayStream(alloc, true);
+    defer alloc.free(actual);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"steer-1","content":{"type":"text","text":"STEER_COPY"},"_meta":{"sh.fx/steerInput":{"requestId":null,"inputId":"input-1"},"sh.fx/client":"c1"}}}}
+        \\{"jsonrpc":"2.0","method":"_sh.fx/session/clients_update","params":{"sessionId":"<sid>","clients":[{"clientId":"c1","main":true},{"clientId":"c2","main":false}]}}
+        \\{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]},"_meta":{"sh.fx/cwd":"/tmp/workspace"}}}
+        \\
+    , actual);
+}
+
 test "a repeat session/load of a followed session replays again and adds no second follower" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
@@ -5548,18 +5738,23 @@ fn replayLinesForTest(alloc: Allocator, out: []const u8, sid: []const u8) ![]u8 
     }
     const named = try std.mem.replaceOwned(u8, alloc, kept.items, sid, "<sid>");
     defer alloc.free(named);
+    return hideRandomIdsForTest(alloc, named);
+}
+
+/// `text` with each random 32-digit id shown as `<id>`. The caller frees the result.
+fn hideRandomIdsForTest(alloc: Allocator, text: []const u8) ![]u8 {
     var hidden: std.ArrayList(u8) = .empty;
     errdefer hidden.deinit(alloc);
     var index: usize = 0;
-    while (index < named.len) {
+    while (index < text.len) {
         var end = index;
-        while (end < named.len and std.ascii.isHex(named[end]) and !std.ascii.isUpper(named[end])) end += 1;
+        while (end < text.len and std.ascii.isHex(text[end]) and !std.ascii.isUpper(text[end])) end += 1;
         if (end - index == 32) {
             try hidden.appendSlice(alloc, "<id>");
         } else if (end > index) {
-            try hidden.appendSlice(alloc, named[index..end]);
+            try hidden.appendSlice(alloc, text[index..end]);
         } else {
-            try hidden.append(alloc, named[index]);
+            try hidden.append(alloc, text[index]);
             end = index + 1;
         }
         index = end;
