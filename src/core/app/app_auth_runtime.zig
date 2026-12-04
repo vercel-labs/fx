@@ -237,7 +237,8 @@ fn teamsLostText(
         const now = teamWithId(new_teams, old.id);
         if (!team_readiness.lostWithNewLogin(old.state, if (now) |team| team.state else null)) continue;
         const mark = if (now) |team| team_readiness.rowMark(team.state) else "not in the team list";
-        text.writer.print("{s}{s} ({s}): {s}", .{ if (lost == 0) "" else "; ", old.name, old.slug, mark }) catch return error.OutOfMemory;
+        // The team's name and slug come from Vercel.
+        text.writer.print("{s}{f} ({f}): {s}", .{ if (lost == 0) "" else "; ", text_utils.terminalSafe(old.name), text_utils.terminalSafe(old.slug), mark }) catch return error.OutOfMemory;
         lost += 1;
     }
     if (lost == 0) return null;
@@ -323,6 +324,8 @@ test "team notices draw escapes in a team's name and slug as text" {
     try texts.append(alloc, try teamSignInKeptText(alloc, target, target));
     try texts.append(alloc, try teamChoiceText(alloc, target, true));
     try texts.append(alloc, try teamChoiceText(alloc, target, false));
+    // A team the old login could use and the new one cannot find.
+    try texts.append(alloc, (try teamsLostText(alloc, &.{testTeam("team_l", slug, name, .usable)}, &.{})).?);
     for (texts.items) |text| {
         try std.testing.expect(std.mem.find(u8, text, shown_name ++ " (" ++ shown_slug ++ ")") != null);
         try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
