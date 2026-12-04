@@ -2702,8 +2702,10 @@ fn writeRedactedQuery(out: *std.Io.Writer.Allocating, text: []const u8) error{Ou
     const query_end = std.mem.findScalarPos(u8, text, query_marker + 1, '#') orelse text.len;
     var segment_start = query_marker + 1;
     while (segment_start < query_end) {
-        const segment_end = std.mem.findScalarPos(u8, text, segment_start, '&') orelse query_end;
-        const equals = std.mem.findScalarPos(u8, text, segment_start, '=') orelse segment_end;
+        // A '&' after the '#' and a '=' in a later segment are not this
+        // segment's.
+        const segment_end = std.mem.findScalarPos(u8, text[0..query_end], segment_start, '&') orelse query_end;
+        const equals = std.mem.findScalarPos(u8, text[0..segment_end], segment_start, '=') orelse segment_end;
         out.writer.writeAll(text[segment_start..equals]) catch return error.OutOfMemory;
         if (equals < segment_end) {
             out.writer.writeByte('=') catch return error.OutOfMemory;
@@ -4509,6 +4511,22 @@ test "redactUrlForDisplay shows a port that is not a number as [redacted] and ne
         .{ .url = "https://user:pa:ss]x", .shown = "https://user:[redacted]" },
         .{ .url = "user:pa]ss?x=1", .shown = "user:[redacted]?x=1" },
         .{ .url = "https://[::1]:abc/x", .shown = "https://[::1]:[redacted]/x" },
+    };
+    for (cases) |case| {
+        const shown = try redactUrlForDisplay(alloc, case.url);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+    }
+}
+
+test "redactUrlForDisplay writes each query segment once" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://host/p?a&b=1", .shown = "https://host/p?a&b=1" },
+        .{ .url = "https://host/p?flag&token=SECRET", .shown = "https://host/p?flag&token=[redacted]" },
+        .{ .url = "https://host/p?a=1#x&y", .shown = "https://host/p?a=1#x&y" },
+        .{ .url = "https://host/p?token=SECRET#frag&x=1", .shown = "https://host/p?token=[redacted]#frag&x=1" },
+        .{ .url = "https://host/p?a&b&c", .shown = "https://host/p?a&b&c" },
     };
     for (cases) |case| {
         const shown = try redactUrlForDisplay(alloc, case.url);
