@@ -197,9 +197,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
             const owner: paste_framing.Owner = if (agent_prompts.of(app, agent).question.isActive())
                 if (agent_prompts.of(app, agent).question.isFreeformSelected()) .question_freeform else .decision_prompt
-            else if (agent.approval_prompt.isAmending())
+            else if (agent_prompts.of(app, agent).approval.isAmending())
                 .approval_amendment
-            else if (agent.approval_prompt.isActive())
+            else if (agent_prompts.of(app, agent).approval.isActive())
                 .decision_prompt
             else if (forkMenuAsking(agent))
                 .decision_prompt
@@ -455,9 +455,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
                     app.shell.render_requests.request(.footer);
                 },
                 .approval_amendment => {
-                    if (comptime agents.hasAgentField(App, "approval_prompt")) {
+                    if (comptime agent_prompts.has(App, "approval")) {
                         if (onlyDroppedBytes(app)) return rejectFilteredPaste(app, .approval_amendment, .modal);
-                        const outcome = agent.approval_prompt.decision.insertAmendmentSlice(
+                        const outcome = agent_prompts.of(app, agent).approval.decision.insertAmendmentSlice(
                             app.alloc,
                             app.input_runtime.paste.buffer.items,
                             max_input_len,

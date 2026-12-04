@@ -8,7 +8,6 @@ const monitor = @import("../monitor/monitor.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const diff = @import("../output/diff.zig");
-const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const submission_state = @import("../../libfx/session/session.zig").submission_state;
 const session_runtime = @import("../../libfx/session/session.zig");
 const session_persistence = @import("../../libfx/session/session.zig").session_persistence;
@@ -34,7 +33,6 @@ pub const Agent = struct {
     worker_thread: ?std.Thread = null,
     worker: worker_runtime.WorkerRuntime = .{},
     stream: types.StreamState = .{},
-    approval_prompt: approval_prompt.ApprovalPrompt = .{},
     /// The work id the next prompt queued for this agent carries: main's
     /// message to a subagent, so its saved turn can be found. Set only
     /// while that prompt is queued. Borrowed.

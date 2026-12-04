@@ -1446,7 +1446,7 @@ pub fn Runtime(comptime App: type) type {
             diagnostics.resetSession();
             _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
-            agent.approval_prompt.clear(app.alloc);
+            agent_prompts.of(app, agent).approval.clear(app.alloc);
             if (comptime @hasField(App, "approval_screen")) {
                 app.approval_screen.clear();
             }
@@ -14621,7 +14621,7 @@ const Eb03SwitchApp = struct {
         self.agent().managed_executions.deinit();
         self.agent().change_tracker.deinit(std.heap.c_allocator);
         self.agent().context_snapshot.deinit(self.alloc);
-        self.agent().approval_prompt.deinit(self.alloc);
+        self.main_prompts.approval.deinit(self.alloc);
         self.main_prompts.question.deinit(self.alloc);
         self.alloc.free(self.workspace_root);
         self.* = undefined;
@@ -16205,7 +16205,7 @@ const SwitchSaveNoticeApp = struct {
         self.agent().managed_executions.deinit();
         self.agent().change_tracker.deinit(std.heap.c_allocator);
         self.agent().context_snapshot.deinit(self.alloc);
-        self.agent().approval_prompt.deinit(self.alloc);
+        self.main_prompts.approval.deinit(self.alloc);
         self.main_prompts.question.deinit(self.alloc);
         self.alloc.free(self.workspace_root);
         self.* = undefined;

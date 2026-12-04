@@ -125,8 +125,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime agent_prompts.has(App, "question")) {
                 if (agent_prompts.of(app, agent).question.isActive()) return false;
             }
-            if (comptime agents.hasAgentField(App, "approval_prompt")) {
-                if (agent.approval_prompt.isActive()) return false;
+            if (comptime agent_prompts.has(App, "approval")) {
+                if (agent_prompts.of(app, agent).approval.isActive()) return false;
             }
             if (hasFileQuery(app)) return false;
             return slashCompletionQueryActive(app, agent);
@@ -151,8 +151,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime agent_prompts.has(App, "question")) {
                 if (agent_prompts.of(app, agent).question.isActive()) return null;
             }
-            if (comptime agents.hasAgentField(App, "approval_prompt")) {
-                if (agent.approval_prompt.isActive()) return null;
+            if (comptime agent_prompts.has(App, "approval")) {
+                if (agent_prompts.of(app, agent).approval.isActive()) return null;
             }
             if (comptime agents.hasAgentField(App, "stream")) {
                 if (agent.stream.active) {
@@ -760,8 +760,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime agent_prompts.has(App, "question")) {
                 if (agent_prompts.of(app, agent).question.isActive()) return false;
             }
-            if (comptime agents.hasAgentField(App, "approval_prompt")) {
-                if (agent.approval_prompt.isActive()) return false;
+            if (comptime agent_prompts.has(App, "approval")) {
+                if (agent_prompts.of(app, agent).approval.isActive()) return false;
             }
             if (catalogMenuOwnsSurface(app, agent)) return false;
             return true;
@@ -803,7 +803,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn filePickerEligible(app: *App, agent: *AppAgent) bool {
             if (comptime !runtime_profile.allows(App, .file_index)) return false;
             if (comptime agent_prompts.has(App, "question")) if (agent_prompts.of(app, agent).question.isActive()) return false;
-            if (comptime agents.hasAgentField(App, "approval_prompt")) if (agent.approval_prompt.isActive()) return false;
+            if (comptime agent_prompts.has(App, "approval")) if (agent_prompts.of(app, agent).approval.isActive()) return false;
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "pickerView")) if (app.auth.pickerView().active) return false;
             }

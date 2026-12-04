@@ -3,11 +3,15 @@
 //! and in each `ChildAgent`, so `Agent` holds no screen state (X131).
 
 const std = @import("std");
+const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const question_prompt = @import("../../host/agent/question_prompt.zig");
 const wait_card = @import("../../host/agent/wait_card.zig");
 
 /// One agent's prompts. Main loop only.
 pub const AgentPrompts = struct {
+    /// The permission request the agent waits on, as the footer or the
+    /// approval screen shows it. Free it with `deinit`.
+    approval: approval_prompt.ApprovalPrompt = .{},
     /// The question the agent asks the person, page by page. It owns its
     /// copy of the questions and answers: free it with `deinit`.
     question: question_prompt.QuestionPrompt = .{},
@@ -20,14 +24,24 @@ pub const AgentPrompts = struct {
 /// leaves out the code that reads it, as `agents.hasAgentField` does for an
 /// agent's fields.
 pub fn has(comptime App: type, comptime name: []const u8) bool {
+    if (@hasDecl(App, "promptsOf")) return @hasField(@typeInfo(@typeInfo(@TypeOf(App.promptsOf)).@"fn".return_type.?).pointer.child, name);
     if (!@hasField(App, "main_prompts")) return false;
     return @hasField(@FieldType(App, "main_prompts"), name);
 }
 
+/// What `of` gives for an `AppPtr`: a pointer to its prompts, as constant as
+/// the app.
+fn Of(comptime AppPtr: type) type {
+    const App = @typeInfo(AppPtr).pointer.child;
+    if (@hasDecl(App, "promptsOf")) return @typeInfo(@TypeOf(App.promptsOf)).@"fn".return_type.?;
+    const Prompts = @FieldType(App, "main_prompts");
+    return if (@typeInfo(AppPtr).pointer.attrs.@"const") *const Prompts else *Prompts;
+}
+
 /// The prompts of `agent`, which `app` holds: main's own, or those of the
-/// child agent that holds `agent`. A test app may name its own with a
-/// `promptsOf` declaration.
-pub fn of(app: anytype, agent: anytype) @TypeOf(&app.main_prompts) {
+/// child agent that holds `agent`. A test app whose agents hold their own
+/// names them with a `promptsOf` declaration.
+pub fn of(app: anytype, agent: anytype) Of(@TypeOf(app)) {
     const App = @typeInfo(@TypeOf(app)).pointer.child;
     if (comptime @hasDecl(App, "promptsOf")) return app.promptsOf(agent);
     if (agent == &app.main_agent) return &app.main_prompts;
@@ -67,5 +81,6 @@ test "an app finds main's prompts and each child's own" {
     try std.testing.expect(!app.main_prompts.wait_card.isActive());
     try std.testing.expect(has(TestApp, "wait_card"));
     try std.testing.expect(has(TestApp, "question"));
-    try std.testing.expect(!has(TestApp, "approval"));
+    try std.testing.expect(has(TestApp, "approval"));
+    try std.testing.expect(!has(TestApp, "missing"));
 }

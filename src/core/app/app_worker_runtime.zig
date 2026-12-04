@@ -793,7 +793,7 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             waiting: ?worker_runtime.PendingPermissionReview,
         ) bool {
-            const prompt = &agent.approval_prompt;
+            const prompt = &agent_prompts.of(app, agent).approval;
             if (waiting) |pending| {
                 if (prompt.reviewCopyMatches(pending.request_id, pending.review)) return false;
                 const review = agent.worker.copyPendingReview(app.alloc, pending.request_id) catch |err| {
@@ -813,7 +813,7 @@ pub fn Runtime(comptime App: type) type {
             const snapshot = agent.worker.snapshotState(app.alloc) catch return;
             defer snapshot.deinit(app.alloc);
 
-            const was_approval_active = agent.approval_prompt.isActive();
+            const was_approval_active = agent_prompts.of(app, agent).approval.isActive();
             // Every agent's approval comes from its own worker, a subagent's
             // as main's. A subagent's is labeled with its name, on its
             // own screen and when main's screen shows it.
@@ -834,17 +834,17 @@ pub fn Runtime(comptime App: type) type {
             else
                 false;
             const management_active = if (comptime @hasField(
-                @TypeOf(agent.approval_prompt),
+                @TypeOf(agent_prompts.of(app, agent).approval),
                 "rule_management",
             ))
-                agent.approval_prompt.rule_management != null
+                agent_prompts.of(app, agent).approval.rule_management != null
             else
                 false;
             const approval_changed = if (keep_lent or (management_active and pending_request == null))
                 false
             else
-                agent.approval_prompt.syncRequest(app.alloc, pending_request) catch false;
-            const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "adoptReview") and
+                agent_prompts.of(app, agent).approval.syncRequest(app.alloc, pending_request) catch false;
+            const review_changed = if (comptime @hasDecl(@TypeOf(agent_prompts.of(app, agent).approval), "adoptReview") and
                 @hasDecl(@TypeOf(agent.worker), "copyPendingReview"))
             blk: {
                 if (keep_lent) break :blk false;
@@ -860,7 +860,7 @@ pub fn Runtime(comptime App: type) type {
                     null;
                 break :blk syncApprovalReview(app, agent, waiting);
             } else false;
-            if (approval_changed and in_child and agent.approval_prompt.isActive()) {
+            if (approval_changed and in_child and agent_prompts.of(app, agent).approval.isActive()) {
                 debug_trace.eventf("host", "approval_requested", .{}, "agent={s}", .{subagentIdOf(app, agent).?});
                 if (comptime @hasDecl(App, "notePromptAsked")) app.notePromptAsked(agent, .approval);
             }
@@ -876,7 +876,7 @@ pub fn Runtime(comptime App: type) type {
             if (approval_changed or review_changed) {
                 app.shell.render_requests.request(.modal);
             }
-            if (!was_approval_active and agent.approval_prompt.isActive()) {
+            if (!was_approval_active and agent_prompts.of(app, agent).approval.isActive()) {
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                     app.dispatchAttentionRequired(agent, snapshot.active_turn_id, .permission);
                 }
@@ -897,7 +897,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            const modal_active = agent.approval_prompt.isActive() or agent_prompts.of(app, agent).question.isActive();
+            const modal_active = agent_prompts.of(app, agent).approval.isActive() or agent_prompts.of(app, agent).question.isActive();
             const worker_events_pending = if (comptime @hasField(@TypeOf(snapshot), "pending_event_count"))
                 snapshot.pending_event_count > 0
             else
@@ -972,8 +972,8 @@ pub fn Runtime(comptime App: type) type {
             if (offScreen(app, agent)) return;
             app.program_status.noteCompaction(compaction);
             var message: program_status.MessageBuilder = .{};
-            const activity: program_status.Activity = if (agent.approval_prompt.isActive())
-                .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
+            const activity: program_status.Activity = if (agent_prompts.of(app, agent).approval.isActive())
+                .{ .blocked = .{ .kind = .permission, .message = permissionMessage(app, agent, &message) } }
             else if (agent_prompts.of(app, agent).question.isActive())
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(app, agent, &message) } }
             else if (busy or screenSubagentsWorking(app))
@@ -988,8 +988,8 @@ pub fn Runtime(comptime App: type) type {
             app.writeProgramStatus(report);
         }
 
-        fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
-            const owned = if (agent.approval_prompt.request) |*request| request else return "";
+        fn permissionMessage(app: *const App, agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
+            const owned = if (agent_prompts.of(app, agent).approval.request) |*request| request else return "";
             return approval_ui.programStatusMessage(owned.view(), message);
         }
 
@@ -1079,7 +1079,7 @@ pub fn Runtime(comptime App: type) type {
             if (!compaction_active and !agent.stream.active and !app.pacer.hasCompletedAssistantPresentationTail()) {
                 return advanceSubagentWaitBlink(app, agent, now_ms);
             }
-            if (agent.approval_prompt.isActive() or
+            if (agent_prompts.of(app, agent).approval.isActive() or
                 agent_prompts.of(app, agent).question.isActive() or
                 !app.shell.shimmer_active)
             {
@@ -1103,7 +1103,7 @@ pub fn Runtime(comptime App: type) type {
         fn advanceSubagentWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (comptime !@hasDecl(App, "subagentWaitCount")) return false;
             if (offScreen(app, agent)) return false;
-            if (agent.approval_prompt.isActive() or agent_prompts.of(app, agent).question.isActive() or !app.shell.shimmer_active) return false;
+            if (agent_prompts.of(app, agent).approval.isActive() or agent_prompts.of(app, agent).question.isActive() or !app.shell.shimmer_active) return false;
             // A worker status, such as a failed request, shows in its place.
             switch (app.shell.activityProjection()) {
                 .turn_thinking => |thinking| if (thinking.tone != .thinking) return false,
@@ -2488,13 +2488,13 @@ const FakeSubagents = struct {
 const FakeApp = struct {
     alloc: std.mem.Allocator,
     main_agent: struct {
-        approval_prompt: FakeApprovalPrompt = .{},
         session_persistence: app_session_runtime.Persistence = .{},
         worker: FakeWorker = .{},
         stream: types.StreamState = .{},
     } = .{},
     main_prompts: struct {
         question: FakeQuestionPrompt = .{},
+        approval: FakeApprovalPrompt = .{},
     } = .{},
     approval_screen: interaction_state.ApprovalScreenState = .{},
     input_runtime: InputRuntime = .{},
@@ -2528,7 +2528,7 @@ const FakeApp = struct {
         self.program_status_reports.deinit(self.alloc);
         self.agent().session_persistence.deinit(self.alloc);
         self.agent().worker.deinit();
-        self.agent().approval_prompt.deinit(self.alloc);
+        self.main_prompts.approval.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
         self.subagents.deinit(self.alloc);
@@ -3398,7 +3398,7 @@ test "core.app_worker_runtime ticks animation for completed assistant presentati
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
 
     app.main_prompts.question.active = false;
-    app.agent().approval_prompt.force_active = true;
+    app.main_prompts.approval.force_active = true;
     app.shell.render_requests.animation_next_deadline_ms = 1;
     try tickNoop(&app);
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
@@ -4077,35 +4077,35 @@ test "core.app_worker_runtime syncState mirrors approvals without opening a pend
     lines[0].old_line = 9;
 
     try std.testing.expect(app.agent().stream.active);
-    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.main_prompts.approval.isActive());
     try std.testing.expect(!app.main_prompts.question.isActive());
     try std.testing.expectEqual(@as(usize, 0), app.main_prompts.question.sync_count);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
     try std.testing.expectEqualStrings(
         "edit_file note.txt",
-        app.agent().approval_prompt.request.?.label,
+        app.main_prompts.approval.request.?.label,
     );
     try std.testing.expectEqualStrings(
         "note.txt",
-        app.agent().approval_prompt.request.?.file.?.preview.path,
+        app.main_prompts.approval.request.?.file.?.preview.path,
     );
     try std.testing.expectEqualStrings(
         "before",
-        app.agent().approval_prompt.request.?.file.?.preview.lines[0].text,
+        app.main_prompts.approval.request.?.file.?.preview.lines[0].text,
     );
     try std.testing.expectEqual(
         @as(?u32, 2),
-        app.agent().approval_prompt.request.?.file.?.preview.lines[0].old_line,
+        app.main_prompts.approval.request.?.file.?.preview.lines[0].old_line,
     );
-    try std.testing.expect(app.agent().approval_prompt.review != null);
-    try std.testing.expect(app.agent().approval_prompt.review_source == &review);
+    try std.testing.expect(app.main_prompts.approval.review != null);
+    try std.testing.expect(app.main_prompts.approval.review_source == &review);
     try std.testing.expectEqual(
-        app.agent().approval_prompt.request.?.id,
-        app.agent().approval_prompt.review_request_id,
+        app.main_prompts.approval.request.?.id,
+        app.main_prompts.approval.review_request_id,
     );
 
-    const approval_id = app.agent().approval_prompt.request.?.id;
+    const approval_id = app.main_prompts.approval.request.?.id;
     app.approval_screen.scrollDocument(4);
     app.approval_screen.recordScreenCommit(approval_id, .{
         .request_id = approval_id,
@@ -4119,8 +4119,8 @@ test "core.app_worker_runtime syncState mirrors approvals without opening a pend
     app.agent().worker.pending_permission_review = &replacement_review;
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
 
-    try std.testing.expect(app.agent().approval_prompt.review_source == &replacement_review);
-    const kept = &(app.agent().approval_prompt.review orelse return error.MissingReview);
+    try std.testing.expect(app.main_prompts.approval.review_source == &replacement_review);
+    const kept = &(app.main_prompts.approval.review orelse return error.MissingReview);
     const viewport = try kept.view().viewport(std.testing.allocator, 0, kept.view().rowCount());
     defer std.testing.allocator.free(viewport.lines);
     var shows_replacement = false;
@@ -4140,7 +4140,7 @@ test "core.app_worker_runtime syncState mirrors approvals without opening a pend
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
 
     try std.testing.expect(!app.agent().stream.active);
-    try std.testing.expect(!app.agent().approval_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.approval.isActive());
     try std.testing.expect(!app.main_prompts.question.isActive());
     try std.testing.expectEqual(@as(usize, 1), app.main_prompts.question.clear_count);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
@@ -4157,13 +4157,13 @@ test "core.app_worker_runtime syncState clears a completed approval" {
         .label = "shell.run test",
     };
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
-    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.main_prompts.approval.isActive());
 
     app.agent().worker.processing = false;
     app.agent().worker.pending_permission_request = null;
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
 
-    try std.testing.expect(!app.agent().approval_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.approval.isActive());
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 }
 
@@ -4179,7 +4179,7 @@ test "core.app_worker_runtime syncState freezes the turn clock while an approval
         .label = "shell.run test",
     };
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
-    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.main_prompts.approval.isActive());
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expect(app.agent().stream.waiting_since_ms > 0);
 
@@ -4187,7 +4187,7 @@ test "core.app_worker_runtime syncState freezes the turn clock while an approval
     // the running clock resumes with no wait state left behind.
     app.agent().worker.pending_permission_request = null;
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
-    try std.testing.expect(!app.agent().approval_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.approval.isActive());
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expectEqual(@as(i64, 0), app.agent().stream.waiting_since_ms);
 }
@@ -6384,10 +6384,10 @@ const FlushApp = struct {
         session_persistence: app_session_runtime.Persistence = .{},
         worker: worker_runtime.WorkerRuntime = .{},
         stream: types.StreamState = .{},
-        approval_prompt: FakeApprovalPrompt = .{},
     } = .{},
     main_prompts: struct {
         question: FakeQuestionPrompt = .{},
+        approval: FakeApprovalPrompt = .{},
     } = .{},
     shell: struct {
         shimmer_active: bool = false,

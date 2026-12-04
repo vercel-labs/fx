@@ -605,8 +605,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime agent_prompts.has(App, "question")) {
                 if (agent_prompts.of(app, agent).question.isActive()) return "update is unavailable while a question is open";
             }
-            if (comptime agents.hasAgentField(App, "approval_prompt")) {
-                if (agent.approval_prompt.isActive()) return "update is unavailable while an approval is open";
+            if (comptime agent_prompts.has(App, "approval")) {
+                if (agent_prompts.of(app, agent).approval.isActive()) return "update is unavailable while an approval is open";
             }
             if (comptime @hasField(App, "auth") and
                 @hasDecl(@TypeOf(app.auth), "apiKeyEntryActive"))
@@ -957,7 +957,6 @@ const TestAgent = struct {
     stream: struct { active: bool = false } = .{},
     submission: struct { pending: ?u8 = null } = .{},
     pending_images: std.ArrayList(u8) = .empty,
-    approval_prompt: TestToggle = .{},
     session_persistence: TestSessionPersistence = .{},
     managed_executions: TestManagedExecutions = .{},
     role: enum { instance, subagent } = .instance,
@@ -967,6 +966,7 @@ const TestAgent = struct {
 
 const TestPrompts = struct {
     question: TestToggle = .{},
+    approval: TestToggle = .{},
 };
 
 const TestScreenSlot = struct {
@@ -2120,11 +2120,11 @@ test "app_upgrade_runtime auto-restart holds while an approval is open" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
     app.upgrader.state = .ready;
-    app.main_agent.approval_prompt.active = true;
+    app.main_prompts.approval.active = true;
 
     try expectAutoRestartHeldUntilCleared(&app, struct {
         fn clear(target: *TestApp) void {
-            target.main_agent.approval_prompt.active = false;
+            target.main_prompts.approval.active = false;
         }
     }.clear);
 }

@@ -370,12 +370,12 @@ const ClipboardTestFakeApp = struct {
     auth: TestAuthRuntime.Runtime = .{},
     main_agent: struct {
         pending_images: TestStd.ArrayList(TestTypes.ImageAttachment) = .empty,
-        approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
         session_persistence: TestSessionRuntime.Persistence = .{},
     } = .{},
     main_prompts: struct {
         wait_card: TestWaitCard.WaitCardPrompt = .{},
         question: TestQuestionPrompt.QuestionPrompt = .{},
+        approval: TestApprovalPrompt.ApprovalPrompt = .{},
     } = .{},
     next_image_id_counter: usize = 1,
     notice_count: usize = 0,
@@ -399,7 +399,7 @@ const ClipboardTestFakeApp = struct {
         self.shell.deinit(self.alloc);
         self.auth.deinit(self.alloc);
         self.main_prompts.question.deinit(self.alloc);
-        self.main_agent.approval_prompt.deinit(self.alloc);
+        self.main_prompts.approval.deinit(self.alloc);
         self.main_agent.session_persistence.deinit(self.alloc);
         for (self.main_agent.pending_images.items) |image| TestTypes.freeImageAttachment(self.alloc, image);
         self.main_agent.pending_images.deinit(self.alloc);
@@ -637,9 +637,9 @@ fn showTestPromptThatTakesText(app: *ClipboardTestFakeApp, prompt: TestPromptOve
             try TestStd.testing.expect(app.main_prompts.question.isFreeformSelected());
         },
         .amending_approval => {
-            try TestStd.testing.expect(try app.main_agent.approval_prompt.syncRequest(app.alloc, .{ .label = "shell.run npm test" }));
-            _ = try app.main_agent.approval_prompt.decision.apply(app.alloc, .tab, true, null);
-            try TestStd.testing.expect(app.main_agent.approval_prompt.isAmending());
+            try TestStd.testing.expect(try app.main_prompts.approval.syncRequest(app.alloc, .{ .label = "shell.run npm test" }));
+            _ = try app.main_prompts.approval.decision.apply(app.alloc, .tab, true, null);
+            try TestStd.testing.expect(app.main_prompts.approval.isAmending());
         },
     }
 }

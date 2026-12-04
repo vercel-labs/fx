@@ -159,7 +159,7 @@ pub fn InterruptRuntime(comptime App: type) type {
         }
 
         pub fn traceInterruptRequested(app: *App, agent: *AppAgent, source: []const u8) void {
-            const approval_active = agent.approval_prompt.isActive();
+            const approval_active = agent_prompts.of(app, agent).approval.isActive();
             const question_active = agent_prompts.of(app, agent).question.isActive();
             const tool_status_count = activeToolStatusCount(app);
             const pending_tool_call = approval_active or tool_status_count > 0;
@@ -277,10 +277,10 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
         main_agent: struct {
             worker: worker_runtime.WorkerRuntime = .{},
             stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
-            approval_prompt: Prompt = .{},
         } = .{},
         main_prompts: struct {
             question: Prompt = .{},
+            approval: Prompt = .{},
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
         shell: struct {

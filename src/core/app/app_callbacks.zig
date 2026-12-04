@@ -587,8 +587,8 @@ pub fn Bindings(comptime App: type) type {
         }
 
         pub fn pacerPausedByPrompt(app: *const App, agent: *const AppAgent) bool {
-            const approval = if (comptime agents.hasAgentField(App, "approval_prompt"))
-                agent.approval_prompt.isActive()
+            const approval = if (comptime agent_prompts.has(App, "approval"))
+                agent_prompts.of(app, agent).approval.isActive()
             else
                 false;
             const question = if (comptime agent_prompts.has(App, "question"))
@@ -4054,7 +4054,10 @@ const CommitSplitTestApp = struct {
         session_persistence: app_session_runtime.Persistence = .{},
         worker: worker_runtime.WorkerRuntime = .{},
         stream: types.StreamState = .{},
-        approval_prompt: struct {
+        change_tracker: change_tracker_mod.ChangeTracker = .{},
+    } = .{},
+    main_prompts: struct {
+        approval: struct {
             pub fn isActive(_: *const @This()) bool {
                 return false;
             }
@@ -4065,9 +4068,6 @@ const CommitSplitTestApp = struct {
                 return false;
             }
         } = .{},
-        change_tracker: change_tracker_mod.ChangeTracker = .{},
-    } = .{},
-    main_prompts: struct {
         question: struct {
             pub fn isActive(_: *const @This()) bool {
                 return false;
