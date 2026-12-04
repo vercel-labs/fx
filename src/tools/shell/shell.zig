@@ -909,7 +909,7 @@ fn callRun(
         .environment = environment,
         .authority = authority,
         .sandbox = placed_ctx.sandbox,
-        .identity = .{ .session_id = ctx.terminal_owner_session_id },
+        .identity = ctx.program_identity,
         .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
         .yield_hold = if (bridge_registration) |registration| &registration.hold else null,
         .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
@@ -2001,6 +2001,7 @@ fn callTtyRun(
         .wait_ceiling_ms = @max(@as(u64, 1), input.yield_time_ms),
         .timeout_ms = input.timeout_ms,
         .persistence = persistence.view(),
+        .identity = ctx.program_identity,
         .retain_in_flight = true,
     } };
     var executed = executeTerminal(ctx, request) catch |err|
@@ -7163,7 +7164,7 @@ test "process exit during a busy-client retry of the unpublished tty close ends 
     _ = try traceLineWith(trace, "unpublished TTY cleanup gave up session_id=", " reason=runtime_stopping dropped=unpublished_tty_close");
 }
 
-test "captured shell run exports FX_SESSION_ID from the calling session" {
+test "captured shell run exports the chat and the agent of its call, not the session that owns its terminals" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
     const alloc = std.testing.allocator;
     var runtime = managed_execution.Runtime.init(alloc);
@@ -7173,7 +7174,7 @@ test "captured shell run exports FX_SESSION_ID from the calling session" {
     const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(cwd);
 
-    const command = "printf 'sid=%s' \"${FX_SESSION_ID-unset}\"";
+    const command = "printf 'ids=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"";
     const env = try commandEnvironment(alloc, .{ .allocator = alloc }, .clean);
     defer switch (env) {
         .clean => |path| alloc.free(path),
@@ -7197,6 +7198,7 @@ test "captured shell run exports FX_SESSION_ID from the calling session" {
         .managed_executions = &runtime,
         .execution_authority = .{ .run_command = authority },
         .terminal_owner_session_id = "subagent-session-42",
+        .program_identity = .{ .session_id = "chat-42", .agent = "reviewer/helper" },
         .max_command_output_bytes = 4096,
     }, .{
         .action = .run,
@@ -7204,7 +7206,7 @@ test "captured shell run exports FX_SESSION_ID from the calling session" {
         .profile = .clean,
     }, null);
     defer with_session.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, with_session.success, "sid=subagent-session-42") != null);
+    try std.testing.expect(std.mem.find(u8, with_session.success, "ids=chat-42/reviewer/helper") != null);
 
     var without_session = try callRun(.{
         .allocator = alloc,
@@ -7212,7 +7214,7 @@ test "captured shell run exports FX_SESSION_ID from the calling session" {
         .workspace_root = cwd,
         .managed_executions = &runtime,
         .execution_authority = .{ .run_command = authority },
-        .terminal_owner_session_id = null,
+        .terminal_owner_session_id = "subagent-session-42",
         .max_command_output_bytes = 4096,
     }, .{
         .action = .run,
@@ -7220,5 +7222,5 @@ test "captured shell run exports FX_SESSION_ID from the calling session" {
         .profile = .clean,
     }, null);
     defer without_session.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, without_session.success, "sid=unset") != null);
+    try std.testing.expect(std.mem.find(u8, without_session.success, "ids=unset/unset") != null);
 }

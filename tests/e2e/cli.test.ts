@@ -7312,6 +7312,58 @@ describe("cli: ask input validation", () => {
       cleanupIsolatedTestHome(home);
     }
   }, 60_000);
+
+  test("a subagent's commands name the chat and the subagent, and main's name only the chat", async () => {
+    for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
+      const home = realpathSync(createIsolatedTestHome());
+      // Prints `IDS=<FX_SESSION_ID>/<FX_AGENT>`, with `unset` for each one the command lacks.
+      const report = { action: "run", command: "printf 'IDS=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"", ...options };
+      const gateway = startDynamicFakeGateway((body: string) => {
+        if (body.includes("You are the subagent")) {
+          if (body.includes('"worker_ids"')) return fakeGatewayFinalText("CHILD_DONE\n");
+          return fakeGatewayToolCall("worker_ids", "shell", { request: report });
+        }
+        if (body.includes('"delegate_ids"')) return fakeGatewayFinalText("PARENT_DONE\n");
+        if (body.includes('"main_ids"')) {
+          return fakeGatewayToolCall("delegate_ids", "subagent", {
+            request: { action: "message", agent: "worker", message: "Report your ids." },
+          });
+        }
+        return fakeGatewayToolCall("main_ids", "shell", { request: report });
+      });
+      try {
+        const env = fxChildEnv({
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "ids-fake-gateway-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+          // An outer fx's values, which no command may see.
+          FX_SESSION_ID: "outer-session",
+          FX_AGENT: "outer-agent",
+        });
+        const result = await runFx(["ask", "--json", "Report the ids, then delegate."], { cwd: home, env, timeoutMs: 60_000 });
+        expect({ code: result.code, stderr: result.stderr, options }).toMatchObject({ code: 0 });
+        const mainId: string = JSON.parse(result.stdout).session_id;
+        expect(mainId.length).toBeGreaterThan(0);
+        const bodies = gateway.requests.map((request) => request.body);
+        const child = bodies.filter((body) => body.includes("You are the subagent")).join("\n");
+        const main = bodies.filter((body) => !body.includes("You are the subagent")).join("\n");
+        expect({ options, found: child.includes(`IDS=${mainId}/worker`) }).toEqual({ options, found: true });
+        expect({ options, found: main.includes(`IDS=${mainId}/unset`) }).toEqual({ options, found: true });
+        expect(bodies.join("\n")).not.toContain("outer-");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, 180_000);
 });
 
 describe("cli: session", () => {

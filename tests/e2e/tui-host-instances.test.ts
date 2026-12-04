@@ -3771,60 +3771,63 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "FX_SESSION_ID identifies a subagent's own session separately from its parent",
+    "a subagent's commands name the chat in FX_SESSION_ID and the subagent in FX_AGENT, at every depth",
     async () => {
-      let rootResult = "";
-      let childResult = "";
+      // Prints `<label>=<FX_SESSION_ID>/<FX_AGENT>`, with `unset` for each one the command lacks.
+      const report = (label: string, options: object = { profile: "clean" }) => ({
+        action: "run",
+        command: "printf '" + label + "=%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\"",
+        ...options,
+      });
+      const results: string[] = [];
       await withHost(
         (body) => {
+          if (answered(body)) results.push(JSON.stringify(JSON.parse(body).prompt.at(-1).content));
           const texts = userTexts(body).join("\n");
-          if (texts.includes("SUBAGENT_ENV_TASK")) {
-            if (answered(body)) {
-              childResult = JSON.stringify(JSON.parse(body).prompt.at(-1).content);
-              return text("sub_env_done", "SUBAGENT_ENV_REPORT");
-            }
-            return call("sub_env_shell", "shell", {
-              action: "run",
-              command: "printf 'SUB_SID=%s' \"$FX_SESSION_ID\"",
-              profile: "clean",
-            });
+          // The subagent that `reviewer` starts: one plain command and one in a terminal.
+          if (texts.includes("HELPER_IDS_TASK")) {
+            if (!body.includes('"helper_ids"')) return call("helper_ids", "shell", report("HELPER_IDS"));
+            if (!body.includes('"helper_tty_ids"')) return call("helper_tty_ids", "shell", report("HELPER_TTY_IDS", { tty: true }));
+            return text("helper_ids_done", "HELPER_IDS_DONE");
           }
-          if (texts.includes("SUBAGENT_ENV_REPORT")) {
-            return text("main_env_final", "SUBAGENT_ENV_VERIFIED");
-          }
-          if (answered(body)) {
-            const last = JSON.stringify(JSON.parse(body).prompt.at(-1).content);
-            if (!rootResult) {
-              rootResult = last;
-              return call("sub_env_spawn", "subagent", {
-                request: { action: "message", agent: "helper", message: "SUBAGENT_ENV_TASK" },
+          if (texts.includes("REVIEWER_IDS_TASK")) {
+            if (!body.includes('"reviewer_ids"')) return call("reviewer_ids", "shell", report("REVIEWER_IDS"));
+            if (!body.includes('"reviewer_message"')) {
+              return call("reviewer_message", "subagent", {
+                request: { action: "message", agent: "helper", message: "HELPER_IDS_TASK" },
               });
             }
-            return text("main_env_wait", "WAITING_FOR_SUBAGENT_ENV");
+            return text("reviewer_ids_done", "REVIEWER_IDS_DONE");
           }
-          return call("root_env_shell", "shell", {
-            action: "run",
-            command: "printf 'ROOT_SID=%s' \"$FX_SESSION_ID\"",
-            profile: "clean",
-          });
+          if (!body.includes('"root_ids"')) return call("root_ids", "shell", report("ROOT_IDS"));
+          if (!body.includes('"root_message"')) {
+            return call("root_message", "subagent", {
+              request: { action: "message", agent: "reviewer", message: "REVIEWER_IDS_TASK" },
+            });
+          }
+          return text("root_ids_done", "ROOT_IDS_SENT");
         },
-        { env: { FX_PERMISSION_MODE: "full-access" } },
+        // An outer fx's values, which no command may see.
+        { env: { FX_PERMISSION_MODE: "full-access", FX_SESSION_ID: "outer-session", FX_AGENT: "outer-agent" } },
         async ({ home, session }) => {
-          await session.sendText("CHECK_SUBAGENT_SESSION_ENV");
-          await session.waitForReplyAndTurnEnd("SUBAGENT_ENV_VERIFIED", 30_000);
+          await session.sendText("CHECK_IDS_AT_EVERY_DEPTH");
+          await waitUntil("the helper's terminal command", () => results.some((result) => result.includes("HELPER_TTY_IDS=")), 60_000, session);
           const v2Dir = join(home, ".fx", "sessions", "v2");
           const sessionIds = readdirSync(v2Dir).filter(
             (id) => !id.startsWith(".") && statSync(join(v2Dir, id)).isDirectory(),
           );
           const roleOf = (id: string) =>
             parseCompleteJsonlLines<{ role?: string }>(readFileSync(join(v2Dir, id, "log.jsonl"), "utf8"))[0]?.role;
-          const rootId = sessionIds.find((id) => roleOf(id) !== "child");
-          const childId = sessionIds.find((id) => roleOf(id) === "child");
-          expect(rootId).toBeDefined();
-          expect(childId).toBeDefined();
-          expect(childId).not.toBe(rootId);
-          expect(rootResult).toContain(`ROOT_SID=${rootId}`);
-          expect(childResult).toContain(`SUB_SID=${childId}`);
+          const rootIds = sessionIds.filter((id) => roleOf(id) !== "child");
+          expect(rootIds).toHaveLength(1);
+          expect(sessionIds.filter((id) => roleOf(id) === "child")).toHaveLength(2);
+          const chat = rootIds[0];
+          const all = results.join("\n");
+          expect(all).toContain(`ROOT_IDS=${chat}/unset`);
+          expect(all).toContain(`REVIEWER_IDS=${chat}/reviewer`);
+          expect(all).toContain(`HELPER_IDS=${chat}/reviewer/helper`);
+          expect(all).toContain(`HELPER_TTY_IDS=${chat}/reviewer/helper`);
+          expect(all).not.toContain("outer-");
         },
       );
     },
