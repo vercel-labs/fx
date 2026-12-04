@@ -1298,7 +1298,9 @@ tmuxTest(
 
     await session.sendText("/logout --disconnect");
     await session.waitForText("/logout: --disconnect works only with google", TIMEOUT);
-    await Bun.sleep(500);
+    // Once fx has exited it can send nothing more, so the counts below are final.
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd()).toBe(true);
     expect(readFileSync(authPath, "utf8")).toBe(authBefore);
     expect(readFileSync(keyPath, "utf8")).toBe("AIza-kept-gemini-key\n");
     expect(existsSync(join(home, ".fx", "google-revocations.json"))).toBe(false);
