@@ -7100,6 +7100,72 @@ test "manual code visibility preserves a draft across Tab toggles and clears it 
     try std.testing.expectEqual(@as(usize, 0), runtime.pickerView().sign_in_code_mask_count);
 }
 
+test "fx exit during a sign-in keeps its granted tokens, and the next start revokes them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // A sign-in that a cancel dropped after Vercel granted its tokens, when
+    // fx exits: deinit keeps them instead of starting a revocation.
+    {
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+        runtime.sign_in_source = .fx_login;
+        runtime.sign_in_flow.discarded = .{
+            .access_token = try alloc.dupe(u8, "granted-access"),
+            .refresh_token = try alloc.dupe(u8, "granted-refresh"),
+            .issuer = try alloc.dupe(u8, "https://vercel.test"),
+            .client_id = try alloc.dupe(u8, "client"),
+        };
+    }
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{"granted-refresh"});
+
+    // The next start is another process, so the exited fx's lease no longer
+    // holds the sign-out back.
+    var fx_dir = try tmp.dir.openDir(io_mod.getIo(), ".fx", .{});
+    defer fx_dir.close(io_mod.getIo());
+    const record = try fx_dir.readFileAlloc(io_mod.getIo(), "auth-revocations.json", alloc, .limited(64 * 1024));
+    defer alloc.free(record);
+    const lease_start = std.mem.find(u8, record, ",\"sender_pid\"") orelse return error.TestExpectedLease;
+    const lease_end = lease_start + (std.mem.findScalar(u8, record[lease_start..], '}') orelse return error.TestExpectedLease);
+    const unleased = try std.mem.concat(alloc, u8, &.{ record[0..lease_start], record[lease_end..] });
+    defer alloc.free(unleased);
+    try fx_dir.writeFile(io_mod.getIo(), .{ .sub_path = "auth-revocations.json", .data = unleased });
+
+    const Issuer = struct {
+        revoked: std.ArrayList([]u8) = .empty,
+        fn execute(raw: ?*anyopaque, a: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, request.url, "/.well-known/") != null) return .{ .disposition = .accepted, .body = try a.dupe(u8,
+                \\{"issuer":"https://vercel.test","device_authorization_endpoint":"https://vercel.test/device","token_endpoint":"https://vercel.test/token","revocation_endpoint":"https://vercel.test/revoke"}
+            ) };
+            try self.revoked.append(std.testing.allocator, try std.testing.allocator.dupe(u8, request.payload orelse ""));
+            return .{ .disposition = .accepted, .body = try a.dupe(u8, "{}") };
+        }
+    };
+    var issuer: Issuer = .{};
+    defer {
+        for (issuer.revoked.items) |body| std.testing.allocator.free(body);
+        issuer.revoked.deinit(std.testing.allocator);
+    }
+    const outcome = login_flow.retryKeptSignOuts(alloc, .{ .context = &issuer, .execute_fn = Issuer.execute }, null);
+    try std.testing.expectEqual(@as(usize, 1), outcome.revoked);
+    try std.testing.expect(!outcome.failed);
+    // The refresh token and the access token, each revoked once.
+    try std.testing.expectEqual(@as(usize, 2), issuer.revoked.items.len);
+    try std.testing.expect(std.mem.find(u8, issuer.revoked.items[0], "granted-refresh") != null);
+    try std.testing.expect(std.mem.find(u8, issuer.revoked.items[1], "granted-access") != null);
+    try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{});
+}
+
 test "manual code visibility cannot toggle without provider capability" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
