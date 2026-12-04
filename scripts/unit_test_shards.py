@@ -37,7 +37,7 @@ import re
 import sys
 from collections import defaultdict
 
-from scripts.zig_imports import display, import_paths
+from scripts.zig_imports import WHITESPACE, display, import_paths
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -108,7 +108,7 @@ OUTSIDE_FX_TESTS = {
 # is not closed on its line names no test, and the indent before `test` stays
 # on its line: one that crossed lines would rescan every blank line after each
 # line start, which is quadratic.
-_NAMED_TEST = re.compile(r'^[ \t]*test\s+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+_NAMED_TEST = re.compile(rf'^[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
 
 
 def _named_tests(path: pathlib.Path) -> list[str]:
