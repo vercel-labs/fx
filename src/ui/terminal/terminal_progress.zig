@@ -79,6 +79,12 @@ pub fn supportedFor(env: Environment) bool {
     }
     if (nonEmpty(env.tmux) or nonEmpty(env.sty) or nonEmpty(env.zellij)) return false;
 
+    // kitty and WezTerm pass on the WT_SESSION, ConEmu, and TERM_PROGRAM
+    // values of the terminal that started them, so decide by their own
+    // version rule before any of those can turn progress on.
+    if (isKitty(env)) return kittyShowsProgress(env);
+    if (isWezTerm(env)) return weztermShowsProgress(env);
+
     if (nonEmpty(env.wt_session)) return true;
     if (eqlIgnoreCase(env.conemu_ansi, "on") or nonEmpty(env.conemu_pid) or nonEmpty(env.conemu_task)) return true;
 
@@ -104,33 +110,47 @@ pub fn supportedFor(env: Environment) bool {
         return true;
     }
 
-    if (eqlIgnoreCase(env.term_program, "kitty") or
-        (!nonEmpty(env.term_program) and (nonEmpty(env.kitty_window_id) or eqlIgnoreCase(env.term, "xterm-kitty"))))
-    {
-        // kitty < 0.38.0 displays OSC 9;4 as a desktop notification, and kitty
-        // does not export a version variable by default, so fail closed unless
-        // TERM_PROGRAM_VERSION proves >= 0.38.0.
-        const version = nonEmptySlice(env.term_program_version) orelse return false;
-        return versionAtLeast(version, 0, 38, 0);
-    }
-
-    if (eqlIgnoreCase(env.term_program, "WezTerm") or
-        (!nonEmpty(env.term_program) and nonEmpty(env.wezterm_executable)))
-    {
-        // Stable WezTerm (e.g. 20240203-110809-5046fc22) shows OSC 9;4 as toast
-        // notifications. OSC 9;4 parsing landed in commit 44866cc1 (2025-02-10
-        // UTC), so require a YYYYMMDD build date >= 20250210 and fail closed
-        // for missing or non-date versions.
-        const version = nonEmptySlice(env.term_program_version) orelse return false;
-        return weztermVersionAtLeast(version, 2025_02_10);
-    }
-
     if (nonEmptySlice(env.vte_version)) |raw_vte| {
         const parsed = std.fmt.parseInt(u32, raw_vte, 10) catch return false;
         return parsed >= 7900;
     }
 
     return false;
+}
+
+/// kitty sets TERM=xterm-kitty for its children and never sets TERM_PROGRAM.
+/// VS Code, Ghostty, iTerm2, and WezTerm set their own TERM, so xterm-kitty
+/// means kitty (or kitty over ssh) even when TERM_PROGRAM names another
+/// terminal.
+fn isKitty(env: Environment) bool {
+    if (eqlIgnoreCase(env.term, "xterm-kitty")) return true;
+    if (eqlIgnoreCase(env.term_program, "kitty")) return true;
+    return !nonEmpty(env.term_program) and nonEmpty(env.kitty_window_id);
+}
+
+/// kitty < 0.38.0 shows OSC 9;4 as a desktop notification, and kitty exports
+/// no version, so fail closed unless TERM_PROGRAM_VERSION proves >= 0.38.0
+/// and belongs to kitty (TERM_PROGRAM is kitty or unset), not to the
+/// terminal that started it.
+fn kittyShowsProgress(env: Environment) bool {
+    if (nonEmpty(env.term_program) and !eqlIgnoreCase(env.term_program, "kitty")) return false;
+    const version = nonEmptySlice(env.term_program_version) orelse return false;
+    return versionAtLeast(version, 0, 38, 0);
+}
+
+fn isWezTerm(env: Environment) bool {
+    if (eqlIgnoreCase(env.term_program, "WezTerm")) return true;
+    return !nonEmpty(env.term_program) and nonEmpty(env.wezterm_executable);
+}
+
+/// Stable WezTerm (20240203-110809-5046fc22) shows OSC 9;4 as a toast. The
+/// first build that parses it as progress (44866cc1) is stamped
+/// 20250209-182623 in its committer's time zone, and every earlier build has
+/// an older stamp, so require a YYYYMMDD stamp >= 20250210 and fail closed
+/// for missing or non-date versions.
+fn weztermShowsProgress(env: Environment) bool {
+    const version = nonEmptySlice(env.term_program_version) orelse return false;
+    return weztermVersionAtLeast(version, 2025_02_10);
 }
 
 /// Owned by the UI thread. Deduplicates unchanged states and re-emits active
@@ -293,6 +313,29 @@ test "supportedFor enables OSC 9;4 for known terminals and enforces version floo
     try std.testing.expect(!supportedFor(.{ .term_program = "Apple_Terminal", .term_program_version = "20260101", .wezterm_executable = "/usr/bin/wezterm" }));
     try std.testing.expect(supportedFor(.{ .vte_version = "7900" }));
     try std.testing.expect(!supportedFor(.{ .vte_version = "7800" }));
+}
+
+test "supportedFor ignores variables that kitty and WezTerm inherit from the terminal that started them" {
+    // kitty sets TERM=xterm-kitty and never TERM_PROGRAM, so these values
+    // belong to the parent terminal, not to kitty.
+    try std.testing.expect(!supportedFor(.{ .term = "xterm-kitty", .kitty_window_id = "1", .term_program = "ghostty", .term_program_version = "1.2.3" }));
+    try std.testing.expect(!supportedFor(.{ .term = "xterm-kitty", .kitty_window_id = "1", .term_program = "iTerm.app", .term_program_version = "3.6.6", .lc_terminal = "iTerm2", .lc_terminal_version = "3.6.6" }));
+    try std.testing.expect(!supportedFor(.{ .term = "xterm-kitty", .kitty_window_id = "1", .term_program = "vscode", .term_program_version = "1.106.0" }));
+    try std.testing.expect(!supportedFor(.{ .term = "xterm-kitty", .kitty_window_id = "1", .wt_session = "guid-123" }));
+    try std.testing.expect(!supportedFor(.{ .term = "xterm-kitty", .conemu_ansi = "ON" }));
+    try std.testing.expect(!supportedFor(.{ .term = "xterm-kitty", .term_program = "kitty", .term_program_version = "0.37.0", .wt_session = "guid-123" }));
+    try std.testing.expect(supportedFor(.{ .term = "xterm-kitty", .term_program = "kitty", .term_program_version = "0.40.1" }));
+
+    // WezTerm sets its own TERM_PROGRAM, so an inherited WT_SESSION or ConEmu
+    // variable does not prove that this WezTerm shows progress.
+    try std.testing.expect(!supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20240203-110809-5046fc22", .wt_session = "guid-123" }));
+    try std.testing.expect(!supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20240203-110809-5046fc22", .conemu_pid = "42" }));
+    try std.testing.expect(supportedFor(.{ .term_program = "WezTerm", .term_program_version = "20250210-073644-874750e3", .wt_session = "guid-123" }));
+
+    // Terminals started from kitty set their own TERM and TERM_PROGRAM.
+    try std.testing.expect(supportedFor(.{ .term = "xterm-ghostty", .term_program = "ghostty", .term_program_version = "1.3.1", .kitty_window_id = "1" }));
+    try std.testing.expect(supportedFor(.{ .term = "xterm-256color", .term_program = "vscode", .kitty_window_id = "1" }));
+    try std.testing.expect(supportedFor(.{ .term = "xterm-256color", .wt_session = "guid-123" }));
 }
 
 test "supportedFor rejects dumb, unknown, Apple Terminal, Warp, and multiplexed terminals" {

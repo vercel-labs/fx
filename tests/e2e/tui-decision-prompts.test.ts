@@ -4939,7 +4939,7 @@ describe("terminal status signals on a direct PTY", () => {
   );
 
   test(
-    "stable WezTerm and kitty < 0.38 PTYs emit OSC 0 title status without OSC 9;4 sequences",
+    "stable WezTerm, kitty < 0.38, and kitty started from Ghostty emit OSC 0 title status without OSC 9;4 sequences",
     async () => {
       const cases = [
         {
@@ -4956,6 +4956,16 @@ describe("terminal status signals on a direct PTY", () => {
             TERM: "xterm-kitty",
             TERM_PROGRAM: "kitty",
             TERM_PROGRAM_VERSION: "0.37.0",
+            KITTY_WINDOW_ID: "1",
+          },
+        },
+        {
+          // kitty passes on the TERM_PROGRAM of the terminal that started it.
+          name: "kitty started from Ghostty",
+          env: {
+            TERM: "xterm-kitty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.2.3",
             KITTY_WINDOW_ID: "1",
           },
         },
