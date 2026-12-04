@@ -7,11 +7,11 @@
 //
 // Usage: bun tests/tla/drivers/mcp/driver.ts [--unit S05] [--case name] [--repeat N] [--list]
 //
-// The binaries are labs built from labs/ against this checkout's src/mcp/.
+// The binaries are labs built from labs/ against a copy of this checkout's src/.
 // Exit: 0 every case passed, 1 a case failed, 2 usage or tooling error.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkTrace } from "./bridge";
@@ -53,8 +53,23 @@ async function loadScenarios(): Promise<Scenario[]> {
   return all;
 }
 
+/// Copies src/ into `dir` and writes the root of the labs' `mcp` module at the
+/// copy's top. The engine imports its core and protocol from src/libfx/mcp/, and
+/// a module reaches only files under its root's folder, so the root names each
+/// public declaration of src/mcp/mcp.zig from there. Returns the root's path.
+function stageMcpModule(dir: string): string {
+  const src = join(dir, "src");
+  cpSync(join(ROOT, "src"), src, { recursive: true });
+  const door = readFileSync(join(src, "mcp", "mcp.zig"), "utf8");
+  const names = [...door.matchAll(/^pub const (\w+)\b/gm)].map((match) => match[1]);
+  const root = join(src, "mcp_lab_root.zig");
+  writeFileSync(root, ['const mcp = @import("mcp/mcp.zig");', ...names.map((name) => `pub const ${name} = mcp.${name};`), ""].join("\n"));
+  return root;
+}
+
 function build(names: string[], binDir: string): { [name: string]: { path: string; sha256: string } } {
   mkdirSync(binDir, { recursive: true });
+  const mcpRoot = stageMcpModule(join(binDir, "stage"));
   const built: { [name: string]: { path: string; sha256: string } } = {};
   for (const name of names) {
     const rootFile = BUILDABLE[name];
@@ -62,7 +77,7 @@ function build(names: string[], binDir: string): { [name: string]: { path: strin
     if (!existsSync(join(ROOT, rootFile))) throw new Error(`binary ${name} needs ${rootFile}, which does not exist yet`);
     const out = join(binDir, name);
     const result = Bun.spawnSync(
-      ["zig", "build-exe", "-O", "ReleaseSafe", "-lc", "--dep", "mcp", `-Mroot=${rootFile}`, "-Mmcp=src/mcp/mcp.zig", "--name", name, `-femit-bin=${out}`],
+      ["zig", "build-exe", "-O", "ReleaseSafe", "-lc", "--dep", "mcp", `-Mroot=${rootFile}`, `-Mmcp=${mcpRoot}`, "--name", name, `-femit-bin=${out}`],
       { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
     );
     if (result.exitCode !== 0) throw new Error(`building ${name} failed:\n${result.stderr.toString()}`);
