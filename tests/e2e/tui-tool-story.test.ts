@@ -219,6 +219,15 @@ const COMMENT_LINE_ENDS: StoryStep[] = [
   { at: 4, text: "All four lines are done." },
 ];
 
+// A `\` before a ksh pattern's operator makes it a plain byte, so bash reads
+// `f\@( )` and `f\*()` as a function's empty `()`, and the `#` after its `)`
+// starts a comment. bash refuses the name `f\@` but runs echo, then ls.
+const ESCAPED_PATTERN_OPERATORS: StoryStep[] = [
+  { at: 0, calls: [sh("echo $(f\\@( )# don't\n{ echo 2; }; f@)\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("echo $(( $(f\\*()# don't\n{ echo 2; }; f\\*) ))\nls -la")] },
+  { at: 2, text: "Both functions are done." },
+];
+
 // A command with a space after it, as a real session's model sent it: first
 // long enough that its run returns while it still runs, then quick. It
 // searches the test's own saved sessions.
@@ -1419,6 +1428,38 @@ test.skipIf(!tmuxAvailable())(
     });
     sessions.push(resumed);
     await resumed.waitForText("All four lines are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a ksh pattern's operator that a \\ quotes opens no pattern, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(ESCAPED_PATTERN_OPERATORS, {
+      prompt: "print the words",
+      finalText: "Both functions are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each `#` after a function's `()` starts a comment, so each row names
+      // echo, then ls, and neither shows the command as written.
+      const rows = lines.filter((line) => line.startsWith("● "));
+      expect(rows.filter((line) => line.includes(" echo, ls"))).toHaveLength(2);
+      expect(rows.some((line) => line.includes("don't"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("Both functions are done.", TIMEOUT);
     expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
   },
   TIMEOUT * 3,

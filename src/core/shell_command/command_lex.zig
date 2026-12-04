@@ -118,6 +118,14 @@ fn escapedAt(input: []const u8, i: usize) bool {
     return backslashes % 2 == 1;
 }
 
+/// Whether the byte before `i` is a ksh pattern's operator that no `\`
+/// quotes, so a `(` at `i` opens a pattern even when only blanks or nothing
+/// come before its `)`, as bash with extglob reads `@( )` and `*()`. bash
+/// reads `f\@()` as a function's `()`.
+pub fn followsPatternOperator(input: []const u8, i: usize) bool {
+    return i > 0 and std.mem.findScalar(u8, ksh_pattern_operators, input[i - 1]) != null and !escapedAt(input, i - 1);
+}
+
 /// Whether the `|` or `&` at `i` joins the `>` before it, past line
 /// continuations, into `>|` or `>&`. An escaped `\>` is a plain byte, so
 /// the `|` after it is a pipe and the `&` a background job.
@@ -419,7 +427,7 @@ fn isOneOf(operators: []const []const u8, value: []const u8) bool {
 /// The bytes that open a ksh pattern with the `(` right after them, as in
 /// `@(a|b)`, `*( )`, or `!()`: bash with extglob reads such a `(` as a
 /// pattern's even when only blanks or nothing come before its `)`.
-pub const ksh_pattern_operators = "@?*+!";
+const ksh_pattern_operators = "@?*+!";
 
 /// The bytes after which a new word starts, so a `#` there starts a
 /// comment: the shell's blanks and newline, and the bytes of its operators
@@ -663,6 +671,30 @@ test "an escaped > before | or & is a plain byte, so | is a pipe and & a backgro
     defer alloc.free(clobber);
     try std.testing.expectEqual(@as(usize, 1), clobber.len);
     try std.testing.expect(!unsafe_compound_indicator("echo a \\\\>&2"));
+}
+
+test "a ksh pattern's operator that a \\ quotes is a plain byte" {
+    for ([_]struct { before: []const u8, operator: bool }{
+        .{ .before = "", .operator = false },
+        .{ .before = "f", .operator = false },
+        .{ .before = "echo @", .operator = true },
+        .{ .before = "*", .operator = true },
+        .{ .before = "x+", .operator = true },
+        .{ .before = "x!", .operator = true },
+        .{ .before = "x?", .operator = true },
+        // bash reads `f\@()` as a function's `()`, and `f\\@()` as `f\`
+        // and the pattern `@()`.
+        .{ .before = "f\\@", .operator = false },
+        .{ .before = "f\\*", .operator = false },
+        .{ .before = "\\?", .operator = false },
+        .{ .before = "f\\\\@", .operator = true },
+        .{ .before = "f\\\\\\@", .operator = false },
+    }) |case| {
+        std.testing.expectEqual(case.operator, followsPatternOperator(case.before, case.before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{case.before});
+            return err;
+        };
+    }
 }
 
 test "pipe segments keep a line continuation and an escaped blank whole at their ends, so each one lexes" {
