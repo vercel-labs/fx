@@ -31,6 +31,7 @@ const TRACE_CFG = [
   "    MaxTurns = 1",
   "    MaxSends = 2",
   "    Limit = 1",
+  "    TuiJoin = TRUE",
   "INIT TraceInit",
   "NEXT TraceNext",
   "INVARIANT NotDone",

@@ -21,6 +21,7 @@ type Row = { config: string; expect: "-" | "temporal" | string };
 const ROWS: Row[] = [
   { config: "MCAcpTuiLeader", expect: "-" },
   { config: "AcpTuiLeaderToday", expect: "temporal" },
+  { config: "AcpTuiLeaderJoinToday", expect: "-" },
   { config: "AcpTuiLeader-mixed", expect: "-" },
   { config: "AcpTuiLeader-acp-only", expect: "-" },
   { config: "AcpTuiLeader-tui-lock-before-listen", expect: "ListenFirst" },
@@ -33,6 +34,8 @@ const ROWS: Row[] = [
   { config: "AcpTuiLeader-takeover-own-folder-others", expect: "-" },
   { config: "AcpTuiLeader-joiner-dup", expect: "LoadSeesAll" },
   { config: "AcpTuiLeader-joiner-dup-others", expect: "-" },
+  { config: "AcpTuiLeader-copy-outside-lock", expect: "LoadSeesAll" },
+  { config: "AcpTuiLeader-copy-outside-lock-others", expect: "-" },
   { config: "AcpTuiLeader-witness-joined", expect: "WitnessJoined" },
   { config: "AcpTuiLeader-witness-crashed-folder", expect: "WitnessCrashedFolderTaken" },
   { config: "AcpTuiLeader-witness-load-after-drop", expect: "WitnessLoadAfterDrop" },
