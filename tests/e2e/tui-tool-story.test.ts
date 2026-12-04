@@ -445,6 +445,23 @@ function paneLines(pane: string): string[] {
   return pane.split("\n").map((line) => line.trimEnd());
 }
 
+/**
+ * The steps each tool row names, in pane order: `● Ran <steps> ✓`, or
+ * `● Exited <code> <steps> · <the shell's error>`. Which end a row has is the
+ * shell's: macOS's /bin/bash 3.2 refuses some commands that bash 5 runs.
+ */
+function namedSteps(lines: string[]): string[] {
+  return lines.flatMap((line) => {
+    const row = /^● (?:Ran (.+) ✓|Exited \d+ (.+?)(?: · .*)?)$/.exec(line);
+    return row ? [row[1] ?? row[2]] : [];
+  });
+}
+
+/** The pane lines with a failed row's error, which is the shell's own text, cut off. */
+function withoutShellErrors(lines: string[]): string[] {
+  return lines.map((line) => (/^● Exited \d+ /.test(line) ? line.replace(/ · .*$/, "") : line));
+}
+
 /** A group's header line and every line under it up to the blank line that ends it. */
 function group(lines: string[], header: string | RegExp): string[] {
   const start = lines.findIndex((line) => typeof header === "string" ? line === header : header.test(line));
@@ -1346,9 +1363,9 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectSteps = (lines: string[]) => {
       // Each comment ends at its line, and the pattern's `#` starts none, so
-      // every row names echo, then ls.
-      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(5);
-      expect(lines.some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
+      // every row names echo, then ls, whether or not this shell runs it.
+      expect(namedSteps(lines)).toEqual(Array(5).fill("echo, ls"));
+      expect(withoutShellErrors(lines).some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
     };
     expectSteps(paneLines(pane));
 
@@ -1377,9 +1394,9 @@ test.skipIf(!tmuxAvailable())(
     });
     const expectSteps = (lines: string[]) => {
       // The comment ends at its line, and each pattern's `#` starts none, so
-      // every row names echo, then ls.
-      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(4);
-      expect(lines.some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
+      // every row names echo, then ls, whether or not this shell runs it.
+      expect(namedSteps(lines)).toEqual(Array(4).fill("echo, ls"));
+      expect(withoutShellErrors(lines).some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
     };
     expectSteps(paneLines(pane));
 
