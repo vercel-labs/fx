@@ -1401,11 +1401,16 @@ function buildServeLab(
     [
       "zig", "build-exe", "-O", "ReleaseSafe", "-lc",
       "--dep", "fuzz_seed", "--dep", "fuzz_corpus", "--dep", "build_options", "--dep", "test_paths", "--dep", "session_manager",
+      "--dep", "shared",
       `-Mroot=${join(stageSrc, "lab_serve_root.zig")}`,
       `-Mfuzz_seed=${join(stageSrc, "fuzz_seed.zig")}`,
       `-Mfuzz_corpus=${fcPath}`,
       `-Mbuild_options=${boPath}`,
       `-Mtest_paths=${tpPath}`,
+      // src/'s files take fx's shared helpers from the shared module, with
+      // the modules its files import, as build.zig builds it.
+      "--dep", "build_options", "--dep", "fuzz_seed", "--dep", "fuzz_corpus", "--dep", "test_paths",
+      `-Mshared=${join(stageSrc, "core", "shared", "shared.zig")}`,
       "--dep", "build_options=sm_bo",
       `-Msession_manager=${join(stageSrc, "core", "session_manager", "api.zig")}`,
       `-Msm_bo=${smBoPath}`,
