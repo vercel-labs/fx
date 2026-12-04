@@ -17,7 +17,7 @@ if [ "$#" -eq 0 ]; then
   exit 2
 fi
 
-CDPATH='' cd -- "$(dirname -- "$0")" || exit 1
+CDPATH='' cd -- "$(dirname -- "$0")/." || exit 1
 
 readonly MAX_TARGETED_RETRIES=20
 readonly RETRY_HELPER="./ci-retry-filter.ts"

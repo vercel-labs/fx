@@ -16,7 +16,7 @@ if [ "$#" -lt 2 ]; then
     exit 2
 fi
 # shellcheck source-path=SCRIPTDIR source=tlc.sh
-. "$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/tlc.sh"
+. "$(CDPATH='' cd -- "$(dirname -- "$0")/." && pwd)/tlc.sh"
 tlc_find
 
 spec="$1"

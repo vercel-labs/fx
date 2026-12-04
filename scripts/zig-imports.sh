@@ -17,7 +17,7 @@ export LC_ALL=C
 # it by a relative path and then change folder, so the functions below must
 # not look it up again. CDPATH is cleared for this cd, which would otherwise
 # print the folder it enters and add it to the path.
-zig_imports_home="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+zig_imports_home="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/." && pwd)"
 
 # A folder for the lists of imports a check saves, removed when it exits. A
 # list holds NUL bytes, which a shell variable cannot.

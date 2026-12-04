@@ -47,6 +47,9 @@ CDPATH_ASSIGNMENT = re.compile(r"(?:^|\s)CDPATH=('[^']*'|\"[^\"]*\"|\S*)(?=\s)")
 PATH_NAME = re.compile(r"(?<![\w$-])(?:dirname|basename)(?=\s)(?!\s+--\s)")
 # source and . take no -- in POSIX sh, so a script sources by an absolute
 # folder or a literal path, never by a dirname that can start with -.
+# dirname gives - for a script called as -/x.sh, and cd -- - goes to $OLDPWD,
+# so a cd into a dirname adds /. to it.
+BARE_DIRNAME_CD = re.compile(r"\bcd\s+--\s+\"\$\(dirname -- \"[^\"]*\"\)\"")
 SOURCE_COMMAND = re.compile(COMMAND_START + r"(?:source|\.)\s+(?:--\s|\"?\$\(dirname\b)")
 
 
@@ -67,6 +70,8 @@ def shell_path_problems(line: str) -> list[str]:
         problems.append("dirname or basename without --")
     if SOURCE_COMMAND.search(line):
         problems.append("source or . of a relative dirname, or with --")
+    if BARE_DIRNAME_CD.search(line):
+        problems.append("cd into a bare dirname, which can be -")
     return problems
 
 
@@ -440,6 +445,8 @@ class ZigImportsTests(unittest.TestCase):
             'source "$(dirname -- "${BASH_SOURCE[0]}")/zig-imports.sh"',
             '. "$(dirname -- "$0")/tlc.sh"',
             '. -- "$here/../../lib/tlc.sh"',
+            "CDPATH='' cd -- \"$(dirname -- \"$0\")\"",
+            "here=$(CDPATH='' cd -- \"$(dirname -- \"$2\")\" && pwd)",
         ):
             with self.subTest(line=line):
                 self.assertTrue(shell_path_problems(line))
@@ -447,7 +454,8 @@ class ZigImportsTests(unittest.TestCase):
             "CDPATH='' cd -- \"$x\"",
             'CDPATH= cd -- "$x"',
             'X=1 CDPATH="" builtin cd -- "$x"',
-            "here=$(CDPATH='' cd -- \"$(dirname -- \"$0\")\" && pwd)",
+            "here=$(CDPATH='' cd -- \"$(dirname -- \"$0\")/.\" && pwd)",
+            "CDPATH='' cd -- \"$(dirname -- \"$0\")/..\"",
             "# cd \"$x\"",
             "tr -cd '[:print:]'",
             'echo "$dirname" "$cdpath"',
@@ -456,7 +464,7 @@ class ZigImportsTests(unittest.TestCase):
             '. ../lib/tlc.sh',
             'source scripts/zig-imports.sh',
             '. "$here/../../lib/tlc.sh"',
-            "source \"$(CDPATH='' cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")\" && pwd)/zig-imports.sh\"",
+            "source \"$(CDPATH='' cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")/.\" && pwd)/zig-imports.sh\"",
         ):
             with self.subTest(line=line):
                 self.assertEqual([], shell_path_problems(line))

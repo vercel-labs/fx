@@ -85,6 +85,41 @@ class DownloadVerifiedTests(unittest.TestCase):
         self.assertIn(f"::warning::{URL}: attempt 1 failed", result.stdout)
         self.assertIn("downloaded on attempt 2", result.stdout)
 
+    def test_an_output_named_dash_is_read_as_a_file(self) -> None:
+        # sha256sum -- - reads stdin, so the digest of ./- must come from a
+        # redirect: the cached file is kept, and a corrupt one is replaced.
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_CURL_DIR": str(self.tmp),
+            "DOWNLOAD_RETRY_DELAY_SECONDS": "0",
+        }
+        empty_digest = hashlib.sha256(b"").hexdigest()
+
+        def run(digest: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["bash", str(SCRIPT), URL, digest, "-"], cwd=self.tmp, env=env,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+            )
+
+        (self.tmp / "plan").write_text("good\n")
+        first = run(DIGEST)
+        self.assertEqual(0, first.returncode, first.stdout + first.stderr)
+        self.assertIn("-: downloaded on attempt 1", first.stdout)
+        second = run(DIGEST)
+        self.assertEqual(0, second.returncode, second.stdout + second.stderr)
+        self.assertIn("-: already present with the pinned digest", second.stdout)
+        self.assertEqual(1, self.calls())
+        # A corrupt ./- whose pinned digest is the empty file's is replaced,
+        # not kept because stdin (here /dev/null) is empty.
+        (self.tmp / "-").write_bytes(b"corrupt\n")
+        (self.tmp / "payload").write_bytes(b"")
+        (self.tmp / "calls").unlink()
+        third = run(empty_digest)
+        self.assertEqual(0, third.returncode, third.stdout + third.stderr)
+        self.assertIn("-: downloaded on attempt 1", third.stdout)
+        self.assertEqual(b"", (self.tmp / "-").read_bytes())
+
     def test_an_output_whose_name_starts_with_a_dash_is_a_path(self) -> None:
         # sha256sum, rm and mv read a leading - as an option unless -- comes first.
         env = {

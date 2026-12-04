@@ -12,7 +12,7 @@ export LC_ALL=C
 # from outside of, as an absolute path: a relative one can start with -, and
 # source has no -- in POSIX sh.
 # shellcheck source=scripts/zig-imports.sh
-source "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/zig-imports.sh"
+source "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/." && pwd)/zig-imports.sh"
 
 repo_root="$(git rev-parse --show-toplevel)"
 CDPATH='' cd -- "$repo_root"
