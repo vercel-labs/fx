@@ -2408,7 +2408,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         var body: std.Io.Writer.Allocating = .init(app.alloc);
         defer body.deinit();
         const active = themes.activeValue();
-        if (try themes.shownValue(app.alloc) == null) {
+        if (try themes.shownValue(app.alloc, ui_render.themeModeLight()) == null) {
             try body.writer.print("{f} does not load, so fx uses its own colors · choose ", .{text_utils.terminalSafe(active)});
         } else {
             try body.writer.print("{f}{s} · choose ", .{ text_utils.terminalSafe(active), if (std.mem.eql(u8, active, "fx")) " (follows the terminal)" else "" });
@@ -2419,7 +2419,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         return;
     };
     if (parsed == .named) {
-        const result = try themes.check(app.alloc, parsed.named);
+        const result = try themes.check(app.alloc, parsed.named, ui_render.themeModeLight());
         if (result != .loads) {
             var held: ?themes.Catalog = null;
             defer if (held) |*list| list.deinit();
@@ -2434,7 +2434,7 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
             if (broken) |*found| {
                 try themes.writeBroken(&body.writer, found);
                 try body.writer.writeAll(", so ");
-                try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc));
+                try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
                 try body.writer.writeAll(" · fix the file, or pick another with /theme");
             } else {
                 try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(parsed.named)});
@@ -2575,6 +2575,18 @@ fn persistUserPreferencesSilently(
     }
 }
 
+/// The notice for a level `model` does not offer. A catalog's model id is
+/// outside text, so its escapes show as text (R4.6). Caller owns the result.
+fn effortUnavailableText(alloc: std.mem.Allocator, effort: types.ReasoningEffort, model: []const u8) ![]u8 {
+    return alloc.print("{s} is not available for {f}", .{ effort.displayLabel(), text_utils.terminalSafe(model) });
+}
+
+test "the /settings effort notice draws escapes in the model id as text" {
+    const text = try effortUnavailableText(std.testing.allocator, types.ReasoningEffort.literal("xhigh"), "acme/\x1b[31mred");
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("xhigh is not available for acme/\\x1b[31mred", text);
+}
+
 pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change) !void {
     switch (change.setting) {
         .model => unreachable,
@@ -2610,10 +2622,7 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
                 return error.InvalidSettingsCatalogValue;
             const capabilities = app.resolvedModelCapabilities(provider_runtime.model(app));
             if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) {
-                const message = try app.alloc.print(
-                    "{s} is not available for {s}",
-                    .{ effort.displayLabel(), provider_runtime.model(app) },
-                );
+                const message = try effortUnavailableText(app.alloc, effort, provider_runtime.model(app));
                 defer app.alloc.free(message);
                 try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
                 return;
@@ -4090,6 +4099,31 @@ test "/theme quotes the typed name, FX_THEME, and the saved theme as text" {
     try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named \\x1b[31mtyped") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "FX_THEME=\\x1b[31mINJECTED_ENV") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "\\x1b[2Jsaved does not load, so fx uses its own colors · choose") != null);
+}
+
+test "/theme on a light terminal refuses a dark theme whose light file is broken" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/pair-dark.json", .data = "{\"type\":\"dark\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/pair-light.json", .data = "{\"type\": \"light\", \"colors\": " });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+    ui_render.noteTerminalMode(true);
+    defer ui_render.resetTerminalModeForTest();
+
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "pair-dark");
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "~/.fx/themes/pair-light.json is not valid JSON") != null);
 }
 
 test "/theme says fx shows its own colors while the active name does not load" {

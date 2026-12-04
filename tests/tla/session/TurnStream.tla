@@ -513,7 +513,7 @@ Continue ==
 (* and the stopped turn stands again for a later continuation. fx's        *)
 (* history gets back the turn it took when the continuation began          *)
 (* (`restoreTakenTurn`), so a compaction inside the continuation no longer *)
-(* cuts it, and a resume reads it whole too (`givenUpStoppedTurn`).        *)
+(* cuts it, and a resume reads it whole too (`Session.givenUpStart`).     *)
 GiveUp ==
   /\ Continues
   /\ FailedCommits

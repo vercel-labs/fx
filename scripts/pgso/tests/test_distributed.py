@@ -280,11 +280,11 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(expected, (workflows / "pgso-linux-x86_64.yml").read_text())
 
     def test_setup_pins_archives_for_each_runner(self) -> None:
-        action = (
-            pathlib.Path(__file__).resolve().parents[3] / ".github/actions/setup-pgso/action.yml"
-        ).read_text()
+        actions = pathlib.Path(__file__).resolve().parents[3] / ".github/actions"
 
         def step_script(step_id: str) -> str:
+            owner = "setup-llvm" if step_id.startswith("llvm") else "setup-pgso"
+            action = (actions / owner / "action.yml").read_text()
             step = action.split(f"      id: {step_id}\n", 1)[1].split("      run: |\n", 1)[1]
             lines = []
             for line in step.splitlines():

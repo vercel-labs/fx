@@ -1799,6 +1799,14 @@ fn requestPermissionOutcomeResolved(
         if (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
             return .{ .tool_failure = failure.model, .display_output = failure.display };
         }
+        // Vision's decoder refuses paths with the same text. Paths with different
+        // text, such as `logo.png` and `./logo.png`, are found only here, once
+        // they resolve to the same file.
+        if (err == error.InvalidToolArguments and std.mem.eql(u8, call.name, "vision")) {
+            return .{
+                .tool_failure = "Vision paths must reference different files; two paths resolve to the same file.",
+            };
+        }
         return err;
     };
     defer targets.deinit(arena);
@@ -2393,8 +2401,9 @@ fn canonicalVisionPathCall(
     call: ToolCall,
     authority: command_admission.VisionPathExecutionAuthority,
 ) !ToolCall {
-    var request = try vision_contracts.parse_vision_request(arena, call.arguments_json);
-    defer request.deinit(arena);
+    var request_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer request_arena.deinit();
+    const request = try vision_contracts.parse_vision_request(request_arena.allocator(), call.arguments_json);
     const paths = request.paths() orelse return error.InvalidToolArguments;
     if (paths.len != authority.targets.len) return error.InvalidToolArguments;
 
@@ -4340,6 +4349,105 @@ test "Vision path admission returns a tool failure for directories" {
     try std.testing.expectEqualStrings(
         "Vision paths must reference regular files.",
         outcome.tool_failure orelse return error.TestExpectedEqual,
+    );
+}
+
+test "Vision path admission returns a tool failure when two paths name the same file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "logo.png", .{});
+    file.close(std.testing.io);
+    try tmp.dir.symLink(std.testing.io, "logo.png", "alias.png", .{ .is_directory = false });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.vision} };
+
+    const duplicate_calls = [_][]const u8{
+        "{\"paths\":[\"logo.png\",\"./logo.png\"],\"focus\":\"dup\"}",
+        "{\"paths\":[\"logo.png\",\"alias.png\"],\"focus\":\"dup\"}",
+    };
+    for (duplicate_calls) |arguments_json| {
+        for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+            const outcome = try requestPermissionOutcome(
+                input,
+                arena_state.allocator(),
+                .{ .id = "vision-duplicate", .name = "vision", .arguments_json = arguments_json },
+                mode,
+                &.{},
+            );
+            try std.testing.expect(outcome.execution_authority == null);
+            try std.testing.expectEqualStrings(
+                "Vision paths must reference different files; two paths resolve to the same file.",
+                outcome.tool_failure orelse return error.TestExpectedEqual,
+            );
+        }
+    }
+}
+
+test "Vision path revalidation returns a tool failure when two approved paths become one file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "first.png", "second.png" }) |name| {
+        var file = try tmp.dir.createFile(std.testing.io, name, .{});
+        file.close(std.testing.io);
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.vision} };
+
+    const call: ToolCall = .{
+        .id = "vision-paths-merge",
+        .name = "vision",
+        .arguments_json = "{\"paths\":[\"first.png\",\"second.png\"],\"focus\":\"compare\"}",
+    };
+    const outcome = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        call,
+        .yolo,
+        &.{},
+    );
+    try std.testing.expect(outcome.execution_authority.? == .vision_paths);
+
+    // Between the approval and the run, the first path becomes a link to the second.
+    try tmp.dir.deleteFile(std.testing.io, "first.png");
+    try tmp.dir.symLink(std.testing.io, "second.png", "first.png", .{ .is_directory = false });
+    const revalidated = try revalidateLiveActionPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        call,
+        .ask,
+        &.{},
+        outcome.execution_authority.?,
+        .{ .kind = .once, .shell_epoch = 0 },
+    );
+    try std.testing.expect(revalidated.decision.isDenied());
+    try std.testing.expect(revalidated.execution_authority == null);
+    try std.testing.expectEqualStrings(
+        "Vision paths must reference different files; two paths resolve to the same file.",
+        revalidated.tool_failure orelse return error.TestExpectedEqual,
     );
 }
 
@@ -12173,4 +12281,19 @@ test "FXC-2245: remote runner cwd refusal traces plain workspace_root while keep
     try std.testing.expect(std.mem.find(u8, trace_text, "event=shell_refused site=admission") != null);
     try std.testing.expect(std.mem.find(u8, trace_text, "bad\"ws.") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, trace_text, "bad&quot;ws."));
+}
+
+test "canonical Vision path call keeps the parsed request out of the turn arena" {
+    const padded = "{\"focus\":\"x\",\"paths\":[\"a.png\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try std.testing.expectError(
+        error.InvalidVisionRequest,
+        canonicalVisionPathCall(
+            turn.allocator(),
+            .{ .id = "vision-padded", .name = "vision", .arguments_json = padded },
+            .{ .targets = &.{} },
+        ),
+    );
+    try std.testing.expect(turn.requested_bytes < 4096);
 }

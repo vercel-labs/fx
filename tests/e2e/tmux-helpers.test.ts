@@ -23,6 +23,7 @@ import {
   needsProcessSnapshot,
   REPO_ROOT,
   runFx,
+  runTeardownSync,
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
@@ -1018,19 +1019,23 @@ test.skipIf(!existsSync(FX_BIN))(
   "runFx passes FX_HOME to fx only when the test sets it",
   async () => {
     const previous = process.env.FX_HOME;
-    const home = createIsolatedTestHome();
-    const fxHome = createIsolatedTestHome();
-    writeFileSync(join(fxHome, "settings.json"), '{"update_channel":"dev"}\n');
-    process.env.FX_HOME = fxHome;
-    const env = {
-      HOME: home,
-      AI_GATEWAY_API_KEY: undefined,
-      VERCEL_OIDC_TOKEN: undefined,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_SOUND: "0",
-    };
+    let home: string | undefined;
+    let fxHome: string | undefined;
+    let bodyFailed = false;
 
     try {
+      home = createIsolatedTestHome();
+      fxHome = createIsolatedTestHome();
+      writeFileSync(join(fxHome, "settings.json"), '{"update_channel":"dev"}\n');
+      process.env.FX_HOME = fxHome;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+      };
+
       const inherited = await runFx(["status", "--json"], { env });
       expect(inherited.code).toBe(0);
       expect(JSON.parse(inherited.stdout).update_channel).toBe("stable");
@@ -1038,11 +1043,24 @@ test.skipIf(!existsSync(FX_BIN))(
       const passed = await runFx(["status", "--json"], { env: { ...env, FX_HOME: fxHome } });
       expect(passed.code).toBe(0);
       expect(JSON.parse(passed.stdout).update_channel).toBe("dev");
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      if (previous === undefined) delete process.env.FX_HOME;
-      else process.env.FX_HOME = previous;
-      cleanupIsolatedTestHome(fxHome);
-      cleanupIsolatedTestHome(home);
+      runTeardownSync(
+        [
+          [
+            "restore FX_HOME",
+            () => {
+              if (previous === undefined) delete process.env.FX_HOME;
+              else process.env.FX_HOME = previous;
+            },
+          ],
+          ["cleanup fxHome", () => { if (fxHome) cleanupIsolatedTestHome(fxHome); }],
+          ["cleanup home", () => { if (home) cleanupIsolatedTestHome(home); }],
+        ],
+        bodyFailed,
+      );
     }
   },
 );
@@ -1242,16 +1260,6 @@ test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily
       name: "needStatus too_long",
       label: "⚠ Still too long after compacting · press Esc and shorten your message",
       shortLabel: "⚠ Still too long · Esc, then shorten it",
-    },
-    {
-      name: "needStatus crash_loop",
-      label: "⚠ This request crashed fx twice · Enter to retry, Esc to cancel",
-      shortLabel: "⚠ Crashed fx twice · Enter retries, Esc cancels",
-    },
-    {
-      name: "needStatus stale",
-      label: "⚠ Interrupted more than a day ago · Enter to resume, Esc to cancel",
-      shortLabel: "⚠ Over a day old · Enter resumes, Esc cancels",
     },
   ];
 

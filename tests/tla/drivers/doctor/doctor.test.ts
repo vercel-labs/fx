@@ -14,6 +14,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runTeardownSync } from "../../../evals/eval-helpers";
 import { fxBin, outDir, REPO_ROOT, runTlc, TLA_ROOT } from "../lib/tlc";
 
 const FIXTURE = join(REPO_ROOT, "tests", "e2e", "fixtures", "mcp-modern-stdio.mjs");
@@ -54,6 +55,7 @@ const running = (marker: string) => spawnSync("/usr/bin/pgrep", ["-f", marker]).
 async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed: Observation; ms: number; span: number; left: string }> {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", "fx-tla-doctor-")));
+  let bodyFailed = false;
   try {
     const home = join(root, "h");
     const ws = join(root, "w");
@@ -96,8 +98,11 @@ async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed
     const ghLine = checks.find((c) => c.name === "gh");
     const gh: Outcome = !ghLine ? "none" : ghLine.detail.includes("did not answer") ? "timed_out" : "result";
     return { observed: { catalog, mcp1: mcp, gh }, ms, span, left };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], bodyFailed);
   }
 }
 
@@ -171,6 +176,7 @@ describe("fx doctor along Doctor.tla", () => {
     const run = `${process.pid}${Date.now() % 100_000}`;
     const check = `mcp show s${run}_`;
     const server = `sleep 58.${run}`;
+    let bodyFailed = false;
     try {
       const home = join(root, "h");
       mkdirSync(join(home, ".fx"), { recursive: true });
@@ -190,10 +196,18 @@ describe("fx doctor along Doctor.tla", () => {
       await Bun.sleep(3000);
       expect(running(server)).toBe("");
       expect(await reaches(`main = "exited" /\\ sig /\\ \\A c \\in Children : child[c] # "running" /\\ server[c] # "untold"`, "signal")).toBe(true);
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      spawnSync("/usr/bin/pkill", ["-KILL", "-f", server]);
-      spawnSync("/usr/bin/pkill", ["-KILL", "-f", check]);
-      rmSync(root, { recursive: true, force: true });
+      runTeardownSync(
+        [
+          ["pkill server", () => { spawnSync("/usr/bin/pkill", ["-KILL", "-f", server]); }],
+          ["pkill check", () => { spawnSync("/usr/bin/pkill", ["-KILL", "-f", check]); }],
+          ["rmSync(root)", () => rmSync(root, { recursive: true, force: true })],
+        ],
+        bodyFailed,
+      );
     }
   }, TLC_TIMEOUT_MS);
 

@@ -290,6 +290,9 @@ pub const Context = struct {
         .kind = .interactive,
         .workspace_root = "",
     },
+    /// The agent whose turn runs the tools, for the trace headers of the
+    /// model requests a tool sends, such as Vision's. Borrowed for the turn.
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
 
     /// Projects only the borrowed capabilities consumed by admission.
     pub fn admissionInput(self: Context) tool_admission.Input {
@@ -372,7 +375,13 @@ pub const Context = struct {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
         const provider = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        // The reviewer is the one of `self.provider`, so it gets only a
+        // sign-in that provider takes (R4.8).
+        const reviewer = if (model_provider.authorizesCredential(self.provider, self.credential_source))
+            provider
+        else
+            sign_in_not_for_provider_reviewer;
+        return permission_auto_classifier.Classifier.withProvider(reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
@@ -383,6 +392,20 @@ pub const Context = struct {
         });
     }
 };
+
+/// Stands in for a reviewer whose provider does not take the sign-in at hand.
+/// The review is unavailable, which never approves (R4.2).
+const sign_in_not_for_provider_reviewer: permission_auto_classifier.Provider = .{ .review_fn = refuseSignInNotForProvider };
+
+fn refuseSignInNotForProvider(
+    _: ?*anyopaque,
+    _: Allocator,
+    input: permission_auto_classifier.ProviderInput,
+    _: permission_auto_classifier.ReviewRequest,
+) anyerror!permission_auto_classifier.ParseOutcome {
+    debug_trace.logf("permission", "event=auto_review_refused reason=sign_in_not_for_provider source={?t}", .{input.credential_source});
+    return .{ .invalid = .provider_context_missing };
+}
 
 fn snapshotSessionPermissionState(
     raw_session: *anyopaque,
@@ -2431,6 +2454,7 @@ fn executeVisionProvider(
     const execution = executeVisionRequest(
         state,
         dispatch_ctx.allocator,
+        dispatch_ctx.scratch_allocator,
         request.*,
         dispatch_ctx.execution_authority orelse {
             state.execution_error = error.InvalidVisionExecutionAuthority;
@@ -2450,10 +2474,12 @@ fn executeVisionProvider(
 fn executeVisionRequest(
     state: *VisionProviderState,
     alloc: Allocator,
+    scratch: Allocator,
     request: tool_contracts.vision.VisionRequest,
     authority: command_admission.ToolExecutionAuthority,
 ) !ToolExecutionResult {
     const config: vision_executor.Config = .{
+        .scratch_allocator = scratch,
         .observer = state.runtime.observer,
         .parent_call_id = if (state.runtime.output_chunk_lifecycle_id) |id| id.call_id else null,
         .stream_provider = state.runtime.agent_stream_provider,
@@ -2461,6 +2487,7 @@ fn executeVisionRequest(
         .credential_source = state.runtime.credential_source,
         .gateway_team = state.runtime.gateway_team,
         .session_id = state.runtime.lifecycle_scope.session_id,
+        .agent_trace = state.runtime.agent_trace,
         .retry_count = state.runtime.gateway_retry_count,
         .cancel_flag = state.runtime.cancel_flag,
         .trace_ctx = .{},
@@ -4104,6 +4131,34 @@ test "admission input represents prompt capability directly" {
     ctx.permission_prompter = .{ .context = &rt, .request_fn = unexpectedTestPrompt };
     const admission = ctx.admissionInput();
     try std.testing.expect(admission.permission_prompter != null);
+}
+
+fn unexpectedTestReview(
+    _: ?*anyopaque,
+    _: Allocator,
+    _: permission_auto_classifier.ProviderInput,
+    _: permission_auto_classifier.ReviewRequest,
+) anyerror!permission_auto_classifier.ParseOutcome {
+    return error.TestUnexpectedReview;
+}
+
+test "a safety review never gets a sign-in its provider does not take" {
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var ctx = rt.context();
+    ctx.permission_reviewer_provider = .{ .review_fn = unexpectedTestReview };
+    ctx.credential_source = .chatgpt_subscription;
+
+    // A ChatGPT token never goes to AI Gateway's reviewer.
+    ctx.provider = .gateway;
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
+    // That review is unavailable, so it never approves (R4.2).
+    const refused = try sign_in_not_for_provider_reviewer.review_fn(null, std.testing.allocator, .{ .credential_source = .chatgpt_subscription }, undefined);
+    try std.testing.expect(refused == .invalid);
+
+    // Codex's reviewer takes it.
+    ctx.provider = .codex;
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn == unexpectedTestReview);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -9065,8 +9120,10 @@ fn visionProviderParseAllocationCount(provider_json: []const u8) !usize {
         .{ .resize_fail_index = 0 },
     );
     const alloc = probe.allocator();
-    const parsed = try tool_contracts.vision.parse_vision_provider_result(
+    // Production parses provider JSON in the scratch allocator, so only the result counts here.
+    const parsed = try tool_contracts.vision.parse_vision_provider_result_with_scratch(
         alloc,
+        std.testing.allocator,
         provider_json,
         provider_json.len,
     );

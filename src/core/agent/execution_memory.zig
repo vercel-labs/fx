@@ -1026,6 +1026,18 @@ test "redactToolArgumentsJson hides a web_fetch user name before a later ://" {
     try std.testing.expect(std.mem.find(u8, redacted, "[redacted]@example.com/v1") != null);
 }
 
+test "redactToolArgumentsJson hides a web_fetch password that holds a '?' before its '@'" {
+    const alloc = std.testing.allocator;
+    const redacted = try redactToolArgumentsJson(
+        alloc,
+        "web_fetch",
+        "{\"url\":\"https://user:pass?token=x@host/\"}",
+    );
+    defer alloc.free(redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "pass") == null);
+    try std.testing.expect(std.mem.find(u8, redacted, "https://user:[redacted]?token=[redacted]") != null);
+}
+
 test "redactToolArgumentsJson redacts credential keys without hiding benign metadata" {
     const alloc = std.testing.allocator;
     const arguments_json =

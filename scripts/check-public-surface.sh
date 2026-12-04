@@ -6,15 +6,28 @@ set -euo pipefail
 # with a byte that is not valid UTF-8, so a binary file could hide a match.
 export LC_ALL=C
 
-# report prints a finding with its control bytes and the bytes that are not
-# UTF-8 written as \xNN, so a path or a line from the repository cannot drive
-# the terminal. It is sourced by this script's own folder, which the tests run
-# from outside of.
-# shellcheck source=scripts/zig-imports.sh
-source "$(dirname "${BASH_SOURCE[0]}")/zig-imports.sh"
+# report prints a finding to stderr with its control bytes and the bytes that
+# are not UTF-8 written as \xNN, by the rule of display in zig_imports.py,
+# which sits next to this script, so a path or a line from the repository
+# cannot drive the terminal. The script keeps its own path whole before it
+# changes folder, a relative one read from the folder it started in, and
+# Python finds that folder, so no command substitution drops a line break at
+# the end of a name.
+script_path="${BASH_SOURCE[0]}"
+[[ "$script_path" == /* ]] || script_path="$PWD/$script_path"
+report() {
+  python3 -B -c '
+import os
+import sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+from zig_imports import display
+text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+sys.stderr.buffer.write("\n".join(display(line) for line in text.split("\n")).encode("utf-8"))
+' "$script_path"
+}
 
 repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+CDPATH='' cd -- "$repo_root"
 
 # -a reads binary files, such as saved fuzz inputs, as text, so the
 # allowed paths in them are filtered like any other line. -o prints each
@@ -63,8 +76,7 @@ if grep -Eq '/\._' <<<"$archive_listing"; then
 fi
 
 extract_dir="$(mktemp -d)"
-# This trap replaces the one zig-imports.sh set, so it removes that folder too.
-trap 'rm -rf "$extract_dir" "$zig_imports_dir"' EXIT
+trap 'rm -rf "$extract_dir"' EXIT
 tar -xzf "$capture" -C "$extract_dir"
 
 # As above, one match per line. The filter needs -a too: without it, GNU grep

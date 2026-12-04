@@ -499,22 +499,27 @@ test "stop returns only once the watch's task has ended, also when the task is i
     try std.testing.expect((try input.reader.readLine(alloc)) == null);
 }
 
-/// From `install` until `deinit`, `io_mod.getIo()` counts the tasks it starts
-/// with `concurrent` and the futures it awaits.
+/// From `install` until `deinit`, `io_mod.getIo()` counts the tasks it is
+/// asked to start with `concurrent` and the futures it awaits. With
+/// `.refuse = true` it starts none: `concurrent` fails with
+/// `error.ConcurrencyUnavailable`, as on an Io that cannot run a task beside
+/// its caller.
 const CountingIo = struct {
     previous: ?std.Io,
 
     var vtable: std.Io.VTable = undefined;
     var base: std.Io = undefined;
-    var started: std.atomic.Value(u32) = .init(0);
+    var refuse: bool = false;
+    var asked: std.atomic.Value(u32) = .init(0);
     var awaited: std.atomic.Value(u32) = .init(0);
 
-    fn install() CountingIo {
+    fn install(options: struct { refuse: bool = false }) CountingIo {
         base = io_mod.getIo();
         vtable = base.vtable.*;
         vtable.concurrent = concurrent;
         vtable.await = countAwait;
-        started.store(0, .seq_cst);
+        refuse = options.refuse;
+        asked.store(0, .seq_cst);
         awaited.store(0, .seq_cst);
         return .{ .previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &vtable }) };
     }
@@ -531,7 +536,8 @@ const CountingIo = struct {
         context_alignment: std.mem.Alignment,
         start: *const fn (context: *const anyopaque, result: *anyopaque) void,
     ) std.Io.ConcurrentError!*std.Io.AnyFuture {
-        _ = started.fetchAdd(1, .seq_cst);
+        _ = asked.fetchAdd(1, .seq_cst);
+        if (refuse) return error.ConcurrencyUnavailable;
         return base.vtable.concurrent(userdata, result_len, result_alignment, context, context_alignment, start);
     }
 
@@ -544,7 +550,7 @@ const CountingIo = struct {
 test "the watch runs as a task of the Io, and stop awaits it" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    var counting = CountingIo.install();
+    var counting = CountingIo.install(.{});
     defer counting.deinit();
     var input: PipeInput = undefined;
     try input.init();
@@ -554,7 +560,7 @@ test "the watch runs as a task of the Io, and stop awaits it" {
 
     var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
     watch.start();
-    try std.testing.expectEqual(@as(u32, 1), CountingIo.started.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 1), CountingIo.asked.load(.seq_cst));
     // The task reads what the client sends, so it is the one that runs.
     try input.send("{\"id\":3}\n");
     try input.awaitReads(1);
@@ -563,6 +569,73 @@ test "the watch runs as a task of the Io, and stop awaits it" {
     try std.testing.expectEqual(@as(u32, 1), CountingIo.awaited.load(.seq_cst));
     input.end();
     try input.expectLine(alloc, "{\"id\":3}");
+}
+
+/// The number of file descriptors the process has open.
+fn openFileDescriptorCount() !usize {
+    const path = switch (builtin.target.os.tag) {
+        .linux => "/proc/self/fd",
+        .macos => "/dev/fd",
+        else => return error.SkipZigTest,
+    };
+    var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), path, .{ .iterate = true });
+    defer dir.close(io_mod.getIo());
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io_mod.getIo())) |_| count += 1;
+    return count;
+}
+
+test "an Io that cannot start the watch's task leaves no task and no open pipe, and stop does nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var refusing = CountingIo.install(.{ .refuse = true });
+    defer refusing.deinit();
+    var input: PipeInput = undefined;
+    try input.init();
+    defer input.deinit();
+    var request = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+    defer jsonrpc.freeMessage(alloc, &request);
+
+    const open_before = try openFileDescriptorCount();
+    var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
+    watch.start();
+    try std.testing.expectEqual(@as(u32, 1), CountingIo.asked.load(.seq_cst));
+    try std.testing.expect(watch.task == null);
+    try std.testing.expectEqual([2]std.posix.fd_t{ -1, -1 }, watch.stop_pipe);
+    try std.testing.expectEqual(open_before, try openFileDescriptorCount());
+    // With no task, `stop` has nothing to wake or await.
+    watch.stop();
+    try std.testing.expectEqual(@as(u32, 0), CountingIo.awaited.load(.seq_cst));
+    try std.testing.expect(watch.task == null);
+    try std.testing.expectEqual([2]std.posix.fd_t{ -1, -1 }, watch.stop_pipe);
+    try std.testing.expectEqual(open_before, try openFileDescriptorCount());
+
+    // The wait goes on as without the watch: nothing read the input, and the
+    // reader takes it after the wait.
+    try input.send("{\"id\":3}\n");
+    input.end();
+    try std.testing.expect(!watch.cancelled.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), input.reads.load(.seq_cst));
+    try input.expectLine(alloc, "{\"id\":3}");
+
+    // The trace says why the watch did not start, and nothing more of it.
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "input watch"));
+    try std.testing.expect(std.mem.find(u8, trace, "input watch not started err=ConcurrencyUnavailable") != null);
 }
 
 /// `count` lines, `{"id":0}` to `{"id":count-1}`, each with its newline.

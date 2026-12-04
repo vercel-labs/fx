@@ -501,7 +501,7 @@ fn render_owned_protocol_error(
 const protocol_error_words = "MCP protocol error ";
 
 /// The label between a protocol error's message and its data: this file writes it in
-/// `write_protocol_diagnostic`, and reads it in `withoutData` and the tests of the readers.
+/// `write_protocol_diagnostic`, and reads it in `withoutDataIn` and the tests of the readers.
 const data_label = "; data=";
 
 fn write_protocol_diagnostic(
@@ -536,11 +536,16 @@ const max_cause_bytes = 240;
 /// (`tests/e2e/mcp-stdio.test.ts` "the TUI and the trace name the rejected
 /// arguments when an MCP server refuses a call's parameters")
 pub fn invalidParamsCause(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
+    return invalidParamsCauseIn(tool_dispatch.presentation_scratch_allocator, arena, text);
+}
+
+/// `invalidParamsCause` with its parses in `scratch`, so a test can meter or fail them.
+fn invalidParamsCauseIn(scratch: Allocator, arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
     if (!std.mem.startsWith(u8, text, invalid_params_prefix)) return null;
-    const message = (try protocolErrorWithoutData(text))[invalid_params_prefix.len..];
+    const message = (try protocolErrorWithoutDataIn(scratch, text))[invalid_params_prefix.len..];
     var line: std.Io.Writer.Allocating = .init(arena);
     const named = (writeGoRejections(&line.writer, message) catch return error.OutOfMemory) or
-        try writeZodRejections(&line.writer, message);
+        try writeZodRejectionsIn(scratch, &line.writer, message);
     if (!named) line.writer.writeAll("the server rejected the call's parameters (-32602)") catch return error.OutOfMemory;
     // Mask before the length cut, which could leave a token too short to match.
     const masked = text_utils.maskSecrets(arena, line.written()) catch return error.OutOfMemory;
@@ -550,10 +555,15 @@ pub fn invalidParamsCause(arena: Allocator, text: []const u8) Allocator.Error!?[
 
 /// `text` without the data of a protocol error: the words of `write_protocol_diagnostic`, `protocol_error_words`
 /// and `<code>: `, and the server's message, for any code, and none of the `; data=` and the data after it (see
-/// `withoutData`). Text that does not start with those words comes back as it is. A line that shows what the
+/// `withoutDataIn`). Text that does not start with those words comes back as it is. A line that shows what the
 /// server said, and not what it sent for the model, reads this.
 /// (`tests/e2e/mcp-stdio.test.ts` "an error's data never reaches a trace, a log line, the trace report or the cause line")
 pub fn protocolErrorWithoutData(text: []const u8) Allocator.Error![]const u8 {
+    return protocolErrorWithoutDataIn(tool_dispatch.presentation_scratch_allocator, text);
+}
+
+/// `protocolErrorWithoutData` with the parse of its data in `scratch`.
+fn protocolErrorWithoutDataIn(scratch: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.startsWith(u8, text, protocol_error_words)) return text;
     const code_start = protocol_error_words.len;
     var at = code_start;
@@ -562,7 +572,7 @@ pub fn protocolErrorWithoutData(text: []const u8) Allocator.Error![]const u8 {
     while (at < text.len and std.ascii.isDigit(text[at])) at += 1;
     if (at == digits_start or !std.mem.startsWith(u8, text[at..], ": ")) return text;
     const message_start = at + ": ".len;
-    const message = try withoutData(text[message_start..]);
+    const message = try withoutDataIn(scratch, text[message_start..]);
     return text[0 .. message_start + message.len];
 }
 
@@ -575,12 +585,12 @@ pub fn protocolErrorWithoutData(text: []const u8) Allocator.Error![]const u8 {
 /// whether fx cuts there, so the cause can lose the fields after it. The cause still never holds a
 /// word of the data, because every cut is inside the message. The marker that ends a text the result
 /// cap cut is not part of the data.
-fn withoutData(text: []const u8) Allocator.Error![]const u8 {
+fn withoutDataIn(scratch: Allocator, text: []const u8) Allocator.Error![]const u8 {
     const body = withoutCutMarker(text);
     var from: usize = 0;
     while (std.mem.find(u8, body[from..], data_label)) |found| {
         const at = from + found;
-        if (try isJsonOrPrefix(body[at + data_label.len ..])) return text[0..at];
+        if (try isJsonOrPrefixIn(scratch, body[at + data_label.len ..])) return text[0..at];
         from = at + 1;
     }
     return text;
@@ -597,8 +607,8 @@ fn withoutCutMarker(text: []const u8) []const u8 {
 
 /// Whether `rest` is one JSON value, or the start of one that was cut (it ends inside the value).
 /// The scanner's own memory is freed here, so it stays out of the caller's allocator.
-fn isJsonOrPrefix(rest: []const u8) Allocator.Error!bool {
-    var scanner: std.json.Scanner = .initCompleteInput(tool_dispatch.presentation_scratch_allocator, rest);
+fn isJsonOrPrefixIn(scratch: Allocator, rest: []const u8) Allocator.Error!bool {
+    var scanner: std.json.Scanner = .initCompleteInput(scratch, rest);
     defer scanner.deinit();
     while (true) {
         const token = scanner.next() catch |err| switch (err) {
@@ -650,7 +660,7 @@ fn wantedType(after_want: []const u8) ?[]const u8 {
 
 /// The TypeScript SDK sends zod's issues as a JSON array:
 /// `[{"code":"invalid_type","expected":"number","received":"string","path":["limit"]}]`.
-fn writeZodRejections(writer: *std.Io.Writer, message: []const u8) Allocator.Error!bool {
+fn writeZodRejectionsIn(scratch: Allocator, writer: *std.Io.Writer, message: []const u8) Allocator.Error!bool {
     const open = std.mem.findScalar(u8, message, '[') orelse return false;
     const close = std.mem.findScalarLast(u8, message, ']') orelse return false;
     if (close <= open) return false;
@@ -658,7 +668,7 @@ fn writeZodRejections(writer: *std.Io.Writer, message: []const u8) Allocator.Err
     // The list is text in the message, which `server_json_depth.require` never saw, and a deep parse costs many times its bytes.
     if (json_depth.exceedsDepth(issues_json, server_json_depth.max_server_json_depth)) return false;
     // The issues are only read here, and their text is copied into `writer`, so the parse stays in the scratch allocator.
-    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, issues_json, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, issues_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -1719,10 +1729,11 @@ test "a zod list as deep as a server may send names its fields, and one level de
 
 /// The most bytes `invalidParamsCause` holds at once for `text`, whose cause must be `expected`.
 fn invalid_params_cause_peak_bytes(text: []const u8, expected: []const u8) !usize {
+    // The arena and the scratch parse share one meter, so the peak holds both.
     var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
     var arena_state: std.heap.ArenaAllocator = .init(live.allocator());
     defer arena_state.deinit();
-    const cause = try invalidParamsCause(arena_state.allocator(), text) orelse return error.TestExpectedCause;
+    const cause = try invalidParamsCauseIn(live.allocator(), arena_state.allocator(), text) orelse return error.TestExpectedCause;
     try std.testing.expectEqualStrings(expected, cause);
     return live.peak;
 }
@@ -1739,6 +1750,12 @@ test "a zod list nested past a server's depth limit costs the cause less memory 
 
     const general = "the server rejected the call's parameters (-32602)";
     try expect_peak_at_most("the cause of a deep zod list", try invalid_params_cause_peak_bytes(deep, general), 2 * levels);
+}
+
+test "a zod issue list's parse is counted in the peak bytes of its cause" {
+    const message = protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}]";
+    const peak = try invalid_params_cause_peak_bytes(message, "arguments rejected: limit is a string, the schema wants a number");
+    try std.testing.expect(peak > 16 * 1024);
 }
 
 test "only a -32602 gets a cause, so other failures keep their text" {
@@ -1962,14 +1979,27 @@ test "a zod issue list padded past its fields parses in the scratch allocator an
 fn invalidParamsCauseAllocationFailures(alloc: Allocator) !void {
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
-    _ = try invalidParamsCause(
+    // The data after the label makes the sweep parse the cut point too, through isJsonOrPrefixIn.
+    _ = try invalidParamsCauseIn(
+        alloc,
         arena_state.allocator(),
-        protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]},{\"expected\":\"array\",\"path\":[\"queries\",0]}]",
+        protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]},{\"expected\":\"array\",\"path\":[\"queries\",0]}]" ++ data_label ++ "{\"hint\":1}",
     );
 }
 
 test "an invalid-params cause reports running out of memory" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, invalidParamsCauseAllocationFailures, .{});
+}
+
+test "an invalid-params cause parses its zod issues and data label in the scratch allocator it is given" {
+    const text = protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"]}]" ++ data_label ++ "{\"hint\":1}";
+    var scratch: testing_allocator.Counting = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const cause = (try invalidParamsCauseIn(scratch.allocator(), turn.allocator(), text)).?;
+    try std.testing.expectEqualStrings("arguments rejected: limit is a string, the schema wants a number", cause);
+    try std.testing.expect(scratch.requested_bytes > 0);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 /// Fails only its `fail_index`th allocation. `checkAllAllocationFailures`
@@ -2062,7 +2092,7 @@ fn fuzzInvalidParamsCause(_: void, smith: *std.testing.Smith) !void {
 
 /// The data law: for a message `m` with no label in it and any data `d`, the cause of `m ++ "; data=" ++ d`
 /// is the cause of `m`, and so is the cause of every head of it that holds `m` and the label. A message
-/// with a label of its own is left out: there the data can decide the cut, as `withoutData` says. The first
+/// with a label of its own is left out: there the data can decide the cut, as `withoutDataIn` says. The first
 /// byte of `bytes` picks the data (its labels, its shape, and with the top two bits both set, one longer than 4 KiB) and the rest is
 /// the message, and, escaped, also part of the data.
 fn fuzzDataLaw(arena: Allocator, bytes: []const u8) !void {

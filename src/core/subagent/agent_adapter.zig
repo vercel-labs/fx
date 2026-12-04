@@ -137,6 +137,7 @@ const Context = struct {
             .session_id = self.turn.child_id,
             .subagent_id = self.subagent_id,
         };
+        result.agent_trace = .{ .kind = .subagent, .parent_session_id = self.admission.parent_id };
         return result;
     }
 };
@@ -337,6 +338,7 @@ pub fn run(
             .outcome_allocator = turn.alloc,
             .user_hooks = config.user_hooks,
             .trust_required = config.hooks_trust_required,
+            .parent_session_id = admission.parent_id,
         },
         .{
             .system_prompt = child_system_prompt,

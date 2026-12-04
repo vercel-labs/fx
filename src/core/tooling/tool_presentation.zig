@@ -1875,7 +1875,7 @@ fn resolveTerminalDisplayTargetBounded(
         &.{},
         max_encoded_bytes,
     ));
-    var snapshot = try runtime.terminalProjection(std.heap.c_allocator);
+    var snapshot = try runtime.terminalProjection(tool_dispatch.presentation_scratch_allocator);
     defer snapshot.deinit();
     return @as(?[]const u8, try resolveTerminalSessionTargetFromRows(
         alloc,
@@ -2962,6 +2962,39 @@ test "terminal display target is call-local across a cold inspect projection upd
     ) orelse return error.TestExpectedEqual;
     defer alloc.free(next_target);
     try std.testing.expectEqualStrings("npm run dev", next_target);
+}
+
+test "the live terminal display target frees its copy of the session rows" {
+    const alloc = std.testing.allocator;
+    const session_id = "terminal-live-session";
+    const facts = terminal_contracts.SessionFacts{
+        .session_id = session_id,
+        .lifecycle = .running,
+        .attention = .{},
+        .backend = .native,
+        .output_cursor = .{ .segment = 1, .offset = 0 },
+        .screen_recovery = .{ .unavailable = .missing },
+    };
+    var terminal_client: terminal_client_runtime.Runtime = .{};
+    defer terminal_client.projection.deinit(alloc);
+    try terminal_client.projection.observe(
+        alloc,
+        .{ .inspect = .{ .session_id = session_id } },
+        .{ .success = .{ .inspect = .{
+            .session = facts,
+            .shell = "/bin/zsh",
+            .cwd = "/tmp/workspace",
+            .command = "npm run dev",
+        } } },
+    );
+
+    const target = (try resolveTerminalDisplayTarget(alloc, test_tool_registry, "/tmp/workspace", &terminal_client, null, .{
+        .id = "interact",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"terminal-live-session\"}",
+    })).?;
+    defer alloc.free(target);
+    try std.testing.expectEqualStrings("npm run dev", target);
 }
 
 test "tool presentation frees all formatted output with a normal allocator" {

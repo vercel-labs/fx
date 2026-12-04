@@ -30,11 +30,11 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   }, TIMEOUT * 6);
 
   test("a prompt typed while the history is written: the turn shows after every frame", async () => {
-    expectFacts(await resumeWithLiveTurn({ lines: 3000, send: "typed" }), 3000);
+    expectFacts(await resumeWithLiveTurn({ lines: 3000, send: "typed", sliceBytes: 16 * 1024 }), 3000);
   }, TIMEOUT * 6);
 
   test("a session opened from the picker: every frame stays within the budget while it fills", async () => {
-    expectFacts(await resumeWithLiveTurn({ lines: 3000, send: "picker" }), 3000);
+    expectFacts(await resumeWithLiveTurn({ lines: 3000, send: "picker", sliceBytes: 16 * 1024 }), 3000);
   }, TIMEOUT * 6);
 
   test("more than 65,535 owed rows (40,000 long lines): the fill finishes, once, in order", async () => {

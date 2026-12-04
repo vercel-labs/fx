@@ -10,6 +10,7 @@ const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const themes = @import("../themes/themes.zig");
+const ui_render = @import("../../ui/render.zig");
 const profile_shortcuts = @import("../config/profile_shortcuts.zig");
 const settings_store = @import("../config/settings_store.zig");
 
@@ -32,10 +33,19 @@ pub const State = struct {
         return self.files_for_buf[0..self.files_for_len];
     }
 
+    /// Records `stamp` as `name`'s files as last seen.
     fn noteFiles(self: *State, name: []const u8, stamp: ?u64) void {
         self.files_stamp = stamp;
         self.files_for_len = @min(name.len, self.files_for_buf.len);
         @memcpy(self.files_for_buf[0..self.files_for_len], name[0..self.files_for_len]);
+    }
+
+    /// Records the files of the theme that shows now, as `source` read them,
+    /// so an edit made before the next check still applies. Startup and every
+    /// theme switch call it once the source is in place.
+    pub fn noteShownFiles(self: *State, source: *const themes.Source) void {
+        const name = shared_theme.sourceName();
+        self.noteFiles(name orelse "", if (name) |text| source.filesStamp(text) else null);
     }
 };
 
@@ -76,14 +86,14 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("theme", "theme_setting_changed first_check={s}", .{if (first) "true" else "false"});
 
             if (value == .named) {
-                const found = try themes.check(app.alloc, value.named);
+                const found = try themes.check(app.alloc, value.named, ui_render.themeModeLight());
                 const resolved: ?themes.Resolved = switch (found) {
                     .loads => null,
                     .missing => .missing,
                     .broken => |broken| .{ .broken = broken },
                 };
                 if (resolved) |*result| {
-                    const body = try themes.fallbackNotice(app.alloc, .settings, value.named, result, try themes.shownValue(app.alloc));
+                    const body = try themes.fallbackNotice(app.alloc, .settings, value.named, result, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
                     defer if (body) |text| app.alloc.free(text);
                     if (body) |text| try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = text }, true);
                     return;
@@ -111,7 +121,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (stamp == state.files_stamp) return;
             state.noteFiles(name, stamp);
-            switch (try themes.check(app.alloc, name)) {
+            switch (try themes.check(app.alloc, name, ui_render.themeModeLight())) {
                 .loads => _ = try app.applyThemeSetting(name),
                 .missing => try writeKeptNotice(app, name, null),
                 .broken => |broken| try writeKeptNotice(app, name, &broken),

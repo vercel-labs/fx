@@ -597,6 +597,7 @@ async function withWaitCardOverOpeningRow(
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
     passed = true;
   } finally {
+    releaseChild();
     if (active) await active.kill();
     gateway.stop();
     if (passed) rmSync(fixture.root, { recursive: true, force: true });

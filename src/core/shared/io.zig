@@ -514,6 +514,105 @@ test "statFile returns NotDir when parent or ancestor is a regular file" {
     }
 }
 
+test "statFileWithIo returns Canceled when its task is canceled" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var plain = try tmp.dir.createFile(io, "plain", .{});
+    plain.close(io);
+
+    const Worker = struct {
+        fn run(
+            task_io: std.Io,
+            dir: std.Io.Dir,
+            started: *std.Io.Event,
+            gate: *std.Io.Event,
+        ) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            started.set(task_io);
+            gate.wait(task_io) catch |err| switch (err) {
+                error.Canceled => task_io.recancel(),
+            };
+            return statFileWithIo(task_io, dir, "plain", .{});
+        }
+    };
+
+    var started: std.Io.Event = .unset;
+    var gate: std.Io.Event = .unset;
+    var future = try io.concurrent(Worker.run, .{ io, tmp.dir, &started, &gate });
+    started.waitUncancelable(io);
+    try std.testing.expectError(error.Canceled, future.cancel(io));
+}
+
+test "statFile returns SymLinkLoop for a self-referencing symlink" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(io, "self_loop", "self_loop", .{});
+
+    try std.testing.expectEqual(std.Io.File.Kind.sym_link, (try statFile(tmp.dir, "self_loop", .{ .follow_symlinks = false })).kind);
+    try std.testing.expectError(error.SymLinkLoop, statFile(tmp.dir, "self_loop", .{ .follow_symlinks = true }));
+
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const loop_abs = try std.Io.Dir.path.join(alloc, &.{ root, "self_loop" });
+    defer alloc.free(loop_abs);
+    try std.testing.expectError(error.SymLinkLoop, statFile(std.Io.Dir.cwd(), loop_abs, .{ .follow_symlinks = true }));
+}
+
+test "statFile returns NotDir on a relative open Dir handle" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    var plain = try tmp.dir.createFile(io, "dir/plain", .{});
+    plain.close(io);
+    var blocker = try tmp.dir.createFile(io, "blocker", .{});
+    blocker.close(io);
+
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try statFile(tmp.dir, "dir/plain", .{})).kind);
+    try std.testing.expectError(error.FileNotFound, statFile(tmp.dir, "missing/child", .{}));
+    try std.testing.expectError(error.NotDir, statFile(tmp.dir, "blocker/child", .{}));
+    try std.testing.expectError(error.NotDir, statFile(tmp.dir, "blocker/sub/child", .{}));
+}
+
+test "statFile enforces the exact PATH_MAX boundary with short components" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const buildPath = struct {
+        fn build(a: std.mem.Allocator, total_len: usize) ![]u8 {
+            const buf = try a.alloc(u8, total_len);
+            buf[0] = 'm';
+            buf[1] = '/';
+            var i: usize = 2;
+            while (i + 2 < total_len) : (i += 2) {
+                buf[i] = 'a';
+                buf[i + 1] = '/';
+            }
+            while (i < total_len) : (i += 1) {
+                buf[i] = 'a';
+            }
+            return buf;
+        }
+    }.build;
+
+    const max_valid = try buildPath(alloc, std.posix.PATH_MAX - 1);
+    defer alloc.free(max_valid);
+    try std.testing.expectEqual(@as(usize, std.posix.PATH_MAX - 1), max_valid.len);
+    try std.testing.expectError(error.FileNotFound, statFile(tmp.dir, max_valid, .{}));
+
+    const too_long = try buildPath(alloc, std.posix.PATH_MAX);
+    defer alloc.free(too_long);
+    try std.testing.expectEqual(@as(usize, std.posix.PATH_MAX), too_long.len);
+    try std.testing.expectError(error.NameTooLong, statFile(tmp.dir, too_long, .{}));
+}
+
 /// Opens an existing regular file without following the final symlink and
 /// without waiting on a special file that races the initial metadata check.
 /// The caller owns the returned file.

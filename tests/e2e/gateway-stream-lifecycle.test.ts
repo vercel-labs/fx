@@ -20,7 +20,7 @@ import {
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
   AMBIGUOUS_CAPABILITY_CLAUSES,
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
@@ -132,7 +132,7 @@ function createFixtureRoot(label: string): FixtureRoot {
     writeFileSync(join(home, ".fx", "settings.json"), "{}");
     return { root, home, workspace: realpathSync(workspace) };
   } catch (err) {
-    rmSync(root, { recursive: true, force: true });
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], true);
     throw err;
   }
 }

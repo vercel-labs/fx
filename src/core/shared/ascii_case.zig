@@ -84,6 +84,20 @@ test "hasMajorVersionAtLeast reads the major version after the family" {
     try std.testing.expect(!hasMajorVersionAtLeast("xai/grok-code-fast-1", "grok-", 4));
 }
 
+test "hasMajorVersionAtLeast handles short text and reads past a match that does not qualify" {
+    // Text no longer than the family.
+    for ([_][]const u8{ "", "gpt", "gpt-" }) |text| {
+        try std.testing.expect(!hasMajorVersionAtLeast(text, "gpt-", 5));
+    }
+    // A major too large for u32 is not a version.
+    try std.testing.expect(!hasMajorVersionAtLeast("openai/gpt-4294967296", "gpt-", 5));
+    // Test names, not models: a first match that is not a number, is below the
+    // minimum, or is too large for u32, then a second match that qualifies.
+    for ([_][]const u8{ "openai/gpt-oss-gpt-5", "openai/gpt-4-gpt-5", "openai/gpt-4294967296-gpt-5" }) |text| {
+        try std.testing.expect(hasMajorVersionAtLeast(text, "gpt-", 5));
+    }
+}
+
 test "containsIgnoreCase finds a needle anywhere, ignoring ASCII case" {
     try std.testing.expect(containsIgnoreCase("Session/Model-Picker", "model"));
     try std.testing.expect(containsIgnoreCase("fx-commit", "FX-C"));

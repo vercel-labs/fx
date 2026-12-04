@@ -247,7 +247,10 @@ fn wrapCut(text: []const u8, row_budget: usize) WrapCut {
     // row, so the row is cut instead.
     const space = if (isBreakSpace(text[prefix.len])) prefix.len else lastSpaceIn(prefix);
     if (space) |sp| {
-        if (hasVisibleText(text[0..sp])) return .{ .keep_bytes = sp, .skip_bytes = sp + 1 };
+        // The row ends at its last word: the spaces before the break stay
+        // off it too.
+        const kept = std.mem.trimEnd(u8, text[0..sp], " \t");
+        if (hasVisibleText(text[0..sp])) return .{ .keep_bytes = kept.len, .skip_bytes = sp + 1 };
     }
 
     // Force one display unit when no break point fits so the loop advances.
@@ -1533,6 +1536,15 @@ test "the fill keeps one column at each side at every width, and draws every cha
             try std.testing.expectEqualStrings(wide_wanted, wide_drawn);
         }
     }
+}
+
+test "a wrapped prompt row never ends in the spaces of its wrap point" {
+    // The run crosses the cut.
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 6 }, wrapCut("aaaa  bbbb", 5));
+    // The run comes before the last space that fits.
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = 2, .skip_bytes = 4 }, wrapCut("aa  bbbbbb", 7));
+    // A tab before the break stays off the row too.
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 6 }, wrapCut("aaaa\t bbbb", 5));
 }
 
 test "a space at the wrap point never makes a row of its own, with the fill on and off" {

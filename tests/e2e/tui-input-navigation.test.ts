@@ -368,7 +368,7 @@ tmuxTest(
     await waitForExactComposerRow(active, "┃ /");
 
     await active.sendKeys("Enter");
-    await active.waitForText("Commands 45", READY_TIMEOUT);
+    await active.waitForText("Commands 44", READY_TIMEOUT);
     await active.sendKeys("Escape");
     await active.waitForPane(
       (pane) => hasEmptyComposer(pane) && !pane.includes("enter open"),
@@ -2141,6 +2141,27 @@ for (const messageBackground of [false, true]) {
 }
 
 tmuxTest(
+  "a pasted prompt with a tab and runs of spaces draws no blank row in its sent card",
+  async () => {
+    const active = await startRailSession("tab-space-run", ["TAB_SPACE_REPLY_OK"]);
+    // With the message background off, a raw tab draws to the next tab stop,
+    // which fx counts as 0 columns (FXC-2742). At 26 columns a row is cut in
+    // a run of 2 spaces; a kept space there went past the row's end and drew
+    // a blank row.
+    const words = ["aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff", "gggg", "hhhh"];
+    await active.resizeWindow(26, 40);
+    await active.pasteText(`aaaa\t  ${words.slice(1).join("  ")}`);
+    await active.waitForPane((pane) => pane.includes("hhhh"), READY_TIMEOUT);
+    await active.sendKeys("Enter");
+    await active.waitForReplyAndTurnEnd("TAB_SPACE_REPLY_OK", 20_000);
+    const card = wrappedPromptText(await active.capturePaneEscapes(), "aaaa");
+    expect(card.join(" ").split(/\s+/).filter((word) => /^[a-h]{4}$/.test(word))).toEqual(words);
+    await active.sendText("/quit");
+  },
+  60_000,
+);
+
+tmuxTest(
   "with NO_COLOR the sent prompt has no fill even with message_background on",
   async () => {
     testHome = mkdtempSync(join(tmpdir(), "fx-tui-message-background-no-color-"));
@@ -2233,7 +2254,7 @@ tmuxTest(
       READY_TIMEOUT,
     );
     await active.resizeWindow(80, 24, 300);
-    await active.waitForText("Commands 45", READY_TIMEOUT);
+    await active.waitForText("Commands 44", READY_TIMEOUT);
     expect(gateway?.requests).toHaveLength(0);
     expectCleanStderr();
   },

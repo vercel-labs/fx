@@ -121,7 +121,8 @@ jobs:
     if: needs.metadata.outputs.should_publish == 'true'
     name: Native (${{ matrix.package_platform }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # Training and the speed check take up to about 30 minutes.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -129,15 +130,24 @@ jobs:
           - runner: ubuntu-24.04
             package_platform: linux-x64
             target_flags: -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline
+            profile: true
             runtime_image: public.ecr.aws/lambda/nodejs@sha256:2472f0273d8848d8b2aa6528f5526b8a514b70703596199efe5a4b84d3d59b0b
           - runner: ubuntu-24.04-arm
             package_platform: linux-arm64
             target_flags: -Dtarget=aarch64-linux-gnu.2.34 -Dcpu=baseline
+            profile: true
             runtime_image: public.ecr.aws/lambda/nodejs@sha256:104527dd19c1907b4aaf328b5b3af1ac0c5db6bb9c76be8cb73fb295ec58b0fe
+          # The macOS addons ship the ReleaseSafe build (scripts/pgso/README.md).
+          # Profile use left the Intel addon's 16 x 64 KiB stream about 17%
+          # slower, and on this Apple silicon runner the speed check measured
+          # two copies of one addon more than 10% apart, so it cannot hold the
+          # limit there.
           - runner: macos-15-intel
             package_platform: darwin-x64
+            profile: false
           - runner: macos-15
             package_platform: darwin-arm64
+            profile: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -153,8 +163,26 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Setup LLVM
+        if: matrix.profile
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      # ReleaseSafe, then made smaller with a profile that this runner trains
+      # (scripts/pgso/addon.py).
+      - name: Train and build the addon
+        if: matrix.profile
+        run: python3 -m scripts.pgso.addon build --llvm-bin "${{ steps.llvm.outputs.llvm-bin }}" --output-dir "$RUNNER_TEMP/addon" --update-channel ${{ needs.metadata.outputs.channel }} --target-flags "${{ matrix.target_flags }}"
+
+      - name: Install the addon
+        if: matrix.profile
+        run: |
+          mkdir -p zig-out/lib
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" zig-out/lib/libfx.node
+
       - name: Build ReleaseSafe addon
-        run: zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe -Dupdate-channel=${{ needs.metadata.outputs.channel }} ${{ matrix.target_flags }}
+        if: ${{ !matrix.profile }}
+        run: zig build libfx-napi -Dnapi-surface=core -Dupdate-channel=${{ needs.metadata.outputs.channel }} ${{ matrix.target_flags }}
 
       - name: Check Linux ABI baseline
         if: startsWith(matrix.package_platform, 'linux-')
@@ -177,6 +205,10 @@ jobs:
       - name: Test native addon
         run: npm run --prefix sdk test:node-napi
 
+      - name: Hold the addon within 10% of the ReleaseSafe build's speed
+        if: matrix.profile
+        run: python3 -m scripts.pgso.addon measure --control "$RUNNER_TEMP/addon/control/libfx.node" --candidate "$RUNNER_TEMP/addon/candidate/libfx.node" --output-dir "$RUNNER_TEMP/addon-speed"
+
       - name: Name native addon for package discovery
         shell: bash
         run: |
@@ -189,6 +221,17 @@ jobs:
           name: libfx-native-${{ matrix.package_platform }}
           path: native-addons/libfx.${{ matrix.package_platform }}.node
           if-no-files-found: error
+
+      - name: Keep the build and speed evidence
+        if: always() && matrix.profile
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: addon-pgso-evidence-${{ matrix.package_platform }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/addon/manifest.json
+            ${{ runner.temp }}/addon/logs
+            ${{ runner.temp }}/addon-speed/manifest.json
+          if-no-files-found: ignore
 
   wasm:
     needs: metadata
