@@ -939,6 +939,12 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
     const marker = toolStatusOmissionMarker(cols);
     const clipped_second = scanToolStatusLine(text, first.next, continuation_width - marker.len);
     try out.appendSlice(alloc, text[first.next..clipped_second.end]);
+    // A link that the cut leaves open would take in the marker and whatever
+    // the terminal draws after it, so it closes first.
+    var link: ?[]const u8 = null;
+    updateNoticeHyperlinkState(text[0..first.end], &link);
+    updateNoticeHyperlinkState(text[first.next..clipped_second.end], &link);
+    if (link != null) try out.appendSlice(alloc, notice_osc8_close);
     try out.appendSlice(alloc, marker);
     if (std.mem.findScalar(u8, text, 0x1b) != null) try out.appendSlice(alloc, "\x1b[0m");
     return out.toOwnedSlice(alloc);
@@ -4351,6 +4357,36 @@ test "a tool status line ends at its last word when the next word is too long fo
         const line = scanToolStatusLine(case.text, 0, case.width);
         try std.testing.expectEqualStrings(case.first, case.text[0..line.end]);
         try std.testing.expectEqualStrings(case.rest, case.text[line.next..]);
+    }
+}
+
+test "tool status preview closes a link that its cut leaves open before the marker" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    const cases = [_]Case{
+        // The second row's cut comes inside the link.
+        .{
+            .text = "first\n\x1b]8;;https://example.com\x1b\\aaaaaaaaaaaaaaaaaaaa\x1b]8;;\x1b\\ done",
+            .cols = 11,
+            .want = "first\n  \x1b]8;;https://example.com\x1b\\aaaaaa\x1b]8;;\x1b\\...\x1b[0m",
+        },
+        // The link opens on the first row and is still open at the cut.
+        .{
+            .text = "\x1b]8;;https://example.com\x1b\\aaaa bbbb cccc dddd eeee",
+            .cols = 11,
+            .want = "\x1b]8;;https://example.com\x1b\\aaaa bbbb\n  cccc\x1b]8;;\x1b\\...\x1b[0m",
+        },
+        // The text closes its link before the cut, so no second close.
+        .{
+            .text = "first\n\x1b]8;;https://example.com\x1b\\aa\x1b]8;;\x1b\\ bbbbbbbbbbbbbbbb",
+            .cols = 11,
+            .want = "first\n  \x1b]8;;https://example.com\x1b\\aa\x1b]8;;\x1b\\ bbb...\x1b[0m",
+        },
+    };
+    for (cases) |case| {
+        const out = try formatToolStatusPreview(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
     }
 }
 
