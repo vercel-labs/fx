@@ -60,7 +60,9 @@ pub const AgentTurnSettings = struct {
     effort: types.ReasoningEffort = .auto,
     /// Gateway provider routing for turns built from these settings. When set
     /// on WorkerRuntime.agent_turn_settings the slice is owned by the worker
-    /// and released in WorkerRuntime.deinit; every other copy borrows it.
+    /// and released in WorkerRuntime.deinit; every other copy borrows it. A
+    /// worker takes another run's settings only through
+    /// `WorkerRuntime.inheritTurnSettings`, which copies the slice.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
 };
@@ -1041,6 +1043,19 @@ pub const WorkerRuntime = struct {
             prompt.agent_settings.provider_order = owned;
             prompt.agent_settings.provider_strict = strict;
         }
+    }
+
+    /// Gives this worker's turns `settings`, taken from another run: main's
+    /// for a child run, the instance seed's for a launched instance. Each run
+    /// owns the settings lists it frees, so the worker keeps its own copy of
+    /// the provider list, and `settings` stays the caller's. `alloc` must
+    /// match the allocator later passed to deinit. When the copy fails, the
+    /// worker's settings are unchanged.
+    pub fn inheritTurnSettings(self: *WorkerRuntime, alloc: std.mem.Allocator, settings: AgentTurnSettings) !void {
+        try self.setProviderRouting(alloc, settings.provider_order, settings.provider_strict);
+        var own = settings;
+        own.provider_order = self.agent_turn_settings.provider_order;
+        self.agent_turn_settings = own;
     }
 
     pub fn requestStop(self: *WorkerRuntime) void {
@@ -9437,6 +9452,62 @@ test "taken prompt keeps original fast mode and effort after later sync" {
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), job.agent_settings.effort);
     try std.testing.expect(!runtime.agent_turn_settings.fast_mode);
     try std.testing.expectEqual(types.ReasoningEffort.literal("low"), runtime.agent_turn_settings.effort);
+}
+
+test "inheritTurnSettings gives the worker its own provider list, so freeing it leaves the source's intact" {
+    const alloc = std.testing.allocator;
+    var main = WorkerRuntime{};
+    defer main.deinit(alloc);
+    try main.setProviderRouting(alloc, &.{ "openai", "anthropic" }, true);
+    main.agent_turn_settings.effort = types.ReasoningEffort.literal("high");
+    main.agent_turn_settings.max_tool_result_bytes = 4096;
+
+    var child = WorkerRuntime{};
+    {
+        errdefer child.deinit(alloc);
+        try child.inheritTurnSettings(alloc, main.agent_turn_settings);
+        const own = child.agent_turn_settings;
+        const source = main.agent_turn_settings;
+        try std.testing.expect(own.provider_order.ptr != source.provider_order.ptr);
+        try std.testing.expectEqual(@as(usize, 2), own.provider_order.len);
+        for (own.provider_order, source.provider_order) |slug, source_slug| {
+            try std.testing.expect(slug.ptr != source_slug.ptr);
+            try std.testing.expectEqualStrings(source_slug, slug);
+        }
+        try std.testing.expect(own.provider_strict);
+        try std.testing.expectEqual(@as(usize, 4096), own.max_tool_result_bytes);
+        try std.testing.expectEqual(types.ReasoningEffort.literal("high"), own.effort);
+    }
+    child.deinit(alloc);
+
+    // Main still reads its list and frees it at its own deinit; a list the
+    // child freed reads as garbage here, and the testing allocator reports
+    // the second free.
+    try std.testing.expectEqual(@as(usize, 2), main.agent_turn_settings.provider_order.len);
+    try std.testing.expectEqualStrings("openai", main.agent_turn_settings.provider_order[0]);
+    try std.testing.expectEqualStrings("anthropic", main.agent_turn_settings.provider_order[1]);
+}
+
+test "inheritTurnSettings leaves the worker's settings unchanged when its copy fails" {
+    // The slug array, then each slug: index 0 and 1 hold the worker's own
+    // list, and the inherited copy fails at its first slug.
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 3 });
+    const alloc = failing.allocator();
+    var worker = WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try worker.setProviderRouting(alloc, &.{"own"}, false);
+    worker.agent_turn_settings.effort = types.ReasoningEffort.literal("low");
+
+    const from: AgentTurnSettings = .{
+        .effort = types.ReasoningEffort.literal("high"),
+        .provider_order = &.{ "openai", "anthropic" },
+        .provider_strict = true,
+    };
+    try std.testing.expectError(error.OutOfMemory, worker.inheritTurnSettings(alloc, from));
+    try std.testing.expectEqual(@as(usize, 1), worker.agent_turn_settings.provider_order.len);
+    try std.testing.expectEqualStrings("own", worker.agent_turn_settings.provider_order[0]);
+    try std.testing.expect(!worker.agent_turn_settings.provider_strict);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), worker.agent_turn_settings.effort);
 }
 
 test "effectiveAgentTurnSettings prefers active turn settings until cleared" {
