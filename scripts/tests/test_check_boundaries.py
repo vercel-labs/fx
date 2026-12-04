@@ -576,7 +576,9 @@ class NameFrontDoorTests(unittest.TestCase):
             "through a constant bound to a bound constant": 'const toolbox = @import("../tooling/toolbox.zig");\nconst a = toolbox.tool_name;\nconst b = a;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, b);\n}\n',
             # The gate of #4227 found a var missed: only const counted.
             "through a var": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    var own = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, n, own);\n}\n',
-            "through a typed var": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    var own: []const u8 = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, own, n);\n}\n',
+            # The type is not []const u8 here: with u8 the old check took u8
+            # as the name, and every compare names u8, so it passed by chance.
+            "through a typed var": 'const toolbox = @import("../tooling/toolbox.zig");\nconst Byte = u8;\nfn f(n: []const u8) bool {\n    var own: []const Byte = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, own, n);\n}\n',
             "through a comptime var": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    comptime var own = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, n, own);\n}\n',
             "through a var bound to the import": 'fn f(n: []const u8) bool {\n    var tb = @import("../tooling/toolbox.zig");\n    _ = &tb;\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
         }
