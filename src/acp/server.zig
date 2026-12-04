@@ -4938,6 +4938,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             var catalog = switch (fetched) {
                 .catalog => |catalog| catalog,
                 .failure => |failure| {
+                    debug_trace.logf("provider", "acp catalog rejected provider={t} category={t} http_status={d}", .{ target, failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
                     const message = try catalog_failure_text.reason(alloc, target, failure, .{
                         .surface = .acp,
                         .source = if (state.cfg.auth_mode == .host_managed) .host_managed else staged_credential.?.source,
