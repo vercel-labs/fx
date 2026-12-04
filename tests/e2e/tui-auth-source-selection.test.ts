@@ -12577,13 +12577,16 @@ tmuxTest("/login keeps a saved team that AI Gateway was only busy for", async ()
 }, 60_000);
 
 tmuxTest("/login switches to a team AI Gateway never answers for, with a warning", async () => {
-  const { authPath } = await startTeamReadiness({ team_saved: [503] }, [SAVED_TEAM]);
+  let trace = "";
+  const { authPath } = await startTeamReadiness({ team_saved: [503] }, [SAVED_TEAM], SAVED_TEAM.id, {}, [], {}, (testHome) => (trace = join(testHome, "trace.log")));
   await openTeamColumnFromLogin("saved-team");
   await session!.waitForPane((pane) => /saved-team.*AI Gateway busy/.test(pane), TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForPane((pane) => collapsedText(pane).includes(
     "AI Gateway did not answer for Saved Team (HTTP 503). fx switched to it and retries on your next prompt.",
   ), TIMEOUT);
+  // The pick's own check keeps the HTTP status in the trace.
+  await waitForTrace(trace, "team catalog failed category=gateway_unavailable http_status=503", 5000);
   expect(savedTeamId(authPath)).toBe("team_saved");
   await session!.sendText("Answer on the busy team.");
   await session!.waitForReplyAndTurnEnd("TEAM_READY_OK", TIMEOUT);

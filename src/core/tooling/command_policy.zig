@@ -1249,6 +1249,39 @@ test "command notes read two or more digits before a redirection as bash does to
     try std.testing.expect(command_risk_note_for("nice -n 2>/dev/null rm -rf /tmp/x") == null);
 }
 
+test "command notes read the program after env's assignment or timeout's duration and their redirections" {
+    // sh, dash, bash, and zsh run the program after a redirection that
+    // follows env's assignment or timeout's duration, and they remove the
+    // line continuation in env's `C\<newline>I=1` first. bash reads
+    // `10>/dev/null` as a redirection only.
+    const commands = [_][]const u8{
+        "env CI=1 >/dev/null ",
+        "env CI=1 2>&1 ",
+        "timeout 5 >/dev/null ",
+        "timeout 5 2>/dev/null ",
+        "env C\\\nI=1 ",
+        "env CI=1 10>/dev/null ",
+        "timeout 5 10>/dev/null ",
+    };
+    inline for (commands) |prefix| {
+        const removal = prefix ++ "rm -rf /tmp/x";
+        std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(removal) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{removal});
+            return err;
+        };
+        try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(removal).?);
+        const grep = prefix ++ "grep foo";
+        std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation(grep, 1, "") orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{grep});
+            return err;
+        };
+    }
+    // A `$` keeps the policy from joining the line continuation first, and
+    // the shell still reads `CI=1`.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$(echo 1) env C\\\nI=1 rm -rf /tmp/x").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("env C\\\nI=1 grep $HOME", 1, "").?);
+}
+
 test "nice's and stdbuf's arguments end at a newline, a comment, or an operator, so the next command is read" {
     const removal = "note: command may remove files forcefully";
     // sh, dash, bash, and zsh run `rm` or `grep` after nice or stdbuf fails.
@@ -1557,6 +1590,15 @@ test "an su -c script's first command keeps an &> redirection, a process substit
         .{ "su -c 'git reset 2> >(cat) --hard'", discard },
         .{ "su -c 'rm -rf /tmp/x \\'", removal },
         .{ "su -c 'git reset --hard \\'", discard },
+        // sh, dash, and bash also take a `\` at the end as a redirection's
+        // target, a file named `\`, and run the command.
+        .{ "su -c 'rm -rf /tmp/x > \\'", removal },
+        .{ "su -c 'rm -rf /tmp/x >\\'", removal },
+        .{ "su -c 'rm -rf /tmp/x &> \\'", removal },
+        .{ "su -c 'git reset --hard > \\'", discard },
+        .{ "su -c 'git reset --hard &>\\'", discard },
+        // bash and zsh read a `<( )` after `&>` as its target.
+        .{ "su -c 'git reset &><(echo 1) --hard'", discard },
     }) |case| {
         std.testing.expectEqualStrings(case[1], command_risk_note_for(case[0]) orelse "none") catch |err| {
             std.debug.print("command: {s}\n", .{case[0]});
@@ -1564,7 +1606,17 @@ test "an su -c script's first command keeps an &> redirection, a process substit
         };
     }
     // A lone `&` or `&&` still ends the first command, so `rm` gets no target.
-    for ([_][]const u8{ "su -c 'rm -rf & foo'", "su -c 'rm -rf && foo'" }) |command| {
+    // sh, bash, and zsh reject a `(` right after `&>`, `&>>`, or `<>`, so
+    // those scripts run nothing.
+    for ([_][]const u8{
+        "su -c 'rm -rf & foo'",
+        "su -c 'rm -rf && foo'",
+        "su -c 'git reset &>(cat) --hard'",
+        "su -c 'git reset &>>(cat) --hard'",
+        "su -c 'git reset <>(cat) --hard'",
+        "su -c 'git reset &>(echo 1\n) --hard'",
+        "su -c 'rm -rf <>(cat) /tmp/x'",
+    }) |command| {
         std.testing.expect(command_risk_note_for(command) == null) catch |err| {
             std.debug.print("command: {s}\n", .{command});
             return err;

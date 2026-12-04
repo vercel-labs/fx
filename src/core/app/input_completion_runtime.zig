@@ -40,6 +40,7 @@ const fork_menu_presentation = @import("../../ui/footer/fork_menu_presentation.z
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const help_menu_presentation = @import("../../ui/footer/help_menu_presentation.zig");
+const mcp_host_menu_presentation = @import("../../ui/footer/mcp_host_menu_presentation.zig");
 const settings_menu_presentation = @import("../../ui/footer/settings_menu_presentation.zig");
 const usage_presentation = @import("../../ui/footer/usage_presentation.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
@@ -400,7 +401,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn routeNonSlashPickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (try routeAgentsMenuMove(app, agent, delta)) return true;
-            if (try routeMcpHostMenuMove(app, delta)) return true;
+            if (try routeMcpHostMenuMove(app, agent, delta)) return true;
             if (try routeSettingsMenuMove(app, agent, delta)) return true;
             if (try routeHelpMenuMove(app, agent, delta)) return true;
             if (try routeModelMenuMove(app, agent, delta)) return true;
@@ -437,9 +438,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             return false;
         }
 
-        fn routeMcpHostMenuMove(app: *App, delta: i32) !bool {
+        fn routeMcpHostMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
             if (!app.mcp.hostMenuActive()) return false;
+            // A server's screen moves within the lines the terminal draws.
+            app.mcp.host_menu.window = mcp_host_menu_presentation.serverWindow(try inlineMenuRowBudget(app, agent, mcp_host_menu_presentation.max_inline_rows));
             try app.mcpHostMenuKey(if (delta < 0) .up else .down);
             return true;
         }

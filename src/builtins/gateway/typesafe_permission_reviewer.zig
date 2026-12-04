@@ -575,16 +575,26 @@ test "the permission reviewer's request wipes its Authorization copy and its cli
     var server = try FakeJevServer.init(.ok);
     defer server.deinit();
     try server.start();
+    var failing = try FakeJevServer.init(.internal_error);
+    defer failing.deinit();
+    try failing.start();
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     var cancel = std.atomic.Value(bool).init(false);
-    var config = Config{ .api_key = "SECRET_MARK", .endpoint = server.url };
     const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+
+    var config = Config{ .api_key = "SECRET_MARK", .endpoint = server.url };
     const outcome = try sendReview(@ptrCast(&config), scan.allocator(), "jev-latest", "{}", deadline, &cancel);
     var completed = switch (outcome) {
         .completion => |owned| owned,
         else => return error.TestUnexpectedResult,
     };
     completed.deinit(scan.allocator());
+    try std.testing.expect(std.mem.find(u8, server.captured(), "authorization: Bearer SECRET_MARK") != null);
+
+    var failing_config = Config{ .api_key = "SECRET_MARK", .endpoint = failing.url };
+    const failed = try sendReview(@ptrCast(&failing_config), scan.allocator(), "jev-latest", "{}", deadline, &cancel);
+    try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.server, failed.failed.kind);
+    try std.testing.expect(std.mem.find(u8, failing.captured(), "authorization: Bearer SECRET_MARK") != null);
     try scan.expectWiped();
 }
 

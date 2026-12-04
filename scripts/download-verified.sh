@@ -24,7 +24,8 @@ attempts=${DOWNLOAD_ATTEMPTS:-5}
 delay_seconds=${DOWNLOAD_RETRY_DELAY_SECONDS:-2}
 
 digest_of() {
-  sha256sum -- "$1" | cut -d ' ' -f 1
+  # A redirect, so a file named - is read, not stdin.
+  sha256sum < "$1" | cut -d ' ' -f 1
 }
 
 if [ -f "$output" ] && [ "$(digest_of "$output")" = "$digest" ]; then

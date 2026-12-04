@@ -35,6 +35,7 @@ import {
 } from "./tmux-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
+import { stdoutFrames } from "./render-lab/tape";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -1045,6 +1046,55 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TEST_TIMEOUT,
+  );
+
+  test(
+    "a notice cut at a run of spaces ends at its last word",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-notice-space-run-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const tapePath = join(root, "notice.fxtape");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-notice-space-run-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_RECORD: tapePath,
+        },
+        width: 22,
+        height: 30,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+
+      // At 22 columns "× no theme named aaaa" fills 21 columns, so the cut
+      // falls in the run of 2 spaces after it. At 24 columns "× no theme
+      // named zz" fills 19, and the run after it is the last break that fits
+      // before "qqqqqqqqqq". Either way the row ends at its last word.
+      await s.sendText("/theme aaaa  bbbb");
+      await s.waitForPane((pane) => pane.includes("bbbb;"), 5_000);
+      await s.resizeWindow(24, 30);
+      await s.sendText("/theme zz  qqqqqqqqqq");
+      await s.waitForPane((pane) => pane.includes("qqqqqqqqqq;"), 5_000);
+      // The tape is complete once fx has ended.
+      await s.sendText("/quit");
+      await s.waitForSessionEnd(10_000);
+      const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      expect(drawn.match(/no theme named aaaa *\x1b\[0m/)?.[0]).toBe("no theme named aaaa\x1b[0m");
+      expect(drawn.match(/no theme named zz *\x1b\[0m/)?.[0]).toBe("no theme named zz\x1b[0m");
+    },
+    TIMEOUT,
   );
 
   test(
@@ -4318,6 +4368,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const pane = (await session.capturePaneGrid()).join("\n");
       expect(pane).toContain(`Switched to ${shown} (effort: default, speed: normal)`);
       expect(pane.split("\n").find((line) => line.startsWith("auto · "))).toBe("auto · \\x1b[31mred\\x1b]0;owned\\x07");
+
+      // /effort says the model has no levels, with the id as text.
+      await session.sendText("/effort");
+      await session.waitForText(`${shown} has no levels to choose from`, 5_000);
       expect(await session.paneTitle()).toBe(runningBinaryTitle(fixture.workspace));
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");

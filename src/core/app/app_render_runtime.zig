@@ -681,10 +681,7 @@ pub fn Runtime(comptime App: type) type {
                 picked_taken = true;
                 // The file watch starts from the files this switch read, so
                 // an edit made before its next check still applies.
-                if (comptime @hasField(App, "theme_sync")) {
-                    const name = shared_theme.sourceName();
-                    app.theme_sync.noteFiles(name orelse "", if (name) |text| app.theme_source.filesStamp(text) else null);
-                }
+                if (comptime @hasField(App, "theme_sync")) app.theme_sync.noteShownFiles(&app.theme_source);
             }
             app.pacer.retintForTheme(app.alloc, prior_theme, target) catch |err| {
                 debug_trace.logf("theme", "theme_pending_retint_failed err={s} kept=old_colors", .{@errorName(err)});
@@ -3104,7 +3101,7 @@ fn SourceTestApp(comptime retint_fails: bool) type {
         theme_source: themes.Source = .{},
         theme_sync: @import("app_theme_runtime.zig").State = .{},
 
-        /// Shows `name` from its file, as startup does.
+        /// Shows `name` from its file and watches its files, as startup does.
         fn show(self: *Self, name: []const u8) !void {
             var scratch = std.heap.ArenaAllocator.init(self.alloc);
             defer scratch.deinit();
@@ -3112,6 +3109,7 @@ fn SourceTestApp(comptime retint_fails: bool) type {
             ui_render.applyTheme(try self.applied_themes.keep(self.alloc, resolved.loaded().?), null);
             shared_theme.setSource(name, .none);
             shared_theme.noteSourceShown(true);
+            self.theme_sync.noteShownFiles(&self.theme_source);
         }
 
         fn deinit(self: *Self) void {
@@ -3246,11 +3244,15 @@ test "a switch from a theme file or a mod's theme to colors fx draws lets its so
             try app.show(name);
             try std.testing.expect(app.theme_source.filesStamp(name) != null);
             try std.testing.expectEqual(std.mem.eql(u8, name, "modtheme"), app.theme_source.pin != null);
+            try std.testing.expectEqualStrings(name, app.theme_sync.files_for_buf[0..app.theme_sync.files_for_len]);
+            try std.testing.expectEqual(app.theme_source.filesStamp(name), app.theme_sync.files_stamp);
 
+            // The switch stops watching the file it left.
             _ = try Runtime(App).applyThemeSetting(&app, value);
             try std.testing.expect(app.theme_source.filesStamp(name) == null);
             try std.testing.expect(app.theme_source.pin == null);
             try std.testing.expectEqual(@as(usize, 0), app.theme_sync.files_for_len);
+            try std.testing.expect(app.theme_sync.files_stamp == null);
         }
     }
 }

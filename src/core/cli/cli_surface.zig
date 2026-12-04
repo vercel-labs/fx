@@ -1507,8 +1507,9 @@ fn activateProviderSelection(
 }
 
 /// `FX_TRACE` and `FX_TRACE_LOG` keep a trace for the auth commands, such as
-/// why a sign-in starts on the first team, and for `fx acp`, such as the frames
-/// it refuses. Without a working directory the command goes on without one.
+/// why a sign-in starts on the first team, for `fx provider`, such as why the
+/// target's model list did not load, and for `fx acp`, such as the frames it
+/// refuses. Without a working directory the command goes on without one.
 fn configureCommandTrace(alloc: Allocator) void {
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return;
     defer alloc.free(workspace_root);
@@ -2304,6 +2305,7 @@ fn runNonInteractiveWithDeps(
                 try writeStderr(deps, "fx provider: expected " ++ provider_catalog.provider_name_list ++ ", or a configured name\n");
                 return usage_failure;
             };
+            configureCommandTrace(alloc);
             const activated = activateProviderSelection(alloc, cfg, deps, target, .provider_command, null, null, null) catch |err| switch (err) {
                 error.UnknownConfiguredProvider => return usage_failure,
                 else => return err,

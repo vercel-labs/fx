@@ -607,6 +607,14 @@ fn skipBlankLines(message: []const u8, start: usize) usize {
     }
 }
 
+/// The end of `message[start..end]` without the spaces and tabs at its end,
+/// while something is left. A row of only spaces keeps them.
+fn rowEndWithoutBreakSpaces(message: []const u8, start: usize, end: usize) usize {
+    var kept = end;
+    while (kept > start and (message[kept - 1] == ' ' or message[kept - 1] == '\t')) kept -= 1;
+    return if (kept > start) kept else end;
+}
+
 /// Borrows at most `max_message_layout_rows` visible row slices; measurement and
 /// painting share this layout. Blank lines around text take no row, so a preview
 /// never shows an empty row or a lone `…` for them. A message with no text, such
@@ -644,9 +652,13 @@ pub fn steering_message_layout(
             if (cells < layout.content_width) ellipsis_end = offset;
         }
         var end = offset;
+        // A row cut at a space ends at its last word, without the spaces
+        // before the cut.
+        var soft_wrap = false;
         const soft_separator = offset < message.len and (message[offset] == ' ' or message[offset] == '\t');
         if (soft_separator) {
             while (offset < message.len and (message[offset] == ' ' or message[offset] == '\t')) offset += 1;
+            soft_wrap = true;
         }
         const hard_break = offset < message.len and (message[offset] == '\n' or message[offset] == '\r');
         if (hard_break) {
@@ -659,9 +671,11 @@ pub fn steering_message_layout(
                 if (space > start) {
                     end = space;
                     offset = space + 1;
+                    soft_wrap = true;
                 }
             }
         }
+        if (soft_wrap) end = rowEndWithoutBreakSpaces(message, start, end);
         layout.rows[layout.row_count] = message[start..end];
         layout.row_count += 1;
         if (offset == message.len) break;
@@ -730,6 +744,23 @@ test "steering preview layout retains prefix slices at row boundaries" {
         try std.testing.expectEqualStrings(case.first, layout.rows[0]);
         try std.testing.expectEqualStrings(case.second, layout.rows[1]);
         try std.testing.expectEqual(case.truncated, layout.truncated);
+    }
+}
+
+test "steering preview rows never end in the spaces of their wrap point" {
+    const cases = [_]struct { text: []const u8, width: u16, first: []const u8, second: []const u8 }{
+        // The run crosses the cut.
+        .{ .text = "aaaa  bbbb", .width = 5, .first = "aaaa", .second = "bbbb" },
+        // The run comes before the last space that fits.
+        .{ .text = "aa  bbbbbb", .width = 7, .first = "aa", .second = "bbbbbb" },
+        // The run crosses the cut and a line break follows it.
+        .{ .text = "aaaa  \nbbb", .width = 5, .first = "aaaa", .second = "bbb" },
+    };
+    for (cases) |case| {
+        const layout = steering_message_layout(case.text, case.width, false, 2);
+        try std.testing.expectEqual(@as(u16, 2), layout.row_count);
+        try std.testing.expectEqualStrings(case.first, layout.rows[0]);
+        try std.testing.expectEqualStrings(case.second, layout.rows[1]);
     }
 }
 

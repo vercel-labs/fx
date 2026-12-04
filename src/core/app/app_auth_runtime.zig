@@ -2859,7 +2859,7 @@ pub fn Runtime(comptime App: type) type {
         fn validateTeamCatalog(app: *App, fetched: model_catalog.ProviderResult) std.mem.Allocator.Error!TeamCatalogValidation {
             return switch (fetched) {
                 .failure => |failure| result: {
-                    debug_trace.logf("auth", "team catalog failed category={t}", .{failure.category});
+                    debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
                     // The pick's request is the team's last try: a passing
                     // failure switches with a warning, a lasting one refuses.
                     const last_try = team_readiness.max_tries_per_team - 1;

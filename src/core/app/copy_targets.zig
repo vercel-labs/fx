@@ -428,6 +428,8 @@ const ShellCommand = struct {
     /// Deeper than anyone writes. A deeper command ends at its line, so a
     /// hostile reply cannot make the reader keep more state.
     const max_depth = 16;
+    /// Far more than the name and `=` or `+=` before an array's `(` need.
+    const joined_capacity = 256;
 
     open: [max_depth]Context = undefined,
     depth: usize = 0,
@@ -440,6 +442,20 @@ const ShellCommand = struct {
     /// continuation, so a `(` that starts the next line opens a process
     /// substitution, as bash reads `<\<newline>(`.
     pending_angle: bool = false,
+    /// The end of the command's text as the shell reads it: the bytes read
+    /// so far, without line continuations, and a newline where a line ends.
+    /// The rules in `command_lex` that look back from a `(` read it, so a
+    /// line continuation between `a=` or `@` and its `(` changes nothing. A
+    /// NUL stands for older text that no longer fits, and no rule reads it
+    /// as part of a word.
+    joined: [joined_capacity]u8 = undefined,
+    joined_len: usize = 0,
+    /// Set while the innermost part is a `(` after a word that has read
+    /// only blanks and line continuations, as in `f( `. When its `)` comes
+    /// next, it is a function's empty `()`, not a pattern, so a new word
+    /// starts after it. After a ksh pattern's operator, as in `@( )`, it is
+    /// a pattern still.
+    empty_parens: bool = false,
 
     /// What one byte does in the innermost open context.
     const Step = union(enum) {
@@ -477,8 +493,10 @@ const ShellCommand = struct {
                 }
                 // An escaped byte after a `$`, as in `$\<newline>\(`, opens nothing.
                 self.pending_dollar = null;
+                self.join(line[i .. i + 2]);
                 i += 1;
                 self.word_start = false;
+                self.empty_parens = false;
                 continue;
             }
             const next: u8 = if (i + 1 < line.len) line[i + 1] else '\n';
@@ -507,7 +525,7 @@ const ShellCommand = struct {
                     else => .word,
                 },
                 .command, .subshell => switch (byte) {
-                    '(' => .{ .opens = if (follows_angle) .command else if (self.opensPattern(line, i)) .pattern else .subshell },
+                    '(' => .{ .opens = if (follows_angle) .command else if (self.opensPattern()) .pattern else .subshell },
                     ')' => .closes,
                     else => self.commandStep(byte, next),
                 },
@@ -518,10 +536,13 @@ const ShellCommand = struct {
                     else => self.commandStep(byte, next),
                 },
             } else switch (byte) {
-                '(' => if (follows_angle) .{ .opens = .command } else if (self.opensPattern(line, i)) .{ .opens = .pattern } else .separator,
+                '(' => if (follows_angle) .{ .opens = .command } else if (self.opensPattern()) .{ .opens = .pattern } else .separator,
                 ')' => .separator,
                 else => self.commandStep(byte, next),
             };
+            // A byte other than a blank in a `( )` makes it a pattern's.
+            if (byte != ' ' and byte != '\t' and step != .closes) self.empty_parens = false;
+            const from = i;
             switch (step) {
                 .word => self.word_start = false,
                 .separator => {
@@ -530,6 +551,10 @@ const ShellCommand = struct {
                 },
                 .opens => |context| {
                     if (self.depth == max_depth) return false;
+                    // A pattern opened here may be a function's `()`, unless
+                    // a ksh pattern's operator comes before it. One opened
+                    // in a pattern is a part of it.
+                    self.empty_parens = context == .pattern and innermost != .pattern and !self.followsPatternOperator();
                     self.open[self.depth] = context;
                     self.depth += 1;
                     if (byte == '$') i += 1;
@@ -538,17 +563,27 @@ const ShellCommand = struct {
                 .closes => {
                     self.depth -= 1;
                     // The word goes on after quotes or a part that closes in
-                    // it, and a new one starts after a subshell.
-                    self.word_start = self.open[self.depth] == .subshell;
+                    // it, and a new one starts after a subshell or a
+                    // function's empty `()`.
+                    const closed = self.open[self.depth];
+                    self.word_start = closed == .subshell or (closed == .pattern and self.empty_parens);
+                    self.empty_parens = false;
                 },
                 // A comment ends the line. Inside `$(...)` the command goes on.
-                .comment => return self.depth > 0,
+                .comment => {
+                    self.join("\n");
+                    return self.depth > 0;
+                },
             }
+            self.join(line[from .. i + 1]);
         }
         // A real newline ends the line, so a `$` that a line continuation
         // carried onto this empty line is followed by the newline and opens
-        // nothing: in `$\<newline><newline>(`, the `(` is plain.
+        // nothing: in `$\<newline><newline>(`, the `(` is plain. A newline in
+        // a `( )` makes it a pattern's.
         self.pending_dollar = null;
+        self.empty_parens = false;
+        self.join("\n");
         // Inside `$(...)` or a subshell in it, the newline ends the word, so a
         // `#` that starts the next line starts a comment. Inside quotes it is
         // part of the word.
@@ -584,16 +619,35 @@ const ShellCommand = struct {
         };
     }
 
-    /// Whether the `(` at `line[open]` opens a pattern: it follows a word
-    /// with no blank, as in `@(a|b)`, `test(N)`, or zsh's `'a'(N)`, and opens
-    /// no array, as `files=(a b)` does, nor a function's empty `()`, as in
-    /// `f( )`. After a ksh pattern's operator, bash with extglob reads `( )`
-    /// and `()` as a pattern too, as in `@( )`.
-    fn opensPattern(self: *const ShellCommand, line: []const u8, open: usize) bool {
-        if (self.word_start or command_lex.opensArrayAt(line, open)) return false;
-        if (open > 0 and std.mem.findScalar(u8, command_lex.ksh_pattern_operators, line[open - 1]) != null) return true;
-        const after = std.mem.trimStart(u8, line[open + 1 ..], " \t");
-        return after.len == 0 or after[0] != ')';
+    /// Whether a `(` read next opens a pattern: it follows a word with no
+    /// blank, as in `@(a|b)`, `test(N)`, or zsh's `'a'(N)`, and opens no
+    /// array, as `files=(a b)` does. A line continuation may come before
+    /// it. A function's empty `()`, as in `f( )`, opens one too, and its `)`
+    /// tells the two apart (`empty_parens`).
+    fn opensPattern(self: *const ShellCommand) bool {
+        return !self.word_start and !command_lex.opensArrayAt(self.joined[0..self.joined_len], self.joined_len);
+    }
+
+    /// Whether the byte read last is a ksh pattern's operator, so a `(` next
+    /// opens a pattern even when only blanks or nothing come before its `)`,
+    /// as bash with extglob reads `@( )` and `*()`.
+    fn followsPatternOperator(self: *const ShellCommand) bool {
+        return self.joined_len > 0 and std.mem.findScalar(u8, command_lex.ksh_pattern_operators, self.joined[self.joined_len - 1]) != null;
+    }
+
+    /// Adds `bytes` to the end of `joined`. When it is full, the older half
+    /// goes, and a NUL takes its place.
+    fn join(self: *ShellCommand, bytes: []const u8) void {
+        for (bytes) |byte| {
+            if (self.joined_len == joined_capacity) {
+                const keep = joined_capacity / 2;
+                @memmove(self.joined[1 .. keep + 1], self.joined[joined_capacity - keep ..]);
+                self.joined[0] = 0;
+                self.joined_len = keep + 1;
+            }
+            self.joined[self.joined_len] = byte;
+            self.joined_len += 1;
+        }
     }
 
     /// What `$` opens with the byte after it. `$'` quotes only outside
@@ -1741,6 +1795,85 @@ test "a # in a pattern or right after its ) starts no comment, and a newline in 
             "f( )# don't\n" ++
             "echo next\n",
     );
+}
+
+test "a line continuation in a pattern's, an array's, or a function's ( changes nothing" {
+    // bash takes each `\` and newline out before it reads words, so each
+    // command reads as it does on one line. bash with extglob reads `@( )`,
+    // `@()`, and `*()` as patterns, so the `'` after each `#` opens a quote
+    // that the next line closes, and in `$(...)` the `)` after `#2 | wc -c`
+    // closes the substitution. zsh reads `test(\<newline>N)` as `test(N)`.
+    try expectPromptedCommands(
+        "$ echo a1 @\\\n( )#'q\nr'\na1 @( )#q\nr\n" ++
+            "$ echo a2 *\\\n()#'q\nr'\na2 *()#q\nr\n" ++
+            "$ echo a3 @\\\n\\\n()#'q\nr'\na3 @()#q\nr\n" ++
+            "$ echo a4 $(printf %s @\\\n( )#2 | wc -c)\na4 6\n" ++
+            "$ echo a5 test(\\\nN)#'q\nr'\na5 test(N)#q\nr\n" ++
+            "$ echo next\nnext\n",
+        "echo a1 @\\\n( )#'q\nr'\n" ++
+            "echo a2 *\\\n()#'q\nr'\n" ++
+            "echo a3 @\\\n\\\n()#'q\nr'\n" ++
+            "echo a4 $(printf %s @\\\n( )#2 | wc -c)\n" ++
+            "echo a5 test(\\\nN)#'q\nr'\n" ++
+            "echo next\n",
+    );
+    // An array's `(` opens no pattern, also when a line continuation splits
+    // its name, `+`, `=`, and `(`, so a `#` that starts a word in it starts
+    // a comment, and its `'` opens no quote: bash prints 2 for each. bash
+    // reads a function's empty `()` with a line continuation among its
+    // blanks so too, so the `#` after its `)` starts a comment. Each command
+    // ends at its `)` or its line.
+    try expectPromptedCommands(
+        "$ echo b1 $(a=\\\n(1 # 'q\n2); echo \"${#a[@]}\")\nb1 2\n" ++
+            "$ echo b2 $(a\\\n=(1 # 'q\n2); echo \"${#a[@]}\")\nb2 2\n" ++
+            "$ echo b3 $(a+\\\n=(1 # 'q\n2); echo \"${#a[@]}\")\nb3 2\n" ++
+            "$ echo b4 $(fi\\\nles=(1 # 'q\n2); echo \"${#files[@]}\")\nb4 2\n" ++
+            "$ f(\\\n)# don't\nout\n" ++
+            "$ f( \\\n )# don't\nout\n" ++
+            "$ f(\t\\\n\\\n)# don't\nout\n" ++
+            "$ echo next\nnext\n",
+        "echo b1 $(a=\\\n(1 # 'q\n2); echo \"${#a[@]}\")\n" ++
+            "echo b2 $(a\\\n=(1 # 'q\n2); echo \"${#a[@]}\")\n" ++
+            "echo b3 $(a+\\\n=(1 # 'q\n2); echo \"${#a[@]}\")\n" ++
+            "echo b4 $(fi\\\nles=(1 # 'q\n2); echo \"${#files[@]}\")\n" ++
+            "f(\\\n)# don't\n" ++
+            "f( \\\n )# don't\n" ++
+            "f(\t\\\n\\\n)# don't\n" ++
+            "echo next\n",
+    );
+    // `/copy` also joins a line that ends in `\` and a CRLF line ending.
+    try expectPromptedCommands(
+        "$ echo c1 @\\\r\n( )#'q\r\nr'\r\nc1 @( )#q\r\nr\r\n" ++
+            "$ echo c2 $(a=\\\r\n(1 # 'q\r\n2); echo \"${#a[@]}\")\r\nc2 2\r\n" ++
+            "$ f(\\\r\n)# don't\r\nout\r\n" ++
+            "$ echo next\r\nnext\r\n",
+        "echo c1 @\\\r\n( )#'q\r\nr'\r\n" ++
+            "echo c2 $(a=\\\r\n(1 # 'q\r\n2); echo \"${#a[@]}\")\r\n" ++
+            "f(\\\r\n)# don't\r\n" ++
+            "echo next\r\n",
+    );
+}
+
+test "a long command keeps the end of its joined text, so an array after it opens no pattern" {
+    const alloc = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    // A command far longer than the joined text it keeps: after the older
+    // text goes, the arrays at its end, one with a 100-byte name, still open
+    // no pattern, so the `#` in each starts a comment and its `'` opens no
+    // quote, and the `)` on the last line closes the `$(...)`.
+    var words: std.ArrayList(u8) = .empty;
+    defer words.deinit(alloc);
+    for (0..100) |_| try words.appendSlice(alloc, "word \\\n");
+    var name: std.ArrayList(u8) = .empty;
+    defer name.deinit(alloc);
+    try name.appendNTimes(alloc, 'n', 100);
+    const command = "echo $(echo {s}; a=\\\n(1 # 'q\n2); {s}\\\n=(1 # 'q\n2); echo 2)\n";
+    try body.print(alloc, "$ " ++ command ++ "out\n$ echo next\nnext\n", .{ words.items, name.items });
+    try expected.print(alloc, command ++ "echo next\n", .{ words.items, name.items });
+    try expectPromptedCommands(body.items, expected.items);
 }
 
 test "nesting deeper than ShellCommand.max_depth ends the command at its line" {

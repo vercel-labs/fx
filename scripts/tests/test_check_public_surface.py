@@ -237,6 +237,20 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
 
+    def test_a_script_in_a_folder_named_dash_still_runs(self) -> None:
+        # dirname gives -, and cd -- - goes to $OLDPWD instead.
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"-/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        (self.root / "elsewhere").mkdir()
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "--", "-/check-public-surface.sh"], cwd=self.root,
+            env={**self.env, "OLDPWD": str(self.root / "elsewhere")}, capture_output=True,
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
     def test_a_finding_is_reported_with_cdpath_exported(self) -> None:
         for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
             self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
