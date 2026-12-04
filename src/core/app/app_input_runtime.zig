@@ -7161,6 +7161,31 @@ test "app_input_runtime hidden zero-match dollar menu yields navigation to the c
     try std.testing.expect(!app.skills.menuVisible());
 }
 
+test "app_input_runtime hidden dollar menu that matches only a description yields navigation to the composer" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "alpha-tool",
+        .description = "runs alpha. workflow",
+        .path = "/tmp/alpha-tool/SKILL.md",
+        .source = .global_fx,
+    }};
+    app.skills.items = @constCast(&skills);
+
+    // `$alpha.` is a finished mention: no menu is drawn, though the
+    // description matches.
+    try feedRoutingBytes(&app, "$alpha.");
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expect(!app.skills.menuVisible());
+    try std.testing.expect(app.skills.menuItemCount() > 0);
+
+    try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
+
+    try std.testing.expectEqualStrings("$alpha.", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.cursor);
+}
+
 test "app_input_runtime Escape cancels an idle session picker before empty-composer handling" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

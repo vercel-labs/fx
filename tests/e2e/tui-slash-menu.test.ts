@@ -6094,6 +6094,59 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "Up on a finished dollar mention moves the cursor when only a skill description matches it",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-hidden-mention-")));
+      workDirs.push(root);
+      const home = join(root, "hq");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx", "skills", "alpha-tool"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      // `$alpha.` ends the mention, so no menu is drawn, but this
+      // description still matches it.
+      writeFileSync(
+        join(home, ".fx", "skills", "alpha-tool", "SKILL.md"),
+        "---\nname: alpha-tool\ndescription: runs alpha. workflow\n---\n\nAlpha body\n",
+      );
+      const gateway = startFakeGateway([fakeGatewayFinalText("hidden mention prompt complete")]);
+      try {
+        session = await TmuxSession.create({
+          cwd: workspace,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-hidden-mention-key",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+          },
+          width: 120,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+
+        await session.sendKeys("-l '$alpha.'");
+        await session.waitForPane((pane) => composerContains(pane, "$alpha.") && !pane.includes("alpha-tool"), 5_000);
+        await session.sendKeys("Up");
+        await session.sendKeys("-l 'Z'");
+        await session.waitForPane((pane) => composerContains(pane, "Z$alpha."), 5_000);
+
+        await session.sendKeys("Enter");
+        await session.waitForReplyAndTurnEnd("hidden mention prompt complete", 10_000);
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.requests[0]!.body).toContain("Z$alpha.");
+
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      } finally {
+        gateway.stop();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "selected duplicate skill binds one advertised location",
     async () => {
       const fixture = createExactSkillsMenuFixture();
