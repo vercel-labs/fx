@@ -188,8 +188,7 @@ jobs:
         run: brew install --quiet bash coreutils findutils
 
       # A failing session fault grid row writes what it saw here (tests/e2e/sessions.test.ts, keepGridEvidence).
-      # The shard count is written into the command, not the environment: tests
-      # pass their environment to fx through a tmux command that tmux caps at 16 KiB.
+      # The shard count is the matrix's size, so it cannot disagree with the shards that run.
       - name: Run this shard of the macOS platform E2E files
         working-directory: tests/e2e
         shell: bash
