@@ -10391,6 +10391,7 @@ describe("fx login Token Pass status", () => {
       const settingsPath = join(home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.provider = "google";
+      settings.experimental = { google: true };
       writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
 
       const switched = await runFx(["teams"], { env });
