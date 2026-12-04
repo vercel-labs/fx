@@ -2192,9 +2192,11 @@ pub const Runtime = struct {
 
     /// Posts the reports `session`'s log still owes its owner, oldest first,
     /// as each would have been posted when its work ended: a restart, or an
-    /// exit, left them untaken. Once per open of
+    /// exit, left them untaken. First it tells the owner of each child the
+    /// log lists that this fx can't read (`tellUnread`). Once per open of
     /// the session. Call it after the report sink is in place.
     pub fn resumeReports(self: *Runtime, parent: *session_adapter.Session) void {
+        self.tellUnread();
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -2210,6 +2212,46 @@ pub const Runtime = struct {
             debug_trace.eventf("mailbox", "report_resumed", .{}, "session={s} child={s} work_id={s} outcome={s}", .{ parent.id(), item.child_id, item.work_id, @tagName(item.outcome) });
             self.postReport(.{ .child_id = item.child_id, .work_id = item.work_id, .outcome = item.outcome, .failure = item.failure, .report_owed = true, .end = item.end });
         }
+    }
+
+    /// Tells the owner, once, of each child the registry's first load left
+    /// out because this fx can't read its saved lines (`child_state.Unread`):
+    /// the child takes no work and is listed nowhere, so the owner knows why
+    /// it is gone. Every other child stays.
+    fn tellUnread(self: *Runtime) void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const unread = blk: {
+            var lock = self.managed.state_store.acquireLock();
+            defer lock.release();
+            break :blk self.managed.state_store.takeUnread(a) catch |err| {
+                debug_trace.eventf("mailbox", "unread_notice_skipped", .{}, "reason=state_load err={s}", .{@errorName(err)});
+                return;
+            };
+        };
+        for (unread) |child| self.postUnreadNotice(child);
+    }
+
+    /// Posts the notice that `child` was left out: a report with no work,
+    /// which names the child and says it is lost. A notice nothing took is
+    /// gone, so a log line says so.
+    fn postUnreadNotice(self: *Runtime, child: child_state.Unread) void {
+        const sink = self.report_sink orelse {
+            debug_trace.logf("mailbox", "unread notice not delivered child={s}: nothing takes reports", .{child.id});
+            return;
+        };
+        sink.post(self, .{ .report = .{
+            .agent = child.agent orelse child.id,
+            .child_id = child.id,
+            .work_id = "",
+            .outcome = .lost,
+            .output = unread_notice,
+        } }) catch |err| {
+            debug_trace.logf("mailbox", "unread notice not delivered child={s} err={s}", .{ child.id, @errorName(err) });
+            return;
+        };
+        debug_trace.eventf("mailbox", "notice_queued", .{}, "to={s} from={s} kind=unread", .{ self.ownerName(), child.id });
     }
 
     /// No work ends here, so no child's busy flag clears and no `wait` waits
@@ -6040,6 +6082,50 @@ test "a work whose turn the child's worker refuses for fx's restart tells its pa
     runtime2.resumeReports(parent.parent);
     try std.testing.expectEqual(@as(usize, 1), fixture2.reportCount());
     try std.testing.expect(std.mem.find(u8, fixture2.reports.items[0], refused) != null);
+}
+
+test "an open tells the parent once of a child whose saved lines fx can't read, and keeps the others" {
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const digest = "abababababababababababababababababababababababababababababababab";
+    try parent.parent.appendChildLines(&.{
+        .{ .spawned = .{ .child = "1786460757753-writer", .work_id = "w1", .data = "{\"agent\":\"writer\",\"fingerprint\":\"" ++ digest ++ "\"}" } },
+        .{ .finished = .{ .child = "1786460757753-writer", .work_id = "w1", .outcome = .ok, .data = null } },
+        .{ .spawned = .{ .child = "1786460757753-reviewer", .work_id = "w2", .data = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ digest ++ "\",\"permission_mode\":5}" } },
+        .{ .finished = .{ .child = "1786460757753-reviewer", .work_id = "w2", .outcome = .ok, .data = null } },
+    });
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-unread.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    var children = child_state.V2Children.init(alloc, parent.parent, parent.home);
+    defer children.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try Runtime.create(alloc, &children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+    defer runtime.deinit();
+    runtime.report_sink = .{ .context = &fixture, .post_fn = MailboxFixture.post };
+    runtime.resumeReports(parent.parent);
+    // A report with no work and no call, named for the child, says it is lost.
+    try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
+    try std.testing.expectEqualStrings("reviewer   lost " ++ unread_notice, fixture.reports.items[0]);
+    // The trace names what was left out and why.
+    const trace = try readTraceFile(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "child left out child=1786460757753-reviewer agent=reviewer work_id=w2 err=InvalidState") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "child left out child=1786460757753-writer") == null);
+    runtime.resumeReports(parent.parent);
+    try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
+    // The writer is still the parent's.
+    var lock = runtime.managed.state_store.acquireLock();
+    defer lock.release();
+    var registry = try runtime.managed.state_store.load(alloc);
+    defer registry.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), registry.children.len);
+    try std.testing.expectEqualStrings("writer", registry.children[0].agentName().?);
 }
 
 // The restart's exit can come between the main loop's refusal of the run and
@@ -11080,6 +11166,10 @@ fn startFailedReport(a: Allocator, cause: []const u8, messages: usize, held: boo
 /// A failed start's report when fx cannot build `startFailedReport`'s text: it
 /// names no cause and no count, and is true for any of them.
 const start_failed_report_fallback = "The subagent could not start the work you sent it. It never ran. Call status before you send it again.";
+
+/// The notice for a child the registry left out (`Runtime.tellUnread`). Its
+/// row shows its first words, so the reason comes first.
+const unread_notice = "fx can't read what the session log saved for this subagent, so it was left out and takes no messages. Its own conversation is still saved.";
 
 test "a continuation that cannot start while the subagent's record holds an earlier work says to call status first" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
