@@ -825,7 +825,8 @@ fn skillDiagnosticPlace(alloc: Allocator, diagnostic: skill_runtime.SkillDiagnos
 /// Profile and theme names defined by two or more enabled mods.
 fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx_dir: ?[]const u8) !void {
     if (comptime build_options.libfx) return;
-    if (!experiments.on(.mods)) return;
+    // While mods are off, only the user's own theme files are checked.
+    const mods_on = experiments.on(.mods);
     const fx_dir = home_fx_dir orelse return;
     const mods_dir = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mods" });
     defer alloc.free(mods_dir);
@@ -834,17 +835,19 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
     const user_themes = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "themes" });
     defer alloc.free(user_themes);
 
-    const profile_clashes = try profiles.findModClashesIn(alloc, home_agents, mods_dir);
-    defer {
-        for (profile_clashes) |*c| c.deinit(alloc);
-        alloc.free(profile_clashes);
-    }
-    for (profile_clashes) |clash| {
-        try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
+    if (mods_on) {
+        const profile_clashes = try profiles.findModClashesIn(alloc, home_agents, mods_dir);
+        defer {
+            for (profile_clashes) |*c| c.deinit(alloc);
+            alloc.free(profile_clashes);
+        }
+        for (profile_clashes) |clash| {
+            try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
+        }
     }
 
     // The list /theme reads, so doctor names the same broken files.
-    var theme_list = try themes.scanIn(alloc, .{ .user = user_themes, .mods = mods_dir });
+    var theme_list = try themes.scanIn(alloc, .{ .user = user_themes, .mods = if (mods_on) mods_dir else null });
     defer theme_list.deinit();
     for (theme_list.clashes) |clash| {
         try appendModClashCheck(checks, alloc, "themes", "theme", clash.name, clash.mods, "disable or remove one of those mods, or place the theme in ~/.fx/themes");
@@ -859,6 +862,7 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
         try appendCheckOwnedStaticFix(checks, alloc, "themes", .warn, try detail.toOwnedSlice(), "fix the file, or remove it");
     }
 
+    if (!mods_on) return;
     var profile_mcp: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
     defer project_config.deinitConfigs(alloc, &profile_mcp);
     const mcp_path = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mcp.json" });
