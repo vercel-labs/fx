@@ -43,23 +43,6 @@ def wait_for_content(path: pathlib.Path, deadline: float) -> str:
 
 
 class ShellPathTests(unittest.TestCase):
-    def test_a_file_created_empty_is_read_once_it_holds_text(self) -> None:
-        path = self.root / "status"
-
-        def write_late() -> None:
-            path.write_text("")
-            time.sleep(0.3)
-            path.write_text("0\n")
-
-        writer = threading.Thread(target=write_late)
-        writer.start()
-        try:
-            while not path.exists():
-                time.sleep(0.005)
-            self.assertEqual("0\n", wait_for_content(path, time.monotonic() + 10))
-        finally:
-            writer.join()
-
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.temp.name)
@@ -82,6 +65,25 @@ class ShellPathTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def test_a_file_created_empty_is_read_once_it_holds_text(self) -> None:
+        path = self.root / "status"
+
+        def write_late() -> None:
+            path.write_text("")
+            time.sleep(0.3)
+            path.write_text("0\n")
+
+        writer = threading.Thread(target=write_late, daemon=True)
+        writer.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not path.exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertTrue(path.exists(), "the writer never created the file")
+            self.assertEqual("0\n", wait_for_content(path, time.monotonic() + 10))
+        finally:
+            writer.join(timeout=10)
 
     def write(self, path: str, text: str = "") -> None:
         target = self.root / path
