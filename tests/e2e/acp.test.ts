@@ -4703,6 +4703,184 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // Turns on hooks in the profile and trusts the workspace's `.fx/hooks.json`,
+  // as a person does, so the ACP session runs these compaction hooks.
+  async function trustCompactHooks(root: ReturnType<typeof createIsolatedRoot>, hooks: Record<string, unknown>) {
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({ hooks }));
+    await trustProjectHooks(root);
+  }
+
+  test(
+    "ACP /compact that a PreCompact hook blocks sends the hook notice, answers -32600, and leaves history untouched",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-compact-hook-block-");
+      writeFileSync(join(root.workspace, "big.txt"), "ACP_COMPACT_HOOK_BLOCK_LINE\n".repeat(4_000));
+      const prePayload = join(root.root, "pre-compact.json");
+      await trustCompactHooks(root, {
+        PreCompact: [{ hooks: [{ type: "command", command: `cat > '${prePayload}'; echo 'Blocked by policy' >&2; exit 2` }] }],
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("compact_block_read", "read_file", { path: "big.txt" }),
+        finalText("Read big.txt."),
+        finalText("Second reply."),
+        finalText("ACP_AFTER_BLOCKED_COMPACT"),
+      ], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+        expect((await noticeTurn(client, "Read big.txt.")).stopReason).toBe("end_turn");
+        expect((await noticeTurn(client, "Short follow-up.")).stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+
+        const compact = await runPrompt(client, "/compact", TIMEOUT);
+        expect(compact.promptResult.result).toBeUndefined();
+        expect(compact.promptResult.error?.code).toBe(-32600);
+        expect(compact.promptResult.error?.message).toBe("Compaction blocked by hook.");
+        expect(noticeUpdates(compact.messages).notices).toEqual([
+          { severity: "warning", title: "A hook blocked this compaction: Blocked by policy" },
+        ]);
+        // The hook stopped the compaction before its summary request.
+        expect(gateway.requests).toHaveLength(3);
+        const pre = JSON.parse(readFileSync(prePayload, "utf8"));
+        expect({ event: pre.hook_event_name, surface: pre.fx_surface, trigger: pre.trigger }).toEqual({
+          event: "PreCompact",
+          surface: "acp",
+          trigger: "manual",
+        });
+
+        expect((await noticeTurn(client, "Continue after blocked compact.")).stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(4);
+        const next = gateway.requests[3]!.body;
+        expect(next).toContain("ACP_COMPACT_HOOK_BLOCK_LINE");
+        expect(next).toContain("Read big.txt.");
+        expect(next).not.toContain("compacted_conversation");
+        expect(next).not.toContain("\"/compact\"");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP /compact runs PostCompact with the manual trigger after the compaction commits",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-compact-post-hook-");
+      writeFileSync(join(root.workspace, "big.txt"), "ACP_COMPACT_POST_HOOK_LINE\n".repeat(4_000));
+      const postPayload = join(root.root, "post-compact.json");
+      await trustCompactHooks(root, {
+        PostCompact: [{ hooks: [{ type: "command", command: `cat > '${postPayload}'` }] }],
+      });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("compact_post_read", "read_file", { path: "big.txt" }),
+        finalText("Read big.txt."),
+        finalText("Second reply."),
+        finalText("Condensed notes from reading big.txt."),
+        finalText("ACP_AFTER_POST_COMPACT"),
+      ], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+        await startAutoSession(client);
+        expect((await runPrompt(client, "Read big.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        // No compaction committed yet, so PostCompact has not run.
+        expect(existsSync(postPayload)).toBe(false);
+
+        const compact = await runPrompt(client, "/compact", TIMEOUT);
+        expect(compact.promptResult.error).toBeUndefined();
+        expect(compact.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(4);
+        expect(gateway.requests[3]!.body).toContain("You write compaction notes");
+
+        // The hook ran before /compact answered, so its payload is already saved.
+        const post = JSON.parse(readFileSync(postPayload, "utf8"));
+        expect({ event: post.hook_event_name, surface: post.fx_surface, trigger: post.trigger }).toEqual({
+          event: "PostCompact",
+          surface: "acp",
+          trigger: "manual",
+        });
+        expect(post.removed_turns).toBeGreaterThanOrEqual(1);
+        expect(post.summary_bytes).toBeGreaterThan(0);
+
+        expect((await runPrompt(client, "Continue after compact.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests[4]!.body).toContain("compacted_conversation");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP /compact whose summary request fails answers -32603 and leaves history untouched",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-compact-provider-error-");
+      writeFileSync(join(root.workspace, "big.txt"), "ACP_COMPACT_PROVIDER_ERROR_LINE\n".repeat(4_000));
+      let turnRequests = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        // Every summary request fails, the fallback model's too.
+        if (body.includes("You write compaction notes")) {
+          return Response.json({ error: { message: "summary request rejected" } }, { status: 400 });
+        }
+        turnRequests += 1;
+        if (turnRequests === 1) return fakeGatewayToolCall("compact_error_read", "read_file", { path: "big.txt" });
+        if (turnRequests === 2) return finalText("Read big.txt.");
+        if (turnRequests === 3) return finalText("Second reply.");
+        return finalText("ACP_AFTER_FAILED_COMPACT");
+      }, {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+        await startAutoSession(client);
+        expect((await runPrompt(client, "Read big.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+
+        const compact = await runPrompt(client, "/compact", TIMEOUT);
+        expect(compact.promptResult.result).toBeUndefined();
+        expect(compact.promptResult.error?.code).toBe(-32603);
+        expect(compact.promptResult.error?.message).toBe("Compaction failed.");
+        // The summary went to the session's model, then once to another
+        // model family (`src/core/compactor/model.zig`), and both got the 400.
+        const summaries = gateway.requests.slice(3);
+        expect(summaries.every((request) => request.body.includes("You write compaction notes"))).toBe(true);
+        const summaryModels = summaries.map((request) => request.headers.get("ai-language-model-id"));
+        expect(summaryModels).toHaveLength(2);
+        expect(summaryModels[0]).toBe(FAKE_GATEWAY_MODEL);
+        expect(summaryModels[1]).not.toBe(FAKE_GATEWAY_MODEL);
+
+        const next = await runPrompt(client, "Continue after failed compact.", TIMEOUT);
+        expect(next.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(6);
+        const body = gateway.requests[5]!.body;
+        expect(body).toContain("ACP_COMPACT_PROVIDER_ERROR_LINE");
+        expect(body).toContain("Read big.txt.");
+        expect(body).not.toContain("compacted_conversation");
+        expect(body).not.toContain("\"/compact\"");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP session/load replays structured tool call frames",
     async () => {
