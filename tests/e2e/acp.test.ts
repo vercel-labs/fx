@@ -16039,6 +16039,45 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // AI Gateway tells the main agent's requests from a subagent's by the agent
+  // trace headers, and an ACP session's Vision request is the main agent's.
+  test(
+    "ACP's Vision request names the main agent in its trace headers",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-vision-trace-");
+      const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("vision_trace", "vision", { image_ids: [1], focus: "describe" }),
+        finalText(JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "small fixture", visible_text: [], details: [] }] })),
+        finalText("ACP_VISION_TRACE_ANSWER"),
+      ]);
+      let traceClient: AcpClient | undefined;
+      try {
+        traceClient = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(traceClient);
+        const prompt = await runPromptBlocks(traceClient, [
+          { type: "text", text: "Describe the image." },
+          { type: "image", data: imageData, mimeType: "image/png" },
+        ], TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        const vision = gateway.requests[1]!;
+        expect(vision.body).toContain('"type":"file"');
+        expect({
+          session: vision.headers.get("x-session-id"),
+          trace: vision.headers.get("x-ai-trace-id"),
+          kind: vision.headers.get("x-ai-trace-kind"),
+          parent: vision.headers.get("x-ai-parent-trace-id"),
+        }).toEqual({ session: sessionId, trace: sessionId, kind: "main", parent: null });
+      } finally {
+        await traceClient?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP's second prompt after an image prompt starts with the last request of the first",
     async () => {
