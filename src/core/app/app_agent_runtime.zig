@@ -1545,6 +1545,8 @@ pub fn Runtime(comptime App: type) type {
             const arena = arena_state.allocator();
 
             var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
+            // The compaction stops the warmer before its summary request.
+            deps.cache_warmer = cacheWarmerFor(app, agent);
             const provider_capabilities: provider_set.Bundle.Capabilities = if (comptime @hasDecl(App, "providerSet")) blk: {
                 const bundle = app.providerSet().select(job.provider);
                 deps.agent_stream_provider = bundle.agent_stream_or_unavailable();

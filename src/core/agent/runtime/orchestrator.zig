@@ -9391,6 +9391,10 @@ const CompactionProgress = struct {
         const effect = self.deps.compaction_activity;
         switch (step) {
             .chosen => {
+                // The summary request replaces the conversation the warmer
+                // pings, so no ping goes out while it does
+                // (`tests/tla/cache_warming/CacheWarming.tla` NoPingWhileSending).
+                disarmCacheWarming(self.deps);
                 if (self.before_summary) |hook| try hook.run_fn(hook.context);
                 if (self.operation_id == null) if (effect) |activity| {
                     const id = activity.begin(self.deps.ctx, self.origin, self.turn_id);
@@ -9632,6 +9636,7 @@ test "automatic compaction interruption persists transport cancellation and pres
 test "compaction activity transaction settles only after publication and preserves failures" {
     const support = @import("tests/support.zig");
     const session_child_store = @import("../../session/session_child_store.zig");
+    const cache_warmer = @import("cache_warmer.zig");
     const Host = struct {
         fake: support.FakeAgentRuntimeDeps,
         worker: worker_runtime.WorkerRuntime = .{},
@@ -9644,6 +9649,7 @@ test "compaction activity transaction settles only after publication and preserv
         cancel_after_reply: bool = false,
         provider_returned: bool = false,
         acknowledged: bool = false,
+        warmer: ?*cache_warmer.Warmer = null,
 
         fn from(raw: *anyopaque) *@This() {
             const fake: *support.FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
@@ -9677,6 +9683,9 @@ test "compaction activity transaction settles only after publication and preserv
             // The request was announced before it was sent, so the row
             // counts its wait.
             try std.testing.expect(self.worker.compactionActivitySnapshot().operation.?.progress.waiting);
+            // No ping goes out while the summary request does
+            // (`tests/tla/cache_warming/CacheWarming.tla` NoPingWhileSending).
+            if (self.warmer) |warmer| try std.testing.expect(!warmer.state.armed);
             if (self.provider_error) |err| return err;
             try request.admission.admit();
             request.delivery.markPossiblySent();
@@ -9705,6 +9714,15 @@ test "compaction activity transaction settles only after publication and preserv
             7 => host.cancel_after_reply = true,
             else => unreachable,
         }
+        // The last turn's request left the warmer armed, and its pings read
+        // 777 cached tokens that no request has saved yet.
+        const warmer = try cache_warmer.Warmer.create();
+        defer warmer.destroy();
+        warmer.state.armed = true;
+        warmer.usage = .{ .cache_read_tokens = 777, .output_tokens = 1 };
+        host.warmer = warmer;
+        host.fake.cache_warmer = warmer;
+        host.fake.record_usages = true;
         var deps = host.fake.deps();
         var gateway = support.FakeGateway.init(alloc, &.{});
         defer gateway.deinit();
@@ -9781,6 +9799,14 @@ test "compaction activity transaction settles only after publication and preserv
         if (case < 2 or case == 7) {
             var outcome = (try result).?;
             defer outcome.deinit();
+            // The pings' usage is saved with the session's when the summary
+            // request stops them.
+            try std.testing.expect(!warmer.state.armed);
+            var saved_ping_usage = false;
+            for (host.fake.recorded_usages.items) |usage| {
+                if (usage.cache_read_tokens == 777) saved_ping_usage = true;
+            }
+            try std.testing.expect(saved_ping_usage);
             try std.testing.expect(provenance == null);
             try std.testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, outcome.cut);
             try std.testing.expectEqual(@as(usize, 1), outcome.checkpoint.compaction_count);
