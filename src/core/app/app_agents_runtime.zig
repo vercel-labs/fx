@@ -4717,13 +4717,17 @@ pub fn Runtime(comptime App: type) type {
         /// on the main loop while the child is idle. On an error the child is
         /// unchanged and the caller still owns `run`.
         pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) !void {
-            var settings = (firstInstance(app) orelse &app.main_agent).worker.agent_turn_settings;
-            settings.effort = run.admission.effort;
-            // Its own fast mode, not main's.
-            settings.fast_mode = child.agent.worker.agent_turn_settings.fast_mode;
-            settings.ultrafast_mode = settings.ultrafast_mode and run.admission.ultrafast_mode;
             // Worker-owned memory uses the C allocator, matching worker deinit.
-            try child.agent.worker.inheritTurnSettings(std.heap.c_allocator, settings);
+            const settings = try worker_runtime.AgentTurnSettings.forChild(
+                std.heap.c_allocator,
+                (firstInstance(app) orelse &app.main_agent).worker.agent_turn_settings,
+                .{
+                    .effort = run.admission.effort,
+                    .fast_mode = child.agent.worker.agent_turn_settings.fast_mode,
+                    .ultrafast_allowed = run.admission.ultrafast_mode,
+                },
+            );
+            child.agent.worker.adoptTurnSettings(std.heap.c_allocator, settings);
             if (child.agent.child_run) |*previous| previous.deinit(app.alloc);
             var owned = run;
             // Its tool calls and hooks name it, as a subagent turn's do.
