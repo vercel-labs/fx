@@ -251,6 +251,12 @@ def is_arm64(data: bytes) -> bool:
     return struct.unpack_from("<I", data, 4)[0] == 0x0100000C
 
 
+def outlines_helpers(control: bytes) -> bool:
+    """Whether outline-helpers runs. On x86-64 the calls to the helpers made the
+    1000 x 1 B stream up to 12% slower than the control (scripts/pgso/README.md)."""
+    return is_arm64(control)
+
+
 def frame_record_setups(data: bytes) -> int:
     """The count sdk/tests/test-package-size.mjs checks: functions that point the frame pointer at their frame record."""
     if is_arm64(data):
@@ -332,7 +338,7 @@ def build_control(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], 
     return compile_argv
 
 
-def emit_bitcode(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str]) -> None:
+def emit_bitcode(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], outline_helpers: bool) -> None:
     unoptimized = paths.root / "addon-unoptimized.bc"
     run_checked(
         bitcode_argv(compile_argv, unoptimized), cwd=REPO_ROOT, env=os.environ.copy(),
@@ -341,6 +347,9 @@ def emit_bitcode(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str]) -
     with unoptimized.open("rb") as stream:
         if stream.read(4) != b"BC\xc0\xde":
             raise PgsoError("Zig did not write the addon bitcode")
+    if not outline_helpers:
+        unoptimized.rename(paths.bitcode)
+        return
     # The same helpers the fx candidate keeps out of line (ir_size.py outline-helpers).
     _ir_size(tools, paths, "outline-helpers", unoptimized, paths.bitcode)
     unoptimized.unlink()
@@ -749,12 +758,14 @@ def build(arguments: argparse.Namespace, paths: AddonPaths) -> dict[str, object]
     check_llvm_version(tools, paths)
     target_flags = parse_target_flags(arguments.target_flags)
     compile_argv = build_control(tools, paths, target_flags, arguments.update_channel)
-    emit_bitcode(tools, paths, compile_argv)
+    outline_helpers = outlines_helpers(paths.control.read_bytes())
+    emit_bitcode(tools, paths, compile_argv, outline_helpers)
     build_instrumented(tools, paths, compile_argv)
     training = train(tools, paths)
     return {
         "target_flags": target_flags,
         "update_channel": arguments.update_channel,
+        "outline_helpers": outline_helpers,
         "bitcode_sha256": sha256_file(paths.bitcode),
         "training": training,
         **build_candidate(tools, paths, compile_argv, paths.profile),

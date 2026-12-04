@@ -190,6 +190,15 @@ class TrainingTests(unittest.TestCase):
         with self.assertRaises(PgsoError):
             addon.profile_summary("Instrumentation level: IR\n")
 
+    def test_only_arm64_keeps_the_std_helpers_out_of_line(self) -> None:
+        elf_aarch64 = bytearray(elf_x86_64(b""))
+        struct.pack_into("<H", elf_aarch64, 0x12, 0xB7)
+        macho_x86_64 = struct.pack("<II", 0xFEEDFACF, 0x01000007) + bytes(24)
+        self.assertTrue(addon.outlines_helpers(bytes(elf_aarch64)))
+        self.assertTrue(addon.outlines_helpers(macho_arm64([])))
+        self.assertFalse(addon.outlines_helpers(elf_x86_64(b"")))
+        self.assertFalse(addon.outlines_helpers(macho_x86_64))
+
     def test_no_outliner_moves_the_addon_code(self) -> None:
         self.assertIn("-enable-machine-outliner=never", addon.CODEGEN_FLAGS)
         self.assertFalse([flag for flag in addon.USE_FLAGS if "outliner" in flag])
