@@ -484,7 +484,7 @@ pub const CredentialPreparationError = Allocator.Error || error{
     GoogleSignInRequired,
     GoogleSessionDamaged,
     /// A saved session's custom connection no longer has the protocol,
-    /// base_url, or auth it was saved with (`model_provider.ProviderId.bind`).
+    /// base_url, or auth it was saved with (`model_provider.bind`).
     /// Its history may go only to that connection, so nothing is sent
     /// (`tests/tla/configured_provider/ConfiguredResume.tla` ChangedBindingSaysSo).
     ConfiguredProviderChanged,

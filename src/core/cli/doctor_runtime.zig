@@ -1475,7 +1475,7 @@ test "an old yolo check that runs out of memory at any allocation leaks nothing"
 fn checkMissingAuthCommand(alloc: Allocator, registry: *const configured_provider.Registry) !void {
     var checks: std.ArrayList(Check) = .empty;
     defer releaseChecks(alloc, &checks);
-    const provider = try model_provider.parse("missing").?.bind(registry.*);
+    const provider = try model_provider.bind(model_provider.parse("missing").?, registry.*);
     try appendAuthCheck(&checks, alloc, .{ .active_source = .configured }, provider, registry);
     try std.testing.expectEqual(CheckStatus.fail, checks.items[0].status);
     try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "providers.missing.auth.command") != null);
@@ -1706,7 +1706,7 @@ test "doctor reports command auth program resolution without running it" {
                 for (checks.items) |*entry| entry.deinit(a);
                 checks.deinit(a);
             }
-            const provider = (try model_provider.parse(id).?.bind(reg.*));
+            const provider = (try model_provider.bind(model_provider.parse(id).?, reg.*));
             try appendAuthCheck(&checks, a, .{ .active_source = .configured }, provider, reg);
             try std.testing.expectEqual(@as(usize, 1), checks.items.len);
             const result = checks.items[0];

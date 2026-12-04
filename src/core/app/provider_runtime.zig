@@ -60,7 +60,7 @@ pub const Runtime = struct {
         target_provider: model_provider.ProviderId,
         model_value: []const u8,
     ) !void {
-        const bound = try target_provider.bind(self.definitions);
+        const bound = try model_provider.bind(target_provider, self.definitions);
         var owned = try self.alloc.dupe(u8, model_value);
         self.adoptOwned(bound, &owned);
     }

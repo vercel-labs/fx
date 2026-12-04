@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const quiet_notice = @import("quiet_notice.zig");
+const provider_id = @import("provider_id.zig");
 const json_decode = @import("json_decode.zig");
 const json_depth = @import("json_depth.zig");
 const tls_roots = @import("tls_roots.zig");
@@ -1888,10 +1889,10 @@ pub const ProviderReplay = struct {
     /// The `custom` part kind of OpenAI's compaction item, which later
     /// requests send back whole.
     pub const openai_compaction_kind = "openai.compaction";
-    source: @import("../config/model_provider.zig").ProviderSelection,
+    source: provider_id.ProviderSelection,
     parts_json: []const u8,
 
-    pub fn matches(self: ProviderReplay, source: @import("../config/model_provider.zig").ProviderSelection) bool {
+    pub fn matches(self: ProviderReplay, source: provider_id.ProviderSelection) bool {
         return self.source.provider.same_authority(source.provider) and std.mem.eql(u8, self.source.model, source.model);
     }
 };
@@ -2070,7 +2071,7 @@ test "a question's result gives each question with its answer, in order" {
 pub fn projectProviderReplay(
     alloc: std.mem.Allocator,
     messages: []const ChatMessage,
-    source: @import("../config/model_provider.zig").ProviderSelection,
+    source: provider_id.ProviderSelection,
 ) !?[]ChatMessage {
     var projected: ?[]ChatMessage = null;
     errdefer if (projected) |owned| alloc.free(owned);
@@ -2086,7 +2087,7 @@ pub fn projectProviderReplay(
 
 test "a compaction block another model cannot read goes as fx's text of the same turns" {
     const alloc = std.testing.allocator;
-    const writer = @import("../config/model_provider.zig").ProviderSelection{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
+    const writer = provider_id.ProviderSelection{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" };
     const messages = [_]ChatMessage{
         .{ .role = .assistant, .content = "block summary", .provider_replay = .{ .source = writer, .parts_json = "[]" }, .replay_fallback = "fx's exact text", .context_origin = .handoff },
         .{ .role = .user, .content = "next" },
@@ -2102,10 +2103,10 @@ test "a compaction block another model cannot read goes as fx's text of the same
 
 test "provider replay projection preserves matching origin and excludes other routes" {
     const alloc = std.testing.allocator;
-    const source = @import("../config/model_provider.zig").ProviderSelection{ .provider = .gateway, .model = "model" };
+    const source = provider_id.ProviderSelection{ .provider = .gateway, .model = "model" };
     const messages = [_]ChatMessage{.{ .role = .assistant, .content = "answer", .provider_replay = .{ .source = source, .parts_json = "[]" } }};
     try std.testing.expect(try projectProviderReplay(alloc, &messages, source) == null);
-    for ([_]@import("../config/model_provider.zig").ProviderSelection{
+    for ([_]provider_id.ProviderSelection{
         .{ .provider = .codex, .model = "model" },
         .{ .provider = .grok, .model = "model" },
         .{ .provider = .gateway, .model = "different" },

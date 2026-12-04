@@ -428,7 +428,7 @@ pub fn resolveForProvider(
     if (provider == .configured) {
         var registry = try @import("../config/config_runtime.zig").loadConfiguredProviders(alloc);
         defer registry.deinit(alloc);
-        const bound = try provider.bind(registry);
+        const bound = try model_provider.bind(provider, registry);
         const definition = registry.get(bound.label()).?;
         return switch (definition.auth) {
             .none => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },

@@ -1129,7 +1129,7 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         };
         errdefer context.deinit(alloc);
         // Saved sessions record the provider together with its binding.
-        runtime.provider = provider.?.bind(context.registry) catch return error.InvalidConfiguredProvider;
+        runtime.provider = model_provider.bind(provider.?, context.registry) catch return error.InvalidConfiguredProvider;
         runtime.custom_context = context;
     }
     errdefer if (runtime.custom_context) |*context| context.deinit(alloc);

@@ -664,7 +664,7 @@ fn loadStartupStateWithKeychainRead(
     // A launch --provider override must bind configured provider names against
     // the registry just like the settings and FX_PROVIDER paths do.
     const bound_override = if (provider_override) |override|
-        try override.bind(settings.providers orelse .{})
+        try model_provider.bind(override, settings.providers orelse .{})
     else
         null;
     const run_model = model_override orelse config_runtime.modelEnvOverride();

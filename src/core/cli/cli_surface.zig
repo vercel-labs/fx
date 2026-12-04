@@ -1532,7 +1532,7 @@ fn activateProviderSelectionFallible(
     defer settings.deinit(alloc);
 
     if (target == .configured) {
-        const bound = target.bind(settings.providers orelse .{}) catch |err| switch (err) {
+        const bound = model_provider.bind(target, settings.providers orelse .{}) catch |err| switch (err) {
             error.UnknownConfiguredProvider => {
                 const detail = try config_runtime.unknownProviderMessage(alloc, target.label());
                 defer alloc.free(detail);

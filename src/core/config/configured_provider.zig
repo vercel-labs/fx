@@ -1,4 +1,5 @@
 const std = @import("std");
+const provider_id = @import("../shared/provider_id.zig");
 const request_fragment = @import("request_fragment.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -7,7 +8,11 @@ const Allocator = std.mem.Allocator;
 
 pub const max_providers = 32;
 const max_models = 256;
-pub const max_id_bytes = 64;
+pub const max_id_bytes = provider_id.max_id_bytes;
+pub const late_reserved_ids = provider_id.late_reserved_ids;
+pub const late_reserved_name = provider_id.late_reserved_name;
+pub const is_late_reserved_id = provider_id.is_late_reserved_id;
+pub const validate_id = provider_id.validate_id;
 pub const max_model_bytes = 1024;
 const max_url_bytes = 2048;
 const max_env_bytes = 128;
@@ -824,34 +829,6 @@ fn check_fields(value: std.json.Value, allowed: []const []const u8, at: ?*Failur
 
 fn required(value: std.json.Value, name: []const u8) ParseError!std.json.Value {
     return value.object.get(name) orelse error.MissingField;
-}
-
-/// Built-in provider names added after custom connections shipped; skipped
-/// with a non-fatal warning in saved `providers` so existing files stay usable.
-pub const late_reserved_ids = [_][]const u8{"google"};
-
-pub fn late_reserved_name(id: []const u8) ?[]const u8 {
-    for (late_reserved_ids) |reserved| {
-        if (std.ascii.eqlIgnoreCase(id, reserved)) return reserved;
-    }
-    return null;
-}
-
-pub fn is_late_reserved_id(id: []const u8) bool {
-    return late_reserved_name(id) != null;
-}
-
-// Named connection IDs are ASCII [A-Za-z][A-Za-z0-9_-]*. Built-in names are
-// reserved case-insensitively, matching the existing provider selector.
-pub fn validate_id(id: []const u8) error{ LimitExceeded, InvalidProviderId, ReservedProviderId }!void {
-    if (id.len > max_id_bytes) return error.LimitExceeded;
-    if (id.len == 0 or !std.ascii.isAlphabetic(id[0])) return error.InvalidProviderId;
-    for (id) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return error.InvalidProviderId;
-    }
-    for ([_][]const u8{ "gateway", "codex", "grok" }) |reserved| {
-        if (std.ascii.eqlIgnoreCase(id, reserved)) return error.ReservedProviderId;
-    }
 }
 
 pub fn validate_model_id(id: []const u8) error{ LimitExceeded, InvalidModelId }!void {

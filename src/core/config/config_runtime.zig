@@ -442,7 +442,7 @@ fn resolve_provider_selection(settings: *Settings) !void {
     if (providerEnvOverride()) |raw| {
         settings.provider = model_provider.parse(raw) orelse return error.InvalidProviderValue;
     }
-    if (settings.provider) |provider| settings.provider = try provider.bind(settings.providers orelse .{});
+    if (settings.provider) |provider| settings.provider = try model_provider.bind(provider, settings.providers orelse .{});
 }
 
 /// Reads profile-global and enabled-mod connection definitions. Caller owns the registry.
@@ -656,7 +656,7 @@ fn formatModClashDiagnostic(
 }
 
 /// What to do when a saved session's custom connection changed or was
-/// removed after the session was saved (`model_provider.ProviderId.bind`).
+/// removed after the session was saved (`model_provider.bind`).
 /// Its history may go only to that connection, so nothing is sent
 /// (`tests/tla/configured_provider/ConfiguredResume.tla`).
 pub fn sessionConnectionNotice(err: anyerror) ?[]const u8 {

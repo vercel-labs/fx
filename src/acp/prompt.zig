@@ -7173,7 +7173,7 @@ const ProviderProfileFixture = struct {
 
     /// Opens a session of `state` on its custom provider `local`.
     fn openLocalSession(_: *ProviderProfileFixture, alloc: Allocator, state: *server.ServerState) !*server.ActiveSessionState {
-        const provider = try model_provider.parse("local").?.bind(state.configuredProviders());
+        const provider = try model_provider.bind(model_provider.parse("local").?, state.configuredProviders());
         const session_id = try alloc.dupe(u8, "session_local");
         errdefer alloc.free(session_id);
         const model = try alloc.dupe(u8, "test-model");
