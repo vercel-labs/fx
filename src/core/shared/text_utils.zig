@@ -2648,7 +2648,10 @@ fn nonNumericPortColon(host_port: []const u8) ?usize {
     return if (isNonNumericPort(host_port[colon + 1 ..])) colon else null;
 }
 
+/// Where an IPv6 host such as `[::1]` ends, or 0 when `text` does not start
+/// with one. A ']' later in the text, such as in a password, ends nothing.
 fn ipv6HostEnd(text: []const u8) usize {
+    if (!std.mem.startsWith(u8, text, "[")) return 0;
     return if (std.mem.findScalar(u8, text, ']')) |close| close + 1 else 0;
 }
 
@@ -4475,6 +4478,10 @@ test "redactUrlForDisplay shows a port that is not a number as [redacted] and ne
         .{ .url = "localhost:8080/x", .shown = "localhost:8080/x" },
         .{ .url = "https://user:pa:ss/x", .shown = "https://user:[redacted]/x" },
         .{ .url = "user:pa:ss/x", .shown = "user:[redacted]/x" },
+        .{ .url = "https://user:pa]ss?x=1", .shown = "https://user:[redacted]?x=1" },
+        .{ .url = "https://user:pa:ss]x", .shown = "https://user:[redacted]" },
+        .{ .url = "user:pa]ss?x=1", .shown = "user:[redacted]?x=1" },
+        .{ .url = "https://[::1]:abc/x", .shown = "https://[::1]:[redacted]/x" },
     };
     for (cases) |case| {
         const shown = try redactUrlForDisplay(alloc, case.url);
