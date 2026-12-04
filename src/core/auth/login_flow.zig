@@ -437,17 +437,54 @@ test "a team AI Gateway did not answer for gets the same words with and without 
 
 test "a team AI Gateway did not answer for has its name drawn as text" {
     const alloc = std.testing.allocator;
-    const name = "Labs\x1b]0;t\x07\u{202e}";
+    const name = "Labs\x1b]0;t\x07\u{009b}31m\u{202e}";
     for ([_]bool{ true, false }) |switched| {
         for ([_]u16{ 0, 503 }) |status| {
             const text = if (switched) try teamUnansweredText(alloc, name, status) else try teamUnansweredSwitchText(alloc, name, status);
             defer alloc.free(text);
-            try std.testing.expect(std.mem.find(u8, text, "Labs\\x1b]0;t\\x07\\u{202e}") != null);
-            try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
-            try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
-            try std.testing.expect(std.mem.find(u8, text, "\u{202e}") == null);
+            try std.testing.expect(std.mem.find(u8, text, "Labs\\x1b]0;t\\x07\\u{009b}31m\\u{202e}") != null);
+            try expectNoRawEscapes(text);
         }
     }
+}
+
+/// Fails when `text` holds ESC, BEL, a C1 CSI, or a BiDi override as is.
+fn expectNoRawEscapes(text: []const u8) !void {
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
+    try std.testing.expect(std.mem.find(u8, text, "\u{009b}") == null);
+    try std.testing.expect(std.mem.find(u8, text, "\u{202e}") == null);
+}
+
+test "team picker rows and the selected-team line draw escapes in a team's name and slug as text" {
+    const alloc = std.testing.allocator;
+    const plain: Team = .{ .id = @constCast("team_h"), .slug = @constCast("labs\u{009b}"), .name = @constCast("Labs\x1b]0;t\x07\u{202e}") };
+    var refused = plain;
+    refused.state = .{ .refused = .{ .reason = .no_models, .http_status = 0 } };
+    const shown = "Labs\\x1b]0;t\\x07\\u{202e} (labs\\u{009b})";
+
+    const selected = try selectedTeamText(alloc, plain);
+    defer alloc.free(selected);
+    try std.testing.expectEqualStrings("Selected Vercel team: " ++ shown ++ ".\n", selected);
+    for ([_]struct { team: Team, current: bool }{ .{ .team = plain, .current = true }, .{ .team = refused, .current = false } }) |case| {
+        const row = try teamPickerRow(alloc, case.team, case.current);
+        defer alloc.free(row);
+        try std.testing.expect(std.mem.startsWith(u8, row, shown ++ " ("));
+        try expectNoRawEscapes(row);
+    }
+
+    // The numbered list a choices file answers.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "choices.txt", .data = "1\n" });
+    const choices = try tmp.dir.openFile(std.testing.io, "choices.txt", .{});
+    defer choices.close(std.testing.io);
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    const teams = [_]Team{ plain, refused };
+    try std.testing.expectEqual(@as(usize, 0), try pickTeamFromLines(alloc, &teams, 0, choices, .{ .ctx = &out, .write = writeTeamOutputForTest }));
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "  1. " ++ shown ++ " (default)\n") != null);
+    try expectNoRawEscapes(out.buffered());
 }
 
 /// Records each team fx cannot use as it is, with why, in the sign-in ring
@@ -1504,7 +1541,15 @@ pub fn runTeams(
     }
     var changed_team = try validateAndSelectTeam(alloc, &selection, selected_index, validator);
     defer changed_team.deinit(alloc);
-    try writeStdoutFmt("Selected Vercel team: {s} ({s}).\n", .{ selected.name, selected.slug });
+    const line = try selectedTeamText(alloc, selected);
+    defer alloc.free(line);
+    try writeStdout(line);
+}
+
+/// The line `fx teams` prints for the team it switched to. The name and
+/// slug come from Vercel. The caller owns the returned text.
+fn selectedTeamText(alloc: Allocator, team: Team) Allocator.Error![]u8 {
+    return alloc.print("Selected Vercel team: {f} ({f}).\n", .{ text_utils.terminalSafe(team.name), text_utils.terminalSafe(team.slug) });
 }
 
 pub fn loadTeamSelection(
@@ -2232,10 +2277,12 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
     for (teams, 0..) |team, i| {
         const marker = if (i == default_index) " (default)" else "";
         const mark = team_readiness.rowMark(team.state);
+        const name = text_utils.terminalSafe(team.name);
+        const slug = text_utils.terminalSafe(team.slug);
         const text = if (mark.len > 0)
-            try alloc.print("  {d}. {s} ({s}) ({s}){s}\n", .{ i + 1, team.name, team.slug, mark, marker })
+            try alloc.print("  {d}. {f} ({f}) ({s}){s}\n", .{ i + 1, name, slug, mark, marker })
         else
-            try alloc.print("  {d}. {s} ({s}){s}\n", .{ i + 1, team.name, team.slug, marker });
+            try alloc.print("  {d}. {f} ({f}){s}\n", .{ i + 1, name, slug, marker });
         defer alloc.free(text);
         try sink.write(sink.ctx, text);
     }
@@ -2261,6 +2308,17 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
     }
 }
 
+/// One team's row in the interactive team picker: its name and slug, which
+/// come from Vercel, then why it cannot be used, or "(current)" for the
+/// team the login already uses. The caller owns the returned text.
+fn teamPickerRow(alloc: Allocator, team: Team, current: bool) Allocator.Error![]u8 {
+    const mark = team_readiness.rowMark(team.state);
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    if (mark.len > 0) return alloc.print("{f} ({f}) ({s})", .{ name, slug, mark });
+    return alloc.print("{f} ({f}){s}", .{ name, slug, if (current) " (current)" else "" });
+}
+
 /// `current_index` is the team the login already uses, labeled "(current)";
 /// null when it has none in `teams`.
 fn selectTeamInteractive(alloc: Allocator, teams: []const Team, default_index: usize, current_index: ?usize) !usize {
@@ -2271,11 +2329,7 @@ fn selectTeamInteractive(alloc: Allocator, teams: []const Team, default_index: u
         alloc.free(rows);
     }
     for (teams, 0..) |team, i| {
-        const mark = team_readiness.rowMark(team.state);
-        rows[i] = if (mark.len > 0)
-            try alloc.print("{s} ({s}) ({s})", .{ team.name, team.slug, mark })
-        else
-            try alloc.print("{s} ({s}){s}", .{ team.name, team.slug, if (current_index == i) " (current)" else "" });
+        rows[i] = try teamPickerRow(alloc, team, current_index == i);
         filled += 1;
     }
     const heading = "\nSelect a Vercel team for AI Gateway:\n" ++

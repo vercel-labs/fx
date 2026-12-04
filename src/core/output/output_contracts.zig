@@ -2842,14 +2842,15 @@ pub const SessionSummarySnapshot = struct {
         };
     }
 
+    /// The id and the language come from the saved session's file.
     pub fn renderText(self: SessionSummarySnapshot, alloc: Allocator) ![]u8 {
         return alloc.print(
-            "[session] {s}\ncreated_at_ms: {d}\nupdated_at_ms: {d}\nlanguage: {s}\nhistory_len: {d}\n",
+            "[session] {f}\ncreated_at_ms: {d}\nupdated_at_ms: {d}\nlanguage: {f}\nhistory_len: {d}\n",
             .{
-                self.summary.id,
+                text_utils.terminalSafe(self.summary.id),
                 self.summary.created_at_ms,
                 self.summary.updated_at_ms,
-                self.summary.conversation_language.view(),
+                text_utils.terminalSafe(self.summary.conversation_language.view()),
                 self.summary.history_len,
             },
         );
@@ -5006,12 +5007,13 @@ test "core permissions snapshot text and json stay stable" {
 }
 
 test "permissions snapshot text draws escapes in rules and grants as text" {
+    // ESC, BEL, a C1 CSI, and a BiDi override in each field the text shows.
     const grants = [_]types.PermissionGrant{
-        .{ .tool_name = @constCast("write_file"), .target_path = @constCast("/tmp/workspace/src/\x1b]0;t\x07.zig"), .shell_epoch = 0 },
-        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("/tmp/workspace::make \u{202e}x"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("mcp_\x1b[1mwrite"), .target_path = @constCast("/tmp/workspace/src/\x1b]0;t\x07.zig"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("/tmp/workspace::make \u{009b}31m\u{202e}x"), .shell_epoch = 0 },
     };
     const rules = [_]types.PermissionRule{
-        .{ .permission = @constCast("mcp_\x1b[31mx"), .pattern = @constCast("src/\x1b[2J*"), .action = .allow },
+        .{ .permission = @constCast("mcp_\u{009b}x"), .pattern = @constCast("src/\x1b[2J*"), .action = .allow },
     };
     const snapshot = PermissionsSnapshot{
         .workspace_root = "/tmp/workspace",
@@ -5023,7 +5025,7 @@ test "permissions snapshot text draws escapes in rules and grants as text" {
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
-        "[permissions] mode=auto\n[permissions] configured rules:\n - allow mcp_\\x1b[31mx -> src/\\x1b[2J*\n[permissions] session grants:\n - write_file -> src/\\x1b]0;t\\x07.zig\n - run_command -> /tmp/workspace::make \\u{202e}x\n",
+        "[permissions] mode=auto\n[permissions] configured rules:\n - allow mcp_\\u{009b}x -> src/\\x1b[2J*\n[permissions] session grants:\n - mcp_\\x1b[1mwrite -> src/\\x1b]0;t\\x07.zig\n - run_command -> /tmp/workspace::make \\u{009b}31m\\u{202e}x\n",
         text,
     );
 }
@@ -5416,6 +5418,33 @@ test "core session summary snapshot text and json stay stable" {
     try std.testing.expectEqualStrings(
         "{\"kind\":\"session_summary\",\"id\":\"abc\",\"title\":\"Session title\",\"preview\":\"Session preview\",\"workspace_root\":\"/tmp/workspace\",\"origin_workspace_root\":\"/tmp/origin\",\"created_at_ms\":1,\"updated_at_ms\":2,\"history_len\":3,\"conversation_language\":\"es\"}",
         json,
+    );
+}
+
+test "core session summary text draws escapes in the saved id and language as text" {
+    // A saved file can hold a language with a C1 CSI and a BiDi override;
+    // only ASCII control bytes are refused when it loads.
+    var language: types.ConversationLanguage = .{};
+    const tag = "es\u{009b}31m\u{202e}x";
+    @memcpy(language.bytes[0..tag.len], tag);
+    language.len = tag.len;
+    const summary = session_store.SessionSummary{
+        .id = @constCast("abc\u{202e}"),
+        .workspace_root = @constCast("/tmp/workspace"),
+        .origin_workspace_root = @constCast("/tmp/origin"),
+        .title = @constCast("Session title"),
+        .preview = @constCast("Session preview"),
+        .display_metadata_present = true,
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = language,
+        .history_len = 3,
+    };
+    const text = try (SessionSummarySnapshot{ .summary = summary }).renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(
+        "[session] abc\\u{202e}\ncreated_at_ms: 1\nupdated_at_ms: 2\nlanguage: es\\u{009b}31m\\u{202e}x\nhistory_len: 3\n",
+        text,
     );
 }
 

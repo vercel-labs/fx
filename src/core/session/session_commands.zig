@@ -2298,10 +2298,10 @@ fn formatAllowlistChange(
 
 test "allowlist notices draw escapes in rule names and patterns as text" {
     const alloc = std.testing.allocator;
-    var tool_name = "mcp_x\x1b]0;t\x07".*;
+    var tool_name = "mcp_x\x1b]0;t\x07\u{009b}".*;
     var tool_pattern = "src/\x1b[31m**".*;
     var command_name = "bash".*;
-    var command_pattern = "make \u{202e}x".*;
+    var command_pattern = "make \u{009b}31m\u{202e}x".*;
     const rules = [_]types.PermissionRule{
         .{ .permission = &tool_name, .pattern = &tool_pattern, .action = .allow },
         .{ .permission = &command_name, .pattern = &command_pattern, .action = .allow },
@@ -2310,21 +2310,21 @@ test "allowlist notices draw escapes in rule names and patterns as text" {
     defer status.deinit();
     try writeAllowlistRuleGroups(&status.writer, &rules);
     try std.testing.expectEqualStrings(
-        "  tools:\n    mcp_x\\x1b]0;t\\x07: src/\\x1b[31m**\n  commands:\n    make \\u{202e}x\n",
+        "  tools:\n    mcp_x\\x1b]0;t\\x07\\u{009b}: src/\\x1b[31m**\n  commands:\n    make \\u{009b}31m\\u{202e}x\n",
         status.written(),
     );
 
-    for ([_]AllowlistTarget{
-        .{ .kind = .tool, .category = "mcp_x\x1b]0;t\x07", .pattern = "src/\x1b[31m**" },
-        .{ .kind = .command, .category = "command", .pattern = "make \u{202e}x" },
-        .{ .kind = .url, .category = "url", .pattern = "https://h/\x1b[2J" },
-    }) |target| {
-        const msg = try formatAllowlistChange(alloc, "allowed", target, .user, "");
+    // Each kind of change, with ESC, BEL, a C1 CSI, and a BiDi override.
+    const Case = struct { target: AllowlistTarget, want: []const u8 };
+    for ([_]Case{
+        .{ .target = .{ .kind = .tool, .category = "mcp_x\x1b]0;t\x07", .pattern = "src/\u{009b}31m**" }, .want = "allowed tool mcp_x\\x1b]0;t\\x07: \"src/\\u{009b}31m**\" (scope=global)" },
+        .{ .target = .{ .kind = .command, .category = "command", .pattern = "make \u{202e}x" }, .want = "allowed command: \"make \\u{202e}x\" (scope=global)" },
+        .{ .target = .{ .kind = .url, .category = "url", .pattern = "https://h/\x1b[2J" }, .want = "allowed url: \"https://h/\\x1b[2J\" (scope=global)" },
+        .{ .target = .{ .kind = .web_fetch_domain, .category = "web-fetch-domain", .pattern = "h\u{009b}.example\u{202e}" }, .want = "allowed web-fetch-domain: \"h\\u{009b}.example\\u{202e}\" (scope=global)" },
+    }) |case| {
+        const msg = try formatAllowlistChange(alloc, "allowed", case.target, .user, "");
         defer alloc.free(msg);
-        try std.testing.expect(std.mem.findScalar(u8, msg, 0x1b) == null);
-        try std.testing.expect(std.mem.findScalar(u8, msg, 0x07) == null);
-        try std.testing.expect(std.mem.find(u8, msg, "\u{202e}") == null);
-        try std.testing.expect(std.mem.find(u8, msg, "\\x1b") != null or std.mem.find(u8, msg, "\\u{202e}") != null);
+        try std.testing.expectEqualStrings(case.want, msg);
     }
 }
 
