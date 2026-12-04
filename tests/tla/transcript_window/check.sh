@@ -5,5 +5,5 @@
 # the tests/tla/<area>/check.sh entry point that runs it. With --ci it leaves
 # out the planted bugs and the run of the built fx, as CI does.
 set -euo pipefail
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 exec bun run verify "$@"

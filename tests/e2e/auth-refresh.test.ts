@@ -30,7 +30,7 @@ import {
   unauthorized,
   writeFxLogin as writeSharedFxLogin,
 } from "./fx-login-fakes";
-import { logLines, savedSessionIds } from "./saved-sessions";
+import { endedLogLines, savedSessionIds } from "./saved-sessions";
 import {
   authPath,
   barrier,
@@ -466,7 +466,7 @@ for (const provider of ["codex", "grok"] as const) {
         expect(titleAuthorizations[1]).toContain(fresh);
         expect(tokenRequests).toBe(0);
         const titles = savedSessionIds(home).flatMap((id) =>
-          (logLines(home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").map((line) => line.value)
+          (endedLogLines(home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").map((line) => line.value)
         );
         expect(titles.at(-1)).toBe("Renderer Loop Refactor");
       } finally {

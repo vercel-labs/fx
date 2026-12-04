@@ -55,7 +55,6 @@ const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const context_contract = @import("../workspace/context_contract.zig");
-const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const test_builtin_gateway = if (@import("builtin").is_test)
     @import("../../builtins/gateway.zig")
@@ -612,6 +611,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagent_status_renderer = app_callbacks.Bindings(App).subagentStatusRenderer(agent),
                 .lifecycle_view = app.lifecycle_view,
                 .lifecycle_scope = lifecycleContext(app, agent).scope,
+                .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .user_turn_id = agent.worker.activeTurnId(),
             };
             if (comptime @hasField(App, "web_fetch_runtime")) {
@@ -1378,6 +1378,12 @@ pub fn Runtime(comptime App: type) type {
             // prompt when the turn started, so the turn context names what its
             // requests use. Null between turns.
             const turn_selection = agent.worker.activeTurnSelection();
+            // The level those requests run at for the turn's effort, read as
+            // the request reads the model's levels (`model_capabilities.effectiveEffort`).
+            var runs_at: types.ReasoningEffort = .auto;
+            if (turn_selection) |selection| {
+                runs_at = model_capabilities.effectiveEffort(app_callbacks.Bindings(App).agentAvailableModelCapabilities(@ptrCast(agent), model), selection.effort);
+            }
             try app.contextRegistry().appendDefaultTransient(.{
                 .workspace_root = workspace.root,
                 .host_workspace = if (host_workspace) |info| .{
@@ -1392,7 +1398,7 @@ pub fn Runtime(comptime App: type) type {
                 .subagents = subagents,
                 .turn_selection = if (turn_selection) |*selection| .{
                     .provider = selection.provider.label(),
-                    .effort = selection.effort.label(),
+                    .effort = runs_at.label(),
                     .fast_mode = selection.fast_mode,
                     .ultrafast_mode = selection.ultrafast_mode,
                 } else null,
@@ -1461,23 +1467,6 @@ pub fn Runtime(comptime App: type) type {
                 app.writeDomainNotice(.{ .topic = "context", .tone = .neutral, .body = body }, true) catch |write_err|
                     debug_trace.logf("context", "event=missing_instructions_notice_failed err={s}", .{@errorName(write_err)});
             };
-        }
-
-        pub fn fetchModelIds(
-            app: *App,
-            provider: model_catalog.Provider,
-            catalog_endpoint: []const u8,
-        ) !std.ArrayList([]u8) {
-            const result = model_catalog.fetchWithPublicFallback(provider, app.alloc, .{
-                .access = app.auth.modelCatalogAccess(),
-                .endpoint = catalog_endpoint,
-            });
-            var catalog = switch (result) {
-                .loaded => |loaded| loaded.catalog,
-                .failed => |failed| return failed.failure.asError(),
-            };
-            defer model_catalog.freeModelCatalog(app.alloc, &catalog);
-            return model_catalog.projectModelIds(app.alloc, catalog.items);
         }
 
         pub fn processQueuedPrompt(
@@ -1693,6 +1682,7 @@ pub fn Runtime(comptime App: type) type {
                 .account_id = job.account_id,
                 .gateway_team = job.gateway_team,
                 .session_id = app_session_runtime.Runtime(App).activeSessionId(agent),
+                .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .retry_count = gateway_retry_count,
                 .provider_options = provider_options,
                 .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),
@@ -1773,6 +1763,7 @@ pub fn Runtime(comptime App: type) type {
                 .outcome_allocator = app.alloc,
                 .user_hooks = userHooks(app),
                 .trust_required = true,
+                .parent_session_id = run.admission.parent_id,
             };
             return .{
                 .view = app.lifecycle_view,
@@ -2819,68 +2810,6 @@ fn testAgentStreamProvider(stream_fn: agent_stream_provider.StreamFn) agent_stre
     var provider = test_builtin_gateway.agent_stream_provider;
     provider.stream_fn = stream_fn;
     return provider;
-}
-
-const TestCatalogProvider = struct {
-    saw_expected_input: bool = false,
-
-    fn appendEntry(
-        alloc: Allocator,
-        catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
-        id_text: []const u8,
-    ) !void {
-        const id = try alloc.dupe(u8, id_text);
-        errdefer alloc.free(id);
-        const model_type = try alloc.dupe(u8, "language");
-        errdefer alloc.free(model_type);
-        try catalog.append(alloc, .{ .id = id, .model_type = model_type });
-    }
-
-    fn fetch(
-        raw_context: ?*anyopaque,
-        alloc: Allocator,
-        input: model_catalog.FetchInput,
-    ) Allocator.Error!model_catalog.ProviderResult {
-        const self: *TestCatalogProvider = @ptrCast(@alignCast(raw_context.?));
-        self.saw_expected_input =
-            std.mem.eql(u8, input.access.authorizationCredential() orelse "", "api-key") and
-            input.access.teamContext() == null and
-            input.access.credentialSource() == .ai_gateway_api_key and
-            std.mem.eql(u8, input.endpoint, "/catalog") and
-            input.cancel_flag == null and
-            input.view == .full;
-
-        var catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
-        errdefer model_catalog.freeModelCatalog(alloc, &catalog);
-        try appendEntry(alloc, &catalog, "provider/first");
-        try appendEntry(alloc, &catalog, "provider/second");
-        return .{ .catalog = catalog };
-    }
-};
-
-test "app model id loading uses the injected catalog provider" {
-    const alloc = std.testing.allocator;
-    var app = try FakeApp.init(alloc);
-    defer app.deinit();
-    var test_provider = TestCatalogProvider{};
-
-    var ids = try Runtime(FakeApp).fetchModelIds(
-        &app,
-        .{
-            .context = @ptrCast(&test_provider),
-            .fetch_fn = TestCatalogProvider.fetch,
-        },
-        "/catalog",
-    );
-    defer {
-        for (ids.items) |id| alloc.free(id);
-        ids.deinit(alloc);
-    }
-
-    try std.testing.expect(test_provider.saw_expected_input);
-    try std.testing.expectEqual(@as(usize, 2), ids.items.len);
-    try std.testing.expectEqualStrings("provider/first", ids.items[0]);
-    try std.testing.expectEqualStrings("provider/second", ids.items[1]);
 }
 
 test "a saved write or edit call names the path its arguments give" {
@@ -4537,7 +4466,20 @@ test "a cancel during a child's expired Codex login refresh ends the child's run
         .provider = .codex,
     });
     defer admission.deinit(alloc);
-    var cancel = std.atomic.Value(bool).init(true);
+    var cancel = std.atomic.Value(bool).init(false);
+    const GatedRefresh = struct {
+        cancel: *std.atomic.Value(bool),
+
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            self.cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            return error.TestUnexpectedResult;
+        }
+    };
+    var refresh: GatedRefresh = .{ .cancel = &cancel };
+    app.auth.oauth_transport = .{ .context = &refresh, .execute_fn = GatedRefresh.execute };
 
     try std.testing.expectError(error.Cancelled, Runtime(FakeApp).prepareChildRunBase(
         &app,

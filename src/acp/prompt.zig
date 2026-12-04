@@ -1160,6 +1160,7 @@ const AcpContext = struct {
                 .workspace_root = session.workspace_root,
                 .session_id = session.session_id,
             },
+            .agent_trace = .{ .kind = .main },
         };
         if (comptime !host_target.is_wasm) {
             if (self.mcpHost()) |h| h.catalog.wire(&tc);
@@ -1993,6 +1994,8 @@ fn handleManualCompact(
         .account_id = sign_in.account_id,
         .gateway_team = sign_in.gateway_team,
         .session_id = session.session_id,
+        // /compact runs on the ACP session itself, which is always the main agent.
+        .agent_trace = .{ .kind = .main },
         .retry_count = state.cfg.gateway_retry_count,
         .provider_options = provider_options,
         .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),
@@ -5476,21 +5479,23 @@ pub fn sendSettingsHookNotices(
     }
 }
 
-/// Shows the refused `FX_GATEWAY_BASE_URL` warning once per process, on the first session that starts. A client without
-/// `session.notices` gets nothing: agent text outside a turn would show as a stray message.
-pub fn sendGatewayBaseUrlWarning(state: *server.ServerState, session_id: []const u8) void {
+/// Shows the startup notes once per process, on the first session that starts, each as a warning or an info notice.
+/// A client without `session.notices` gets none: agent text outside a turn would show as a stray message.
+pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void {
     if (comptime host_target.is_wasm) return;
-    const text = state.gateway_base_url_warning orelse return;
-    state.gateway_base_url_warning = null;
-    defer state.alloc.free(text);
+    const notes = state.startup_notes.items;
+    if (notes.len == 0) return;
+    defer state.clearStartupNotes();
     if (!state.client_notices) {
-        debug_trace.logf("acp", "kept gateway warning off ACP: client has no notices: bytes={d}", .{text.len});
+        debug_trace.logf("acp", "kept startup notes off ACP: client has no notices: count={d}", .{notes.len});
         return;
     }
     var ctx: AcpContext = .{ .alloc = state.alloc, .state = state, .session_id = session_id };
-    ctx.sendNotice(.warning, text) catch |err| {
-        debug_trace.logf("acp", "dropped gateway warning for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-    };
+    for (notes) |note| {
+        ctx.sendNotice(if (note.warning) .warning else .info, note.text) catch |err| {
+            debug_trace.logf("acp", "dropped startup note for ACP: bytes={d}: {s}", .{ note.text.len, @errorName(err) });
+        };
+    }
 }
 
 /// ACP sends a notice as plain text, so the topic is not shown.
@@ -7551,7 +7556,7 @@ fn testModelPromptOverlay(model: []const u8) ?[]const u8 {
     return if (std.mem.eql(u8, model, "test-model")) "ACP test model overlay" else null;
 }
 
-fn testServerConfig() server.Config {
+pub fn testServerConfig() server.Config {
     return .{
         .default_model = "test-model",
         .default_agent_step_limit = 4,

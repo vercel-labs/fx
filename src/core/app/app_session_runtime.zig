@@ -1390,6 +1390,11 @@ pub fn Runtime(comptime App: type) type {
                 try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
                 beginLiveSessionCancellation(app, agent);
             }
+            // The switch goes ahead now: a `/model <name>` still waiting for
+            // the catalog was for the chat that closes, and the facts loop
+            // drops it with a notice. A deferred or cancelled handoff above
+            // keeps the chat, and the name with it.
+            if (comptime @hasDecl(App, "markHeldModelQueryStale")) app.markHeldModelQueryStale();
             carryUnpaintedSaveFailure(agent, unpainted_save_failure);
             errdefer noteSwitchSaveFailure(app, agent);
             retireLiveSessionCompaction(agent);
@@ -1481,14 +1486,18 @@ pub fn Runtime(comptime App: type) type {
             if (!first.session_persistence.interrupted_turn_hint_pending) return;
             if (app.shell.render_requests.hasReason(.first_frame)) return;
             first.session_persistence.interrupted_turn_hint_pending = false;
+            if (!@import("app_agents_runtime.zig").Runtime(App).firstOpen(app)) {
+                debug_trace.logf("session", "event=interrupted_turn_hint_dropped reason=first_instance_closed", .{});
+                return;
+            }
             const v2_store = first.session_persistence.v2_store orelse return;
             if (!session_adapter.hasInterruptedTurn(v2_store, app.alloc, app.workspace_root)) return;
             debug_trace.logf("session", "event=interrupted_turn_hint", .{});
-            app.writeDomainNotice(.{
+            app_worker_runtime.Runtime(App).pushSemanticNotice(app, first, .{
                 .topic = "session",
                 .tone = .neutral,
                 .body = "Interrupted turn · /resume to continue",
-            }, true) catch |err| {
+            }) catch |err| {
                 debug_trace.logf("session", "event=interrupted_turn_hint_failed err={s}", .{@errorName(err)});
             };
         }
@@ -2196,11 +2205,13 @@ pub fn Runtime(comptime App: type) type {
             try agent.session_persistence.pending_input_restore.queue(v2.id(), reader);
         }
 
+        /// The resumed flow's first frame has not committed yet, or a frame
+        /// is still being repaired.
         fn resumeHandoffPending(app: *const App) bool {
             if (comptime !@hasField(App, "shell")) return false;
             const Shell = @TypeOf(app.shell);
-            if (comptime @hasDecl(Shell, "pendingResumeFlow")) {
-                if (app.shell.pendingResumeFlow().len > 0) return true;
+            if (comptime @hasField(Shell, "installed_flow_unwritten")) {
+                if (app.shell.installed_flow_unwritten) return true;
             }
             if (comptime @hasDecl(Shell, "transcriptCommitDiagnostic")) {
                 if (app.shell.transcriptCommitDiagnostic().state == .recovering) return true;
@@ -13499,6 +13510,31 @@ test "session picker navigation clamps at both ends instead of wrapping" {
     try std.testing.expectEqual(@as(usize, 1), picker.selected);
 }
 
+test "a session picker move starts from the rows a short terminal draws" {
+    const alloc = std.testing.allocator;
+    var picker: SessionPicker = .{ .active = true, .load_state = .ready };
+    defer picker.deinit(alloc);
+    for ([_][]const u8{ "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9" }) |id| {
+        var summary = session_store.SessionSummary{
+            .id = try alloc.dupe(u8, id),
+            .created_at_ms = 0,
+            .updated_at_ms = 0,
+            .conversation_language = session_runtime.ConversationLanguage.literal("en"),
+            .history_len = 1,
+        };
+        defer summary.deinit(alloc);
+        try picker.appendSummary(alloc, &summary);
+    }
+
+    // Opened on the fifth session with six rows, the window starts at 0;
+    // three rows draw it from the third. Up stays inside the drawn rows.
+    picker.selected = 4;
+    picker.window_start = 0;
+    try std.testing.expect(picker.moveVisibleItems(-1, 3));
+    try std.testing.expectEqual(@as(usize, 3), picker.selected);
+    try std.testing.expectEqual(@as(usize, 2), picker.window_start);
+}
+
 test "session picker selects the first visible session from a loaded page" {
     try std.testing.expectEqual(
         @as(usize, 10),
@@ -15941,7 +15977,7 @@ test "eb03: restore result is held while recovering and applied on first poll af
     const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
     try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
 
-    // Install a tall resume projection so `pendingResumeFlow()` is active until handoff completes.
+    // Install a resume projection: its flow owes every row until its first frame commits.
     var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &app.shell, 0, 1);
     errdefer projection.deinit();
     _ = try projection.appendRawClassified("resumed line\n", .unknown_raw);
@@ -15951,15 +15987,15 @@ test "eb03: restore result is held while recovering and applied on first poll af
     try app.agent().session_persistence.pending_input_restore.startQueued();
     restore_test_controls.awaitRunning(&app.agent().session_persistence.pending_input_restore);
 
-    // Poll while handoff is still pending: result must be held, composer empty, no restore notice.
+    // Poll before the first frame commits: result must be held, composer empty, no restore notice.
     const notices_before = app.notices.items.len;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
     try std.testing.expect(app.agent().session_persistence.pending_input_restore.isActive());
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before, app.notices.items.len);
 
-    // Clear the pending resume source to simulate handoff completion; next poll applies it at once.
-    _ = app.shell.releaseUnpaintedResumeSource(alloc);
+    // The first frame's commit ends the unwritten state; next poll applies it at once.
+    app.shell.installed_flow_unwritten = false;
     try Runtime(TestApp).pollPendingInputRestore(&app, (&app).agent());
     try std.testing.expect(!app.agent().session_persistence.pending_input_restore.isActive());
     try std.testing.expectEqualStrings("held until handoff", app.input_runtime.edit_state.input.items);
@@ -16389,6 +16425,128 @@ test "a deferred Rex session rename with no open instance is traced and sent now
 
     try std.testing.expectEqual(@as(usize, 0), app.rex_rename.requests);
     try std.testing.expect(std.mem.find(u8, trace, "rename dropped reason=no_open_instance") != null);
+}
+
+test "a Rex session rename with no open instance is traced and sent nowhere" {
+    const alloc = std.testing.allocator;
+    var app: RexRenameApp = .{ .instances = .{ .first_open = false } };
+    defer app.main_agent.session_title.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+    try app.main_agent.session_title.appendSlice(alloc, "first title");
+
+    var capture = try TraceCapture.start(alloc, "rex_rename");
+    defer capture.deinit(alloc);
+    defer debug_trace.resetForTest();
+    Runtime(RexRenameApp).renameRexSession(&app, &app.main_agent);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqual(@as(usize, 0), app.rex_rename.requests);
+    try std.testing.expect(std.mem.find(u8, trace, "rename dropped reason=no_open_instance") != null);
+}
+
+/// A v2 store under `root` whose workspace holds a session a closed window
+/// left open, so `hasInterruptedTurn` reports an interrupted turn. The
+/// caller frees the store with `deinit` and `destroy`.
+fn openInterruptedStore(alloc: Allocator, root: []const u8) !*session_adapter.Store {
+    const store = try alloc.create(session_adapter.Store);
+    errdefer alloc.destroy(store);
+    store.* = try session_adapter.Store.open(alloc, root);
+    errdefer store.deinit(alloc);
+    var model = "m".*;
+    const session = try session_adapter.Session.create(alloc, store, root, .app, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = .literal("en"),
+        .permission_state = .{},
+    });
+    try session.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    session.close();
+    return store;
+}
+
+const InterruptedHintApp = struct {
+    alloc: Allocator = std.testing.allocator,
+    workspace_root: []const u8 = "/Users/example/project",
+    main_agent: agents.Agent = .{},
+    screen_owner: ?*agents.Agent = null,
+    shell: struct {
+        render_requests: struct {
+            pub fn hasReason(_: *const @This(), _: anytype) bool {
+                return false;
+            }
+        } = .{},
+    } = .{},
+    instances: struct { first_open: bool = true } = .{},
+    notices: usize = 0,
+
+    pub fn writeDomainNotice(self: *@This(), _: anytype, _: bool) !void {
+        self.notices += 1;
+    }
+};
+
+test "an interrupted turn hint goes to the first instance's queue while another instance is on show" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const store = try openInterruptedStore(alloc, root);
+    defer {
+        store.deinit(alloc);
+        alloc.destroy(store);
+    }
+
+    var app: InterruptedHintApp = .{ .workspace_root = root };
+    var shown: agents.Agent = .{};
+    app.screen_owner = &shown;
+    app.main_agent.session_persistence.v2_store = store;
+    app.main_agent.session_persistence.interrupted_turn_hint_pending = true;
+
+    Runtime(InterruptedHintApp).collectInterruptedTurnHint(&app);
+
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    try std.testing.expect(!app.main_agent.session_persistence.interrupted_turn_hint_pending);
+    var events = app.main_agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 1), events.items.len);
+    try std.testing.expectEqualStrings("Interrupted turn · /resume to continue", events.items[0].semantic_notice.body);
+    var shown_events = shown.worker.takeEvents();
+    defer shown_events.deinit(std.heap.c_allocator);
+    defer for (shown_events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 0), shown_events.items.len);
+}
+
+test "an interrupted turn hint is dropped with a trace when the first instance has closed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const store = try openInterruptedStore(alloc, root);
+    defer {
+        store.deinit(alloc);
+        alloc.destroy(store);
+    }
+
+    var app: InterruptedHintApp = .{ .workspace_root = root, .instances = .{ .first_open = false } };
+    app.main_agent.session_persistence.v2_store = store;
+    app.main_agent.session_persistence.interrupted_turn_hint_pending = true;
+
+    var capture = try TraceCapture.start(alloc, "session");
+    defer capture.deinit(alloc);
+    defer debug_trace.resetForTest();
+    Runtime(InterruptedHintApp).collectInterruptedTurnHint(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    try std.testing.expect(!app.main_agent.session_persistence.interrupted_turn_hint_pending);
+    var events = app.main_agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 0), events.items.len);
+    try std.testing.expect(std.mem.find(u8, trace, "event=interrupted_turn_hint_dropped reason=first_instance_closed") != null);
 }
 
 test "app_session_runtime says again that persistence is degraded when the warning could not be written" {

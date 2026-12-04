@@ -9,12 +9,13 @@ export LC_ALL=C
 # report prints a finding with its control bytes and the bytes that are not
 # UTF-8 written as \xNN, so a path or a line from the repository cannot drive
 # the terminal. It is sourced by this script's own folder, which the tests run
-# from outside of.
+# from outside of, as an absolute path: a relative one can start with -, and
+# source has no -- in POSIX sh.
 # shellcheck source=scripts/zig-imports.sh
-source "$(dirname "${BASH_SOURCE[0]}")/zig-imports.sh"
+source "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/." && pwd)/zig-imports.sh"
 
 repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+CDPATH='' cd -- "$repo_root"
 
 # -a reads binary files, such as saved fuzz inputs, as text, so the
 # allowed paths in them are filtered like any other line. -o prints each

@@ -5216,6 +5216,7 @@ const CacheWarmingRequest = struct {
     provider: agent_stream_provider.Provider,
     body: ?[]const u8,
     session_id: ?[]const u8,
+    agent_trace: agent_stream_provider.AgentTrace,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]const u8,
@@ -5238,6 +5239,7 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .provider = request.provider,
         .model = request.candidate.model,
         .session_id = request.session_id,
+        .agent_trace = request.agent_trace,
         .body = body,
         .api_key = request.api_key,
         .credential_source = request.credential_source,
@@ -7758,6 +7760,122 @@ test "request capabilities resolve before capacity planning and Vision routing" 
     ));
 }
 
+const HistoryProjectionTrace = struct {
+    enabled: bool = false,
+    interrupted_turns: usize = 0,
+    partial_interrupted_closures: usize = 0,
+    history_turn_kinds: []const u8 = "",
+
+    fn begin(
+        arena: Allocator,
+        ctx: TraceContext,
+        active_history: []const types.HistoryTurn,
+        gateway_messages_before: usize,
+    ) Allocator.Error!HistoryProjectionTrace {
+        if (!debug_trace.isScopeEnabled("history")) return .{};
+        const trace: HistoryProjectionTrace = .{
+            .enabled = true,
+            .interrupted_turns = runtime_interruption.countInterruptedHistory(active_history),
+            .partial_interrupted_closures = runtime_interruption.countPartialTextInterruptedClosures(active_history),
+            .history_turn_kinds = try runtime_telemetry.formatHistoryTurnKinds(arena, active_history),
+        };
+        debug_trace.eventf(
+            "history",
+            "projection_start",
+            ctx,
+            "history_turns={d} gateway_messages_before={d} interrupted_turns={d} history_turn_kinds={s}",
+            .{ active_history.len, gateway_messages_before, trace.interrupted_turns, trace.history_turn_kinds },
+        );
+        return trace;
+    }
+
+    fn end(
+        self: HistoryProjectionTrace,
+        arena: Allocator,
+        ctx: TraceContext,
+        active_history_len: usize,
+        stable_prefix_len: usize,
+        history_messages: []const ChatMessage,
+    ) Allocator.Error!void {
+        if (!self.enabled) return;
+        const projected_roles = try runtime_telemetry.formatMessageRoles(arena, history_messages);
+        debug_trace.eventf(
+            "history",
+            "projection_end",
+            ctx,
+            "history_turns={d} gateway_messages={d} added_gateway_messages={d} interrupted_turns={d} history_turn_kinds={s} projected_message_roles={s} partial_interrupted_closures={d}",
+            .{
+                active_history_len,
+                stable_prefix_len + history_messages.len,
+                history_messages.len,
+                self.interrupted_turns,
+                self.history_turn_kinds,
+                projected_roles,
+                self.partial_interrupted_closures,
+            },
+        );
+    }
+};
+
+test "HistoryProjectionTrace skips formatting allocation when history scope is off or filtered" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const filtered_path = try std.Io.Dir.path.join(alloc, &.{ root, "filtered.log" });
+    defer alloc.free(filtered_path);
+    const enabled_path = try std.Io.Dir.path.join(alloc, &.{ root, "history.log" });
+    defer alloc.free(enabled_path);
+
+    const history = [_]types.HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("turn one") },
+            .assistant = @constCast("reply one"),
+        } },
+        .{ .interrupted = .{
+            .user = .{ .text = @constCast("turn two") },
+            .assistant = @constCast("partial"),
+        } },
+    };
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "turn one" },
+        .{ .role = .assistant, .content = "reply one" },
+        .{ .role = .user, .content = "turn two" },
+    };
+    const ctx: TraceContext = .{ .turn_id = 2 };
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    // Off: both begin and end skip allocation.
+    const off_trace = try HistoryProjectionTrace.begin(std.testing.failing_allocator, ctx, &history, 4);
+    try off_trace.end(std.testing.failing_allocator, ctx, history.len, 4, &messages);
+
+    // Filtered out (mcp): both begin and end skip allocation and write nothing.
+    try debug_trace.configureForTestWithScopes(alloc, filtered_path, "mcp");
+    const filtered_trace = try HistoryProjectionTrace.begin(std.testing.failing_allocator, ctx, &history, 4);
+    try filtered_trace.end(std.testing.failing_allocator, ctx, history.len, 4, &messages);
+    debug_trace.shutdown();
+    const filtered_bytes = try tmp.dir.readFileAlloc(std.testing.io, "filtered.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_bytes);
+    try std.testing.expectEqualStrings("", filtered_bytes);
+
+    // Enabled (history): emits both projection_start and projection_end lines.
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, enabled_path, "history");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const on_trace = try HistoryProjectionTrace.begin(arena, ctx, &history, 4);
+    try on_trace.end(arena, ctx, history.len, 4, &messages);
+    debug_trace.shutdown();
+    const enabled_bytes = try tmp.dir.readFileAlloc(std.testing.io, "history.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_bytes);
+    try std.testing.expect(std.mem.find(u8, enabled_bytes, "[history] event=projection_start turn_id=2 history_turns=2 gateway_messages_before=4 interrupted_turns=1 history_turn_kinds=assistant,interrupted") != null);
+    try std.testing.expect(std.mem.find(u8, enabled_bytes, "[history] event=projection_end turn_id=2 history_turns=2 gateway_messages=7 added_gateway_messages=3 interrupted_turns=1 history_turn_kinds=assistant,interrupted projected_message_roles=user,assistant,user partial_interrupted_closures=1") != null);
+}
+
 /// A model that takes effort updates but still lists no efforts after the
 /// lookup, because the catalog failed or does not list it, gets no anchor and
 /// no update, so its requests leave out what the session saved (R3.8).
@@ -8365,23 +8483,7 @@ fn processQueuedPromptInner(
         markCacheBreakpoint(stable_prefix.items[start..]);
     }
     const active_history = job.history;
-    const history_trace = debug_trace.isScopeEnabled("history");
-    var interrupted_turns: usize = 0;
-    var partial_interrupted_closures: usize = 0;
-    var history_turn_kinds: []const u8 = "";
-    if (history_trace) {
-        const history_messages_before = stable_prefix.items.len;
-        interrupted_turns = runtime_interruption.countInterruptedHistory(active_history);
-        partial_interrupted_closures = runtime_interruption.countPartialTextInterruptedClosures(active_history);
-        history_turn_kinds = try runtime_telemetry.formatHistoryTurnKinds(arena, active_history);
-        debug_trace.eventf(
-            "history",
-            "projection_start",
-            finish_trace.ctx,
-            "history_turns={d} gateway_messages_before={d} interrupted_turns={d} history_turn_kinds={s}",
-            .{ active_history.len, history_messages_before, interrupted_turns, history_turn_kinds },
-        );
-    }
+    const history_trace = try HistoryProjectionTrace.begin(arena, finish_trace.ctx, active_history, stable_prefix.items.len);
     // A resumed request continues the turn fx stopped, so the stopped turn is
     // projected without its abort note, as a steering continuation is, and
     // superseded resumes are dropped. A turn that continues a stopped one
@@ -8406,16 +8508,7 @@ fn processQueuedPromptInner(
         );
     }
     try projectEmptyHistoryReplay(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = job.model }, history_messages.items);
-    if (history_trace) {
-        const projected_roles = try runtime_telemetry.formatMessageRoles(arena, history_messages.items);
-        debug_trace.eventf(
-            "history",
-            "projection_end",
-            finish_trace.ctx,
-            "history_turns={d} gateway_messages={d} added_gateway_messages={d} interrupted_turns={d} history_turn_kinds={s} projected_message_roles={s} partial_interrupted_closures={d}",
-            .{ active_history.len, stable_prefix.items.len + history_messages.items.len, history_messages.items.len, interrupted_turns, history_turn_kinds, projected_roles, partial_interrupted_closures },
-        );
-    }
+    try history_trace.end(arena, finish_trace.ctx, active_history.len, stable_prefix.items.len, history_messages.items);
     for (job.grants) |grant| {
         try local_grants.append(arena, .{ .tool_name = grant.tool_name, .target_path = grant.target_path, .shell_epoch = grant.shell_epoch });
     }
@@ -8632,14 +8725,15 @@ fn appendAuthorizedVisionAttemptIds(
     {
         return false;
     }
+    var request_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer request_arena.deinit();
     const request = runtime_vision_contracts.parse_vision_request(
-        alloc,
+        request_arena.allocator(),
         call.arguments_json,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
-    defer request.deinit(alloc);
     const image_ids = request.image_ids() orelse return false;
     const authorized = image_attachments.resolve_authorized_images(
         alloc,
@@ -10921,6 +11015,7 @@ fn processQueuedPromptLoop(
                         .account_id = job.account_id,
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
+                        .agent_trace = lifecycle.agentTrace(),
                         .retry_count = config.gateway_retry_count,
                         .provider_options = request_data.provider_options,
                         .max_output_tokens = request_data.max_output_tokens,
@@ -11265,6 +11360,7 @@ fn processQueuedPromptLoop(
                         .tenant_context = job.gateway_team,
                     } },
                 .session_id = lifecycle.scope.session_id,
+                .agent_trace = lifecycle.agentTrace(),
                 .model = gateway_model,
                 .retry_count = config.gateway_retry_count,
                 .instructions = request_data.instructions,
@@ -11573,6 +11669,7 @@ fn processQueuedPromptLoop(
                     .provider = deps.agent_stream_provider,
                     .body = prepared_request_body,
                     .session_id = lifecycle.scope.session_id,
+                    .agent_trace = lifecycle.agentTrace(),
                     .api_key = active_api_key,
                     .credential_source = job.credential_source,
                     .account_id = job.account_id,
@@ -16390,6 +16487,29 @@ test "malformed duplicate unauthorized and path Vision calls settle no image ids
         &catalog,
     ));
     try std.testing.expectEqual(@as(usize, 0), settled_ids.items.len);
+}
+
+test "Vision attempt ids keep the parsed request out of the turn arena" {
+    const padded = "{\"focus\":\"x\",\"paths\":[\"a.png\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    var settled_ids: std.ArrayList(usize) = .empty;
+    defer settled_ids.deinit(std.testing.allocator);
+
+    const refused = ToolCall{
+        .id = "vision-padded",
+        .name = "vision",
+        .arguments_json = padded,
+        .argument_integrity = .valid,
+        .provenance = .fx_local,
+    };
+    try std.testing.expect(!try appendAuthorizedVisionAttemptIds(
+        turn.allocator(),
+        &settled_ids,
+        refused,
+        &.{},
+    ));
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "eb03: append_steering_guidance carries SteeringMessage.input_id onto ChatMessage" {

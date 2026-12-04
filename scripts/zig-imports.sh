@@ -17,7 +17,7 @@ export LC_ALL=C
 # it by a relative path and then change folder, so the functions below must
 # not look it up again. CDPATH is cleared for this cd, which would otherwise
 # print the folder it enters and add it to the path.
-zig_imports_home="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+zig_imports_home="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/." && pwd)"
 
 # A folder for the lists of imports a check saves, removed when it exits. A
 # list holds NUL bytes, which a shell variable cannot.
@@ -90,7 +90,7 @@ sys.stdout.buffer.write("".join(f"{name}:{display(line)}\n" for line in text.spl
 # bytes that are not UTF-8 written as \xNN, the rule of display in
 # zig_imports.py, so a file name or a source line cannot drive the terminal.
 report() {
-  python3 -c '
+  python3 -B -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 from zig_imports import display

@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { jpegHeader, paddedPng, solidPng } from "./fixtures/image-encoding";
-import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 
 const TIMEOUT = 15_000;
@@ -4209,4 +4209,155 @@ describe("request size budget", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT * 3);
+});
+
+// AI Gateway tells the main agent's requests from a subagent's by the agent
+// trace headers, and a Vision request is the sending agent's too.
+describe("vision: agent trace headers", () => {
+  const SUB_MARK = "You are the subagent";
+  const isVision = (body: string) => body.includes('"type":"file"');
+  const traceOf = (headers: Headers) => ({
+    session: headers.get("x-session-id"),
+    trace: headers.get("x-ai-trace-id"),
+    kind: headers.get("x-ai-trace-kind"),
+    parent: headers.get("x-ai-parent-trace-id"),
+  });
+  const visionModels = {
+    models: [
+      { id: GEMINI_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] },
+      { id: GLM_MODEL, type: "language", tags: ["tool-use"] },
+    ],
+  };
+  const traceEnv = (root: ReturnType<typeof createIsolatedRoot>, gateway: { baseUrl: string; chatUrl: string }) => ({
+    HOME: root.home,
+    AI_GATEWAY_API_KEY: "fake-vision-trace-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_MODEL: GLM_MODEL,
+    FX_PERMISSION_MODE: "full-access",
+  });
+
+  test("the main agent's Vision request names the main agent", async () => {
+    const root = createIsolatedRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (isVision(body)) return sseText(visionResult(1, "FX LOGO"));
+      if (body.includes('"main_vision"')) return sseText("MAIN_VISION_DONE");
+      return sseToolCall("vision", { image_ids: [1], focus: "describe the image" }, "main_vision");
+    }, visionModels);
+    try {
+      const result = await runFx(["ask", "--json", "--image", IMAGE_PATH, "Describe the attached image."], {
+        cwd: root.workspace,
+        env: traceEnv(root, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      const json = parseFxJson(result);
+      expect(json.output).toContain("MAIN_VISION_DONE");
+      const mainId = json.session_id as string;
+      const vision = gateway.requests.filter((request) => isVision(request.body));
+      expect(vision).toHaveLength(1);
+      expect(vision[0]!.headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
+      expect(traceOf(vision[0]!.headers)).toEqual({ session: mainId, trace: mainId, kind: "main", parent: null });
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("the TUI's Vision requests name the main agent, and a hosted subagent with its parent", async () => {
+    const root = createIsolatedRoot();
+    copyFileSync(IMAGE_PATH, join(root.workspace, "logo.png"));
+    // The child's first answer waits until the test has seen main's turn end,
+    // so the child reads the image only after main stopped waiting for it.
+    let releaseChild!: () => void;
+    const childReleased = new Promise<void>((resolve) => { releaseChild = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (isVision(body)) return sseText(visionResult(1, "FX LOGO"));
+      if (body.includes(SUB_MARK)) {
+        if (body.includes('"tui_child_vision"')) return sseText("TUI_CHILD_DONE");
+        await childReleased;
+        return sseToolCall("vision", { paths: ["logo.png"], focus: "describe the image" }, "tui_child_vision");
+      }
+      if (body.includes("TUI_VISION_DELEGATE")) {
+        // The subagent runs in the background: main ends its turn, and the
+        // child's report starts main's next one.
+        if (body.includes("TUI_CHILD_DONE")) return sseText("TUI_DELEGATE_DONE");
+        if (body.includes('"tui_delegate"')) return sseText("TUI_WAITING_FOR_CHILD");
+        return sseToolCall("subagent", { request: { action: "message", agent: "worker", message: "Describe logo.png." } }, "tui_delegate");
+      }
+      if (body.includes('"tui_main_vision"')) return sseText("TUI_MAIN_VISION_DONE");
+      return sseToolCall("vision", { paths: ["logo.png"], focus: "describe the image" }, "tui_main_vision");
+    }, visionModels);
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: { ...traceEnv(root, gateway), FX_AUTO_UPGRADE: "0", NO_COLOR: "1" },
+        width: 120,
+        height: 40,
+      });
+      await session.waitForPane(hasEmptyComposer, TIMEOUT);
+      // No file name in the prompt: the composer would attach a named image, and
+      // this turn reads the image through Vision's paths.
+      await session.sendText("TUI_VISION_MAIN describe the workspace image");
+      await session.waitForReplyAndTurnEnd("TUI_MAIN_VISION_DONE", TIMEOUT);
+      await session.sendText("TUI_VISION_DELEGATE now");
+      await session.waitForReplyAndTurnEnd("TUI_WAITING_FOR_CHILD", TIMEOUT);
+      releaseChild();
+      await session.waitForReplyAndTurnEnd("TUI_DELEGATE_DONE", TIMEOUT * 2);
+      expect(await session.captureFullScrollback()).not.toContain("Request failed");
+
+      const mainTurn = gateway.requests.find((request) => !isVision(request.body) && !request.body.includes(SUB_MARK));
+      const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK));
+      expect(mainTurn).toBeDefined();
+      expect(childTurn).toBeDefined();
+      const mainId = mainTurn!.headers.get("x-session-id");
+      const childId = childTurn!.headers.get("x-session-id");
+      expect(mainId).toBeTruthy();
+      expect(childId).toBeTruthy();
+      expect(childId).not.toBe(mainId);
+      const vision = gateway.requests.filter((request) => isVision(request.body));
+      expect(vision).toHaveLength(2);
+      expect(traceOf(vision[0]!.headers)).toEqual({ session: mainId, trace: mainId, kind: "main", parent: null });
+      expect(traceOf(vision[1]!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+    } finally {
+      if (session) await session.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+
+  test("a subagent's Vision request names the subagent and its parent", async () => {
+    const root = createIsolatedRoot();
+    copyFileSync(IMAGE_PATH, join(root.workspace, "logo.png"));
+    const gateway = startDynamicFakeGateway((body) => {
+      if (isVision(body)) return sseText(visionResult(1, "FX LOGO"));
+      if (body.includes(SUB_MARK)) {
+        if (body.includes('"child_vision"')) return sseText("CHILD_VISION_DONE");
+        return sseToolCall("vision", { paths: ["logo.png"], focus: "describe the image" }, "child_vision");
+      }
+      if (body.includes('"main_delegate"')) return sseText("PARENT_DONE");
+      return sseToolCall("subagent", { request: { action: "message", agent: "worker", message: "Describe logo.png." } }, "main_delegate");
+    }, visionModels);
+    try {
+      const result = await runFx(["ask", "--json", "Delegate the image."], {
+        cwd: root.workspace,
+        env: traceEnv(root, gateway),
+        timeoutMs: TIMEOUT * 2,
+      });
+      const json = parseFxJson(result);
+      expect(json.output).toContain("PARENT_DONE");
+      const mainId = json.session_id as string;
+      const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK))!;
+      const childId = childTurn.headers.get("x-session-id")!;
+      expect(childId).not.toBe(mainId);
+      const vision = gateway.requests.filter((request) => isVision(request.body));
+      expect(vision).toHaveLength(1);
+      expect(traceOf(vision[0]!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
 });

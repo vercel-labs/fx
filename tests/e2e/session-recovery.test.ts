@@ -28,7 +28,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { copyV1Fixture, parseEndedJsonlLines, rebuildLog, savedSession, savedSessionIds, savedText, savedToolResults, sessionDir, storeRoot, withoutConversionNotice } from "./saved-sessions";
+import { copyV1Fixture, endedLogLines, rebuildLog, savedSession, savedSessionIds, savedText, savedToolResults, sessionDir, storeRoot, withoutConversionNotice } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
 
@@ -233,7 +233,7 @@ test("conversation language survives an ordinary saved turn and resume", async (
 /// Adds lines to the end of session `id`'s log, sealed as fx seals its
 /// own, as another writer could have saved them.
 function appendLines(home: string, id: string, extra: Record<string, unknown>[]) {
-  const lines = parseEndedJsonlLines<{ kind: string }>(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"))
+  const lines = (endedLogLines(home, id) as { kind: string }[])
     .filter((line) => line.kind !== "snapshot");
   let seen = 0;
   rebuildLog(home, id, (line) => {
@@ -250,7 +250,7 @@ function appendSettings(home: string, id: string, settings: Record<string, unkno
 
 /// The newest `set` value for `key` in session `id`'s log.
 function newestSetting(home: string, id: string, key: string): unknown {
-  const sets = parseEndedJsonlLines<{ kind: string; key?: string; value?: unknown }>(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"))
+  const sets = (endedLogLines(home, id) as { kind: string; key?: string; value?: unknown }[])
     .filter((line) => line.kind === "set" && line.key === key);
   return sets.at(-1)?.value;
 }

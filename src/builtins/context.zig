@@ -3327,7 +3327,7 @@ fn indexEntryMatchesWorktree(arena: Allocator, workspace_root: []const u8, entry
     const index_size = std.mem.readInt(u32, entry[36..40], .big);
 
     const abs_path = try std.Io.Dir.path.join(arena, &.{ workspace_root, path });
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), abs_path, .{ .follow_symlinks = false }) catch |err| {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), abs_path, .{ .follow_symlinks = false }) catch |err| {
         return switch (err) {
             error.FileNotFound => .dirty,
             else => .unknown,
@@ -4471,4 +4471,33 @@ test "model prompt overlay is opt-in and transient guidance stays out of the bas
     try std.testing.expect(prompt_policy.modelPromptOverlay("gpt-5.1") == null);
     try expectDefaultPromptDoesNotContain("# Model-specific guidance");
     try expectDefaultPromptDoesNotContain("direct status, meta, or explanation question");
+}
+
+test "indexEntryMatchesWorktree returns unknown when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/plain.txt", .data = "hello" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const stat = try tmp.dir.statFile(io, "dir/plain.txt", .{ .follow_symlinks = false });
+    const mtime_sec: u32 = @intCast(@divFloor(stat.mtime.nanoseconds, std.time.ns_per_s));
+    const mtime_nsec: u32 = @intCast(@mod(stat.mtime.nanoseconds, std.time.ns_per_s));
+    var entry: [62]u8 = @splat(0);
+    std.mem.writeInt(u32, entry[8..12], mtime_sec, .big);
+    std.mem.writeInt(u32, entry[12..16], mtime_nsec, .big);
+    std.mem.writeInt(u32, entry[24..28], 0o100644, .big);
+    std.mem.writeInt(u32, entry[36..40], @intCast(stat.size), .big);
+
+    try std.testing.expectEqual(IndexEntryMatch.clean, try indexEntryMatchesWorktree(arena, root, &entry, "dir/plain.txt"));
+    try std.testing.expectEqual(IndexEntryMatch.dirty, try indexEntryMatchesWorktree(arena, root, &entry, "missing/plain.txt"));
+    try std.testing.expectEqual(IndexEntryMatch.unknown, try indexEntryMatchesWorktree(arena, root, &entry, "blocker/plain.txt"));
+    try std.testing.expectEqual(IndexEntryMatch.unknown, try indexEntryMatchesWorktree(arena, root, &entry, "blocker/sub/plain.txt"));
 }

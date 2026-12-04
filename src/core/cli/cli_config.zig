@@ -18,6 +18,7 @@ const settings_store = @import("../config/settings_store.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const compactor = @import("../compactor/compactor.zig");
@@ -215,11 +216,9 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
             return .{ .patch = patch, .value = .{ .string = raw } };
         },
         .theme => {
-            const saved: []const u8 = switch (theme.classifyValue(raw) orelse return invalid(problem, profile_paths.displayText(theme_values))) {
-                .pin_light => "light",
-                .pin_dark => "dark",
-                .custom => |name| if (theme.validThemeName(name)) name else return invalid(problem, profile_paths.displayText(theme_values)),
-            };
+            const value = themes.parseValue(raw) orelse return invalid(problem, profile_paths.displayText(theme_values));
+            if (value == .named and !themes.validThemeName(value.named)) return invalid(problem, profile_paths.displayText(theme_values));
+            const saved = value.text();
             patch.theme = saved;
             return .{ .patch = patch, .value = .{ .string = saved } };
         },
@@ -275,7 +274,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
 
-const theme_values = "light, dark, or the name of a theme file in ~/.fx/themes";
+const theme_values = settings_keys.find("theme").?.description;
 const resource_name_values = "1 to 100 letters, digits, -, _, or .";
 
 fn invalid(problem: *WriteProblem, expected: []const u8) error{InvalidConfigValue} {
@@ -439,6 +438,36 @@ fn ownerHint(key: []const u8) []const u8 {
 /// `can't change permission_mode with fx config; use /permissions ...` or
 /// `invalid value for fast_mode: maybe (use true or false)`, where `via` names
 /// the surface, such as `fx config` or `--config`. Caller owns the result.
+/// Why `fx config set theme` must not save `patch`'s theme, or null when it
+/// can: a name no theme source has, or a theme file that does not load. It
+/// reads the theme folders, which `change` leaves alone. The caller owns the
+/// message.
+pub fn checkThemeValue(alloc: Allocator, patch: settings_store.UserSettingsPatch) !?[]u8 {
+    const raw = patch.theme orelse return null;
+    const value = themes.parseValue(raw) orelse return null;
+    if (value != .named) return null;
+    // No terminal to ask: the setting is checked as a dark terminal reads it.
+    const result = try themes.check(alloc, value.named, false);
+    if (result == .loads) return null;
+    var message: std.Io.Writer.Allocating = .init(alloc);
+    errdefer message.deinit();
+    try message.writer.print("invalid value for theme: {f} (", .{text_utils.terminalSafe(value.named)});
+    switch (result) {
+        .broken => |*broken| {
+            try themes.writeBroken(&message.writer, broken);
+            try message.writer.writeAll("; fix the file, or use another theme)");
+        },
+        else => {
+            var list = try themes.scanProfile(alloc);
+            defer list.deinit();
+            try message.writer.writeAll("use ");
+            try themes.writeChoices(&message.writer, &list);
+            try message.writer.writeAll(")");
+        },
+    }
+    return try message.toOwnedSlice();
+}
+
 pub fn formatWriteProblem(alloc: Allocator, key: []const u8, value: ?[]const u8, problem: WriteProblem, via: []const u8) ![]u8 {
     return switch (problem) {
         .none => alloc.dupe(u8, key),

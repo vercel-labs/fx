@@ -713,6 +713,8 @@ fn fuzzStoreDocument(_: void, smith: *std.testing.Smith) !void {
         try testing.expectEqualStrings(a.credential, b.credential);
         try testing.expectEqualStrings(a.workspace orelse "", b.workspace orelse "");
         try testing.expectEqual(a.workspace == null, b.workspace == null);
+        try testing.expectEqualStrings(a.mod_name orelse "", b.mod_name orelse "");
+        try testing.expectEqual(a.mod_name == null, b.mod_name == null);
     }
 }
 
@@ -753,7 +755,8 @@ test "a saved server's name, address, mod and credential read only from JSON str
 
 test "a store document that parses always saves back readable" {
     try std.testing.fuzz({}, fuzzStoreDocument, .{
-        .corpus = &.{
+        // Its first read is a slice, so each seed is saved with its length.
+        .corpus = &(@import("fuzz_seed").slices(.{
             "{\"version\":2,\"servers\":[]}",
             "{\"version\":1,\"imported_v1\":true,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{}\"}]}",
             "{\"version\":2,\"servers\":[{\"name\":\"github\",\"url\":\"https://mcp.example.com/mcp\",\"workspace\":\"/Users/example/a\",\"credential\":\"{\\\"access\\\":\\\"a\\\"}\"}]}",
@@ -763,9 +766,15 @@ test "a store document that parses always saves back readable" {
             // workspace path that is not UTF-8, which it does.
             "{\"version\":2,\"servers\":[{\"name\":[103],\"url\":\"u\",\"credential\":\"{}\"}]}",
             "{\"version\":2,\"servers\":[{\"name\":\"g\",\"url\":\"u\",\"workspace\":[47,255],\"credential\":\"{}\"}]}",
+            // A mod server's login.
+            "{\"version\":2,\"servers\":[{\"name\":\"fs\",\"url\":\"https://a.example/mcp\",\"mod_name\":\"alpha\",\"credential\":\"{}\"}]}",
             "not json",
-        },
+        }) ++ @import("fuzz_corpus").mcp_credential_store.*),
     });
+}
+
+test "every saved input of the mcp_credential_store fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_credential_store);
 }
 
 test "one fx holds a login's refresh lock at a time, and each login has its own" {
@@ -850,13 +859,22 @@ fn fuzzLockWait(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "the store and refresh locks' wait rules hold for fuzzed stamps and times" {
+    const fuzz_seed = @import("fuzz_seed");
+    const wait = call_budget_ms + hold_slack_ms;
+    // The start, how long after it now is, the store lock's stamp (by how it is drawn), the refresh
+    // step, and the refresh lock's stamp.
     try std.testing.fuzz({}, fuzzLockWait, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &([_][]const u8{
             "",
-            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-            "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-            "garbage!garbage!garbage!",
-        }) ++ @import("fuzz_corpus").mcp_store_lock_wait.*),
+            // A stamp a moment old while the waiter is still inside the wait, and no refresh stamp.
+            fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1_000_000), fuzz_seed.ranged(i64, call_budget_ms), .{ .int = 3 }, fuzz_seed.ranged(i64, 10), fuzz_seed.ranged(i64, 5_000), .{ .int = 0 } }),
+            // A stamp taken after the start but long ago, and a refresh stamp from just now.
+            fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1_000_000), fuzz_seed.ranged(i64, 4 * wait), .{ .int = 2 }, fuzz_seed.ranged(i64, call_budget_ms), fuzz_seed.ranged(i64, 1_000), .{ .int = 3 }, fuzz_seed.ranged(i64, 0) }),
+            // Stamps at the ends of i64, read as they are.
+            fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 1 << 40), fuzz_seed.ranged(i64, wait), .{ .int = 1 }, fuzz_seed.value(i64, std.math.maxInt(i64)), fuzz_seed.ranged(i64, 60_000), .{ .int = 1 }, fuzz_seed.value(i64, std.math.minInt(i64)) }),
+            // No store stamp, now exactly a wait after the start, and a refresh stamp from before it.
+            fuzz_seed.encode(&.{ fuzz_seed.ranged(i64, 0), fuzz_seed.ranged(i64, wait), .{ .int = 0 }, fuzz_seed.ranged(i64, 2_000), .{ .int = 2 }, fuzz_seed.ranged(i64, -4_000) }),
+        } ++ @import("fuzz_corpus").mcp_store_lock_wait.*),
     });
 }
 

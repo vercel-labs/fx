@@ -63,6 +63,7 @@ pub const Trace = struct {
     /// worker process was killed.
     pub fn append(gpa: std.mem.Allocator, io: Io, path: []const u8) !Trace {
         const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        errdefer file.close(io);
         return .{ .gpa = gpa, .io = io, .file = file, .offset = try file.length(io) };
     }
 
@@ -263,10 +264,15 @@ pub const TurnTraces = struct {
             status = statusName(parsed.value.status);
             fresh = parsed.value.fresh;
         }
-        try t.sessions.append(t.gpa, .{
-            .id = try t.gpa.dupe(u8, id),
+        const owned_id = try t.gpa.dupe(u8, id);
+        errdefer t.gpa.free(owned_id);
+        try t.sessions.ensureUnusedCapacity(t.gpa, 1);
+        const trace = try Trace.append(t.gpa, t.io, path);
+        errdefer trace.file.close(t.io);
+        t.sessions.appendAssumeCapacity(.{
+            .id = owned_id,
             .path = path,
-            .trace = try Trace.append(t.gpa, t.io, path),
+            .trace = trace,
             .status = status,
             .fresh = fresh,
         });
@@ -407,4 +413,34 @@ test "specKind leaves input records out of TurnLifecycle trace kinds" {
     try std.testing.expectEqual(@as(?[]const u8, null), TurnTraces.specKind(.input_delivered));
     try std.testing.expectEqual(@as(?[]const u8, null), TurnTraces.specKind(.input_withdrawn));
     try std.testing.expectEqualStrings("item", TurnTraces.specKind(.item).?);
+}
+
+test "TurnTraces.adoptAfterKill frees owned memory and closes its trace on allocation failure" {
+    const testing_allocator = @import("testing_allocator.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+
+    const Case = struct {
+        fn run(alloc: std.mem.Allocator, run_io: Io, root: Io.Dir, dir: []const u8) !void {
+            try root.writeFile(run_io, .{
+                .sub_path = "TurnLifecycle--adopt-s1.ndjson",
+                .data = "{\"event\":\"Create\",\"log\":[\"created\"],\"status\":\"open\",\"fresh\":false}\n",
+            });
+            var tracer: TurnTraces = .{
+                .gpa = alloc,
+                .io = run_io,
+                .root = root,
+                .dir = dir,
+                .case = "adopt",
+            };
+            defer tracer.deinit();
+            try tracer.adoptAfterKill("s1");
+            try tracer.finish();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{ io, tmp.dir, dir_path });
 }

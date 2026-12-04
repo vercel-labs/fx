@@ -3635,8 +3635,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         "long question content wrapped rows",
         (value) =>
           value.includes("fully visible even when it wraps.") &&
-          value.includes("verification suite before") &&
-          value.includes("pushing this branch") &&
+          value.includes("suite before pushing this") &&
+          /^ +branch\s*$/m.test(value) &&
           value.includes("when it wraps across several terminal rows"),
       );
       // The question wraps as transcript text does, to the last column.
@@ -3646,9 +3646,14 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const questionLead = pane
         .split("\n")
         .find((line) => line.includes("When you ask fx to ask a question"));
+      // "Run the complete verification" fills the label column, so its last
+      // word stays on the first row.
       const labelContinuation = pane
         .split("\n")
-        .find((line) => line.includes("verification suite before"));
+        .find((line) => line.includes("suite before pushing this"));
+      const labelEnd = pane
+        .split("\n")
+        .find((line) => line.trim() === "branch");
       const labelLead = pane
         .split("\n")
         .find((line) => line.includes("Run the complete"));
@@ -3664,9 +3669,11 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(questionLead?.trimEnd()).toBe(
         "  When you ask fx to ask a question interactively, the question text must remain",
       );
-      expect(labelContinuation?.indexOf("verification suite before")).toBe(
+      expect(labelLead).toContain("Run the complete verification");
+      expect(labelContinuation?.indexOf("suite before pushing this")).toBe(
         labelLead?.indexOf("Run the complete"),
       );
+      expect(labelEnd?.indexOf("branch")).toBe(labelLead?.indexOf("Run the complete"));
       expect(descriptionContinuation?.indexOf("when it wraps across several terminal rows")).toBe(
         descriptionLead?.indexOf("Keep the entire explanation"),
       );
@@ -3879,6 +3886,108 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(await expectAnsweredBlock("resumed at 52", 52)).toEqual(narrow);
       await session.resizeWindow(120, 40);
       expect(await expectAnsweredBlock("resumed, then resized to 120", 120)).toEqual(wide);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // Each line ends in one or two spaces, and the lengths put a row's wrap point
+  // right at those spaces, so only spaces come between a cut and the line
+  // break. A row with no letter or digit in a block is such a blank row.
+  const wrapSpacesLines = (lengths: number[]) =>
+    lengths.flatMap((length, index) => [
+      `${"ABCDEF"[index]!.repeat(length)} `,
+      `${"GHIJKL"[index]!.repeat(length)}  `,
+    ]);
+  const expectWholeBlockWithoutBlankRows = (block: string[], lines: string[]) => {
+    expect(block.filter((row) => !/[A-Za-z0-9]/.test(row))).toEqual([]);
+    for (const line of lines) {
+      const letter = line[0]!;
+      const shown = block.join("").split(letter).length - 1;
+      expect(`${letter}: ${shown}`).toBe(`${letter}: ${line.trimEnd().length}`);
+    }
+  };
+
+  test(
+    "a multi-line command approval draws no blank row where a line's spaces meet the wrap width",
+    async () => {
+      // At 40 columns a command row holds 36 characters after its 4-column
+      // indent.
+      const lines = wrapSpacesLines([34, 35, 36, 37]);
+      const firstRow = `    ${lines[0]!.slice(0, 10)}`;
+      const end = "wrap-spaces-command-end";
+      const handled = "wrap spaces approval handled";
+      const ctx = await launchScenario([
+        outerToolCalls([
+          {
+            id: "wrap_spaces_command_1",
+            name: "shell",
+            input: {
+              request: {
+                action: "run",
+                command: `${lines.join("\n")}\necho ${end}`,
+                yield_time_ms: 30_000,
+                timeout_ms: 600_000,
+              },
+            },
+          },
+        ]),
+        outerText(handled),
+      ]);
+      await ctx.session.resizeWindow(40, 40);
+      await ctx.session.sendText("Request the wrap spaces approval fixture.");
+      const grid = await waitForGridState(
+        ctx.session,
+        "wrap spaces approval",
+        (rows) => rows.some((row) => row.startsWith(firstRow)) && rows.some((row) => row.includes(end)),
+        10_000,
+      );
+      const rows = grid.map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith(firstRow));
+      const last = rows.findIndex((row, index) => index > first && row.includes(end));
+      expect(first).toBeGreaterThanOrEqual(0);
+      expect(last).toBeGreaterThan(first);
+      expectWholeBlockWithoutBlankRows(rows.slice(first, last), lines);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText(handled, TIMEOUT);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a multi-line answer draws no blank row in its answered card where a line's spaces meet the wrap width",
+    async () => {
+      // At 40 columns an answer row holds about 35 characters after its indent.
+      const lines = wrapSpacesLines([32, 33, 34, 35, 36, 37]);
+      const end = "wrap-spaces-answer-end";
+      const handled = "wrap spaces answer handled";
+      const ctx = await openQuestionPrompt("wrap spaces answer");
+      await ctx.session.resizeWindow(40, 40);
+      await ctx.session.sendLiteralText("3");
+      await waitForQuestionPane(ctx.session, "wrap spaces answer freeform", (value) =>
+        hasQuestionSelection(value, 3, ""),
+      );
+      await sendPaste(
+        ctx.session,
+        concatHex(...[...lines, end].flatMap((line, index) =>
+          index === 0 ? [textHex(line)] : [["0a"], textHex(line)],
+        )),
+      );
+      await waitForPaneState(ctx.session, "wrap spaces answer pasted", (value) => value.includes(end));
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText(handled, TIMEOUT);
+
+      const grid = await waitForGridState(ctx.session, "wrap spaces answered card", (rows) =>
+        rows.some((row) => row.startsWith("  1) ")) && rows.some((row) => row.includes(end)),
+      );
+      const rows = grid.map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith("  1) "));
+      const last = rows.findIndex((row, index) => index > first && row.includes(end));
+      expect(first).toBeGreaterThanOrEqual(0);
+      expect(last).toBeGreaterThan(first);
+      expectWholeBlockWithoutBlankRows(rows.slice(first + 1, last), lines);
       await assertProcessAliveAndClean(ctx);
     },
     TIMEOUT,

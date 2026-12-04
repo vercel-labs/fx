@@ -121,26 +121,27 @@ Placed == {l \in Range(def.declared) : Rank(l) > 0}
 
 \* The level the model runs at for the effort `e`: `e` when declared, else
 \* the highest placed level at or below it, else the lowest placed level,
-\* else "none". Bug never changes it; the rules hold the wire to it.
+\* else "unset", no level. Bug never changes it; the rules hold the wire to it.
 Fit(e) ==
     LET below == {l \in Placed : Rank(l) <= Rank(e)}
-    IN IF e = "auto" THEN "none"
+    IN IF e = "auto" THEN "unset"
        ELSE IF e \in Range(def.declared) THEN e
-       ELSE IF Rank(e) = 0 \/ Placed = {} THEN "none"
+       ELSE IF Rank(e) = 0 \/ Placed = {} THEN "unset"
        ELSE IF below # {} THEN CHOOSE l \in below : \A m \in below : Rank(m) <= Rank(l)
        ELSE CHOOSE l \in Placed : \A m \in Placed : Rank(l) <= Rank(m)
 
-\* The level a request carries for the effort `e`, or "none".
+\* The level a request carries for the effort `e`, or "unset" for none. Not
+\* "none", which is a level on the ladder a model can declare.
 \* drop_undeclared: an effort the model does not declare is left out, as fx
 \* did before levels were fitted.
 Wire(e) ==
     IF e \in Offered THEN e
     ELSE IF Bug = "undeclared_effort" /\ e # "auto" THEN e
-    ELSE IF Bug \in {"today", "drop_undeclared"} THEN "none"
+    ELSE IF Bug \in {"today", "drop_undeclared"} THEN "unset"
     ELSE Fit(e)
 
 LevelKeys(w) ==
-    IF w = "none" THEN {}
+    IF w = "unset" THEN {}
     ELSE IF w \in Range(def.declared) THEN def.levels[w]
     ELSE {"reasoning_effort"}
 
@@ -200,7 +201,7 @@ StartTurn ==
 \* the effort `e`.
 LowReasonsLess(e) ==
     /\ "low" \in Offered
-    /\ Wire(e) = "none" \/ Position(def.declared, "low") < Position(def.declared, Wire(e))
+    /\ Wire(e) = "unset" \/ Position(def.declared, "low") < Position(def.declared, Wire(e))
 
 \* A cut reply: up to two in a row get a note; the third ends the turn.
 \* no_cap: every cut gets one. resend_again: a request already at `low`
@@ -229,7 +230,7 @@ Bounded == Len(sent) <= MaxRequests
 -----------------------------------------------------------------------------
 
 Requests ==
-    [effort : Levels \cup {"none"}, body : [Keys -> {"fx", "request", "level", "absent"}],
+    [effort : Levels \cup {"unset"}, body : [Keys -> {"fx", "request", "level", "absent"}],
      limit : {"none", "model", "raised"}, field : Fields \cup {"none"}, resend : BOOLEAN]
 
 TypeOK ==
@@ -253,11 +254,11 @@ OwnedKeysKeepFxValue ==
 
 \* A request carries a level only when the model declares it.
 EffortOnlyWhenDeclared ==
-    \A i \in DOMAIN sent : sent[i].effort # "none" => sent[i].effort \in Range(def.declared)
+    \A i \in DOMAIN sent : sent[i].effort # "unset" => sent[i].effort \in Range(def.declared)
 
 \* A request with no level carries no level's fields.
 NoLevelFieldsWithoutEffort ==
-    \A i \in DOMAIN sent : sent[i].effort = "none" => \A k \in Keys : sent[i].body[k] # "level"
+    \A i \in DOMAIN sent : sent[i].effort = "unset" => \A k \in Keys : sent[i].body[k] # "level"
 
 \* A field the level sets is sent with the level's value, whatever the
 \* model's own request fields say.

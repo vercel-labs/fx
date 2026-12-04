@@ -83,6 +83,43 @@ class CheckProviderVersionsTests(unittest.TestCase):
         self.assertIn("Codex client version 0.172.0 is current.", result.stdout)
         self.assertIn("Grok client version 1.0.92 is current.", result.stdout)
 
+    def test_a_tree_in_a_folder_whose_name_starts_with_a_dash_is_read(self) -> None:
+        # dirname and cd take a leading - as an option unless -- comes first.
+        tree = self.root / "-tree"
+        shutil.copytree(self.root / "scripts", tree / "scripts")
+        shutil.copytree(self.root / "src", tree / "src")
+        env = dict(
+            os.environ,
+            PATH=f"{self.bin}:{os.environ['PATH']}",
+            FAKE_CURL_ANSWERS=json.dumps({CODEX_URL: '{"version":"0.172.0"}', GROK_URL: "1.0.92\n"}),
+            FAKE_CURL_REQUIRED=json.dumps(REQUIRED_CURL_ARGS),
+        )
+        result = subprocess.run(
+            ["bash", "--", f"-tree/scripts/{SCRIPT_PATH.name}"], cwd=self.root, env=env, capture_output=True, text=True
+        )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("Codex client version 0.172.0 is current.", result.stdout)
+
+    def test_a_relative_call_with_cdpath_exported_reads_its_own_tree(self) -> None:
+        # The script starts with cd "$(dirname "$0")/..". Called by a relative
+        # path, that folder does not start with ./, so with CDPATH set bash
+        # looks it up in CDPATH first, and here finds the lure.
+        lure = self.root / "lure"
+        (lure / "scripts").mkdir(parents=True)
+        env = dict(
+            os.environ,
+            PATH=f"{self.bin}:{os.environ['PATH']}",
+            FAKE_CURL_ANSWERS=json.dumps({CODEX_URL: '{"version":"0.172.0"}', GROK_URL: "1.0.92\n"}),
+            FAKE_CURL_REQUIRED=json.dumps(REQUIRED_CURL_ARGS),
+            CDPATH=str(lure),
+        )
+        result = subprocess.run(
+            ["bash", f"scripts/{SCRIPT_PATH.name}"], cwd=self.root, env=env, capture_output=True, text=True
+        )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn(str(lure), result.stdout)
+        self.assertIn("Codex client version 0.172.0 is current.", result.stdout)
+
     def test_a_pin_newer_than_the_release_passes(self) -> None:
         result = self.run_check('{"version":"0.171.9"}', "1.0.92")
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)

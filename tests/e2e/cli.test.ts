@@ -27,6 +27,8 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
   runFx,
+  runTeardown,
+  runTeardownSync,
 } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import {
@@ -684,6 +686,46 @@ describe("cli: version", () => {
       TIMEOUT,
     );
   }
+});
+
+describe("cli: startup notes", () => {
+  test("an ignored proxy variable is a warning on fx status, not a note", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-e2e-proxy-status-warning-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    mkdirSync(workspace);
+    const gateway = startFakeGateway([]);
+
+    try {
+      const result = await runFx(["status"], {
+        cwd: realpathSync(workspace),
+        env: {
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "proxy-status-warning-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          HTTPS_PROXY: "socks5://127.0.0.1:1080",
+          https_proxy: undefined,
+          HTTP_PROXY: undefined,
+          http_proxy: undefined,
+          ALL_PROXY: undefined,
+          all_proxy: undefined,
+        },
+      });
+
+      expect(result.stderr.split("\n")).toContain(
+        "fx: warning: HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.",
+      );
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 describe("cli: output errors", () => {
@@ -2193,6 +2235,47 @@ describe("cli: status", () => {
     TIMEOUT,
   );
 
+  test(
+    "fx config set theme takes off, fx, and the themes /theme lists, and says why it refuses the rest",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-theme-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        const themesDir = join(home, ".fx", "themes");
+        mkdirSync(themesDir, { recursive: true });
+        mkdirSync(cwd);
+        writeFileSync(join(themesDir, "mine.json"), JSON.stringify({ type: "dark", colors: { hint: "#E0A040" } }));
+        writeFileSync(join(themesDir, "half.json"), '{ "type": "dark", "colors": ');
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const savedTheme = () => JSON.parse(readFileSync(settingsPath, "utf8")).theme;
+
+        for (const [value, saved] of [["OFF", "off"], ["fx", "fx"], ["mine", "mine"], ["geist", "geist"]]) {
+          const result = await runFx(["config", "set", "theme", value], { cwd, env });
+          expect([result.code, result.stdout, result.stderr]).toEqual([0, `theme set to ${saved} in ~/.fx/settings.json.\n`, ""]);
+          expect(savedTheme()).toBe(saved);
+        }
+
+        const refusals: [string, string][] = [
+          ["nope", "fx config: invalid value for theme: nope (use off, fx, light, dark, geist, breadbin, dotmatrix, beige, or mine)\n"],
+          ["half", "fx config: invalid value for theme: half (~/.fx/themes/half.json is not valid JSON; fix the file, or use another theme)\n"],
+        ];
+        for (const [value, stderr] of refusals) {
+          const result = await runFx(["config", "set", "theme", value], { cwd, env });
+          expect([result.code, result.stdout, result.stderr]).toEqual([2, "", stderr]);
+          expect(savedTheme()).toBe("geist");
+        }
+
+        const doctor = await runFx(["doctor"], { cwd, env });
+        expect(doctor.stdout).toContain("~/.fx/themes/half.json is not valid JSON, so /theme can't use it");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test("shortcut edits use key identity and preserve unrelated bindings", async () => {
     const home = mkdtempSync(join(tmpdir(), "fx-shortcut-identity-"));
     try {
@@ -2801,6 +2884,33 @@ describe("cli: status", () => {
   );
 
   test(
+    "fx status draws escape bytes in the model id as text",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-status-model-safe-"));
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+
+        // A color and a window title in the id; written raw, the terminal
+        // would act on them and show "acme/red".
+        const result = await runFx(["status"], {
+          cwd: realpathSync(workspace),
+          env: { ...NO_GATEWAY_AUTH, HOME: home, FX_MODEL: "acme/\x1b[31mred\x1b]0;owned\x07" },
+        });
+        expect(result.code).toBe(0);
+        expect(result.stdout).toContain("[status] model=acme/\\x1b[31mred\\x1b]0;owned\\x07\n");
+        expect(result.stdout).not.toContain("\x1b");
+        expect(result.stdout).not.toContain("\x07");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx status reports the effort a new session starts with, workspace override first",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-status-effort-"));
@@ -3336,16 +3446,18 @@ describe("cli: resumed token calibration", () => {
   // the resumed run after it.
   async function compactInsideTurn(next: () => Response, check: (turn: TracedRun, resumed: TracedRun) => void) {
     const home = createIsolatedTestHome();
-    let phase: "long" | "turn" | "resume" = "long";
-    let turnRequests = 0;
-    const gateway = startDynamicFakeGateway((_body) => {
-      if (phase === "long") return answer(longReply);
-      if (phase === "resume") return answer("RESUMED_REPLY", 500);
-      turnRequests += 1;
-      return turnRequests === 1 ? readNote(170_000) : next();
-    }, calibrationModels);
-    const ask = tracedAsk(home, gateway);
+    let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+    let bodyFailed = false;
     try {
+      let phase: "long" | "turn" | "resume" = "long";
+      let turnRequests = 0;
+      gateway = startDynamicFakeGateway((_body) => {
+        if (phase === "long") return answer(longReply);
+        if (phase === "resume") return answer("RESUMED_REPLY", 500);
+        turnRequests += 1;
+        return turnRequests === 1 ? readNote(170_000) : next();
+      }, calibrationModels);
+      const ask = tracedAsk(home, gateway);
       const first = await ask(80, [], "CALIBRATION_LONG Write the long reply.");
       expect(first.code, first.stderr).toBe(0);
       const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
@@ -3357,9 +3469,17 @@ describe("cli: resumed token calibration", () => {
       const resumed = await ask(80, ["--resume", sessionId], "CALIBRATION_RESUMED Go on.");
       expect(resumed.code, resumed.stderr).toBe(0);
       check(turn, resumed);
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      gateway.stop();
-      cleanupIsolatedTestHome(home);
+      runTeardownSync(
+        [
+          ["gateway.stop", () => gateway?.stop()],
+          ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+        ],
+        bodyFailed,
+      );
     }
   }
 
@@ -5177,9 +5297,9 @@ describe("cli: sessions", () => {
         expect(failure.error).toContain("AccessDenied");
         expect(failure.error).toContain("run `fx doctor`");
         expect(snapshotSessionData(join(home, ".fx"))).toEqual(before);
-        // The rows the listing read are kept, so the next one need not read
-        // these sessions again; no session file changed.
-        expect(existsSync(join(home, ".fx", "sessions", ".resume-catalog"))).toBe(true);
+        // Their event logs cannot be read, so whether each is a child's
+        // cannot be told: they are listed, and nothing is written back.
+        expect(existsSync(join(home, ".fx", "sessions", ".resume-catalog"))).toBe(false);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -5619,6 +5739,60 @@ function catalogTraceEvents(trace: string): string[] {
 }
 
 describe("cli: models", () => {
+  test("fx models lists Google's lineup first, and reads the short tier keywords only as words", async () => {
+    const home = createIsolatedTestHome();
+    // The acme/test-* names hold pro, o3, lite, and beta inside longer words.
+    const ids = ["google/gemma-4-31b-it", "google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-4-hydrogen", "google/gemini-2.5-pro", "minimax/minimax-m3", "openai/gpt-5.4-mini", "acme/test-prover", "acme/test-photo3d", "acme/test-satellite", "acme/test-alphabeta"];
+    const gateway = startFakeGateway([], {
+      models: () => ids.map((id, index) => ({ id, type: "language", released: 100 + index, tags: ["tool-use"] })),
+    });
+    try {
+      const result = await runFx(["models", "--json"], { env: modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`) });
+      expect(result.code).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout.trim()).ids).toEqual([
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-2.5-pro",
+        "google/gemma-4-31b-it",
+        "acme/test-alphabeta",
+        "acme/test-satellite",
+        "acme/test-photo3d",
+        "acme/test-prover",
+        "minimax/minimax-m3",
+        "openai/gpt-5.4-mini",
+      ]);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  });
+
+  test("fx models draws escape bytes in a catalog model id as text, and --json keeps the id", async () => {
+    const home = createIsolatedTestHome();
+    // A color and a window title in the id; written raw, the terminal would
+    // act on them and show "acme/red".
+    const hostile = "acme/\x1b[31mred\x1b]0;owned\x07";
+    const gateway = startFakeGateway([], {
+      models: () => [{ id: hostile, type: "language", released: 100, tags: ["tool-use"] }],
+    });
+    try {
+      const env = modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`);
+      const text = await runFx(["models"], { env });
+      expect(text.code).toBe(0);
+      expect(text.stdout).toContain(" - acme/\\x1b[31mred\\x1b]0;owned\\x07\n");
+      expect(text.stdout).not.toContain("\x1b");
+      expect(text.stdout).not.toContain("\x07");
+      const json = await runFx(["models", "--json"], { env });
+      expect(json.code).toBe(0);
+      expect(JSON.parse(json.stdout.trim()).ids).toEqual([hostile]);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  });
+
   for (const scenario of [
     {
       name: "an ordinary public empty catalog",
@@ -5843,6 +6017,41 @@ describe("cli: models", () => {
         expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx provider writes why the target's model list did not load to FX_TRACE_LOG",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startFakeGateway([], {
+        models: () => Response.json({ error: "unavailable" }, { status: 503 }),
+      });
+      try {
+        const settingsPath = join(home, ".fx", "settings.json");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(settingsPath, JSON.stringify({ provider: "codex" }));
+        const tracePath = join(home, "trace.log");
+        const selection = await runFx(["provider", "gateway"], {
+          env: {
+            ...modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`),
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "catalog",
+          },
+        });
+        expect(selection.code).not.toBe(0);
+        expect(selection.stderr).toBe(
+          "fx provider: Vercel AI Gateway did not answer (HTTP 503), so fx could not load its model list. Try again in a moment.\n",
+        );
+        expect(readFileSync(tracePath, "utf8")).toContain(
+          "provider selection catalog failed provider=gateway category=gateway_unavailable http_status=503",
+        );
+        expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
+      } finally {
+        gateway.stop();
         cleanupIsolatedTestHome(home);
       }
     },
@@ -6980,6 +7189,61 @@ describe("cli: ask input validation", () => {
       expect(told).toContain('\\"error_code\\":\\"profile_unavailable\\"');
       expect(told).toContain("model must be 1 to 1024 bytes of valid text with no control character and no space at either end");
       expect(JSON.parse(result.stdout).output).toBe("PARENT_DONE\n");
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  // AI Gateway tells a subagent's requests from main's by these headers, and links each child to its parent.
+  test("a subagent's requests carry its own trace id and name main's as the parent", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const gateway = startDynamicFakeGateway((body: string) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("CHILD_DONE\n");
+      if (body.includes('"trace_call"')) return fakeGatewayFinalText("PARENT_DONE\n");
+      return fakeGatewayToolCall("trace_call", "subagent", {
+        request: { action: "message", agent: "worker", message: "Reply CHILD_DONE." },
+      });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "trace-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      });
+      const result = await runFx(["ask", "--json", "Delegate one reply."], { cwd: home, env, timeoutMs: 60_000 });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.output).toContain("PARENT_DONE");
+      const mainId: string = parsed.session_id;
+      expect(mainId.length).toBeGreaterThan(0);
+
+      const child = gateway.requests.filter((request) => request.body.includes("You are the subagent"));
+      const main = gateway.requests.filter((request) => !request.body.includes("You are the subagent"));
+      expect(child.length).toBeGreaterThan(0);
+      expect(main.length).toBeGreaterThan(1);
+      for (const request of main) {
+        expect(request.headers.get("x-ai-trace-id")).toBe(mainId);
+        expect(request.headers.get("x-ai-trace-kind")).toBe("main");
+        expect(request.headers.get("x-ai-parent-trace-id")).toBeNull();
+      }
+      const childId = child[0]!.headers.get("x-session-id");
+      expect(childId).not.toBeNull();
+      expect(childId).not.toBe(mainId);
+      for (const request of child) {
+        expect(request.headers.get("x-session-id")).toBe(childId);
+        expect(request.headers.get("x-ai-trace-id")).toBe(childId);
+        expect(request.headers.get("x-ai-trace-kind")).toBe("subagent");
+        expect(request.headers.get("x-ai-parent-trace-id")).toBe(mainId);
+      }
     } finally {
       gateway.stop();
       cleanupIsolatedTestHome(home);
@@ -8189,6 +8453,11 @@ describe("cli: ask success", () => {
         expect(gateway.requests[0]?.headers.get("x-session-affinity")).toBe(
           firstJson.session_id,
         );
+        expect(gateway.requests[0]?.headers.get("x-ai-trace-id")).toBe(
+          firstJson.session_id,
+        );
+        expect(gateway.requests[0]?.headers.get("x-ai-trace-kind")).toBe("main");
+        expect(gateway.requests[0]?.headers.get("x-ai-parent-trace-id")).toBeNull();
         expect(
           gateway.requests[0]?.headers.get("x-vercel-gateway-extended-time"),
         ).toBe("true");
@@ -8264,6 +8533,7 @@ describe("cli: ask success", () => {
         expect(noSaveJson.usage).toEqual({ input_tokens: 3, output_tokens: 5 });
         expect(gateway.requests[2]?.headers.get("x-session-id")).toBeNull();
         expect(gateway.requests[2]?.headers.get("x-session-affinity")).toBeNull();
+        expect(gateway.requests[2]?.headers.get("x-ai-trace-id")).toBeNull();
         expect(existsSync(join(noSaveHome, ".fx"))).toBe(false);
         expect(gateway.requests).toHaveLength(3);
       } finally {
@@ -9068,27 +9338,28 @@ describe("cli: MCP profile", () => {
   test("status and list start no MCP server, and doctor and show connect it", async () => {
     // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
     const root = realpathSync(mkdtempSync(join("/tmp", "fx-cli-mcp-inspect-")));
-    const home = join(root, "home");
-    const workspace = join(root, "workspace");
-    const pidPath = join(root, "mcp.pid");
-    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-    mkdirSync(workspace);
-    writeFileSync(join(home, ".fx", "settings.json"), "{}\n", { mode: 0o600 });
-    writeFileSync(
-      join(home, ".fx", "mcp.json"),
-      JSON.stringify({
-        mcp: {
-          fixture: {
-            type: "local",
-            command: [process.execPath, MODERN_MCP_FIXTURE],
-            environment: { FX_MCP_PID_PATH: pidPath },
-          },
-        },
-      }),
-      { mode: 0o600 },
-    );
-    const env = { HOME: home, ...NO_GATEWAY_AUTH, FX_DISABLE_KEYCHAIN: "1" };
+    let bodyFailed = false;
     try {
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const pidPath = join(root, "mcp.pid");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(workspace);
+      writeFileSync(join(home, ".fx", "settings.json"), "{}\n", { mode: 0o600 });
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcp: {
+            fixture: {
+              type: "local",
+              command: [process.execPath, MODERN_MCP_FIXTURE],
+              environment: { FX_MCP_PID_PATH: pidPath },
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const env = { HOME: home, ...NO_GATEWAY_AUTH, FX_DISABLE_KEYCHAIN: "1" };
       const status = await runFx(["status", "--json"], { cwd: workspace, env });
       expect(status.code).toBe(0);
       expect(JSON.parse(status.stdout.trim()).mcp).toMatchObject({
@@ -9123,8 +9394,11 @@ describe("cli: MCP profile", () => {
       expect(shown.stderr).toBe("");
       expect(shown.stdout).toContain("ready, 1 tool");
       expect(existsSync(pidPath)).toBe(true);
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], bodyFailed);
     }
   }, 30_000);
 
@@ -12035,66 +12309,72 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   /** Runs `fx ask` with `args`, its stdin on a PTY. The test hangs that PTY up while the model's first request is held, and the request then answers with a shell call that needs approval. */
   async function askHungUpBeforeApproval(args: string[]) {
     const home = realpathSync(createIsolatedTestHome());
-    const workspace = join(home, "work");
-    mkdirSync(workspace);
-    mkdirSync(join(home, ".fx"), { recursive: true });
-    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "ask", sandbox: "none" }));
-    const marker = join(workspace, "must-not-run.txt");
-    const dir = join(home, "pty");
-    mkdirSync(join(dir, "holder"), { recursive: true });
-    let requestHeld!: () => void;
-    const held = new Promise<void>((resolve) => {
-      requestHeld = resolve;
-    });
-    let releaseAnswer!: () => void;
-    const answerReady = new Promise<void>((resolve) => {
-      releaseAnswer = resolve;
-    });
-    const gateway = startFakeGateway([
-      async () => {
-        requestHeld();
-        await answerReady;
-        return fakeShellRun("hangup-approval-call", `touch ${JSON.stringify(marker)}`, { timeout_ms: 600_000 });
-      },
-      fakeGatewayFinalText("answered after the hang-up\n"),
-    ]);
-    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
-    const stdoutPath = join(dir, "stdout.txt");
-    const stderrPath = join(dir, "stderr.txt");
-    const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
-    const fx = Bun.spawn(
-      ["/bin/sh", "-c", 'bin="$1"; tty="$2"; out="$3"; err="$4"; shift 4; exec "$bin" ask "$@" 0<"$tty" 1>"$out" 2>"$err"', "sh", FX_BIN, ttyPath, stdoutPath, stderrPath, ...args],
-      {
-        cwd: workspace,
-        env: fxChildEnv({
-          HOME: home,
-          FX_HOME: join(home, ".fx"),
-          AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
-          FX_MODEL: FAKE_GATEWAY_MODEL,
-          FX_DISABLE_KEYCHAIN: "1",
-          FX_TEST_SKIP_ONBOARDING: "1",
-          FX_AUTO_UPGRADE: "0",
-          FX_SOUND: "0",
-          FX_NO_OPEN_BROWSER: "1",
-          FX_GATEWAY_BASE_URL: gateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-        }),
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
-      },
-    );
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      fx.kill("SIGKILL");
-    }, 45_000);
+    let gateway: ReturnType<typeof startFakeGateway> | undefined;
+    let holder: Awaited<ReturnType<typeof PtySession.launch>> | undefined;
+    let fx: ReturnType<typeof Bun.spawn> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let bodyFailed = false;
     try {
-      await Promise.race([held, fx.exited]);
+      const workspace = join(home, "work");
+      mkdirSync(workspace);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "ask", sandbox: "none" }));
+      const marker = join(workspace, "must-not-run.txt");
+      const dir = join(home, "pty");
+      mkdirSync(join(dir, "holder"), { recursive: true });
+      let requestHeld!: () => void;
+      const held = new Promise<void>((resolve) => {
+        requestHeld = resolve;
+      });
+      let releaseAnswer!: () => void;
+      const answerReady = new Promise<void>((resolve) => {
+        releaseAnswer = resolve;
+      });
+      gateway = startFakeGateway([
+        async () => {
+          requestHeld();
+          await answerReady;
+          return fakeShellRun("hangup-approval-call", `touch ${JSON.stringify(marker)}`, { timeout_ms: 600_000 });
+        },
+        fakeGatewayFinalText("answered after the hang-up\n"),
+      ]);
+      holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: home, dir: join(dir, "holder") });
+      const stdoutPath = join(dir, "stdout.txt");
+      const stderrPath = join(dir, "stderr.txt");
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      fx = Bun.spawn(
+        ["/bin/sh", "-c", 'bin="$1"; tty="$2"; out="$3"; err="$4"; shift 4; exec "$bin" ask "$@" 0<"$tty" 1>"$out" 2>"$err"', "sh", FX_BIN, ttyPath, stdoutPath, stderrPath, ...args],
+        {
+          cwd: workspace,
+          env: fxChildEnv({
+            HOME: home,
+            FX_HOME: join(home, ".fx"),
+            AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          }),
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        },
+      );
+      let timedOut = false;
+      const activeFx = fx;
+      timer = setTimeout(() => {
+        timedOut = true;
+        activeFx.kill("SIGKILL");
+      }, 45_000);
+      await Promise.race([held, activeFx.exited]);
       holder.hangUp();
       releaseAnswer();
-      const code = await fx.exited;
+      const code = await activeFx.exited;
       return {
         timedOut,
         code,
@@ -12102,12 +12382,20 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         stderr: readFileSync(stderrPath, "utf8"),
         requests: gateway.requests.length,
       };
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      clearTimeout(timer);
-      if (fx.exitCode === null) fx.kill("SIGKILL");
-      await holder.dispose();
-      gateway.stop();
-      cleanupIsolatedTestHome(home);
+      await runTeardown(
+        [
+          ["clearTimeout", () => { if (timer) clearTimeout(timer); }],
+          ["kill fx", () => { if (fx && fx.exitCode === null) fx.kill("SIGKILL"); }],
+          ["holder.dispose", () => holder?.dispose()],
+          ["gateway.stop", () => gateway?.stop()],
+          ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+        ],
+        bodyFailed,
+      );
     }
   }
 

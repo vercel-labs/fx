@@ -92,7 +92,7 @@ Every root `tests/e2e/*.test.ts` file needs an entry in the first three files be
 | `scripts/pgso/tests/test_corpus.py` | The same file in the matching training, verification, or exclusion list, in `corpus.json` order |
 | `tests/e2e/ci-shard-weights.json` | A weight that balances the eight CI shards: the file's run time on CI in seconds |
 | `tests/e2e/macos-platform-tests.json` | Needed only when the file branches on `process.platform` or `platform()` being `darwin` or `linux` |
-| `tests/e2e/macos-shard-weights.json` | Needed only for a file listed in `macos-platform-tests.json`: the file's macOS run time on CI in seconds, which balances the two macOS shards |
+| `tests/e2e/macos-shard-weights.json` | Needed only for a file listed in `macos-platform-tests.json`: the file's macOS run time on CI in seconds, which balances the three macOS shards; `tests/e2e/ci-shards.test.ts` checks that each shard fits its time limit with one retry of its biggest file. A file too long for that sets `"parts"` and imports `describe`, `expect`, and `test` from `./e2e-part` |
 
 The corpus drives the macOS arm64 PGSO build, which profiles fx on the training files, optimizes the code they exercise for speed, and compiles the functions they show to be cold for size. Classify a file as training when it covers common or performance-sensitive behavior. Use verification-only for correctness, recovery, security, or rare behavior that the build must pass without treating it as hot. Use an intentional exclusion only for coverage that is nondeterministic, needs the network or credentials, involves sound, or tests the harness itself, and record the reason. A test added to an existing file inherits that file's classification, and removing a file means removing its entries.
 

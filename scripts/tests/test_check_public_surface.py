@@ -198,6 +198,59 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"Tracked personal paths found:\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
 
+    def test_a_finding_leaves_no_python_bytecode(self) -> None:
+        # report runs Python with -B, so a finding writes no scripts/__pycache__,
+        # which would make a sandbox sync of the worktree refuse.
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", self.env)
+        result = subprocess.run(["bash", "scripts/check-public-surface.sh"], cwd=self.root, env=self.env, capture_output=True)
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"Tracked personal paths found:", result.stderr)
+        self.assertEqual([], [str(p) for p in self.root.rglob("__pycache__")])
+
+    def test_a_script_name_that_starts_with_a_dash_still_runs(self) -> None:
+        # dirname takes a leading - as an option unless -- comes first.
+        self.write("scripts/-check-public-surface.sh", SCRIPT_PATH.read_bytes())
+        for name in ("zig-imports.sh", "zig_imports.py"):
+            self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "--", "-check-public-surface.sh"], cwd=self.root / "scripts", env=self.env, capture_output=True
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
+    def test_a_script_in_a_folder_whose_name_starts_with_a_dash_still_runs(self) -> None:
+        # dirname -- gives -tree/scripts, which source reads as an option
+        # unless -- comes first.
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"-tree/scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "--", "-tree/scripts/check-public-surface.sh"], cwd=self.root, env=self.env, capture_output=True
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
+    def test_a_script_in_a_folder_named_dash_still_runs(self) -> None:
+        # dirname gives -, and cd -- - goes to $OLDPWD instead.
+        for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
+            self.write(f"-/{name}", (REPO_ROOT / "scripts" / name).read_bytes())
+        self.write("src/leak.txt", b"/Users/" + b"alice/file\n")
+        (self.root / "elsewhere").mkdir()
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            ["bash", "--", "-/check-public-surface.sh"], cwd=self.root,
+            env={**self.env, "OLDPWD": str(self.root / "elsewhere")}, capture_output=True,
+        )
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/leak.txt:1:/Users/" + b"alice/", result.stderr)
+
     def test_a_finding_is_reported_with_cdpath_exported(self) -> None:
         for name in ("check-public-surface.sh", "zig-imports.sh", "zig_imports.py"):
             self.write(f"scripts/{name}", (REPO_ROOT / "scripts" / name).read_bytes())

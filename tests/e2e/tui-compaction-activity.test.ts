@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { endedJsonlLineTexts, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
+import { endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
@@ -231,11 +231,9 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
     if (lines < 18_000) return;
     const tracePath = join(root, `terminal-${launchIndex}.trace`);
     // Wait only after submission: the composer accepts input during restoration,
-    // but replies need the immutable history source to hand off to the live one.
-    // 18k rows / 64 per frame needs about 282 frames. Debug observations reached
-    // 77 ms median / 134 ms max per frame; 60s bounds the drain, not the reply.
-    await until(() => readFileSync(tracePath, "utf8").includes("resume historical flow committed"),
-      `resume history-source handoff in ${tracePath}`, 60_000);
+    // and the resumed flow's first frame commits before the reply can show.
+    await until(() => readFileSync(tracePath, "utf8").includes("resumed history owed rows="),
+      `resumed flow's first frame in ${tracePath}`, 60_000);
   }
   function durable() {
     const bytes = readFileSync(eventsPath);
@@ -2014,9 +2012,9 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
       turn, live: reopenTurnRows(liveText, turn), resumed: reopenTurnRows(resumedText, turn),
     }));
     // The calls whose results have a stored copy, which the session names.
-    const log = endedJsonlLineTexts(readFileSync(join(sessionDir(home, onlySessionId(home)), "log.jsonl"), "utf8"));
+    const log = endedLogLines(home, onlySessionId(home)) as any[];
     const stored = scenario.turns.flatMap((turn) => turn.calls.map((call) => call.id)).filter((id) => log.some((line) =>
-      line.includes(`"type":"tool_result"`) && line.includes(`"call_id":"${id}"`) && /"artifact_ref":"result-[^"]+"/.test(line)));
+      line.kind === "item" && line.type === "tool_result" && line.data?.call_id === id && /^result-./.test(line.data?.artifact_ref ?? "")));
     const tapes = scenario.tapes ? stderrPaths.map((path) => readFileSync(tapePathOf(path))) : [];
     passed = true;
     return { rows, full, resized, stored, tapes };

@@ -54,7 +54,7 @@
 \*
 \* ScrollLag 0: the terminal scrolls as soon as rows overflow. 1: one row later.
 \* ChunkMax: maximum tokens per received chunk. W: reveal smoothing window in frames.
-EXTENDS Naturals, Sequences
+EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS MaxLen, Variant, ScreenRows, ScrollLag, ChunkMax, W
 
@@ -211,6 +211,26 @@ Settle(ts) ==
 \* inline_render.zig decidedOpenLength).
 Decided(ts) == IF ts = <<>> THEN ts ELSE Settle(SubSeq(ts, 1, WordOf(ts, Len(ts)) - 1))
 
+\* Position in ts of the token that a cell shows.
+PosOf(ts, n) == CHOOSE p \in 1..Len(ts) : ts[p].n = n
+
+\* The wrap's hold on the open line (src/ui/render_engine/assistant_wrap.zig
+\* OpenLineWords): each of the line's last two words waits when another word comes
+\* before it on its row, since a later word could still move it to another row. A
+\* word is a group of tokens between blanks that shows a cell. The driver's rows are
+\* wide, so the open line is one row. cs are the cells of ts.
+WrapShown(ts, cs) ==
+    LET starts == { WordOf(ts, PosOf(ts, cs[j].n)) : j \in 1..Len(cs) }
+        k == Cardinality(starts)
+        Nth(r) == CHOOSE g \in starts : Cardinality({ h \in starts : h < g }) = r - 1
+        cut == IF k >= 3 THEN Nth(k - 1) ELSE IF k = 2 THEN Nth(2) ELSE Len(ts) + 1
+    IN SelectSeq(cs, LAMBDA c : PosOf(ts, c.n) < cut)
+
+\* The cells of open line ts: its decided prefix in final cells, less what the wrap holds.
+OpenCells(ts, heading) ==
+    IF MarksOnly(Decided(ts)) THEN <<>>
+    ELSE WrapShown(Decided(ts), Cells(Decided(ts), FALSE, heading, "final"))
+
 \* Line i is final when the line after it has ended (its nl has come), or the stream
 \* ended. fx holds a line until the next line is processed, and it processes a line
 \* only once its nl has come. A blank line that has ended also settles the line before
@@ -232,7 +252,7 @@ Info(s, e, V) ==
              ended  |-> i < m,
              skip   |-> IsUOnly(L[i]) \/ (i = m /\ Len(L[i]) = 0),
              fcells |-> Cells(L[i], FALSE, HeadingAt(i, L), "final"),
-             tcells |-> IF i = m /\ MarksOnly(Decided(L[i])) THEN <<>> ELSE Cells(Decided(L[i]), FALSE, HeadingAt(i, L), "final"),
+             tcells |-> OpenCells(L[i], HeadingAt(i, L)),
              rcells |-> IF i = m /\ MarksOnly(L[i]) THEN <<>> ELSE Cells(L[i], FALSE, HeadingAt(i, L), "tail"),
              mcells |-> Cells(L[i], FALSE, HeadingAt(i, L), "mutant")]]
 
@@ -613,15 +633,15 @@ EveryWordVisible ==
     \A i \in 1..Len(src) : src[i] = "w" => i \in ScreenWords(Screen)
 
 \* 5b. Every decided word is on screen in the step it arrives. A word of the open line
-\* waits only while it is the line's last word or comes after an "o" that has no "c"
-\* yet; when the stream ends nothing waits.
+\* waits only while it is the line's last word, comes after an "o" that has no "c"
+\* yet, or is one of the two words the wrap holds; when the stream ends nothing waits.
 WaitingWords ==
     IF Len(src) = Len(fullSrc) THEN {}
     ELSE LET L == Lines(src)
              open == L[Len(L)]
-             decided == Decided(open)
+             shownCells == OpenCells(open, HeadingAt(Len(L), L))
          IN { open[j].n : j \in { jj \in 1..Len(open) : open[jj].tok = "w" } }
-            \ { decided[j].n : j \in 1..Len(decided) }
+            \ { shownCells[j].n : j \in 1..Len(shownCells) }
 
 EveryDecidedWordVisible ==
     \A i \in 1..Len(src) : (src[i] = "w" /\ i \notin WaitingWords) => i \in ScreenWords(Screen)

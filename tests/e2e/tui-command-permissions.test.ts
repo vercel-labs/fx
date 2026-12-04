@@ -2392,7 +2392,7 @@ describe("effect-aware command permissions", () => {
       installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
       // Fake secrets. In each command the masked part of one secret runs up
       // to where another secret's key or prefix starts.
-      const commands: Array<[string, string, string]> = [
+      const commands: Array<[string, string, string, Record<string, unknown>?]> = [
         ["trace_run_url_password", "echo ok\nhttps://example.com:8080\nPASSWORD=p@sswordLEAKED999", "sswordLEAKED999"],
         ["trace_run_url_api_key", "echo ok\nhttps://example.com:8080\nAPI_KEY='user@LEAKED_API999'", "LEAKED_API999"],
         ["trace_run_quote_token", "echo ok\nAPI_KEY='a'TOKEN='LEAK_AFTER_QUOTE1'", "LEAK_AFTER_QUOTE1"],
@@ -2405,12 +2405,26 @@ describe("effect-aware command permissions", () => {
         ["trace_run_url_no_at", "echo ok\nhttps://user:LEAKE2\nPASSWORD=p@host.example", "LEAKE2"],
         ["trace_run_escaped_backslash", "echo ok\nAPI_KEY='a\\TOKEN=' LEAK_BSLASH_123456'", "LEAK_BSLASH_123456"],
         ["trace_run_deep_url", `echo ok\nTOKEN='API_KEY=https://user:${"A".repeat(80)}',LEAK_INNER_URL_789@example.com`, "LEAK_INNER_URL_789"],
+        ["trace_run_outer_double", "echo ok\nAPI_KEY='x\"TOKEN=a\n' LEAK_OUTER_DQ_LIVE\"", "LEAK_OUTER_DQ_LIVE"],
+        ["trace_run_cover_double", "echo ok\nTOKEN='API_KEY=x,\"SECRET=a\n' LEAK_COVER_DQ_LIVE\"", "LEAK_COVER_DQ_LIVE"],
+        ["trace_run_double_next_line", "echo ok\nAPI_KEY='x\"TOKEN=a\n' LEAK_DQ_NEXT_LIVE\"\necho BENIGN_NEXT_LINE", "LEAK_DQ_NEXT_LIVE"],
+        ["trace_run_cut_open_quote", "echo ok\nAPI_KEY='x", "LEAK_LIVE_CWD", { cwd: "/tmp/API_KEY='LEAK_LIVE_CWD'" }],
+        ["trace_run_even_quotes", "echo ok\nAPI_KEY='x\"TOKEN=a'b\n' LEAK_1\"\necho hi && TOKEN='LEAK_LIVE_NEXT_LINE'", "LEAK_LIVE_NEXT_LINE"],
       ];
+      // An edit whose old text leaves a quote open before the new text's secret.
+      const editId = "trace_edit_cut_open_quote";
       const rootPrompt = "Run the secret run fixture.";
       const gateway = startDynamicFakeGateway(async (body) => {
         if (!body.includes(rootPrompt)) return finalText("unexpected request");
-        for (const [id, command] of commands) {
-          if (!body.includes(`"toolCallId":"${id}"`)) return toolCall(command, {}, id);
+        for (const [id, command, , options] of commands) {
+          if (!body.includes(`"toolCallId":"${id}"`)) return toolCall(command, options ?? {}, id);
+        }
+        if (!body.includes(`"toolCallId":"${editId}"`)) {
+          return gatewayToolCall("edit_file", {
+            path: "target.txt",
+            old_string: "echo ok\nAPI_KEY='x",
+            new_string: "API_KEY='LEAK_LIVE_NEW_STR'",
+          }, editId);
         }
         return finalText("secret runs done");
       });
@@ -2451,7 +2465,24 @@ describe("effect-aware command permissions", () => {
         expect(call).toBeDefined();
         expect(String(call!.args)).toContain("echo ok");
         expect(String(call!.args)).not.toContain(leak);
+        // A "KEY=value" mask ends at its closing \", and a mask leaves the
+        // quote that a value is read up to, so the masked arguments stay JSON.
+        if (!/double|cut_open|even_quotes/.test(id)) continue;
+        let parses = true;
+        try {
+          JSON.parse(String(call!.args));
+        } catch {
+          parses = false;
+        }
+        expect({ id, parses }).toEqual({ id, parses: true });
       }
+      const nextLine = calls.find((record) => record.call_id === "trace_run_double_next_line");
+      expect(String(nextLine!.args)).toContain("echo BENIGN_NEXT_LINE");
+      const edit = calls.find((record) => record.call_id === editId);
+      expect(edit).toBeDefined();
+      expect(String(edit!.args)).toContain("echo ok");
+      expect(String(edit!.args)).not.toContain("LEAK_LIVE_NEW_STR");
+      expect(() => JSON.parse(String(edit!.args))).not.toThrow();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await activeSession.sendText("/quit");

@@ -133,6 +133,101 @@ const HERE_DOCUMENT: StoryStep[] = [
   { at: 1, text: "The notes are saved." },
 ];
 
+// Commands that sh reads only once it removes their line continuations,
+// and arithmetic in double quotes whose `$( )` has quotes of its own.
+const JOINED_LINES: StoryStep[] = [
+  { at: 0, calls: [sh('echo "$(( $(printf "\\\\\n" | wc -c) ))"\nls -la')] },
+  { at: 1, text: "Next I save the notes.", calls: [sh("cat > notes.md <\\\n<'EOF'\nThe model's notes\nEOF\nwc -l notes.md")] },
+  { at: 2, text: "The notes are saved." },
+];
+
+// Arithmetic whose `$( )` holds a comment with an apostrophe, and arithmetic
+// in double quotes whose inner `$( )` opens quotes of its own.
+const ARITHMETIC_SCRIPTS: StoryStep[] = [
+  { at: 0, calls: [sh("echo $(( 1 + $(echo 2 # don't\n) ))\nls -la")] },
+  { at: 1, text: "Next I count the bytes.", calls: [sh('echo "$(( $(echo "$(printf ")))" | wc -c)") ))"\nls -la')] },
+  { at: 2, text: "Both sums are done." },
+];
+
+// Arithmetic whose `$( )` has a `#` inside a word, right after a `$( )`,
+// quotes, or arithmetic that closes there.
+const ARITHMETIC_WORDS: StoryStep[] = [
+  { at: 0, calls: [sh("echo $(( 1 + $(printf %s $(echo 1)#2 | wc -c) ))\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh('echo $(( 1 + $(printf %s "$(echo 1)"#2 | wc -c) ))\nls -la')] },
+  { at: 2, text: "Case 3 next.", calls: [sh("echo $(( 1 + $(printf %s $(( 1 + $(echo 2) ))#2 | wc -c) ))\nls -la")] },
+  { at: 3, text: "All three sums are done." },
+];
+
+// Commands with a `#` right after a `<( )`, `>( )`, `$( )`, or `$(( ))` that
+// closes inside a word, in arithmetic and outside it. The shell tool runs
+// bash or zsh, which read each `#` as part of its word.
+const PART_WORDS: StoryStep[] = [
+  { at: 0, calls: [sh("echo $(( 1 + $(printf %s <(echo 1)#2 | wc -c) ))\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("echo $(( 1 + $(printf %s >(cat >/dev/null)#2 | wc -c) ))\nls -la")] },
+  { at: 2, text: "Case 3 next.", calls: [sh("echo $(echo 1)#2; ls -la")] },
+  { at: 3, text: "Case 4 next.", calls: [sh("echo $(( 1 + 1 ))#2; ls -la")] },
+  { at: 4, text: "Case 5 next.", calls: [sh("echo $(printf %s $(echo 1)#2 | wc -c)\nls -la")] },
+  { at: 5, text: "Case 6 next.", calls: [sh("echo <(echo 1)#2; ls -la")] },
+  { at: 6, text: "All six words are done." },
+];
+
+// Commands with a `#` right after a bash extglob pattern, in arithmetic and
+// outside it. The shell tool runs bash or zsh; bash reads each `#` as part of
+// its word once `shopt -s extglob` has run on a line before.
+const PATTERN_WORDS: StoryStep[] = [
+  { at: 0, calls: [sh("shopt -s extglob\necho @(a|b)#2; ls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("shopt -s extglob\necho $(( 1 + $(printf %s @(a|b)#2 | wc -c) ))\nls -la")] },
+  { at: 2, text: "Both patterns are done." },
+];
+
+// Commands whose `(` opens an array's words or a function's empty `( )` in
+// arithmetic's `$( )`, where a `#` that starts a word starts a comment, and an
+// extglob pattern with a `#` in it, which starts none. A line continuation
+// before an array's `=` or `+=` joins its name. bash runs echo, then ls.
+const ARRAY_AND_PATTERN_WORDS: StoryStep[] = [
+  { at: 0, calls: [sh("echo $(( $(a=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("echo $(( $(f( )# don't\n{ echo 2; }; f) ))\nls -la")] },
+  { at: 2, text: "Case 3 next.", calls: [sh("shopt -s extglob\necho @(#a|b)#2; ls -la")] },
+  { at: 3, text: "Case 4 next.", calls: [sh("echo $(( $(a+\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}) ))\nls -la")] },
+  { at: 4, text: "Case 5 next.", calls: [sh("a\\\n=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la")] },
+  { at: 5, text: "All five are done." },
+];
+
+// A `(` after a comment that ends in `\`, which opens a subshell in
+// arithmetic's `$( )`, and bash extglob patterns that hold only a blank, whose
+// `#` after the `)` starts no comment. bash runs echo, then ls.
+const COMMENT_AND_BLANK_PATTERN_WORDS: StoryStep[] = [
+  { at: 0, calls: [sh("echo $(( $( # x\\\n(echo 1 # don't\n) ) ))\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("shopt -s extglob\necho @( )#2; ls -la")] },
+  { at: 2, text: "Case 3 next.", calls: [sh("shopt -s extglob\necho ${x#@( )#2}; ls -la")] },
+  { at: 3, text: "Case 4 next.", calls: [sh("shopt -s extglob\necho $(( $(printf %s @( )#2 | wc -c) ))\nls -la")] },
+  { at: 4, text: "All four are done." },
+];
+
+// A `\` at the end of a comment or a here-document line joins no lines, so the
+// `(` after `# a=\` opens a subshell, and `a=(` after `#\` or a `x-y\` delimiter
+// opens an array whose `# don't` is a comment. bash runs every step.
+const COMMENT_LINE_ENDS: StoryStep[] = [
+  { at: 0, calls: [sh("# a=\\\n(echo subshell_ok)\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("#\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la")] },
+  { at: 2, text: "Case 3 next.", calls: [sh("cat <<'a=\\'\nhi\na=\\\n(echo subshell_ok)\nls -la")] },
+  {
+    at: 3,
+    text: "Case 4 next.",
+    calls: [sh("cat <<'x-y\\'\nhi\nx-y\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la")],
+  },
+  { at: 4, text: "All four lines are done." },
+];
+
+// A `\` before a ksh pattern's operator makes it a plain byte, so bash reads
+// `f\@( )` and `f\*()` as a function's empty `()`, and the `#` after its `)`
+// starts a comment. bash refuses the name `f\@` but runs echo, then ls.
+const ESCAPED_PATTERN_OPERATORS: StoryStep[] = [
+  { at: 0, calls: [sh("echo $(f\\@( )# don't\n{ echo 2; }; f@)\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("echo $(( $(f\\*()# don't\n{ echo 2; }; f\\*) ))\nls -la")] },
+  { at: 2, text: "Both functions are done." },
+];
+
 // A command with a space after it, as a real session's model sent it: first
 // long enough that its run returns while it still runs, then quick. It
 // searches the test's own saved sessions.
@@ -1102,6 +1197,287 @@ test.skipIf(!tmuxAvailable())(
       // The document's text is not shell words, so the row shows the steps.
       expect(lines).toContain("● Ran cat, wc ✓");
       expect(lines.some((line) => line.includes("model's") || line.includes("<<"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("The notes are saved.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "arithmetic with a comment or nested quotes in its $( ) shows its steps, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(ARITHMETIC_SCRIPTS, {
+      prompt: "add the numbers",
+      finalText: "Both sums are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // The comment's apostrophe and the inner quotes open nothing outside
+      // their own part, so each row names echo and ls, and no script shows.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(2);
+      expect(lines.some((line) => line.includes("don't") || line.includes("printf") || line.includes("))"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("Both sums are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "arithmetic with a # inside a word of its $( ) shows its steps, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(ARITHMETIC_WORDS, {
+      prompt: "add the numbers",
+      finalText: "All three sums are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // The `#` is part of a word, so it hides no `ls`, and no script shows.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(3);
+      expect(lines.some((line) => line.includes("printf") || line.includes("))"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("All three sums are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a # right after a part that closes in a word hides no step, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(PART_WORDS, {
+      prompt: "print the words",
+      finalText: "All six words are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each `#` is part of a word, so it hides no `ls`, and no script shows.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(6);
+      expect(lines.some((line) => line.includes("printf") || line.includes("#2"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("All six words are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a # right after a glob pattern hides no step, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(PATTERN_WORDS, {
+      prompt: "print the patterns",
+      finalText: "Both patterns are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each `#` is part of its pattern's word, so it hides no `ls`.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(2);
+      expect(lines.some((line) => line.includes("printf") || line.includes("#2"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("Both patterns are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "an array's or a function's ( keeps its comment, and a # in a pattern hides no step, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(ARRAY_AND_PATTERN_WORDS, {
+      prompt: "print the words",
+      finalText: "All five are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each comment ends at its line, and the pattern's `#` starts none, so
+      // every row names echo, then ls.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(5);
+      expect(lines.some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("All five are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a comment's last \\ joins no line, and a pattern of one blank hides no step, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(COMMENT_AND_BLANK_PATTERN_WORDS, {
+      prompt: "print the words",
+      finalText: "All four are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // The comment ends at its line, and each pattern's `#` starts none, so
+      // every row names echo, then ls.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(4);
+      expect(lines.some((line) => line.includes("don't") || line.includes("#2"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("All four are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a \\ at the end of a comment or here-document line joins no array, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(COMMENT_LINE_ENDS, {
+      prompt: "print the words",
+      finalText: "All four lines are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each comment and each here-document ends at its line, so every row
+      // names its steps, and no command shows as written.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(2);
+      expect(lines.filter((line) => line === "● Ran cat, echo, ls ✓")).toHaveLength(2);
+      expect(lines.some((line) => line.startsWith("● Ran") && (line.includes("don't") || line.includes("a=")))).toBe(
+        false,
+      );
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("All four lines are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a ksh pattern's operator that a \\ quotes opens no pattern, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(ESCAPED_PATTERN_OPERATORS, {
+      prompt: "print the words",
+      finalText: "Both functions are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each `#` after a function's `()` starts a comment, so each row names
+      // echo, then ls, and neither shows the command as written.
+      const rows = lines.filter((line) => line.startsWith("● "));
+      expect(rows.filter((line) => line.includes(" echo, ls"))).toHaveLength(2);
+      expect(rows.some((line) => line.includes("don't"))).toBe(false);
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("Both functions are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a command whose operator a line continuation splits shows its steps, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(JOINED_LINES, {
+      prompt: "count the bytes and save the notes",
+      finalText: "The notes are saved.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // The arithmetic's quotes end no quotes around it, and `<\<newline><`
+      // opens the here-document, so its text never shows.
+      expect(lines).toContain("● Ran echo, ls ✓");
+      expect(lines).toContain("● Ran cat, wc ✓");
+      expect(lines.some((line) => line.includes("model's") || line.includes("wc -c"))).toBe(false);
     };
     expectSteps(paneLines(pane));
 

@@ -40,16 +40,17 @@ const EXTERNAL_REFRESH_BUDGETS_MS = { p50: 17, p90: 17, p95: 17 } as const;
 const ACTIVE_TURN_DESCRIPTOR_BUDGET = 7;
 const TIMEOUT = 60_000;
 const TAPE_FRAME_WAIT_TIMEOUT_MS = 100;
-// After the query, a frame repaints only the changed cells: the typed `needle`
-// and the new count `144` of the `Skills 144` header, side by side.
-const SKILLS_QUERY_TAPE_MARKER = "needle144";
+// After the query, a frame repaints only the changed cells. The first row the
+// query changes is drawn whole; the rows under it change only their digits,
+// and the count of `↓ 139 more` too.
+const SKILLS_QUERY_TAPE_MARKER = "needle-skill-002";
 
 const LOCAL_MENU_ACTIONS = [
   { name: "helpOpen", command: "/help", marker: "[All]  General" },
   { name: "settingsOpen", command: "/settings", marker: "Settings" },
-  { name: "modelOpen", command: "/model", marker: "Models " },
+  { name: "modelOpen", command: "/model", marker: "models" },
   { name: "resumeOpen", command: "/resume", marker: "Sessions " },
-  { name: "mcpOpen", command: "/mcp", marker: "MCP servers  none yet" },
+  { name: "mcpOpen", command: "/mcp", marker: "no MCP servers." },
   { name: "usageOpen", command: "/usage", marker: "Usage: API key" },
   { name: "statuslineOpen", command: "/statusline", marker: "Status line" },
   { name: "workspaceOpen", command: "/workspace", marker: "Additional directories" },
@@ -461,13 +462,13 @@ test.skipIf(!tmuxAvailable())(
       });
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
-      await session.waitForText("Skills 289", TIMEOUT);
-      await closeSurface(session, "Skills ");
+      await session.waitForText("↓ 284 more", TIMEOUT);
+      await closeSurface(session, "skills   < All >");
 
       const newest = writeGenerationSkill(fixture.generationSkillPath, 999);
       sendOverlappingSkillCommands(session, newest);
       await session.waitForText(newest, TIMEOUT);
-      await session.waitForText("Skills 289", TIMEOUT);
+      await session.waitForText("↓ 284 more", TIMEOUT);
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
     } finally {
@@ -552,8 +553,8 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("/skills");
-      await active.waitForText("Skills 289", TIMEOUT);
-      await closeSurface(active, "Skills ");
+      await active.waitForText("↓ 284 more", TIMEOUT);
+      await closeSurface(active, "skills   < All >");
 
       writeFileSync(
         join(candidate, "SKILL.md"),
@@ -561,7 +562,7 @@ test.skipIf(!tmuxAvailable())(
       );
       await active.sendText("/skills");
       const refreshed = await active.waitForText("late-skill", TIMEOUT);
-      expect(refreshed).toContain("Skills 290");
+      expect(refreshed).toContain("↓ 285 more");
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
@@ -616,12 +617,16 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       active.sendLiteralImmediate("$global");
       await active.waitForText("global-skill", TIMEOUT);
-      await closeSurface(active, "Skills ");
+      await closeSurface(active, "skills   < All >");
 
       sendOverlappingSkillCommands(active, "global-skill");
       await active.waitForText("global-skill", 5_000);
-      await active.waitForText("Skills 290", 5_000);
-      await closeSurface(active, "Skills ");
+      await closeSurface(active, "skills   <");
+      // `/skills show` scrolls to its skill; from the top, the more row
+      // counts the whole catalog: 5 shown and 285 below.
+      await active.sendText("/skills");
+      await active.waitForText("↓ 285 more", 5_000);
+      await closeSurface(active, "skills   <");
 
       await active.sendText("Submit after canonical home refresh.");
       await active.waitForText("SYMLINKED_HOME_PROMPT_OK", TIMEOUT);
@@ -816,7 +821,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         const query = await measureAction(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("needle"),
-          () => session!.waitForText("Skills 144", TIMEOUT),
+          () => session!.waitForText("↓ 139 more", TIMEOUT),
           SKILLS_QUERY_TAPE_MARKER,
         );
         session.sendKeysImmediate(["Escape"]);
@@ -861,8 +866,9 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         const slashOpen = await measureAction(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("/"),
-          () => session!.waitForText("Results ", TIMEOUT),
-          "Results ",
+          // The first command's description marks the menu's first rows.
+          () => session!.waitForText("show available slash commands", TIMEOUT),
+          "show available slash commands",
         );
         const slashQuery = await measureAction(
           fixture.tapePath,
@@ -874,7 +880,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           ),
           "show available slash commands",
         );
-        await closeSurface(session, "Results ");
+        await closeSurface(session, "show available slash commands");
         if (cycle >= WARMUPS) {
           appendMeasured(samples.slashOpen, slashOpen);
           appendMeasured(samples.slashQuery, slashQuery);
@@ -885,16 +891,16 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
         const dollarOpen = await measureAction(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("$"),
-          () => session!.waitForText("Skills 289", TIMEOUT),
-          "Skills 289",
+          () => session!.waitForText("↓ 284 more", TIMEOUT),
+          "↓ 284 more",
         );
         const dollarQuery = await measureAction(
           fixture.tapePath,
           () => session!.sendLiteralImmediate("needle"),
-          () => session!.waitForText("Skills 144", TIMEOUT),
+          () => session!.waitForText("↓ 139 more", TIMEOUT),
           SKILLS_QUERY_TAPE_MARKER,
         );
-        await closeSurface(session, "Skills ");
+        await closeSurface(session, "skills   < All >");
         if (cycle >= WARMUPS) {
           appendMeasured(samples.dollarOpen, dollarOpen);
           appendMeasured(samples.dollarQuery, dollarQuery);
@@ -1102,7 +1108,7 @@ test.skipIf(!LIVE_ENABLED || !tmuxAvailable())(
       await session.waitForComposer(TIMEOUT);
 
       await session.sendText("/skills");
-      await session.waitForText("Skills 289", TIMEOUT);
+      await session.waitForText("↓ 284 more", TIMEOUT);
       session.sendKeysImmediate(["Escape"]);
       await session.waitForComposer(TIMEOUT);
 

@@ -24,7 +24,8 @@ attempts=${DOWNLOAD_ATTEMPTS:-5}
 delay_seconds=${DOWNLOAD_RETRY_DELAY_SECONDS:-2}
 
 digest_of() {
-  sha256sum "$1" | cut -d ' ' -f 1
+  # A redirect, so a file named - is read, not stdin.
+  sha256sum < "$1" | cut -d ' ' -f 1
 }
 
 if [ -f "$output" ] && [ "$(digest_of "$output")" = "$digest" ]; then
@@ -35,11 +36,11 @@ fi
 partial="$output.partial"
 attempt=1
 while :; do
-  rm -f "$partial"
+  rm -f -- "$partial"
   if curl -fsSL --connect-timeout 20 --max-time 300 -o "$partial" "$url"; then
     got=$(digest_of "$partial")
     if [ "$got" = "$digest" ]; then
-      mv -f "$partial" "$output"
+      mv -f -- "$partial" "$output"
       echo "$output: downloaded on attempt $attempt"
       exit 0
     fi
@@ -48,7 +49,7 @@ while :; do
     echo "::warning::$url: attempt $attempt failed"
   fi
   if [ "$attempt" -ge "$attempts" ]; then
-    rm -f "$partial"
+    rm -f -- "$partial"
     echo "::error::$url: no verified download after $attempts attempts"
     exit 1
   fi

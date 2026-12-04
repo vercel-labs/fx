@@ -325,7 +325,8 @@ fn save(alloc: Allocator, dir: ?io_mod.VerifiedDir, entries: []const Entry, prev
 /// The reader's ceiling is the file's size, header and digest included, so the
 /// writer counts them too.
 fn fileFits(payload_len: usize) bool {
-    return magic.len + Sha256.digest_length + payload_len <= max_bytes;
+    const overhead = magic.len + Sha256.digest_length;
+    return payload_len <= max_bytes - overhead;
 }
 
 /// Whether facts read this way may be written back.
@@ -333,12 +334,12 @@ fn fileFits(payload_len: usize) bool {
 /// A fenced read comes from `session.legacy.json`, a stable snapshot the
 /// fingerprint does not describe, so it may already be behind the session. A
 /// projection the log has moved past was not replayed, so its facts come from
-/// a manifest the fingerprint does not describe either. Everything else was
-/// read from files the fingerprint names, including a subagent role: the
-/// check reads the control and owner markers and the log's first event, and
-/// all of those are in it.
-fn cacheable(projection: session_store_types.ProjectionState, fenced: bool) bool {
-    if (fenced) return false;
+/// a manifest the fingerprint does not describe either. A role that could not
+/// be checked may be a child's, and a child is not a session a person resumes,
+/// so its row would be wrong and could stay wrong: the failure may leave the
+/// files' stamps untouched, and then nothing would ever correct it.
+fn cacheable(projection: session_store_types.ProjectionState, fenced: bool, managed: ?bool) bool {
+    if (fenced or managed == null) return false;
     return switch (projection) {
         .current, .replayed, .missing, .invalid => true,
         .stale => false,
@@ -370,9 +371,11 @@ fn saveCancelled(
     defer visited.deinit(alloc);
     for (workers) |worker| {
         for (worker.entries.items) |*entry| {
+            // Every session this pass read is visited, whether or not it left a
+            // row: one it could not verify must not keep the row it had.
+            visited.put(alloc, entry.id(), {}) catch return logNotWritten(error.OutOfMemory);
             const row = entryRow(entry) orelse continue;
             rows.append(alloc, row) catch return logNotWritten(error.OutOfMemory);
-            visited.put(alloc, row.id, {}) catch return logNotWritten(error.OutOfMemory);
         }
         for (worker.invalid.items) |id| visited.put(alloc, id, {}) catch return logNotWritten(error.OutOfMemory);
     }
@@ -581,17 +584,29 @@ const CatalogRead = struct {
     reused: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     skipped_invalid: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
-    fn stopped(self: *const CatalogRead) bool {
+    /// The flag a read is given, which it polls for as long as it runs. When
+    /// the caller has one, that is the flag itself: the caller sets it while
+    /// the read is inside a large file, and no copy made before the read could
+    /// see that. Without one, the pass's own flag answers.
+    fn readCancel(self: *CatalogRead) *const std.atomic.Value(bool) {
+        if (self.external) |external| return external;
+        return self.cancelled;
+    }
+
+    /// Whether the pass should stop now, from either flag.
+    fn syncCancel(self: *CatalogRead) bool {
         if (self.cancelled.load(.acquire)) return true;
         const external = self.external orelse return false;
-        return external.load(.acquire);
+        if (!external.load(.acquire)) return false;
+        self.cancelled.store(true, .release);
+        return true;
     }
 
     fn nextId(self: *CatalogRead, alloc: Allocator) !?[]u8 {
         self.iterator_mutex.lockUncancelable(io_mod.getIo());
         defer self.iterator_mutex.unlock(io_mod.getIo());
-        if (self.stopped()) return error.Cancelled;
-        return self.candidates.nextId(alloc, self.cancelled);
+        if (self.syncCancel()) return error.Cancelled;
+        return self.candidates.nextId(alloc, self.readCancel());
     }
 };
 
@@ -617,6 +632,7 @@ const CatalogWorker = struct {
             // The stamp is worth taking whenever the folder may be written back:
             // reused rows are verified against it, and a read here may end up in
             // the file. A stat is far cheaper than the read it guards.
+            if (self.read.syncCancel()) return error.Cancelled;
             const before = fingerprint(dir.dir, id) catch null;
             if (before) |stamp| {
                 if (try self.read.cache.reuse(self.alloc, id, stamp)) |value| {
@@ -630,13 +646,13 @@ const CatalogWorker = struct {
             // A fenced session is listed from its stable snapshot, which its
             // own name says may be behind; it is never written back.
             var fenced = false;
-            var candidate = self.read.store.readOnlyCandidate(self.alloc, id, self.read.cancelled) catch |err| switch (err) {
+            var candidate = self.read.store.readOnlyCandidate(self.alloc, id, self.read.readCancel()) catch |err| switch (err) {
                 error.OutOfMemory, error.Cancelled => return err,
                 else => fallback: {
                     // A legacy upgrade interrupted mid-rename stays listed from
                     // its stable snapshot; opening it refuses it and keeps it
                     // for `fx session recover` (D70).
-                    if (self.read.store.readOnlyFencedLegacyCandidate(self.alloc, id, self.read.cancelled)) |value| {
+                    if (self.read.store.readOnlyFencedLegacyCandidate(self.alloc, id, self.read.readCancel())) |value| {
                         fenced = true;
                         break :fallback value;
                     } else |fallback_err| switch (fallback_err) {
@@ -654,7 +670,7 @@ const CatalogWorker = struct {
             defer if (owned) candidate.deinit(self.alloc);
             const is_active = if (self.read.active_id) |active| std.mem.eql(u8, id, active) else false;
             if (is_active and !candidate.summary.hasResumableContent()) continue;
-            if (self.read.stopped()) return error.Cancelled;
+            if (self.read.syncCancel()) return error.Cancelled;
             // Empty sessions stay listed; the picker alone hides rows without
             // resumable content.
             const managed: ?bool = child_state.isDiscoveredManagedChildSession(self.read.store, self.alloc, candidate.summary.id, candidate.subagent_child) catch |err| switch (err) {
@@ -674,7 +690,7 @@ const CatalogWorker = struct {
             // be replayed, or a child check that could not answer. A stamp
             // taken on both sides of the read, unchanged, so the summary and
             // the folder it names are the same version.
-            const authoritative = cacheable(candidate.projection_state, fenced);
+            const authoritative = cacheable(candidate.projection_state, fenced, managed);
             const verified: ?Fingerprint = blk: {
                 if (!authoritative) break :blk null;
                 const b = before orelse break :blk null;
@@ -695,10 +711,15 @@ const CatalogWorker = struct {
 
 /// Whether the store holds more than `session_limit` sessions, from their
 /// folder names alone.
-fn holdsMoreSessionsThan(store: session_store.Store, alloc: Allocator, session_limit: usize) !bool {
+fn holdsMoreSessionsThan(
+    store: session_store.Store,
+    alloc: Allocator,
+    session_limit: usize,
+    cancel: ?*const std.atomic.Value(bool),
+) !bool {
     var candidates = store.readOnlyCandidates();
     var session_count: usize = 0;
-    while (try candidates.nextId(alloc, null)) |id| {
+    while (try candidates.nextId(alloc, cancel)) |id| {
         alloc.free(id);
         session_count += 1;
         if (session_count > session_limit) return true;
@@ -719,7 +740,10 @@ pub fn listActionableCatalog(
 ) !ActionableSessionCatalog {
     // A worker that fails stops the others.
     var stop = std.atomic.Value(bool).init(false);
-    if (external_cancel) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
+    if (external_cancel) |cancel| if (cancel.load(.acquire)) {
+        debug_trace.logf("core", "session catalog cache cancelled read=0", .{});
+        return error.Cancelled;
+    };
     const stop_requested = &stop;
     var cached = try Loaded.load(std.heap.c_allocator, store.canonical_root.sessions);
     defer cached.deinit(std.heap.c_allocator);
@@ -733,7 +757,13 @@ pub fn listActionableCatalog(
     };
     // Worker storage is independent of the caller's allocator and ends after the merge.
     const worker_alloc = std.heap.c_allocator;
-    const start_helpers = try holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads);
+    const start_helpers = holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads, external_cancel) catch |err| switch (err) {
+        error.Cancelled => {
+            debug_trace.logf("core", "session catalog cache cancelled read=0", .{});
+            return error.Cancelled;
+        },
+        else => return err,
+    };
     var workers: [4]CatalogWorker = undefined;
     for (&workers) |*worker| worker.* = .{ .read = &read, .alloc = worker_alloc };
     defer for (&workers) |*worker| {
@@ -769,7 +799,10 @@ pub fn listActionableCatalog(
         // The caller stopped waiting, but the work done so far is real: the
         // menu that closes early still leaves the next listing a shorter
         // scan, so keep what was verified and the rows not yet visited.
+        var examined: usize = 0;
+        for (&workers) |*worker| examined += worker.entries.items.len + worker.invalid.items.len;
         saveCancelled(worker_alloc, store.canonical_root.sessions, &cached, &workers);
+        debug_trace.logf("core", "session catalog cache cancelled read={d}", .{examined});
         return error.Cancelled;
     }
     var entries: std.ArrayList(Entry) = .empty;
@@ -914,6 +947,23 @@ test "catalog fingerprint detects event appends and child directory permissions"
     try std.testing.expect(!std.mem.eql(u8, &private, &changed));
 }
 
+test "counting the sessions asks the caller's stop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/two");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    // A pass that is not stopped counts as usual.
+    try std.testing.expect(try holdsMoreSessionsThan(store, alloc, 1, &cancel));
+    cancel.store(true, .release);
+    try std.testing.expectError(error.Cancelled, holdsMoreSessionsThan(store, alloc, 1, &cancel));
+}
+
 test "a store holds more sessions than the limit only past it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -929,9 +979,9 @@ test "a store holds more sessions than the limit only past it" {
     defer alloc.free(home);
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
-    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 3));
-    try std.testing.expect(try holdsMoreSessionsThan(store, alloc, 2));
-    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 4));
+    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 3, null));
+    try std.testing.expect(try holdsMoreSessionsThan(store, alloc, 2, null));
+    try std.testing.expect(!try holdsMoreSessionsThan(store, alloc, 4, null));
 }
 
 test "catalog rows encode exactly what the reader decodes, and bind their fingerprint" {
@@ -1036,24 +1086,198 @@ test "only a session read from its own current files is written back" {
     // A projection the log agrees with, or one replayed from the log itself,
     // is a fact. A fence's snapshot, a projection the log has moved past, and
     // a child whose role could not be checked are not.
-    try std.testing.expect(cacheable(.current, false));
-    try std.testing.expect(cacheable(.replayed, false));
+    try std.testing.expect(cacheable(.current, false, true));
+    try std.testing.expect(cacheable(.current, false, false));
+    try std.testing.expect(cacheable(.replayed, false, true));
     // No projection at all still means the facts came from the session's own
     // files, which the fingerprint names.
-    try std.testing.expect(cacheable(.missing, false));
-    try std.testing.expect(cacheable(.invalid, false));
+    try std.testing.expect(cacheable(.missing, false, true));
+    try std.testing.expect(cacheable(.invalid, false, true));
     // A projection the log has moved past was read from a manifest that is not
     // in the fingerprint.
-    try std.testing.expect(!cacheable(.stale, false));
+    try std.testing.expect(!cacheable(.stale, false, true));
     // A fenced read lists from its stable snapshot, which may be behind.
-    try std.testing.expect(!cacheable(.current, true));
-    try std.testing.expect(!cacheable(.replayed, true));
+    try std.testing.expect(!cacheable(.current, true, true));
+    try std.testing.expect(!cacheable(.replayed, true, true));
+    // A role that could not be checked is listed, and never written back.
+    try std.testing.expect(!cacheable(.current, false, null));
+    try std.testing.expect(!cacheable(.replayed, false, null));
 }
 
 test "the writer's ceiling is the file the reader accepts, header included" {
     const overhead = magic.len + Sha256.digest_length;
     try std.testing.expect(fileFits(max_bytes - overhead));
     try std.testing.expect(!fileFits(max_bytes - overhead + 1));
-    // The payload alone may not fill the budget the file has.
+    // The payload alone may not fill the budget the file has, and a length too
+    // large to add to cannot overflow.
     try std.testing.expect(!fileFits(max_bytes));
+    try std.testing.expect(!fileFits(std.math.maxInt(usize)));
+}
+
+test "a cancelled pass drops the row of a session it visited but could not verify" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
+    defer dir.close();
+
+    // Two rows on disk: one this pass will visit and cannot verify, and one it
+    // never reaches.
+    var kept_entries: [2]Entry = undefined;
+    kept_entries[0] = .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-visited") }, .fingerprint = @as(Fingerprint, @splat(5)) };
+    defer kept_entries[0].deinit(alloc);
+    kept_entries[1] = .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-unvisited") }, .fingerprint = @as(Fingerprint, @splat(6)) };
+    defer kept_entries[1].deinit(alloc);
+    const bytes = try encode(alloc, &kept_entries);
+    defer alloc.free(bytes);
+    try io_mod.durableReplaceVerified(alloc, &dir, file_name, bytes);
+    var cached = try Loaded.load(alloc, dir);
+    defer cached.deinit(alloc);
+
+    // The pass read the first session and could not stamp it, and stopped
+    // before the second.
+    var workers: [1]CatalogWorker = .{.{ .read = undefined, .alloc = alloc }};
+    defer {
+        for (workers[0].entries.items) |*entry| entry.deinit(alloc);
+        workers[0].entries.deinit(alloc);
+    }
+    try workers[0].entries.append(alloc, .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-visited") } });
+
+    saveCancelled(alloc, dir, &cached, &workers);
+
+    var after = try Loaded.load(alloc, dir);
+    defer after.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), after.parsed.?.len);
+    try std.testing.expectEqualStrings("benchmark-unvisited", after.parsed.?[0].id);
+}
+
+test "a read polls the caller's own flag, so a stop inside a file is seen" {
+    var internal = std.atomic.Value(bool).init(false);
+    var external = std.atomic.Value(bool).init(false);
+    var read = CatalogRead{
+        .store = undefined,
+        .candidates = undefined,
+        .active_id = null,
+        .cancelled = &internal,
+        .external = &external,
+        .cache = undefined,
+    };
+    // The pointer the read holds for its whole run is the caller's, not a copy
+    // taken before it, so a stop that arrives mid-file is seen.
+    try std.testing.expect(read.readCancel() == &external);
+    external.store(true, .release);
+    try std.testing.expect(read.readCancel().load(.acquire));
+    // Without a caller's flag the pass's own answers.
+    read.external = null;
+    try std.testing.expect(read.readCancel() == &internal);
+}
+
+test "a cancelled pass drops the only row it could not verify" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
+    defer dir.close();
+
+    var kept: Entry = .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-only") }, .fingerprint = @as(Fingerprint, @splat(2)) };
+    defer kept.deinit(alloc);
+    const bytes = try encode(alloc, &.{kept});
+    defer alloc.free(bytes);
+    try io_mod.durableReplaceVerified(alloc, &dir, file_name, bytes);
+    var cached = try Loaded.load(alloc, dir);
+    defer cached.deinit(alloc);
+
+    var workers: [1]CatalogWorker = .{.{ .read = undefined, .alloc = alloc }};
+    defer {
+        for (workers[0].entries.items) |*entry| entry.deinit(alloc);
+        workers[0].entries.deinit(alloc);
+    }
+    try workers[0].entries.append(alloc, .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-only") } });
+
+    saveCancelled(alloc, dir, &cached, &workers);
+
+    // The session was read and could not be verified, so nothing is left.
+    var after = try Loaded.load(alloc, dir);
+    defer after.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), after.parsed.?.len);
+}
+
+test "the caller's stop reaches the reads this pass makes" {
+    const alloc = std.testing.allocator;
+    var internal = std.atomic.Value(bool).init(false);
+    var external = std.atomic.Value(bool).init(false);
+    var read = CatalogRead{
+        .store = undefined,
+        .candidates = undefined,
+        .active_id = null,
+        .cancelled = &internal,
+        .external = &external,
+        .cache = undefined,
+    };
+    try std.testing.expect(!read.syncCancel());
+    external.store(true, .release);
+    // The pass still notices it between sessions.
+    try std.testing.expect(read.syncCancel());
+    try std.testing.expect(internal.load(.acquire));
+    _ = alloc;
+}
+
+test "a cancelled pass keeps the rows it verified and drops the rest" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false }) };
+    defer dir.close();
+
+    var workers: [1]CatalogWorker = .{.{ .read = undefined, .alloc = alloc }};
+    defer {
+        for (workers[0].entries.items) |*entry| entry.deinit(alloc);
+        workers[0].entries.deinit(alloc);
+    }
+    // One session read and verified before the stop, and one read and refused.
+    try workers[0].entries.append(alloc, .{
+        .value = .{ .excluded = try alloc.dupe(u8, "benchmark-verified") },
+        .fingerprint = @as(Fingerprint, @splat(4)),
+    });
+    try workers[0].entries.append(alloc, .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-refused") } });
+
+    var empty: Loaded = .{};
+    saveCancelled(alloc, dir, &empty, &workers);
+
+    var after = try Loaded.load(alloc, dir);
+    defer after.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), after.parsed.?.len);
+    try std.testing.expectEqualStrings("benchmark-verified", after.parsed.?[0].id);
+}
+
+test "a listing whose caller already stopped reads nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/sessions/one");
+    {
+        var file = try tmp.dir.createFile(std.testing.io, ".fx/sessions/one/session.json", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, "{\"schema_version\":2,\"id\":\"one\",\"created_at_ms\":1,\"updated_at_ms\":2,\"workspace_root\":null,\"conversation_language\":\"en\",\"history_len\":1,\"history\":[{\"user\":\"u\",\"assistant\":\"a\"}]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+
+    // Uncancelled, this session is a row this listing would keep.
+    var uncancelled = try listActionableCatalog(store, alloc, null, null);
+    defer uncancelled.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), uncancelled.summaries.items.len);
+    const sessions = store.canonical_root.sessions.?.dir;
+    var written = try Loaded.load(alloc, store.canonical_root.sessions);
+    defer written.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), written.parsed.?.len);
+
+    // With the row file gone, a stopped pass that wrote anything at all would
+    // put it back; an unchanged comparison could not tell that apart.
+    try sessions.deleteFile(std.testing.io, file_name);
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, listActionableCatalog(store, alloc, null, &cancel));
+    try std.testing.expectError(error.FileNotFound, sessions.statFile(std.testing.io, file_name, .{}));
 }

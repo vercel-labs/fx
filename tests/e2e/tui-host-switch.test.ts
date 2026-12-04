@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
@@ -22,7 +22,7 @@ import {
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -409,7 +409,7 @@ function lastRecoveryRecords(home: string) {
   for (const id of readdirSync(sessions)) {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    const lines = parseEndedJsonlLines<any>(readFileSync(log, "utf8"));
+    const lines = endedLogLines(home, id) as any[];
     const saved = lines.filter((line) => line.kind === "item" && line.type === "recovery" && line.data?.record).at(-1);
     const record = saved ? { phase: Number.parseInt(saved.data.record.slice(2, 4), 16), clean: (Number.parseInt(saved.data.record.slice(4, 6), 16) & 1) === 1 } : null;
     if (lines[0].role === "root") {
@@ -625,47 +625,52 @@ async function withFx(
   keepStderr = false,
 ) {
   const gateway = startDynamicFakeGateway(respond, gatewayOptions);
-  const home = createIsolatedTestHome();
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
-  const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
-  setupHome(home);
   const sessions: TmuxSession[] = [];
-  const tape = join(workspace, "fx.fxtape");
-  // Every fx here traces the input scope, so a test can see why a switch key
-  // opened no list. A test that reads its own trace passes its path in `env`.
-  switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
-  const launch = async (args = "") => {
-    const session = await TmuxSession.create({
-      cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
-      cwd: workspace,
-      stderrPath,
-      env: {
-        HOME: home,
-        AI_GATEWAY_API_KEY: "fake-switch-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-        FX_MODEL: FAKE_GATEWAY_MODEL,
-        FX_PERMISSION_MODE: "auto",
-        FX_AUTO_UPGRADE: "0",
-        FX_SOUND: "0",
-        FX_TRACE_LOG: switchTrace,
-        // A test that reads its own trace decides what it records; every other
-        // fx here records the input scope, which holds the refusal lines.
-        ...(env.FX_TRACE_LOG === undefined && env.FX_TRACE_SCOPES === undefined ? { FX_TRACE_SCOPES: "input" } : {}),
-        ...(record && sessions.length === 0 ? { FX_RECORD: tape } : {}),
-        ...env,
-      },
-      width: 120,
-      height: 40,
-    });
-    sessions.push(session);
-    await session.waitForComposer(30_000);
-    return session;
-  };
+  let home: string | undefined;
+  let workspace: string | undefined;
+  let bodyFailed = false;
   try {
+    home = createIsolatedTestHome();
+    workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
+    const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+    setupHome(home);
+    const tape = join(workspace, "fx.fxtape");
+    // Every fx here traces the input scope, so a test can see why a switch key
+    // opened no list. A test that reads its own trace passes its path in `env`.
+    switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
+    const activeHome = home;
+    const activeWorkspace = workspace;
+    const launch = async (args = "") => {
+      const session = await TmuxSession.create({
+        cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
+        cwd: activeWorkspace,
+        stderrPath,
+        env: {
+          HOME: activeHome,
+          AI_GATEWAY_API_KEY: "fake-switch-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "auto",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: switchTrace,
+          // A test that reads its own trace decides what it records; every other
+          // fx here records the input scope, which holds the refusal lines.
+          ...(env.FX_TRACE_LOG === undefined && env.FX_TRACE_SCOPES === undefined ? { FX_TRACE_SCOPES: "input" } : {}),
+          ...(record && sessions.length === 0 ? { FX_RECORD: tape } : {}),
+          ...env,
+        },
+        width: 120,
+        height: 40,
+      });
+      sessions.push(session);
+      await session.waitForComposer(30_000);
+      return session;
+    };
     await run(await launch(launchArgs), {
       workspace,
       home,
@@ -676,14 +681,19 @@ async function withFx(
       stderrPath,
     });
     return gateway.requests.map((request) => request.body);
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    gateway.stop();
-    try {
-      for (const session of sessions) await session.kill();
-    } finally {
-      cleanupIsolatedTestHome(home);
-      rmSync(workspace, { recursive: true, force: true });
-    }
+    await runTeardown(
+      [
+        ["gateway.stop", () => gateway.stop()],
+        ...sessions.map((session) => ["session.kill", () => session.kill()] as const),
+        ["cleanupIsolatedTestHome", () => { if (home) cleanupIsolatedTestHome(home); }],
+        ["rmSync(workspace)", () => { if (workspace) rmSync(workspace, { recursive: true, force: true }); }],
+      ],
+      bodyFailed,
+    );
   }
 }
 
@@ -7558,7 +7568,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2K_DRAFT"), 10_000);
           // Ctrl+P sets the draft aside, and its catalog searches "mini".
           await session.sendKeys("C-p");
-          await session.waitForPane((pane) => pane.includes("Models") && pane.includes(secondModel), 10_000);
+          await session.waitForPane((pane) => pane.includes("models") && pane.includes(secondModel), 10_000);
           await session.sendLiteral("mini");
           await session.waitForPane((pane) => composerContains(pane, "mini"), 10_000);
           childWaits.release();
@@ -7568,7 +7578,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
           );
           await session.sendKeys(cardDigit(picker, "Switch to another model"));
           // The Ctrl+P catalog gives way to the subagent's own picker.
-          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("Models "), 15_000);
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("models "), 15_000);
           await session.sendKeys("Down");
           await session.sendKeys("Enter");
           await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
