@@ -322,9 +322,6 @@ pub const PermissionRequestVerdict = union(enum) {
     allow,
     /// The reason fx gives the model.
     deny: []const u8,
-    /// A hook that changed since it was trusted did not run, so it did not deny the request: fx stops the
-    /// request. The reason fx gives the model.
-    stopped: []const u8,
     /// The turn was cancelled while the hooks ran, so the request ends as a person's cancelled prompt does.
     cancelled,
 };

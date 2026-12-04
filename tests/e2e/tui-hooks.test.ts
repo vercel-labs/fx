@@ -26,7 +26,7 @@ import { FAMILIES, lastUserText, startProviderGateway } from "./provider-compact
 const TIMEOUT = 60_000;
 const TEST_TIMEOUT = 150_000;
 const MODEL = "acme/thinker";
-const WAITING_NOTICE = "1 hook waits for trust and does not run. Run /hook list to review it.";
+const WAITING_NOTICE = "This folder has 1 hook (.fx/hooks.json). It doesn't run until you trust this folder. Run /trust.";
 // The hook's own reason, which the model is sent as the call's result.
 const DENY_REASON = "no rm";
 
@@ -126,8 +126,10 @@ function failingConfigChangeHooks() {
   };
 }
 
-async function trust(fixture: Fixture, id: string): Promise<void> {
-  const result = await runFx(["hook", "trust", id], {
+// Trusts the folder, as `fx hook trust` does. One step turns on every hook in it; `_hookId` names the hook the test
+// expects to run.
+async function trust(fixture: Fixture, _hookId: string): Promise<void> {
+  const result = await runFx(["hook", "trust"], {
     cwd: fixture.workspace,
     env: { HOME: fixture.home, AI_AGENT: undefined },
     timeoutMs: TIMEOUT,
@@ -195,7 +197,7 @@ test.skipIf(!tmuxAvailable())(
     const current = await launch(fixture, []);
 
     await current.session.sendText("/hook list");
-    await current.session.waitForText(/guard.*waiting/, TIMEOUT);
+    await current.session.waitForText(/guard.*waits for trust/, TIMEOUT);
     await current.session.waitForComposer(TIMEOUT);
 
     // Listing a hook never runs it.
@@ -251,6 +253,58 @@ test.skipIf(!tmuxAvailable())(
     // The notice is shown once per session, not once per turn.
     const scrollback = await session.captureFullScrollback();
     expect(count(scrollback, WAITING_NOTICE)).toBe(1);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/trust lists the folder's hooks, and /trust yes turns them on",
+  async () => {
+    const fixture = makeFixture();
+    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    const marker = join(fixture.workspace, "ran-marker");
+    const current = await launch(fixture, [
+      fakeShellRun("shell_trusted_1", `touch '${marker}'`),
+      fakeGatewayFinalText("DENIED_ANSWER"),
+    ]);
+    const { session } = current;
+
+    await session.sendText("/trust");
+    await session.waitForText("Run /trust yes to trust this folder.", TIMEOUT);
+    const listing = await session.captureFullScrollback();
+    expect(listing).toContain(".fx/hooks.json");
+    expect(listing).toContain("PreToolUse shell: touch");
+    expect(existsSync(join(fixture.home, ".fx", "hooks-trust.json"))).toBe(false);
+
+    await session.sendText("/trust yes");
+    await session.waitForText("Trusted this folder. Its hooks run from now on.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("Create the marker.");
+    await session.waitForText("Hook guard blocked shell: no rm", TIMEOUT);
+    await session.waitForText("DENIED_ANSWER", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(existsSync(join(fixture.workspace, "hook-ran"))).toBe(true);
+    expect(existsSync(marker)).toBe(false);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/trust yes refuses hooks that changed after /trust listed them",
+  async () => {
+    const fixture = makeFixture();
+    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    const current = await launch(fixture, []);
+    const { session } = current;
+
+    await session.sendText("/trust");
+    await session.waitForText("Run /trust yes to trust this folder.", TIMEOUT);
+    writeProjectHooks(fixture, { hooks: { Stop: [{ hooks: [{ type: "command", id: "other", command: "true" }] }] } });
+    await session.sendText("/trust yes");
+    await session.waitForText("The hooks changed since /trust listed them. Run /trust to review them again.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(existsSync(join(fixture.home, ".fx", "hooks-trust.json"))).toBe(false);
   },
   TEST_TIMEOUT,
 );
@@ -1288,50 +1342,6 @@ test.skipIf(!tmuxAvailable())(
     clearTimeout(timer);
     expect(marked).toBe(true);
     expect(markLines()).toEqual(["pre", "post"]);
-  },
-  TEST_TIMEOUT,
-);
-
-const COMPACT_STOPPED = "Compaction stopped: hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again.";
-
-test.skipIf(!tmuxAvailable())(
-  "/compact with a PreCompact hook that changed since trust says fx stopped the compaction",
-  async () => {
-    const fixture = makeFixture();
-    const sessionId = await seedCompactSession(fixture);
-
-    // The hook is trusted, then its script changes. The changed hook does not run, so the marker never appears.
-    const script = join(fixture.workspace, "pre-f.sh");
-    const marker = join(fixture.workspace, "pre-f-ran.log");
-    writeFileSync(script, `echo ran >> '${marker}'\n`);
-    writeProjectHooks(fixture, {
-      hooks: {
-        PreCompact: [{ hooks: [{ type: "command", id: "pre-f", command: "sh ./pre-f.sh" }] }],
-      },
-    });
-    await trust(fixture, "pre-f");
-    writeFileSync(script, `echo ran >> '${marker}'\n# changed after trust\n`);
-
-    let summaryRequests = 0;
-    const gateway = startDynamicFakeGateway((raw) => {
-      const request = JSON.parse(raw);
-      const summary = request.toolChoice?.type === "none" && request.tools?.length === 0;
-      if (summary) summaryRequests++;
-      return fakeGatewayFinalText(summary ? COMPACT_SUMMARY : "UNEXPECTED_TURN");
-    }, { models: () => catalog });
-    const { session } = await launchGateway(fixture, gateway, {}, sessionId);
-    await session.waitForStableComposer(20_000);
-    await session.sendText("/compact");
-    await session.waitForPane((pane) => pane.includes(COMPACT_STOPPED), TIMEOUT);
-    await session.waitForComposer(TIMEOUT);
-
-    const pane = await session.capturePane();
-    expect(pane).toContain(COMPACT_STOPPED);
-    expect(pane).not.toContain("A hook blocked this compaction");
-    expect(await session.captureFullScrollbackEscapes()).not.toContain("Context compacted (");
-    expect(await session.captureFullScrollbackEscapes()).not.toContain("No context to compact.");
-    expect(existsSync(marker)).toBe(false);
-    expect(summaryRequests).toBe(0);
   },
   TEST_TIMEOUT,
 );

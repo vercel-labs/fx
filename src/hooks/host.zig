@@ -52,7 +52,8 @@ pub const Host = struct {
     now_ms: *const fn (ctx: *anyopaque) u64,
     /// Writes one debug line. Must not block for long.
     trace: *const fn (ctx: *anyopaque, line: []const u8) void,
-    /// Whether a trusted hook changed since it was trusted, so it must not start. The engine asks right
-    /// before each hook's process starts. Null when the host does not check. The host reads the files.
-    hook_changed: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator, hook: *const config.Hook) std.mem.Allocator.Error!bool = null,
+    /// Whether a hook must not start now, because its hook file changed or lost its trust. The engine asks
+    /// right before each hook's process starts, and skips a held hook. Null when the host does not check.
+    /// The host reads the files.
+    hook_held: ?*const fn (ctx: *anyopaque, alloc: std.mem.Allocator, hook: *const config.Hook) std.mem.Allocator.Error!bool = null,
 };

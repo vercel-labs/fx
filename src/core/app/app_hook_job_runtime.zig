@@ -352,13 +352,13 @@ test "Esc does not cancel a /hook test that already finished, so its result keep
     state.finish();
 }
 
-test "a /hook job inside fx's own agent runs trust and refuses disable, and both run outside it" {
+test "a /hook job inside fx's own agent refuses trust and disable, and both run outside it" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    const trust_words = [_][:0]const u8{ "trust", "--all" };
+    const trust_words = [_][:0]const u8{"trust"};
     const disable_words = [_][:0]const u8{ "disable", "guard" };
 
     // The environment of fx's own agent: AI_AGENT=fx. The job reads it when it is created.
@@ -372,8 +372,7 @@ test "a /hook job inside fx's own agent runs trust and refuses disable, and both
         defer state.deinit();
         try state.start(home, home, false, &trust_words);
         const output = try waitFinished(&state);
-        try testing.expect(std.mem.find(u8, output.out, "needs a person") == null);
-        try testing.expect(std.mem.find(u8, output.err, "needs a person") == null);
+        try testing.expect(std.mem.find(u8, output.out, "needs a person") != null or std.mem.find(u8, output.err, "needs a person") != null);
         state.finish();
     }
     {
@@ -389,10 +388,10 @@ test "a /hook job inside fx's own agent runs trust and refuses disable, and both
     var person_env = std.process.Environ.Map.init(alloc);
     defer person_env.deinit();
     io_mod.setEnvironMap(&person_env);
-    {
+    for ([_][]const [:0]const u8{ &trust_words, &disable_words }) |words| {
         var state: State = .{};
         defer state.deinit();
-        try state.start(home, home, false, &disable_words);
+        try state.start(home, home, false, words);
         const output = try waitFinished(&state);
         try testing.expect(std.mem.find(u8, output.out, "needs a person") == null);
         try testing.expect(std.mem.find(u8, output.err, "needs a person") == null);

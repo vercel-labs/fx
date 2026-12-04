@@ -18,53 +18,6 @@ const answer = hooks.answer;
 const limits = hooks.limits;
 const testing = std.testing;
 
-test "a hook command's named files stay absolute, sorted, unique, and bounded for fuzzed commands" {
-    try testing.fuzz({}, fuzzNamedFiles, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "sh ./a.sh",
-            "echo <&\"\" | ./a.sh",
-            "echo x > ./a.sh; sh <&0 ./a.sh",
-            "sh <> ./a.sh",
-            "python3 ./1 2>&1",
-            "cat &>/dev/null ./state",
-            "a \\<&./b",
-            "sh <&0 \"./a.sh",
-            "bash ${CLAUDE_PROJECT_DIR}/x.sh && ~/bin/y $HOME/z",
-            "sh 0<>./a.sh",
-            "false && echo x > ./12; sh 12>&1 ./a.sh",
-            "CI=1 12>./out ./a.sh",
-            "sh <\\\n> ./a.sh",
-            "sh \"./a\\\n.sh\"",
-            "python3 ./1- 2>&1-",
-            "<./in.txt 12>&1 ./a.sh",
-            "false && echo x > ./a.sh; sh 12<./in.txt ./a.sh",
-            "false && echo x > ./a.sh; CI=1 0<./a.sh sh; { sh -s x; } <./a.sh",
-            "false && echo x > ./in.txt; sh; <./in.txt cat | (<>./a.sh sh)",
-        }) ++ @import("fuzz_corpus").hook_named_files.*),
-    });
-}
-
-test "every saved input of the hook_named_files fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_named_files);
-}
-
-/// A hook file's command comes from the repository, so its words can be anything. The workspace folder does not
-/// exist, so no bare word is named, and every named file is a path the words spell out.
-fn fuzzNamedFiles(_: void, smith: *testing.Smith) !void {
-    const alloc = testing.allocator;
-    var buffer: [1024]u8 = undefined;
-    const text = buffer[0..@intCast(smith.slice(&buffer))];
-    var named = try trust.namedFiles(alloc, .{ .shell = text }, "/fx-fuzz-workspace", "/fx-fuzz-home");
-    defer named.deinit(alloc);
-
-    try testing.expect(named.files.len <= trust.max_named_files);
-    for (named.files, 0..) |file, index| {
-        try testing.expect(std.Io.Dir.path.isAbsolute(file));
-        if (index > 0) try testing.expect(std.mem.lessThan(u8, named.files[index - 1], file));
-    }
-}
-
 test "a hook file parses into owned hooks and diagnostics for fuzzed bytes" {
     try testing.fuzz({}, fuzzParseHookFile, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_file_parse.*),
@@ -176,8 +129,6 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
             const looks_json = trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
             if (code == 0 and !looks_json) try expectWithin(stdout, context);
         },
-        // readOutput only reads a process's output, so it never reports a hook that did not start.
-        .changed => return error.TestUnexpectedResult,
     }
 }
 
@@ -189,9 +140,16 @@ fn expectWithin(input: []const u8, borrowed: []const u8) !void {
     try testing.expect(borrowed_start + borrowed.len <= start + input.len);
 }
 
-test "a trust file loads into digests and disabled hooks, or is refused, for fuzzed bytes" {
+test "a trust file loads into folders, approvals, and disabled hooks, or is refused, for fuzzed bytes" {
     try testing.fuzz({}, fuzzTrustLoad, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_trust_load.*),
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{\"version\":1}",
+            "{\"version\":1,\"trusted\":[],\"folders\":[\"/work/app\"],\"approved\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}],\"disabled\":[]}",
+            "{\"version\":1,\"approved\":[{\"path\":\"/p/hooks.json\",\"workspace\":\"/w\",\"hooks_sha256\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}]}",
+            "{\"version\":1,\"folders\":[\"/a\",\"/a\"],\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"},{\"path\":\"/a\",\"hooks_sha256\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}",
+            "{\"version\":1,\"trusted\":[{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"x\",\"by\":\"agent\"}],\"folders\":[\"\"]}",
+        }) ++ @import("fuzz_corpus").hook_trust_load.*),
     });
 }
 
@@ -199,60 +157,47 @@ test "every saved input of the hook_trust_load fuzz target starts with the lengt
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_trust_load);
 }
 
+/// A trust file is outside bytes: anyone with the person's account can edit it. Its bytes parse into a store within
+/// the caps or are refused, and a store that parsed writes back as text that parses into the same text again.
 fn fuzzTrustLoad(_: void, smith: *testing.Smith) !void {
     const alloc = testing.allocator;
     var buffer: [8192]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(folder);
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
-    defer alloc.free(file_path);
-    try io_mod.writeFileAtomic(alloc, file_path, bytes);
-    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
-
-    var store = trust.load(alloc, file_path) catch |err| switch (err) {
+    var store = trust.parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        error.TrustFileUnsafe, error.TrustFileNotRegular, error.TrustFileInvalid, error.TrustFileUnreadable => return,
+        error.TrustFileInvalid => return,
     };
     defer store.deinit(alloc);
     try expectWithinTrustInput(&store, bytes.len);
 
-    // A store that loaded and was saved again loads back as the same store.
-    const saved_path = try std.Io.Dir.path.join(alloc, &.{ folder, "saved-trust.json" });
-    defer alloc.free(saved_path);
-    try trust.save(alloc, saved_path, &store);
-    var again = try trust.load(alloc, saved_path);
+    const once = try trust.render(alloc, &store);
+    defer alloc.free(once);
+    var again = try trust.parse(alloc, once);
     defer again.deinit(alloc);
-    try expectSameTrustStore(&store, &again);
+    const twice = try trust.render(alloc, &again);
+    defer alloc.free(twice);
+    try testing.expectEqualStrings(once, twice);
 }
 
-/// A loaded store holds at most the entries the loader allows. Each digest is 32 bytes written as 64
-/// lowercase hex digits, and every text it holds is no longer than the file it came from.
+/// A parsed store holds at most the entries the parser allows, no two equal folders or approvals, and no text longer
+/// than the bytes it came from.
 fn expectWithinTrustInput(store: *const trust.Store, input_len: usize) !void {
-    try testing.expect(store.entries.items.len <= trust.max_entries);
-    for (store.entries.items) |entry| {
-        for (entry.digest) |c| try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
-        try testing.expect(entry.label.len <= input_len);
+    try testing.expect(store.folders.items.len <= trust.max_entries);
+    try testing.expect(store.approved.items.len <= trust.max_entries);
+    try testing.expect(store.disabled.items.len <= trust.max_entries);
+    try testing.expect(store.legacy.items.len <= trust.max_entries);
+    for (store.folders.items, 0..) |folder, index| {
+        try testing.expect(folder.len > 0 and folder.len <= input_len);
+        for (store.folders.items[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, folder, other));
+    }
+    for (store.approved.items) |approval| {
+        try testing.expect(approval.path.len > 0 and approval.path.len <= input_len);
+        for (approval.hooks_sha256) |c| try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
     }
     for (store.disabled.items) |item| {
         try testing.expect(item.workspace.len <= input_len);
         try testing.expect(item.id.len <= input_len);
-    }
-}
-
-fn expectSameTrustStore(expected: *const trust.Store, actual: *const trust.Store) !void {
-    try testing.expectEqual(expected.entries.items.len, actual.entries.items.len);
-    for (expected.entries.items, actual.entries.items) |want, got| {
-        try testing.expectEqualSlices(u8, &want.digest, &got.digest);
-        try testing.expectEqualStrings(want.label, got.label);
-    }
-    try testing.expectEqual(expected.disabled.items.len, actual.disabled.items.len);
-    for (expected.disabled.items, actual.disabled.items) |want, got| {
-        try testing.expectEqualStrings(want.workspace, got.workspace);
-        try testing.expectEqualStrings(want.id, got.id);
     }
 }
 

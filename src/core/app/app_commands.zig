@@ -40,6 +40,7 @@ const output_contracts = @import("../output/output_contracts.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
 const image_commands = @import("../images/image_commands.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
+const app_folder_trust_runtime = @import("app_folder_trust_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const skill_commands = @import("../skills/skill_commands.zig");
@@ -1232,7 +1233,7 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        fn commandTrustFolder(ctx: *anyopaque) !void {
+        fn commandTrustFolder(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !runtime_profile.allows(App, .mcp)) {
                 try app.writeDomainNotice(.{
@@ -1243,7 +1244,8 @@ pub fn Handlers(comptime App: type) type {
                 return;
             }
             if (comptime !@hasField(App, "mcp")) return;
-            try app_mcp_runtime.trustFolder(app);
+            if (comptime !@hasField(App, "folder_trust")) return app_mcp_runtime.trustFolder(app);
+            try app_folder_trust_runtime.run(app, &app.folder_trust, rest, hooksEnabled(app));
         }
 
         fn commandHandleMods(ctx: *anyopaque, rest: []const u8) !void {
@@ -3674,7 +3676,7 @@ test "/trust writes unavailable warning notice when MCP capability is disabled" 
     var app = WasmTrustApp{ .alloc = std.testing.allocator };
     defer app.deinit();
 
-    try Handlers(WasmTrustApp).commandTrustFolder(@ptrCast(&app));
+    try Handlers(WasmTrustApp).commandTrustFolder(@ptrCast(&app), "");
 
     try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
     try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);

@@ -399,13 +399,13 @@ fn writeJson(arena: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.
 fn answerOf(result: answer.Result) !answer.Answer {
     return switch (result) {
         .answer => |value| value,
-        .failure, .changed => error.ExpectedAnswer,
+        .failure => error.ExpectedAnswer,
     };
 }
 
 fn failureOf(result: answer.Result) !answer.Failure {
     return switch (result) {
-        .answer, .changed => error.ExpectedFailure,
+        .answer => error.ExpectedFailure,
         .failure => |value| value,
     };
 }
