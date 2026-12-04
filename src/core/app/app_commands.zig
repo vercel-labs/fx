@@ -2,6 +2,7 @@ const std = @import("std");
 const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
+const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -1696,7 +1697,7 @@ pub fn Handlers(comptime App: type) type {
             try app.writeDomainNotice(.{
                 .topic = "context",
                 .tone = .neutral,
-                .body = "No context to compact.",
+                .body = activity_status.compactionFeedbackLabel(.{ .outcome = .no_op }),
             }, true);
         }
 

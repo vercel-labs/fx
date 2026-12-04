@@ -1894,7 +1894,7 @@ fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcom
     }
     return .{ .rpc_error = .{
         .code = ErrorCode.invalid_request,
-        .message = "No context to compact.",
+        .message = activity_status.compactionFeedbackLabel(.{ .outcome = .no_op }),
     } };
 }
 
@@ -1902,7 +1902,6 @@ fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcom
 /// comes after the compactor chose turns to summarize, so it counts as one
 /// in the summary.
 fn manualCompactFailureMessage(err: anyerror) []const u8 {
-    if (err == error.NothingToCompact) return activity_status.compactionFeedbackLabel(.{ .outcome = .no_op });
     var feedback = compaction_activity.failure(err, .summary, false);
     // A session write that failed with an I/O fault may still have landed.
     if (session_adapter.writeMayHaveLanded(err)) feedback.publication = .uncertain;
@@ -10211,6 +10210,9 @@ test "ACP /compact failure text is the terminal app's for the same failure" {
         .{ .err = error.SessionPersistenceUncertain, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
         // A session write that failed with an I/O fault may still have landed.
         .{ .err = error.NoSpaceLeft, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
+        // Stopped without a cancel from the client.
+        .{ .err = error.Cancelled, .text = "Compaction cancelled. Try /compact again when ready." },
+        .{ .err = error.Aborted, .text = "Compaction failed. Try /compact again." },
     };
     for (cases) |case| try std.testing.expectEqualStrings(case.text, manualCompactFailureMessage(case.err));
 }
