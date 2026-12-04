@@ -598,6 +598,24 @@ test "activity label cuts close a link that the cut leaves open before the marke
     const closed = try previewActivityRowLabel(alloc, "\u{2022} " ++ link ++ "aa" ++ close ++ " bbbbbbbbbbbb", 10);
     defer closed.deinit(alloc);
     try std.testing.expectEqualStrings("\u{2022} " ++ link ++ "aa" ++ close ++ " bb...", closed.bytes);
+
+    // The link opens in the last row's own text, so the rows above do not
+    // show it, and it is still open at the cut.
+    const own_row = try wrappedStaticActivityLabel(alloc, "\u{2713} aaaa b" ++ link ++ "bbb cccc dddd eeee", 10, 2, false);
+    defer own_row.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2713} aaaa\n  b" ++ link ++ "bbb" ++ close ++ "...", own_row.bytes);
+
+    // The link closes in the part that the cut leaves out, but it is open
+    // where the marker goes, so it still closes before the marker.
+    const middle = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc" ++ close ++ " dddd eeee ffff", 10, 2, true);
+    defer middle.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa\n  " ++ close ++ "... ffff", middle.bytes);
+
+    // A link with parameters that ends in BEL instead of ST.
+    const bel_link = "\x1b]8;id=1;https://example.com\x07";
+    const bel = try previewActivityRowLabel(alloc, "\u{2022} " ++ bel_link ++ "aaaaaaaaaaaaaaaa", 10);
+    defer bel.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2022} " ++ bel_link ++ "aaaaa" ++ close ++ "...", bel.bytes);
 }
 
 test "static status truncation preserves leading context for non-error statuses" {
