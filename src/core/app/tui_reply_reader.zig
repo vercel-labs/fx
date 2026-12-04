@@ -9,7 +9,8 @@
 //!   after that `model_call` comes;
 //! - a new reply message after the last one's text, unless the last
 //!   response was cut at its output limit and goes on;
-//! - a restart is the `notice` that `sh.fx/fxText` marks `restart`;
+//! - an ACP `notice` commits the reply's open text first, and a restart is
+//!   the `notice` that `sh.fx/fxText` marks `restart`;
 //! - fx's own text (`sh.fx/fxText`) closes the reply's open text;
 //! - the turn ends with the prompt's answer, and a turn that ends with
 //!   `end_turn` closes its reply with a newline.
@@ -102,11 +103,14 @@ pub const Reader = struct {
             return self.replyChunk(alloc, draw, id, text);
         }
         if (std.mem.eql(u8, kind, "notice")) {
+            // A notice is outside the reply: the reply's open text commits
+            // first. The engine sends every notice after it flushed the
+            // reply or before the reply has text, so this matches it.
+            try self.renderer.flush(alloc, draw.output());
             const topic = fx_text orelse return;
             const notice_kind = stringOf(topic.get("kind")) orelse return;
             if (!std.mem.eql(u8, notice_kind, sh_fx.FxTextKind.restart.jsonName())) return;
             // The attempt's text goes, and the next attempt starts fresh.
-            try self.renderer.flush(alloc, draw.output());
             self.owes_separator = false;
             self.tool_separator_pending = false;
             self.continues_text = false;
@@ -274,4 +278,18 @@ test "the reader renders a cut reply that streamed no text as markdown, not as n
     try std.testing.expect(std.mem.find(u8, capture.text.items, "**") == null);
     try std.testing.expect(std.mem.find(u8, capture.text.items, "bold") != null);
     try std.testing.expect(!std.mem.eql(u8, "Use bold and code.", capture.text.items));
+}
+
+test "the reader commits a reply's open line before a notice" {
+    const alloc = std.testing.allocator;
+    var capture = Capture{ .alloc = alloc };
+    defer capture.text.deinit(alloc);
+    var reader = Reader{};
+    defer reader.deinit(alloc);
+    const open = try replyChunkParams(alloc, id_a, "An open line");
+    defer alloc.free(open);
+    reader.message(alloc, capture.draw(), "session/update", open);
+    try std.testing.expect(std.mem.find(u8, capture.text.items, "An open line") == null);
+    reader.message(alloc, capture.draw(), "session/update", "{\"sessionId\":\"tui\",\"update\":{\"sessionUpdate\":\"notice\",\"severity\":\"info\",\"title\":\"requested model\"}}");
+    try std.testing.expect(std.mem.find(u8, capture.text.items, "An open line") != null);
 }
