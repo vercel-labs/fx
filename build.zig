@@ -526,6 +526,11 @@ fn addWasmArtifact(
     b.getInstallStep().dependOn(&install_wasm.step);
 }
 
+/// The Node addon's mode, whatever `-Doptimize` says. It parses untrusted
+/// JavaScript and protocol input, so it keeps every safety check;
+/// scripts/pgso/addon.py makes it smaller with a profile, not with ReleaseSmall.
+const napi_optimize: std.builtin.OptimizeMode = .safe;
+
 fn addNapiArtifact(
     b: *std.Build,
     surface: NapiSurface,
@@ -561,7 +566,7 @@ fn addNapiArtifact(
         .root_module = b.createModule(.{
             .root_source_file = b.path(root),
             .target = target,
-            .optimize = .safe,
+            .optimize = napi_optimize,
             .link_libc = true,
             // Node never unwinds C++ exceptions through the addon, and its Zig
             // code already bounds-checks in ReleaseSafe, so unwind tables and
@@ -578,7 +583,7 @@ fn addNapiArtifact(
         }),
     });
     lib.root_module.addImport("build_options", napi_options.createModule());
-    _ = addSessionManager(b, lib.root_module, target, .safe, null, &.{});
+    _ = addSessionManager(b, lib.root_module, target, napi_optimize, null, &.{});
     const node_include = b.option(
         []const u8,
         "node-include-dir",
@@ -587,7 +592,7 @@ fn addNapiArtifact(
     const node_api = b.addTranslateC(.{
         .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ node_include, "node_api.h" }) },
         .target = target,
-        .optimize = .safe,
+        .optimize = napi_optimize,
     });
     node_api.addSystemIncludePath(.{ .cwd_relative = node_include });
     lib.root_module.addImport("node_api", node_api.createModule());

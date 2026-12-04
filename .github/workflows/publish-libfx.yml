@@ -121,7 +121,8 @@ jobs:
     if: needs.metadata.outputs.should_publish == 'true'
     name: Native (${{ matrix.package_platform }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # Training and the speed check take about 20 minutes on the Intel Mac.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -153,8 +154,19 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Build ReleaseSafe addon
-        run: zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe -Dupdate-channel=${{ needs.metadata.outputs.channel }} ${{ matrix.target_flags }}
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      # ReleaseSafe, then made smaller with a profile that this runner trains
+      # (scripts/pgso/addon.py).
+      - name: Train and build the addon
+        run: python3 -m scripts.pgso.addon build --llvm-bin "${{ steps.llvm.outputs.llvm-bin }}" --output-dir "$RUNNER_TEMP/addon" --update-channel ${{ needs.metadata.outputs.channel }} --target-flags "${{ matrix.target_flags }}"
+
+      - name: Install the addon
+        run: |
+          mkdir -p zig-out/lib
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" zig-out/lib/libfx.node
 
       - name: Check Linux ABI baseline
         if: startsWith(matrix.package_platform, 'linux-')
@@ -177,6 +189,9 @@ jobs:
       - name: Test native addon
         run: npm run --prefix sdk test:node-napi
 
+      - name: Hold the addon within 10% of the ReleaseSafe build's speed
+        run: python3 -m scripts.pgso.addon measure --control "$RUNNER_TEMP/addon/control/libfx.node" --candidate "$RUNNER_TEMP/addon/candidate/libfx.node" --output-dir "$RUNNER_TEMP/addon-speed"
+
       - name: Name native addon for package discovery
         shell: bash
         run: |
@@ -189,6 +204,17 @@ jobs:
           name: libfx-native-${{ matrix.package_platform }}
           path: native-addons/libfx.${{ matrix.package_platform }}.node
           if-no-files-found: error
+
+      - name: Keep the build and speed evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: addon-pgso-evidence-${{ matrix.package_platform }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/addon/manifest.json
+            ${{ runner.temp }}/addon/logs
+            ${{ runner.temp }}/addon-speed/manifest.json
+          if-no-files-found: ignore
 
   wasm:
     needs: metadata

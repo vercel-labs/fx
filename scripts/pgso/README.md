@@ -338,3 +338,18 @@ repository permissions and do not change release, dev-channel, CDN, tag, or
 GitHub Release state. The stable release workflow may call the same gate with
 release packaging enabled; only the candidate copied by the successful final
 aggregate is packaged as `fx-macos-aarch64.tar.gz`.
+
+## The libfx Node addon
+
+[`addon.py`](addon.py) builds the libfx Node addon, `libfx.node`, the same way: it keeps Zig ReleaseSafe, applies the fx candidate's profile-use flags to the module Zig generates before LLVM's passes, and stays within 10% of the ReleaseSafe addon's speed. `python3 -m scripts.pgso.addon build --llvm-bin <path> --output-dir <path> [--target-flags <flags>] [--update-channel <channel>]` builds the control and the candidate, and `python3 -m scripts.pgso.addon measure --control <addon> --candidate <addon> --output-dir <path>` is the speed gate. CI builds the Linux addons with it on runners of their architecture, and Publish libfx builds all four platform addons with it on their native runners.
+
+Where a library differs from an executable, the addon build differs from the fx candidate:
+
+- `zig build libfx-napi --verbose`, with a fresh cache directory so the compile always runs, prints the addon's compile. The build runs it again with `--verbose-llvm-bc` and `-fno-emit-bin` for the bitcode, and again with an object in place of its modules for each link, so Zig links the instrumented addon and the candidate with the control's linker, options, libc, and compiler runtime. The build fails unless that compile is ReleaseSafe.
+- `outline-helpers` runs as for fx. Training runs the instrumented addon from `zig-out/lib/libfx.node`, where the native SDK lane, the native integrations CI runs after it, and `benchmarks/libfx/bench-runtime.mjs` and `bench-capacity.mjs` load it, each with a hermetic environment. Each training run must write a profile, and the merged profile must hold counts.
+- The instrumented link keeps every section: nothing references a function's profile record, so Zig's Mach-O dead stripping would drop them all. On Linux each process keeps its counts in its file as it runs (`%c`), since a process that writes them at exit while an addon thread still runs crashes. On Darwin, where continuous mode needs a page-aligned counter section that Zig's linker does not give, each process writes its own file at exit.
+- After profile use come `sparse-constants`, `overlay-constants`, `compact-error-names`, and `cold-memops`. `zero-fill-globals` needs a `main` and does not run.
+- There is no IR outliner and no machine outliner. On the addon, `check-outlined` rejected an outlined function whose constant expression the outliner had rebuilt from a parameter. On AArch64, where LLVM runs the machine outliner on size-compiled code by default, it made the small-chunk stream up to 10% slower and took about 40% of the frame-record setups out of their functions, which crash reports and profilers walk; code generation passes `-enable-machine-outliner=never` on every target.
+- The candidate must export what the control exports, hold no profile or unwind sections, set up at least as many frame records as the control, and show ReleaseSafe's checks in its IR.
+- The speed gate compares p50 and p95 of the warm prompt's first text and completion, each stream case of `bench-runtime.mjs`, and the run time of `bench-capacity.mjs`, over alternating rounds. As for fx, only a speed failure is measured once more, and the second measurement decides.
+- Each platform trains on its own runner. A Linux x86_64 profile matches another target's code only in part: on Linux arm64 its candidate was 11% larger than one trained there, and 18% slower than the ReleaseSafe addon on the small-chunk stream where that one was 10% slower.

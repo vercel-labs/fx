@@ -1,0 +1,709 @@
+"""Profile-guided size optimization of the libfx Node addon.
+
+The addon keeps every Zig ReleaseSafe check. Like the fx candidate
+(scripts/pgso/pipeline.py), it starts from the module Zig generates before
+LLVM's passes, trains an instrumented build on the addon's own workloads, and
+compiles the functions that the profile finds cold for size.
+
+  python3 -m scripts.pgso.addon build --llvm-bin <dir> --output-dir <dir> [--target-flags <flags>]
+  python3 -m scripts.pgso.addon measure --control <addon> --candidate <addon> --output-dir <dir>
+
+`build` writes the ReleaseSafe control and the candidate. It trains on the
+host, so it builds for the platform it runs on: a profile from another target
+matches that target's code only in part, and the spike that chose these
+settings measured such candidates both larger and slower.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import gzip
+import json
+import os
+import pathlib
+import platform
+import re
+import shlex
+import shutil
+import struct
+import sys
+from collections.abc import Mapping, Sequence
+
+from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
+from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
+from scripts.pgso.toolchain import REQUIRED_LLVM_VERSION
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+# The SDK tests and libfx benchmarks load the addon from here.
+INSTALLED_ADDON = REPO_ROOT / "zig-out" / "lib" / "libfx.node"
+ADDON_ROOT_SOURCE = "src/napi_core_main.zig"
+ZIG_BUILD_TIMEOUT_S = 1800
+LLVM_STEP_TIMEOUT_S = 900
+SCENARIO_TIMEOUT_S = 600
+LLVM_TOOLS = ("opt", "llc", "llvm-profdata", "llvm-dis", "llvm-nm", "llvm-objdump", "clang")
+
+
+@dataclasses.dataclass(frozen=True)
+class Scenario:
+    name: str
+    argv: tuple[str, ...]
+    env: tuple[tuple[str, str], ...] = ()
+
+
+# The workloads whose hot code keeps its speed: the native SDK lane, the
+# native integrations CI runs after it, and the libfx benchmarks.
+TRAINING = (
+    Scenario("napi-lane", ("node", "sdk/tests/test-node-napi.mjs")),
+    Scenario("minimal-api", ("node", "sdk/tests/test-minimal-api.mjs")),
+    Scenario("host-tools", ("node", "sdk/tests/test-host-tools.mjs", "native")),
+    Scenario("hooks", ("node", "sdk/tests/test-hooks.mjs", "native")),
+    Scenario("steering", ("node", "sdk/tests/test-agent-steering.mjs", "native"), (("LIBFX_TEST_HOOKS", "1"),)),
+    Scenario("tool-cancel", ("node", "sdk/tests/test-host-tool-cancel.mjs", "native")),
+    Scenario("mcp-stdio", ("node", "sdk/tests/test-mcp-adapter.mjs", "stdio", "native")),
+    Scenario("skills-disk", ("node", "sdk/tests/test-skills-adapter.mjs", "disk", "native")),
+    Scenario(
+        "bench-runtime",
+        ("node", "benchmarks/libfx/bench-runtime.mjs", "--backend", "native", "--warm-samples", "100", "--stream-samples", "10"),
+    ),
+    Scenario("bench-capacity", ("node", "--expose-gc", "benchmarks/libfx/bench-capacity.mjs", "--backend", "native", "--count", "25")),
+)
+
+# The size passes of ir_size.py that apply to a library: zero-fill-globals
+# needs a `main` to store its bytes from, and the addon has none.
+SIZE_PASSES: tuple[str, ...] = ("sparse-constants", "overlay-constants", "compact-error-names", "cold-memops")
+# LLVM runs the machine outliner on size-compiled AArch64 code by default. On
+# the addon it cost up to 10% speed and moved frame-record setups out of the
+# functions that crash reports and profilers walk (scripts/pgso/README.md).
+CODEGEN_FLAGS: tuple[str, ...] = ("-enable-machine-outliner=never",)
+
+SPEED_LIMIT_RATIO = 1.10
+MEASURE_ROUNDS = 12
+WARM_SAMPLES = 200
+STREAM_SAMPLES = 100
+CAPACITY_AGENTS = 25
+
+
+# Paths.
+
+
+@dataclasses.dataclass(frozen=True)
+class AddonPaths:
+    root: pathlib.Path
+
+    @property
+    def logs(self) -> pathlib.Path:
+        return self.root / "logs"
+
+    @property
+    def zig_cache(self) -> pathlib.Path:
+        return self.root / "zig-cache"
+
+    @property
+    def control(self) -> pathlib.Path:
+        return self.root / "control" / "libfx.node"
+
+    @property
+    def bitcode(self) -> pathlib.Path:
+        return self.root / "addon.bc"
+
+    @property
+    def instrumented(self) -> pathlib.Path:
+        return self.root / "instrumented" / "libfx.node"
+
+    @property
+    def raw_profiles(self) -> pathlib.Path:
+        return self.root / "raw-profiles"
+
+    @property
+    def profile(self) -> pathlib.Path:
+        return self.root / "profile.profdata"
+
+    @property
+    def candidate(self) -> pathlib.Path:
+        return self.root / "candidate" / "libfx.node"
+
+    @property
+    def home(self) -> pathlib.Path:
+        return self.root / "home"
+
+    @property
+    def manifest(self) -> pathlib.Path:
+        return self.root / "manifest.json"
+
+
+@dataclasses.dataclass(frozen=True)
+class Tools:
+    zig: str
+    llvm_bin: pathlib.Path
+    libllvm: pathlib.Path
+
+    def llvm(self, name: str) -> pathlib.Path:
+        return self.llvm_bin / name
+
+    @classmethod
+    def discover(cls, zig: str, llvm_bin: str) -> Tools:
+        root = pathlib.Path(llvm_bin).expanduser().resolve()
+        for name in LLVM_TOOLS:
+            if not os.access(root / name, os.X_OK):
+                raise PgsoError(f"missing LLVM tool: {root / name}")
+        libllvm = root.parent / "lib" / ("libLLVM.dylib" if sys.platform == "darwin" else "libLLVM.so")
+        if not libllvm.is_file():
+            raise PgsoError(f"missing LLVM C library: {libllvm}")
+        return cls(zig=zig, llvm_bin=root, libllvm=libllvm)
+
+
+# Zig's compile and link of the addon.
+
+
+def addon_compile_argv(build_output: str) -> list[str]:
+    """The addon compile that `zig build libfx-napi --verbose` printed, without
+    its build-runner pipe."""
+    compiles = [
+        line.split("info(verbose): ", 1)[1]
+        for line in build_output.splitlines()
+        if "info(verbose): " in line and " build-lib " in line and f"-Mroot={ADDON_ROOT_SOURCE}" in line
+    ]
+    if len(compiles) != 1:
+        raise PgsoError(f"zig build libfx-napi must print one addon compile, found {len(compiles)}")
+    argv = [item for item in shlex.split(compiles[0]) if item != "--listen=-"]
+    modes = {item for item in argv if item.startswith("-O")}
+    if modes != {"-Osafe"}:
+        raise PgsoError(f"the addon must compile ReleaseSafe, not {sorted(modes)}")
+    return argv
+
+
+def bitcode_argv(compile_argv: Sequence[str], bitcode: pathlib.Path) -> list[str]:
+    """The addon compile, changed to write only the module Zig generated, before LLVM's passes."""
+    return [*compile_argv, "-fno-emit-bin", f"--verbose-llvm-bc={bitcode}"]
+
+
+def link_argv(
+    compile_argv: Sequence[str],
+    obj: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    inputs: Sequence[pathlib.Path] = (),
+    flags: Sequence[str] = (),
+) -> list[str]:
+    """The addon compile with `obj` in place of its Zig modules: Zig links it
+    with the control's linker, options, libc, and compiler runtime."""
+    argv: list[str] = []
+    skip_value = False
+    for item in compile_argv:
+        if skip_value:
+            skip_value = False
+        elif item == "--dep":
+            skip_value = True
+        elif not item.startswith("-M"):
+            argv.append(item)
+    return [*argv, *flags, str(obj), *map(str, inputs), f"-femit-bin={output}"]
+
+
+def zig_build_argv(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], update_channel: str) -> list[str]:
+    return [
+        tools.zig, "build", "libfx-napi", "-Dnapi-surface=core", *target_flags,
+        f"-Dupdate-channel={update_channel}",
+        # A fresh cache, so the build always runs and prints the addon compile.
+        "--prefix", str(paths.root / "control-prefix"), "--cache-dir", str(paths.zig_cache), "--verbose",
+    ]
+
+
+def parse_target_flags(text: str) -> list[str]:
+    flags = shlex.split(text)
+    for flag in flags:
+        if not flag.startswith(("-Dtarget=", "-Dcpu=")):
+            raise PgsoError(f"--target-flags takes only -Dtarget= and -Dcpu=, not {flag}")
+    return flags
+
+
+# Inspecting a built addon.
+
+
+def section_sizes(objdump_output: str) -> dict[str, int]:
+    """{section name: size} from `llvm-objdump --section-headers`."""
+    sizes: dict[str, int] = {}
+    for line in objdump_output.splitlines():
+        fields = line.split()
+        # Index, name, size, address, and an optional type; ELF's null section has no name.
+        if len(fields) >= 4 and fields[0].isdigit():
+            sizes[fields[1]] = sizes.get(fields[1], 0) + int(fields[2], 16)
+    return sizes
+
+
+def text_section_size(sections: Mapping[str, int]) -> int:
+    return sections.get(".text", sections.get("__text", 0))
+
+
+AARCH64_FRAME_RECORD_MASK = 0xFFC003FF
+AARCH64_FRAME_RECORD_SETUP = 0x910003FD  # add x29, sp, #imm
+X86_64_FRAME_RECORD_SETUP = b"\x55\x48\x89\xe5"  # push rbp; mov rbp, rsp
+
+
+def is_arm64(data: bytes) -> bool:
+    if data[:4] == b"\x7fELF":
+        return struct.unpack_from("<H", data, 0x12)[0] == 0xB7
+    return struct.unpack_from("<I", data, 4)[0] == 0x0100000C
+
+
+def frame_record_setups(data: bytes) -> int:
+    """The count sdk/tests/test-package-size.mjs checks: functions that point the frame pointer at their frame record."""
+    if is_arm64(data):
+        words = struct.iter_unpack("<I", data[: len(data) - len(data) % 4])
+        return sum(1 for (word,) in words if word & AARCH64_FRAME_RECORD_MASK == AARCH64_FRAME_RECORD_SETUP)
+    return data.count(X86_64_FRAME_RECORD_SETUP)
+
+
+def exported_symbols(nm_output: str) -> list[str]:
+    return sorted(line.split()[-1] for line in nm_output.splitlines() if line.strip())
+
+
+def candidate_problems(control: Mapping[str, object], candidate: Mapping[str, object]) -> list[str]:
+    """What makes the candidate unlike the control in a way the host can see."""
+    problems = []
+    if candidate["exports"] != control["exports"]:
+        problems.append(f"exports differ: {control['exports']} != {candidate['exports']}")
+    for key in ("profile_sections", "unwind_sections"):
+        if candidate[key]:
+            problems.append(f"candidate has {key}: {candidate[key]}")
+    if candidate["frame_records"] < control["frame_records"]:
+        problems.append(f"candidate sets up {candidate['frame_records']} frame records, the control {control['frame_records']}")
+    return problems
+
+
+def describe_addon(tools: Tools, path: pathlib.Path, logs: pathlib.Path, label: str) -> dict[str, object]:
+    data = path.read_bytes()
+    objdump = run_checked(
+        (tools.llvm("llvm-objdump"), "--section-headers", path),
+        cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=120,
+        log_path=logs / f"{label}-sections.json", require_empty_stderr=True,
+    )
+    sections = section_sizes(objdump.stdout)
+    macho = data[:4] != b"\x7fELF"
+    nm = run_checked(
+        (tools.llvm("llvm-nm"), "--extern-only" if macho else "--dynamic", "--defined-only", "--format=just-symbols", path),
+        cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=120,
+        log_path=logs / f"{label}-exports.json", require_empty_stderr=True,
+    )
+    return {
+        "sha256": sha256_file(path),
+        "file_bytes": len(data),
+        "gzip9_bytes": len(gzip.compress(data, 9)),
+        "text_bytes": text_section_size(sections),
+        "exports": exported_symbols(nm.stdout),
+        "frame_records": frame_record_setups(data),
+        "profile_sections": sorted(name for name in sections if name.startswith("__llvm_prf_")),
+        "unwind_sections": sorted(name for name in sections if name in (".eh_frame", "__eh_frame", "__unwind_info")),
+    }
+
+
+# Building.
+
+
+def _run(tools: Tools, argv: Sequence[object], paths: AddonPaths, name: str, *, timeout_s: float = LLVM_STEP_TIMEOUT_S):
+    return run_checked(
+        tuple(map(str, argv)), cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=timeout_s,
+        log_path=paths.logs / f"{name}.json", require_empty_stderr=True,
+    )
+
+
+def check_llvm_version(tools: Tools, paths: AddonPaths) -> None:
+    output = _run(tools, (tools.llvm("opt"), "--version"), paths, "llvm-version").stdout
+    if f"version {REQUIRED_LLVM_VERSION}" not in output:
+        raise PgsoError(f"addon PGSO requires LLVM {REQUIRED_LLVM_VERSION}")
+
+
+def build_control(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], update_channel: str) -> list[str]:
+    """Build the ReleaseSafe addon as publish-libfx.yml does, and return its compile."""
+    result = run_checked(
+        zig_build_argv(tools, paths, target_flags, update_channel), cwd=REPO_ROOT, env=os.environ.copy(),
+        timeout_s=ZIG_BUILD_TIMEOUT_S, log_path=paths.logs / "build-control.json",
+    )
+    if result.stdout_truncated or result.stderr_truncated:
+        raise PgsoError("zig build output was truncated before the addon compile")
+    compile_argv = addon_compile_argv(result.stdout + "\n" + result.stderr)
+    paths.control.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(paths.root / "control-prefix" / "lib" / "libfx.node", paths.control)
+    return compile_argv
+
+
+def emit_bitcode(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str]) -> None:
+    unoptimized = paths.root / "addon-unoptimized.bc"
+    run_checked(
+        bitcode_argv(compile_argv, unoptimized), cwd=REPO_ROOT, env=os.environ.copy(),
+        timeout_s=ZIG_BUILD_TIMEOUT_S, log_path=paths.logs / "emit-bitcode.json",
+    )
+    with unoptimized.open("rb") as stream:
+        if stream.read(4) != b"BC\xc0\xde":
+            raise PgsoError("Zig did not write the addon bitcode")
+    # The same helpers the fx candidate keeps out of line (ir_size.py outline-helpers).
+    _ir_size(tools, paths, "outline-helpers", unoptimized, paths.bitcode)
+    unoptimized.unlink()
+
+
+def _ir_size(tools: Tools, paths: AddonPaths, command: str, source: pathlib.Path, output: pathlib.Path) -> str:
+    return _run(
+        tools, (sys.executable, REPO_ROOT / "scripts" / "pgso" / "ir_size.py", "--libllvm", tools.libllvm, command, source, output),
+        paths, command,
+    ).stdout
+
+
+def compile_object(tools: Tools, paths: AddonPaths, source: pathlib.Path, obj: pathlib.Path, flags: Sequence[str], name: str) -> None:
+    _run(tools, (tools.llvm("llc"), "-filetype=obj", "-O=2", "-relocation-model=pic", *flags, source, "-o", obj), paths, name)
+
+
+def profile_runtime(tools: Tools, paths: AddonPaths) -> pathlib.Path:
+    """LLVM's profile runtime for this host, the only platform an instrumented addon runs on."""
+    resource = pathlib.Path(_run(tools, (tools.llvm("clang"), "--print-resource-dir"), paths, "resource-dir").stdout.strip())
+    if sys.platform == "darwin":
+        runtime = resource / "lib" / "darwin" / "libclang_rt.profile_osx.a"
+    else:
+        runtime = resource / "lib" / f"{platform.machine()}-unknown-linux-gnu" / "libclang_rt.profile.a"
+    if not runtime.is_file():
+        raise PgsoError(f"missing LLVM profile runtime: {runtime}")
+    return runtime
+
+
+# Counters and the per-function records that name them; a profile needs both.
+PROFILE_SECTIONS = ("__llvm_prf_cnts", "__llvm_prf_data")
+
+
+def raw_profile_name() -> str:
+    """Where each process writes its counts.
+
+    On Linux the counts live in the file as the addon runs (`%c`, as for the
+    fx candidate): a process that writes them at exit while one of the
+    addon's threads still runs crashes, which
+    sdk/tests/test-native-core-worker-termination.mjs does. Darwin's
+    continuous mode needs a page-aligned counter section, which Zig's linker
+    does not give, so there each process writes them at exit, to a file of
+    its own: `%m` would merge into an existing file, and temporal profiles
+    cannot merge at run time."""
+    return "%p.profraw" if sys.platform == "darwin" else "%m-%p-%c.profraw"
+
+
+def build_instrumented(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str]) -> None:
+    instrumented_bitcode = paths.root / "instrumented.bc"
+    instrumented_object = paths.root / "instrumented.o"
+    default_profile = paths.raw_profiles / f"default-{raw_profile_name()}"
+    _run(tools, (tools.llvm("opt"), *GENERATION_FLAGS, f"-profile-file={default_profile}", paths.bitcode, "-o", instrumented_bitcode), paths, "instrument")
+    compile_object(tools, paths, instrumented_bitcode, instrumented_object, (), "instrumented-object")
+    # Darwin's instrumented code names the runtime itself; on Linux clang adds this reference.
+    keep_runtime = () if sys.platform == "darwin" else ("--force_undefined", "__llvm_profile_runtime")
+    # Nothing references a function's profile record, so Zig's Mach-O
+    # dead stripping drops every one, and the profile comes out empty.
+    keep_records = ("--no-gc-sections",)
+    paths.instrumented.parent.mkdir(parents=True, exist_ok=True)
+    run_checked(
+        link_argv(
+            compile_argv, instrumented_object, paths.instrumented,
+            inputs=(profile_runtime(tools, paths),), flags=(*keep_runtime, *keep_records),
+        ),
+        cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "link-instrumented.json",
+        require_empty_stderr=True,
+    )
+    sections = describe_addon(tools, paths.instrumented, paths.logs, "instrumented")["profile_sections"]
+    missing = [name for name in PROFILE_SECTIONS if name not in sections]
+    if missing:
+        raise PgsoError(f"the instrumented addon lacks the profile sections {missing}")
+
+
+class InstalledAddon:
+    """Puts an addon where the SDK tests load it, and puts back what was there."""
+
+    def __init__(self, addon: pathlib.Path) -> None:
+        self.addon = addon
+        self.saved = INSTALLED_ADDON.with_name(INSTALLED_ADDON.name + ".pgso-saved")
+
+    def __enter__(self) -> InstalledAddon:
+        INSTALLED_ADDON.parent.mkdir(parents=True, exist_ok=True)
+        if INSTALLED_ADDON.exists():
+            os.replace(INSTALLED_ADDON, self.saved)
+        shutil.copyfile(self.addon, INSTALLED_ADDON)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        INSTALLED_ADDON.unlink(missing_ok=True)
+        if self.saved.exists():
+            os.replace(self.saved, INSTALLED_ADDON)
+
+
+def scenario_environment(paths: AddonPaths, scenario: Scenario, profile_pattern: pathlib.Path) -> dict[str, str]:
+    """No model credentials, tracing, or caller profile path reach a training run."""
+    environment = hermetic_environment(paths.home)
+    environment.update({"FX_SOUND": "0", "LLVM_PROFILE_FILE": str(profile_pattern), **dict(scenario.env)})
+    return environment
+
+
+def train(tools: Tools, paths: AddonPaths) -> dict[str, object]:
+    paths.home.mkdir(parents=True, exist_ok=True)
+    evidence: dict[str, object] = {}
+    with InstalledAddon(paths.instrumented):
+        for scenario in TRAINING:
+            folder = paths.raw_profiles / scenario.name
+            folder.mkdir(parents=True, exist_ok=True)
+            result = run_checked(
+                scenario.argv, cwd=REPO_ROOT, env=scenario_environment(paths, scenario, folder / raw_profile_name()),
+                timeout_s=SCENARIO_TIMEOUT_S, log_path=paths.logs / f"train-{scenario.name}.json",
+            )
+            profiles = sorted(folder.glob("*.profraw"))
+            if not profiles:
+                raise PgsoError(f"training scenario {scenario.name} wrote no profile")
+            evidence[scenario.name] = {"seconds": round(result.elapsed_seconds, 1), "profiles": len(profiles)}
+    # Children that set their own environment write to the addon's built-in path.
+    profiles = sorted(paths.raw_profiles.rglob("*.profraw"))
+    _run(tools, (tools.llvm("llvm-profdata"), "merge", "--failure-mode=all", "-o", paths.profile, *profiles), paths, "merge-profiles")
+    summary = profile_summary(_run(tools, (tools.llvm("llvm-profdata"), "show", paths.profile), paths, "profile-summary").stdout)
+    if summary["functions"] == 0 or summary["maximum_count"] == 0:
+        raise PgsoError(f"the training profile holds no counts: {summary}")
+    return {"scenarios": evidence, "raw_profiles": len(profiles), "profile_sha256": sha256_file(paths.profile), **summary}
+
+
+def profile_summary(show_output: str) -> dict[str, int]:
+    """The function count and largest count `llvm-profdata show` prints."""
+    def field(label: str) -> int:
+        match = re.search(rf"^{label}: (\d+)$", show_output, re.MULTILINE)
+        if match is None:
+            raise PgsoError(f"llvm-profdata show printed no {label}")
+        return int(match.group(1))
+
+    return {"functions": field("Total functions"), "maximum_count": field("Maximum function count")}
+
+
+def hash_mismatches(stderr: str) -> list[str]:
+    return re.findall(r"function control flow change detected \(hash mismatch\) (\S+)", stderr)
+
+
+def apply_profile(tools: Tools, paths: AddonPaths, profile: pathlib.Path) -> tuple[pathlib.Path, list[str]]:
+    """The whole-program profile use of the fx candidate, then the size passes
+    that fit a library. Returns the bitcode and the functions whose profile
+    record no longer matches their code: those keep the speed-shaped build."""
+    used = paths.root / "profile-use.bc"
+    result = run_checked(
+        tuple(map(str, (tools.llvm("opt"), *USE_FLAGS, f"-profile-file={profile}", paths.bitcode, "-o", used))),
+        cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "profile-use.json",
+    )
+    mismatched = hash_mismatches(result.stderr)
+    unexplained = [line for line in result.stderr.splitlines() if line.strip() and "hash mismatch" not in line]
+    if unexplained:
+        raise PgsoError(f"profile use printed unexpected output: {unexplained[:3]}")
+    current = used
+    for step in SIZE_PASSES:
+        output = paths.root / f"{step}.bc"
+        emit_progress(f"{step}: {_ir_size(tools, paths, step, current, output).strip()}")
+        current.unlink()
+        current = output
+    final = paths.root / "candidate.bc"
+    _run(tools, (tools.llvm("opt"), "-passes=globaldce,verify", current, "-o", final), paths, "size-cleanup")
+    current.unlink()
+    return final, mismatched
+
+
+def require_release_safe(tools: Tools, paths: AddonPaths, bitcode: pathlib.Path) -> None:
+    text = paths.root / "candidate.ll"
+    _run(tools, (tools.llvm("llvm-dis"), bitcode, "-o", text), paths, "candidate-ir")
+    verify_release_safe_ir(text)
+    text.unlink()
+
+
+def build_candidate(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], profile: pathlib.Path) -> dict[str, object]:
+    bitcode, mismatched = apply_profile(tools, paths, profile)
+    require_release_safe(tools, paths, bitcode)
+    obj = paths.root / "candidate.o"
+    compile_object(tools, paths, bitcode, obj, CODEGEN_FLAGS, "candidate-object")
+    paths.candidate.parent.mkdir(parents=True, exist_ok=True)
+    run_checked(
+        link_argv(compile_argv, obj, paths.candidate), cwd=REPO_ROOT, env=os.environ.copy(),
+        timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "link-candidate.json", require_empty_stderr=True,
+    )
+    control = describe_addon(tools, paths.control, paths.logs, "control")
+    candidate = describe_addon(tools, paths.candidate, paths.logs, "candidate")
+    problems = candidate_problems(control, candidate)
+    if problems:
+        raise PgsoError("; ".join(problems))
+    return {
+        "profile_sha256": sha256_file(profile),
+        "hash_mismatched_functions": len(mismatched),
+        "control": control,
+        "candidate": candidate,
+    }
+
+
+# Speed.
+
+
+def percentile(values: Sequence[float], fraction: float) -> float:
+    ordered = sorted(values)
+    if not ordered:
+        raise PgsoError("no samples to summarize")
+    rank = (len(ordered) - 1) * fraction
+    low = int(rank)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
+
+
+def stream_metric(chunks: int, chunk_bytes: int) -> str:
+    return f"stream_{chunks}x{chunk_bytes}_completion_ms"
+
+
+def runtime_samples(report: Mapping[str, object]) -> dict[str, list[float]]:
+    """Per-sample times from one bench-runtime.mjs report."""
+    samples: dict[str, list[float]] = {"warm_first_text_ms": [], "warm_completion_ms": []}
+    for row in report["warm_samples"]:
+        samples["warm_first_text_ms"].append(row["first_text_at"] - row["prompt_at"])
+        samples["warm_completion_ms"].append(row["completed_at"] - row["prompt_at"])
+    for stream in report["streams"]:
+        samples[stream_metric(stream["chunks"], stream["bytes"])] = [row["completion_ms"] for row in stream["rows"]]
+    return samples
+
+
+def speed_regressions(control: Mapping[str, Sequence[float]], candidate: Mapping[str, Sequence[float]]) -> list[str]:
+    """Each metric whose candidate p50 or p95 is more than the limit above the control's."""
+    regressions = []
+    for metric in sorted(control):
+        for label, fraction in (("p50", 0.5), ("p95", 0.95)):
+            base = percentile(control[metric], fraction)
+            value = percentile(candidate[metric], fraction)
+            if value > base * SPEED_LIMIT_RATIO:
+                regressions.append(f"{metric} {label} {value:.3f} > {SPEED_LIMIT_RATIO:.2f} x {base:.3f}")
+    return regressions
+
+
+def summarize(samples: Mapping[str, Sequence[float]]) -> dict[str, dict[str, float]]:
+    return {
+        metric: {"samples": len(values), "p50": round(percentile(values, 0.5), 4), "p95": round(percentile(values, 0.95), 4)}
+        for metric, values in sorted(samples.items())
+    }
+
+
+def _bench(paths: AddonPaths, argv: Sequence[str], name: str) -> tuple[dict, float]:
+    environment = hermetic_environment(paths.home)
+    environment["FX_SOUND"] = "0"
+    result = run_checked(argv, cwd=REPO_ROOT, env=environment, timeout_s=SCENARIO_TIMEOUT_S, log_path=paths.logs / f"{name}.json")
+    return json.loads(result.stdout), result.elapsed_seconds * 1000
+
+
+def measure_once(paths: AddonPaths, addons: Mapping[str, pathlib.Path], rounds: int, label: str) -> dict[str, dict[str, list[float]]]:
+    """Time each addon in alternating order, so a slow moment of the machine lands on both."""
+    samples: dict[str, dict[str, list[float]]] = {name: {} for name in addons}
+    names = list(addons)
+    for round_index in range(rounds):
+        order = names if round_index % 2 == 0 else names[::-1]
+        for name in order:
+            bucket = samples[name]
+            with InstalledAddon(addons[name]):
+                report, _ = _bench(
+                    paths,
+                    ("node", "benchmarks/libfx/bench-runtime.mjs", "--backend", "native",
+                     "--warm-samples", str(WARM_SAMPLES), "--stream-samples", str(STREAM_SAMPLES)),
+                    f"{label}-runtime-{name}-{round_index}",
+                )
+                for metric, values in runtime_samples(report).items():
+                    bucket.setdefault(metric, []).extend(values)
+                capacity, elapsed_ms = _bench(
+                    paths,
+                    ("node", "--expose-gc", "benchmarks/libfx/bench-capacity.mjs", "--backend", "native", "--count", str(CAPACITY_AGENTS)),
+                    f"{label}-capacity-{name}-{round_index}",
+                )
+                if capacity["failures"]:
+                    raise PgsoError(f"bench-capacity failed for the {name}: {capacity['failures']}")
+                bucket.setdefault("capacity_run_ms", []).append(elapsed_ms)
+        emit_progress(f"{label}: round {round_index + 1} of {rounds}")
+    return samples
+
+
+def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, rounds: int) -> dict[str, object]:
+    """Fail when the candidate is more than the limit slower on any p50 or p95.
+
+    Only a speed failure is measured once more, and the second measurement
+    decides, as the fx candidate's gate does (scripts/pgso/README.md)."""
+    paths.home.mkdir(parents=True, exist_ok=True)
+    addons = {"control": control, "candidate": candidate}
+    attempts = []
+    for label in ("first", "retry"):
+        samples = measure_once(paths, addons, rounds, label)
+        regressions = speed_regressions(samples["control"], samples["candidate"])
+        attempts.append({
+            "label": label,
+            "control": summarize(samples["control"]),
+            "candidate": summarize(samples["candidate"]),
+            "regressions": regressions,
+        })
+        if not regressions:
+            return {"passed": True, "limit_ratio": SPEED_LIMIT_RATIO, "rounds": rounds, "attempts": attempts}
+    return {"passed": False, "limit_ratio": SPEED_LIMIT_RATIO, "rounds": rounds, "attempts": attempts}
+
+
+# Command line.
+
+
+def fresh_output(path: pathlib.Path) -> AddonPaths:
+    path = path.resolve()
+    if path.exists() and (not path.is_dir() or any(path.iterdir())):
+        raise PgsoError(f"output directory is not empty: {path}")
+    paths = AddonPaths(path)
+    paths.logs.mkdir(parents=True, exist_ok=True)
+    return paths
+
+
+def write_manifest(paths: AddonPaths, payload: Mapping[str, object]) -> None:
+    staged = paths.manifest.with_name(paths.manifest.name + ".staged")
+    staged.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(staged, paths.manifest)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python3 -m scripts.pgso.addon", description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("build", help="Train on this host, then build the ReleaseSafe control and the candidate")
+    command.add_argument("--llvm-bin", required=True)
+    command.add_argument("--output-dir", required=True, type=pathlib.Path)
+    command.add_argument("--target-flags", default="", help="the -Dtarget= and -Dcpu= flags publish-libfx.yml builds with")
+    command.add_argument("--update-channel", choices=("stable", "dev"), default="stable")
+    command.add_argument("--zig", default="zig")
+    command = commands.add_parser("measure", help="Fail when the candidate is too slow against the control")
+    command.add_argument("--control", required=True, type=pathlib.Path)
+    command.add_argument("--candidate", required=True, type=pathlib.Path)
+    command.add_argument("--output-dir", required=True, type=pathlib.Path)
+    command.add_argument("--rounds", type=int, default=MEASURE_ROUNDS)
+    return parser
+
+
+def build(arguments: argparse.Namespace, paths: AddonPaths) -> dict[str, object]:
+    tools = Tools.discover(arguments.zig, arguments.llvm_bin)
+    check_llvm_version(tools, paths)
+    target_flags = parse_target_flags(arguments.target_flags)
+    compile_argv = build_control(tools, paths, target_flags, arguments.update_channel)
+    emit_bitcode(tools, paths, compile_argv)
+    build_instrumented(tools, paths, compile_argv)
+    training = train(tools, paths)
+    return {
+        "target_flags": target_flags,
+        "update_channel": arguments.update_channel,
+        "bitcode_sha256": sha256_file(paths.bitcode),
+        "training": training,
+        **build_candidate(tools, paths, compile_argv, paths.profile),
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    arguments = _parser().parse_args(argv)
+    try:
+        paths = fresh_output(arguments.output_dir)
+        if arguments.command == "build":
+            write_manifest(paths, {"command": "build", **build(arguments, paths)})
+            return 0
+        result = measure(paths, arguments.control.resolve(), arguments.candidate.resolve(), arguments.rounds)
+        write_manifest(paths, {"command": "measure", **result})
+        if not result["passed"]:
+            raise PgsoError("the candidate is too slow: " + "; ".join(result["attempts"][-1]["regressions"]))
+        return 0
+    except PgsoError as error:
+        emit_progress(f"error: {error}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

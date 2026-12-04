@@ -1,0 +1,215 @@
+from __future__ import annotations
+
+import pathlib
+import struct
+import unittest
+from unittest import mock
+
+from scripts.pgso import addon
+from scripts.pgso.model import PgsoError
+
+COMPILE = (
+    "/opt/zig/zig build-lib -fstrip -fno-omit-frame-pointer -fno-unwind-tables -Osafe -target aarch64-macos -mcpu baseline "
+    "--dep build_options --dep session_manager -Mroot=src/napi_core_main.zig -Mbuild_options=/c/o/1/options.zig "
+    "-Osafe -target aarch64-macos -mcpu baseline -Msession_manager=src/core/session_manager/api.zig "
+    "-lc -fallow-shlib-undefined --cache-dir /c --name libfx -dynamic -install_name @rpath/liblibfx.dylib --listen=-"
+)
+BUILD_OUTPUT = (
+    "info(verbose): /opt/zig/zig translate-c -lc /usr/include/node/node_api.h --listen=-\n"
+    f"info(verbose): {COMPILE}\n"
+    "info(verbose): install -C /c/o/2/liblibfx.dylib /p/lib/libfx.node\n"
+)
+# `llvm-objdump --section-headers`, trimmed.
+ELF_SECTIONS = """
+/tmp/control/libfx.node:\tfile format elf64-x86-64
+
+Sections:
+Idx Name           Size     VMA              Type
+  0                00000000 0000000000000000
+  1 .dynsym        00000c00 0000000000000238 DATA
+ 12 .text          004a024e 000000000001c000 TEXT
+ 20 __llvm_prf_cnts 00000040 0000000000600000 DATA
+"""
+MACHO_SECTIONS = """
+/tmp/control/libfx.node:\tfile format mach-o arm64
+
+Sections:
+Idx Name            Size     VMA              Type
+  0 __text          003e61dc 0000000000001698 TEXT
+  3 __const         000386d0 00000000003e85e0 DATA
+  7 __const         000147f0 0000000000444470 DATA
+"""
+
+
+def elf_x86_64(body: bytes) -> bytes:
+    header = bytearray(64)
+    header[:4] = b"\x7fELF"
+    struct.pack_into("<H", header, 0x12, 0x3E)
+    return bytes(header) + body
+
+
+def macho_arm64(words: list[int]) -> bytes:
+    return struct.pack("<II", 0xFEEDFACF, 0x0100000C) + bytes(24) + b"".join(struct.pack("<I", w) for w in words)
+
+
+def described(**changes: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "exports": ["napi_register_module_v1"],
+        "frame_records": 3600,
+        "profile_sections": [],
+        "unwind_sections": [],
+    }
+    row.update(changes)
+    return row
+
+
+class CompileAndLinkTests(unittest.TestCase):
+    def test_finds_the_one_addon_compile_without_its_build_runner_pipe(self) -> None:
+        argv = addon.addon_compile_argv(BUILD_OUTPUT)
+        self.assertEqual("build-lib", argv[1])
+        self.assertIn("-Mroot=src/napi_core_main.zig", argv)
+        self.assertNotIn("--listen=-", argv)
+
+    def test_a_build_that_printed_no_compile_or_two_fails(self) -> None:
+        for output in ("info(verbose): install -C a b\n", BUILD_OUTPUT + f"info(verbose): {COMPILE}\n"):
+            with self.subTest(output=output[:30]), self.assertRaises(PgsoError):
+                addon.addon_compile_argv(output)
+
+    def test_an_addon_compile_that_is_not_release_safe_fails(self) -> None:
+        with self.assertRaises(PgsoError):
+            addon.addon_compile_argv(BUILD_OUTPUT.replace("-Mroot", "-OReleaseSmall -Mroot"))
+
+    def test_the_bitcode_compile_stops_before_llvm_passes(self) -> None:
+        argv = addon.bitcode_argv(["zig", "build-lib"], pathlib.Path("/o/addon.bc"))
+        self.assertEqual(["zig", "build-lib", "-fno-emit-bin", "--verbose-llvm-bc=/o/addon.bc"], argv)
+
+    def test_the_link_keeps_every_option_and_links_the_object_in_place_of_the_modules(self) -> None:
+        compile_argv = addon.addon_compile_argv(BUILD_OUTPUT)
+        argv = addon.link_argv(
+            compile_argv,
+            pathlib.Path("/o/candidate.o"),
+            pathlib.Path("/o/candidate/libfx.node"),
+            inputs=(pathlib.Path("/llvm/libclang_rt.profile_osx.a"),),
+            flags=("--force_undefined", "__llvm_profile_runtime"),
+        )
+        self.assertFalse([item for item in argv if item.startswith("-M") or item.startswith("--dep")])
+        self.assertNotIn("build_options", argv)
+        for kept in ("-fstrip", "-fno-omit-frame-pointer", "-fno-unwind-tables", "-Osafe", "-dynamic", "@rpath/liblibfx.dylib", "-fallow-shlib-undefined"):
+            self.assertIn(kept, argv)
+        self.assertEqual(
+            ["--force_undefined", "__llvm_profile_runtime", "/o/candidate.o", "/llvm/libclang_rt.profile_osx.a", "-femit-bin=/o/candidate/libfx.node"],
+            argv[-5:],
+        )
+
+    def test_target_flags_take_only_target_and_cpu(self) -> None:
+        self.assertEqual(["-Dtarget=x86_64-linux-gnu.2.34", "-Dcpu=baseline"], addon.parse_target_flags("-Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline"))
+        self.assertEqual([], addon.parse_target_flags(""))
+        with self.assertRaises(PgsoError):
+            addon.parse_target_flags("-Doptimize=ReleaseSmall")
+
+
+class AddonInspectionTests(unittest.TestCase):
+    def test_reads_section_sizes_of_both_formats(self) -> None:
+        elf = addon.section_sizes(ELF_SECTIONS)
+        self.assertEqual(0x4A024E, addon.text_section_size(elf))
+        self.assertIn("__llvm_prf_cnts", elf)
+        self.assertNotIn("00000000", elf)
+        macho = addon.section_sizes(MACHO_SECTIONS)
+        self.assertEqual(0x3E61DC, addon.text_section_size(macho))
+        self.assertEqual(0x386D0 + 0x147F0, macho["__const"])
+
+    def test_counts_frame_record_setups_on_each_architecture(self) -> None:
+        setup = addon.X86_64_FRAME_RECORD_SETUP
+        self.assertEqual(2, addon.frame_record_setups(elf_x86_64(setup + b"\x90" + setup)))
+        add_x29_sp_16 = 0x910043FD
+        mov_x0_x1 = 0xAA0103E0
+        self.assertEqual(1, addon.frame_record_setups(macho_arm64([add_x29_sp_16, mov_x0_x1])))
+
+    def test_reads_exports(self) -> None:
+        self.assertEqual(["___dso_handle", "_napi_register_module_v1"], addon.exported_symbols("_napi_register_module_v1\n___dso_handle\n"))
+
+    def test_a_candidate_like_the_control_has_no_problems(self) -> None:
+        self.assertEqual([], addon.candidate_problems(described(), described(frame_records=3800)))
+
+    def test_each_difference_the_host_can_see_is_a_problem(self) -> None:
+        for change in (
+            {"exports": ["napi_register_module_v1", "__llvm_profile_runtime"]},
+            {"profile_sections": ["__llvm_prf_cnts"]},
+            {"unwind_sections": [".eh_frame"]},
+            {"frame_records": 3599},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(1, len(addon.candidate_problems(described(), described(**change))))
+
+    def test_reads_the_functions_whose_profile_no_longer_matches(self) -> None:
+        stderr = (
+            "opt: warning: x.bc: function control flow change detected (hash mismatch) debug.defaultPanic Hash = 1\n"
+            "opt: warning: x.bc: function control flow change detected (hash mismatch) Io.Threaded.netLookup Hash = 2\n"
+        )
+        self.assertEqual(["debug.defaultPanic", "Io.Threaded.netLookup"], addon.hash_mismatches(stderr))
+
+
+class TrainingTests(unittest.TestCase):
+    def test_every_training_scenario_runs_a_file_in_the_repository(self) -> None:
+        names = [scenario.name for scenario in addon.TRAINING]
+        self.assertEqual(len(names), len(set(names)))
+        for scenario in addon.TRAINING:
+            script = next(item for item in scenario.argv[1:] if item.endswith(".mjs"))
+            self.assertTrue((addon.REPO_ROOT / script).is_file(), script)
+
+    def test_a_training_run_gets_no_credentials_and_its_own_profile_path(self) -> None:
+        paths = addon.AddonPaths(pathlib.Path("/o"))
+        scenario = addon.Scenario("steering", ("node", "x.mjs"), (("LIBFX_TEST_HOOKS", "1"),))
+        with mock.patch.dict("os.environ", {"AI_GATEWAY_API_KEY": "secret", "LLVM_PROFILE_FILE": "/elsewhere"}):
+            environment = addon.scenario_environment(paths, scenario, pathlib.Path("/o/raw/steering/%p.profraw"))
+        self.assertNotIn("AI_GATEWAY_API_KEY", environment)
+        self.assertEqual("/o/raw/steering/%p.profraw", environment["LLVM_PROFILE_FILE"])
+        self.assertEqual("/o/home", environment["HOME"])
+        self.assertEqual("1", environment["LIBFX_TEST_HOOKS"])
+
+    def test_reads_the_profile_summary(self) -> None:
+        show = "Instrumentation level: IR  entry_first = 0\nTotal functions: 4776\nMaximum function count: 109485379\nMaximum internal block count: 123740570\n"
+        self.assertEqual({"functions": 4776, "maximum_count": 109485379}, addon.profile_summary(show))
+        with self.assertRaises(PgsoError):
+            addon.profile_summary("Instrumentation level: IR\n")
+
+    def test_no_outliner_moves_the_addon_code(self) -> None:
+        self.assertIn("-enable-machine-outliner=never", addon.CODEGEN_FLAGS)
+        self.assertFalse([flag for flag in addon.USE_FLAGS if "outliner" in flag])
+
+    def test_the_size_passes_are_ones_ir_size_has(self) -> None:
+        source = (addon.REPO_ROOT / "scripts" / "pgso" / "ir_size.py").read_text(encoding="utf-8")
+        for step in addon.SIZE_PASSES:
+            self.assertIn(f'"{step}"', source)
+
+
+class SpeedGateTests(unittest.TestCase):
+    def test_reads_every_sample_of_a_runtime_report(self) -> None:
+        report = {
+            "warm_samples": [{"prompt_at": 1.0, "first_text_at": 2.5, "completed_at": 3.0}],
+            "streams": [{"chunks": 16, "bytes": 65536, "rows": [{"completion_ms": 20.0}, {"completion_ms": 21.0}]}],
+        }
+        self.assertEqual(
+            {"warm_first_text_ms": [1.5], "warm_completion_ms": [2.0], "stream_16x65536_completion_ms": [20.0, 21.0]},
+            addon.runtime_samples(report),
+        )
+
+    def test_a_candidate_up_to_the_limit_passes(self) -> None:
+        control = {"warm_first_text_ms": [1.0] * 20}
+        self.assertEqual([], addon.speed_regressions(control, {"warm_first_text_ms": [1.1] * 20}))
+
+    def test_a_slow_tail_alone_fails(self) -> None:
+        control = {"warm_first_text_ms": [1.0] * 20}
+        candidate = {"warm_first_text_ms": [1.0] * 18 + [2.0] * 2}
+        regressions = addon.speed_regressions(control, candidate)
+        self.assertEqual(1, len(regressions))
+        self.assertIn("warm_first_text_ms p95", regressions[0])
+
+    def test_percentiles_interpolate_between_samples(self) -> None:
+        self.assertEqual(2.5, addon.percentile([4.0, 1.0, 3.0, 2.0], 0.5))
+        with self.assertRaises(PgsoError):
+            addon.percentile([], 0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()
