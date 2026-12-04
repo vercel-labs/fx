@@ -88,8 +88,10 @@ SPEED_LIMIT_RATIO = 1.10
 # Many short alternating blocks, as the fx startup gate uses, so a slow moment
 # of a shared runner lands on both addons instead of one addon's tail.
 MEASURE_ROUNDS = 40
+# Each round's p95 has five samples above it, so one slow sample does not set
+# it; with 30, the p95 is the second slowest sample.
 WARM_SAMPLES = 100
-STREAM_SAMPLES = 30
+STREAM_SAMPLES = 100
 CAPACITY_AGENTS = 25
 
 

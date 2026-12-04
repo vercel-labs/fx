@@ -315,6 +315,13 @@ class SpeedGateTests(unittest.TestCase):
         with self.assertRaisesRegex(PgsoError, "round 2 of the control measured \\['capacity_run_ms', 'stream_1x1_completion_ms'"):
             addon.median_round_ratios([both, {**both, "stream_1x1_completion_ms": [1.0]}], [both, both])
 
+    def test_five_samples_of_each_round_lie_above_its_p95(self) -> None:
+        for samples in (addon.WARM_SAMPLES, addon.STREAM_SAMPLES):
+            with self.subTest(samples=samples):
+                ordered = [float(index) for index in range(samples)]
+                above = [value for value in ordered if value > addon.percentile(ordered, 0.95)]
+                self.assertGreaterEqual(len(above), 5)
+
     def test_a_tail_slower_in_every_round_fails(self) -> None:
         control = [{"warm_first_text_ms": [1.0] * 20}] * 5
         candidate = [{"warm_first_text_ms": [1.0] * 18 + [2.0] * 2}] * 5
