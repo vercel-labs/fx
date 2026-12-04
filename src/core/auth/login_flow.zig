@@ -2383,17 +2383,38 @@ fn renderPickerRows(
     selected: usize,
     first_render: *bool,
 ) !void {
-    if (!first_render.*) {
-        const move_up = try alloc.print("\x1b[{d}A\r", .{rows.len});
-        defer alloc.free(move_up);
-        try writeStdout(move_up);
-    }
+    const frame = try pickerFrame(alloc, rows, selected, first_render.*);
+    defer alloc.free(frame);
+    try writeStdout(frame);
+    first_render.* = false;
+}
 
+/// The picker's numbered rows, with `selected` marked. After the first
+/// frame, it starts by moving the cursor back up over the rows. A row can be
+/// any length, such as a team's long name. The caller owns the returned text.
+fn pickerFrame(alloc: Allocator, rows: []const []const u8, selected: usize, first_render: bool) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    if (!first_render) out.writer.print("\x1b[{d}A\r", .{rows.len}) catch return error.OutOfMemory;
     for (rows, 0..) |row, i| {
         const prefix = if (i == selected) "  › " else "    ";
-        try writeStdoutFmt("\x1b[2K{s}{d}. {s}\n", .{ prefix, i + 1, row });
+        out.writer.print("\x1b[2K{s}{d}. {s}\n", .{ prefix, i + 1, row }) catch return error.OutOfMemory;
     }
-    first_render.* = false;
+    return out.toOwnedSlice();
+}
+
+test "the row picker draws a row longer than 512 bytes and moves back up over its rows to draw again" {
+    const alloc = std.testing.allocator;
+    const long = "Labs " ++ text_utils.repeat("x", 600) ++ " (labs)";
+    const rows = [_][]const u8{ long, "Beta (beta)" };
+
+    const first = try pickerFrame(alloc, &rows, 0, true);
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings("\x1b[2K  › 1. " ++ long ++ "\n\x1b[2K    2. Beta (beta)\n", first);
+
+    const moved = try pickerFrame(alloc, &rows, 1, false);
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("\x1b[2A\r\x1b[2K    1. " ++ long ++ "\n\x1b[2K  › 2. Beta (beta)\n", moved);
 }
 
 const TeamPickerKey = union(enum) {
@@ -2875,12 +2896,6 @@ fn writeStdout(text: []const u8) !void {
         if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
-}
-
-fn writeStdoutFmt(comptime fmt: []const u8, args: anytype) !void {
-    var buf: [512]u8 = undefined;
-    const text = try std.mem.print(&buf, fmt, args);
-    try writeStdout(text);
 }
 
 test "login flow parses teams" {

@@ -2922,6 +2922,35 @@ for (const [label, savedTeam] of [
 }
 
 tmuxTest(
+  "fx login draws a team whose name is longer than 512 bytes and signs in to it on Enter",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-login-long-team-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    // Each row was drawn through a 512-byte buffer, so a long name stopped
+    // the picker before it drew.
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: [
+      { id: "team_123", slug: "long-team", name: `Long ${"n".repeat(600)} Team` },
+      { id: "team_456", slug: "other-team", name: "Other Team" },
+    ] });
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    }, undefined, undefined, ["login"]);
+    await chooseVercelLogin(session);
+    await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
+    await session.waitForPane((pane) => pane.includes("› 1. Long nnnn") && pane.includes("2. Other Team (other-team)"), TIMEOUT);
+    await session.sendKeys("Enter");
+    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    expect(saved.team_id).toBe("team_123");
+    expect(saved.team_slug).toBe("long-team");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "fx login in a terminal asks which provider and signs in to none when the question is left",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-login-provider-question-"));
