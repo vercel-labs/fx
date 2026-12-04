@@ -452,6 +452,19 @@ class Code:
                 return bracket.end()
         return len(self.code)
 
+    def block(self, offset: int) -> tuple[int, int]:
+        """The span of the innermost block that holds `offset`: the braces of a
+        function, a struct, or any other block, or the whole file."""
+        opened: list[int] = []
+        for brace in self.BRACKETS["{"].finditer(self.code, 0, offset):
+            if brace.group() == "{":
+                opened.append(brace.start())
+            elif opened:
+                opened.pop()
+        if not opened:
+            return (0, len(self.code))
+        return (opened[-1], self.closing(opened[-1], "{", "}"))
+
     def in_test(self, offset: int) -> bool:
         index = bisect.bisect_right(self.tests, (offset, len(self.code))) - 1
         return index >= 0 and self.tests[index][0] <= offset < self.tests[index][1]
@@ -466,25 +479,26 @@ IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_]*|@"[^"\n]*")'
 DECLARATION = re.compile(
     rf"(?<![A-Za-z0-9_.@])(?:pub{WHITESPACE}+)?const{WHITESPACE}+({IDENTIFIER}){WHITESPACE}*(?::[^=;]*)?={WHITESPACE}*([A-Za-z0-9_@\"{WHITESPACE[1:-1]}.]{{1,200}}?){WHITESPACE}*;"
 )
-# A string that holds an escape, which can spell a name in other letters.
-ESCAPED_STRING = re.compile(r'"((?:[^"\\\n]|\\.)*\\(?:[^"\\\n]|\\.)*)"')
 
 
-def declarations(code: str) -> dict[str, list[str]]:
+def declarations(code: str) -> dict[str, list[tuple[str, int]]]:
     """Each short value a file declares a constant as, with no white space,
-    and the names it declares as it."""
-    found: dict[str, list[str]] = {}
+    and the names it declares as it, with each declaration's offset."""
+    found: dict[str, list[tuple[str, int]]] = {}
     for declaration in DECLARATION.finditer(code):
-        found.setdefault(re.sub(WHITESPACE, "", declaration.group(2)), []).append(declaration.group(1))
+        found.setdefault(re.sub(WHITESPACE, "", declaration.group(2)), []).append((declaration.group(1), declaration.start()))
     return found
 
 
 def spells(text: str, value: str) -> bool:
     """Whether a string in `text` may hold `value`, written as it is or with
-    escapes."""
+    escapes. Only a string made of escapes and the letters of `value` can, so
+    only those are decoded."""
     if f'"{value}"' in text:
         return True
-    return any(len(match.group(1)) <= 8 * len(value) and string_value(match.group(1)) == value for match in ESCAPED_STRING.finditer(text))
+    letters = re.escape("".join(sorted(set(value))))
+    candidates = re.finditer(rf'"((?:\\(?:x[0-9a-fA-F]{{2}}|u\{{[0-9a-fA-F]*\}}|.)|[{letters}])*)"', text)
+    return any("\\" in match.group(1) and string_value(match.group(1)) == value for match in candidates)
 
 
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
@@ -499,10 +513,10 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
         code = Code(text)
         declared = declarations(code.code)
         line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
-        # Each `@import(...)` of the module, and what the file binds it to:
-        # a name for the module, or the module's constant itself.
-        aliases: list[str] = []
-        constants: list[str] = []
+        # Each name the file gives the module or its constant, with the block
+        # it holds in: a name declared in a function holds only there.
+        aliases: list[tuple[str, tuple[int, int]]] = []
+        constants: list[tuple[str, tuple[int, int]]] = []
         spans: list[tuple[int, int]] = []
         for imported in imports:
             at = code.code.find("@import", line_starts[imported.line - 1])
@@ -514,38 +528,42 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
             bound = re.search(rf"const{WHITESPACE}+({IDENTIFIER}){WHITESPACE}*(?::[^=;]*)?={WHITESPACE}*$", code.code[statement:at])
             if field is None:
                 if bound is not None:
-                    aliases.append(bound.group(1))
+                    aliases.append((bound.group(1), code.block(at)))
             elif bound is not None:
-                constants.append(bound.group(1))
+                constants.append((bound.group(1), code.block(at)))
             else:
                 spans.append((at, field.end()))
-        for alias in aliases:
-            constants += declared.get(f"{alias}.{rule.constant}", [])
-        names = [rf"(?<![A-Za-z0-9_.@]){re.escape(alias)}{WHITESPACE}*\.{WHITESPACE}*{re.escape(rule.constant)}(?![A-Za-z0-9_])" for alias in aliases]
-        names += [rf"(?<![A-Za-z0-9_.@]){re.escape(constant)}(?![A-Za-z0-9_])" for constant in constants]
-        compared = re.compile("|".join(names)) if names else None
+        for alias, _ in aliases:
+            constants += [(name, code.block(offset)) for name, offset in declared.get(f"{alias}.{rule.constant}", [])]
+        # A constant bound to one of those constants, as in `const b = a;`.
+        known = {name for name, _ in constants}
+        while True:
+            more = [(name, code.block(offset)) for value in known for name, offset in declared.get(value, []) if name not in known]
+            if not more:
+                break
+            constants += more
+            known |= {name for name, _ in more}
+        names = [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(alias)}{WHITESPACE}*\.{WHITESPACE}*{re.escape(rule.constant)}(?![A-Za-z0-9_])"), block) for alias, block in aliases]
+        names += [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(constant)}(?![A-Za-z0-9_])"), block) for constant, block in constants]
         named = [at for at, value in code.strings if value == rule.value]
-        # std.mem.eql, and the names the file gives std.mem or std.mem.eql.
-        # std.mem.eql has a dot before mem; a name the file gives it has none.
-        calls = re.compile(
-            "|".join(
-                [rf"(?<![A-Za-z0-9_@])mem{WHITESPACE}*\.{WHITESPACE}*eql{WHITESPACE}*\("]
-                + [rf"(?<![A-Za-z0-9_.@]){re.escape(m)}{WHITESPACE}*\.{WHITESPACE}*eql{WHITESPACE}*\(" for m in declared.get("std.mem", [])]
-                + [rf"(?<![A-Za-z0-9_.@]){re.escape(e)}{WHITESPACE}*\(" for e in declared.get("std.mem.eql", [])]
-            )
-        )
-        for call in calls.finditer(code.code):
-            if code.in_test(call.start()):
+        # std.mem.eql, and the names the file gives std.mem or std.mem.eql,
+        # each in its block. std.mem.eql has a dot before mem; a name the file
+        # gives it has none.
+        callees = [(re.compile(rf"(?<![A-Za-z0-9_@])mem{WHITESPACE}*\.{WHITESPACE}*eql{WHITESPACE}*\("), (0, len(code.code)))]
+        callees += [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(m)}{WHITESPACE}*\.{WHITESPACE}*eql{WHITESPACE}*\("), code.block(offset)) for m, offset in declared.get("std.mem", [])]
+        callees += [(re.compile(rf"(?<![A-Za-z0-9_.@]){re.escape(e)}{WHITESPACE}*\("), code.block(offset)) for e, offset in declared.get("std.mem.eql", [])]
+        calls = sorted({call.end() - 1: call.start() for callee, (low, high) in callees for call in callee.finditer(code.code, low, high)}.items())
+        for opening, start in calls:
+            if code.in_test(start):
                 continue
-            opening = call.end() - 1
             closing = code.closing(opening, "(", ")")
             hit = (
-                (compared is not None and compared.search(code.code, opening, closing) is not None)
+                any(low <= start < high and pattern.search(code.code, opening, closing) for pattern, (low, high) in names)
                 or any(opening <= at < closing for at, _ in spans)
                 or any(opening <= at < closing for at in named)
             )
             if hit:
-                number = code.line(call.start())
+                number = code.line(start)
                 found.append(f"{display(source)}:{number}: {display(text[line_starts[number - 1] :].split(chr(10), 1)[0].strip())}")
     return found
 

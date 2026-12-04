@@ -202,6 +202,12 @@ class ReaderTests(unittest.TestCase):
             with self.subTest(literal):
                 self.assertEqual([(1, path)], zig_imports.import_paths("const a = @import(" + literal + ");\n"))
 
+    def test_a_source_byte_that_is_not_utf8_stays_that_byte(self) -> None:
+        # Source read with surrogateescape holds such a byte as a surrogate;
+        # the decoder raised UnicodeEncodeError on it.
+        self.assertEqual("a\udcffb", zig_imports.string_value("a\udcffb"))
+        self.assertEqual([(1, "a\udcff.zig")], zig_imports.import_paths('const x = @import("a\udcff.zig");\n'))
+
     def test_a_hex_escape_that_is_not_utf8_keeps_its_byte(self) -> None:
         [(line, path)] = zig_imports.import_paths('const a = @import("\\xff.zig");\n')
         self.assertEqual((1, b"\xff.zig"), (line, os.fsencode(path)))

@@ -571,6 +571,9 @@ class NameFrontDoorTests(unittest.TestCase):
             "through a name for std.mem": 'const m = std.mem;\nfn f(n: []const u8) bool {\n    return m.eql(u8, n, "toolbox");\n}\n',
             "through a name for std.mem.eql": 'const same = std.mem.eql;\nfn f(n: []const u8) bool {\n    return same(u8, n, "toolbox");\n}\n',
             "with std.mem on its own line": 'fn f(n: []const u8) bool {\n    return std.mem\n        .eql(u8, n, "toolbox");\n}\n',
+            # Its second run found the ones below missed.
+            "with the text written with a long escape": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "\\u{' + "0" * 60 + '74}oolbox");\n}\n',
+            "through a constant bound to a bound constant": 'const toolbox = @import("../tooling/toolbox.zig");\nconst a = toolbox.tool_name;\nconst b = a;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, b);\n}\n',
         }
         for case, text in cases.items():
             with self.subTest(case):
@@ -591,6 +594,9 @@ class NameFrontDoorTests(unittest.TestCase):
             "a comment in a call": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    return std.mem.eql(\n        u8,\n        a, // toolbox.tool_name is not compared here\n        b,\n    );\n}\n',
             "a call written in a string": 'const doc = "std.mem.eql(u8, n, toolbox.tool_name) and \\"toolbox\\"";\n',
             "a call written in a multiline string": 'const doc =\n    \\\\std.mem.eql(u8, n, "toolbox")\n;\n',
+            # Its second run found the one below flagged: a constant bound in
+            # one function holds only there.
+            "a name bound in another function": 'const toolbox = @import("../tooling/toolbox.zig");\nfn a(n: []const u8) bool {\n    const tn = toolbox.tool_name;\n    return toolbox.isCall(n) and tn.len > 0;\n}\nfn b(tn: []const u8) bool {\n    return std.mem.eql(u8, tn, "x");\n}\n',
         }
         for case, text in cases.items():
             with self.subTest(case):
@@ -598,6 +604,21 @@ class NameFrontDoorTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
         result = self.found('pub const tool_name = "toolbox";\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tool_name);\n}\n', "src/core/tooling/toolbox.zig")
         self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_byte_that_is_not_utf8_in_a_string_or_a_path_is_read_as_a_byte(self) -> None:
+        # The second test-review run of #4227: the decoder raised
+        # UnicodeEncodeError and the check exited with a traceback.
+        for text, code in (
+            (b'const toolbox = @import("../tooling/toolbox.zig");\nconst s = "a\xffb";\n', 0),
+            (b'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, toolbox.tool_name) and n[0] == "\xff"[0];\n}\n', 1),
+            (b'const x = @import("a\xff.zig");\nconst toolbox = @import("../tooling/toolbox.zig");\n', 0),
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/agent/pick.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(code, result.returncode, result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
 
     def test_the_rule_needs_toolbox_zig(self) -> None:
         repo = Repo(self)
