@@ -10,7 +10,7 @@ const leader_mod = @import("../../acp/leader.zig");
 const leader_start = @import("../../acp/leader_start.zig");
 const process_host = @import("../../acp/process_host/process_host.zig");
 const transport = @import("../../acp/transport.zig");
-const session_adapter = @import("../session/session_adapter.zig");
+const libfx = @import("../../libfx/lib.zig");
 const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
@@ -20,7 +20,7 @@ const Allocator = std.mem.Allocator;
 pub const Runtime = if (process_host.leader_supported) LeaderRuntime else UnsupportedRuntime;
 
 const UnsupportedRuntime = struct {
-    pub fn start(_: *UnsupportedRuntime, _: *session_adapter.Store) void {}
+    pub fn start(_: *UnsupportedRuntime, _: *libfx.Store) void {}
 
     pub fn stop(_: *UnsupportedRuntime) void {}
 };
@@ -30,7 +30,7 @@ const LeaderRuntime = struct {
 
     /// Starts the leader for `store`. A socket that cannot start leaves the TUI
     /// without one, as fx acp runs without one, and the reason is traced.
-    pub fn start(self: *LeaderRuntime, store: *session_adapter.Store) void {
+    pub fn start(self: *LeaderRuntime, store: *libfx.Store) void {
         self.leader = leader_start.start(std.heap.c_allocator, io_mod.getIo(), io_mod.getenv("TMPDIR"), store, refusal);
     }
 
