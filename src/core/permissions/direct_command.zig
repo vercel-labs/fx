@@ -279,7 +279,7 @@ fn runDirectReadOnly(
         const stage = plan.stages[child_count];
         var environment = try environmentForProfile(scratch, stage.environment_profile);
         defer environment.deinit();
-        try command_runner.applyAgentEnvironment(&environment, execution_cfg.session_id);
+        try child_env.apply(&environment, execution_cfg.identity);
 
         const child = std.process.spawn(io_mod.getIo(), .{
             .argv = stage.argv,
@@ -513,7 +513,7 @@ test "direct commands receive fx agent environment" {
 
     const with_session = try executeDirectReadOnly(.{
         .max_command_output_bytes = 4096,
-        .session_id = "direct-session-1",
+        .identity = .{ .session_id = "direct-session-1" },
         .extra_environment = &extra,
     }, std.testing.allocator, .{
         .command = "env",

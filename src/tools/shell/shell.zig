@@ -909,7 +909,7 @@ fn callRun(
         .environment = environment,
         .authority = authority,
         .sandbox = placed_ctx.sandbox,
-        .session_id = ctx.terminal_owner_session_id,
+        .identity = .{ .session_id = ctx.terminal_owner_session_id },
         .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
         .yield_hold = if (bridge_registration) |registration| &registration.hold else null,
         .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,

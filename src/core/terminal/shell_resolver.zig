@@ -527,25 +527,25 @@ pub fn buildBootstrap(
     control_path: []const u8,
     nonce: []const u8,
     command_path: ?[]const u8,
-    session_id: ?[]const u8,
+    identity: child_env.Identity,
 ) Allocator.Error![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(alloc);
 
     try output.appendSlice(alloc, "set +x; ");
-    for (child_env.variables()) |variable| {
-        try output.appendSlice(alloc, "export ");
-        try output.appendSlice(alloc, variable.name);
-        try output.append(alloc, '=');
-        try appendShellWord(&output, alloc, variable.value);
+    // The shell's startup files run before this text, so each value here
+    // wins over one they set, and a value fx has none for is unset.
+    for (child_env.variables(identity)) |variable| {
+        if (variable.value) |value| {
+            try output.appendSlice(alloc, "export ");
+            try output.appendSlice(alloc, variable.name);
+            try output.append(alloc, '=');
+            try appendShellWord(&output, alloc, value);
+        } else {
+            try output.appendSlice(alloc, "unset ");
+            try output.appendSlice(alloc, variable.name);
+        }
         try output.appendSlice(alloc, "; ");
-    }
-    if (session_id != null and session_id.?.len > 0) {
-        try output.appendSlice(alloc, "export FX_SESSION_ID=");
-        try appendShellWord(&output, alloc, session_id.?);
-        try output.appendSlice(alloc, "; ");
-    } else {
-        try output.appendSlice(alloc, "unset FX_SESSION_ID; ");
     }
     if (command_path) |path| {
         try output.appendSlice(alloc, "fx_terminal_command=$(< ");
@@ -1051,7 +1051,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         null,
-        null,
+        .{},
     );
     defer std.testing.allocator.free(commandless);
     try std.testing.expectEqualStrings(
@@ -1067,7 +1067,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         null,
-        "",
+        .{ .session_id = "" },
     );
     defer std.testing.allocator.free(empty_session);
     try std.testing.expectEqualStrings(
@@ -1083,7 +1083,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         null,
-        "child-session'1",
+        .{ .session_id = "child-session'1" },
     );
     defer std.testing.allocator.free(with_session);
     try std.testing.expectEqualStrings(
@@ -1099,7 +1099,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         "/tmp/command",
-        null,
+        .{},
     );
     defer std.testing.allocator.free(command);
     try std.testing.expect(
@@ -1119,7 +1119,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         "/tmp/command",
-        null,
+        .{},
     );
     defer std.testing.allocator.free(bash_command);
     try std.testing.expect(
@@ -1146,7 +1146,7 @@ fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
         "/tmp/control",
         "nonce",
         "/tmp/command",
-        "child-session-1",
+        .{ .session_id = "child-session-1" },
     );
     defer alloc.free(bootstrap);
     const source = try buildSourceCommand(alloc, "/tmp/bootstrap");
