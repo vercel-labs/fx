@@ -295,16 +295,16 @@ const CommandPosition = union(enum) { effect: ?DestructiveEffect, su_script: SuS
 /// run of them needs no deeper stack. Its callers give it no command that
 /// opens a here-document: `destructive_effect_in_analysis` refuses every
 /// `<`, and `warning_in_su_script` refuses a first command that opens one.
+/// Its words are read with `nextCommandArgument`, so the program comes after
+/// the assignments and the redirections before it, as in `CI=a<(pwd) rm` or
+/// `&>/dev/null rm`.
 fn readCommandPosition(command: []const u8) CommandPosition {
     var current = command;
     while (true) {
-        var cursor = skipBlanks(current, 0);
-        while (command_classification.next_token(current, cursor)) |token| {
-            if (!command_classification.is_env_assignment(token.text)) break;
-            const end = command_classification.word_end(current, token.start) orelse return .{ .effect = null };
-            cursor = skipBlanks(current, end);
+        var first = command_classification.nextCommandArgument(current, 0) orelse return .{ .effect = null };
+        while (command_classification.is_env_assignment(first.text)) {
+            first = command_classification.nextCommandArgument(current, first.end) orelse return .{ .effect = null };
         }
-        const first = command_classification.next_token(current, cursor) orelse return .{ .effect = null };
 
         if (std.mem.eql(u8, first.text, "su")) {
             return if (su_command_tail(current, first.end)) |script| .{ .su_script = script } else .{ .effect = null };
@@ -316,17 +316,6 @@ fn readCommandPosition(command: []const u8) CommandPosition {
 
         const rest = current[first.end..];
         return .{ .effect = git_destructive_effect(first.text, rest) orelse file_removal_effect(first.text, rest) };
-    }
-}
-
-/// Where the next word starts after `cursor`: past the blanks and the line
-/// continuations, which the shell removes before it reads words.
-fn skipBlanks(command: []const u8, cursor: usize) usize {
-    var at = cursor;
-    while (true) {
-        const next = command_lex.skipLineContinuations(command, command_classification.skip_whitespace(command, at));
-        if (next == at) return at;
-        at = next;
     }
 }
 
@@ -460,21 +449,23 @@ fn suScriptText(script: SuScript, buffer: []u8) ?[]const u8 {
 /// The script of `su -c`, and whether double quotes hold it.
 const SuScript = struct { text: []const u8, double_quoted: bool = false };
 
+/// The command that `sudo` or `doas` runs, after their own options, the
+/// assignments, and the redirections, read with `nextCommandArgument`, so an
+/// option's value such as `<(echo hi)` is one word, and `&>/dev/null` is none.
 fn sudo_like_command_tail(command: []const u8, start: usize) ?[]const u8 {
     var cursor = start;
-    while (command_classification.next_token(command, cursor)) |token| {
+    while (command_classification.nextCommandArgument(command, cursor)) |token| {
         if (std.mem.eql(u8, token.text, "--")) {
-            const next = command_classification.next_token(command, token.end) orelse return null;
+            const next = command_classification.nextCommandArgument(command, token.end) orelse return null;
             return command[next.start..];
         }
         if (command_classification.is_env_assignment(token.text)) {
-            const end = command_classification.word_end(command, token.start) orelse return null;
-            cursor = end;
+            cursor = token.end;
             continue;
         }
         if (std.mem.startsWith(u8, token.text, "-")) {
             if (privilege_option_takes_value(token.text)) {
-                const value = command_classification.next_token(command, token.end) orelse return null;
+                const value = command_classification.nextCommandArgument(command, token.end) orelse return null;
                 cursor = value.end;
             } else {
                 cursor = token.end;
@@ -576,7 +567,7 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8) GitEffectArgs {
     var args: GitEffectArgs = .{};
     var options = true;
     var offset: usize = 0;
-    while (command_classification.next_token(rest, offset)) |token| {
+    while (command_classification.nextCommandArgument(rest, offset)) |token| {
         offset = token.end;
         if (token_starts_shell_comment(token.text)) break;
         if (options and std.mem.eql(u8, token.text, "--")) {
@@ -596,7 +587,7 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8) GitEffectArgs {
                     args.help_or_version = true;
                 }
                 if (exclude_index + 1 == token.text.len) {
-                    const pattern = command_classification.next_token(rest, offset) orelse {
+                    const pattern = command_classification.nextCommandArgument(rest, offset) orelse {
                         args.supported = false;
                         break;
                     };
@@ -609,7 +600,7 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8) GitEffectArgs {
                 continue;
             }
             if (std.mem.eql(u8, token.text, "--exclude")) {
-                const pattern = command_classification.next_token(rest, offset) orelse {
+                const pattern = command_classification.nextCommandArgument(rest, offset) orelse {
                     args.supported = false;
                     break;
                 };
@@ -636,7 +627,7 @@ fn git_effect_args(subcommand: []const u8, rest: []const u8) GitEffectArgs {
         if (std.mem.eql(u8, token.text, "--pathspec-from-file") and
             !std.mem.eql(u8, subcommand, "clean"))
         {
-            const path = command_classification.next_token(rest, offset) orelse break;
+            const path = command_classification.nextCommandArgument(rest, offset) orelse break;
             if (token_starts_shell_comment(path.text)) break;
             args.has_operand = true;
             offset = path.end;
@@ -669,15 +660,15 @@ fn short_option_contains(option: []const u8, needle: u8) bool {
 
 fn git_subcommand(rest: []const u8) ?command_classification.Token {
     var offset: usize = 0;
-    while (command_classification.next_token(rest, offset)) |token| {
+    while (command_classification.nextCommandArgument(rest, offset)) |token| {
         if (token_starts_shell_comment(token.text)) return null;
         if (std.mem.eql(u8, token.text, "--")) {
-            const subcommand = command_classification.next_token(rest, token.end) orelse return null;
+            const subcommand = command_classification.nextCommandArgument(rest, token.end) orelse return null;
             return if (token_starts_shell_comment(subcommand.text)) null else subcommand;
         }
         if (!std.mem.startsWith(u8, token.text, "-")) return token;
         if (git_global_option_takes_value(token.text)) {
-            const value = command_classification.next_token(rest, token.end) orelse return null;
+            const value = command_classification.nextCommandArgument(rest, token.end) orelse return null;
             if (token_starts_shell_comment(value.text)) return null;
             offset = value.end;
             continue;
@@ -743,19 +734,19 @@ fn file_removal_effect(command_name: []const u8, rest: []const u8) ?DestructiveE
 
 fn removal_has_operand(executable: []const u8, rest: []const u8) bool {
     var offset: usize = 0;
-    while (command_classification.next_token(rest, offset)) |token| {
+    while (command_classification.nextCommandArgument(rest, offset)) |token| {
         offset = token.end;
         if (token_starts_shell_comment(token.text)) return false;
         if (std.mem.eql(u8, token.text, "--help") or
             std.mem.eql(u8, token.text, "--version")) return false;
         if (std.mem.eql(u8, token.text, "--")) {
-            const operand = command_classification.next_token(rest, offset) orelse return false;
+            const operand = command_classification.nextCommandArgument(rest, offset) orelse return false;
             return !token_starts_shell_comment(operand.text);
         }
         if (std.mem.eql(u8, executable, "shred") and
             shred_option_takes_value(token.text))
         {
-            const value = command_classification.next_token(rest, offset) orelse return false;
+            const value = command_classification.nextCommandArgument(rest, offset) orelse return false;
             if (token_starts_shell_comment(value.text)) return false;
             offset = value.end;
             continue;
@@ -2250,6 +2241,48 @@ fn fuzzPolicy(_: void, smith: *std.testing.Smith) !void {
         var wrapped: std.Io.Writer = .fixed(&wrapped_buffer);
         try wrapped.print("# {s}", .{command});
         try expectNoPolicyText(wrapped.buffered(), stderr_text);
+    }
+}
+
+test "an su -c script's command reads its words past redirections and with process substitutions" {
+    const removal = "note: command may remove files forcefully";
+    const discard = "note: command may discard version-control state";
+    // bash and zsh run `rm` or `git reset --hard` in each: a redirection is
+    // no word of the command, and a `<( )` stays in its word, also as an
+    // assignment's value or an option's.
+    for ([_][2][]const u8{
+        .{ "su -c 'CI=a<(echo 1) rm -rf /tmp/x'", removal },
+        .{ "su -c 'sudo CI=a<(echo 1) rm -rf /tmp/x'", removal },
+        .{ "su -c 'sudo --prompt=<(echo hello) rm -rf /tmp/x'", removal },
+        .{ "su -c 'sudo -p <(echo hello) rm -rf /tmp/x'", removal },
+        .{ "su -c 'sudo &>/dev/null rm -rf /tmp/x'", removal },
+        .{ "su -c '&>/dev/null rm -rf /tmp/x'", removal },
+        .{ "su -c 'rm 2>/dev/null -rf /tmp/x'", removal },
+        .{ "su -c 'git &>/dev/null reset --hard'", discard },
+        .{ "su -c '>/dev/null git reset --hard'", discard },
+        .{ "su -c 'git -C /tmp >/dev/null reset --hard'", discard },
+        .{ "su -c 'git rm 2>/dev/null x'", removal },
+        // dash and zsh pass `10` on to rm, which removes it.
+        .{ "su -c 'rm -rf 10>/dev/null'", removal },
+        // A quoted space keeps git's option value in one word.
+        .{ "git -c 'user.name=a b' reset --hard", discard },
+    }) |case| {
+        std.testing.expectEqualStrings(case[1], command_risk_note_for(case[0]) orelse "none") catch |err| {
+            std.debug.print("command: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+    // A redirection gives rm and git rm no operand, so nothing is removed.
+    for ([_][]const u8{
+        "su -c 'rm -rf &>/dev/null'",
+        "su -c 'rm -rf >/dev/null'",
+        "su -c 'rm -rf 2>&1'",
+        "su -c 'git rm >/dev/null'",
+    }) |command| {
+        std.testing.expect(command_risk_note_for(command) == null) catch |err| {
+            std.debug.print("command: {s}\n", .{command});
+            return err;
+        };
     }
 }
 
