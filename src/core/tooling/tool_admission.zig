@@ -1796,13 +1796,7 @@ fn requestPermissionOutcomeResolved(
     const permission_name = try permissionNameForCall(input, arena, call);
     const target_kind = try permissionTargetKindForCall(input, arena, call);
     var targets = permissionTargetsForCall(input, arena, call) catch |err| {
-        const failure: model_context_encoding.ModelAndDisplay = if (err == error.DuplicateVisionPath)
-            // Vision's decoder refuses paths with the same text. Paths with
-            // different text, such as `logo.png` and `./logo.png`, are found
-            // only here, once they resolve to the same file.
-            .{ .model = try arena.dupe(u8, "Vision paths must reference different files; two paths resolve to the same file.") }
-        else
-            (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return err;
+        const failure = (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return err;
         debug_trace.logf("permission", "event=permission_target_refused tool_name={s} err={s}", .{ call.name, @errorName(err) });
         return .{ .tool_failure = failure.model, .display_output = failure.display };
     };
@@ -3644,6 +3638,16 @@ fn shellResolutionFailureMessageTexts(
 /// and a direct caller of admission may not run the decoder at all. Such a
 /// call is refused, never approved, and the turn goes on.
 const invalid_tool_arguments_failure = "The tool arguments are not valid for this call.";
+const duplicate_vision_path_failure = "Vision paths must reference different files; two paths resolve to the same file.";
+
+test "the shared permission-target failure text refuses a duplicate Vision path for every caller" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const call = ToolCall{ .id = "call-1", .name = "vision", .arguments_json = "{\"paths\":[\"logo.png\",\"./logo.png\"]}" };
+    const failure = (try permissionTargetResolutionFailureMessageTexts(arena_state.allocator(), call, error.DuplicateVisionPath)) orelse
+        return error.TestExpectedFailureText;
+    try std.testing.expectEqualStrings(duplicate_vision_path_failure, failure.model);
+}
 
 pub fn permissionTargetResolutionFailureMessageTexts(
     arena: Allocator,
@@ -3651,6 +3655,10 @@ pub fn permissionTargetResolutionFailureMessageTexts(
     err: anyerror,
 ) !?model_context_encoding.ModelAndDisplay {
     if (try shellResolutionFailureMessageTexts(arena, call, err)) |msg| return msg;
+    // Vision's decoder refuses paths with the same text. Paths with different
+    // text, such as `logo.png` and `./logo.png`, are found only when the
+    // permission check resolves them to the same file.
+    if (err == error.DuplicateVisionPath) return .{ .model = try arena.dupe(u8, duplicate_vision_path_failure) };
     if (err == error.InvalidToolArguments) return .{ .model = try arena.dupe(u8, invalid_tool_arguments_failure) };
     const reason: ?[]const u8 = switch (err) {
         error.FileNotFound => "Path not found",
