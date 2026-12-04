@@ -335,6 +335,25 @@ pub const TurnUpdates = struct {
         if (audience.reachedNobody()) return error.BrokenPipe;
     }
 
+    /// Sends a chunk of the model's reply. When taking out its escape sequences changed it, a
+    /// member that lists `sh.fx/rawText` also gets the chunk's raw text, as the model sent it.
+    pub fn sendReplyText(self: *TurnUpdates, message_id: []const u8, text: []const u8) !void {
+        const stripped = try stripAnsiAlloc(self.alloc, text);
+        defer if (stripped.ptr != text.ptr) self.alloc.free(stripped);
+        if (std.mem.eql(u8, stripped, text)) return self.sendAgentText(message_id, text);
+        var marked_update: std.Io.Writer.Allocating = .init(self.alloc);
+        defer marked_update.deinit();
+        try acp_types.writeRawTextChunk(&marked_update.writer, message_id, stripped, text);
+        const marked = try self.updateParams(marked_update.writer.buffered());
+        defer self.alloc.free(marked);
+        const plain = try self.agentTextParams(message_id, text);
+        defer self.alloc.free(plain);
+        const audience = self.sink.hold();
+        defer audience.release();
+        try audience.deliver(self.alloc, "session/update", .{ .extension = .raw_text }, marked, plain);
+        if (audience.reachedNobody()) return error.BrokenPipe;
+    }
+
     /// Sends text that fx wrote, not the model: a member that lists `sh.fx/fxText` gets the chunk
     /// with its kind, every other member the plain chunk.
     pub fn sendFxText(self: *TurnUpdates, message_id: []const u8, text: []const u8, kind: sh_fx.FxTextKind) !void {
@@ -1003,13 +1022,10 @@ fn compactionFailureText(feedback: compaction_activity.Feedback) []const u8 {
 }
 
 pub fn pushText(ctx: *TurnUpdates, emission: agent_runtime.TextEmission) !void {
-    const text, const message_id = switch (emission) {
-        .assistant_started => {
-            ctx.message_kind = null;
-            return;
-        },
-        .assistant_source => |text| .{ text, ctx.assistantMessageId() },
-        .assistant_rendered => return,
+    switch (emission) {
+        .assistant_started => ctx.message_kind = null,
+        .assistant_source => |text| sendTextChunk(ctx, emission, ctx.assistantMessageId(), text, null),
+        .assistant_rendered => {},
         // fx's own text about the turn is a notice for a client that shows
         // them (`tests/tla/acp/AcpNotices.tla` OperationalAsNotice).
         .assistant_restarted, .operational => |text| {
@@ -1021,25 +1037,24 @@ pub fn pushText(ctx: *TurnUpdates, emission: agent_runtime.TextEmission) !void {
             defer if (with) |params| ctx.alloc.free(params);
             const what = if (emission == .operational) "operational notice" else "assistant_restarted notice";
             deliverNotice(ctx, with, text, .operational, what);
-            return;
         },
         // Why a turn failed and the reply fx saves stay in the conversation:
         // ACP v1 says an agent must not rely on a notice to report a fatal
         // error, and session/load replays what fx saved
         // (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage,
         // ConversationStaysMessages).
-        .turn_failure, .saved_reply => |text| {
-            if (text.len == 0) return;
-            const kind: sh_fx.FxTextKind = if (emission == .turn_failure) .turn_failure else .saved_reply;
-            ctx.sendFxText(ctx.operationalMessageId(), text, kind) catch |err| {
-                debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
-            };
-            return;
-        },
-    };
+        .turn_failure => |text| sendTextChunk(ctx, emission, ctx.operationalMessageId(), text, .turn_failure),
+        .saved_reply => |text| sendTextChunk(ctx, emission, ctx.operationalMessageId(), text, .saved_reply),
+    }
+}
+
+/// Sends one text chunk: the model's reply when `kind` is null, else fx's own text of that kind.
+/// Display only: a failed send (a closed client or no memory) drops this text, but must not end the
+/// turn, which still answers session/prompt with its stop reason.
+fn sendTextChunk(ctx: *TurnUpdates, emission: agent_runtime.TextEmission, message_id: []const u8, text: []const u8, kind: ?sh_fx.FxTextKind) void {
     if (text.len == 0) return;
-    // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
-    ctx.sendAgentText(message_id, text) catch |err| {
+    const sent = if (kind) |fx_kind| ctx.sendFxText(message_id, text, fx_kind) else ctx.sendReplyText(message_id, text);
+    sent catch |err| {
         debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
     };
 }

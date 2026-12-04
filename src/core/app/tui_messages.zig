@@ -140,6 +140,7 @@ const listed_extensions = sh_fx.Set.initMany(&.{
     .list_changes,
     .context_notice,
     .fx_text,
+    .raw_text,
 });
 
 /// Whether the shadow's client takes the `with` params of a message that

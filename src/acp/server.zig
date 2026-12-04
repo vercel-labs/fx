@@ -7596,10 +7596,10 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
 /// The extensions fx lists at `initialize`. `fx acp` steers through
 /// `session/prompt`; libfx's kernel serves its host's steering, journal, and
 /// tools. Every build sends hooks, tool call identities, permission modes,
-/// model recovery, turn events, and the kind of fx's own text to a client that
-/// lists them.
+/// model recovery, turn events, the kind of fx's own text, and a reply's raw
+/// text to a client that lists them.
 fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
-    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice, .fx_text });
+    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice, .fx_text, .raw_text });
     if (minimal_kernel) {
         set.setUnion(.initMany(&.{ .host_steering, .journal, .host_tools }));
     } else if (!host_target.is_wasm) {
