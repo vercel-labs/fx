@@ -2068,7 +2068,7 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        try statusLabelValue(scratch, presentation, args) orelse
         "";
     const abbreviated = if (presentation.label_arg_kind == .path)
         abbreviateWorkspacePath(input.workspace_root, value)
@@ -3165,6 +3165,26 @@ test "formatShortSafeTarget abbreviates workspace paths for file tools and keeps
     defer alloc.free(safe_read);
     try std.testing.expectEqualStrings("dir/\\x1b[2Jfile.txt", safe_read);
     try std.testing.expect(safe_read.len <= max_run_command_activity_bytes);
+}
+
+test "formatShortSafeTarget names a fetch's URL without a password or a credential's value" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
+    };
+    for (cases) |case| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        defer alloc.free(arguments);
+        // `fx ask --stream-events` names a call's target in its tool start event with this.
+        const target = try formatShortSafeTarget(alloc, .{
+            .tool_registry = test_builtin_tools.registry,
+            .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
+        });
+        defer alloc.free(target);
+        try std.testing.expectEqualStrings(case.shown, target);
+    }
 }
 
 test "formatShortSafeTarget pins long UTF-8 clipping, web_search, and subagent targets" {
