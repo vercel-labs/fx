@@ -175,10 +175,6 @@ pub fn noteTerminalMode(light: bool) void {
     terminal_light = light;
 }
 
-pub fn terminalModeLight() ?bool {
-    return terminal_light;
-}
-
 /// Test-only: forgets the detected mode, as a process that never asked the
 /// terminal has none.
 pub fn resetTerminalModeForTest() void {
@@ -358,6 +354,13 @@ pub fn compactModelLabel(model: []const u8, out: []u8) []const u8 {
     return claude_name;
 }
 
+/// `compactModelLabel` as the status line draws it: a catalog's model id is
+/// outside text, so its escapes show as text (R4.6). Uses `compact_buf` and
+/// `out`.
+fn statusModelLabel(model: []const u8, compact_buf: []u8, out: []u8) []const u8 {
+    return text_utils.writeTerminalSafePrefix(out, compactModelLabel(model, compact_buf));
+}
+
 fn permissionModeStatusLabel(mode: types.PermissionMode, out: []u8) []const u8 {
     return switch (mode) {
         .ask => "ask",
@@ -515,7 +518,8 @@ fn appendSessionStatusSegments(
     statusline: StatuslineItems,
 ) void {
     var model_buf: [96]u8 = undefined;
-    appendStatusSegment(out, end, compactModelLabel(model, &model_buf));
+    var safe_model_buf: [256]u8 = undefined;
+    appendStatusSegment(out, end, statusModelLabel(model, &model_buf, &safe_model_buf));
     if (model_supports_effort and !effort.isDefault()) {
         appendStatusSegment(out, end, effort.displayLabel());
     }
@@ -586,7 +590,8 @@ pub fn buildHintLine(
     out: []u8,
 ) []const u8 {
     var model_buf: [96]u8 = undefined;
-    const model_label = compactModelLabel(model, &model_buf);
+    var safe_model_buf: [256]u8 = undefined;
+    const model_label = statusModelLabel(model, &model_buf, &safe_model_buf);
     var permission_buf: [64]u8 = undefined;
     const permission_label = permissionModeStatusLabel(permission_mode, &permission_buf);
 
@@ -1197,6 +1202,20 @@ test "buildHintLine hides effort for models without effort support" {
     var buf: [128]u8 = undefined;
     const line = buildHintLine(false, true, "openai/gpt-4o", .ask, false, .auto, false, .{}, 80, &buf);
     try std.testing.expectEqualStrings("ask · gpt-4o", line);
+}
+
+test "the hint and status lines draw escapes in the model id as text" {
+    const model = "acme/\x1b[31mred\x1b]0;owned\x07";
+    var hint_buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "ask · \\x1b[31mred\\x1b]0;owned\\x07",
+        buildHintLine(false, true, model, .ask, false, .auto, false, .{}, 120, &hint_buf),
+    );
+    var status_buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "\\x1b[31mred\\x1b]0;owned\\x07",
+        buildSessionStatusLine(model, .auto, false, .{}, 120, &status_buf),
+    );
 }
 
 test "buildHintLine uses a monochrome lightning marker for fast mode" {

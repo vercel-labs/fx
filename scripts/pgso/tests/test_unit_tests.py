@@ -107,10 +107,26 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(
             [
                 str(self.root / "ld.lld"), "-static", "-pie", str(crt), str(self.paths.profile_use_object),
-                "-o", str(self.paths.candidate_binary),
+                "--icf=safe", "-o", str(self.paths.candidate_binary),
             ],
             argv,
         )
+
+    def test_unit_test_link_stderr_allows_only_rcrt1_addrsig_warning(self) -> None:
+        unit_tests.check_link_stderr("")
+        unit_tests.check_link_stderr(
+            "ld.lld: warning: /tmp/ut/cache/global/o/abc/rcrt1.o: "
+            "--icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index 8] with sh_link=0 "
+            "(likely created using objcopy or ld -r)\n"
+        )
+        with self.assertRaisesRegex(PgsoError, "unexpected unit test linker stderr"):
+            unit_tests.check_link_stderr(
+                "ld.lld: warning: /tmp/ut/cache/global/o/abc/crt1.o: "
+                "--icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index 7] with sh_link=0 "
+                "(likely created using objcopy or ld -r)\n"
+            )
+        with self.assertRaisesRegex(PgsoError, "unexpected unit test linker stderr"):
+            unit_tests.check_link_stderr("ld.lld: warning: other.o: something else\n")
 
     def test_summary_reads_the_runner_last_line(self) -> None:
         self.assertEqual(
@@ -310,6 +326,10 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"obj")""",
             f"""import pathlib, sys
 with pathlib.Path({str(actions)!r}).open("a") as stream:
     stream.write("ld.lld " + " ".join(sys.argv[1:]) + "\\n")
+sys.stderr.write(
+    "ld.lld: warning: /cache/rcrt1.o: --icf=safe conservatively ignores "
+    "SHT_LLVM_ADDRSIG [index 8] with sh_link=0 (likely created using objcopy or ld -r)\\n"
+)
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         )
         libllvm = self.root / "libLLVM.so"
@@ -332,7 +352,13 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
 
         self.assertEqual({"pass": "zero-fill-globals"}, passes["zero-fill-globals"])
         self.assertEqual({"pass": "compact-error-names"}, passes["compact-error-names"])
+        self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
         lines = actions.read_text().splitlines()
+        self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
+        self.assertTrue(
+            any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
+            lines,
+        )
         outlines = [line for line in lines if line.startswith("opt -passes=iroutliner ")]
         self.assertEqual(4, len(outlines), lines)
         base = self.paths.profile_use_base_bitcode
@@ -361,8 +387,26 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         self.assertEqual((1, 3), unit_tests.parse_shard("1/3"))
         self.assertEqual((3, 3), unit_tests.parse_shard("3/3"))
         self.assertEqual((1, 1), unit_tests.parse_shard("1/1"))
-        for bad in ("", "0/3", "4/3", "1/0", "-1/3", "1", "a/3", "1/b", "1/2/3", "²/³", "①/③", "١/٣", "１/３"):
-            with self.subTest(bad=bad), self.assertRaises(PgsoError):
+        for bad in (
+            "",
+            "0/3",
+            "4/3",
+            "1/0",
+            "-1/3",
+            "1",
+            "a/3",
+            "1/b",
+            "1/2/3",
+            "²/³",
+            "①/③",
+            "١/٣",
+            "１/３",
+            "1/10000",
+            "1/" + "9" * 4300,
+            "1/" + "9" * 5000,
+            "9" * 5000 + "/1",
+        ):
+            with self.subTest(bad=bad if len(bad) < 40 else f"len={len(bad)}"), self.assertRaises(PgsoError):
                 unit_tests.parse_shard(bad)
 
     def test_shard_filters_reject_stale_imports_and_partition_tests(self) -> None:
@@ -428,6 +472,53 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         self.assertIn("core.app.", rerun)
         self.assertIn("ui.", rerun)
         self.assertIn("--test-no-exec", rerun)
+
+    def test_transformed_unit_tests_forwards_shard_filters_to_both_builds_and_reports_shard(self) -> None:
+        from unittest import mock
+        from scripts import unit_test_shards
+
+        repo = self.root / "repo"
+        for folder in ("alpha", "beta", "gamma"):
+            (repo / "src" / folder).mkdir(parents=True)
+            (repo / "src" / folder / "mod.zig").write_text(f'test "{folder} works" {{}}\n')
+        files = unit_test_shards.test_files(repo / "src")
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text(files))
+
+        expected_filters = unit_tests.shard_filters(repo, (1, 3))
+        self.assertEqual(1, len(expected_filters))
+
+        toolchain = types.SimpleNamespace(
+            zig=self.root / "zig",
+            target=linux.ARM64.TARGET,
+        )
+        seen_build_argvs: list[tuple[str, ...]] = []
+
+        def fake_build_control(tc: object, spec: ArtifactSpec, paths: PipelinePaths) -> None:
+            seen_build_argvs.append(zig_build_argv(tc, spec, paths, emit_ir=False))
+
+        def fake_emit_bitcode(tc: object, spec: ArtifactSpec, paths: PipelinePaths) -> None:
+            seen_build_argvs.append(zig_build_argv(tc, spec, paths, emit_ir=True))
+
+        with (
+            mock.patch.object(unit_tests, "build_control", side_effect=fake_build_control),
+            mock.patch.object(unit_tests, "emit_bitcode", side_effect=fake_emit_bitcode),
+            mock.patch.object(unit_tests, "build_transformed", return_value={"zero-fill-globals": {}, "compact-error-names": {}}),
+            mock.patch.object(unit_tests, "run_tests", return_value={"passed": 1, "skipped": 0, "failed": 0, "retried": False}),
+        ):
+            summary = unit_tests.transformed_unit_tests(
+                toolchain,
+                repo,
+                self.root / "sharded-out",
+                shard=(1, 3),
+            )
+
+        self.assertEqual("1/3", summary["shard"])
+        self.assertEqual(2, len(seen_build_argvs))
+        for argv in seen_build_argvs:
+            for item in expected_filters:
+                self.assertIn(f"-Dtest-filter={item}", argv)
+        self.assertIn("install-test", seen_build_argvs[0])
+        self.assertIn("pgso-ir", seen_build_argvs[1])
 
 
 if __name__ == "__main__":

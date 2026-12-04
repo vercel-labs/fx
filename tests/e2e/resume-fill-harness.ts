@@ -49,6 +49,9 @@ export type Scenario = {
   escThenSecond?: boolean;
   /// Runs once every history row is written, while the turn still waits.
   afterFill?: (terminal: TmuxSession) => Promise<void>;
+  /// Lowers the per-frame history budget via `FX_TEST_HISTORY_SLICE_BYTES`
+  /// for tests that assert mid-fill state before sending a prompt.
+  sliceBytes?: number;
   /// The fx build to run; the tape is read with this checkout's build.
   bin?: string;
 };
@@ -193,7 +196,13 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     if (code !== 0) throw new Error(`Seeding the session exited with ${code}.`);
     seeding = false;
     const sessionId = JSON.parse(out).session_id;
-    const terminalEnv = { ...env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: process.env.FX_RESUME_FILL_TRACE_SCOPES ?? "scroll,input,session", FX_RECORD: tapePath };
+    const terminalEnv = {
+      ...env,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: process.env.FX_RESUME_FILL_TRACE_SCOPES ?? "scroll,input,session",
+      FX_RECORD: tapePath,
+      ...(scenario.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(scenario.sliceBytes) } : {}),
+    };
     const args = scenario.send === "picker"
       ? " -r"
       : ` --resume ${shellQuote(sessionId)}${scenario.send === "launch" ? ` ${shellQuote(PROMPT)}` : ""}`;

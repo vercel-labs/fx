@@ -299,6 +299,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
             };
             if (if (resolved) |result| result.loaded() else null) |theme| {
                 ui_render.applyTheme(theme, detected.rgb);
+                shared_theme.noteSourceShown(true);
             } else {
                 ui_render.initTheme(detected.light, detected.rgb);
             }

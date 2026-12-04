@@ -37,7 +37,7 @@ import re
 import sys
 from collections import defaultdict
 
-from scripts.zig_imports import display, import_paths
+from scripts.zig_imports import WHITESPACE, display, import_paths
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -108,7 +108,7 @@ OUTSIDE_FX_TESTS = {
 # is not closed on its line names no test, and the indent before `test` stays
 # on its line: one that crossed lines would rescan every blank line after each
 # line start, which is quadratic.
-_NAMED_TEST = re.compile(r'^[ \t]*test\s+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+_NAMED_TEST = re.compile(rf'^[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
 
 
 def _named_tests(path: pathlib.Path) -> list[str]:
@@ -204,12 +204,13 @@ def problems(files: dict[str, int], count: int, names: dict[str, list[str]] | No
     shard with no tests. Without `names`, it checks each file's test name
     prefix only."""
     shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count)]
+    non_empty = [(i, shard) for i, shard in enumerate(shard_filters) if shard]
     found = []
     for namespace in files:
         prefix = test_name_prefix(namespace)
         for description in (names or {}).get(namespace, [""]):
             name = prefix + description
-            selecting = [i for i, shard in enumerate(shard_filters) if any(f in name for f in shard)]
+            selecting = [i for i, shard in non_empty if any(f in name for f in shard)]
             if len(selecting) != 1:
                 found.append(f"src/{namespace}.zig: test {name!r} is selected by shards {selecting}")
     for index, shard in enumerate(shard_filters):
@@ -383,11 +384,27 @@ def outside_problems(
     return found
 
 
+MAX_SHARD_DIGITS = 4
+MAX_SHARD_ERROR_PREVIEW = 40
+
+
+def error_preview(text: str) -> str:
+    """Truncate long raw CLI input for error messages."""
+    if len(text) <= MAX_SHARD_ERROR_PREVIEW:
+        return text
+    return f"{text[:MAX_SHARD_ERROR_PREVIEW - 3]}..."
+
+
 def usage_error(argv: list[str]) -> str | None:
     """Why the shard index or count in `argv` is not usable, if it is not."""
     numbers = argv[2:]
     if not all(re.fullmatch(r"-?[0-9]+", value) for value in numbers):
-        return f"the shard index and count must be whole numbers, not {' '.join(numbers)}"
+        return f"the shard index and count must be whole numbers, not {error_preview(' '.join(numbers))}"
+    if any(len(value.removeprefix("-")) > MAX_SHARD_DIGITS for value in numbers):
+        return (
+            f"the shard index and count must be at most {MAX_SHARD_DIGITS} digits, "
+            f"not {error_preview(' '.join(numbers))}"
+        )
     count = int(numbers[-1])
     if count < 1:
         return "the shard count must be at least 1"

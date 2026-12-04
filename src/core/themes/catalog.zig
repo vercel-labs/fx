@@ -4,6 +4,7 @@
 //! the files that changed since the scan it starts from.
 
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -96,7 +97,7 @@ pub const Dirs = struct {
         const home = io_mod.homeDir() orelse return .{};
         return .{
             .user = try profile_paths.rootPath(alloc, home, &.{"themes"}),
-            .mods = try profile_paths.modsDir(alloc, home),
+            .mods = if (experiments.on(.mods)) try profile_paths.modsDir(alloc, home) else null,
         };
     }
 };
@@ -317,8 +318,8 @@ pub fn describe(alloc: Allocator, entry: *const Entry) ![]const u8 {
 }
 
 /// The catalog a running fx shows. It starts with the themes that need no
-/// file, scans the folders on a thread of its own when asked, and takes a
-/// finished scan in `poll`, so no scan runs on the input path (R2.1).
+/// file, scans the folders as an Io task when asked, and takes a finished
+/// scan in `poll`, so no scan runs on the input path (R2.1).
 pub const Live = struct {
     /// Null until the first `collect`, which lists the themes that need no
     /// file.

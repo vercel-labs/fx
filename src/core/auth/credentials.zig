@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
@@ -696,6 +697,7 @@ pub fn sourceExists(
             };
         },
         .gemini_api_key => blk: {
+            if (!experiments.on(.google)) break :blk false;
             if (nonEmptyEnvValue("GEMINI_API_KEY") != null) break :blk true;
             break :blk switch (gemini_api_key.presence()) {
                 .present => true,
@@ -710,7 +712,7 @@ pub fn sourceExists(
                 },
             };
         },
-        .google_subscription => google_oauth.sourceExists(alloc) catch |err| switch (err) {
+        .google_subscription => if (!experiments.on(.google)) false else google_oauth.sourceExists(alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => blk: {
                 debug_trace.logf("auth", "source probe failed source=google err={s}", .{@errorName(err)});
@@ -741,11 +743,13 @@ pub fn sourcePresence(
             secret_store.presence(),
         .chatgpt_subscription => chatgpt_session.presence(),
         .grok_subscription => grok_session.presence(),
-        .gemini_api_key => if (nonEmptyEnvValue("GEMINI_API_KEY") != null)
+        .gemini_api_key => if (!experiments.on(.google))
+            .missing
+        else if (nonEmptyEnvValue("GEMINI_API_KEY") != null)
             .present
         else
             gemini_api_key.presence(),
-        .google_subscription => google_session.presence(),
+        .google_subscription => if (!experiments.on(.google)) .missing else google_session.presence(),
         .host_managed, .configured => .missing,
     };
 }
@@ -797,6 +801,7 @@ fn loadStoredKeyCredential(
 }
 
 fn loadGeminiApiKeyCredential(alloc: std.mem.Allocator) !?Credential {
+    if (!experiments.on(.google)) return null;
     if (try loadEnvCredential(alloc, "GEMINI_API_KEY", .gemini_api_key)) |env_credential| {
         return env_credential;
     }
@@ -857,6 +862,7 @@ fn loadGoogleCredential(
     transport: oauth_transport.Provider,
     mode: google_oauth.RefreshMode,
 ) !?Credential {
+    if (!experiments.on(.google)) return null;
     try requireSourceStorage(.google_subscription);
     var access = (try google_oauth.loadAccess(alloc, transport, mode)) orelse return null;
     defer access.deinit(alloc);
@@ -2554,6 +2560,39 @@ test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolat
         try std.testing.expect(access.accountId() == null);
         try std.testing.expect(access.publicFallbackAfterRejection() == null);
     }
+}
+
+test "with experimental.google off, GEMINI_API_KEY and a saved Gemini key are no credential and stay on disk" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "GEMINI_API_KEY", "env-gemini-key" },
+    });
+    defer env.deinit();
+    try gemini_api_key.save(alloc, "stored-gemini-key");
+
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    for ([_]Source{ .gemini_api_key, .google_subscription }) |source| {
+        try std.testing.expect(!(try sourceExists(alloc, host.unavailable_secret_store, source)));
+        try std.testing.expectEqual(host.SecretStorePresence.missing, sourcePresence(host.unavailable_secret_store, source));
+        try std.testing.expect((try loadSource(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, source)) == null);
+    }
+    var resolved = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, null);
+    defer if (resolved.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expect(resolved.credential == null);
+    var automatic = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .gateway, .gemini_api_key);
+    defer if (automatic.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expect(automatic.credential == null);
+
+    experiments.forceForTest(.google, true);
+    const kept = (try gemini_api_key.load(alloc)).?;
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("stored-gemini-key", kept);
 }
 
 /// A transport that a cancel already stopped: every request ends as a cancel.

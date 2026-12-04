@@ -438,7 +438,10 @@ pub fn Commands(comptime App: type) type {
 
         pub fn handleModel(app: *App, agent: *AppAgent, query: []const u8) !void {
             if (query.len == 0) {
-                try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = provider_runtime.modelOf(app, agent) }, true);
+                // A catalog's model id is outside text (R4.6).
+                const body = try app.alloc.print("{f}", .{text_utils.terminalSafe(provider_runtime.modelOf(app, agent))});
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = body }, true);
                 return;
             }
 
@@ -1159,7 +1162,7 @@ pub fn Commands(comptime App: type) type {
         fn announceEffortSelection(app: *App, agent: *AppAgent) !void {
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use reasoning effort " else "Reasoning effort set to ";
-            const line = try app.alloc.print("{s}{s} for {s}", .{ prefix, agent.effort.displayLabel(), provider_runtime.modelOf(app, agent) });
+            const line = try app.alloc.print("{s}{s} for {f}", .{ prefix, agent.effort.displayLabel(), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) });
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
@@ -1212,9 +1215,9 @@ pub fn Commands(comptime App: type) type {
         /// capabilities the caller read, so the notice explains the same read that found no levels.
         fn writeNoEffortLevelsNotice(app: *App, model: []const u8, retry: []const u8, loading: bool) !void {
             const message = if (loading)
-                try app.alloc.print("levels for {s} are still loading; try {s} again in a moment", .{ model, retry })
+                try app.alloc.print("levels for {f} are still loading; try {s} again in a moment", .{ text_utils.terminalSafe(model), retry })
             else
-                try app.alloc.print("{s} has no levels to choose from", .{model});
+                try app.alloc.print("{f} has no levels to choose from", .{text_utils.terminalSafe(model)});
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
         }
@@ -1255,9 +1258,9 @@ pub fn Commands(comptime App: type) type {
             }
             // Only a well-formed level name is repeated back.
             const message = if (parsed) |effort|
-                try app.alloc.print("{s} is not available for {s}; levels: {s}", .{ effort.label(), model, offered.items })
+                try app.alloc.print("{s} is not available for {f}; levels: {s}", .{ effort.label(), text_utils.terminalSafe(model), offered.items })
             else
-                try app.alloc.print("levels for {s}: {s}", .{ model, offered.items });
+                try app.alloc.print("levels for {f}: {s}", .{ text_utils.terminalSafe(model), offered.items });
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
             return .done;
@@ -1512,11 +1515,11 @@ pub fn Commands(comptime App: type) type {
                 return;
             };
             defer detailed.deinit(app.alloc);
-            const msg = try app.alloc.print("model: {s}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {s}\nstep_limit: {d}", .{
-                provider_runtime.model(app),
+            const msg = try app.alloc.print("model: {f}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {f}\nstep_limit: {d}", .{
+                text_utils.terminalSafe(provider_runtime.model(app)),
                 @tagName(detailed.sources.models.get(model_provider.NameKey.fromProvider(.gateway))),
                 permissions.permissionModeDisplayLabel(app_permission_runtime.Runtime(App).viewOf(app, agents.screenAgentOf(app)).mode),
-                app.workspace_root,
+                text_utils.terminalSafe(app.workspace_root),
                 app.agent_step_limit,
             });
             defer app.alloc.free(msg);
@@ -1869,17 +1872,19 @@ pub fn Commands(comptime App: type) type {
             // The level the new model runs at: a saved effort it does not
             // list shows the level it fits to (`model_capabilities.effectiveEffort`).
             const runs_at = model_capabilities.effectiveEffort(capabilities, agent.effort);
+            // A catalog's model id and a subagent's name are outside text, so
+            // their escapes show as text (R4.6).
             if (agent != agents.screenAgentOf(app)) {
-                return app.alloc.print("{s} continues with {s} (effort: {s}, speed: {s})", .{
-                    subagentNameOf(app, agent),
-                    selected,
+                return app.alloc.print("{f} continues with {f} (effort: {s}, speed: {s})", .{
+                    text_utils.terminalSafe(subagentNameOf(app, agent)),
+                    text_utils.terminalSafe(selected),
                     runs_at.displayLabel(),
                     speed,
                 });
             }
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
-            return app.alloc.print("{s}{s} (effort: {s}, speed: {s})", .{ prefix, selected, runs_at.displayLabel(), speed });
+            return app.alloc.print("{s}{f} (effort: {s}, speed: {s})", .{ prefix, text_utils.terminalSafe(selected), runs_at.displayLabel(), speed });
         }
 
         /// The view's name for `agent`, when the app names its subagents.
@@ -2198,8 +2203,9 @@ fn hasAllowlistKind(rules: []const types.PermissionRule, kind: AllowlistDisplayK
 }
 
 fn writeAllowlistGroupLine(writer: *std.Io.Writer, rules: []const types.PermissionRule, group: AllowlistRuleGroup) !void {
+    // Rule names and patterns come from the settings files.
     switch (group.kind) {
-        .tool => try writer.print("    {s}: ", .{group.name}),
+        .tool => try writer.print("    {f}: ", .{text_utils.terminalSafe(group.name)}),
         .command, .url, .web_fetch_domain => try writer.writeAll("    "),
     }
 
@@ -2219,7 +2225,7 @@ fn writeAllowlistPattern(writer: *std.Io.Writer, group: AllowlistRuleGroup, patt
         try writer.writeAll("workspace");
         return;
     }
-    try writer.writeAll(pattern);
+    try writer.print("{f}", .{text_utils.terminalSafe(pattern)});
 }
 
 fn isWorkspacePathToolPermission(permission: []const u8) bool {
@@ -2278,15 +2284,48 @@ fn formatAllowlistChange(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.print("{s} ", .{verb});
+    const pattern = text_utils.terminalSafe(target.pattern);
     switch (target.kind) {
-        .command => try out.writer.print("command: \"{s}\"", .{target.pattern}),
-        .url => try out.writer.print("url: \"{s}\"", .{target.pattern}),
-        .tool => try out.writer.print("tool {s}: \"{s}\"", .{ target.category, target.pattern }),
-        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{s}\"", .{target.pattern}),
+        .command => try out.writer.print("command: \"{f}\"", .{pattern}),
+        .url => try out.writer.print("url: \"{f}\"", .{pattern}),
+        .tool => try out.writer.print("tool {f}: \"{f}\"", .{ text_utils.terminalSafe(target.category), pattern }),
+        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{f}\"", .{pattern}),
     }
     try out.writer.print(" (scope={s})", .{allowlistScopeWord(permission_scope)});
     if (detail.len > 0) try out.writer.print("; {s}", .{detail});
     return out.toOwnedSlice();
+}
+
+test "allowlist notices draw escapes in rule names and patterns as text" {
+    const alloc = std.testing.allocator;
+    var tool_name = "mcp_x\x1b]0;t\x07\u{009b}".*;
+    var tool_pattern = "src/\x1b[31m**".*;
+    var command_name = "bash".*;
+    var command_pattern = "make \u{009b}31m\u{202e}x".*;
+    const rules = [_]types.PermissionRule{
+        .{ .permission = &tool_name, .pattern = &tool_pattern, .action = .allow },
+        .{ .permission = &command_name, .pattern = &command_pattern, .action = .allow },
+    };
+    var status: std.Io.Writer.Allocating = .init(alloc);
+    defer status.deinit();
+    try writeAllowlistRuleGroups(&status.writer, &rules);
+    try std.testing.expectEqualStrings(
+        "  tools:\n    mcp_x\\x1b]0;t\\x07\\u{009b}: src/\\x1b[31m**\n  commands:\n    make \\u{009b}31m\\u{202e}x\n",
+        status.written(),
+    );
+
+    // Each kind of change, with ESC, BEL, a C1 CSI, and a BiDi override.
+    const Case = struct { target: AllowlistTarget, want: []const u8 };
+    for ([_]Case{
+        .{ .target = .{ .kind = .tool, .category = "mcp_x\x1b]0;t\x07", .pattern = "src/\u{009b}31m**" }, .want = "allowed tool mcp_x\\x1b]0;t\\x07: \"src/\\u{009b}31m**\" (scope=global)" },
+        .{ .target = .{ .kind = .command, .category = "command", .pattern = "make \u{202e}x" }, .want = "allowed command: \"make \\u{202e}x\" (scope=global)" },
+        .{ .target = .{ .kind = .url, .category = "url", .pattern = "https://h/\x1b[2J" }, .want = "allowed url: \"https://h/\\x1b[2J\" (scope=global)" },
+        .{ .target = .{ .kind = .web_fetch_domain, .category = "web-fetch-domain", .pattern = "h\u{009b}.example\u{202e}" }, .want = "allowed web-fetch-domain: \"h\\u{009b}.example\\u{202e}\" (scope=global)" },
+    }) |case| {
+        const msg = try formatAllowlistChange(alloc, "allowed", case.target, .user, "");
+        defer alloc.free(msg);
+        try std.testing.expectEqualStrings(case.want, msg);
+    }
 }
 
 const FakeSession = struct {
@@ -2793,6 +2832,31 @@ test "session_commands handleSettings shows settings status" {
     try expectTranscriptContains(&app, "permission_mode: auto");
     try expectTranscriptContains(&app, "step_limit: 12");
     try std.testing.expect(std.mem.find(u8, app.text(), "startup_scrollback") == null);
+}
+
+test "session_commands settings status draws escapes in the model id and workspace as text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "ws\x1b]0;title\x07x");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "ws\x1b]0;title\x07x");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "acme/\x1b[31mred");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleSettings(&app, "");
+
+    try expectTranscriptContains(&app, "model: acme/\\x1b[31mred");
+    try expectTranscriptContains(&app, "/ws\\x1b]0;title\\x07x\n");
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x07) == null);
 }
 
 test "session_commands statusline shadow notice names the preference field" {
@@ -4024,6 +4088,38 @@ test "session_commands /effort and ctrl+t say why a model offers no levels" {
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
 }
 
+test "session_commands model and effort notices draw escapes in the model id as text" {
+    const alloc = std.testing.allocator;
+    const model = "acme/\x1b[31mred";
+    var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+    defer app.deinit();
+
+    // No levels, and levels still loading.
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+    try std.testing.expectEqualStrings("* effort: acme/\\x1b[31mred has no levels to choose from\n", app.text());
+    app.model_cache_loading = true;
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+    try std.testing.expectEqualStrings("* effort: levels for acme/\\x1b[31mred are still loading; try ctrl+t again in a moment\n", app.text());
+    app.model_cache_loading = false;
+
+    // A level the model does not list, no level, and one it lists.
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls(model, &efforts, false);
+    for ([_][]const u8{ "low", "?", "high" }) |level| {
+        app.clearTranscript();
+        try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), level) == .done);
+        try std.testing.expect(std.mem.find(u8, app.text(), "acme/\\x1b[31mred") != null);
+        try std.testing.expect(std.mem.find(u8, app.text(), "\x1b[31m") == null);
+    }
+
+    // `/model` with nothing after it names the model in use.
+    app.clearTranscript();
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "");
+    try std.testing.expect(std.mem.find(u8, app.text(), "acme/\\x1b[31mred") != null);
+    try std.testing.expect(std.mem.find(u8, app.text(), "\x1b[31m") == null);
+}
+
 test "session_commands /effort and ctrl+t say a listed model has no levels while its catalog reloads" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "provider/plain");
@@ -4583,6 +4679,37 @@ test "wait card: a model change for a subagent is told in its name and its own s
     const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+}
+
+test "a model change's line draws escapes in the model id and the subagent's name as text" {
+    const alloc = std.testing.allocator;
+    const HostileApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
+        child_agent: agents.Agent = .{},
+
+        pub fn agent(self: *@This()) *agents.Agent {
+            return &self.main_agent;
+        }
+
+        pub fn fastModeOf(_: *@This(), _: *const agents.Agent) bool {
+            return false;
+        }
+
+        pub fn agentNameOf(_: *@This(), _: *const agents.Agent) []const u8 {
+            return "pay\x1b[2Jer";
+        }
+    };
+    var app = HostileApp{ .alloc = alloc };
+    const model = "acme/\x1b[31mred\x1b]0;owned\x07";
+
+    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    defer alloc.free(screen_line);
+    try std.testing.expectEqualStrings("Switched to acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", screen_line);
+
+    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    defer alloc.free(child_line);
+    try std.testing.expectEqualStrings("pay\\x1b[2Jer continues with acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", child_line);
 }
 
 test "a model choice for another instance or a subagent leaves the first instance's start model to the Token Pass check" {

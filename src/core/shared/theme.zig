@@ -550,12 +550,17 @@ var source_name_buf: [64]u8 = undefined;
 var source_name_len: usize = 0;
 var source_name_set: bool = false;
 var source_pin: Pin = .none;
+/// Whether the theme on screen came from the named source, or is fx's own
+/// shown in its place because the source did not load for the terminal's
+/// mode. Whoever applies the theme records it with `noteSourceShown`.
+var source_shown: bool = false;
 
 /// `name` may be `sourceName()` itself, as when a running fx loads the
 /// active theme again, so the copy allows the overlap.
 pub fn setSource(name: ?[]const u8, pin: Pin) void {
     source_name_set = false;
     source_name_len = 0;
+    source_shown = false;
     if (name) |value| {
         if (value.len <= source_name_buf.len) {
             @memmove(source_name_buf[0..value.len], value);
@@ -575,6 +580,38 @@ pub fn sourceName() ?[]const u8 {
 
 pub fn sourcePin() Pin {
     return source_pin;
+}
+
+/// Records whether the theme just applied is the named source's own.
+pub fn noteSourceShown(shown: bool) void {
+    source_shown = shown;
+}
+
+/// Whether a named source's theme is on screen. False with no named source,
+/// and until the theme applied for the source is recorded.
+pub fn sourceShown() bool {
+    return source_name_set and source_shown;
+}
+
+/// The whole recorded source, kept by value so a switch that fails can put
+/// it back with the theme it leaves on screen.
+pub const Source = struct {
+    name_buf: @TypeOf(source_name_buf) = undefined,
+    name_len: usize = 0,
+    name_set: bool = false,
+    pin: Pin = .none,
+    shown: bool = false,
+};
+
+pub fn currentSource() Source {
+    var saved: Source = .{ .name_len = source_name_len, .name_set = source_name_set, .pin = source_pin, .shown = source_shown };
+    @memcpy(saved.name_buf[0..source_name_len], source_name_buf[0..source_name_len]);
+    return saved;
+}
+
+pub fn restoreSource(saved: Source) void {
+    setSource(if (saved.name_set) saved.name_buf[0..saved.name_len] else null, saved.pin);
+    source_shown = saved.shown;
 }
 
 pub fn variantPinned() bool {
@@ -1320,7 +1357,34 @@ pub const AppliedThemes = struct {
         try self.kept.append(alloc, copy);
         return copy;
     }
+
+    /// Whether `theme` draws with the text of a kept copy, as a theme that
+    /// `keep` returned does, so freeing the store would leave it pointing at
+    /// freed memory.
+    pub fn holds(self: *const AppliedThemes, theme: Theme) bool {
+        for (self.kept.items) |kept| {
+            if (sharesText(Theme, kept, theme)) return true;
+        }
+        return false;
+    }
 };
+
+/// Whether any text field of `a` and `b` points at the same bytes.
+fn sharesText(comptime T: type, a: T, b: T) bool {
+    if (T == []const u8) return a.len > 0 and b.len > 0 and a.ptr == b.ptr;
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| {
+            inline for (info.field_names) |name| {
+                if (sharesText(@FieldType(T, name), @field(a, name), @field(b, name))) return true;
+            }
+            return false;
+        },
+        else => {
+            comptime assertPlainData(T);
+            return false;
+        },
+    }
+}
 
 /// A copy of `value` whose text lives in `alloc`. Every field is copied,
 /// so a field added to `Theme` is copied too.
@@ -1367,6 +1431,21 @@ fn assertPlainData(comptime T: type) void {
         .@"struct" => |info| inline for (info.field_names) |name| assertPlainData(@FieldType(T, name)),
         else => @compileError(@typeName(T) ++ " is not plain data"),
     }
+}
+
+test "applied themes know a theme drawn from a kept copy, and not fx's own" {
+    var applied: AppliedThemes = .{};
+    defer applied.deinit();
+    try std.testing.expect(!applied.holds(builtin(false)));
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const parsed = try parse(scratch.allocator(), namedTheme("geist").?.bytes(false), .{});
+    const kept = try applied.keep(std.testing.allocator, parsed);
+    try std.testing.expect(applied.holds(kept));
+    // The theme it was copied from has text of its own.
+    try std.testing.expect(!applied.holds(parsed));
+    try std.testing.expect(!applied.holds(builtin(false)));
+    try std.testing.expect(!applied.holds(off(false)));
 }
 
 test "applied themes keep one copy of each theme and outlive the memory it came from" {
@@ -1812,6 +1891,44 @@ test "closingFor resets exactly what the open set" {
     try std.testing.expectEqualStrings("\x1b[39m\x1b[22m\x1b[23m", closingFor("\x1b[1;3;38;2;1;2;3m"));
     try std.testing.expectEqualStrings("\x1b[39m\x1b[49m\x1b[22m", closingFor("\x1b[48;5;255m\x1b[38;5;235m\x1b[1m"));
     try std.testing.expectEqualStrings("\x1b[39m\x1b[49m", closingFor(fx_dark.approval_button_inactive_style));
+}
+
+test "a saved source comes back whole" {
+    defer setSource(null, .none);
+    setSource("geist", .none);
+    noteSourceShown(true);
+    const saved = currentSource();
+    setSource(null, .dark);
+    restoreSource(saved);
+    try std.testing.expectEqualStrings("geist", sourceName().?);
+    try std.testing.expectEqual(Pin.none, sourcePin());
+    try std.testing.expect(sourceShown());
+
+    setSource(null, .off);
+    const pinned = currentSource();
+    setSource("geist", .none);
+    restoreSource(pinned);
+    try std.testing.expect(sourceName() == null);
+    try std.testing.expectEqual(Pin.off, sourcePin());
+}
+
+test "a named source shows only once the theme applied for it is recorded as its own" {
+    defer setSource(null, .none);
+    setSource("pair-dark", .none);
+    try std.testing.expect(!sourceShown());
+    noteSourceShown(true);
+    try std.testing.expect(sourceShown());
+    // fx's own theme in its place, as when the file for this mode is broken.
+    noteSourceShown(false);
+    try std.testing.expect(!sourceShown());
+    // A new source starts unshown, the same name too.
+    noteSourceShown(true);
+    setSource("pair-dark", .none);
+    try std.testing.expect(!sourceShown());
+    // With no name, nothing named shows.
+    setSource(null, .none);
+    noteSourceShown(true);
+    try std.testing.expect(!sourceShown());
 }
 
 test "theme source copies the configured name and pin for live re-resolution" {

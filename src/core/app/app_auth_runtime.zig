@@ -13,6 +13,7 @@ const credentials = @import("../auth/credentials.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const login_flow = @import("../auth/login_flow.zig");
+const team_readiness = @import("../team_readiness/team_readiness.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../cli/cli_flags.zig");
@@ -25,6 +26,7 @@ const provider_catalog = @import("../auth/provider_catalog.zig");
 const auth_transition = @import("../auth/auth_transition.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
+const catalog_failure_text = @import("../gateway/catalog_failure_text.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
@@ -86,23 +88,313 @@ fn hostManagesAuth(app: anytype) bool {
     return false;
 }
 
+/// What the model list request at a team pick says.
 const TeamCatalogValidation = union(enum) {
-    rejected,
-    /// fx could not connect to load the team's catalog.
-    catalog_unreachable,
+    /// AI Gateway will not serve the team, for a lasting reason
+    /// (`team_readiness.State.refused`).
+    rejected: team_readiness.State,
     accepted: struct {
         model: ?[]u8 = null,
         has_token_pass_marks: bool = false,
+        /// AI Gateway did not answer: fx switches and warns. The HTTP
+        /// status, or 0 when there was no connection
+        /// (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
+        unanswered_status: ?u16 = null,
     },
 
     fn deinit(self: *TeamCatalogValidation, alloc: std.mem.Allocator) void {
         switch (self.*) {
             .accepted => |accepted| if (accepted.model) |owned| alloc.free(owned),
-            .rejected, .catalog_unreachable => {},
+            .rejected => {},
         }
         self.* = undefined;
     }
 };
+
+/// Why the person cannot use `team`, and what to do next.
+/// The caller owns the returned text.
+fn teamRefusalText(alloc: std.mem.Allocator, team: login_flow.Team) std.mem.Allocator.Error![]u8 {
+    // The team's name and slug come from Vercel.
+    const prefix = "{f} ({f}) cannot use AI Gateway: ";
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    return switch (team.state) {
+        .refused => |refused| switch (refused.reason) {
+            .no_access => alloc.print(prefix ++ "this login has no access to the team (HTTP {d}). Choose another team, or ask a team owner for access.", .{ name, slug, refused.http_status }),
+            .login_not_accepted_here => alloc.print(prefix ++ "AI Gateway did not accept this login for the team (HTTP {d}). Choose another team, or ask a team owner for access.", .{ name, slug, refused.http_status }),
+            .no_models => alloc.print(prefix ++ "AI Gateway lists no models for the team. Choose another team.", .{ name, slug }),
+            .refused => alloc.print(prefix ++ "AI Gateway refused the team (HTTP {d}). Choose another team.", .{ name, slug, refused.http_status }),
+        },
+        .usable, .unchecked, .busy, .needs_team_sign_in => alloc.print(prefix ++ "AI Gateway did not accept the team.", .{ name, slug }),
+    };
+}
+
+/// Why a provider switch stopped at the target's model list, and what to do
+/// next. `post_oauth` says a subscription sign-in just finished. The caller
+/// owns the returned text.
+fn providerCatalogFailureText(
+    alloc: std.mem.Allocator,
+    target: model_provider.ProviderId,
+    post_oauth: bool,
+    failure: model_catalog.Failure,
+    source: ?credentials.Source,
+) std.mem.Allocator.Error![]u8 {
+    const reason = try catalog_failure_text.reason(alloc, target, failure, .{ .surface = .tui, .source = source });
+    defer alloc.free(reason);
+    const lead = if (post_oauth and failure.category != .cancellation) "Subscription sign-in completed, but " else "";
+    return alloc.print("{s}{s} The current provider is unchanged.", .{ lead, reason });
+}
+
+test "a provider switch that stops at the model list says why, with the HTTP status" {
+    const alloc = std.testing.allocator;
+    const Case = struct { target: model_provider.ProviderId, post_oauth: bool, failure: model_catalog.Failure, source: ?credentials.Source = null, want: []const u8 };
+    const cases = [_]Case{
+        .{ .target = .codex, .post_oauth = false, .failure = .{ .category = .gateway_unavailable, .http_status = @fromBackingInt(@intCast(503)) }, .want = "Codex subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
+        .{ .target = .grok, .post_oauth = false, .failure = .{ .category = .rate_limited, .http_status = @fromBackingInt(@intCast(429)) }, .want = "Grok subscription is busy (HTTP 429), so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(401)) }, .want = "Vercel AI Gateway did not accept the sign-in for its model list (HTTP 401). Sign in again with /login, then switch again. The current provider is unchanged." },
+        .{ .target = .codex, .post_oauth = true, .failure = .{ .category = .malformed_response, .http_status = @fromBackingInt(@intCast(200)) }, .want = "Subscription sign-in completed, but Codex subscription sent a model list fx could not read (HTTP 200). Try again in a moment. The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .http_status, .http_status = @fromBackingInt(@intCast(404)) }, .want = "Vercel AI Gateway refused the model list request (HTTP 404). The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .gateway_unavailable }, .want = "Vercel AI Gateway did not answer, so fx could not load its model list. Try again in a moment. The current provider is unchanged." },
+        // These two keep the texts fx already shows.
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .transport }, .want = "fx couldn't connect to AI Gateway to load the target provider catalog. Check your network connection or firewall. The current provider is unchanged." },
+        .{ .target = .codex, .post_oauth = false, .failure = .{ .category = .cancellation }, .want = "Provider switching was cancelled. The current provider is unchanged." },
+        .{ .target = .grok, .post_oauth = false, .failure = .{ .category = .resource_exhausted }, .want = "fx ran out of memory while it loaded the Grok subscription model list. The current provider is unchanged." },
+        .{ .target = .google, .post_oauth = false, .failure = .{ .category = .runtime }, .want = "fx could not load the Google model list because of an internal error. The current provider is unchanged." },
+        // An API key is not fixed by /login, and a 403 is not fixed by a new sign-in.
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(401)) }, .source = .ai_gateway_api_key, .want = "Vercel AI Gateway did not accept the API key for its model list (HTTP 401). Check the API key, then switch again. The current provider is unchanged." },
+        .{ .target = .gateway, .post_oauth = false, .failure = .{ .category = .authentication, .http_status = @fromBackingInt(@intCast(403)) }, .source = .fx_login, .want = "Vercel AI Gateway refused access to its model list (HTTP 403). Check that this account or team can use Vercel AI Gateway, then switch again. The current provider is unchanged." },
+        .{ .target = .codex, .post_oauth = true, .failure = .{ .category = .cancellation }, .want = "Provider switching was cancelled. The current provider is unchanged." },
+    };
+    for (cases) |case| {
+        const body = try providerCatalogFailureText(alloc, case.target, case.post_oauth, case.failure, case.source);
+        defer alloc.free(body);
+        try std.testing.expectEqualStrings(case.want, body);
+    }
+}
+
+/// The notice for a team picked from the list: kept when the login already
+/// uses it, else changed to. The caller owns the returned text.
+fn teamChoiceText(alloc: std.mem.Allocator, team: login_flow.Team, in_use: bool) std.mem.Allocator.Error![]u8 {
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    if (in_use) return alloc.print("Using Vercel team {f} ({f}).", .{ name, slug });
+    return alloc.print("Changed Vercel team to {f} ({f}).", .{ name, slug });
+}
+
+/// What the person does while a team sign-in waits for the browser.
+/// The caller owns the returned text.
+fn teamSignInStartText(alloc: std.mem.Allocator, team: login_flow.Team) std.mem.Allocator.Error![]u8 {
+    const saml = switch (team.state) {
+        .needs_team_sign_in => |needs| needs.saml,
+        .usable, .unchecked, .refused, .busy => false,
+    };
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    if (saml) {
+        return alloc.print("{f} ({f}) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", .{ name, slug });
+    }
+    return alloc.print("{f} ({f}) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", .{ name, slug });
+}
+
+/// Why a finished team sign-in kept the old login. `with_new_login` is the
+/// team as the new login sees it, or null when its list does not have the
+/// team. The caller owns the returned text.
+fn teamSignInKeptText(
+    alloc: std.mem.Allocator,
+    target: login_flow.Team,
+    with_new_login: ?login_flow.Team,
+) std.mem.Allocator.Error![]u8 {
+    const team = with_new_login orelse return alloc.print(
+        "The sign-in finished, but that Vercel account has no team {f} ({f}). Sign in with the account that belongs to the team. The current team is unchanged.",
+        .{ text_utils.terminalSafe(target.name), text_utils.terminalSafe(target.slug) },
+    );
+    switch (team.state) {
+        .needs_team_sign_in => |needs| return alloc.print(
+            "The sign-in finished, but Vercel still limits {f} ({f}) for this login. Ask a team owner to check your {s}access. The current team is unchanged.",
+            .{ text_utils.terminalSafe(team.name), text_utils.terminalSafe(team.slug), if (needs.saml) "SAML " else "" },
+        ),
+        .refused => {
+            const refusal = try teamRefusalText(alloc, team);
+            defer alloc.free(refusal);
+            return alloc.print("{s} The current team is unchanged.", .{refusal});
+        },
+        .usable, .unchecked, .busy => return alloc.print("The sign-in finished, but fx kept the current team.", .{}),
+    }
+}
+
+/// The teams the old login could use and the new one cannot, or null when
+/// there are none (`team_readiness.lostWithNewLogin`). The caller owns the
+/// returned text.
+fn teamsLostText(
+    alloc: std.mem.Allocator,
+    old_teams: []const login_flow.Team,
+    new_teams: []const login_flow.Team,
+) std.mem.Allocator.Error!?[]u8 {
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    var lost: usize = 0;
+    for (old_teams) |old| {
+        const now = teamWithId(new_teams, old.id);
+        if (!team_readiness.lostWithNewLogin(old.state, if (now) |team| team.state else null)) continue;
+        const mark = if (now) |team| team_readiness.rowMark(team.state) else "not in the team list";
+        // The team's name and slug come from Vercel.
+        text.writer.print("{s}{f} ({f}): {s}", .{ if (lost == 0) "" else "; ", text_utils.terminalSafe(old.name), text_utils.terminalSafe(old.slug), mark }) catch return error.OutOfMemory;
+        lost += 1;
+    }
+    if (lost == 0) return null;
+    return try alloc.print("With the new login, fx cannot use {s} as before: {s}.", .{ if (lost == 1) "this team" else "these teams", text.written() });
+}
+
+fn teamWithId(teams: []const login_flow.Team, id: []const u8) ?login_flow.Team {
+    for (teams) |team| {
+        if (std.mem.eql(u8, team.id, id)) return team;
+    }
+    return null;
+}
+
+const login_refused_everywhere_text = "AI Gateway did not accept this fx login for any team (HTTP 401). Run /login to sign in again.";
+
+/// The notice for a team list where no team can serve and no sign-in can
+/// help, with one line for each team, or null when a team can serve or
+/// needs a sign-in. The caller owns the returned text.
+fn noUsableTeamText(alloc: std.mem.Allocator, teams: []const login_flow.Team) std.mem.Allocator.Error!?[]u8 {
+    // Every asked team refused the login itself: a new sign-in is the fix,
+    // also for the teams that need their own sign-in.
+    if (team_readiness.loginRefusedEverywhere(teams)) return try alloc.dupe(u8, login_refused_everywhere_text);
+    if (teams.len == 0) return null;
+    for (teams) |team| switch (team.state) {
+        .refused => {},
+        .usable, .unchecked, .busy, .needs_team_sign_in => return null,
+    };
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    text.writer.writeAll("None of your Vercel teams can use AI Gateway with this login.") catch return error.OutOfMemory;
+    for (teams) |team| {
+        const refused = team.state.refused;
+        text.writer.print("\n{f}: {s}", .{ text_utils.terminalSafe(team.name), team_readiness.rowMark(team.state) }) catch return error.OutOfMemory;
+        switch (refused.reason) {
+            .no_access, .refused => text.writer.print(" (HTTP {d})", .{refused.http_status}) catch return error.OutOfMemory,
+            // The mark already names the status, or there is none to name.
+            .login_not_accepted_here, .no_models => {},
+        }
+    }
+    return try text.toOwnedSlice();
+}
+
+fn testTeam(id: []const u8, slug: []const u8, name: []const u8, state: team_readiness.State) login_flow.Team {
+    return .{ .id = @constCast(id), .slug = @constCast(slug), .name = @constCast(name), .state = state };
+}
+
+const test_sso: team_readiness.State = .{ .needs_team_sign_in = .{ .saml = true } };
+
+test "a team sign-in says what to do in the browser, and that the current team stays until then" {
+    const alloc = std.testing.allocator;
+    const saml = try teamSignInStartText(alloc, testTeam("team_p", "internal-playground", "Internal Playground", test_sso));
+    defer alloc.free(saml);
+    try std.testing.expectEqualStrings("Internal Playground (internal-playground) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", saml);
+    const other = try teamSignInStartText(alloc, testTeam("team_m", "mfa", "MFA", .{ .needs_team_sign_in = .{ .saml = false } }));
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("MFA (mfa) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", other);
+}
+
+test "team notices draw escapes in a team's name and slug as text" {
+    const alloc = std.testing.allocator;
+    // Vercel sends both; each has ESC, BEL, a C1 CSI, or a BiDi override.
+    const name = "Labs\x1b]0;t\x07\u{009b}31m";
+    const slug = "labs\u{202e}x";
+    const shown_name = "Labs\\x1b]0;t\\x07\\u{009b}31m";
+    const shown_slug = "labs\\u{202e}x";
+    const refusals = [_]team_readiness.State{
+        .{ .refused = .{ .reason = .no_access, .http_status = 403 } },
+        .{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } },
+        .{ .refused = .{ .reason = .no_models, .http_status = 0 } },
+        .{ .refused = .{ .reason = .refused, .http_status = 500 } },
+        .usable,
+    };
+    var texts: std.ArrayList([]u8) = .empty;
+    defer {
+        for (texts.items) |text| alloc.free(text);
+        texts.deinit(alloc);
+    }
+    for (refusals) |state| try texts.append(alloc, try teamRefusalText(alloc, testTeam("team_l", slug, name, state)));
+    try texts.append(alloc, try teamSignInStartText(alloc, testTeam("team_l", slug, name, test_sso)));
+    try texts.append(alloc, try teamSignInStartText(alloc, testTeam("team_l", slug, name, .{ .needs_team_sign_in = .{ .saml = false } })));
+    const target = testTeam("team_l", slug, name, test_sso);
+    try texts.append(alloc, try teamSignInKeptText(alloc, target, null));
+    try texts.append(alloc, try teamSignInKeptText(alloc, target, target));
+    try texts.append(alloc, try teamChoiceText(alloc, target, true));
+    try texts.append(alloc, try teamChoiceText(alloc, target, false));
+    // A team the old login could use and the new one cannot find.
+    try texts.append(alloc, (try teamsLostText(alloc, &.{testTeam("team_l", slug, name, .usable)}, &.{})).?);
+    for (texts.items) |text| {
+        try std.testing.expect(std.mem.find(u8, text, shown_name ++ " (" ++ shown_slug ++ ")") != null);
+        try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
+        try std.testing.expect(std.mem.find(u8, text, "\u{009b}") == null);
+        try std.testing.expect(std.mem.find(u8, text, "\u{202e}") == null);
+    }
+    // The list of teams that cannot use AI Gateway names each by its name.
+    const none = (try noUsableTeamText(alloc, &.{testTeam("team_l", slug, name, refusals[0])})).?;
+    defer alloc.free(none);
+    try std.testing.expect(std.mem.find(u8, none, "\n" ++ shown_name ++ ": no access (HTTP 403)") != null);
+    try std.testing.expect(std.mem.findScalar(u8, none, 0x1b) == null);
+}
+
+test "a team sign-in that kept the old login says why, and that the team is unchanged" {
+    const alloc = std.testing.allocator;
+    const target = testTeam("team_p", "internal-playground", "Internal Playground", test_sso);
+    const cases = [_]struct { now: ?login_flow.Team, want: []const u8 }{
+        .{ .now = target, .want = "The sign-in finished, but Vercel still limits Internal Playground (internal-playground) for this login. Ask a team owner to check your SAML access. The current team is unchanged." },
+        .{ .now = testTeam("team_p", "internal-playground", "Internal Playground", .{ .refused = .{ .reason = .no_access, .http_status = 403 } }), .want = "Internal Playground (internal-playground) cannot use AI Gateway: this login has no access to the team (HTTP 403). Choose another team, or ask a team owner for access. The current team is unchanged." },
+        .{ .now = null, .want = "The sign-in finished, but that Vercel account has no team Internal Playground (internal-playground). Sign in with the account that belongs to the team. The current team is unchanged." },
+    };
+    for (cases) |case| {
+        const body = try teamSignInKeptText(alloc, target, case.now);
+        defer alloc.free(body);
+        try std.testing.expectEqualStrings(case.want, body);
+    }
+}
+
+test "a team sign-in names each team the old login could use and the new one cannot" {
+    const alloc = std.testing.allocator;
+    const old = [_]login_flow.Team{
+        testTeam("team_labs", "vercel-labs", "Vercel Labs", .usable),
+        testTeam("team_fe", "field-team", "Field Team", .usable),
+        testTeam("team_me", "personal-team", "Personal Team", .usable),
+        testTeam("team_p", "internal-playground", "Internal Playground", test_sso),
+    };
+    // Dec 3: Vercel Labs became limited and Field Eng left the list.
+    const new = [_]login_flow.Team{
+        testTeam("team_labs", "vercel-labs", "Vercel Labs", test_sso),
+        testTeam("team_me", "personal-team", "Personal Team", .usable),
+        testTeam("team_p", "internal-playground", "Internal Playground", .usable),
+    };
+    const lost = (try teamsLostText(alloc, &old, &new)).?;
+    defer alloc.free(lost);
+    try std.testing.expectEqualStrings("With the new login, fx cannot use these teams as before: Vercel Labs (vercel-labs): needs SSO sign-in; Field Team (field-team): not in the team list.", lost);
+    try std.testing.expectEqual(@as(?[]u8, null), try teamsLostText(alloc, new[1..], new[1..]));
+}
+
+test "a loaded team list says when no team can serve and no sign-in can help" {
+    const alloc = std.testing.allocator;
+    const refused_401: team_readiness.State = .{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } };
+    const login_refused = (try noUsableTeamText(alloc, &.{ testTeam("a", "a", "A", refused_401), testTeam("p", "p", "P", test_sso) })).?;
+    defer alloc.free(login_refused);
+    try std.testing.expectEqualStrings(login_refused_everywhere_text, login_refused);
+
+    const none = (try noUsableTeamText(alloc, &.{
+        testTeam("s", "saved", "Saved Team", .{ .refused = .{ .reason = .no_access, .http_status = 403 } }),
+        testTeam("n", "next", "Next Team", .{ .refused = .{ .reason = .no_models, .http_status = 200 } }),
+    })).?;
+    defer alloc.free(none);
+    try std.testing.expectEqualStrings("None of your Vercel teams can use AI Gateway with this login.\nSaved Team: no access (HTTP 403)\nNext Team: no models", none);
+
+    // A team that serves, may serve, or needs a sign-in means no notice.
+    for ([_]team_readiness.State{ .usable, .unchecked, .{ .busy = .{ .http_status = 503 } }, test_sso }) |state| {
+        try std.testing.expectEqual(@as(?[]u8, null), try noUsableTeamText(alloc, &.{ testTeam("s", "s", "S", .{ .refused = .{ .reason = .no_access, .http_status = 403 } }), testTeam("o", "o", "O", state) }));
+    }
+    try std.testing.expectEqual(@as(?[]u8, null), try noUsableTeamText(alloc, &.{}));
+}
 
 pub const PendingPromptCredentialReadiness = enum {
     pending,
@@ -925,7 +1217,7 @@ pub fn Runtime(comptime App: type) type {
                     .switch_provider => app.auth.openProviderPicker(app.alloc, provider_runtime.providerOf(app, agent)),
                     .automatic => try applyAutomaticCredential(app, agent),
                 },
-                .team => |index| _ = try applyTeamChoice(app, agent, index),
+                .team => |index| _ = try chooseTeam(app, agent, index),
             }
         }
 
@@ -1040,6 +1332,11 @@ pub fn Runtime(comptime App: type) type {
                 .none => {},
                 .cancelled => {
                     cancelPromptRetryAfterAuth(app, agent);
+                    if (takeTeamSignIn(app)) |taken| {
+                        var request = taken;
+                        defer request.deinit(app.alloc);
+                        sign_in_trace.record(.team_sso, false, "outcome=cancelled", .{});
+                    }
                     if (app.auth.signInEntryActive()) {
                         _ = app.auth.popPickerStage(app.alloc);
                         if (sign_in_source == .google_subscription) {
@@ -1055,6 +1352,11 @@ pub fn Runtime(comptime App: type) type {
                 .failed => |err| {
                     cancelPromptRetryAfterAuth(app, agent);
                     debug_trace.logf("auth", "login failed source={t} err={s}", .{ sign_in_source, @errorName(err) });
+                    if (takeTeamSignIn(app)) |taken| {
+                        var request = taken;
+                        defer request.deinit(app.alloc);
+                        sign_in_trace.record(.team_sso, true, "outcome=failed err={s}", .{@errorName(err)});
+                    }
                     _ = app.auth.popPickerStage(app.alloc);
                     // A request waits for this sign-in, and its saved login
                     // may still work: it tries that login once now, and the
@@ -1074,6 +1376,12 @@ pub fn Runtime(comptime App: type) type {
                     defer owned.deinit(app.alloc);
                     switch (owned) {
                         .vercel => |*selection| {
+                            if (takeTeamSignIn(app)) |taken| {
+                                var request = taken;
+                                defer request.deinit(app.alloc);
+                                try finishTeamSignIn(app, agent, &request, selection);
+                                return;
+                            }
                             if (selection.teams.items.len == 0) {
                                 _ = app.auth.popPickerStage(app.alloc);
                                 try writeAuthNotice(app, .{
@@ -1109,6 +1417,11 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
             }
+        }
+
+        fn takeTeamSignIn(app: *App) ?auth_runtime.TeamSignInRequest {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "takeTeamSignIn")) return null;
+            return app.auth.takeTeamSignIn();
         }
 
         fn finishGoogleSignIn(
@@ -1832,8 +2145,8 @@ pub fn Runtime(comptime App: type) type {
             app.model_cache.resetForProviderChange();
 
             const body = try app.alloc.print(
-                "Switched to {s} with {s}.",
-                .{ target.label(), provider_runtime.modelOf(app, agent) },
+                "Switched to {f} with {f}.",
+                .{ text_utils.terminalSafe(target.label()), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) },
             );
             defer app.alloc.free(body);
             try persistAndAnnounceSwitch(app, agent, target, body);
@@ -1990,11 +2303,10 @@ pub fn Runtime(comptime App: type) type {
                         .body = body,
                     }, true);
                 } else {
-                    try app.writeDomainNotice(.{
-                        .topic = "provider",
-                        .tone = .@"error",
-                        .body = providerFailureMessage(intent, "Could not load the target provider catalog. The current provider is unchanged.", "Subscription sign-in completed, but its model catalog could not be loaded. The current provider is unchanged."),
-                    }, true);
+                    const failure: model_catalog.Failure = .{ .category = if (err == error.OutOfMemory) .resource_exhausted else .runtime };
+                    const body = try providerCatalogFailureText(app.alloc, target, intent == .post_oauth, failure, null);
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = body }, true);
                 }
                 return false;
             }
@@ -2033,22 +2345,11 @@ pub fn Runtime(comptime App: type) type {
             var catalog = switch (fetched) {
                 .catalog => |catalog| catalog,
                 .failure => |failure| {
-                    debug_trace.logf("provider", "catalog rejected provider={t} category={t}", .{ target, failure.category });
-                    // A connection fx could not make is named as one.
-                    const unreachable_body = if (failure.category == .transport)
-                        try app.alloc.print("{s}fx couldn't connect to {s} to load {s}. Check your network connection or firewall. The current provider is unchanged.", .{
-                            if (intent == .post_oauth) "Subscription sign-in completed, but " else "",
-                            model_catalog.serviceName(target),
-                            if (intent == .post_oauth) "its model catalog" else "the target provider catalog",
-                        })
-                    else
-                        null;
-                    defer if (unreachable_body) |body| app.alloc.free(body);
-                    try app.writeDomainNotice(.{
-                        .topic = "provider",
-                        .tone = .@"error",
-                        .body = unreachable_body orelse if (failure.category == .cancellation) "Provider switching was cancelled. The current provider is unchanged." else providerFailureMessage(intent, "The target provider catalog could not be validated. The current provider is unchanged.", "Subscription sign-in completed, but its model catalog could not be validated. The current provider is unchanged."),
-                    }, true);
+                    debug_trace.logf("provider", "catalog rejected provider={t} category={t} http_status={d}", .{ target, failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+                    const source: ?credentials.Source = if (hostManagesAuth(app)) .host_managed else if (task.credential) |credential| credential.source else null;
+                    const body = try providerCatalogFailureText(app.alloc, target, intent == .post_oauth, failure, source);
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = body }, true);
                     return false;
                 },
             };
@@ -2087,8 +2388,8 @@ pub fn Runtime(comptime App: type) type {
             if (credential) |*value| _ = app.auth.adoptCredential(app.alloc, value);
 
             const body = try app.alloc.print(
-                "Switched to {s} with {s}.",
-                .{ provider_catalog.label(target), provider_runtime.modelOf(app, agent) },
+                "Switched to {s} with {f}.",
+                .{ provider_catalog.label(target), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) },
             );
             defer app.alloc.free(body);
             try persistAndAnnounceSwitch(app, agent, target, body);
@@ -2132,7 +2433,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @import("builtin").single_threaded or !@hasDecl(@TypeOf(app.auth), "beginTeamList")) {
                 return try finishTeamsForProviderPicker(app, login_flow.loadTeamSelection(app.alloc, app.auth.oauthTransport()));
             }
-            try app.auth.beginTeamList(app.alloc, .provider_picker);
+            try app.auth.beginTeamList(app.alloc, .provider_picker, teamCheckFor(app));
             return null;
         }
 
@@ -2171,8 +2472,24 @@ pub fn Runtime(comptime App: type) type {
                 }, true);
                 return .unavailable;
             }
+            try writeNoUsableTeamNotice(app, selection.teams.items);
             app.auth.adoptTeamSelection(app.alloc, &selection);
             return .ready;
+        }
+
+        /// Says when no team of a list that just loaded can serve and no
+        /// sign-in can help; the list still opens with each row's mark.
+        fn writeNoUsableTeamNotice(app: *App, teams: []const login_flow.Team) !void {
+            const body = (try noUsableTeamText(app.alloc, teams)) orelse return;
+            defer app.alloc.free(body);
+            try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = body }, true);
+        }
+
+        /// The AI Gateway request that checks each team when the list loads.
+        fn teamCheckFor(app: *App) ?auth_runtime.GatewayTeamCheck {
+            if (comptime !@hasDecl(App, "providerCatalog") or !@hasField(App, "model_cache")) return null;
+            const provider = app.providerCatalog(.gateway) orelse return null;
+            return .{ .catalog_provider = provider, .models_path = app.model_cache.models_path };
         }
 
         fn beginTeamPicker(app: *App) !void {
@@ -2182,7 +2499,7 @@ pub fn Runtime(comptime App: type) type {
             }
             // Listing teams can renew the session, and both talk to the
             // network; `collectTeamListFacts` opens the picker.
-            try app.auth.beginTeamList(app.alloc, .change_team);
+            try app.auth.beginTeamList(app.alloc, .change_team, teamCheckFor(app));
             app.shell.render_requests.request(.footer);
         }
 
@@ -2217,8 +2534,117 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer selection.deinit(app.alloc);
+            try writeNoUsableTeamNotice(app, selection.teams.items);
             app.auth.openTeamPicker(app.alloc, &selection);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// What picking row `index` of the loaded team list does, or null
+        /// when there is no such row (`team_readiness.pickPlan`).
+        pub fn teamPickPlan(app: *App, index: usize) ?team_readiness.PickPlan {
+            const selection = app.auth.loadedTeamSelection() orelse return null;
+            if (index >= selection.teams.items.len) return null;
+            return team_readiness.pickPlan(selection.teams.items[index].state);
+        }
+
+        pub const TeamPickOutcome = enum {
+            /// fx uses the team now.
+            switched,
+            /// fx did not switch, and said why, or the switch finishes later.
+            not_switched,
+            /// fx said why it cannot use the team; the list stays open.
+            refusal_shown,
+            /// fx started the team's own sign-in (`beginTeamSignIn`).
+            sign_in_started,
+        };
+
+        /// Carries out a pick of row `index` of the loaded team list. A team
+        /// fx knows it cannot use is never sent to, and a team that needs
+        /// its own sign-in starts it (`tests/tla/team_readiness/TeamPick.tla`
+        /// RefusedNeverCommitted, SsoPickStartsSignIn).
+        pub fn chooseTeam(app: *App, agent: *AppAgent, index: usize) !TeamPickOutcome {
+            const plan = teamPickPlan(app, index) orelse return .not_switched;
+            switch (plan) {
+                .switch_now, .switch_with_warning, .check_first => {
+                    return if (try applyTeamChoice(app, agent, index)) .switched else .not_switched;
+                },
+                .show_refusal => {
+                    const team = app.auth.loadedTeamSelection().?.teams.items[index];
+                    const refusal = try teamRefusalText(app.alloc, team);
+                    defer app.alloc.free(refusal);
+                    try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = refusal }, true);
+                    return .refusal_shown;
+                },
+                .sign_in_to_team => {
+                    try beginTeamSignIn(app, agent, index);
+                    return .sign_in_started;
+                },
+            }
+        }
+
+        /// Starts Vercel's sign-in for row `index`, a team the fx login must
+        /// sign in to first, such as one with SAML single sign-on. The old
+        /// login stays until the new one can use the team.
+        fn beginTeamSignIn(app: *App, agent: *AppAgent, index: usize) !void {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "openTeamSignIn")) return;
+            if (pendingPromptBlocksPreparation(app, agent)) {
+                try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = provider_busy_message }, true);
+                return;
+            }
+            try app.flushBeforeBlockingExternalWork();
+            const selection = app.auth.loadedTeamSelection() orelse return;
+            if (index >= selection.teams.items.len) return;
+            const team = selection.teams.items[index];
+            // Built now: starting the sign-in frees the loaded list.
+            const notice = try teamSignInStartText(app.alloc, team);
+            defer app.alloc.free(notice);
+            var request = try auth_runtime.TeamSignInRequest.init(app.alloc, team, selection.teams.items);
+            const started = app.auth.openTeamSignIn(app.alloc, &request, teamCheckFor(app)) catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
+                debug_trace.logf("auth", "team sign-in failed to start err={s}", .{@errorName(err)});
+                try writeLoginError(app, .fx_login, err);
+                return;
+            };
+            if (!started) return;
+            app.shell.render_requests.request(.footer);
+            try writeAuthNotice(app, .{ .topic = "auth", .tone = .neutral, .body = notice });
+            if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
+        }
+
+        /// Finishes a team sign-in whose new login `selection` holds: selects
+        /// the team when the worker saved the new login, else says why the
+        /// old login stays (`tests/tla/team_readiness/TeamPick.tla` SsoSuccessSelectsTeam,
+        /// OldLoginKeptOnFailedSso, SwapLossTold).
+        fn finishTeamSignIn(
+            app: *App,
+            agent: *AppAgent,
+            request: *const auth_runtime.TeamSignInRequest,
+            selection: *login_flow.TeamSelection,
+        ) !void {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "adoptTeamSelection")) return;
+            const new_teams = selection.teams.items;
+            const target_index: ?usize = for (new_teams, 0..) |team, index| {
+                if (std.mem.eql(u8, team.id, request.target.id)) break index;
+            } else null;
+            const target_now = if (target_index) |index| new_teams[index] else null;
+            const plan = team_readiness.afterTeamSignIn(if (target_now) |team| team.state else null);
+            _ = app.auth.popPickerStage(app.alloc);
+            if (!team_readiness.savesNewLogin(plan) or selection.session == null) {
+                cancelPromptRetryAfterAuth(app, agent);
+                const body = try teamSignInKeptText(app.alloc, request.target, target_now);
+                defer app.alloc.free(body);
+                try writeAuthNotice(app, .{ .topic = "auth", .tone = .@"error", .body = body });
+                return;
+            }
+            try app.auth.refreshSourceInventory(app.alloc);
+            if (try teamsLostText(app.alloc, request.old_teams.items, new_teams)) |lost| {
+                defer app.alloc.free(lost);
+                try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = lost });
+            }
+            // A saved login means `afterTeamSignIn` found the team.
+            app.auth.adoptTeamSelection(app.alloc, selection);
+            sign_in_trace.record(.team_sso, false, "outcome=selected", .{});
+            _ = try applyTeamChoice(app, agent, target_index.?);
         }
 
         pub fn applyTeamChoice(app: *App, agent: *AppAgent, index: usize) !bool {
@@ -2239,7 +2665,10 @@ pub fn Runtime(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .@"error",
-                    .body = "The selected Vercel team could not be validated. The current team is unchanged.",
+                    .body = if (err == error.NoSession)
+                        "The fx login for this team list is no longer available. Run /login to sign in again. The current team is unchanged."
+                    else
+                        "That Vercel team is no longer in the team list. Open the team list again and choose a team. The current team is unchanged.",
                 }, true);
                 return false;
             };
@@ -2288,7 +2717,8 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("auth", "team preparation discarded reason=selection_changed", .{});
                 return false;
             }
-            var validation: TeamCatalogValidation = if (task.catalog) |catalog| try validateTeamCatalog(app, catalog) else .rejected;
+            // No catalog means the request never ended with an answer.
+            var validation: TeamCatalogValidation = if (task.catalog) |catalog| try validateTeamCatalog(app, catalog) else .{ .accepted = .{ .unanswered_status = 0 } };
             defer validation.deinit(app.alloc);
             return finishTeamChoice(app, agent, request.index, validation, task, request.activate_gateway);
         }
@@ -2305,24 +2735,38 @@ pub fn Runtime(comptime App: type) type {
             if (index >= selection.teams.items.len) return false;
             const team = selection.teams.items[index];
             // Read before the choice reloads the credential.
-            const body = if (teamInUse(app, team))
-                try app.alloc.print("Using Vercel team {s} ({s}).", .{ team.name, team.slug })
-            else
-                try app.alloc.print("Changed Vercel team to {s} ({s}).", .{ team.name, team.slug });
+            const body = try teamChoiceText(app.alloc, team, teamInUse(app, team));
             defer app.alloc.free(body);
-            if (validation == .rejected or validation == .catalog_unreachable) {
+            // `closePicker` frees the team list, so each text below is built
+            // from `team` before the picker closes.
+            if (validation == .rejected) {
                 cancelPromptRetryAfterAuth(app, agent);
+                // The row now shows why, and is no longer the default.
+                selection.teams.items[index].state = validation.rejected;
+                login_flow.traceTeamCheck(index, selection.teams.items[index], 1);
+                const refusal = try teamRefusalText(app.alloc, selection.teams.items[index]);
+                defer app.alloc.free(refusal);
                 app.auth.closePicker(app.alloc);
-                try app.writeDomainNotice(.{
-                    .topic = "auth",
-                    .tone = .@"error",
-                    .body = if (validation == .catalog_unreachable)
-                        "fx couldn't connect to AI Gateway to validate the selected Vercel team. Check your network connection or firewall. The current team is unchanged."
-                    else
-                        "The selected Vercel team could not be validated for AI Gateway. The current team is unchanged.",
-                }, true);
+                try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = refusal }, true);
                 return false;
             }
+            // A switch to AI Gateway needs its model list, so without an
+            // answer fx keeps the team and the provider. Checked before the
+            // team is saved, so the saved team and the notice agree.
+            if (activate_gateway) if (validation.accepted.unanswered_status) |status| {
+                cancelPromptRetryAfterAuth(app, agent);
+                debug_trace.logf("auth", "team choice kept reason=provider_switch_unanswered http_status={d}", .{status});
+                const refusal = try login_flow.teamUnansweredSwitchText(app.alloc, team.name, status);
+                defer app.alloc.free(refusal);
+                app.auth.closePicker(app.alloc);
+                try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = refusal }, true);
+                return false;
+            };
+            const unanswered_warning = if (validation.accepted.unanswered_status) |status|
+                try login_flow.teamUnansweredText(app.alloc, team.name, status)
+            else
+                null;
+            defer if (unanswered_warning) |text| app.alloc.free(text);
 
             var selected_team = selection.select(app.alloc, index) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
@@ -2359,6 +2803,7 @@ pub fn Runtime(comptime App: type) type {
                         rememberCredentialSource(app, .fx_login);
                         app.auth.closePicker(app.alloc);
                         try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body, .detail = detail orelse "" }, true);
+                        if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
                         try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
                         return true;
                     }
@@ -2412,6 +2857,7 @@ pub fn Runtime(comptime App: type) type {
                 .body = body,
                 .detail = detail orelse "",
             }, true);
+            if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
             try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
             try resumePromptAfterAuth(app, agent);
             return true;
@@ -2445,8 +2891,8 @@ pub fn Runtime(comptime App: type) type {
                 return .{ .accepted = .{} };
             }
             const access = credentials.catalogAccessAt(candidate, io_mod.milliTimestamp());
-            if (access.authorizationCredential() == null) return .rejected;
-            const provider = app.providerCatalog(.gateway) orelse return .rejected;
+            if (access.authorizationCredential() == null) return .{ .accepted = .{ .unanswered_status = 0 } };
+            const provider = app.providerCatalog(.gateway) orelse return .{ .accepted = .{ .unanswered_status = 0 } };
             var cancelled = std.atomic.Value(bool).init(false);
             const fetched = provider.fetch(app.alloc, .{
                 .access = access,
@@ -2456,7 +2902,7 @@ pub fn Runtime(comptime App: type) type {
             }) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 debug_trace.logf("auth", "team catalog validation failed err={s}", .{@errorName(err)});
-                return .rejected;
+                return .{ .accepted = .{ .unanswered_status = 0 } };
             };
             defer if (fetched == .catalog) {
                 var owned = fetched.catalog;
@@ -2468,12 +2914,22 @@ pub fn Runtime(comptime App: type) type {
         fn validateTeamCatalog(app: *App, fetched: model_catalog.ProviderResult) std.mem.Allocator.Error!TeamCatalogValidation {
             return switch (fetched) {
                 .failure => |failure| result: {
-                    debug_trace.logf("auth", "team catalog rejected category={t}", .{failure.category});
-                    break :result if (failure.category == .transport) .catalog_unreachable else .rejected;
+                    debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+                    // The pick's request is the team's last try: a passing
+                    // failure switches with a warning, a lasting one refuses.
+                    const last_try = team_readiness.max_tries_per_team - 1;
+                    break :result switch (team_readiness.afterAnswer(last_try, auth_runtime.answerOfCatalogFailure(failure))) {
+                        .settled => |state| switch (state) {
+                            .refused => .{ .rejected = state },
+                            .busy => |busy| .{ .accepted = .{ .unanswered_status = busy.http_status } },
+                            .usable, .unchecked, .needs_team_sign_in => .{ .accepted = .{ .unanswered_status = 0 } },
+                        },
+                        .retry_after_ms => .{ .accepted = .{ .unanswered_status = 0 } },
+                    };
                 },
                 .catalog => |catalog_value| result: {
                     const catalog = catalog_value;
-                    if (catalog.items.len == 0) break :result .rejected;
+                    if (catalog.items.len == 0) break :result .{ .rejected = .{ .refused = .{ .reason = .no_models, .http_status = 200 } } };
                     var has_token_pass_marks = false;
                     for (catalog.items) |entry| {
                         if (entry.token_pass) {
@@ -3326,31 +3782,28 @@ test "interactive subscription sign-in rejects active and queued work before OAu
     }
 }
 
-const TestTeam = struct {
-    name: []const u8,
-    slug: []const u8,
-};
-
-const test_teams = [_]TestTeam{.{
-    .name = "Vercel Labs",
-    .slug = "vercel-labs",
-}};
-
 const TestSelectedTeam = struct {
     fn deinit(_: *TestSelectedTeam, _: std.mem.Allocator) void {}
 };
 
 const TestTeamSelection = struct {
+    /// The rows `teams.items` shows; `TestAuth.loadedTeamSelection` points
+    /// it here, so a test can change a row's state.
+    rows: [1]login_flow.Team = .{testTeam("team_labs", "vercel-labs", "Vercel Labs", .unchecked)},
     teams: struct {
-        items: []const TestTeam = &test_teams,
+        items: []login_flow.Team = &.{},
     } = .{},
     select_count: usize = 0,
+    /// When set, `validationCredential` fails with it, as the real team
+    /// list does when its login is gone or the row is stale.
+    validation_error: ?error{ NoSession, InvalidTeamSelection } = null,
 
     fn validationCredential(
         self: *const TestTeamSelection,
         alloc: std.mem.Allocator,
         index: usize,
     ) !credentials.Credential {
+        if (self.validation_error) |err| return err;
         if (index >= self.teams.items.len) return error.InvalidTeamSelection;
         return .{
             .token = try alloc.dupe(u8, "candidate-token"),
@@ -3677,6 +4130,7 @@ const TestAuth = struct {
     }
 
     fn loadedTeamSelection(self: *TestAuth) ?*TestTeamSelection {
+        self.team_selection.teams.items = &self.team_selection.rows;
         return &self.team_selection;
     }
 
@@ -3806,6 +4260,9 @@ const TestApp = struct {
     last_preference_source: ?credentials.Source = null,
     preference_write_succeeds: bool = true,
     team_catalog_accepted: bool = true,
+    /// Replaces the failure a refused catalog answers with.
+    team_catalog_failure: ?model_catalog.Failure = null,
+    team_catalog_fetches: usize = 0,
     shell: struct {
         render_requests: TestRenderRequests = .{},
     } = .{},
@@ -3846,8 +4303,9 @@ const TestApp = struct {
 
     fn fetchTestCatalog(raw: ?*anyopaque, _: std.mem.Allocator, _: model_catalog.FetchInput) std.mem.Allocator.Error!model_catalog.ProviderResult {
         const self: *TestApp = @ptrCast(@alignCast(raw.?));
+        self.team_catalog_fetches += 1;
         if (!self.team_catalog_accepted) {
-            return .{ .failure = .{ .category = .authentication } };
+            return .{ .failure = self.team_catalog_failure orelse .{ .category = .authentication } };
         }
         var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
         errdefer model_catalog.freeModelCatalog(self.alloc, &entries);
@@ -4434,8 +4892,86 @@ test "team catalog rejection preserves the previous authority before commit" {
     try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "could not be validated") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Vercel Labs (vercel-labs) cannot use AI Gateway: AI Gateway did not accept this login for the team (HTTP 401).") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Changed Vercel team") == null);
+    // The row now says why, so the list never offers it again as is.
+    try std.testing.expectEqualDeep(
+        team_readiness.State{ .refused = .{ .reason = .login_not_accepted_here, .http_status = 401 } },
+        app.auth.team_selection.rows[0].state,
+    );
+}
+
+test "a team pick whose login or row is gone says what to do and keeps the team" {
+    const Case = struct { err: error{ NoSession, InvalidTeamSelection }, want: []const u8 };
+    for ([_]Case{
+        .{ .err = error.NoSession, .want = "The fx login for this team list is no longer available. Run /login to sign in again. The current team is unchanged.\n" },
+        .{ .err = error.InvalidTeamSelection, .want = "That Vercel team is no longer in the team list. Open the team list again and choose a team. The current team is unchanged.\n" },
+    }) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.team_selection.validation_error = case.err;
+
+        try std.testing.expect(!try Runtime(TestApp).applyTeamChoice(&app, (&app).agent(), 0));
+
+        try std.testing.expect(app.auth.picker_closed);
+        try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
+        try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
+        try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+        try std.testing.expectEqualStrings(case.want, app.transcript.items);
+    }
+}
+
+test "a pick of a team fx knows it cannot use says why and sends no request" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.team_selection.rows[0].state = .{ .refused = .{ .reason = .no_access, .http_status = 403 } };
+
+    const outcome = try Runtime(TestApp).chooseTeam(&app, (&app).agent(), 0);
+
+    try std.testing.expectEqual(Runtime(TestApp).TeamPickOutcome.refusal_shown, outcome);
+    try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
+    try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
+    try std.testing.expect(!app.auth.picker_closed);
+    try std.testing.expectEqualStrings(
+        "Vercel Labs (vercel-labs) cannot use AI Gateway: this login has no access to the team (HTTP 403). Choose another team, or ask a team owner for access.\n",
+        app.transcript.items,
+    );
+}
+
+test "a pick of a team that needs its own sign-in sends no model request and selects nothing" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.team_selection.rows[0].state = .{ .needs_team_sign_in = .{ .saml = true } };
+
+    const outcome = try Runtime(TestApp).chooseTeam(&app, (&app).agent(), 0);
+
+    try std.testing.expectEqual(Runtime(TestApp).TeamPickOutcome.sign_in_started, outcome);
+    try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
+    try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+}
+
+test "a team pick that AI Gateway does not answer switches and warns, and keeps the row usable" {
+    for ([_]model_catalog.Failure{
+        .{ .category = .gateway_unavailable, .http_status = @fromBackingInt(@intCast(503)) },
+        .{ .category = .rate_limited, .http_status = @fromBackingInt(@intCast(429)) },
+        .{ .category = .transport },
+    }) |failure| {
+        var app: TestApp = .{ .team_catalog_accepted = false, .team_catalog_failure = failure };
+        defer app.deinit();
+
+        try std.testing.expect(try Runtime(TestApp).applyTeamChoice(&app, (&app).agent(), 0));
+
+        try std.testing.expectEqual(@as(usize, 1), app.auth.team_selection.select_count);
+        try std.testing.expectEqual(credentials.Source.fx_login, app.auth.active_source.?);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, "Changed Vercel team to Vercel Labs (vercel-labs).") != null);
+        const warning = if (failure.http_status) |status|
+            try app.alloc.print("AI Gateway did not answer for Vercel Labs (HTTP {d}). fx switched to it and retries on your next prompt.", .{@backingInt(status)})
+        else
+            try app.alloc.dupe(u8, "fx could not reach AI Gateway to check Vercel Labs.");
+        defer app.alloc.free(warning);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, warning) != null);
+    }
 }
 
 test "prompt credential prewarm ignores the previous provider credential" {
@@ -5386,10 +5922,20 @@ fn openConfiguredSwitchApp(
     tmp: *std.testing.TmpDir,
     home: []const u8,
 ) !ConfiguredSwitchApp {
+    return openConfiguredSwitchAppWith(alloc, tmp, home, configured_switch_settings);
+}
+
+/// `openConfiguredSwitchApp` with its own `settings`.
+fn openConfiguredSwitchAppWith(
+    alloc: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    home: []const u8,
+    settings: []const u8,
+) !ConfiguredSwitchApp {
     try tmp.dir.createDirPath(std.testing.io, ".fx");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = ".fx/settings.json",
-        .data = configured_switch_settings,
+        .data = settings,
         .flags = .{ .permissions = .fromMode(0o600) },
     });
     var app = ConfiguredSwitchApp{
@@ -5431,6 +5977,30 @@ test "a configured switch with a gateway credential leaves the configured creden
     try std.testing.expect(app.provider_selection.selection().provider.eql(local));
     try std.testing.expectEqualStrings("local-model", app.provider_selection.selection().model);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with local-model.") != null);
+}
+
+test "a configured switch draws escapes in the model id as text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit(alloc);
+    // The connection's model is the person's own text. Settings refuse C0
+    // controls in it, but not U+009B, which some terminals read as the
+    // start of a color sequence.
+    var app = try openConfiguredSwitchAppWith(alloc, &tmp, home, "{\"provider\":\"gateway\",\"providers\":{" ++
+        "\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:1/v1\",\"auth\":{\"type\":\"none\"},\"model_metadata\":{\"acme\\u009b31mred\":{}}}}," ++
+        "\"models\":{\"local\":\"acme\\u009b31mred\"}}");
+    defer app.deinit();
+
+    const local = try bindConfiguredTest(&app, "local");
+    try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
+
+    try std.testing.expectEqualStrings("acme\u{9b}31mred", app.provider_selection.selection().model);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with acme\\u{009b}31mred.") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "\u{9b}") == null);
 }
 
 test "a configured switch while a provider preparation is pending is refused and changes nothing" {

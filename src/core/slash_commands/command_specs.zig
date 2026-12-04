@@ -290,18 +290,7 @@ pub const HelpMenu = struct {
     pub fn move(self: *HelpMenu, registry: SlashRegistry, query: []const u8, delta: i32, visible_items: u16) bool {
         const item_count = helpCatalogCountForCategory(registry, self.category, query);
         if (!self.active or item_count == 0) return false;
-
-        const current: i32 = @intCast(self.selected_index % item_count);
-        var next = current + delta;
-        if (next < 0) next = @as(i32, @intCast(item_count)) - 1;
-        if (next >= @as(i32, @intCast(item_count))) next = 0;
-        self.selected_index = @intCast(next);
-        self.window_start = list_window.updateEdgeStart(
-            self.window_start,
-            item_count,
-            self.selected_index,
-            @max(visible_items, 1),
-        );
+        list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
     }
 
@@ -328,9 +317,12 @@ const HelpRole = enum {
     link,
 };
 
+/// False when `registry` leaves `kind` out, as the registry without mods does.
 pub fn matchesTopLevel(registry: TopLevelRegistry, token: []const u8, kind: TopLevelKind) bool {
-    const spec = topLevelSpec(registry, kind);
-    return matchesCommandToken(token, spec.token, spec.aliases);
+    for (registry.specs) |spec| {
+        if (spec.kind == kind) return matchesCommandToken(token, spec.token, spec.aliases);
+    }
+    return false;
 }
 
 pub fn matchesSlashExact(registry: SlashRegistry, cmd: []const u8, kind: SlashKind) bool {
@@ -1987,6 +1979,20 @@ test "help catalog groups visible commands and searches all command metadata" {
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
     try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
     try std.testing.expectEqualStrings("/paste", helpCatalogSpecAt(registry, "clipboard", 0).?.command);
+}
+
+test "a help menu move starts from the rows a short terminal draws" {
+    const registry = testSlashRegistry();
+    var menu: HelpMenu = .{};
+    menu.open();
+    try std.testing.expect(helpCatalogCountForCategory(registry, menu.category, "") >= 6);
+
+    // Opened on the fifth command with six rows, the window starts at 0;
+    // three rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    try std.testing.expect(menu.move(registry, "", -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
 
 test "help menu selection follows the filtered catalog without executing commands" {

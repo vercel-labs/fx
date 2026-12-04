@@ -18,6 +18,21 @@ pub fn slices(comptime seeds: anytype) [seeds.len][]const u8 {
     };
 }
 
+/// Each of `bodies`, a tuple of byte strings, as the input of a fuzz test whose
+/// first read is a `smith.slice`, once followed by each list in `tails`: the
+/// reads the test makes after the slice. An empty tail replays those reads as
+/// their least values, as a seed from `slices` does.
+pub fn slicesThen(comptime bodies: anytype, comptime tails: []const []const Read) [bodies.len * tails.len][]const u8 {
+    return comptime seeds: {
+        @setEvalBranchQuota(100_000);
+        var out: [bodies.len * tails.len][]const u8 = undefined;
+        for (0..bodies.len) |b| {
+            for (tails, 0..) |tail, t| out[b * tails.len + t] = encode(&([_]Read{.{ .bytes = bodies[b] }} ++ tail[0..tail.len].*));
+        }
+        break :seeds out;
+    };
+}
+
 /// One read of a fuzz test's `std.testing.Smith`, as a seed holds it.
 pub const Read = union(enum) {
     /// A `valueRangeAtMost`, `valueRangeLessThan`, `index` or `boolWeighted` read of an unsigned value:
@@ -233,6 +248,19 @@ test "a seed of every kind of read reads back through the fuzz input reader, to 
     try std.testing.expectEqual(2, smith.index(3));
     try std.testing.expect(smith.eos());
     try std.testing.expectEqual(0, smith.in.?.len);
+}
+
+test "a body followed by each tail reads back as the body, then the tail's reads" {
+    const seeds = slicesThen(.{ "one", "" }, &.{ &.{}, &.{ .{ .int = 5 }, value(bool, true) } });
+    try std.testing.expectEqual(4, seeds.len);
+    var buffer: [8]u8 = undefined;
+    for (seeds, [_][]const u8{ "one", "one", "", "" }, [_]u8{ 0, 5, 0, 5 }) |seed, body, number| {
+        var smith: std.testing.Smith = .{ .in = seed };
+        try expectEqualEscaped(body, buffer[0..smith.slice(&buffer)]);
+        try std.testing.expectEqual(number, smith.valueRangeAtMost(u8, 0, 9));
+        try std.testing.expectEqual(number != 0, smith.value(bool));
+        try std.testing.expectEqual(0, smith.in.?.len);
+    }
 }
 
 test "a value read out of its range replays as the range's least value" {

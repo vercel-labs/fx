@@ -120,6 +120,15 @@ pub fn activeValue() []const u8 {
     };
 }
 
+/// The theme value the `/theme` list marks current: `activeValue()`, or
+/// none ("") while the active name does not show because its file for the
+/// terminal's mode does not load. It reads no file, so the list can ask it
+/// on every key.
+pub fn markedValue() []const u8 {
+    if (shared_theme.sourceName() != null and !shared_theme.sourceShown()) return "";
+    return activeValue();
+}
+
 /// The theme value whose colors show, for a notice that says what fx keeps:
 /// `activeValue()`, or null when the active name does not load and fx shows
 /// its own colors in its place.
@@ -288,4 +297,19 @@ test "the theme that shows is the active one, or none when the active name does 
     try std.testing.expect(try shownValue(alloc, false) == null);
     shared_theme.setSource("half", .none);
     try std.testing.expect(try shownValue(alloc, false) == null);
+}
+
+test "the /theme list marks a named theme current only while it shows" {
+    defer shared_theme.setSource(null, .none);
+    shared_theme.setSource(null, .none);
+    try std.testing.expectEqualStrings("fx", markedValue());
+    shared_theme.setSource(null, .off);
+    try std.testing.expectEqualStrings("off", markedValue());
+    // A named theme fx could not load for this terminal marks no row.
+    shared_theme.setSource("pair-dark", .none);
+    try std.testing.expectEqualStrings("", markedValue());
+    shared_theme.noteSourceShown(true);
+    try std.testing.expectEqualStrings("pair-dark", markedValue());
+    shared_theme.noteSourceShown(false);
+    try std.testing.expectEqualStrings("", markedValue());
 }

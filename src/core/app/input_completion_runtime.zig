@@ -26,6 +26,7 @@ const provider_runtime = @import("provider_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const types = @import("../shared/types.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
 const ui_input = @import("../../ui/input/runtime.zig");
 const visual_layout = @import("../../ui/input/visual_layout.zig");
 const input_presentation = @import("../../ui/footer/input_presentation.zig");
@@ -40,6 +41,7 @@ const fork_menu_presentation = @import("../../ui/footer/fork_menu_presentation.z
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const help_menu_presentation = @import("../../ui/footer/help_menu_presentation.zig");
+const mcp_host_menu_presentation = @import("../../ui/footer/mcp_host_menu_presentation.zig");
 const settings_menu_presentation = @import("../../ui/footer/settings_menu_presentation.zig");
 const usage_presentation = @import("../../ui/footer/usage_presentation.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
@@ -400,7 +402,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn routeNonSlashPickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (try routeAgentsMenuMove(app, agent, delta)) return true;
-            if (try routeMcpHostMenuMove(app, delta)) return true;
+            if (try routeMcpHostMenuMove(app, agent, delta)) return true;
             if (try routeSettingsMenuMove(app, agent, delta)) return true;
             if (try routeHelpMenuMove(app, agent, delta)) return true;
             if (try routeModelMenuMove(app, agent, delta)) return true;
@@ -437,11 +439,27 @@ pub fn CompletionRuntime(comptime App: type) type {
             return false;
         }
 
-        fn routeMcpHostMenuMove(app: *App, delta: i32) !bool {
+        fn routeMcpHostMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
             if (!app.mcp.hostMenuActive()) return false;
+            // A server's screen moves within the lines the terminal draws.
+            syncMcpHostMenuWindow(app, agent);
             try app.mcpHostMenuKey(if (delta < 0) .up else .down);
             return true;
+        }
+
+        /// Gives the `/mcp` menu the lines its server screen draws now, so a
+        /// move, a tool filter, and a refresh each keep the selection in view
+        /// in the lines on screen, also after the terminal changed size.
+        /// A closed menu costs nothing: the composer calls this on each edit.
+        pub fn syncMcpHostMenuWindow(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasDecl(@TypeOf(app.mcp), "fitHostMenuWindow")) return;
+            if (!app.mcp.hostMenuActive()) return;
+            const budget = inlineMenuRowBudget(app, agent, mcp_host_menu_presentation.max_inline_rows) catch |err| {
+                debug_trace.logf("mcp", "MCP menu kept its last window err={s}", .{@errorName(err)});
+                return;
+            };
+            app.mcp.fitHostMenuWindow(mcp_host_menu_presentation.serverWindow(budget));
         }
 
         fn routeSettingsMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
@@ -532,23 +550,23 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             const menu = &agent.session_persistence.fork_menu;
             if (!menu.active()) return false;
+            const row_budget = try inlineMenuRowBudget(app, agent, fork_menu_presentation.max_inline_rows);
+            // The move starts from the lines the terminal draws, which differ
+            // from `window_start` after it shrinks.
+            menu.window_start = fork_menu_presentation.windowStart(app_session_runtime.forkMenuProjection(menu), app.shell.layout.cols, row_budget);
             menu.move(delta);
-            menu.window_start = fork_menu_presentation.windowStart(
-                app_session_runtime.forkMenuProjection(menu),
-                app.shell.layout.cols,
-                try inlineMenuRowBudget(app, agent, fork_menu_presentation.max_inline_rows),
-            );
+            menu.window_start = fork_menu_presentation.windowStart(app_session_runtime.forkMenuProjection(menu), app.shell.layout.cols, row_budget);
             return true;
         }
 
         fn routeEffortMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             const menu = &app.input_runtime.effort_menu;
             if (!menu.active) return false;
+            const row_budget = try inlineMenuRowBudget(app, agent, effort_menu_presentation.max_inline_rows);
+            // The move starts from the levels the terminal draws.
+            menu.window_start = effort_menu_presentation.windowStart(render_input.effortMenuProjection(menu), row_budget);
             menu.move(delta);
-            menu.window_start = effort_menu_presentation.windowStart(
-                render_input.effortMenuProjection(menu),
-                try inlineMenuRowBudget(app, agent, effort_menu_presentation.max_inline_rows),
-            );
+            menu.window_start = effort_menu_presentation.windowStart(render_input.effortMenuProjection(menu), row_budget);
             return true;
         }
 
@@ -578,6 +596,10 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn routeSkillsMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (comptime !@hasField(App, "skills")) return false;
+            // Each arrow key passes here, so a menu not drawn reads no
+            // footer, and its keys go to the composer: a `$` mention can
+            // keep the menu open with nothing drawn.
+            if (!app.skills.menuVisible()) return false;
             return app.skills.moveMenuSelectionVisibleRows(delta, try skillsMenuVisibleRows(app, agent));
         }
 
@@ -2660,6 +2682,69 @@ test "inline skill completion stays inactive when its suffix cannot render" {
         "aged-menu",
         rt.visibleInlineSkillCompletion(&app, (&app).agent()).?.suffix,
     );
+}
+
+/// An app with a skills menu and a footer that counts each read of its row
+/// budget, which copies the queued steering messages.
+const SkillsMoveTestApp = struct {
+    alloc: std.mem.Allocator,
+    input_runtime: core_input_runtime.Runtime = .{},
+    skills: skill_runtime.Runtime = .{},
+    shell: struct {
+        layout: struct { rows: u16 = 40, cols: u16 = 100, content_bottom: u16 = 30 } = .{},
+    } = .{},
+    main_agent: struct {
+        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+        worker: struct {
+            snapshot_calls: usize = 0,
+
+            pub fn snapshotSteeringPresentation(self: *@This(), _: std.mem.Allocator) !worker_runtime.SteeringPresentationSnapshot {
+                self.snapshot_calls += 1;
+                return .{};
+            }
+        } = .{},
+    } = .{},
+};
+
+test "an arrow key reads no footer for the skills menu while it is closed" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(SkillsMoveTestApp);
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "skill-a", .description = "", .path = "/tmp/skill-a/SKILL.md", .source = .global_fx },
+        .{ .name = "skill-b", .description = "", .path = "/tmp/skill-b/SKILL.md", .source = .global_fx },
+    };
+    var app = SkillsMoveTestApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
+    defer app.input_runtime.deinit(alloc);
+
+    try std.testing.expect(!try rt.routeSkillsMenuMove(&app, &app.main_agent, 1));
+    try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.snapshot_calls);
+
+    // Open, the move reads the footer's rows once and moves the selection.
+    app.skills.openMenu();
+    try std.testing.expect(try rt.routeSkillsMenuMove(&app, &app.main_agent, 1));
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
+    try std.testing.expectEqual(@as(usize, 1), app.skills.menu.selected_index);
+}
+
+test "an arrow key leaves a hidden $ mention menu alone and reads no footer" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(SkillsMoveTestApp);
+    // `$alpha.` is a finished mention, so no menu is drawn, but the
+    // description still matches it.
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "alpha-tool", .description = "runs alpha. workflow", .path = "/tmp/alpha-tool/SKILL.md", .source = .global_fx },
+    };
+    var app = SkillsMoveTestApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
+    defer app.input_runtime.deinit(alloc);
+
+    for ([_][]const u8{ "missing", "alpha." }) |query| {
+        app.skills.openMenuWithQuery(.dollar, null, query);
+        try std.testing.expect(app.skills.menu.active);
+        try std.testing.expect(!app.skills.menuVisible());
+        try std.testing.expect(!try rt.routeSkillsMenuMove(&app, &app.main_agent, -1));
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.snapshot_calls);
+    }
+    try std.testing.expect(app.skills.menuItemCount() > 0);
 }
 
 test "model picker ownership suppresses inline skill completion" {

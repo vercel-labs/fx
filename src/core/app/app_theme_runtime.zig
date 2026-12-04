@@ -33,10 +33,19 @@ pub const State = struct {
         return self.files_for_buf[0..self.files_for_len];
     }
 
+    /// Records `stamp` as `name`'s files as last seen.
     fn noteFiles(self: *State, name: []const u8, stamp: ?u64) void {
         self.files_stamp = stamp;
         self.files_for_len = @min(name.len, self.files_for_buf.len);
         @memcpy(self.files_for_buf[0..self.files_for_len], name[0..self.files_for_len]);
+    }
+
+    /// Records the files of the theme that shows now, as `source` read them,
+    /// so an edit made before the next check still applies. Startup and every
+    /// theme switch call it once the source is in place.
+    pub fn noteShownFiles(self: *State, source: *const themes.Source) void {
+        const name = shared_theme.sourceName();
+        self.noteFiles(name orelse "", if (name) |text| source.filesStamp(text) else null);
     }
 };
 

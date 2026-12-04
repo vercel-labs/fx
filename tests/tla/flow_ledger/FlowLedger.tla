@@ -47,6 +47,14 @@
 \*   "mutant_publish_mutable"     publishes live rows that are not final.
 \*   "mutant_alt_write"           writes slices while Ctrl+O owns the alt screen.
 \*   "mutant_partial_counts_plan" counts a partly written frame as planned.
+\*   "mutant_partial_drops_debt"  the recovery after a partly written frame
+\*                                forgets the rows still owed and counts
+\*                                them as written.
+\*   "mutant_partial_moves_view"  the rows a partly written frame wrote move
+\*                                the live view's top too, past the flow.
+\*   "mutant_partial_scrolls_screen" the recovery after a partly written frame
+\*                                scrolls the rows on screen out for the rows
+\*                                the frame still owed, which are on no screen.
 \*   "mutant_spin"                frames whenever any debt is left, even one no
 \*                                frame can move (busy loop).
 \*   "mutant_drop_debt"           a live row's replacement drops the debt.
@@ -231,7 +239,9 @@ Frame ==
 
 \* A frame the terminal took only part of (a slow or full terminal): it
 \* wrote the slice's first c rows. fx's commit receipt reports the rows that
-\* scrolled, and the recovery repaints the screen.
+\* scrolled, and the recovery repaints the screen. The ledger moves only by
+\* the rows the terminal took, and the rows after them stay owed
+\* (`TranscriptRecoveryReceipt.history_catchup_pending` in the code).
 FramePartial ==
     /\ phase = "run" /\ KeysRead /\ ~alt /\ Gap > 0 /\ CanMoveDebt
     /\ LET pub == Min(K, RelGap)
@@ -241,11 +251,19 @@ FramePartial ==
                 scrolled == Len(res[2]) - Len(sb)
                 p2 == Max(0, pres - scrolled)
                 applied == scrolled - (pres - p2)
-            IN /\ sb' = res[2]
+                \* mutant_partial_scrolls_screen: the recovery scrolls a row
+                \* of the screen out for a row the slice still owed.
+                k == IF Variant = "mutant_partial_scrolls_screen" /\ pub > applied /\ p2 < S
+                     THEN 1 ELSE 0
+            IN /\ sb' = res[2] \o SubSeq(res[1], p2 + 1, p2 + k)
                /\ pres' = p2
-               /\ ledger' = ledger + (IF Variant = "mutant_partial_counts_plan"
-                                      THEN Max(0, Len(slice) - S) ELSE applied)
-               /\ screen' = PaintFrom(res[1], p2, ViewFlow)
+               /\ ledger' = ledger + k + (CASE Variant = "mutant_partial_counts_plan" -> Max(0, Len(slice) - S)
+                                        [] Variant = "mutant_partial_drops_debt" -> Gap
+                                        [] OTHER -> applied)
+               /\ screen' = PaintFrom(res[1], p2,
+                                      IF Variant = "mutant_partial_moves_view"
+                                      THEN ViewFlow \o [i \in 1..applied |-> Blank]
+                                      ELSE ViewFlow)
                /\ framed' = TRUE
                /\ written' = c
                /\ keyWork' = IF key THEN keyWork + c ELSE 0

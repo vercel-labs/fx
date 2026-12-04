@@ -674,8 +674,8 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     """Replace copies of mostly undefined constants with their defined stores,
     pack the constants that are still referenced into one blob, move
     mostly empty writable globals to zero-fill, read error names through one
-    function over a compact table, and for `fx` lower cold constant-length
-    memory intrinsics to `nobuiltin` libc calls."""
+    function over a compact table, and for `fx` and `unit_tests` lower cold
+    constant-length memory intrinsics to `nobuiltin` libc calls."""
     rewritten = paths.profile_use_bitcode.with_name(
         paths.profile_use_bitcode.name + ".sparse"
     )
@@ -745,7 +745,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     zero_filled.unlink()
     cleanup_input = compacted
-    if paths.selector == "fx":
+    if paths.selector in ("fx", "unit_tests"):
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )

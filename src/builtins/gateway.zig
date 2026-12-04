@@ -761,6 +761,7 @@ fn streamAgentCompletion(
         .api_key = request.credential.secret(),
         .team = request.credential.tenant(),
         .session_id = request.session_id,
+        .agent_trace = request.agent_trace,
         .model = request.model,
         .retry_count = request.retry_count,
         .chat_url = agentChatUrl(),

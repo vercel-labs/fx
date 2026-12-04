@@ -24,13 +24,15 @@ Run from the repository root: python3 -m scripts.check_libfx_boundary
 from __future__ import annotations
 
 import argparse
+import os
 import posixpath
+import stat
 import sys
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import display, import_paths
+from scripts.zig_imports import ImportPathError, display, import_path, import_paths, real_path
 
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/")
@@ -63,23 +65,27 @@ def read_source(repo: Path, source: str) -> str:
         raise CheckError(f"{source} cannot be read: {error.strerror}") from None
 
 
-def real_path(root: Path, path: str) -> str | None:
-    """The repository path of the file `path` really is, or None outside the
-    repository, whose resolved folder is `root`."""
-    real = (root / path).resolve()
-    return real.relative_to(root).as_posix() if real.is_relative_to(root) else None
-
-
 def imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
     """Each (line, repository path as written) that `source` imports and that exists."""
     found = []
     for line, name in import_paths(read_source(repo, source)):
-        if not name.endswith(".zig"):
+        try:
+            target = import_path(source, name)
+        except ImportPathError as error:
+            raise CheckError(f"{source}:{line}: {error}") from None
+        if target is None:
             continue
-        target = posixpath.normpath(posixpath.join(posixpath.dirname(source), name))
         if posixpath.isabs(target) or target == ".." or target.startswith("../"):
             raise CheckError(f"{source}:{line} imports {name}, which is outside the repository")
-        if (repo / target).is_file():
+        # A file that is not there, as Zig would report, is not followed; one
+        # the check cannot follow, such as a link loop, fails it.
+        try:
+            info = os.stat(repo / target)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            raise CheckError(f"{source}:{line} imports {name}, which cannot be read: {error.strerror or error}") from None
+        if stat.S_ISREG(info.st_mode):
             found.append((line, target))
     return found
 
@@ -93,7 +99,10 @@ def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...
     while queue:
         source = queue.popleft()
         for line, target in imports_of(repo, source):
-            real = real_path(resolved, target)
+            try:
+                real = real_path(resolved, target)
+            except ImportPathError as error:
+                raise CheckError(f"{source}:{line}: {error}") from None
             if target.startswith(banned) or (real is not None and real.startswith(banned)):
                 links_to = real if real != target else None
                 found.append(Crossing(source, line, target, chain_to(parent, source), links_to))
