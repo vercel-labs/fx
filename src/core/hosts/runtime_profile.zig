@@ -1,5 +1,5 @@
 const std = @import("std");
-const host_target = @import("../shared/target.zig");
+const host_target = @import("shared").target;
 
 pub const Profile = struct {
     cooperative_agent: bool,

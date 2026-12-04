@@ -1,6 +1,6 @@
 const std = @import("std");
 const host = @import("../hosts/host.zig");
-const host_target = @import("../shared/target.zig");
+const host_target = @import("shared").target;
 const io_mod = @import("shared").io;
 const profile_paths = @import("shared").profile_paths;
 const debug_trace = @import("shared").debug_trace;

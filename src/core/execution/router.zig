@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const host_target = @import("../shared/target.zig");
+const host_target = @import("shared").target;
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const command_environment = @import("command_environment.zig");
 const command_effect = @import("../shell_command/command_effect.zig");

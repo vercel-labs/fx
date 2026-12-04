@@ -31,7 +31,6 @@ src/libfx/agent/runtime/gateway_step.zig -> src/core/workspace/network_metrics.z
 src/libfx/agent/runtime/image_provider.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/journal.zig -> src/core/images/image_data.zig
 src/libfx/agent/runtime/lifecycle.zig -> src/core/hooks_host/hooks_host.zig
-src/libfx/agent/runtime/lifecycle.zig -> src/core/shared/target.zig
 src/libfx/agent/runtime/model_call_record.zig -> src/core/config/served_model.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/auth/auth_transition.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/auth/credential_authority.zig
@@ -45,7 +44,6 @@ src/libfx/agent/runtime/orchestrator.zig -> src/core/config/served_model.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/execution/command_environment.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/gateway/model_catalog.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/hosts/runtime_profile.zig
-src/libfx/agent/runtime/orchestrator.zig -> src/core/shared/target.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_data.zig
 src/libfx/agent/runtime/orchestrator.zig -> src/core/images/image_route.zig
@@ -118,7 +116,6 @@ src/libfx/agent/runtime/tool_presentation.zig -> src/host/permissions/auto_class
 src/libfx/agent/runtime/tool_presentation.zig -> src/host/tools/file_mutation.zig
 src/libfx/agent/runtime/tool_presentation.zig -> src/host/tools/file_mutation_contract.zig
 src/libfx/agent/runtime/user_hooks.zig -> src/core/hooks_host/hooks_host.zig
-src/libfx/agent/runtime/user_hooks.zig -> src/core/shared/target.zig
 src/libfx/agent/runtime/user_hooks.zig -> src/core/workspace/context_contract.zig
 src/libfx/agent/runtime/user_hooks.zig -> src/hooks/hooks.zig
 src/libfx/agent/runtime/user_hooks.zig -> src/host/permissions/auto_classifier.zig
@@ -139,7 +136,6 @@ src/libfx/agent/worker_runtime.zig -> src/core/auth/credentials.zig
 src/libfx/agent/worker_runtime.zig -> src/core/auth/secret.zig
 src/libfx/agent/worker_runtime.zig -> src/core/config/model_provider.zig
 src/libfx/agent/worker_runtime.zig -> src/core/hosts/runtime_profile.zig
-src/libfx/agent/worker_runtime.zig -> src/core/shared/target.zig
 src/libfx/agent/worker_runtime.zig -> src/core/images/image_attachments.zig
 src/libfx/agent/worker_runtime.zig -> src/core/notifications/notification_contract.zig
 src/libfx/agent/worker_runtime.zig -> src/core/output/compaction_activity.zig
@@ -169,7 +165,6 @@ src/libfx/lib.zig -> src/core/gateway/provider_set.zig
 src/libfx/lib.zig -> src/core/hosts/host.zig
 src/libfx/lib.zig -> src/core/hosts/host_attachments.zig
 src/libfx/lib.zig -> src/core/hosts/runtime_profile.zig
-src/libfx/lib.zig -> src/core/shared/target.zig
 src/libfx/lib.zig -> src/core/hosts/wasm_panic.zig
 src/libfx/lib.zig -> src/core/output/activity_status.zig
 src/libfx/lib.zig -> src/core/output/compaction_activity.zig
@@ -188,7 +183,6 @@ src/libfx/lib.zig -> src/host/tools/web_fetch_runtime.zig
 src/libfx/lib.zig -> src/host/tools/web_search_contract.zig
 src/libfx/lib.zig -> src/host/tools/web_search_policy.zig
 src/libfx/lib.zig -> src/host/tools/web_search_runtime.zig
-src/libfx/mcp/atomic_value.zig -> src/core/shared/target.zig
 src/libfx/mcp/core/auth.zig -> src/mcp/io/trace.zig
 src/libfx/mcp/core/catalog.zig -> src/mcp/io/trace.zig
 src/libfx/mcp/core/elicitation.zig -> src/mcp/io/trace.zig
@@ -225,13 +219,11 @@ src/libfx/permissions/permissions.zig -> src/core/terminal/shell_snapshot.zig
 src/libfx/permissions/permissions.zig -> src/core/workspace/pathing.zig
 src/libfx/permissions/permissions.zig -> src/core/workspace/workspace_access.zig
 src/libfx/permissions/permissions.zig -> src/host/tools/file_mutation_contract.zig
-src/libfx/permissions/review_record.zig -> src/core/shared/target.zig
 src/libfx/session/result_store.zig -> src/core/images/image_data.zig
 src/libfx/session/session.zig -> src/core/config/model_provider.zig
 src/libfx/session/session.zig -> src/core/config/served_model.zig
 src/libfx/session/session.zig -> src/core/execution/command_contract.zig
 src/libfx/session/session.zig -> src/core/execution/managed_execution.zig
-src/libfx/session/session.zig -> src/core/shared/target.zig
 src/libfx/session/session.zig -> src/core/images/image_attachments.zig
 src/libfx/session/session_adapter.zig -> src/core/config/model_provider.zig
 src/libfx/session/session_adapter.zig -> src/core/hosts/runtime_profile.zig
@@ -251,7 +243,6 @@ src/libfx/session/session_log.zig -> src/core/config/model_provider.zig
 src/libfx/session/session_migration.zig -> src/core/config/config_runtime.zig
 src/libfx/session/session_persistence.zig -> src/core/config/model_provider.zig
 src/libfx/session/session_persistence.zig -> src/core/hosts/runtime_profile.zig
-src/libfx/session/session_persistence.zig -> src/core/shared/target.zig
 src/libfx/session/session_persistence.zig -> src/core/images/image_attachments.zig
 src/libfx/session/session_persistence.zig -> src/core/workspace/turn_capture.zig
 src/libfx/session/session_persistence.zig -> src/host/subagent/tool_host.zig

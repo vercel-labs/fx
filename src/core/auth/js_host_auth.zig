@@ -1,5 +1,5 @@
 const std = @import("std");
-const host_target = @import("../shared/target.zig");
+const host_target = @import("shared").target;
 const io_mod = @import("shared").io;
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");

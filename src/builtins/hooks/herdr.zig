@@ -8,7 +8,7 @@ const io_mod = @import("shared").io;
 const debug_trace = @import("shared").debug_trace;
 const poll_once = @import("shared").poll_once;
 const signal_storm = @import("shared").testing_signal_storm;
-const host_target = @import("../../core/shared/target.zig");
+const host_target = @import("shared").target;
 const jsonrpc = @import("../../protocol/jsonrpc.zig");
 
 pub const State = enum { idle, working, blocked };

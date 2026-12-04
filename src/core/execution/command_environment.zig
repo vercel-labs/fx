@@ -1,5 +1,5 @@
 const std = @import("std");
-const host_target = @import("../shared/target.zig");
+const host_target = @import("shared").target;
 const types = @import("shared").types;
 
 pub const Profile = enum {

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const debug_trace = @import("shared").debug_trace;
-const host_target = @import("../shared/target.zig");
+const host_target = @import("shared").target;
 const host = @import("../hosts/host.zig");
 const io_mod = @import("shared").io;
 const leased_lock = @import("shared").leased_lock;

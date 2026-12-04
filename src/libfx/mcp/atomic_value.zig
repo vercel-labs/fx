@@ -1,5 +1,5 @@
 const std = @import("std");
-const host_target = @import("../../core/shared/target.zig");
+const host_target = @import("shared").target;
 
 /// wasm32 lacks 64-bit atomics, so `std.atomic.Value(u64)` fails to compile
 /// there. WASM builds run single-threaded, so a plain value with the same

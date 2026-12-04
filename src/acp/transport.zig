@@ -5,7 +5,7 @@ const std = @import("std");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const testing_allocator = @import("shared").testing_allocator;
 const io_mod = @import("shared").io;
-const host_target = @import("../core/shared/target.zig");
+const host_target = @import("shared").target;
 const Writer = @import("../protocol/libfx/writer.zig").Writer;
 
 const Allocator = std.mem.Allocator;

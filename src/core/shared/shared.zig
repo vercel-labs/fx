@@ -55,6 +55,7 @@ pub const select_watch = @import("select_watch.zig");
 pub const self_exe = @import("self_exe.zig");
 pub const sort_utils = @import("sort_utils.zig");
 pub const steering_limits = @import("steering_limits.zig");
+pub const target = @import("target.zig");
 pub const terminal_env = @import("terminal_env.zig");
 pub const terminal_hangup = @import("terminal_hangup.zig");
 pub const test_markers = @import("test_markers.zig");
