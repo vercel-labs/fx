@@ -207,6 +207,12 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
             .message = recovery_rules.crash_loop_notice,
             .data = .{ .code = "crash_loop" },
         } },
+        // Only a compaction's save reports it (`session_adapter.Session.commitCompaction`),
+        // so a turn whose own compaction hit it says what `/compact` says.
+        error.SessionPersistenceUncertain => .{ .rpc_error = .{
+            .code = ErrorCode.internal_error,
+            .message = manualCompactFailureMessage(err),
+        } },
         else => err,
     };
 }
@@ -6316,6 +6322,17 @@ test "ACP ends a turn stopped at the crash-loop guard with the notice and its co
             try std.testing.expectEqualStrings("crash_loop", rpc_error.data.?.code);
             try std.testing.expect(rpc_error.data.?.model == null);
             try std.testing.expect(rpc_error.data.?.capability == null);
+        },
+        .stop_reason => return error.UnexpectedStopReason,
+    }
+}
+
+test "ACP ends a turn whose compaction could not confirm its save by telling the client to reopen the session" {
+    const outcome = try promptExecutionFailure(error.SessionPersistenceUncertain);
+    switch (outcome) {
+        .rpc_error => |rpc_error| {
+            try std.testing.expectEqual(ErrorCode.internal_error, rpc_error.code);
+            try std.testing.expectEqualStrings("Compaction could not confirm saved context. Reopen the session before retrying.", rpc_error.message);
         },
         .stop_reason => return error.UnexpectedStopReason,
     }

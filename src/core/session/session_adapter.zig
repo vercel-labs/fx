@@ -4433,7 +4433,16 @@ pub const Session = struct {
             .keep_tool_steps = trim.tool_steps,
             .keep_steering = trim.steering,
         };
-        _ = try self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }});
+        _ = self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }}) catch |err| {
+            // Some or all of the line may be in the log, and the session
+            // refuses every later write (D29, D40): only a reopen reads what
+            // the log holds, so every host says to reopen.
+            if (writeMayHaveLanded(err)) {
+                debug_trace.logf("session", "event=sessions_v2_compaction_uncertain session={s} err={s}", .{ self.id(), @errorName(err) });
+                return error.SessionPersistenceUncertain;
+            }
+            return err;
+        };
         self.trim = if (trim.tool_steps != 0 or trim.steering != 0) trim else .{};
         // fx's history is now the summary, then the retained turns.
         var kept: std.ArrayList(?u64) = .empty;
@@ -7983,8 +7992,11 @@ fn summaryOf(alloc: Allocator, scratch: Allocator, item: sm.Summary) !session_st
 /// v1's error names for a failed resume, so every host reports the same
 /// error whichever backend is on.
 /// Whether a failed write may still have reached the log: after any I/O
-/// fault, whatever its cause, durability is unknown (D29).
+/// fault, whatever its cause, durability is unknown (D29). A compaction
+/// reports such a write as `SessionPersistenceUncertain`
+/// (`Session.commitCompaction`).
 pub fn writeMayHaveLanded(err: anyerror) bool {
+    if (err == error.SessionPersistenceUncertain) return true;
     inline for (comptime @typeInfo(sm.IoFault).error_set.error_names.?) |fault_name| {
         if (err == @field(sm.IoFault, fault_name)) return true;
     }
@@ -9896,7 +9908,7 @@ test "streamed pieces are written once, and the commit adds only the rest" {
 }
 
 test "any I/O fault may have left a write in the log" {
-    inline for (.{ error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig }) |err| {
+    inline for (.{ error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.SessionPersistenceUncertain }) |err| {
         try testing.expect(writeMayHaveLanded(err));
     }
     try testing.expect(!writeMayHaveLanded(error.Busy));
@@ -11971,6 +11983,48 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     const reference_id = try writeCutReference(&t, a, user);
     defer testing.allocator.free(reference_id);
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
+}
+
+test "a compaction whose write may have landed reports the save as uncertain, and a reopen reads the log as it is" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const log_bytes = (try t.tmp.dir.statFile(io, log_path, .{})).size;
+    const summary = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(summary);
+    @memset(summary, 's');
+    {
+        // A file-size limit just past the log, with SIGXFSZ ignored: part of
+        // the compaction's line lands, then the write fails with FileTooBig,
+        // as a full disk fails with NoSpaceLeft.
+        var saved_action: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.XFSZ, &.{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, &saved_action);
+        defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_action, null);
+        const saved_limit = try std.posix.getrlimit(.FSIZE);
+        try std.posix.setrlimit(.FSIZE, .{ .cur = log_bytes + 512, .max = saved_limit.max });
+        defer std.posix.setrlimit(.FSIZE, saved_limit) catch {};
+        try testing.expectError(error.SessionPersistenceUncertain, s.commitCompaction(.{ .summary = summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 }));
+    }
+    // The session keeps the fault's own cause for every later write (D40).
+    try testing.expectError(error.FileTooBig, commitPlainTurn(s, "second"));
+    s.close();
+
+    // The torn line is not a compaction: the reopened session holds the turn.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    try testing.expectEqualStrings("first", restored.history[0].assistant.user.text);
 }
 
 /// Commits a turn with no tool steps, as a session's turn before the one under test.
