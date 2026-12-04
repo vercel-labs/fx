@@ -904,32 +904,38 @@ test "a switched-away segment stays unsealed while in_flight is nonzero" {
         .segment_bytes = 4096,
         .sync_interval_ms = 5000,
     });
-    // Wait until segment 0 is ready so we can hold an in-flight count on it.
-    while (w.current.load(.acquire) == null) {
-        try std.Thread.yield();
-    }
-    const seg0 = w.current.load(.acquire).?;
-    _ = seg0.in_flight.fetchAdd(1, .acq_rel);
+    // The writer stops once, after the held in-flight count is let go, on
+    // every way out of this block: its stop seals seg0 only once that count
+    // is 0.
+    {
+        defer w.stop();
+        // Wait until segment 0 is ready so we can hold an in-flight count on it.
+        while (w.current.load(.acquire) == null) {
+            try std.Thread.yield();
+        }
+        const seg0 = w.current.load(.acquire).?;
+        _ = seg0.in_flight.fetchAdd(1, .acq_rel);
+        defer {
+            _ = seg0.in_flight.fetchSub(1, .release);
+        }
 
-    // Ensure `next` is preallocated before filling seg0 so the switch succeeds.
-    while (w.next.load(.acquire) == null) {
-        try std.Thread.yield();
-    }
+        // Ensure `next` is preallocated before filling seg0 so the switch succeeds.
+        while (w.next.load(.acquire) == null) {
+            try std.Thread.yield();
+        }
 
-    // Fill seg0 past capacity via normal emits until it switches to seg1.
-    while (w.current.load(.acquire) == seg0) {
-        w.emit(1, 1, "fill-to-switch-segment");
+        // Fill seg0 past capacity via normal emits until it switches to seg1.
+        while (w.current.load(.acquire) == seg0) {
+            w.emit(1, 1, "fill-to-switch-segment");
+        }
+        const ticks_after_switch = w.tick_count.load(.acquire);
+        w.wake();
+        while (w.tick_count.load(.acquire) == ticks_after_switch) {
+            try std.Thread.yield();
+        }
+        _ = try tmp.dir.statFile(testing.io, "0000000000002222-00000000.open", .{});
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "0000000000002222-00000000.seg", .{}));
     }
-    const ticks_after_switch = w.tick_count.load(.acquire);
-    w.wake();
-    while (w.tick_count.load(.acquire) == ticks_after_switch) {
-        try std.Thread.yield();
-    }
-    _ = try tmp.dir.statFile(testing.io, "0000000000002222-00000000.open", .{});
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "0000000000002222-00000000.seg", .{}));
-
-    _ = seg0.in_flight.fetchSub(1, .release);
-    w.stop();
     _ = try tmp.dir.statFile(testing.io, "0000000000002222-00000000.seg", .{});
 }
 

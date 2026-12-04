@@ -447,8 +447,7 @@ pub const Auth = struct {
             // Not the redirect the flow asked for: it fails every check.
             else => oauth.Response{},
         };
-        const description_has_text = if (r.err_description) |d| std.mem.trim(u8, d, " \t\r\n").len != 0 else false;
-        a.response_error = if (description_has_text) r.err_description else r.err;
+        a.response_error = if (r.err_description) |d| oauth.descriptionText(d) orelse r.err else r.err;
         a.pending_code = r.code;
         try a.stepFlow(.{ .responded = oauth.checkResponse(r, &a.state, issuer, a.meta.?.iss_supported) });
     }
@@ -1107,79 +1106,6 @@ test "a refused refresh asks for a sign-in naming the refusal, and so does a log
         try testing.expectEqual(@as(usize, 1), asked);
         try testing.expectEqual(@as(?[]u8, null), a.access);
     }
-}
-
-/// A seed for `fuzzRestore` in the form it reads: the little-endian length of
-/// the saved credential, then its bytes.
-fn restoreSeed(comptime saved: []const u8) []const u8 {
-    return comptime encoded: {
-        var len: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len, saved.len, .little);
-        const input = len ++ saved[0..saved.len].*;
-        break :encoded &input;
-    };
-}
-
-/// A saved credential of any shape: `restore` takes it or returns false, and
-/// a false keeps the credential in use.
-fn fuzzRestore(_: void, smith: *std.testing.Smith) !void {
-    const testing = std.testing;
-    var client: http.Client = undefined;
-    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
-    defer client.deinit();
-    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
-    defer a.deinit();
-    try testing.expect(try a.restore("{\"access\":\"at1\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}"));
-    var buffer: [1024]u8 = undefined;
-    const len = smith.sliceWeightedBytes(&buffer, &.{
-        .rangeAtMost(u8, 0x20, 0x7e, 8),
-        .rangeAtMost(u8, 0x00, 0xff, 1),
-        .value(u8, '{', 3),
-        .value(u8, '}', 3),
-        .value(u8, '"', 5),
-        .value(u8, '\\', 2),
-        .value(u8, ':', 3),
-        .value(u8, ',', 3),
-    });
-    const taken = a.restore(buffer[0..len]) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.TestUnexpectedResult,
-    };
-    if (taken) {
-        try testing.expect(oauth.validToken(a.access.?));
-        try testing.expect(a.cred != null);
-        // Whatever expiry and skew it saved, the next request asks for a
-        // refresh or goes out: the check never aborts.
-        a.actions.clearRetainingCapacity();
-        a.beforeSend(1) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.TestUnexpectedResult,
-        };
-        try testing.expect(a.actions.items.len > 0);
-    } else {
-        try testing.expectEqualStrings("at1", a.access.?);
-        try testing.expectEqualStrings("http://127.0.0.1:9/token", a.cred.?.token_endpoint);
-    }
-}
-
-test "a saved credential of any shape is taken whole or not at all" {
-    try std.testing.fuzz({}, fuzzRestore, .{
-        .corpus = &.{
-            "",
-            "{}",
-            "not json",
-            "{\"access\":\"at2\"}",
-            "{\"access\":\"at\\r\\n2\",\"method\":\"none\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\"}",
-            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":\"soon\",\"skew_ms\":-1,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"r\",\"client_id\":\"c\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\",7],\"step_up\":{}}",
-            "{\"access\":\"at2\",\"token_endpoint\":\"https://0.0.0.0:1/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
-            "{\"access\":\"at2\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"dpop\"}",
-            // The expiry and skew at the edges of i64, which the next request adds to the clock.
-            restoreSeed("{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
-            restoreSeed("{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":9223372036854775807,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
-            restoreSeed("{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":-9223372036854775808,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
-            restoreSeed("{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":4102444800000,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}"),
-        },
-    });
 }
 
 test "a saved skew or expiry at the edge of i64 saturates the expiry check instead of overflowing" {

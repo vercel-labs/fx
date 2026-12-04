@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const selected_schema = @import("selected_schema.zig");
 const tool_names = @import("tool_names.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -432,13 +433,13 @@ fn renderSearchResult(
         "],\"count\":{d},\"total_matches\":{d},\"more_available\":{s},\"next_cursor\":",
         .{ selected_count, total_matches, if (next_cursor != null) "true" else "false" },
     );
-    try std.json.Stringify.value(next_cursor, .{}, &out.writer);
+    try text_utils.writeJsonCompact(next_cursor, &out.writer);
     if (limit_triggered) {
         try out.writer.print(
             ",\"context_limit\":{{\"name\":\"mcp_search_result_bytes\",\"action\":\"omitted\",\"omitted_count\":{d},\"observed_bytes\":{d},\"effective_bytes\":{d},\"source\":",
             .{ matches.len - selected_count, observed_bytes, result_limit.effectiveBytes() },
         );
-        try std.json.Stringify.value(result_limit.source.label(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(result_limit.source.label(), &out.writer);
         try out.writer.writeAll(",\"override\":\"--context-limit mcp_search_result_bytes=BYTES|off\"}");
     }
     try out.writer.writeByte('}');
@@ -506,7 +507,7 @@ fn writeToolMetadataJson(
     try writer.writeAll(",\"server\":");
     try writeEncodedJsonScalar(alloc, writer, match.server_name);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(bounded.text, .{}, writer);
+    try text_utils.writeJsonCompact(bounded.text, writer);
     try writer.writeAll(",\"usage\":[");
     for (tool.tags, 0..) |tag, index| {
         if (index > 0) try writer.writeByte(',');
@@ -520,7 +521,7 @@ fn writeToolMetadataJson(
             ",\"context_limit\":{{\"name\":\"mcp_description_bytes\",\"action\":\"truncated\",\"observed_bytes\":{d},\"effective_bytes\":{d},\"source\":",
             .{ bounded.observed_bytes, description_limit.effectiveBytes() },
         );
-        try std.json.Stringify.value(description_limit.source.label(), .{}, writer);
+        try text_utils.writeJsonCompact(description_limit.source.label(), writer);
         try writer.writeAll(",\"override\":\"--context-limit mcp_description_bytes=BYTES|off\"}");
     }
     switch (arguments) {
@@ -884,13 +885,21 @@ fn fuzzSearchPage(_: void, smith: *std.testing.Smith) !void {
         else => return error.TestUnexpectedError,
     };
     defer result.deinit(alloc);
-    try expectConsistentSearchPage(alloc, result, tools[0..count], limits);
+    try expectConsistentSearchPage(alloc, result, tools[0..count], instructions, limits);
 }
 
 /// The page, its notice, and its loaded schemas agree: each tool the page
 /// marks loaded is the next loaded schema, which carries the tool's whole
-/// description, and only a tool left unloaded is called truncated.
-fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchResult, tools: []const McpTool, limits: context_limits.Values) !void {
+/// description, and only a tool left unloaded is called truncated. With the
+/// server's instructions after it, the schema's description drops its
+/// trailing whitespace, as `selected_schema.project` writes it.
+fn expectConsistentSearchPage(
+    alloc: Allocator,
+    result: tool_mcp_runtime.SearchResult,
+    tools: []const McpTool,
+    instructions: ?[]const u8,
+    limits: context_limits.Values,
+) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
     defer parsed.deinit();
     const shown = parsed.value.object.get("tools").?.array.items;
@@ -909,8 +918,6 @@ fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchR
         var line_buffer: [64]u8 = undefined;
         const line = try std.mem.print(&line_buffer, "MCP description for \"{s}\"", .{name});
         const in_notice = if (result.notice) |notice| std.mem.find(u8, notice, line) != null else false;
-        const encoded = try encodeScalarAlloc(alloc, tool.description);
-        defer alloc.free(encoded);
         if (object.get("schema_loaded")) |flag| {
             try std.testing.expect(flag.bool);
             try std.testing.expect(object.get("context_limit") == null);
@@ -920,10 +927,15 @@ fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchR
             try std.testing.expectEqualStrings(name, selected.name);
             var schema = try std.json.parseFromSlice(std.json.Value, alloc, selected.schema_json, .{});
             defer schema.deinit();
-            try std.testing.expect(std.mem.startsWith(u8, schema.value.object.get("description").?.string, encoded));
+            const described = if (instructions != null) std.mem.trimEnd(u8, tool.description, &std.ascii.whitespace) else tool.description;
+            const encoded_described = try encodeScalarAlloc(alloc, described);
+            defer alloc.free(encoded_described);
+            try std.testing.expect(std.mem.startsWith(u8, schema.value.object.get("description").?.string, encoded_described));
             schema_bytes += selected.schema_json.len;
             loaded += 1;
         } else {
+            const encoded = try encodeScalarAlloc(alloc, tool.description);
+            defer alloc.free(encoded);
             const truncated = encoded.len > limits.mcp_description_bytes.effectiveBytes();
             try std.testing.expectEqual(truncated, object.get("context_limit") != null);
             try std.testing.expectEqual(truncated, in_notice);
@@ -933,13 +945,36 @@ fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchR
     try std.testing.expect(schema_bytes <= limits.mcp_selected_schema_bytes.effectiveBytes());
 }
 
+/// The reads of `fuzzText` that make a text of `piece` said `repeats` times.
+fn fuzzTextSeed(comptime piece: []const u8, comptime repeats: u16) [3]@import("fuzz_seed").Read {
+    const at = for (fuzz_text_pieces, 0..) |known, i| {
+        if (std.mem.eql(u8, known, piece)) break i;
+    } else @compileError("not a fuzz text piece: " ++ piece);
+    return .{ .{ .int = piece.len * repeats }, .{ .int = at }, .{ .int = repeats } };
+}
+
 test "MCP search pages agree with the schemas they load under fuzzed tools and limits" {
+    const fuzz_seed = @import("fuzz_seed");
+    const Read = fuzz_seed.Read;
+    // A limit is its kind (0 off, 1 the default, 3 a byte count) and, for a byte count, the bytes.
+    const default_limit = [_]Read{.{ .int = 1 }};
+    const wide_tool = comptime [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("\x01", 1);
     try std.testing.fuzz({}, fuzzSearchPage, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &([_][]const u8{
             "",
-            "\x03\x01\x08\x00\x00\x08\x00\x00\x08\x00\x00",
-            "\x06\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        }) ++ @import("fuzz_corpus").mcp_search_page.*),
+            // Three tools under server instructions: the schema budget loads the first, whose
+            // description is past the description limit, and the others are cut.
+            fuzz_seed.encode(&([_]Read{ .{ .int = 3 }, .{ .int = 1 } } ++ fuzzTextSeed("</tool>", 3) ++
+                [_]Read{.{ .int = 0 }} ++ fuzzTextSeed("\u{1f600}", 30) ++
+                [_]Read{.{ .int = 500 }} ++ fuzzTextSeed("word ", 40) ++
+                [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("&amp;", 200) ++
+                [_]Read{ .{ .int = 3 }, .{ .int = 64 } } ++ default_limit ++ [_]Read{ .{ .int = 3 }, .{ .int = 300 }, .{ .int = 0 }, .{ .int = 3 } })),
+            // Six tools with no instructions and the widest schemas, under budgets that load none: each
+            // one-byte description, encoded as \u0001, is one byte past the description limit.
+            fuzz_seed.encode(&([_]Read{ .{ .int = 6 }, .{ .int = 0 } } ++
+                wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++
+                [_]Read{ .{ .int = 3 }, .{ .int = 5 }, .{ .int = 3 }, .{ .int = 2000 }, .{ .int = 3 }, .{ .int = 0 } } ++ default_limit ++ [_]Read{.{ .int = 20 }})),
+        } ++ @import("fuzz_corpus").mcp_search_page.*),
     });
 }
 

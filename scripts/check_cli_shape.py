@@ -32,6 +32,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.zig_imports import WHITESPACE
+
 REGISTRY = "scripts/cli_shape_registry.json"
 COMMANDS = "src/builtins/commands.zig"
 MAIN = "src/main.zig"
@@ -76,16 +78,23 @@ LIBFX_MODEL_FIELD = re.compile(r"^\s+([a-z][A-Za-z]*)\??:")
 LIBFX_PROVIDER_TYPES = ("FxGatewayProvider", "FxSubscriptionProvider", "FxCustomProvider")
 TOP_LEVEL_KEY_READ = re.compile(r'\broot\.object\.(?:get|getPtr|contains)\("([^"]+)"\)')
 SETTING_ENTRY = re.compile(r'\.name = "([^"]+)", \.where = \.([a-z_]+)')
-TEST_START = re.compile(r"^\s*test\b")
+TEST_START = re.compile(rf"^{WHITESPACE}*test\b")
 HAND_FLAG = r'(-{1,2}[A-Za-z][A-Za-z0-9-]*=?)'
 # `eql(u8, arg, "--x")` and `eql(u8, "--x", arg)`.
-HAND_COMPARE = re.compile(r'(?:eql|startsWith)\(u8,\s*[^,"]+,\s*"' + HAND_FLAG + '"')
-HAND_COMPARE_FIRST = re.compile(r'(?:eql|startsWith)\(u8,\s*"' + HAND_FLAG + r'"\s*,')
+HAND_COMPARE = re.compile(rf'(?:eql|startsWith)\(u8,{WHITESPACE}*[^,"]+,{WHITESPACE}*"' + HAND_FLAG + '"')
+HAND_COMPARE_FIRST = re.compile(rf'(?:eql|startsWith)\(u8,{WHITESPACE}*"' + HAND_FLAG + rf'"{WHITESPACE}*,')
 # A flag kept in a named constant, such as `const resume_short_flag = "-r";`.
-FLAG_CONSTANT = re.compile(r'\bconst\s+(\w+)\s*=\s*"' + HAND_FLAG + '";')
+FLAG_CONSTANT = re.compile(rf'\bconst{WHITESPACE}+(\w+){WHITESPACE}*={WHITESPACE}*"' + HAND_FLAG + '";')
 CLI_DIR = "src/core/cli"
-STRING = re.compile(r'"(?:\\.|[^"\\])*"')
-CHAR = re.compile(r"'(?:\\.|[^'\\])+'")
+# A string, a char literal, a multiline string line, or a line comment, read
+# left to right in one pass so a quote inside one cannot start another. None
+# runs past its line. A string or char literal that is not closed runs to the
+# line's end: a closed-only pattern would retry from each quote in the line,
+# which is quadratic.
+LITERAL_OR_COMMENT = re.compile(
+    r'"(?:[^"\\\n]|\\.?)*(?:"|$)|\'(?:[^\'\\\n]|\\.?)*(?:\'|$)|\\\\.*|//.*',
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -112,11 +121,12 @@ class ShapeSourceError(Exception):
 
 
 def code_only(text: str) -> str:
-    """Drop strings, character literals, and comments so braces can be counted."""
-    if text.lstrip().startswith("\\\\"):
-        return ""
-    without_strings = CHAR.sub("' '", STRING.sub('""', text))
-    return without_strings.split("//", 1)[0]
+    """Drop strings, character literals, multiline string lines, and comments
+    so braces can be counted."""
+    def blank(match: re.Match[str]) -> str:
+        return {'"': '""', "'": "' '"}.get(match.group(0)[0], "")
+
+    return LITERAL_OR_COMMENT.sub(blank, text)
 
 
 def non_test_lines(path: str, text: str) -> list[Line]:
@@ -145,13 +155,13 @@ def compared_flags(text: str, constants: dict[str, str]) -> list[str]:
     flags = [m.group(1) for m in HAND_COMPARE.finditer(text)]
     flags += [m.group(1) for m in HAND_COMPARE_FIRST.finditer(text)]
     for name, flag in constants.items():
-        if re.search(r"(?:eql|startsWith)\(u8,\s*(?:[^,]+,\s*" + name + r"\b|" + name + r"\s*,)", text):
+        if re.search(rf"(?:eql|startsWith)\(u8,{WHITESPACE}*(?:[^,]+,{WHITESPACE}*" + name + rf"\b|" + name + rf"{WHITESPACE}*,)", text):
             flags.append(flag)
     return flags
 
 
 def function_body(lines: list[Line], name: str) -> list[Line]:
-    header = re.compile(rf"^\s*(?:pub\s+)?fn\s+{re.escape(name)}\s*\(")
+    header = re.compile(rf"^{WHITESPACE}*(?:pub{WHITESPACE}+)?fn{WHITESPACE}+{re.escape(name)}{WHITESPACE}*\(")
     for index, line in enumerate(lines):
         if not header.match(line.text):
             continue

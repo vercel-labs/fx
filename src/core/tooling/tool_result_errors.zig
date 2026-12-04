@@ -1,8 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const tool_dispatch = @import("tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,12 +65,11 @@ pub fn terminalActionFieldCorrectionJson(
 pub const terminal_ended_error_code = "TerminalEnded";
 
 pub fn isTerminalEndedFailure(
-    alloc: Allocator,
     output: []const u8,
 ) Allocator.Error!bool {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        alloc,
+        tool_dispatch.presentation_scratch_allocator,
         output,
         .{},
     ) catch |err| return switch (err) {
@@ -92,25 +93,21 @@ pub fn isTerminalEndedFailure(
 }
 
 test "terminal ended failures are recognized only by their exact code" {
-    const alloc = std.testing.allocator;
     try std.testing.expect(try isTerminalEndedFailure(
-        alloc,
         "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalEnded\"}}",
     ));
     try std.testing.expect(!try isTerminalEndedFailure(
-        alloc,
         "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalSessionLost\"}}",
     ));
-    try std.testing.expect(!try isTerminalEndedFailure(alloc, "TerminalEnded"));
+    try std.testing.expect(!try isTerminalEndedFailure("TerminalEnded"));
 }
 
 pub fn inspectTerminalActionFieldCorrection(
-    alloc: Allocator,
     output: []const u8,
 ) Allocator.Error!?TerminalActionFieldCorrectionView {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        alloc,
+        tool_dispatch.presentation_scratch_allocator,
         output,
         .{},
     ) catch |err| return switch (err) {
@@ -175,11 +172,11 @@ pub fn toolPermissionDeniedJson(alloc: Allocator, tool_name: []const u8, reason:
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     out.writer.writeAll("{\"error\":{\"type\":\"tool_permission_denied\",\"tool_name\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(tool_name, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(tool_name, &out.writer) catch return error.OutOfMemory;
     out.writer.writeAll(",\"message\":") catch return error.OutOfMemory;
     writeMaskedJsonString(alloc, &out.writer, permissionDeniedMessage(tool_name, reason)) catch return error.OutOfMemory;
     out.writer.writeAll(",\"reason\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(@tagName(reason), .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(@tagName(reason), &out.writer) catch return error.OutOfMemory;
     out.writer.writeAll(",\"denied\":true,\"suggestion\":") catch return error.OutOfMemory;
     writeMaskedJsonString(alloc, &out.writer, permissionDeniedSuggestion(reason)) catch return error.OutOfMemory;
     out.writer.writeAll("}}") catch return error.OutOfMemory;
@@ -201,16 +198,16 @@ pub fn toolReviewHeldJson(
     errdefer out.deinit();
     out.writer.writeAll("{\"error\":{\"type\":\"tool_review_held\",\"tool_name\":") catch
         return error.OutOfMemory;
-    std.json.Stringify.value(tool_name, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(tool_name, &out.writer) catch return error.OutOfMemory;
     out.writer.writeAll(",\"message\":") catch return error.OutOfMemory;
     writeMaskedJsonString(alloc, &out.writer, heldMessage(tool_name, reason, review_cause)) catch
         return error.OutOfMemory;
     out.writer.writeAll(",\"reason\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(@tagName(reason), .{}, &out.writer) catch
+    text_utils.writeJsonCompact(@tagName(reason), &out.writer) catch
         return error.OutOfMemory;
     if (review_cause) |cause| {
         out.writer.writeAll(",\"review_cause\":") catch return error.OutOfMemory;
-        std.json.Stringify.value(@tagName(cause), .{}, &out.writer) catch
+        text_utils.writeJsonCompact(@tagName(cause), &out.writer) catch
             return error.OutOfMemory;
     }
     out.writer.writeAll(",\"held\":true") catch return error.OutOfMemory;
@@ -348,7 +345,7 @@ pub fn isToolReviewHeldOutput(output: []const u8) bool {
 }
 
 pub fn toolPermissionDenialReason(output: []const u8) ?types.ToolPermissionDenialReason {
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, output, .{}) catch return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, output, .{}) catch return null;
     defer parsed.deinit();
 
     const root = switch (parsed.value) {
@@ -393,7 +390,7 @@ pub fn toolExecutionFailureJson(alloc: Allocator, failure: ExecutionFailure) All
         out.writer.writeAll(",\"details\":{") catch return error.OutOfMemory;
         for (failure.details, 0..) |detail, i| {
             if (i > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
-            std.json.Stringify.value(detail.name, .{}, &out.writer) catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(detail.name, &out.writer) catch return error.OutOfMemory;
             out.writer.writeByte(':') catch return error.OutOfMemory;
             writeDetailValue(alloc, &out.writer, detail.value) catch return error.OutOfMemory;
         }
@@ -569,7 +566,7 @@ pub fn classifyToolOutput(output: []const u8) ToolOutputClassification {
 }
 
 fn isToolErrorOutputType(output: []const u8, expected_type: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, output, .{}) catch return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, output, .{}) catch return false;
     defer parsed.deinit();
 
     const root = switch (parsed.value) {
@@ -599,7 +596,7 @@ fn writeDetailValue(alloc: Allocator, writer: *std.Io.Writer, value: DetailValue
 fn writeMaskedJsonString(alloc: Allocator, writer: *std.Io.Writer, value: []const u8) !void {
     const masked = try text_utils.maskSecrets(alloc, value);
     defer if (masked.ptr != value.ptr) alloc.free(masked);
-    try std.json.Stringify.value(masked, .{}, writer);
+    try text_utils.writeJsonCompact(masked, writer);
 }
 
 test "tool permission denied JSON carries stable fields only" {
@@ -972,6 +969,29 @@ test "tool output classification preserves structured and legacy categories" {
         try std.testing.expect(!isToolExecutionFailedOutput(output));
         try std.testing.expect(!isToolOutputError(output));
     }
+}
+
+test "the permission denial reason is parsed on the leak-checked scratch allocator" {
+    const payload = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    try std.testing.expectEqual(
+        @as(?types.ToolPermissionDenialReason, .user_denied),
+        toolPermissionDenialReason(payload),
+    );
+
+    const saved = testing_allocator.refuse();
+    const reason = toolPermissionDenialReason(payload);
+    testing_allocator.restore(saved);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, null), reason);
+}
+
+test "the tool error type is parsed on the leak-checked scratch allocator" {
+    const payload = "{\"error\":{\"type\":\"tool_execution_failed\"}}";
+    try std.testing.expect(isToolExecutionFailedOutput(payload));
+
+    const saved = testing_allocator.refuse();
+    const failed = isToolExecutionFailedOutput(payload);
+    testing_allocator.restore(saved);
+    try std.testing.expect(!failed);
 }
 
 test "malformed tool arguments JSON requests a schema-valid retry" {

@@ -11,6 +11,12 @@ const compaction_activity = @import("../output/compaction_activity.zig");
 const compactor = @import("../compactor/compactor.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 
+/// Errors whose notice the turn already showed, so the worker adds no error
+/// line. `CrashLoop` is the crash-loop guard's notice (`recovery.crash_loop_notice`).
+fn isNoticeOnlyError(err: anyerror) bool {
+    return err == error.RouteRecoveryStopped or err == error.CrashLoop;
+}
+
 fn compactionErrorHandled(work: worker_runtime.WorkItem, provenance: ?compaction_activity.ErrorProvenance, err: anyerror) bool {
     const failure = provenance orelse return false;
     if (failure.err != err) return false;
@@ -116,7 +122,7 @@ pub fn Runtime(comptime App: type) type {
                     compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                 } else if (err == error.TurnYielded) {
                     try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = yielded_notice });
-                } else if (err != error.RouteRecoveryStopped) {
+                } else if (!isNoticeOnlyError(err)) {
                     const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                     defer std.heap.c_allocator.free(body);
                     try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
@@ -232,7 +238,7 @@ pub fn Runtime(comptime App: type) type {
                         compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                     } else if (err == error.TurnYielded) {
                         try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = yielded_notice });
-                    } else if (err != error.RouteRecoveryStopped) {
+                    } else if (!isNoticeOnlyError(err)) {
                         const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                         defer std.heap.c_allocator.free(body);
                         try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
@@ -267,6 +273,7 @@ test "compaction activity error routing requires exact operation and turn proven
     stale.turn_id = 8;
     try std.testing.expect(!compactionErrorHandled(task, stale, provenance.err));
     const prompt: worker_runtime.WorkItem = .{ .prompt = .{
+        .author = .user,
         .turn_id = 7,
         .prompt = @constCast("next"),
         .images = &.{},
@@ -446,6 +453,7 @@ const TestWorkerApp = struct {
 
 fn makeQueuedPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),

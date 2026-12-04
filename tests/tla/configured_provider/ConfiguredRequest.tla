@@ -3,7 +3,8 @@
 (* What fx sends to a custom model connection                              *)
 (* (src/core/config/configured_provider.zig, src/gateway/) over one live   *)
 (* session: which effort level and which request fields reach the wire,    *)
-(* the notice for a configured effort the model does not offer, and the    *)
+(* the level a configured effort the model does not offer runs at, with no *)
+(* notice on any request (model_capabilities.effectiveEffort), and the     *)
 (* request after a reply that ran out of output tokens with nothing        *)
 (* usable, which carries fx's note to take a smaller step                  *)
 (* (src/core/agent/runtime/orchestrator.zig,                               *)
@@ -26,6 +27,11 @@
 (*   "answer"  a final answer, which ends the turn                         *)
 (*   "tool"    tool calls, which start the turn's next step                *)
 (*   "cut"     the output limit ran out before any text or usable call     *)
+(*                                                                         *)
+(* Ladder orders the level names fx can place, least reasoning first. A    *)
+(* configured effort the model does not declare runs at the highest        *)
+(* declared level at or below it on the ladder, else the lowest declared   *)
+(* one; a name off the ladder, or a model with no ladder level, sends none. *)
 (*                                                                         *)
 (* Bug plants one defect; check.sh names the rule that must catch each.    *)
 (* "today" is fx before the change, where a level is never sent.           *)
@@ -60,7 +66,7 @@ VARIABLES
     loaded,      \* "ok", or "rejected" when the settings failed to load
     phase,       \* "idle" between turns, "waiting" for a reply
     sent,        \* every request of the session, in order
-    notices,     \* ignored-effort notices shown in the session
+    notices,     \* effort notices shown in the session
     raised,      \* this turn raised fx's own output limit after a cut
     resent,      \* the request being answered carries a note after a cut
     lowered,     \* the request being answered reasons at `low` after a cut
@@ -106,14 +112,36 @@ Reset(d, c) ==
 \* The levels fx offers for the model.
 Offered == IF Bug = "today" THEN {} ELSE Range(def.declared)
 
-\* The level a request carries for the effort `e`, or "none".
+\* model_capabilities.effort_ladder, least reasoning first.
+Ladder == <<"none", "minimal", "low", "medium", "high", "xhigh", "max">>
+
+Rank(l) == Position(Ladder, l)
+\* The declared levels the ladder places.
+Placed == {l \in Range(def.declared) : Rank(l) > 0}
+
+\* The level the model runs at for the effort `e`: `e` when declared, else
+\* the highest placed level at or below it, else the lowest placed level,
+\* else "unset", no level. Bug never changes it; the rules hold the wire to it.
+Fit(e) ==
+    LET below == {l \in Placed : Rank(l) <= Rank(e)}
+    IN IF e = "auto" THEN "unset"
+       ELSE IF e \in Range(def.declared) THEN e
+       ELSE IF Rank(e) = 0 \/ Placed = {} THEN "unset"
+       ELSE IF below # {} THEN CHOOSE l \in below : \A m \in below : Rank(m) <= Rank(l)
+       ELSE CHOOSE l \in Placed : \A m \in Placed : Rank(l) <= Rank(m)
+
+\* The level a request carries for the effort `e`, or "unset" for none. Not
+\* "none", which is a level on the ladder a model can declare.
+\* drop_undeclared: an effort the model does not declare is left out, as fx
+\* did before levels were fitted.
 Wire(e) ==
     IF e \in Offered THEN e
     ELSE IF Bug = "undeclared_effort" /\ e # "auto" THEN e
-    ELSE "none"
+    ELSE IF Bug \in {"today", "drop_undeclared"} THEN "unset"
+    ELSE Fit(e)
 
 LevelKeys(w) ==
-    IF w = "none" THEN {}
+    IF w = "unset" THEN {}
     ELSE IF w \in Range(def.declared) THEN def.levels[w]
     ELSE {"reasoning_effort"}
 
@@ -144,10 +172,10 @@ Request(e, r, again) ==
 \* The person set an effort the model does not declare.
 Ignored == configured # "auto" /\ configured \notin Range(def.declared)
 
+\* notice_per_send: each request of a turn with an effort the model does
+\* not declare prints a notice, as fx did once a turn before.
 Noticed(again) ==
-    IF again \/ Bug \in {"silent_drop", "today"} THEN notices
-    ELSE IF Ignored /\ (notices = 0 \/ Bug = "notice_repeats") THEN notices + 1
-    ELSE IF Bug = "notice_always" /\ configured # "auto" /\ notices = 0 THEN 1
+    IF Bug = "notice_per_send" /\ Ignored /\ ~again THEN notices + 1
     ELSE notices
 
 Send(e, r, again) ==
@@ -169,10 +197,11 @@ StartTurn ==
     /\ Send(configured, FALSE, FALSE)
     /\ UNCHANGED <<def, configured, loaded>>
 
-\* `low` is offered and reasons less than the effort `e` the request used.
+\* `low` is offered and reasons less than the level the request ran at for
+\* the effort `e`.
 LowReasonsLess(e) ==
     /\ "low" \in Offered
-    /\ e \notin Offered \/ Position(def.declared, "low") < Position(def.declared, e)
+    /\ Wire(e) = "unset" \/ Position(def.declared, "low") < Position(def.declared, Wire(e))
 
 \* A cut reply: up to two in a row get a note; the third ends the turn.
 \* no_cap: every cut gets one. resend_again: a request already at `low`
@@ -201,7 +230,7 @@ Bounded == Len(sent) <= MaxRequests
 -----------------------------------------------------------------------------
 
 Requests ==
-    [effort : Levels \cup {"none"}, body : [Keys -> {"fx", "request", "level", "absent"}],
+    [effort : Levels \cup {"unset"}, body : [Keys -> {"fx", "request", "level", "absent"}],
      limit : {"none", "model", "raised"}, field : Fields \cup {"none"}, resend : BOOLEAN]
 
 TypeOK ==
@@ -225,11 +254,11 @@ OwnedKeysKeepFxValue ==
 
 \* A request carries a level only when the model declares it.
 EffortOnlyWhenDeclared ==
-    \A i \in DOMAIN sent : sent[i].effort # "none" => sent[i].effort \in Range(def.declared)
+    \A i \in DOMAIN sent : sent[i].effort # "unset" => sent[i].effort \in Range(def.declared)
 
 \* A request with no level carries no level's fields.
 NoLevelFieldsWithoutEffort ==
-    \A i \in DOMAIN sent : sent[i].effort = "none" => \A k \in Keys : sent[i].body[k] # "level"
+    \A i \in DOMAIN sent : sent[i].effort = "unset" => \A k \in Keys : sent[i].body[k] # "level"
 
 \* A field the level sets is sent with the level's value, whatever the
 \* model's own request fields say.
@@ -244,12 +273,13 @@ ConfiguredEffortSent ==
     \A i \in DOMAIN sent :
         (~sent[i].resend /\ configured \in Range(def.declared)) => sent[i].effort = configured
 
-\* An effort the model does not declare is reported once it is ignored.
-IgnoredEffortNoticed == (Ignored /\ sent # <<>>) => notices >= 1
+\* Every request that is not a resend runs at the level the configured
+\* effort fits to, declared or not.
+EffortFitsTheWish ==
+    \A i \in DOMAIN sent : ~sent[i].resend => sent[i].effort = Fit(configured)
 
-NoticeOncePerSession == notices <= 1
-
-NoticeOnlyWhenIgnored == notices > 0 => Ignored
+\* No request prints a notice about the effort.
+NoEffortNotice == notices = 0
 
 \* The output limit travels in the field the model's metadata names.
 LimitInConfiguredField ==

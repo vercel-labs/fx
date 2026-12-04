@@ -234,15 +234,21 @@ test "token pass memory: a FIFO in place of the file reads as no answer" {
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 test "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes" {
+    // Each body with the least answer (no pass) and with has_pass.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{comptime @import("fuzz_seed").value(bool, true)} };
     try std.testing.fuzz({}, fuzzSavedAnswers, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &(@import("fuzz_seed").slicesThen(.{
             "{\"teams\":{\"0123456789abcdef0123456789abcdef\":\"has_pass\"}}",
             "{\"teams\":{\"0123456789abcdef0123456789abcdef\":\"maybe\",\"x\":\"no_pass\"}}",
             "{\"teams\":[]}",
             "not json",
             "\xff\x00{",
-        }) ++ @import("fuzz_corpus").token_pass_memory.*),
+        }, tails) ++ @import("fuzz_corpus").token_pass_memory.*),
     });
+}
+
+test "every saved input of the token_pass_memory fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").token_pass_memory);
 }
 
 fn fuzzSavedAnswers(_: void, smith: *std.testing.Smith) anyerror!void {

@@ -48,7 +48,8 @@ pub const Engine = struct {
 
     /// Runs every builtin for `ev.name`, then every hook in `hooks` (in order) that fits the
     /// event, and merges the results. The caller owns the outcome, allocated with `alloc`.
-    /// No new hook process starts once `cancel` is true.
+    /// No new hook process starts once `cancel` is true, and a run that the cancel stopped before a
+    /// matching hook started is marked `cancelled`.
     pub fn run(
         self: *const Engine,
         alloc: std.mem.Allocator,
@@ -76,11 +77,16 @@ pub const Engine = struct {
 
         var stdin: ?[]u8 = null;
         var env: ?[]const host.EnvVar = null;
+        // A matching hook did not start because of the cancel, so the answers so far are not the run's decision.
+        var stopped_by_cancel = false;
 
         for (hooks) |hook| {
             if (!hookMatches(hook, ev.name, ev.match_value)) continue;
             if (cancel) |flag| {
-                if (flag.load(.acquire)) break;
+                if (flag.load(.acquire)) {
+                    stopped_by_cancel = true;
+                    break;
+                }
             }
             // Checked here, not once per run, so a file that an earlier hook of this run changed counts.
             if (self.host.hook_changed) |changedSince| {
@@ -159,7 +165,9 @@ pub const Engine = struct {
             });
         }
 
-        return merge.merge(alloc, ev.name, results.items);
+        var outcome = try merge.merge(alloc, ev.name, results.items);
+        if (stopped_by_cancel) outcome.cancelled = true;
+        return outcome;
     }
 };
 
@@ -492,6 +500,66 @@ test "a cancelled run starts no hook" {
 
     try std.testing.expectEqual(@as(usize, 0), fake.calls.items.len);
     try std.testing.expectEqual(@as(usize, 1), counter.runs);
+    try std.testing.expect(outcome.cancelled);
+}
+
+test "a run cancelled between two hooks is marked cancelled, and one cancelled after its last hook is not" {
+    const alloc = std.testing.allocator;
+    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":[\"a\"]},{\"type\":\"command\",\"command\":[\"b\"]}]}]}}";
+    const scripts = [_]Script{
+        .{ .last_arg = "a", .result = .{ .exit = .{ .code = 0 } } },
+        .{ .last_arg = "b", .result = .{ .exit = .{ .code = 0 } } },
+    };
+    var file = try config.parse(alloc, text, .{ .layer = .profile });
+    defer file.deinit(alloc);
+    const hooks = try loadHooks(alloc, &file);
+    defer alloc.free(hooks);
+    const ev: event.Event = .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" };
+
+    // The cancel lands while hook a runs, so hook b never starts.
+    var between = std.atomic.Value(bool).init(false);
+    var fake = Fake{ .scripts = &scripts, .cancel_after_call = &between };
+    defer fake.deinit();
+    const runner = Engine{ .host = fake.asHost() };
+    var outcome = try runner.run(alloc, hooks, ev, &between);
+    defer outcome.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+    try std.testing.expectEqual(@as(usize, 1), outcome.ran);
+    try std.testing.expect(outcome.cancelled);
+
+    // The cancel lands while the last hook runs, and the hook still answers, so every hook gave its answer.
+    var last = std.atomic.Value(bool).init(false);
+    var last_fake = Fake{ .scripts = &scripts, .cancel_after_call = &last, .cancel_after_calls = 2 };
+    defer last_fake.deinit();
+    const last_runner = Engine{ .host = last_fake.asHost() };
+    var finished = try last_runner.run(alloc, hooks, ev, &last);
+    defer finished.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), last_fake.calls.items.len);
+    try std.testing.expect(!finished.cancelled);
+}
+
+test "a run whose cancel lands before a hook that does not match keeps its decision" {
+    const alloc = std.testing.allocator;
+    const text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":[\"a\"]}]},{\"matcher\":\"read_file\",\"hooks\":[{\"type\":\"command\",\"command\":[\"b\"]}]}]}}";
+    const scripts = [_]Script{
+        .{ .last_arg = "a", .result = .{ .exit = .{ .code = 0 } } },
+        .{ .last_arg = "b", .result = .{ .exit = .{ .code = 0 } } },
+    };
+    var file = try config.parse(alloc, text, .{ .layer = .profile });
+    defer file.deinit(alloc);
+    const hooks = try loadHooks(alloc, &file);
+    defer alloc.free(hooks);
+
+    // The cancel lands while hook a runs. Hook b does not match, so no matching hook was left out.
+    var flag = std.atomic.Value(bool).init(false);
+    var fake = Fake{ .scripts = &scripts, .cancel_after_call = &flag };
+    defer fake.deinit();
+    const runner = Engine{ .host = fake.asHost() };
+    var outcome = try runner.run(alloc, hooks, .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" }, &flag);
+    defer outcome.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+    try std.testing.expectEqual(@as(usize, 1), outcome.ran);
+    try std.testing.expect(!outcome.cancelled);
 }
 
 test "a matcher on another event kind tests the value" {
@@ -590,6 +658,9 @@ const Fake = struct {
     calls: std.ArrayList(Call) = .empty,
     clock: u64 = 0,
     traces: std.ArrayList([]u8) = .empty,
+    /// Set to true once `cancel_after_calls` processes have run, as a cancel that lands while a hook runs.
+    cancel_after_call: ?*std.atomic.Value(bool) = null,
+    cancel_after_calls: usize = 1,
 
     fn deinit(self: *Fake) void {
         const alloc = std.testing.allocator;
@@ -620,6 +691,9 @@ const Fake = struct {
     fn runProcess(ctx: *anyopaque, alloc: std.mem.Allocator, request: host.ProcessRequest) std.mem.Allocator.Error!host.ProcessResult {
         const self: *Fake = @ptrCast(@alignCast(ctx));
         try self.record(request);
+        if (self.cancel_after_call) |flag| {
+            if (self.calls.items.len >= self.cancel_after_calls) flag.store(true, .release);
+        }
 
         const command = if (request.argv.len > 0) request.argv[request.argv.len - 1] else "";
         for (self.scripts) |script| {

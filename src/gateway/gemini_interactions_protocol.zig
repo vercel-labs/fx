@@ -3,6 +3,7 @@
 //! The transport owns the connection, headers, deadlines, and credentials;
 //! nothing here does I/O beyond the reader it is handed.
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
@@ -104,7 +105,7 @@ fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
 }
 
 fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
-    var pending: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var pending: collections.StringArrayMap([]const u8) = .empty;
     defer pending.deinit(alloc);
     for (messages) |message| {
         if (message.role == .tool) {
@@ -226,7 +227,7 @@ fn write_request(
             try writer.writeAll(",\"parameters\":");
             switch (function.schema) {
                 .builtin => |schema| try model_tool_schema.writeObjectSchema(alloc, writer, schema),
-                .dynamic => |schema| try std.json.Stringify.value(schema, .{}, writer),
+                .dynamic => |schema| try text_utils.writeJsonCompact(schema, writer),
             }
             try writer.writeByte('}');
         }
@@ -234,7 +235,7 @@ fn write_request(
     }
     if (request.response_format) |format| {
         try writer.writeAll(",\"response_format\":{\"type\":\"text\",\"mime_type\":\"application/json\",\"schema\":");
-        try std.json.Stringify.value(format.schema, .{}, writer);
+        try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeByte('}');
     }
     try write_generation_config(writer, request, options, functions.len != 0);
@@ -345,7 +346,7 @@ fn write_assistant(
         defer parsed.deinit();
         for (parsed.value.array.items) |step| {
             try write_comma(writer, first);
-            try std.json.Stringify.value(step, .{}, writer);
+            try text_utils.writeJsonCompact(step, writer);
         }
     }
     if (non_empty(message.content)) |text| {
@@ -412,7 +413,7 @@ fn write_comma(writer: *std.Io.Writer, first: *bool) !void {
 
 fn write_json_string(writer: *std.Io.Writer, prefix: []const u8, value: []const u8) !void {
     try writer.writeAll(prefix);
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
 fn write_text_block(writer: *std.Io.Writer, text: []const u8) !void {
@@ -426,7 +427,7 @@ fn write_image_block(writer: *std.Io.Writer, media_type: []const u8, bytes: []co
     var offset: usize = 0;
     while (offset < bytes.len) {
         const end = @min(offset + 3 * 1024, bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, bytes[offset..end]);
         offset = end;
     }
     try writer.writeAll("\"}");
@@ -1951,7 +1952,13 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly" {
+    // Each stream read a byte at a time, 7 bytes at a time, and 64 bytes at a time.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 64 }} };
     try std.testing.fuzz({}, fuzzConsumeStream, .{
-        .corpus = &(@import("fuzz_seed").slices(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n" }) ++ @import("fuzz_corpus").gemini_interactions_stream.*),
+        .corpus = &(@import("fuzz_seed").slicesThen(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n" }, tails) ++ @import("fuzz_corpus").gemini_interactions_stream.*),
     });
+}
+
+test "every saved input of the gemini_interactions_stream fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gemini_interactions_stream);
 }

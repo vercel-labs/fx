@@ -144,6 +144,9 @@ jobs:
       - name: Audit public surface
         run: ./scripts/check-public-surface.sh
 
+      - name: Test the public surface audit
+        run: python3 -m unittest scripts.tests.test_check_public_surface
+
       - name: Check compactor boundary
         run: ./scripts/check-compactor-boundary.sh
 
@@ -159,6 +162,15 @@ jobs:
       - name: Check continuation boundary
         run: ./scripts/check-continuation-boundary.sh
 
+      - name: Check child environment boundary
+        run: ./scripts/check-child-env-boundary.sh
+
+      - name: Check team readiness boundary
+        run: ./scripts/check-team-readiness-boundary.sh
+
+      - name: Check toolbox name boundary
+        run: ./scripts/check-toolbox-boundary.sh
+
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
 
@@ -170,6 +182,12 @@ jobs:
 
       - name: Check mod store boundary
         run: ./scripts/check-mods-store-boundary.sh
+
+      - name: Check for unused imports
+        run: ./scripts/check-unused-imports.sh
+
+      - name: Test the unused import check
+        run: python3 -m unittest scripts.tests.test_check_unused_imports
 
       - name: Model-check request recovery
         run: |
@@ -194,7 +212,7 @@ jobs:
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
       - name: Model-check ACP EOF outbound requests
-        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b design-a-libfx
       - name: Model-check web_fetch DNS cancellation
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/web_fetch_dns/check.sh design-b design-a
       - name: Model-check terminal hang-up
@@ -232,14 +250,14 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes
 
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
 
       # The PGSO workflows run this file too, but only nightly and in releases.
       - name: Test the PGSO workflow and setup contracts
-        run: python3 -m unittest scripts.pgso.tests.test_distributed
+        run: python3 -m unittest scripts.pgso.tests.test_distributed scripts.pgso.tests.test_addon
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test
@@ -328,7 +346,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
+    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -337,7 +355,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 15 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 16 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -505,9 +523,9 @@ jobs:
           version: "0.17.1"
           cache-key: ci-sdk-napi-${{ matrix.platform }}
 
-      - name: Build N-API addon (ReleaseSafe)
+      - name: Build N-API addon
         run: |
-          zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe ${{ matrix.target_flags }}
+          zig build libfx-napi -Dnapi-surface=core ${{ matrix.target_flags }}
           mkdir -p native-addons
           cp zig-out/lib/libfx.node native-addons/libfx.${{ matrix.platform }}.node
 
@@ -523,7 +541,7 @@ jobs:
       # build, which keeps the function names the shipped module leaves out.
       - name: Build the addon with function names
         if: matrix.platform == 'linux-x64'
-        run: zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe ${{ matrix.target_flags }} -Dlibfx-symbols=true --prefix zig-out/size-report
+        run: zig build libfx-napi -Dnapi-surface=core ${{ matrix.target_flags }} -Dlibfx-symbols=true --prefix zig-out/size-report
 
       - name: Share it with SDK package guards
         if: matrix.platform == 'linux-x64'
@@ -533,6 +551,89 @@ jobs:
           path: zig-out/size-report/lib/libfx.node
           if-no-files-found: error
           retention-days: 1
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # The Linux addons publish-libfx.yml ships: ReleaseSafe, then made smaller
+  # with a profile trained on the runner (scripts/pgso/addon.py). Training runs
+  # the instrumented addon, so each one builds on a runner of its architecture.
+  # The macOS addons ship the ReleaseSafe build that sdk-napi builds.
+  sdk-napi-pgso:
+    name: SDK build (N-API PGSO, ${{ matrix.platform }})
+    if: ${{ !inputs.dev_gate }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The pinned LLVM's linker needs Ubuntu 24.04's libxml2, as in the PGSO workflows.
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target_flags: -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target_flags: -Dtarget=aarch64-linux-gnu.2.34 -Dcpu=baseline
+    steps:
+      - uses: actions/checkout@v4
+
+      # build.zig locates node_api.h through the node on PATH.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-sdk-napi-pgso-${{ matrix.platform }}
+
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      - name: Train and build the addon
+        run: python3 -m scripts.pgso.addon build --llvm-bin "${{ steps.llvm.outputs.llvm-bin }}" --output-dir "$RUNNER_TEMP/addon" --target-flags "${{ matrix.target_flags }}"
+
+      - name: Test the addon
+        run: |
+          mkdir -p zig-out/lib
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" zig-out/lib/libfx.node
+          npm run --prefix sdk test:node-napi
+
+      - name: Hold the addon within 10% of the ReleaseSafe build's speed
+        run: python3 -m scripts.pgso.addon measure --control "$RUNNER_TEMP/addon/control/libfx.node" --candidate "$RUNNER_TEMP/addon/candidate/libfx.node" --output-dir "$RUNNER_TEMP/addon-speed"
+
+      - name: Name the addon for package discovery
+        run: |
+          mkdir -p native-addons
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" native-addons/libfx.${{ matrix.platform }}.node
+
+      - name: Share the addon with SDK package guards
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-addon-pgso-${{ matrix.platform }}
+          path: native-addons/libfx.${{ matrix.platform }}.node
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Keep the build and speed evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: addon-pgso-evidence-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/addon/manifest.json
+            ${{ runner.temp }}/addon/logs
+            ${{ runner.temp }}/addon-speed/manifest.json
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -865,7 +966,7 @@ jobs:
   sdk-package-guards:
     name: SDK package guards
     if: ${{ !inputs.dev_gate }}
-    needs: [sdk-wasm, sdk-napi]
+    needs: [sdk-wasm, sdk-napi, sdk-napi-pgso]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # The size check downloads the base commit's sizes (actions) and reads a
@@ -905,10 +1006,18 @@ jobs:
           name: sdk-wasm
           path: zig-out/bin
 
-      - name: Download native addons
+      - name: Download the macOS addons
         uses: actions/download-artifact@v4
         with:
-          pattern: sdk-napi-*
+          pattern: sdk-napi-darwin-*
+          path: native-addons
+          merge-multiple: true
+
+      # The profile-guided builds publish-libfx.yml ships for Linux.
+      - name: Download the Linux addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-addon-pgso-*
           path: native-addons
           merge-multiple: true
 
@@ -1435,7 +1544,9 @@ jobs:
           bun-version: "1.3.14"
 
       - name: Install E2E system dependencies
-        timeout-minutes: 17
+        # Covers the worst case of the mirror fallback: every apt call with its
+        # retries and kill delay, one after another.
+        timeout-minutes: 24
         run: |
           missing=()
           command -v tmux >/dev/null 2>&1 || missing+=(tmux)
@@ -1456,22 +1567,45 @@ jobs:
               done
               return 1
             }
-            # The Azure mirror can stall after APT has already fetched release
-            # metadata from the direct Ubuntu fallback. Prefer that fallback
-            # for the whole update when the runner's mirror list provides it.
-            if [ -f /etc/apt/apt-mirrors.txt ] &&
-              grep -Eq '^https?://(archive|ports)\.ubuntu\.com/' /etc/apt/apt-mirrors.txt
+            apt_update() {
+              sudo timeout --kill-after=15s 4m apt-get \
+                -o Acquire::Retries=3 \
+                -o Acquire::http::Timeout=30 \
+                -o Acquire::https::Timeout=30 \
+                update
+            }
+            apt_install() {
+              sudo timeout --kill-after=15s 3m apt-get \
+                -o Dpkg::Use-Pty=0 \
+                install -y "${missing[@]}"
+            }
+            use_runner_mirrors() {
+              printf 'The direct Ubuntu mirror failed; updating with the runner mirror list\n' >&2
+              sudo cp "$RUNNER_TEMP/apt-mirrors.txt" "$mirrors"
+              retry apt_update
+            }
+            # Installs the missing packages. When the runner's mirror list has a
+            # direct Ubuntu mirror, the update and the first install use only that
+            # mirror, because the Azure mirror can stall after APT fetched its
+            # metadata from the direct one. If either fails, the full runner list
+            # is restored, the update runs again with retries, and the install is
+            # retried. Without that list, the update and the install use retries.
+            mirrors=/etc/apt/apt-mirrors.txt
+            if [ -f "$mirrors" ] &&
+              grep -Eq '^https?://(archive|ports)\.ubuntu\.com/' "$mirrors"
             then
-              sudo sed -i '/:\/\/azure\..*ubuntu\.com\//d' /etc/apt/apt-mirrors.txt
+              cp "$mirrors" "$RUNNER_TEMP/apt-mirrors.txt"
+              sudo sed -i '/:\/\/azure\..*ubuntu\.com\//d' "$mirrors"
+              if apt_update; then
+                apt_install || { use_runner_mirrors; retry apt_install; }
+              else
+                use_runner_mirrors
+                retry apt_install
+              fi
+            else
+              retry apt_update
+              retry apt_install
             fi
-            retry sudo timeout --kill-after=15s 4m apt-get \
-              -o Acquire::Retries=3 \
-              -o Acquire::http::Timeout=30 \
-              -o Acquire::https::Timeout=30 \
-              update
-            retry sudo timeout --kill-after=15s 3m apt-get \
-              -o Dpkg::Use-Pty=0 \
-              install -y "${missing[@]}"
           fi
           printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
           tmux -V
@@ -1603,6 +1737,7 @@ jobs:
           scripts=(
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
+            scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
             scripts/check-hooks-boundary.sh
@@ -1612,6 +1747,9 @@ jobs:
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
+            scripts/check-team-readiness-boundary.sh
+            scripts/check-toolbox-boundary.sh
+            scripts/check-unused-imports.sh
             scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
@@ -1639,6 +1777,7 @@ jobs:
             tests/tla/session/check.sh
             tests/tla/session_title/check.sh
             tests/tla/subagent/check.sh
+            tests/tla/team_readiness/check.sh
             tests/tla/terminal/check.sh
             tests/tla/terminal_hangup/check.sh
             tests/tla/transcript_window/check.sh

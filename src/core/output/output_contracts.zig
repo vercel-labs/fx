@@ -99,7 +99,7 @@ pub const HookListSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.print("{{\"kind\":\"hook_list\",\"enabled\":{},\"workspace\":", .{self.enabled});
-        try std.json.Stringify.value(self.workspace, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.workspace, &out.writer);
         try out.writer.print(",\"trust_refused\":{},\"hooks\":[", .{self.trust_refused});
         for (self.hooks, 0..) |hook, index| {
             if (index > 0) try out.writer.writeByte(',');
@@ -111,11 +111,11 @@ pub const HookListSnapshot = struct {
         for (self.problems, 0..) |problem, index| {
             if (index > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"file\":");
-            try std.json.Stringify.value(problem.file, .{}, &out.writer);
+            try text_utils.writeJsonCompact(problem.file, &out.writer);
             try out.writer.writeAll(",\"where\":");
-            try std.json.Stringify.value(problem.where, .{}, &out.writer);
+            try text_utils.writeJsonCompact(problem.where, &out.writer);
             try out.writer.writeAll(",\"message\":");
-            try std.json.Stringify.value(problem.message, .{}, &out.writer);
+            try text_utils.writeJsonCompact(problem.message, &out.writer);
             try out.writer.writeByte('}');
         }
         try out.writer.writeAll("]}");
@@ -183,15 +183,15 @@ pub const HookShowSnapshot = struct {
         try out.writer.writeAll("{\"kind\":\"hook_show\",\"hook\":{");
         try writeHookRowFields(&out.writer, self.hook);
         try out.writer.writeAll(",\"type\":");
-        try std.json.Stringify.value(self.hook_type, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.hook_type, &out.writer);
         try out.writer.writeAll(",\"timeout_seconds\":");
         try writeSeconds(&out.writer, self.timeout_ms);
         try out.writer.writeAll(",\"on_failure\":");
-        try std.json.Stringify.value(self.on_failure, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.on_failure, &out.writer);
         try out.writer.writeAll(",\"named_files\":[");
         for (self.named_files, 0..) |file, index| {
             if (index > 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(file, .{}, &out.writer);
+            try text_utils.writeJsonCompact(file, &out.writer);
         }
         try out.writer.writeAll("],\"named_files_dropped\":");
         try out.writer.print("{d}", .{self.named_files_dropped});
@@ -264,20 +264,20 @@ pub const HookLogSnapshot = struct {
         defer out.deinit();
         const w = &out.writer;
         try w.writeAll("{\"kind\":\"hook_log\",\"file\":");
-        try std.json.Stringify.value(self.file, .{}, w);
+        try text_utils.writeJsonCompact(self.file, w);
         try w.writeAll(",\"entries\":[");
         for (self.entries, 0..) |entry, index| {
             if (index > 0) try w.writeByte(',');
             try w.print("{{\"time_ms\":{d},\"event\":", .{entry.time_ms});
-            try std.json.Stringify.value(entry.event, .{}, w);
+            try text_utils.writeJsonCompact(entry.event, w);
             try w.writeAll(",\"match\":");
             try writeJsonOptionalString(w, entry.match);
             try w.writeAll(",\"surface\":");
-            try std.json.Stringify.value(entry.surface, .{}, w);
+            try text_utils.writeJsonCompact(entry.surface, w);
             try w.writeAll(",\"session_id\":");
             try writeJsonOptionalString(w, entry.session_id);
             try w.print(",\"ran\":{d},\"decision\":", .{entry.ran});
-            try std.json.Stringify.value(entry.decision, .{}, w);
+            try text_utils.writeJsonCompact(entry.decision, w);
             try w.writeAll(",\"decided_by\":");
             try writeJsonOptionalString(w, entry.decided_by);
             try w.writeAll(",\"reason\":");
@@ -397,9 +397,9 @@ pub const HookTestSnapshot = struct {
         defer out.deinit();
         const w = &out.writer;
         try w.writeAll("{\"kind\":\"hook_test\",\"event\":");
-        try std.json.Stringify.value(self.event, .{}, w);
+        try text_utils.writeJsonCompact(self.event, w);
         try w.print(",\"ran\":{d},\"decision\":", .{self.ran});
-        try std.json.Stringify.value(self.decision, .{}, w);
+        try text_utils.writeJsonCompact(self.decision, w);
         try w.writeAll(",\"reason\":");
         try writeJsonOptionalString(w, self.reason);
         try w.writeAll(",\"decided_by\":");
@@ -409,7 +409,7 @@ pub const HookTestSnapshot = struct {
             if (self.updated_input_is_json) {
                 try w.writeAll(text);
             } else {
-                try std.json.Stringify.value(text, .{}, w);
+                try text_utils.writeJsonCompact(text, w);
             }
         } else {
             try w.writeAll("null");
@@ -426,11 +426,11 @@ pub const HookTestSnapshot = struct {
         for (self.notices, 0..) |notice, index| {
             if (index > 0) try w.writeByte(',');
             try w.writeAll("{\"kind\":");
-            try std.json.Stringify.value(notice.kind, .{}, w);
+            try text_utils.writeJsonCompact(notice.kind, w);
             try w.writeAll(",\"hook_id\":");
-            try std.json.Stringify.value(notice.hook_id, .{}, w);
+            try text_utils.writeJsonCompact(notice.hook_id, w);
             try w.writeAll(",\"text\":");
-            try std.json.Stringify.value(notice.text, .{}, w);
+            try text_utils.writeJsonCompact(notice.text, w);
             try w.writeByte('}');
         }
         try w.print("],\"trust_refused\":{},\"skipped_waiting\":{d}}}", .{ self.trust_refused, self.skipped_waiting });
@@ -474,7 +474,7 @@ pub const HookTestSnapshot = struct {
 /// Writes a string as JSON, or `null` when it is absent.
 fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
     if (value) |text| {
-        try std.json.Stringify.value(text, .{}, writer);
+        try text_utils.writeJsonCompact(text, writer);
     } else {
         try writer.writeAll("null");
     }
@@ -513,12 +513,12 @@ pub const HookTrustSnapshot = struct {
         try out.writer.writeAll("{\"kind\":\"hook_trust\",\"trusted\":[");
         for (self.trusted, 0..) |id, index| {
             if (index > 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(id, &out.writer);
         }
         try out.writer.writeAll("]");
         if (self.by_agent) try out.writer.writeAll(",\"trusted_by\":\"agent\"");
         try out.writer.writeAll(",\"file\":");
-        try std.json.Stringify.value(self.file, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.file, &out.writer);
         try out.writer.writeByte('}');
         return try out.toOwnedSlice();
     }
@@ -567,9 +567,9 @@ pub const HookStateSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.writeAll("{\"kind\":\"hook_state\",\"id\":");
-        try std.json.Stringify.value(self.id, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.id, &out.writer);
         try out.writer.print(",\"disabled\":{},\"file\":", .{self.disabled});
-        try std.json.Stringify.value(self.file, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.file, &out.writer);
         try out.writer.writeByte('}');
         return try out.toOwnedSlice();
     }
@@ -591,21 +591,21 @@ pub const HookStateSnapshot = struct {
 /// The fields a hook row shares between list and show, without the braces.
 fn writeHookRowFields(writer: *std.Io.Writer, hook: HookRow) !void {
     try writer.writeAll("\"id\":");
-    try std.json.Stringify.value(hook.id, .{}, writer);
+    try text_utils.writeJsonCompact(hook.id, writer);
     try writer.writeAll(",\"event\":");
-    try std.json.Stringify.value(hook.event, .{}, writer);
+    try text_utils.writeJsonCompact(hook.event, writer);
     try writer.writeAll(",\"matcher\":");
     if (hook.matcher) |matcher| {
-        try std.json.Stringify.value(matcher, .{}, writer);
+        try text_utils.writeJsonCompact(matcher, writer);
     } else {
         try writer.writeAll("null");
     }
     try writer.writeAll(",\"command\":");
-    try std.json.Stringify.value(hook.command, .{}, writer);
+    try text_utils.writeJsonCompact(hook.command, writer);
     try writer.writeAll(",\"layer\":");
-    try std.json.Stringify.value(hook.layer, .{}, writer);
+    try text_utils.writeJsonCompact(hook.layer, writer);
     try writer.writeAll(",\"file\":");
-    try std.json.Stringify.value(hook.file, .{}, writer);
+    try text_utils.writeJsonCompact(hook.file, writer);
     try writer.print(",\"status\":\"{s}\"", .{@tagName(hook.status)});
     if (hook.trusted_by_agent and hook.status == .trusted) try writer.writeAll(",\"trusted_by\":\"agent\"");
 }
@@ -737,11 +737,11 @@ pub const CommandFailureSnapshot = struct {
         defer out.deinit();
 
         try out.writer.writeAll("{\"kind\":");
-        try std.json.Stringify.value(self.kind, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.kind, &out.writer);
         try out.writer.writeAll(",\"error\":");
-        try std.json.Stringify.value(self.message, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.message, &out.writer);
         try out.writer.writeAll(",\"code\":");
-        try std.json.Stringify.value(self.code, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.code, &out.writer);
         try out.writer.writeByte('}');
         return try out.toOwnedSlice();
     }
@@ -941,13 +941,13 @@ pub const UsageSnapshot = struct {
             .grok => "grok",
             .member, .api_key => "ai_gateway",
         }});
-        try std.json.Stringify.value(v.period.label(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(v.period.label(), &out.writer);
         try out.writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(@tagName(s.status), .{}, &out.writer);
+        try text_utils.writeJsonCompact(@tagName(s.status), &out.writer);
         try out.writer.writeAll(",\"reason\":");
         switch (s.status) {
-            .failed => |f| try std.json.Stringify.value(@tagName(f), .{}, &out.writer),
-            .unavailable => |u| try std.json.Stringify.value(@tagName(u), .{}, &out.writer),
+            .failed => |f| try text_utils.writeJsonCompact(@tagName(f), &out.writer),
+            .unavailable => |u| try text_utils.writeJsonCompact(@tagName(u), &out.writer),
             .ready, .fetching => try out.writer.writeAll("null"),
         }
         try out.writer.writeAll(",\"fetched_at_ms\":");
@@ -955,7 +955,7 @@ pub const UsageSnapshot = struct {
         try out.writer.writeAll(",\"budget\":");
         if (v.budget) |b| {
             try out.writer.print("{{\"limit\":{d},\"spent\":{d},\"period\":", .{ b.limit, b.spent });
-            try std.json.Stringify.value(@tagName(b.period), .{}, &out.writer);
+            try text_utils.writeJsonCompact(@tagName(b.period), &out.writer);
             try out.writer.writeByte('}');
         } else try out.writer.writeAll("null");
         try out.writer.writeAll(",\"totals\":");
@@ -964,15 +964,15 @@ pub const UsageSnapshot = struct {
         for (v.models, 0..) |model, index| {
             if (index > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"model\":");
-            try std.json.Stringify.value(model.model, .{}, &out.writer);
+            try text_utils.writeJsonCompact(model.model, &out.writer);
             try out.writer.writeAll(",\"totals\":");
             try writeUsageTotalsJson(&out.writer, model.totals);
             try out.writer.writeByte('}');
         }
         try out.writer.writeAll("],\"codex\":");
-        try std.json.Stringify.value(s.codex_usage, .{}, &out.writer);
+        try text_utils.writeJsonCompact(s.codex_usage, &out.writer);
         try out.writer.writeAll(",\"grok\":");
-        try std.json.Stringify.value(s.grok_usage, .{}, &out.writer);
+        try text_utils.writeJsonCompact(s.grok_usage, &out.writer);
         try out.writer.writeByte('}');
         return try out.toOwnedSlice();
     }
@@ -1172,20 +1172,20 @@ pub const ConfigSnapshot = struct {
         for (self.entries, 0..) |entry, index| {
             if (index > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"key\":");
-            try std.json.Stringify.value(entry.key, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.key, &out.writer);
             try out.writer.writeAll(",\"value\":");
-            try std.json.Stringify.value(entry.value, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.value, &out.writer);
             try out.writer.print(",\"origin\":\"{s}\"", .{@tagName(entry.origin)});
             if (entry.origin == .env) {
                 try out.writer.writeAll(",\"variable\":");
-                try std.json.Stringify.value(entry.variable.?, .{}, &out.writer);
+                try text_utils.writeJsonCompact(entry.variable.?, &out.writer);
             } else if (entry.origin != .default) {
                 try out.writer.writeAll(",\"file\":");
-                try std.json.Stringify.value(if (entry.origin == .project) ".fx.json" else profile_paths.displayText("~/.fx/settings.json"), .{}, &out.writer);
+                try text_utils.writeJsonCompact(if (entry.origin == .project) ".fx.json" else profile_paths.displayText("~/.fx/settings.json"), &out.writer);
             }
             if (entry.origin == .workspace) {
                 try out.writer.writeAll(",\"workspace\":");
-                try std.json.Stringify.value(self.workspace_root, .{}, &out.writer);
+                try text_utils.writeJsonCompact(self.workspace_root, &out.writer);
             }
             try out.writer.writeByte('}');
         }
@@ -1197,11 +1197,11 @@ pub const ConfigSnapshot = struct {
             if (unknown.key.parent != null) try out.writer.writeByte('.');
             try std.json.Stringify.encodeJsonStringChars(unknown.key.name, .{}, &out.writer);
             try out.writer.writeAll("\",\"file\":");
-            try std.json.Stringify.value(unknown.file, .{}, &out.writer);
+            try text_utils.writeJsonCompact(unknown.file, &out.writer);
             try out.writer.writeAll(",\"workspace\":");
-            try std.json.Stringify.value(unknown.key.workspace, .{}, &out.writer);
+            try text_utils.writeJsonCompact(unknown.key.workspace, &out.writer);
             try out.writer.writeAll(",\"suggestion\":");
-            try std.json.Stringify.value(unknown.suggestion, .{}, &out.writer);
+            try text_utils.writeJsonCompact(unknown.suggestion, &out.writer);
             try out.writer.writeByte('}');
         }
         try out.writer.writeAll("]}");
@@ -1234,11 +1234,11 @@ pub const ConfigChangeSnapshot = struct {
             },
             .json => {
                 try out.writer.print("{{\"kind\":\"config\",\"action\":\"{s}\",\"key\":", .{if (self.unset) "unset" else "set"});
-                try std.json.Stringify.value(self.key, .{}, &out.writer);
+                try text_utils.writeJsonCompact(self.key, &out.writer);
                 try out.writer.writeAll(",\"value\":");
-                try std.json.Stringify.value(self.value orelse .null, .{}, &out.writer);
+                try text_utils.writeJsonCompact(self.value orelse .null, &out.writer);
                 try out.writer.print(",\"changed\":{},\"file\":", .{self.changed});
-                try std.json.Stringify.value(profile_paths.displayText("~/.fx/settings.json"), .{}, &out.writer);
+                try text_utils.writeJsonCompact(profile_paths.displayText("~/.fx/settings.json"), &out.writer);
                 try out.writer.writeByte('}');
             },
         }
@@ -1259,7 +1259,7 @@ fn writeConfigValue(writer: *std.Io.Writer, alloc: Allocator, value: std.json.Va
         .array, .object => {
             var json: std.Io.Writer.Allocating = .init(alloc);
             defer json.deinit();
-            try std.json.Stringify.value(value, .{}, &json.writer);
+            try text_utils.writeJsonCompact(value, &json.writer);
             try writeTerminalSafe(writer, alloc, json.written());
         },
     }
@@ -1376,15 +1376,15 @@ pub const WorkspaceSnapshot = struct {
         const action = if (self.mutation) |mutation| mutation.action else "list";
         const changed = if (self.mutation) |mutation| mutation.saved_changed or mutation.runtime_changed else false;
         try out.writer.writeAll("{\"kind\":\"workspace\",\"action\":");
-        try std.json.Stringify.value(action, .{}, &out.writer);
+        try text_utils.writeJsonCompact(action, &out.writer);
         try out.writer.print(",\"changed\":{}", .{changed});
         try out.writer.writeAll(",\"primary_directory\":");
-        try std.json.Stringify.value(self.primary_directory, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.primary_directory, &out.writer);
         try out.writer.print(",\"saved_suppressed\":{},\"limit\":{d}", .{ self.saved_suppressed, workspace_access.max_additional_directories });
         if (self.mutation) |mutation| {
             if (mutation.path) |path| {
                 try out.writer.writeAll(",\"path\":");
-                try std.json.Stringify.value(path, .{}, &out.writer);
+                try text_utils.writeJsonCompact(path, &out.writer);
             }
             try out.writer.print(",\"saved_changed\":{},\"runtime_changed\":{},\"launch_flag_can_restore\":{}", .{
                 mutation.saved_changed,
@@ -1396,7 +1396,7 @@ pub const WorkspaceSnapshot = struct {
         for (self.additional_directories, 0..) |entry, index| {
             if (index > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"path\":");
-            try std.json.Stringify.value(entry.path, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.path, &out.writer);
             try out.writer.print(",\"saved\":{},\"command_line\":{},\"available\":{},\"active\":{}}}", .{
                 entry.saved,
                 entry.command_line,
@@ -1547,11 +1547,11 @@ pub const McpLocalSnapshot = struct {
         try writer.writeAll("],\"configuration_issues\":[");
         for (self.configuration_issues, 0..) |issue, index| {
             if (index > 0) try writer.writeByte(',');
-            try std.json.Stringify.value(issue.message, .{}, writer);
+            try text_utils.writeJsonCompact(issue.message, writer);
         }
         try writer.writeAll("],\"inspection_error\":");
         if (self.inspection_error) |error_name| {
-            try std.json.Stringify.value(error_name, .{}, writer);
+            try text_utils.writeJsonCompact(error_name, writer);
         } else {
             try writer.writeAll("null");
         }
@@ -1788,7 +1788,7 @@ pub const ModShowSnapshot = struct {
         try out.writer.print("{s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.name, 128)).bytes});
         try out.writer.print("  status       {s}\n", .{self.status});
         if (self.version) |v| try out.writer.print("  version      {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, v, 128)).bytes});
-        if (self.description.len > 0) try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
+        if (std.mem.trim(u8, self.description, &std.ascii.whitespace).len > 0) try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
         if (self.source) |s| try out.writer.print("  source       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, s, 1024)).bytes});
         if (self.ref) |r| try out.writer.print("  ref          {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, r, 256)).bytes});
         if (self.commit) |c| try out.writer.print("  commit       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, c, 64)).bytes});
@@ -1866,7 +1866,7 @@ pub const ModInstallPreviewSnapshot = struct {
         if (self.commit) |c| {
             try out.writer.print("  commit       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, c, 64)).bytes});
         }
-        if (self.description.len > 0) {
+        if (std.mem.trim(u8, self.description, &std.ascii.whitespace).len > 0) {
             try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
         }
         try writeModProvidersText(&out.writer, arena, self.providers);
@@ -2107,6 +2107,9 @@ pub const StatusSnapshot = struct {
     /// The session modes ACP offers and the one a new session starts in,
     /// when the caller has a mode registry with modes.
     modes: ?SessionModes = null,
+    /// The slash commands ACP offers, so a client can show them before an
+    /// ACP session exists. Empty when omitted.
+    commands: []const SessionCommand = &.{},
     workspace_root: []const u8,
     /// The interactive shell's session, which only the `/status` panel
     /// shows. `fx status` runs outside any session and leaves it null.
@@ -2127,6 +2130,15 @@ pub const StatusSnapshot = struct {
     pub const SessionModes = struct {
         current: []const u8,
         all: []const mode_contract.ModeSpec,
+    };
+
+    pub const SessionCommand = struct {
+        name: []const u8,
+        description: []const u8,
+    };
+
+    pub const native_acp_commands = [_]SessionCommand{
+        .{ .name = "compact", .description = "Summarize context into a fresh window" },
     };
 
     pub const ShellSession = union(enum) {
@@ -2206,13 +2218,15 @@ pub const StatusSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
 
-        try out.writer.print("[status] model={s}\n", .{self.model});
+        // Ids, names, and paths are outside text, so their escapes show as
+        // text, as in the `/status` panel (R4.6).
+        try out.writer.print("[status] model={f}\n", .{text_utils.terminalSafe(self.model)});
         if (self.model_origin) |origin| try out.writer.print("[status] model_origin={s}\n", .{origin});
         if (self.effort) |*effort| try out.writer.print("[status] effort={s}\n", .{effort.label()});
         if (self.provider != .gateway) {
-            try out.writer.print("[status] model_source={s}\n", .{providerDisplayName(&self.provider)});
+            try out.writer.print("[status] model_source={f}\n", .{text_utils.terminalSafe(providerDisplayName(&self.provider))});
         }
-        if (self.provider_endpoint) |endpoint| try out.writer.print("[status] provider_endpoint={s}\n", .{endpoint});
+        if (self.provider_endpoint) |endpoint| try out.writer.print("[status] provider_endpoint={f}\n", .{text_utils.terminalSafe(endpoint)});
         try out.writer.print("[status] update_channel={s}\n", .{self.update_channel});
         try out.writer.print("[status] build_channel={s}\n", .{self.build_channel});
         if (self.build_revision.len > 0) {
@@ -2235,24 +2249,25 @@ pub const StatusSnapshot = struct {
                 .{warning.additional_matches},
             );
         }
-        try out.writer.print("[status] auth={s}\n", .{self.auth.activeSourceLabel()});
+        try out.writer.print("[status] auth={f}\n", .{text_utils.terminalSafe(self.auth.activeSourceLabel())});
         if (self.provider != .gateway) {
-            try out.writer.writeAll("[status] connected_providers=");
-            try self.writeConnections(&out.writer);
-            try out.writer.writeByte('\n');
+            var connections: std.Io.Writer.Allocating = .init(alloc);
+            defer connections.deinit();
+            try self.writeConnections(&connections.writer);
+            try out.writer.print("[status] connected_providers={f}\n", .{text_utils.terminalSafe(connections.written())});
         }
         try out.writer.print("[status] auth_refreshable={}\n", .{self.auth.refreshable()});
         if (self.auth.expired) try out.writer.writeAll("[status] auth_expired=true\n");
         if (self.auth_help) |help| {
-            try out.writer.print("[status] auth_help={s}\n", .{help});
+            try out.writer.print("[status] auth_help={f}\n", .{text_utils.terminalSafe(help)});
         }
         if (self.auth.team) |team| {
-            try out.writer.print("[status] team={s}\n", .{team});
+            try out.writer.print("[status] team={f}\n", .{text_utils.terminalSafe(team)});
         }
         try out.writer.print("[status] permission_mode={s}\n", .{permissions.permissionModeDisplayLabel(self.permission_mode)});
-        try out.writer.print("[status] workspace={s}\n", .{self.workspace_root});
+        try out.writer.print("[status] workspace={f}\n", .{text_utils.terminalSafe(self.workspace_root)});
         try writeHooksText(&out.writer, self.hooks);
-        if (self.fx_home) |path| try out.writer.print("[status] fx_home={s}\n", .{path});
+        if (self.fx_home) |path| try out.writer.print("[status] fx_home={f}\n", .{text_utils.terminalSafe(path)});
         try out.writer.print("[status] history_turns={d}\n", .{self.history_turns});
         try out.writer.print("[status] session_permission_grants={d}\n", .{self.session_permission_grants});
         try out.writer.print("[status] agent_step_limit={d}\n", .{self.agent_step_limit});
@@ -2283,39 +2298,39 @@ pub const StatusSnapshot = struct {
 
     pub fn writeJson(self: StatusSnapshot, writer: *std.Io.Writer) !void {
         try writer.writeAll("{\"kind\":\"status\",\"model\":");
-        try std.json.Stringify.value(self.model, .{}, writer);
+        try text_utils.writeJsonCompact(self.model, writer);
         if (self.model_origin) |origin| {
             try writer.writeAll(",\"model_origin\":");
-            try std.json.Stringify.value(origin, .{}, writer);
+            try text_utils.writeJsonCompact(origin, writer);
         }
         if (self.effort) |*effort| {
             try writer.writeAll(",\"effort\":");
-            try std.json.Stringify.value(effort.label(), .{}, writer);
+            try text_utils.writeJsonCompact(effort.label(), writer);
         }
         if (self.provider != .gateway) {
             try writer.writeAll(",\"model_source\":");
-            try std.json.Stringify.value(providerDisplayName(&self.provider), .{}, writer);
+            try text_utils.writeJsonCompact(providerDisplayName(&self.provider), writer);
         }
         if (self.provider_endpoint) |endpoint| {
             try writer.writeAll(",\"provider_endpoint\":");
-            try std.json.Stringify.value(endpoint, .{}, writer);
+            try text_utils.writeJsonCompact(endpoint, writer);
         }
         try writer.writeAll(",\"update_channel\":");
-        try std.json.Stringify.value(self.update_channel, .{}, writer);
+        try text_utils.writeJsonCompact(self.update_channel, writer);
         try writer.writeAll(",\"build_channel\":");
-        try std.json.Stringify.value(self.build_channel, .{}, writer);
+        try text_utils.writeJsonCompact(self.build_channel, writer);
         try writer.writeAll(",\"build_revision\":");
-        try std.json.Stringify.value(self.build_revision, .{}, writer);
+        try text_utils.writeJsonCompact(self.build_revision, writer);
         if (self.mcp_config_error) |error_name| {
             try writer.writeAll(",\"mcp_config_error\":");
-            try std.json.Stringify.value(error_name, .{}, writer);
+            try text_utils.writeJsonCompact(error_name, writer);
         }
         if (self.mcp_config_warning) |warning| {
             try writer.writeAll(",\"mcp_config_warning\":{\"cause\":");
-            try std.json.Stringify.value(@tagName(warning.cause), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(warning.cause), writer);
             try writer.writeAll(",\"key\":");
             if (warning.key()) |key| {
-                try std.json.Stringify.value(key, .{}, writer);
+                try text_utils.writeJsonCompact(key, writer);
             } else {
                 try writer.writeAll("null");
             }
@@ -2325,32 +2340,32 @@ pub const StatusSnapshot = struct {
             );
         }
         try writer.writeAll(",\"auth\":");
-        try std.json.Stringify.value(self.auth.activeSourceLabel(), .{}, writer);
+        try text_utils.writeJsonCompact(self.auth.activeSourceLabel(), writer);
         if (self.provider != .gateway) {
             try writer.writeAll(",\"connected_providers\":[");
             var wrote_provider = false;
             if (self.provider == .configured and self.auth.active_source == .configured) {
-                try std.json.Stringify.value(self.provider.label(), .{}, writer);
+                try text_utils.writeJsonCompact(self.provider.label(), writer);
                 wrote_provider = true;
             }
             if (gatewayProviderConnected(self.auth)) {
                 if (wrote_provider) try writer.writeByte(',');
-                try std.json.Stringify.value("vercel-ai-gateway", .{}, writer);
+                try text_utils.writeJsonCompact("vercel-ai-gateway", writer);
                 wrote_provider = true;
             }
             if (chatGptProviderConnected(self.auth)) {
                 if (wrote_provider) try writer.writeByte(',');
-                try std.json.Stringify.value("codex", .{}, writer);
+                try text_utils.writeJsonCompact("codex", writer);
                 wrote_provider = true;
             }
             if (grokProviderConnected(self.auth)) {
                 if (wrote_provider) try writer.writeByte(',');
-                try std.json.Stringify.value("grok", .{}, writer);
+                try text_utils.writeJsonCompact("grok", writer);
                 wrote_provider = true;
             }
             if (googleProviderConnected(self.auth)) {
                 if (wrote_provider) try writer.writeByte(',');
-                try std.json.Stringify.value("google", .{}, writer);
+                try text_utils.writeJsonCompact("google", writer);
             }
             try writer.writeByte(']');
         }
@@ -2358,35 +2373,39 @@ pub const StatusSnapshot = struct {
         if (self.auth.expired) try writer.writeAll(",\"auth_expired\":true");
         if (self.auth_help) |help| {
             try writer.writeAll(",\"auth_help\":");
-            try std.json.Stringify.value(help, .{}, writer);
+            try text_utils.writeJsonCompact(help, writer);
         }
         if (self.auth.team) |team| {
             try writer.writeAll(",\"team\":");
-            try std.json.Stringify.value(team, .{}, writer);
+            try text_utils.writeJsonCompact(team, writer);
         }
         try writer.writeAll(",\"permission_mode\":");
-        try std.json.Stringify.value(permissionModeLabel(self.permission_mode), .{}, writer);
+        try text_utils.writeJsonCompact(permissionModeLabel(self.permission_mode), writer);
         if (self.modes) |modes| {
             try writer.writeAll(",\"mode\":");
-            try std.json.Stringify.value(modes.current, .{}, writer);
+            try text_utils.writeJsonCompact(modes.current, writer);
             try writer.writeAll(",\"modes\":[");
             for (modes.all, 0..) |mode, index| {
                 if (index > 0) try writer.writeByte(',');
                 try writer.writeAll("{\"id\":");
-                try std.json.Stringify.value(mode.id, .{}, writer);
+                try text_utils.writeJsonCompact(mode.id, writer);
                 try writer.writeAll(",\"name\":");
-                try std.json.Stringify.value(mode.name, .{}, writer);
+                try text_utils.writeJsonCompact(mode.name, writer);
                 try writer.writeAll(",\"description\":");
-                try std.json.Stringify.value(mode.description, .{}, writer);
+                try text_utils.writeJsonCompact(mode.description, writer);
                 try writer.writeByte('}');
             }
             try writer.writeByte(']');
         }
+        if (self.commands.len > 0) {
+            try writer.writeAll(",\"commands\":");
+            try std.json.Stringify.value(self.commands, .{}, writer);
+        }
         try writer.writeAll(",\"workspace\":");
-        try std.json.Stringify.value(self.workspace_root, .{}, writer);
+        try text_utils.writeJsonCompact(self.workspace_root, writer);
         if (self.fx_home) |path| {
             try writer.writeAll(",\"fx_home\":");
-            try std.json.Stringify.value(path, .{}, writer);
+            try text_utils.writeJsonCompact(path, writer);
         }
         try writer.print(",\"history_turns\":{d}", .{self.history_turns});
         try writer.print(",\"session_permission_grants\":{d}", .{self.session_permission_grants});
@@ -2459,7 +2478,8 @@ pub const PermissionsSnapshot = struct {
         for (self.grants) |grant| {
             const display_target = try displayGrantTarget(alloc, self.workspace_root, grant);
             defer alloc.free(display_target);
-            try out.writer.print(" - {s} -> {s}\n", .{ grant.tool_name, display_target });
+            // A target holds a path or a command the agent asked for.
+            try out.writer.print(" - {f} -> {f}\n", .{ text_utils.terminalSafe(grant.tool_name), text_utils.terminalSafe(display_target) });
         }
 
         return try out.toOwnedSlice();
@@ -2499,7 +2519,7 @@ pub const PermissionsSnapshot = struct {
         defer out.deinit();
 
         try out.writer.writeAll("{\"kind\":\"permissions\",\"mode\":");
-        try std.json.Stringify.value(permissionModeLabel(self.mode), .{}, &out.writer);
+        try text_utils.writeJsonCompact(permissionModeLabel(self.mode), &out.writer);
         try out.writer.print(",\"grant_count\":{d}", .{self.grants.len});
         try out.writer.writeAll(",\"grant_scope\":\"session\"");
         try out.writer.print(",\"runtime_grants_available\":{}", .{self.runtime_grants_available});
@@ -2514,11 +2534,11 @@ pub const PermissionsSnapshot = struct {
             defer alloc.free(display_target);
 
             try out.writer.writeAll("{\"tool_name\":");
-            try std.json.Stringify.value(grant.tool_name, .{}, &out.writer);
+            try text_utils.writeJsonCompact(grant.tool_name, &out.writer);
             try out.writer.writeAll(",\"target_path\":");
-            try std.json.Stringify.value(grant.target_path, .{}, &out.writer);
+            try text_utils.writeJsonCompact(grant.target_path, &out.writer);
             try out.writer.writeAll(",\"display_target\":");
-            try std.json.Stringify.value(display_target, .{}, &out.writer);
+            try text_utils.writeJsonCompact(display_target, &out.writer);
             try out.writer.writeByte('}');
         }
 
@@ -2536,6 +2556,14 @@ pub const ModelDetail = struct {
     ultrafast: bool = false,
 };
 
+/// Another connection and the models it declares. fx sends no request to it.
+pub const ConnectionModels = struct {
+    name: []const u8,
+    /// The mod that declared the connection; null for settings.json.
+    mod_name: ?[]const u8,
+    ids: []const []const u8,
+};
+
 pub const ModelListSnapshot = struct {
     ids: []const []const u8,
     /// One per id when the provider's catalog describes its models; empty otherwise.
@@ -2544,6 +2572,8 @@ pub const ModelListSnapshot = struct {
     limit: ?usize = null,
     private_models_hidden: bool = false,
     public_only_reason: ?credentials.CatalogPublicOnlyReason = null,
+    /// Every connection except the active one, in definition order.
+    connections: []const ConnectionModels = &.{},
 
     pub fn render(self: ModelListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -2552,13 +2582,42 @@ pub const ModelListSnapshot = struct {
         };
     }
 
+    /// Ids and names come from catalogs and settings, so their escapes show
+    /// as text (R4.6); the JSON keeps them as they are.
     pub fn renderText(self: ModelListSnapshot, alloc: Allocator) ![]u8 {
+        if (self.connections.len == 0) return self.renderActiveText(alloc);
+
+        const active = try self.renderActiveText(alloc);
+        defer alloc.free(active);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll(active);
+        for (self.connections) |connection| try writeConnectionText(&out.writer, connection);
+        try out.writer.writeAll("[models] use one with fx provider <name> or /provider\n");
+        return try out.toOwnedSlice();
+    }
+
+    fn writeConnectionText(w: *std.Io.Writer, connection: ConnectionModels) !void {
+        if (connection.mod_name) |mod| {
+            try w.print("[models] {f} (mod {f}): ", .{ text_utils.terminalSafe(connection.name), text_utils.terminalSafe(mod) });
+        } else {
+            try w.print("[models] {f} (settings): ", .{text_utils.terminalSafe(connection.name)});
+        }
+        if (connection.ids.len == 0) {
+            try w.writeAll("no models declared\n");
+        } else {
+            try w.print("{d} declared\n", .{connection.ids.len});
+        }
+        for (connection.ids) |id| try w.print(" - {f}\n", .{text_utils.terminalSafe(id)});
+    }
+
+    fn renderActiveText(self: ModelListSnapshot, alloc: Allocator) ![]u8 {
         if (self.ids.len == 0) {
             const provider_name = self.emptyCatalogProviderName();
             if (self.catalogExplanation()) |explanation| {
-                return alloc.print("[models] no models returned by {s}\n[models] {s}\n", .{ provider_name, explanation });
+                return alloc.print("[models] no models returned by {f}\n[models] {s}\n", .{ text_utils.terminalSafe(provider_name), explanation });
             }
-            return alloc.print("[models] no models returned by {s}\n", .{provider_name});
+            return alloc.print("[models] no models returned by {f}\n", .{text_utils.terminalSafe(provider_name)});
         }
 
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2569,9 +2628,9 @@ pub const ModelListSnapshot = struct {
         const shown = self.shownCount();
         for (self.ids[0..shown]) |id| {
             if (self.provider != .gateway) {
-                try out.writer.print(" - {s} · {s}\n", .{ id, providerDisplayName(&self.provider) });
+                try out.writer.print(" - {f} · {f}\n", .{ text_utils.terminalSafe(id), text_utils.terminalSafe(providerDisplayName(&self.provider)) });
             } else {
-                try out.writer.print(" - {s}\n", .{id});
+                try out.writer.print(" - {f}\n", .{text_utils.terminalSafe(id)});
             }
         }
         if (self.ids.len > shown) {
@@ -2586,9 +2645,9 @@ pub const ModelListSnapshot = struct {
         if (self.ids.len == 0) {
             const provider_name = self.emptyCatalogProviderName();
             if (self.catalogExplanation()) |explanation| {
-                return alloc.print("no models returned by {s}\n{s}", .{ provider_name, explanation });
+                return alloc.print("no models returned by {f}\n{s}", .{ text_utils.terminalSafe(provider_name), explanation });
             }
-            return alloc.print("no models returned by {s}", .{provider_name});
+            return alloc.print("no models returned by {f}", .{text_utils.terminalSafe(provider_name)});
         }
 
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2597,9 +2656,9 @@ pub const ModelListSnapshot = struct {
         const shown = self.shownCount();
         for (self.ids[0..shown]) |id| {
             if (self.provider != .gateway) {
-                try out.writer.print("\n - {s} · {s}", .{ id, providerDisplayName(&self.provider) });
+                try out.writer.print("\n - {f} · {f}", .{ text_utils.terminalSafe(id), text_utils.terminalSafe(providerDisplayName(&self.provider)) });
             } else {
-                try out.writer.print("\n - {s}", .{id});
+                try out.writer.print("\n - {f}", .{text_utils.terminalSafe(id)});
             }
         }
         if (self.ids.len > shown) try out.writer.print("\n ... and {d} more", .{self.ids.len - shown});
@@ -2618,7 +2677,7 @@ pub const ModelListSnapshot = struct {
         );
         for (self.ids[0..shown], 0..) |id, i| {
             if (i > 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(id, &out.writer);
         }
         const has_details = self.ids.len > 0 and self.details.len == self.ids.len;
         if (self.provider != .gateway or has_details) {
@@ -2626,28 +2685,54 @@ pub const ModelListSnapshot = struct {
             for (self.ids[0..shown], 0..) |id, i| {
                 if (i > 0) try out.writer.writeByte(',');
                 try out.writer.writeAll("{\"id\":");
-                try std.json.Stringify.value(id, .{}, &out.writer);
+                try text_utils.writeJsonCompact(id, &out.writer);
                 if (self.provider != .gateway) {
                     try out.writer.writeAll(",\"source\":");
-                    try std.json.Stringify.value(providerDisplayName(&self.provider), .{}, &out.writer);
+                    try text_utils.writeJsonCompact(providerDisplayName(&self.provider), &out.writer);
                 }
                 if (has_details) try writeModelDetailJson(&out.writer, &self.details[i]);
                 try out.writer.writeByte('}');
             }
         }
-        try out.writer.writeAll("]}");
+        try out.writer.writeAll("]");
+        if (self.connections.len > 0) try writeConnectionsJson(&out.writer, self.connections);
+        try out.writer.writeByte('}');
         return try out.toOwnedSlice();
+    }
+
+    fn writeConnectionsJson(w: *std.Io.Writer, connections: []const ConnectionModels) !void {
+        try w.writeAll(",\"connections\":[");
+        for (connections, 0..) |connection, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.writeAll("{\"name\":");
+            try std.json.Stringify.value(connection.name, .{}, w);
+            try w.writeAll(",\"source\":\"");
+            try w.writeAll(if (connection.mod_name == null) "settings" else "mod");
+            try w.writeAll("\",\"mod\":");
+            if (connection.mod_name) |mod| {
+                try std.json.Stringify.value(mod, .{}, w);
+            } else {
+                try w.writeAll("null");
+            }
+            try w.writeAll(",\"ids\":[");
+            for (connection.ids, 0..) |id, j| {
+                if (j > 0) try w.writeByte(',');
+                try std.json.Stringify.value(id, .{}, w);
+            }
+            try w.writeAll("]}");
+        }
+        try w.writeByte(']');
     }
 
     fn writeModelDetailJson(w: *std.Io.Writer, detail: *const ModelDetail) !void {
         if (detail.name) |name| {
             try w.writeAll(",\"name\":");
-            try std.json.Stringify.value(name, .{}, w);
+            try text_utils.writeJsonCompact(name, w);
         }
         try w.writeAll(",\"efforts\":[");
         for (detail.efforts.slice(), 0..) |effort, i| {
             if (i > 0) try w.writeByte(',');
-            try std.json.Stringify.value(effort.label(), .{}, w);
+            try text_utils.writeJsonCompact(effort.label(), w);
         }
         try w.print("],\"fast\":{},\"ultrafast\":{}", .{ detail.fast, detail.ultrafast });
     }
@@ -2729,17 +2814,17 @@ pub const SessionListSnapshot = struct {
         }
         if (self.has_more) {
             try out.writer.writeAll(",\"has_more\":true,\"next_cursor\":");
-            try std.json.Stringify.value(self.next_cursor orelse "", .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.next_cursor orelse "", &out.writer);
         }
         try out.writer.writeAll(",\"sessions\":[");
         for (self.sessions, 0..) |entry, i| {
             if (i > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"id\":");
-            try std.json.Stringify.value(entry.id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.id, &out.writer);
             try writeSessionDisplayJsonFields(&out.writer, entry);
             try out.writer.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"history_len\":{d}", .{ entry.created_at_ms, entry.updated_at_ms, entry.history_len });
             try out.writer.writeAll(",\"conversation_language\":");
-            try std.json.Stringify.value(entry.conversation_language.view(), .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.conversation_language.view(), &out.writer);
             try out.writer.writeByte('}');
         }
         try out.writer.writeAll("]}");
@@ -2757,14 +2842,15 @@ pub const SessionSummarySnapshot = struct {
         };
     }
 
+    /// The id and the language come from the saved session's file.
     pub fn renderText(self: SessionSummarySnapshot, alloc: Allocator) ![]u8 {
         return alloc.print(
-            "[session] {s}\ncreated_at_ms: {d}\nupdated_at_ms: {d}\nlanguage: {s}\nhistory_len: {d}\n",
+            "[session] {f}\ncreated_at_ms: {d}\nupdated_at_ms: {d}\nlanguage: {f}\nhistory_len: {d}\n",
             .{
-                self.summary.id,
+                text_utils.terminalSafe(self.summary.id),
                 self.summary.created_at_ms,
                 self.summary.updated_at_ms,
-                self.summary.conversation_language.view(),
+                text_utils.terminalSafe(self.summary.conversation_language.view()),
                 self.summary.history_len,
             },
         );
@@ -2775,7 +2861,7 @@ pub const SessionSummarySnapshot = struct {
         defer out.deinit();
 
         try out.writer.writeAll("{\"kind\":\"session_summary\",\"id\":");
-        try std.json.Stringify.value(self.summary.id, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.summary.id, &out.writer);
         try writeSessionDisplayJsonFields(&out.writer, self.summary);
         try out.writer.print(
             ",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"history_len\":{d},\"conversation_language\":",
@@ -2785,9 +2871,8 @@ pub const SessionSummarySnapshot = struct {
                 self.summary.history_len,
             },
         );
-        try std.json.Stringify.value(
+        try text_utils.writeJsonCompact(
             self.summary.conversation_language.view(),
-            .{},
             &out.writer,
         );
         try out.writer.writeByte('}');
@@ -2797,26 +2882,25 @@ pub const SessionSummarySnapshot = struct {
 
 fn writeSessionDisplayJsonFields(writer: *std.Io.Writer, summary: session_store.SessionSummary) !void {
     try writer.writeAll(",\"title\":");
-    try std.json.Stringify.value(
+    try text_utils.writeJsonCompact(
         summary.title orelse session_display_metadata.fallback_title,
-        .{},
         writer,
     );
     try writer.writeAll(",\"preview\":");
     if (summary.preview) |preview| {
-        try std.json.Stringify.value(preview, .{}, writer);
+        try text_utils.writeJsonCompact(preview, writer);
     } else {
         try writer.writeAll("null");
     }
     try writer.writeAll(",\"workspace_root\":");
     if (summary.workspace_root) |workspace_root| {
-        try std.json.Stringify.value(workspace_root, .{}, writer);
+        try text_utils.writeJsonCompact(workspace_root, writer);
     } else {
         try writer.writeAll("null");
     }
     try writer.writeAll(",\"origin_workspace_root\":");
     if (summary.origin_workspace_root) |origin_workspace_root| {
-        try std.json.Stringify.value(origin_workspace_root, .{}, writer);
+        try text_utils.writeJsonCompact(origin_workspace_root, writer);
     } else {
         try writer.writeAll("null");
     }
@@ -2848,8 +2932,9 @@ pub const SessionDetailSnapshot = struct {
 
         const state = self.state;
         const first = self.firstShown();
-        try out.writer.print("[session] {s}\n", .{state.id});
-        if (self.address) |address| try out.writer.print("address: {s}\n", .{address});
+        // The id comes from the saved file and the address from the command line.
+        try out.writer.print("[session] {f}\n", .{text_utils.terminalSafe(state.id)});
+        if (self.address) |address| try out.writer.print("address: {f}\n", .{text_utils.terminalSafe(address)});
         try out.writer.print("created_at_ms: {d}\n", .{state.created_at_ms});
         try out.writer.print("updated_at_ms: {d}\n", .{state.updated_at_ms});
         try out.writer.print("language: {f}\n", .{text_utils.terminalSafe(state.conversation_language.view())});
@@ -2876,15 +2961,15 @@ pub const SessionDetailSnapshot = struct {
         const state = self.state;
         const first = self.firstShown();
         try out.writer.writeAll("{\"kind\":\"session_detail\",\"id\":");
-        try std.json.Stringify.value(state.id, .{}, &out.writer);
+        try text_utils.writeJsonCompact(state.id, &out.writer);
         if (self.address) |address| {
             try out.writer.writeAll(",\"address\":");
-            try std.json.Stringify.value(address, .{}, &out.writer);
+            try text_utils.writeJsonCompact(address, &out.writer);
         }
         try out.writer.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"history_len\":{d}", .{ state.created_at_ms, state.updated_at_ms, state.history.len });
         if (self.tail != null) try out.writer.print(",\"first_turn\":{d}", .{first + 1});
         try out.writer.writeAll(",\"conversation_language\":");
-        try std.json.Stringify.value(state.conversation_language.view(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(state.conversation_language.view(), &out.writer);
         try out.writer.writeAll(",\"history\":[");
 
         for (state.history[first..], 0..) |turn, i| {
@@ -2966,7 +3051,7 @@ test "session detail text shows saved control bytes as escapes and keeps lines a
     };
     var model = "m".*;
     const snapshot: SessionDetailSnapshot = .{ .state = .{
-        .id = @constCast("abc"),
+        .id = @constCast("abc\u{009b}31m\u{202e}"),
         .origin_workspace_root = @constCast("/Users/example/w"),
         .workspace_root = @constCast("/Users/example/w"),
         .created_at_ms = 1,
@@ -2976,11 +3061,13 @@ test "session detail text shows saved control bytes as escapes and keeps lines a
         .history = &history,
         .total_input_tokens = 0,
         .total_output_tokens = 0,
-    }, .tail = 1 };
+    }, .tail = 1, .address = "abc/\x1b]0;t\x07agent" };
     for ([_]SessionDetailSnapshot{ snapshot, .{ .state = snapshot.state } }) |shown| {
         const text = try shown.renderText(alloc);
         defer alloc.free(text);
         try std.testing.expect(text_utils.isTerminalSafeText(text));
+        try std.testing.expect(std.mem.startsWith(u8, text, "[session] abc\\u{009b}31m\\u{202e}\n"));
+        if (shown.address != null) try std.testing.expect(std.mem.find(u8, text, "\naddress: abc/\\x1b]0;t\\x07agent\n") != null);
         // Lines and tabs stay, and a CRLF ends a line.
         try std.testing.expect(std.mem.find(u8, text, "ask \\x1b]0;owned\\x07\nline two\ttab\n") != null);
         try std.testing.expect(std.mem.find(u8, text, "tool_name: shell\\x07\n") != null);
@@ -3021,15 +3108,15 @@ pub const LiveSessionListSnapshot = struct {
         for (self.sessions, 0..) |entry, i| {
             if (i > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"id\":");
-            try std.json.Stringify.value(entry.summary.id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.summary.id, &out.writer);
             try out.writer.writeAll(",\"title\":");
-            try std.json.Stringify.value(entry.summary.title orelse session_display_metadata.fallback_title, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.summary.title orelse session_display_metadata.fallback_title, &out.writer);
             try out.writer.writeAll(",\"workspace_root\":");
-            try std.json.Stringify.value(entry.summary.workspace_root, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.summary.workspace_root, &out.writer);
             try out.writer.writeAll(",\"saved_model\":");
-            try std.json.Stringify.value(entry.saved_model, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.saved_model, &out.writer);
             try out.writer.print(",\"state\":\"{s}\",\"pid\":", .{@tagName(entry.state)});
-            try std.json.Stringify.value(entry.pid, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.pid, &out.writer);
             try out.writer.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"agents\":", .{ entry.summary.created_at_ms, entry.summary.updated_at_ms });
             try writeLiveAgentsJson(&out.writer, entry.agents);
             try out.writer.writeByte('}');
@@ -3044,11 +3131,11 @@ fn writeLiveAgentsJson(writer: *std.Io.Writer, agents: []const session_store.Liv
     for (agents, 0..) |agent, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(agent.name, .{}, writer);
+        try text_utils.writeJsonCompact(agent.name, writer);
         try writer.writeAll(",\"address\":");
-        try std.json.Stringify.value(agent.address, .{}, writer);
+        try text_utils.writeJsonCompact(agent.address, writer);
         try writer.writeAll(",\"id\":");
-        try std.json.Stringify.value(agent.id, .{}, writer);
+        try text_utils.writeJsonCompact(agent.id, writer);
         try writer.print(",\"state\":\"{s}\",\"agents\":", .{@tagName(agent.state)});
         try writeLiveAgentsJson(writer, agent.agents);
         try writer.writeByte('}');
@@ -3112,9 +3199,10 @@ pub const SessionRecoverySnapshot = struct {
         const result = self.result;
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-        try out.writer.print("[session recovery] copied {s} to {s}\nhistory_turns: {d}\n", .{
-            result.source_session_id,
-            result.recovered_session_id,
+        const recovered_id = text_utils.terminalSafe(result.recovered_session_id);
+        try out.writer.print("[session recovery] copied {f} to {f}\nhistory_turns: {d}\n", .{
+            text_utils.terminalSafe(result.source_session_id),
+            recovered_id,
             result.history_len,
         });
         if (result.status == .recovered_with_unverified_artifacts) {
@@ -3123,7 +3211,7 @@ pub const SessionRecoverySnapshot = struct {
         if (result.permission_rules_dropped) {
             try out.writer.writeAll("warning: saved permission rules could not be read and were not copied\n");
         }
-        try out.writer.print("resume: fx --resume {s}\n", .{result.recovered_session_id});
+        try out.writer.print("resume: fx --resume {f}\n", .{recovered_id});
         return try out.toOwnedSlice();
     }
 
@@ -3136,21 +3224,18 @@ pub const SessionRecoverySnapshot = struct {
         try out.writer.writeAll(
             "{\"kind\":\"session_recovery\",\"source_id\":",
         );
-        try std.json.Stringify.value(
+        try text_utils.writeJsonCompact(
             self.result.source_session_id,
-            .{},
             &out.writer,
         );
         try out.writer.writeAll(",\"recovered_id\":");
-        try std.json.Stringify.value(
+        try text_utils.writeJsonCompact(
             self.result.recovered_session_id,
-            .{},
             &out.writer,
         );
         try out.writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(
+        try text_utils.writeJsonCompact(
             @tagName(self.result.status),
-            .{},
             &out.writer,
         );
         try out.writer.print(
@@ -3183,9 +3268,10 @@ pub const SessionForkSnapshot = struct {
         const result = self.result;
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-        try out.writer.print("[session fork] copied {s} to {s}\nhistory_turns: {d}\n", .{
-            result.source_session_id,
-            result.fork_session_id,
+        const fork_id = text_utils.terminalSafe(result.fork_session_id);
+        try out.writer.print("[session fork] copied {f} to {f}\nhistory_turns: {d}\n", .{
+            text_utils.terminalSafe(result.source_session_id),
+            fork_id,
             result.history_len,
         });
         if (result.copied_agents > 0) {
@@ -3194,7 +3280,7 @@ pub const SessionForkSnapshot = struct {
         if (!result.files_complete) {
             try out.writer.writeAll("warning: some side files could not be copied\n");
         }
-        try out.writer.print("resume: fx --resume {s}\n", .{result.fork_session_id});
+        try out.writer.print("resume: fx --resume {f}\n", .{fork_id});
         return try out.toOwnedSlice();
     }
 
@@ -3206,11 +3292,11 @@ pub const SessionForkSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.writeAll("{\"kind\":\"session_fork\",\"source_id\":");
-        try std.json.Stringify.value(result.source_session_id, .{}, &out.writer);
+        try text_utils.writeJsonCompact(result.source_session_id, &out.writer);
         try out.writer.writeAll(",\"fork_id\":");
-        try std.json.Stringify.value(result.fork_session_id, .{}, &out.writer);
+        try text_utils.writeJsonCompact(result.fork_session_id, &out.writer);
         try out.writer.writeAll(",\"workspace_root\":");
-        try std.json.Stringify.value(result.workspace_root, .{}, &out.writer);
+        try text_utils.writeJsonCompact(result.workspace_root, &out.writer);
         try out.writer.print(
             ",\"history_turns\":{d},\"copied_agents\":{d},\"files_complete\":{}}}",
             .{ result.history_len, result.copied_agents, result.files_complete },
@@ -3299,28 +3385,28 @@ pub const SessionConvertSnapshot = struct {
         // A skip fails the command; its error names the first one.
         if (self.skipped.len > 0) {
             try out.writer.writeAll(",\"error\":");
-            try std.json.Stringify.value(self.skipped[0].code, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.skipped[0].code, &out.writer);
         }
         try out.writer.writeAll(",\"skipped\":[");
         for (self.skipped, 0..) |skipped, index| {
             if (index > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"id\":");
-            try std.json.Stringify.value(skipped.id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(skipped.id, &out.writer);
             try out.writer.writeAll(",\"error\":");
-            try std.json.Stringify.value(skipped.code, .{}, &out.writer);
+            try text_utils.writeJsonCompact(skipped.code, &out.writer);
             if (skipped.reason) |reason| {
                 try out.writer.writeAll(",\"reason\":");
-                try std.json.Stringify.value(reason, .{}, &out.writer);
+                try text_utils.writeJsonCompact(reason, &out.writer);
             }
             try out.writer.writeByte('}');
         }
         try out.writer.writeAll("],\"left_out\":[");
         for (self.left_out, 0..) |left, index| {
             if (index > 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(left, .{}, &out.writer);
+            try text_utils.writeJsonCompact(left, &out.writer);
         }
         try out.writer.writeAll("],\"kept\":");
-        try std.json.Stringify.value(self.kept, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.kept, &out.writer);
         try out.writer.writeByte('}');
         return out.toOwnedSlice();
     }
@@ -3572,39 +3658,39 @@ pub const DoctorSnapshot = struct {
         );
         if (self.version.len > 0) {
             try writer.writeAll(",\"version\":");
-            try std.json.Stringify.value(self.version, .{}, writer);
+            try text_utils.writeJsonCompact(self.version, writer);
         }
         try writer.writeAll(",\"workspace\":");
-        try std.json.Stringify.value(self.workspace_root, .{}, writer);
+        try text_utils.writeJsonCompact(self.workspace_root, writer);
         try writer.writeAll(",\"model\":");
-        try std.json.Stringify.value(self.model, .{}, writer);
+        try text_utils.writeJsonCompact(self.model, writer);
         if (self.provider != .gateway) {
             try writer.writeAll(",\"model_source\":");
-            try std.json.Stringify.value(providerDisplayName(&self.provider), .{}, writer);
+            try text_utils.writeJsonCompact(providerDisplayName(&self.provider), writer);
         }
         try writer.writeAll(",\"auth\":");
-        try std.json.Stringify.value(self.auth.activeSourceLabel(), .{}, writer);
+        try text_utils.writeJsonCompact(self.auth.activeSourceLabel(), writer);
         try writer.print(",\"auth_refreshable\":{}", .{self.auth.refreshable()});
         if (self.auth.expired) try writer.writeAll(",\"auth_expired\":true");
         if (self.auth.team) |team| {
             try writer.writeAll(",\"team\":");
-            try std.json.Stringify.value(team, .{}, writer);
+            try text_utils.writeJsonCompact(team, writer);
         }
         try writer.writeAll(",\"permission_mode\":");
-        try std.json.Stringify.value(permissionModeLabel(self.permission_mode), .{}, writer);
+        try text_utils.writeJsonCompact(permissionModeLabel(self.permission_mode), writer);
         try writer.print(",\"agent_step_limit\":{d},\"checks\":[", .{self.agent_step_limit});
 
         for (self.checks, 0..) |entry, i| {
             if (i > 0) try writer.writeByte(',');
             try writer.writeAll("{\"name\":");
-            try std.json.Stringify.value(entry.name, .{}, writer);
+            try text_utils.writeJsonCompact(entry.name, writer);
             try writer.writeAll(",\"status\":");
-            try std.json.Stringify.value(checkStatusLabel(entry.status), .{}, writer);
+            try text_utils.writeJsonCompact(checkStatusLabel(entry.status), writer);
             try writer.writeAll(",\"detail\":");
-            try std.json.Stringify.value(entry.detail, .{}, writer);
+            try text_utils.writeJsonCompact(entry.detail, writer);
             if (entry.fix) |fix| {
                 try writer.writeAll(",\"fix\":");
-                try std.json.Stringify.value(fix, .{}, writer);
+                try text_utils.writeJsonCompact(fix, writer);
             }
             try writer.writeByte('}');
         }
@@ -3747,7 +3833,7 @@ pub const CreditsSnapshot = struct {
 
         if (self.err_message) |msg| {
             try out.writer.writeAll(",\"error\":");
-            try std.json.Stringify.value(msg, .{}, &out.writer);
+            try text_utils.writeJsonCompact(msg, &out.writer);
             try out.writer.writeByte('}');
             return try out.toOwnedSlice();
         }
@@ -3757,14 +3843,14 @@ pub const CreditsSnapshot = struct {
             try out.writer.writeAll(pair[0]);
             try out.writer.writeAll("\":");
             if (pair[1]) |val| {
-                try std.json.Stringify.value(val, .{}, &out.writer);
+                try text_utils.writeJsonCompact(val, &out.writer);
             } else {
                 try out.writer.writeAll("null");
             }
         }
         try out.writer.writeAll(",\"token_pass\":");
         if (self.token_pass) |credit| {
-            try std.json.Stringify.value(credit, .{}, &out.writer);
+            try text_utils.writeJsonCompact(credit, &out.writer);
         } else {
             try out.writer.writeAll("null");
         }
@@ -3868,30 +3954,30 @@ pub const UpgradeSnapshot = struct {
 
         if (self.err_message) |msg| {
             try out.writer.writeAll(",\"error\":");
-            try std.json.Stringify.value(msg, .{}, &out.writer);
+            try text_utils.writeJsonCompact(msg, &out.writer);
             try out.writer.writeByte('}');
             return try out.toOwnedSlice();
         }
 
         try out.writer.writeAll(",\"current\":");
-        try std.json.Stringify.value(self.current, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.current, &out.writer);
         try out.writer.writeAll(",\"latest\":");
-        try std.json.Stringify.value(self.latest, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.latest, &out.writer);
         if (!std.mem.eql(u8, self.channel, "stable") or
             !std.mem.eql(u8, self.current_channel, "stable") or
             self.latest_revision.len > 0)
         {
             try out.writer.writeAll(",\"channel\":");
-            try std.json.Stringify.value(self.channel, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.channel, &out.writer);
             try out.writer.writeAll(",\"current_channel\":");
-            try std.json.Stringify.value(self.current_channel, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.current_channel, &out.writer);
             try out.writer.writeAll(",\"current_revision\":");
-            try std.json.Stringify.value(self.current_revision, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.current_revision, &out.writer);
             try out.writer.writeAll(",\"latest_revision\":");
-            try std.json.Stringify.value(self.latest_revision, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.latest_revision, &out.writer);
         }
         try out.writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(self.status.label(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.status.label(), &out.writer);
         try out.writer.writeByte('}');
         return try out.toOwnedSlice();
     }
@@ -3927,8 +4013,9 @@ fn writePermissionRulesText(writer: *std.Io.Writer, rules: types.PermissionRuleS
     }
 
     try writer.writeAll("[permissions] configured rules:\n");
+    // Rules come from the settings files.
     for (rules.rules) |rule| {
-        try writer.print(" - {s} {s} -> {s}\n", .{ @tagName(rule.action), rule.permission, rule.pattern });
+        try writer.print(" - {s} {f} -> {f}\n", .{ @tagName(rule.action), text_utils.terminalSafe(rule.permission), text_utils.terminalSafe(rule.pattern) });
     }
 }
 
@@ -3937,11 +4024,11 @@ fn writePermissionRulesJson(writer: *std.Io.Writer, rules: types.PermissionRuleS
     for (rules.rules, 0..) |rule, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"permission\":");
-        try std.json.Stringify.value(rule.permission, .{}, writer);
+        try text_utils.writeJsonCompact(rule.permission, writer);
         try writer.writeAll(",\"pattern\":");
-        try std.json.Stringify.value(rule.pattern, .{}, writer);
+        try text_utils.writeJsonCompact(rule.pattern, writer);
         try writer.writeAll(",\"action\":");
-        try std.json.Stringify.value(@tagName(rule.action), .{}, writer);
+        try text_utils.writeJsonCompact(@tagName(rule.action), writer);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');
@@ -4202,7 +4289,7 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
     switch (turn) {
         .compacted_summary => |entry| {
             try writer.writeAll("{\"kind\":\"compacted_summary\",\"summary\":");
-            try std.json.Stringify.value(entry.summary, .{}, writer);
+            try text_utils.writeJsonCompact(entry.summary, writer);
             try writer.print(",\"removed_turn_count\":{d},\"compaction_count\":{d}", .{ entry.removed_turn_count, entry.compaction_count });
             try writer.writeByte('}');
         },
@@ -4210,7 +4297,7 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
             try writer.writeAll("{\"kind\":\"assistant\",\"user\":");
             try writeSessionUserTurnJson(writer, entry.user);
             try writer.writeAll(",\"assistant\":");
-            try std.json.Stringify.value(entry.assistant, .{}, writer);
+            try text_utils.writeJsonCompact(entry.assistant, writer);
             try writer.writeAll(",\"execution\":");
             try session_json.writeExecutionMemoryJson(writer, entry.execution);
             try writer.writeByte('}');
@@ -4220,18 +4307,18 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
             try writeSessionUserTurnJson(writer, entry.user);
             try writer.writeAll(",\"assistant\":");
             if (entry.assistant) |assistant| {
-                try std.json.Stringify.value(assistant, .{}, writer);
+                try text_utils.writeJsonCompact(assistant, writer);
             } else {
                 try writer.writeAll("null");
             }
             try writer.writeAll(",\"tool_call\":");
             if (entry.tool_call) |tool_call| {
                 try writer.writeAll("{\"id\":");
-                try std.json.Stringify.value(tool_call.id, .{}, writer);
+                try text_utils.writeJsonCompact(tool_call.id, writer);
                 try writer.writeAll(",\"name\":");
-                try std.json.Stringify.value(tool_call.name, .{}, writer);
+                try text_utils.writeJsonCompact(tool_call.name, writer);
                 try writer.writeAll(",\"arguments_json\":");
-                try std.json.Stringify.value(tool_call.arguments_json, .{}, writer);
+                try text_utils.writeJsonCompact(tool_call.arguments_json, writer);
                 try writer.writeByte('}');
             } else {
                 try writer.writeAll("null");
@@ -4239,7 +4326,7 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
             try writer.writeAll(",\"completed_tool_names\":[");
             for (entry.completed_tool_names, 0..) |name, i| {
                 if (i > 0) try writer.writeByte(',');
-                try std.json.Stringify.value(name, .{}, writer);
+                try text_utils.writeJsonCompact(name, writer);
             }
             try writer.writeByte(']');
             if (!entry.execution.isEmpty()) {
@@ -4253,15 +4340,15 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
 
 fn writeSessionUserTurnJson(writer: *std.Io.Writer, user: types.UserTurn) !void {
     try writer.writeAll("{\"text\":");
-    try std.json.Stringify.value(user.text, .{}, writer);
+    try text_utils.writeJsonCompact(user.text, writer);
     try writer.writeAll(",\"images\":[");
 
     for (user.images, 0..) |image, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"path\":");
-        try std.json.Stringify.value(image.path, .{}, writer);
+        try text_utils.writeJsonCompact(image.path, writer);
         try writer.writeAll(",\"media_type\":");
-        try std.json.Stringify.value(image.media_type, .{}, writer);
+        try text_utils.writeJsonCompact(image.media_type, writer);
         try writer.writeByte('}');
     }
 
@@ -4353,12 +4440,32 @@ test "status distinguishes the selected model route from connected providers" {
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.find(u8, text, "model_source=Codex subscription") != null);
     try std.testing.expect(std.mem.find(u8, text, "connected_providers=Vercel AI Gateway, Codex") != null);
+    try std.testing.expectEqualStrings(
+        \\[status] model=gpt-5.4
+        \\[status] model_source=Codex subscription
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=Codex subscription
+        \\[status] connected_providers=Vercel AI Gateway, Codex
+        \\[status] auth_refreshable=true
+        \\[status] permission_mode=auto
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , text);
 
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
     try std.testing.expect(std.mem.find(u8, json, "\"model_source\":\"Codex subscription\"") != null);
     try std.testing.expect(std.mem.find(u8, json, "\"connected_providers\":[\"vercel-ai-gateway\",\"codex\"]") != null);
     try std.testing.expect(std.mem.find(u8, json, "model_origin") == null);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"status\",\"model\":\"gpt-5.4\",\"model_source\":\"Codex subscription\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"Codex subscription\",\"connected_providers\":[\"vercel-ai-gateway\",\"codex\"],\"auth_refreshable\":true,\"permission_mode\":\"auto\",\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":24,\"ultrafast_requested\":false}",
+        json,
+    );
 }
 
 test "status reports where the model came from alongside the model" {
@@ -4374,11 +4481,40 @@ test "status reports where the model came from alongside the model" {
     };
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
-    try std.testing.expect(std.mem.startsWith(u8, text, "[status] model=gpt-5.4\n[status] model_origin=FX_MODEL\n"));
+    try std.testing.expectEqualStrings(
+        \\[status] model=gpt-5.4
+        \\[status] model_origin=FX_MODEL
+        \\[status] model_source=Codex subscription
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=missing
+        \\[status] connected_providers=none
+        \\[status] auth_refreshable=false
+        \\[status] permission_mode=auto
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , text);
 
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
-    try std.testing.expect(std.mem.startsWith(u8, json, "{\"kind\":\"status\",\"model\":\"gpt-5.4\",\"model_origin\":\"FX_MODEL\","));
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"status\",\"model\":\"gpt-5.4\",\"model_origin\":\"FX_MODEL\",\"model_source\":\"Codex subscription\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"connected_providers\":[],\"auth_refreshable\":false,\"permission_mode\":\"auto\",\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":24,\"ultrafast_requested\":false}",
+        json,
+    );
+}
+
+/// Checks that `actual` is `full` with its one `part` taken out, so the
+/// render that leaves `part` out still draws everything else.
+fn expectSnapshotWithout(full: []const u8, part: []const u8, actual: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const at = std.mem.find(u8, full, part) orelse return error.TestExpectedEqual;
+    const expected = try std.mem.concat(alloc, u8, &.{ full[0..at], full[at + part.len ..] });
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, actual);
 }
 
 fn hooksTestStatus(hooks: HooksStatus) StatusSnapshot {
@@ -4460,6 +4596,22 @@ test "status says whether hooks run here, and what is wrong, in text" {
     const unchecked = try hooksTestStatus(.not_checked).renderText(alloc);
     defer alloc.free(unchecked);
     try std.testing.expect(std.mem.find(u8, unchecked, "hooks=") == null);
+    try std.testing.expectEqualStrings(
+        \\[status] model=gpt-5.4
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=missing
+        \\[status] auth_refreshable=false
+        \\[status] permission_mode=auto
+        \\[status] workspace=/w
+        \\[status] hooks=unavailable
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , unavailable);
+    try expectSnapshotWithout(unavailable, "[status] hooks=unavailable\n", unchecked);
 }
 
 test "status JSON carries the hook counts, and null when they could not be read" {
@@ -4505,6 +4657,10 @@ test "status JSON carries the hook counts, and null when they could not be read"
     const unchecked = try hooksTestStatus(.not_checked).renderJson(alloc);
     defer alloc.free(unchecked);
     try std.testing.expect(std.mem.find(u8, unchecked, "\"hooks\"") == null);
+    try std.testing.expectEqualStrings(
+        \\{"kind":"status","model":"gpt-5.4","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","workspace":"/w","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false,"hooks":null}
+    , unavailable);
+    try expectSnapshotWithout(unavailable, ",\"hooks\":null", unchecked);
 }
 
 test "status reports the effort a new session starts with after the model" {
@@ -4520,7 +4676,22 @@ test "status reports the effort a new session starts with after the model" {
     };
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
-    try std.testing.expect(std.mem.startsWith(u8, text, "[status] model=provider/model\n[status] model_origin=settings\n[status] effort=xhigh\n"));
+    try std.testing.expectEqualStrings(
+        \\[status] model=provider/model
+        \\[status] model_origin=settings
+        \\[status] effort=xhigh
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=missing
+        \\[status] auth_refreshable=false
+        \\[status] permission_mode=auto
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , text);
 
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
@@ -4531,6 +4702,31 @@ test "status reports the effort a new session starts with after the model" {
     const plain = try unresolved.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "effort") == null);
+    try std.testing.expectEqualStrings(
+        \\{"kind":"status","model":"provider/model","model_origin":"settings","effort":"xhigh","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
+    , json);
+    try expectSnapshotWithout(json, "\"effort\":\"xhigh\",", plain);
+}
+
+test "status text draws escapes in ids, names, and paths as text" {
+    const snapshot = StatusSnapshot{
+        .model = "acme/\x1b[31mred\x1b]0;owned\x07",
+        .provider_endpoint = "http://127.0.0.1/\x1b[2J",
+        .auth_help = "sign in\x1b[31m",
+        .permission_mode = .ask,
+        .workspace_root = "/tmp/\x1b[31mwork",
+        .fx_home = "/tmp/\x1b]0;home\x07",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "[status] model=acme/\\x1b[31mred\\x1b]0;owned\\x07\n"));
+    try std.testing.expect(std.mem.find(u8, text, "[status] provider_endpoint=http://127.0.0.1/\\x1b[2J\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[status] workspace=/tmp/\\x1b[31mwork\n") != null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
 }
 
 test "status JSON lists the session modes after the permission mode" {
@@ -4558,11 +4754,64 @@ test "status JSON lists the session modes after the permission mode" {
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.find(u8, text, "careful") == null);
+    try std.testing.expect(std.mem.startsWith(u8, text, "[status] model=provider/model\n"));
+
+    try std.testing.expectEqualStrings(
+        \\{"kind":"status","model":"provider/model","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"full-access","mode":"open","modes":[{"id":"careful","name":"Careful","description":"Asks first"},{"id":"open","name":"Open","description":""}],"workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
+    , json);
+    try std.testing.expectEqualStrings(
+        \\[status] model=provider/model
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=missing
+        \\[status] auth_refreshable=false
+        \\[status] permission_mode=full access
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , text);
 
     snapshot.modes = null;
     const plain = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "\"modes\"") == null);
+    try expectSnapshotWithout(json, ",\"mode\":\"open\",\"modes\":[{\"id\":\"careful\",\"name\":\"Careful\",\"description\":\"Asks first\"},{\"id\":\"open\",\"name\":\"Open\",\"description\":\"\"}]", plain);
+    // The text never lists the modes, so it is the same without them.
+    const no_modes_text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(no_modes_text);
+    try std.testing.expectEqualStrings(no_modes_text, text);
+}
+
+test "status JSON lists ACP slash commands when present and omits them when empty" {
+    var snapshot = StatusSnapshot{
+        .model = "provider/model",
+        .permission_mode = .auto,
+        .commands = &StatusSnapshot.native_acp_commands,
+        .workspace_root = "/tmp/fx",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const json = try snapshot.renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.find(
+        u8,
+        json,
+        "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":",
+    ) != null);
+
+    try std.testing.expectEqualStrings(
+        \\{"kind":"status","model":"provider/model","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","commands":[{"name":"compact","description":"Summarize context into a fresh window"}],"workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
+    , json);
+
+    snapshot.commands = &.{};
+    const plain = try snapshot.renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "\"commands\"") == null);
+    try expectSnapshotWithout(json, "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],", plain);
 }
 
 test "config entries from the environment name their variable" {
@@ -4610,9 +4859,25 @@ test "MCP config diagnostic renders in status text and JSON but not interactive 
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    for (try snapshot.panelRows(arena.allocator())) |row| {
+    const rows = try snapshot.panelRows(arena.allocator());
+    var shown: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (rows) |row| {
         try std.testing.expect(std.mem.find(u8, row.value, "McpConfigInvalidJson") == null);
+        try shown.writer.print("{s}{s}: {s}\n", .{ if (row.item) "- " else "", row.label, row.value });
     }
+    try std.testing.expectEqualStrings(
+        \\Model: alpha
+        \\Auth: missing
+        \\Permissions: ask
+        \\Workspace: /tmp/fx
+        \\Turns: 0
+        \\Session grants: 0
+        \\Step limit: 24
+        \\Ultrafast: not requested
+        \\Updates: stable
+        \\Build: stable
+        \\
+    , shown.written());
 }
 
 test "MCP config warning renders bounded status text and JSON" {
@@ -4766,6 +5031,30 @@ test "core permissions snapshot text and json stay stable" {
     );
 }
 
+test "permissions snapshot text draws escapes in rules and grants as text" {
+    // ESC, BEL, a C1 CSI, and a BiDi override in each field the text shows.
+    const grants = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("mcp_\x1b[1mwrite"), .target_path = @constCast("/tmp/workspace/src/\x1b]0;t\x07.zig"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("/tmp/workspace::make \u{009b}31m\u{202e}x"), .shell_epoch = 0 },
+    };
+    const rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_\u{009b}x"), .pattern = @constCast("src/\x1b[2J*"), .action = .allow },
+    };
+    const snapshot = PermissionsSnapshot{
+        .workspace_root = "/tmp/workspace",
+        .mode = .auto,
+        .grants = &grants,
+        .rules = .{ .rules = @constCast(&rules) },
+    };
+
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(
+        "[permissions] mode=auto\n[permissions] configured rules:\n - allow mcp_\\u{009b}x -> src/\\x1b[2J*\n[permissions] session grants:\n - mcp_\\x1b[1mwrite -> src/\\x1b]0;t\\x07.zig\n - run_command -> /tmp/workspace::make \\u{009b}31m\\u{202e}x\n",
+        text,
+    );
+}
+
 test "model list explains public-only and rejected-credential catalogs" {
     const alloc = std.testing.allocator;
     const ids = [_][]const u8{"alpha"};
@@ -4824,9 +5113,11 @@ test "model list explains public-only and rejected-credential catalogs" {
     const quiet_text = try shown.renderText(alloc);
     defer alloc.free(quiet_text);
     try std.testing.expect(std.mem.find(u8, quiet_text, "team-private") == null);
+    try std.testing.expectEqualStrings("[models] 1 available\n - alpha\n", quiet_text);
     const quiet_body = try shown.renderInteractiveBody(alloc);
     defer alloc.free(quiet_body);
     try std.testing.expect(std.mem.find(u8, quiet_body, "team-private") == null);
+    try std.testing.expectEqualStrings("1 available\n - alpha", quiet_body);
 }
 
 test "model list json describes each shown model when details are known" {
@@ -4885,6 +5176,77 @@ test "core model list snapshot handles limits and empty lists" {
     try std.testing.expectEqualStrings(
         "{\"kind\":\"models\",\"count\":0,\"shown_count\":0,\"more_count\":0,\"private_models_hidden\":false,\"ids\":[]}",
         empty_json,
+    );
+}
+
+test "model list text draws escapes in model ids and connection names as text, and its json keeps them" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{"acme/\x1b[31mred\x1b]0;owned\x07"};
+    const other_ids = [_][]const u8{"local\xc2\x9b31m"};
+    const connections = [_]ConnectionModels{.{ .name = "conn\x1b[2J", .mod_name = "kit\x07", .ids = &other_ids }};
+    const snapshot = ModelListSnapshot{ .ids = &ids, .connections = &connections };
+
+    const text = try snapshot.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "[models] 1 available\n - acme/\\x1b[31mred\\x1b]0;owned\\x07\n" ++
+            "[models] conn\\x1b[2J (mod kit\\x07): 1 declared\n - local\\u{009b}31m\n" ++
+            "[models] use one with fx provider <name> or /provider\n",
+        text,
+    );
+
+    const body = try snapshot.renderInteractiveBody(alloc);
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings("1 available\n - acme/\\x1b[31mred\\x1b]0;owned\\x07", body);
+
+    const json = try snapshot.renderJson(alloc);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\\u001b[31mred") != null);
+}
+
+test "model list adds one section per other connection in text and json" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{"local-model"};
+    const demo_ids = [_][]const u8{"openai/gpt-4.1-mini"};
+    const remote_ids = [_][]const u8{ "remote-a", "remote-b" };
+    const connections = [_]ConnectionModels{
+        .{ .name = "gw-demo", .mod_name = "demo-kit", .ids = &demo_ids },
+        .{ .name = "remote", .mod_name = null, .ids = &remote_ids },
+        .{ .name = "quiet", .mod_name = "quiet-kit", .ids = &.{} },
+    };
+    const snapshot = ModelListSnapshot{ .ids = &ids, .connections = &connections };
+
+    const text = try snapshot.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "[models] 1 available\n - local-model\n" ++
+            "[models] gw-demo (mod demo-kit): 1 declared\n - openai/gpt-4.1-mini\n" ++
+            "[models] remote (settings): 2 declared\n - remote-a\n - remote-b\n" ++
+            "[models] quiet (mod quiet-kit): no models declared\n" ++
+            "[models] use one with fx provider <name> or /provider\n",
+        text,
+    );
+
+    const json = try snapshot.renderJson(alloc);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"models\",\"count\":1,\"shown_count\":1,\"more_count\":0,\"private_models_hidden\":false,\"ids\":[\"local-model\"]," ++
+            "\"connections\":[" ++
+            "{\"name\":\"gw-demo\",\"source\":\"mod\",\"mod\":\"demo-kit\",\"ids\":[\"openai/gpt-4.1-mini\"]}," ++
+            "{\"name\":\"remote\",\"source\":\"settings\",\"mod\":null,\"ids\":[\"remote-a\",\"remote-b\"]}," ++
+            "{\"name\":\"quiet\",\"source\":\"mod\",\"mod\":\"quiet-kit\",\"ids\":[]}]}",
+        json,
+    );
+
+    const plain = ModelListSnapshot{ .ids = &ids };
+    const plain_text = try plain.renderText(alloc);
+    defer alloc.free(plain_text);
+    try std.testing.expectEqualStrings("[models] 1 available\n - local-model\n", plain_text);
+    const plain_json = try plain.renderJson(alloc);
+    defer alloc.free(plain_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"models\",\"count\":1,\"shown_count\":1,\"more_count\":0,\"private_models_hidden\":false,\"ids\":[\"local-model\"]}",
+        plain_json,
     );
 }
 
@@ -5081,6 +5443,33 @@ test "core session summary snapshot text and json stay stable" {
     try std.testing.expectEqualStrings(
         "{\"kind\":\"session_summary\",\"id\":\"abc\",\"title\":\"Session title\",\"preview\":\"Session preview\",\"workspace_root\":\"/tmp/workspace\",\"origin_workspace_root\":\"/tmp/origin\",\"created_at_ms\":1,\"updated_at_ms\":2,\"history_len\":3,\"conversation_language\":\"es\"}",
         json,
+    );
+}
+
+test "core session summary text draws escapes in the saved id and language as text" {
+    // A saved file can hold a language with a C1 CSI and a BiDi override;
+    // only ASCII control bytes are refused when it loads.
+    var language: types.ConversationLanguage = .{};
+    const tag = "es\u{009b}31m\u{202e}x";
+    @memcpy(language.bytes[0..tag.len], tag);
+    language.len = tag.len;
+    const summary = session_store.SessionSummary{
+        .id = @constCast("abc\u{202e}"),
+        .workspace_root = @constCast("/tmp/workspace"),
+        .origin_workspace_root = @constCast("/tmp/origin"),
+        .title = @constCast("Session title"),
+        .preview = @constCast("Session preview"),
+        .display_metadata_present = true,
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = language,
+        .history_len = 3,
+    };
+    const text = try (SessionSummarySnapshot{ .summary = summary }).renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(
+        "[session] abc\\u{202e}\ncreated_at_ms: 1\nupdated_at_ms: 2\nlanguage: es\\u{009b}31m\\u{202e}x\nhistory_len: 3\n",
+        text,
     );
 }
 
@@ -5307,6 +5696,29 @@ test "core session detail JSON includes assistant execution memory" {
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.find(u8, text, "started_at_ms") == null);
     try std.testing.expect(std.mem.find(u8, text, "input_tokens") == null);
+    try std.testing.expectEqualStrings(
+        \\[session] sess-exec
+        \\created_at_ms: 1
+        \\updated_at_ms: 2
+        \\language: en
+        \\history_len: 1
+        \\
+        \\[turn 1]
+        \\[user]
+        \\fetch pdf
+        \\[execution]
+        \\assistant:
+        \\Fetching artifact.
+        \\tool_call: fetch_1 web_fetch
+        \\arguments:
+        \\{"url":"https://example.com/file.pdf","prompt":"[REDACTED]"}
+        \\tool_result: fetch_1 web_fetch success
+        \\output:
+        \\<artifact_handle>artifact-file.pdf</artifact_handle>
+        \\[assistant]
+        \\artifact saved
+        \\
+    , text);
 }
 
 test "core session recovery snapshot text and json stay stable" {
@@ -5440,6 +5852,31 @@ test "core session fork snapshot text and json stay stable" {
         "{\"kind\":\"session_fork\",\"source_id\":\"source-session\",\"fork_id\":\"fork-session\",\"workspace_root\":\"/w\",\"history_turns\":4,\"copied_agents\":0,\"files_complete\":false}",
         partial_json,
     );
+}
+
+test "session recovery and fork text draw escapes in session ids as text" {
+    const alloc = std.testing.allocator;
+    // ESC, BEL, a C1 CSI, and a BiDi override in each id the text shows.
+    const source = "src\x1b]0;t\x07";
+    const copy = "new\u{009b}31m\u{202e}";
+    const shown = "] copied src\\x1b]0;t\\x07 to new\\u{009b}31m\\u{202e}\nhistory_turns: 4\nresume: fx --resume new\\u{009b}31m\\u{202e}\n";
+
+    const recovery = try (SessionRecoverySnapshot{ .result = .{
+        .source_session_id = @constCast(source),
+        .recovered_session_id = @constCast(copy),
+        .history_len = 4,
+    } }).renderText(alloc);
+    defer alloc.free(recovery);
+    try std.testing.expectEqualStrings("[session recovery" ++ shown, recovery);
+
+    const fork = try (SessionForkSnapshot{ .result = .{
+        .source_session_id = @constCast(source),
+        .fork_session_id = @constCast(copy),
+        .workspace_root = @constCast("/w"),
+        .history_len = 4,
+    } }).renderText(alloc);
+    defer alloc.free(fork);
+    try std.testing.expectEqualStrings("[session fork" ++ shown, fork);
 }
 
 test "core doctor snapshot text and json stay stable" {
@@ -5662,6 +6099,10 @@ test "core credits snapshot never lets Gateway text add lines or reach the termi
     const failed_text = try failed.renderText(std.testing.allocator);
     defer std.testing.allocator.free(failed_text);
     try std.testing.expect(std.mem.findScalar(u8, failed_text, 0x1b) == null);
+    try std.testing.expectEqualStrings(
+        \\[credits] error: denied\x1b[2J
+        \\
+    , failed_text);
 }
 
 test "core credits snapshot renders the Token Pass balance on every surface" {
@@ -6184,7 +6625,7 @@ pub const SlackSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         if (format == .json) {
-            try std.json.Stringify.value(self, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self, &out.writer);
         } else if (!self.installed) {
             try out.writer.writeAll("No local Slack bot installation. Run fx slack install.\n");
         } else {
@@ -6447,6 +6888,14 @@ test "hook text escapes control bytes from the hook's own text in each text rend
     const list_text = try list.render(alloc, .text);
     defer alloc.free(list_text);
     try std.testing.expect(std.mem.findScalar(u8, list_text, 0x1b) == null);
+    try std.testing.expectEqualStrings(
+        \\Hooks for /fixture
+        \\ID           EVENT       MATCHER        STATUS   FILE
+        \\bad\x1b[31m  PreToolUse  shell\x1b[31m  waiting  /fixture/.fx/hooks.json
+        \\
+        \\1 hook: 0 trusted, 1 waiting for trust. Run fx hook trust bad\x1b[31m to trust one.
+        \\
+    , list_text);
 
     const test_result: HookTestSnapshot = .{
         .event = "PreToolUse",
@@ -6700,11 +7149,31 @@ test "status omits Vercel AI Gateway when only Google plan or key is connected" 
     defer alloc.free(text);
     try std.testing.expect(std.mem.find(u8, text, "connected_providers=Google\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "Vercel AI Gateway") == null);
+    try std.testing.expectEqualStrings(
+        \\[status] model=gemini-4-hydrogen
+        \\[status] model_source=Google
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=Google AI Ultra plan
+        \\[status] connected_providers=Google
+        \\[status] auth_refreshable=true
+        \\[status] permission_mode=auto
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , text);
 
     const json = try plan_only.renderJson(alloc);
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "\"connected_providers\":[\"google\"]") != null);
     try std.testing.expect(std.mem.find(u8, json, "vercel-ai-gateway") == null);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"status\",\"model\":\"gemini-4-hydrogen\",\"model_source\":\"Google\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"Google AI Ultra plan\",\"connected_providers\":[\"google\"],\"auth_refreshable\":true,\"permission_mode\":\"auto\",\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":24,\"ultrafast_requested\":false}",
+        json,
+    );
 
     const configured_and_google = StatusSnapshot{
         .model = "custom-model",
@@ -6723,6 +7192,70 @@ test "status omits Vercel AI Gateway when only Google plan or key is connected" 
     const configured_text = try configured_and_google.renderText(alloc);
     defer alloc.free(configured_text);
     try std.testing.expect(std.mem.find(u8, configured_text, "connected_providers=custom, Google\n") != null);
+    try std.testing.expectEqualStrings(
+        \\[status] model=custom-model
+        \\[status] model_source=custom
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=configured provider
+        \\[status] connected_providers=custom, Google
+        \\[status] auth_refreshable=false
+        \\[status] permission_mode=auto
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , configured_text);
+
+    const configured_json = try configured_and_google.renderJson(alloc);
+    defer alloc.free(configured_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"status\",\"model\":\"custom-model\",\"model_source\":\"custom\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"configured provider\",\"connected_providers\":[\"custom\",\"google\"],\"auth_refreshable\":false,\"permission_mode\":\"auto\",\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":24,\"ultrafast_requested\":false}",
+        configured_json,
+    );
+
+    // A Gemini API key, the other Google sign-in.
+    const key_only = StatusSnapshot{
+        .model = "gemini-4-hydrogen",
+        .provider = .google,
+        .auth = .{
+            .active_source = .gemini_api_key,
+            .gateway_connected = false,
+            .google_connected = true,
+        },
+        .permission_mode = .auto,
+        .workspace_root = "/tmp/fx",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const key_text = try key_only.renderText(alloc);
+    defer alloc.free(key_text);
+    try std.testing.expectEqualStrings(
+        \\[status] model=gemini-4-hydrogen
+        \\[status] model_source=Google
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=Gemini API key
+        \\[status] connected_providers=Google
+        \\[status] auth_refreshable=false
+        \\[status] permission_mode=auto
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , key_text);
+
+    const key_json = try key_only.renderJson(alloc);
+    defer alloc.free(key_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"status\",\"model\":\"gemini-4-hydrogen\",\"model_source\":\"Google\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"Gemini API key\",\"connected_providers\":[\"google\"],\"auth_refreshable\":false,\"permission_mode\":\"auto\",\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":24,\"ultrafast_requested\":false}",
+        key_json,
+    );
 }
 
 test "1874_U4: failed unarrived month with no cache renders no updated timestamp in text or JSON" {
@@ -6857,6 +7390,27 @@ test "ModListSnapshot, ModShowSnapshot, and ModInstallPreviewSnapshot render ter
     try std.testing.expect(std.mem.find(u8, bounded_preview, "themes       1\n") != null);
 }
 
+test "a mod description of only spaces gets no description row in show or the install preview" {
+    const alloc = std.testing.allocator;
+    const preview = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .description = "   ", .source = "/tmp/glm" }).renderText(alloc);
+    defer alloc.free(preview);
+    try std.testing.expect(std.mem.find(u8, preview, "Mod: glm (1.0.0)\n") != null);
+    try std.testing.expect(std.mem.find(u8, preview, "description") == null);
+    try std.testing.expectEqualStrings("Mod: glm (1.0.0)\n  source       /tmp/glm\n", preview);
+    const show = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = "   ", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
+    defer alloc.free(show);
+    try std.testing.expect(std.mem.find(u8, show, "glm\n  status       on\n") != null);
+    try std.testing.expect(std.mem.find(u8, show, "description") == null);
+    try std.testing.expectEqualStrings("glm\n  status       on\n  path         /tmp/.fx/mods/glm\n", show);
+    // A description with words keeps its row, in the install preview and in show.
+    const worded_preview = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .description = " Coding plan", .source = "/tmp/glm" }).renderText(alloc);
+    defer alloc.free(worded_preview);
+    try std.testing.expect(std.mem.find(u8, worded_preview, "  description  Coding plan\n") != null);
+    const worded = try (ModShowSnapshot{ .name = "glm", .status = "on", .on = true, .description = " Coding plan", .path = "/tmp/.fx/mods/glm" }).render(alloc, .text);
+    defer alloc.free(worded);
+    try std.testing.expect(std.mem.find(u8, worded, "  description  Coding plan\n") != null);
+}
+
 test "ModAssetsView counts the entries past the listed ones in text and json" {
     const alloc = std.testing.allocator;
     var many_skills: [max_mod_preview_assets + 2][]const u8 = undefined;
@@ -6888,6 +7442,7 @@ test "ModAssetsView lists mod MCP servers after the other assets, in text and js
     const no_servers_text = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .source = "/tmp/glm" }).renderText(alloc);
     defer alloc.free(no_servers_text);
     try std.testing.expect(std.mem.find(u8, no_servers_text, "mcp") == null);
+    try std.testing.expectEqualStrings("Mod: glm (1.0.0)\n  source       /tmp/glm\n", no_servers_text);
 
     const args = [_][]const u8{"--stdio"};
     const variables = [_][]const u8{"GLM_TOKEN"};

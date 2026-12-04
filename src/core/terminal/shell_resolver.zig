@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const io_mod = @import("../shared/io.zig");
+const child_env = @import("../child_env/child_env.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -531,7 +532,14 @@ pub fn buildBootstrap(
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(alloc);
 
-    try output.appendSlice(alloc, "set +x; export AI_AGENT=fx; ");
+    try output.appendSlice(alloc, "set +x; ");
+    for (child_env.variables()) |variable| {
+        try output.appendSlice(alloc, "export ");
+        try output.appendSlice(alloc, variable.name);
+        try output.append(alloc, '=');
+        try appendShellWord(&output, alloc, variable.value);
+        try output.appendSlice(alloc, "; ");
+    }
     if (session_id != null and session_id.?.len > 0) {
         try output.appendSlice(alloc, "export FX_SESSION_ID=");
         try appendShellWord(&output, alloc, session_id.?);
@@ -1047,7 +1055,7 @@ test "bootstrap quotes private paths and separates command completion" {
     );
     defer std.testing.allocator.free(commandless);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT=fx; unset FX_SESSION_ID; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
+        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         commandless,
     );
@@ -1063,7 +1071,7 @@ test "bootstrap quotes private paths and separates command completion" {
     );
     defer std.testing.allocator.free(empty_session);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT=fx; unset FX_SESSION_ID; '/tmp/fx' '--fx-internal-terminal-control' " ++
+        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         empty_session,
     );
@@ -1079,7 +1087,7 @@ test "bootstrap quotes private paths and separates command completion" {
     );
     defer std.testing.allocator.free(with_session);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT=fx; export FX_SESSION_ID='child-session'\"'\"'1'; '/tmp/fx' '--fx-internal-terminal-control' " ++
+        "set +x; export AI_AGENT='fx'; export FX_SESSION_ID='child-session'\"'\"'1'; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         with_session,
     );

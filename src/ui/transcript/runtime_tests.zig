@@ -12,7 +12,6 @@ const command_output_runtime = @import("command_output_runtime.zig");
 const transcript_painter = @import("painter.zig");
 const transcript_runtime = @import("runtime.zig");
 const transcript_store = @import("store.zig");
-const transcript_writer = @import("writer.zig");
 const ui_render = @import("../render.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -48,7 +47,6 @@ fn resolveAndSealTranscriptTransitionForTest(
 ) !transcript_runtime.TranscriptTransition {
     const scroll_facts = try runtime.prepareTranscriptScrollFactsForFrame(
         alloc,
-        source,
         prepared,
         false,
         false,
@@ -7457,7 +7455,6 @@ test "same-width backward footer candidate retains one coherent stable anchor" {
     );
     const scroll_facts = try runtime.prepareTranscriptScrollFactsForFrame(
         alloc,
-        &source,
         &prepared,
         false,
         false,
@@ -9599,10 +9596,11 @@ test "clearTranscript frees entries and command output blocks" {
     try runtime.writeCommandOutputChunk(alloc, &metrics, styles, .stdout, "hidden-command-line\n", true);
     try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
 
-    runtime.unpainted_resume_hold = true;
+    runtime.installed_flow_unwritten = true;
     runtime.clearTranscript(alloc);
 
-    try std.testing.expect(!runtime.unpainted_resume_hold);
+    // Every entry is gone, so no resumed row is owed any more.
+    try std.testing.expect(!runtime.installed_flow_unwritten);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.entries.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.folded_command_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
@@ -11234,6 +11232,146 @@ test "writeTranscriptClassified records raw entry class" {
 
     try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
     try std.testing.expectEqual(RawEntryClass.question_resolution, runtime.notebook.entries.items[0].raw_bytes.class);
+}
+
+test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above it, and the inline rows stay" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{
+        .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    const call_line = struct {
+        fn of(body: []const u8) types.SemanticNotice {
+            return .{ .topic = "model call", .tone = .@"error", .body = body, .visibility = .full_only, .of_stopped_turn = true };
+        }
+    }.of;
+
+    try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
+    // Esc writes the turn's end at once; the calls it stopped settle after.
+    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeNotice(alloc, &metrics, call_line("FAILED_CALL_LINE"), true);
+    try runtime.writeNotice(alloc, &metrics, call_line("STOPPED_CALL_LINE"), true);
+
+    // The same lines appended after the turn's end draw the same rows
+    // inline: a line shown only in Ctrl+O draws none.
+    var appended: TranscriptRuntime = .{
+        .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        .owned_top_row = 1,
+    };
+    defer appended.deinit(alloc);
+    var appended_metrics = Metrics{};
+    try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
+    try appended.writeTurnCancellation(alloc, &appended_metrics, true);
+    _ = try appended.appendSemanticNotice(alloc, call_line("FAILED_CALL_LINE"));
+    _ = try appended.appendSemanticNotice(alloc, call_line("STOPPED_CALL_LINE"));
+    var inline_appended = try appended.prepareTranscriptSource(alloc, null);
+    defer inline_appended.deinit(alloc);
+    var inline_moved = try runtime.prepareTranscriptSource(alloc, null);
+    defer inline_moved.deinit(alloc);
+    try std.testing.expectEqualStrings(inline_appended.bytes, inline_moved.bytes);
+    const entries = runtime.notebook.entries.items;
+    try std.testing.expectEqual(@as(usize, 4), entries.len);
+    try std.testing.expectEqualStrings("FAILED_CALL_LINE", entries[1].semantic_notice.body);
+    try std.testing.expectEqualStrings("STOPPED_CALL_LINE", entries[2].semantic_notice.body);
+    try std.testing.expectEqual(RawEntryClass.turn_cancellation, entries[3].raw_bytes.class);
+
+    var projection = try runtime.buildFullTranscriptProjection(alloc, null);
+    defer projection.deinit(alloc);
+    const full = try full_transcript_screen.renderProjectionViewportSourceInterruptible(alloc, &projection, null, 80, 20, 0, null);
+    defer alloc.free(full);
+    const failed_at = std.mem.find(u8, full, "FAILED_CALL_LINE") orelse return error.TestExpectedCallLine;
+    const stopped_at = std.mem.find(u8, full, "STOPPED_CALL_LINE") orelse return error.TestExpectedCallLine;
+    const cancelled_at = std.mem.find(u8, full, "Cancelled") orelse return error.TestExpectedCancelledLine;
+    try std.testing.expect(failed_at < stopped_at and stopped_at < cancelled_at);
+
+    // A line shown inline keeps its place after the turn's end.
+    try runtime.writeNotice(alloc, &metrics, .{ .topic = "system", .tone = .information, .body = "INLINE_NOTICE" }, true);
+    try std.testing.expect(runtime.notebook.entries.items[4] == .semantic_notice);
+}
+
+test "a Ctrl+O line that a later command writes stays below the stopped turn's Cancelled line" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{
+        .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+
+    try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    // After the turn ended, `/skills` reports a skill it skipped. The
+    // warning shows only in Ctrl+O, and it is not the stopped turn's.
+    try runtime.writeNotice(alloc, &metrics, .{ .topic = "skills", .tone = .warning, .body = "SKILLS_WARNING", .visibility = .full_only }, true);
+
+    const entries = runtime.notebook.entries.items;
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqual(RawEntryClass.turn_cancellation, entries[1].raw_bytes.class);
+    try std.testing.expectEqualStrings("SKILLS_WARNING", entries[2].semantic_notice.body);
+
+    var projection = try runtime.buildFullTranscriptProjection(alloc, null);
+    defer projection.deinit(alloc);
+    const full = try full_transcript_screen.renderProjectionViewportSourceInterruptible(alloc, &projection, null, 80, 20, 0, null);
+    defer alloc.free(full);
+    const cancelled_at = std.mem.find(u8, full, "Cancelled") orelse return error.TestExpectedCancelledLine;
+    const warning_at = std.mem.find(u8, full, "SKILLS_WARNING") orelse return error.TestExpectedWarning;
+    try std.testing.expect(cancelled_at < warning_at);
+}
+
+test "a stopped turn's call line that settles after a command's notices still goes above the turn's Cancelled line, and the inline rows stay" {
+    const alloc = std.testing.allocator;
+    const layout: Layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 };
+    const inline_notice: types.SemanticNotice = .{ .topic = "system", .tone = .information, .body = "INLINE_NOTICE" };
+    const warning: types.SemanticNotice = .{ .topic = "skills", .tone = .warning, .body = "SKILLS_WARNING", .visibility = .full_only };
+    const call_line: types.SemanticNotice = .{ .topic = "model call", .tone = .@"error", .body = "STOPPED_CALL_LINE", .visibility = .full_only, .of_stopped_turn = true };
+
+    var runtime: TranscriptRuntime = .{ .layout = layout, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
+    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    // A command runs while the stopped call is still being cut off.
+    try runtime.writeNotice(alloc, &metrics, inline_notice, true);
+    try runtime.writeNotice(alloc, &metrics, warning, true);
+    try runtime.writeNotice(alloc, &metrics, call_line, true);
+
+    var appended: TranscriptRuntime = .{ .layout = layout, .owned_top_row = 1 };
+    defer appended.deinit(alloc);
+    var appended_metrics = Metrics{};
+    try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
+    try appended.writeTurnCancellation(alloc, &appended_metrics, true);
+    _ = try appended.appendSemanticNotice(alloc, inline_notice);
+    _ = try appended.appendSemanticNotice(alloc, warning);
+    _ = try appended.appendSemanticNotice(alloc, call_line);
+    var inline_appended = try appended.prepareTranscriptSource(alloc, null);
+    defer inline_appended.deinit(alloc);
+    var inline_moved = try runtime.prepareTranscriptSource(alloc, null);
+    defer inline_moved.deinit(alloc);
+    try std.testing.expectEqualStrings(inline_appended.bytes, inline_moved.bytes);
+
+    const entries = runtime.notebook.entries.items;
+    try std.testing.expectEqual(@as(usize, 5), entries.len);
+    try std.testing.expectEqualStrings("STOPPED_CALL_LINE", entries[1].semantic_notice.body);
+    try std.testing.expectEqual(RawEntryClass.turn_cancellation, entries[2].raw_bytes.class);
+    try std.testing.expectEqualStrings("INLINE_NOTICE", entries[3].semantic_notice.body);
+    try std.testing.expectEqualStrings("SKILLS_WARNING", entries[4].semantic_notice.body);
+
+    var projection = try runtime.buildFullTranscriptProjection(alloc, null);
+    defer projection.deinit(alloc);
+    const full = try full_transcript_screen.renderProjectionViewportSourceInterruptible(alloc, &projection, null, 80, 20, 0, null);
+    defer alloc.free(full);
+    const call_at = std.mem.find(u8, full, "STOPPED_CALL_LINE") orelse return error.TestExpectedCallLine;
+    const cancelled_at = std.mem.find(u8, full, "Cancelled") orelse return error.TestExpectedCancelledLine;
+    const warning_at = std.mem.find(u8, full, "SKILLS_WARNING") orelse return error.TestExpectedWarning;
+    try std.testing.expect(call_at < cancelled_at and cancelled_at < warning_at);
+
+    // A turn's text after its end, as a next turn's, is where a stopped
+    // turn's line no longer goes: it shows where it came.
+    try runtime.writeTranscript(alloc, &metrics, "NEXT_TURN\n", true);
+    try runtime.writeNotice(alloc, &metrics, call_line, true);
+    try std.testing.expectEqualStrings("STOPPED_CALL_LINE", runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].semantic_notice.body);
 }
 
 const RecordedWriteToolDetailFixture = struct {
@@ -15770,12 +15908,96 @@ test "invalidating a receipt that holds a publication keeps its owed rows flagge
     try std.testing.expectEqual(@as(u32, 4), receipt.remaining_semantic_rows);
     try std.testing.expect(receipt.projection_rebase_pending);
 
-    // The anchor it commits keeps them owed through the restore and catch-up
-    // flags, so no gap stays behind.
+    // The anchor it commits keeps them owed behind the live view, and the
+    // next frame's history replay writes them, so no gap stays behind.
     try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
     const anchor = runtime.transcript_commit_state.stable;
-    try std.testing.expect(anchor.normal_buffer_recovery_pending);
+    try std.testing.expect(!anchor.normal_buffer_recovery_pending);
     try std.testing.expect(anchor.history_catchup_pending);
+    try std.testing.expect(anchor.history_visual_offset < anchor.visual_offset);
+
+    var source = try testSource(alloc, recovered_grown_flow ++ "row-16\n", runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const facts = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expect(facts.source_compatible);
+    const scroll_plan = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        facts.planned_rows,
+    );
+    var plan = testPaintPlan(&runtime, prepared.selection);
+    var transition = try resolveAndSealTranscriptTransitionForTest(
+        &runtime,
+        alloc,
+        &source,
+        &prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+        &plan,
+        scroll_plan,
+    );
+    defer transition.deinit(alloc);
+    try std.testing.expect(!transition.document_append.isEmpty());
+    try std.testing.expectEqual(transition.visual_offset, transition.history_visual_offset);
+}
+
+test "a restore with nothing owed ends at its commit, so no frame follows it" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
+    // An invalidation asked for a restore, but every row is already written,
+    // as after a fill that the history replay finished.
+    const anchor = &runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(anchor.visual_offset, anchor.history_visual_offset);
+    anchor.normal_buffer_recovery_pending = true;
+    runtime.render_requests.clearReason(.transcript);
+
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
+    const after = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(after.visual_offset, after.history_visual_offset);
+    try std.testing.expect(!after.normal_buffer_recovery_pending);
+    // Nothing is left to do, so the commit asks for no frame
+    // (`tests/tla/flow_ledger/FlowLedger.tla` NoBusyFrames).
+    try std.testing.expect(!runtime.render_requests.hasReason(.transcript));
+}
+
+test "a rewrite inside rows owed behind the live view still gets every row written" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    // A resumed flow's first frame paints the live view and owes every row
+    // above it.
+    runtime.installed_flow_unwritten = true;
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
+    const first = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(@as(u32, 0), first.history_visual_offset);
+    try std.testing.expect(first.visual_offset > 0);
+    try std.testing.expect(first.history_catchup_pending);
+
+    // An owed row changes before any of them is written, as a regrouped
+    // tool call rewrites a row's bytes. The frame that sees the change
+    // commits the new bytes and writes nothing, since a row still changing
+    // must not reach scrollback; the next frame writes every row.
+    const rewritten = "ROW-00\n" ++ recovered_grown_flow["row-00\n".len..];
+    var frames: usize = 0;
+    while (frames < 3) : (frames += 1) {
+        try commitRecoveredFrameForTest(&runtime, alloc, rewritten);
+        const anchor = runtime.transcript_commit_state.stable;
+        if (anchor.history_visual_offset == anchor.visual_offset) break;
+    }
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(anchor.visual_offset, anchor.history_visual_offset);
+    // The rewrite costs one frame, and only one.
+    try std.testing.expectEqual(@as(usize, 1), frames);
 }
 
 // Rows of 19 characters fit 20 columns and wrap to two rows at 12 columns.
@@ -16326,8 +16548,10 @@ test "pending replacement notice holds release until the finished replacement se
     try std.testing.expect(replaced_facts.planned_rows > 0);
     const before_release = runtime.transcriptCommitDiagnostic().history_visual_offset;
     try commitPreparedForTest(&runtime, alloc, &replaced_source, &replaced_prepared);
+    // The history replay writes the rows the pin held behind the live view,
+    // and the live view stays where it is.
     try std.testing.expectEqual(@min(replaced_facts.semantic_rows, @as(u32, replaced_facts.planned_rows)), runtime.transcriptCommitDiagnostic().history_visual_offset - before_release);
-    try std.testing.expectEqual(replaced_facts.source_visual_offset + @min(replaced_facts.semantic_progress_rows, @as(u32, replaced_facts.planned_rows)), runtime.transcriptCommitDiagnostic().visual_offset);
+    try std.testing.expectEqual(replaced_facts.source_visual_offset, runtime.transcriptCommitDiagnostic().visual_offset);
 
     var settle_source = try runtime.prepareTranscriptSource(alloc, null);
     defer settle_source.deinit(alloc);
@@ -16338,7 +16562,8 @@ test "pending replacement notice holds release until the finished replacement se
     defer settle_prepared.deinit(alloc);
     const settle_facts = runtime.planTranscriptScroll(&settle_prepared);
     try std.testing.expect(settle_facts.source_compatible);
-    try std.testing.expect(settle_facts.semantic_rows > 0);
+    // Nothing is owed any more.
+    try std.testing.expectEqual(@as(u32, 0), settle_facts.semantic_rows);
     try commitPreparedForTest(&runtime, alloc, &settle_source, &settle_prepared);
     const settled = runtime.transcript_commit_state.stable;
     try std.testing.expectEqual(settled.visual_offset, settled.history_visual_offset);

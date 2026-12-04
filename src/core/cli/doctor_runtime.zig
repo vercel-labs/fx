@@ -1,8 +1,9 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
-const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -206,6 +207,11 @@ fn appendConfigDiagnosticChecks(
             try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set the proxy variable to an http:// URL, or unset it");
             continue;
         }
+        if (diagnostic.cause == .refused_gateway_base_url) {
+            const detail = try alloc.dupe(u8, diagnostic.message orelse "FX_GATEWAY_BASE_URL is ignored");
+            try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set FX_GATEWAY_BASE_URL to a loopback http:// address with a port, or unset it");
+            continue;
+        }
         const file = switch (diagnostic.layer) {
             .user => profile_paths.displayText("~/.fx/settings.json"),
             .project => ".fx.json",
@@ -352,6 +358,7 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .reserved_provider_id,
             .mod_provider_problem,
             .unsupported_proxy,
+            .refused_gateway_base_url,
             => return false,
         }
     }
@@ -818,6 +825,8 @@ fn skillDiagnosticPlace(alloc: Allocator, diagnostic: skill_runtime.SkillDiagnos
 /// Profile and theme names defined by two or more enabled mods.
 fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx_dir: ?[]const u8) !void {
     if (comptime build_options.libfx) return;
+    // While mods are off, only the user's own theme files are checked.
+    const mods_on = experiments.on(.mods);
     const fx_dir = home_fx_dir orelse return;
     const mods_dir = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mods" });
     defer alloc.free(mods_dir);
@@ -826,24 +835,34 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
     const user_themes = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "themes" });
     defer alloc.free(user_themes);
 
-    const profile_clashes = try profiles.findModClashesIn(alloc, home_agents, mods_dir);
-    defer {
-        for (profile_clashes) |*c| c.deinit(alloc);
-        alloc.free(profile_clashes);
-    }
-    for (profile_clashes) |clash| {
-        try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
+    if (mods_on) {
+        const profile_clashes = try profiles.findModClashesIn(alloc, home_agents, mods_dir);
+        defer {
+            for (profile_clashes) |*c| c.deinit(alloc);
+            alloc.free(profile_clashes);
+        }
+        for (profile_clashes) |clash| {
+            try appendModClashCheck(checks, alloc, "profiles", "profile", clash.name, clash.mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents");
+        }
     }
 
-    const theme_clashes = try shared_theme.findModClashesIn(alloc, user_themes, mods_dir);
-    defer {
-        for (theme_clashes) |*c| c.deinit(alloc);
-        alloc.free(theme_clashes);
-    }
-    for (theme_clashes) |clash| {
+    // The list /theme reads, so doctor names the same broken files.
+    var theme_list = try themes.scanIn(alloc, .{ .user = user_themes, .mods = if (mods_on) mods_dir else null });
+    defer theme_list.deinit();
+    for (theme_list.clashes) |clash| {
         try appendModClashCheck(checks, alloc, "themes", "theme", clash.name, clash.mods, "disable or remove one of those mods, or place the theme in ~/.fx/themes");
     }
+    for (theme_list.entries) |*entry| {
+        var broken = themes.brokenOf(entry) orelse continue;
+        if (broken.problem == .in_two_mods) continue;
+        var detail: std.Io.Writer.Allocating = .init(alloc);
+        errdefer detail.deinit();
+        try themes.writeBroken(&detail.writer, &broken);
+        try detail.writer.writeAll(", so /theme can't use it");
+        try appendCheckOwnedStaticFix(checks, alloc, "themes", .warn, try detail.toOwnedSlice(), "fix the file, or remove it");
+    }
 
+    if (!mods_on) return;
     var profile_mcp: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
     defer project_config.deinitConfigs(alloc, &profile_mcp);
     const mcp_path = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mcp.json" });
@@ -869,13 +888,13 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
 }
 
 /// One warning for a name that two or more mods define. `kind` starts its sentence and `fix` is not allocated.
-fn appendModClashCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, comptime kind: []const u8, subject: []const u8, mods: []const []u8, fix: []const u8) !void {
+fn appendModClashCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, comptime kind: []const u8, subject: []const u8, mods: []const []const u8, fix: []const u8) !void {
     const mod_list = try joinNames(alloc, mods);
     defer alloc.free(mod_list);
     try appendCheckOwnedStaticFix(checks, alloc, name, .warn, try alloc.print(kind ++ " '{s}' is defined by multiple mods ({s}), so neither loads", .{ subject, mod_list }), fix);
 }
 
-fn joinNames(alloc: Allocator, items: []const []u8) ![]u8 {
+fn joinNames(alloc: Allocator, items: []const []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     for (items, 0..) |item, idx| {
@@ -1452,6 +1471,20 @@ test "an ignored proxy note names the variable in doctor, not a settings file" {
     try std.testing.expectEqualStrings("env", checks.items[0].name);
     try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
     try std.testing.expectEqualStrings(&note, checks.items[0].detail);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "settings.json") == null);
+}
+
+test "an ignored gateway base URL names the variable in doctor, not a settings file" {
+    const alloc = std.testing.allocator;
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var note = "FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address.".*;
+    try appendConfigDiagnosticChecks(&checks, alloc, &.{.{ .layer = .user, .cause = .refused_gateway_base_url, .message = &note }});
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqualStrings("env", checks.items[0].name);
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
+    try std.testing.expectEqualStrings(&note, checks.items[0].detail);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "FX_GATEWAY_BASE_URL") != null);
     try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "settings.json") == null);
 }
 

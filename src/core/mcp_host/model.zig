@@ -317,6 +317,7 @@ pub const Catalog = struct {
         var matched: std.ArrayList(usize) = .empty;
         defer matched.deinit(alloc);
         var result = try tool_search.rank(alloc, candidates.items, request, limits, if (open) &matched else null);
+        errdefer result.deinit(alloc);
         if (open and matched.items.len == 0) result.model_output = try c.withUnavailableLocked(alloc, result.model_output);
         return result;
     }
@@ -776,7 +777,7 @@ pub const Catalog = struct {
                 .original_name = parsed.name,
                 .prefixed_name = prefixed,
                 .title = parsed.title,
-                .description = if (parsed.description.len > 0) parsed.description else try a.dupe(u8, "MCP tool"),
+                .description = if (std.mem.trim(u8, parsed.description, &std.ascii.whitespace).len > 0) parsed.description else try a.dupe(u8, "MCP tool"),
                 .input_schema_json = parsed.input_schema_json,
                 .output_schema_json = parsed.output_schema_json,
                 .icons_json = parsed.icons_json,
@@ -1197,6 +1198,27 @@ test "an instance's server filter allows the tools of its servers and refuses th
     try testing.expectEqual(@as(usize, 0), found.selected_tools.len);
 }
 
+test "a call that names no reader gets the model's envelope, not a command's data" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(c.hasTool("mcp_fake_echo", .unrestricted));
+    const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{})).?;
+    try testing.expectEqual(tool_mcp_runtime.CallStatus.success, result.status);
+    try testing.expect(std.mem.startsWith(u8, result.model_output, "{\"server\":\"fake\","));
+}
+
 test "an MCP server's tools reach the model under fx's names" {
     var f: Fixture = undefined;
     try f.init();
@@ -1499,6 +1521,36 @@ test "a search says why a server it names has no tools, and calls that end say h
     const slow_in_editor = try ended(a, "aside", "mcp_aside_repl", .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = true }, 4096, .editor, null);
     try testing.expect(std.mem.find(u8, slow_in_editor.model_output, "fx stopped waiting for MCP server 'aside': it did not answer within its operation timeout.") != null);
     try testing.expect(std.mem.find(u8, slow_in_editor.model_output, "operation_timeout_ms") == null);
+}
+
+fn openSearchNoMatchAllocationFailures(alloc: Allocator, c: *Catalog) !void {
+    const query = try lexical_relevance.prepare("issues");
+    // The page's writer reports a failed allocation as WriteFailed, as in tool_search's searchUnderPressure.
+    var result = c.searchTools(alloc, .{ .query = &query, .kind = .mcp }, .{}, .{}, .unrestricted, null) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        else => err,
+    };
+    defer result.deinit(alloc);
+    try testing.expect(std.mem.find(u8, result.model_output, "MCP server 'keyed' needs FX_MCP_HOST_TEST_UNSET set before fx starts.") != null);
+}
+
+test "an open MCP search that matches nothing reports running out of memory and frees its result" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{
+        .name = "keyed",
+        .transport = .http,
+        .url = "https://example.invalid/mcp",
+        .bearer_token_env = @constCast("FX_MCP_HOST_TEST_UNSET"),
+    }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, openSearchNoMatchAllocationFailures, .{&c});
 }
 
 /// A protocol failure as the host holds it.
@@ -2113,6 +2165,33 @@ test "a tool the engine skips for its inputSchema takes no name: the model gets 
         try testing.expectEqualStrings("a", built[0].original_name);
         try testing.expectEqualStrings("the good one", built[0].description);
     }
+}
+
+test "a tool whose description is only whitespace gets the placeholder, as a tool with none does" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var list = try dropped_tools.listOf(gpa, &.{
+        "{\"name\":\"none\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"spaces\",\"description\":\"   \",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"breaks\",\"description\":\"\\n\\u000b\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"mixed\",\"description\":\"\\t\\r\\n\\u000c \",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"words\",\"description\":\" Reads a file.\\n\",\"inputSchema\":{\"type\":\"object\"}}",
+    });
+    defer list.deinit(gpa);
+    var listed: [5]runtime_mod.Tool = undefined;
+    try testing.expectEqual(listed.len, list.len());
+    for (&listed, 0..) |*item, k| item.* = .{ .name = list.get(k).name, .raw = list.get(k).raw };
+    var c: Catalog = undefined;
+    c.names = .init(gpa);
+    defer c.names.deinit();
+    c.builtins = .{};
+    const built = try c.build(a, "srv", &listed);
+    try testing.expectEqual(@as(usize, 5), built.len);
+    for (built[0..4]) |tool| try testing.expectEqualStrings("MCP tool", tool.description);
+    // A description with words keeps its own text. Help trims it; the model's schema trims only its end, and only before the server's instructions.
+    try testing.expectEqualStrings(" Reads a file.\n", built[4].description);
 }
 
 test "a call the server answers with a 401 tells the model it refused the login, in the server's quoted words" {

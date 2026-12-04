@@ -1,7 +1,6 @@
 const std = @import("std");
 const question_state = @import("../../core/agent/question_prompt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const display_width = @import("../../core/shared/display_width.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
@@ -9,7 +8,6 @@ const types = @import("../../core/shared/types.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
 const visual_layout = @import("../input/visual_layout.zig");
-const user_message_card = @import("../assistant/user_message_card.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
@@ -17,13 +15,14 @@ const footer_viewport = @import("viewport.zig");
 const approval_ui = @import("approval_ui.zig");
 const compact_command_menu_presentation = @import("compact_command_menu_presentation.zig");
 const input_presentation = @import("input_presentation.zig");
-const interaction_state = @import("interaction_state.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const model_menu_presentation = @import("model_menu_presentation.zig");
 const skills_menu_presentation = @import("skills_menu_presentation.zig");
+const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const help_menu_presentation = @import("help_menu_presentation.zig");
 const settings_menu_presentation = @import("settings_menu_presentation.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const menu_frame = @import("menu_frame.zig");
 const resume_menu_presentation = @import("resume_menu_presentation.zig");
 const effort_menu_presentation = @import("effort_menu_presentation.zig");
 const fork_menu_presentation = @import("fork_menu_presentation.zig");
@@ -33,6 +32,7 @@ const question_ui = @import("question_ui.zig");
 const wait_card_ui = @import("wait_card_ui.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
+const list_window = @import("../../core/shared/list_window.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -890,62 +890,29 @@ pub fn composeFooterFrame(
                 picker_presentation.mixedSlashCompletionCount(ctx.slash_registry, slash_prefix, ctx.skills_menu.items);
             if (count > 0) {
                 if (input.slash_menu_layout) |layout| {
-                    var row = rows.picker_start;
-                    if (layout.show_header) {
-                        var header = try picker_presentation.composeSlashMenuHeaderRow(alloc, slash_prefix, layout, shell.layout.cols);
-                        try pushFooterBandRow(alloc, &frame, plan, row, &header);
-                        row += 1;
-
-                        var gap: std.ArrayList(u8) = .empty;
-                        try pushFooterBandRow(alloc, &frame, plan, row, &gap);
-                        row += 1;
-                    }
-
-                    const column_widths = if (input.prepared_slash_menu) |prepared|
-                        picker_presentation.preparedSlashMenuColumnWidths(
-                            prepared,
-                            layout.window,
-                            ctx.input.slash_menu_categories,
-                        )
+                    const source: picker_presentation.SlashMenuFrame = if (input.prepared_slash_menu) |prepared|
+                        .{ .prepared = prepared, .include_metadata = ctx.input.slash_menu_categories }
                     else
-                        picker_presentation.mixedSlashMenuColumnWidths(
-                            ctx.slash_registry,
-                            slash_prefix,
-                            ctx.skills_menu.items,
-                            layout.window,
-                            ctx.input.slash_menu_categories,
-                        );
-                    var match_idx = layout.window.start;
-                    while (match_idx < layout.window.end) : (match_idx += 1) {
-                        var slash_row = if (input.prepared_slash_menu) |prepared|
-                            try picker_presentation.composePreparedSlashMenuOptionRow(
-                                alloc,
-                                prepared,
-                                match_idx,
-                                match_idx == layout.selected,
-                                column_widths,
-                                shell.layout.cols,
-                                ctx.input.slash_menu_categories,
-                            )
-                        else
-                            try picker_presentation.composeSlashMenuOptionRow(
-                                alloc,
-                                ctx.slash_registry,
-                                slash_prefix,
-                                ctx.skills_menu.items,
-                                match_idx,
-                                match_idx == layout.selected,
-                                column_widths,
-                                shell.layout.cols,
-                                ctx.input.slash_menu_categories,
-                            );
-                        try pushFooterBandRow(alloc, &frame, plan, row, &slash_row);
-                        row += 1;
+                        .{
+                            .registry = ctx.slash_registry,
+                            .prefix = slash_prefix,
+                            .skills = ctx.skills_menu.items,
+                            .include_metadata = ctx.input.slash_menu_categories,
+                        };
+                    const spec = source.spec(layout);
+                    const menu_layout = menu_frame.prepare(spec, shell.layout.cols, layout.row_count);
+                    var menu_row_index: u16 = 0;
+                    while (menu_row_index < layout.row_count) : (menu_row_index += 1) {
+                        var menu_row = try menu_frame.composePreparedRow(alloc, spec, menu_layout, menu_row_index);
+                        try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
                     }
                 } else {
                     const selected = input.picker_selection_index % count;
-                    const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, count, selected, input.picker_rows);
-                    const window = picker_presentation.edgeScrollPickerWindowFromStart(count, window_start, input.picker_rows);
+                    // An overflowing list gives its last row to `↓ N more`,
+                    // as navigation counts it (`slashCompletionVisibleRows`).
+                    const item_rows = list_window.visibleRowsWithMore(count, input.picker_rows);
+                    const window_start = picker_presentation.updateEdgeScrollPickerWindowStart(input.picker_window_start, count, selected, item_rows);
+                    const window = picker_presentation.edgeScrollPickerWindowFromStart(count, window_start, item_rows);
                     const command_width = picker_presentation.mixedSlashCompletionCommandColumnWidth(ctx.slash_registry, slash_prefix, ctx.skills_menu.items, window);
                     var row = rows.picker_start;
                     var match_idx = window.start;
@@ -953,6 +920,10 @@ pub fn composeFooterFrame(
                         var slash_row = try picker_presentation.composeMixedSlashCompletionOptionRow(alloc, ctx.slash_registry, slash_prefix, ctx.skills_menu.items, match_idx, match_idx == selected, input.picker_start_col, command_width, shell.layout.cols);
                         try pushFooterBandRow(alloc, &frame, plan, row, &slash_row);
                         row += 1;
+                    }
+                    if (item_rows < input.picker_rows) {
+                        var more_row = try picker_presentation.composeListMoreRow(alloc, input.picker_start_col, count - window.end, shell.layout.cols);
+                        try pushFooterBandRow(alloc, &frame, plan, row, &more_row);
                     }
                 }
             }
@@ -1022,7 +993,10 @@ pub fn composeFooterFrame(
     else if (compact_command_menu) |menu|
         try input_presentation.composeCompactCommandMenuHintRow(alloc, shell.layout.cols, menu)
     else if (input.show_picker and input.picker_kind == .skills)
-        try input_presentation.composeSkillsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+        try input_presentation.composeSkillsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, .{
+            .has_items = ctx.skills_menu.itemCount() > 0,
+            .can_tab = skill_runtime.skillMenuHasOtherSource(ctx.skills_menu.items, ctx.skills_menu.source_filter),
+        })
     else if (input.show_picker and input.picker_kind == .settings)
         try input_presentation.composeSettingsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .mcp and ctx.mcp_host_menu.active())
@@ -1043,7 +1017,10 @@ pub fn composeFooterFrame(
     else if (input.show_picker and input.picker_kind == .agents)
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, agents_menu_presentation.hintVariants(ctx.agents_menu))
     else if (input.show_picker and input.picker_kind == .models)
-        try input_presentation.composeModelsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+        try input_presentation.composeModelsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, .{
+            .has_items = ctx.model_menu.load_state == .ready and ctx.model_menu.filteredItemCount() > 0,
+            .can_tab = model_menu_presentation.hasOtherProvider(ctx.model_menu),
+        })
     else if (input.show_picker and input.picker_kind == .effort)
         try input_presentation.composeEffortMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .usage)

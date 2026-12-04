@@ -272,12 +272,14 @@ assembly. Building against the CI host's glibc can introduce imports such as
 The build is enabled with:
 
 ```sh
-zig build -Dnapi-surface=core -Doptimize=ReleaseSafe
+zig build libfx-napi -Dnapi-surface=core
 ```
 
 `addNapiArtifact()` builds `src/napi_core_main.zig` as a stripped dynamic library, links libc, includes `node_api.h`, allows unresolved shared-library symbols for Node to resolve, and installs the artifact as `zig-out/lib/libfx.node`.
 
-The N-API artifact currently forces `ReleaseSafe` in `build.zig`; the command-line optimization value does not change that module's mode. Retaining safety checks is intentional for code processing untrusted JavaScript and protocol input.
+The addon always builds `ReleaseSafe` (`napi_optimize` in `build.zig`); `-Doptimize` does not change it. Retaining safety checks is intentional for code processing untrusted JavaScript and protocol input.
+
+The published Linux addons keep those checks and are smaller. `python3 -m scripts.pgso.addon build` builds the `ReleaseSafe` addon as the control, trains an instrumented build on the native SDK lane and the libfx benchmarks, and compiles the functions that the profile finds cold for size, with the fx PGSO flags (`scripts/pgso/README.md`). It trains on the host, so each platform builds on a runner of its own. `python3 -m scripts.pgso.addon measure` times both in alternating rounds and fails when, in the median round, the candidate is more than 10% slower than the control on any p50 or p95 of `benchmarks/libfx/bench-runtime.mjs` and `bench-capacity.mjs`. The publish workflow runs both, and the native SDK lane, before it ships each Linux addon, and CI does the same, so its package size checks measure the shipped Linux addons. The macOS addons ship the `ReleaseSafe` build: on Intel Macs profile use left the bulk stream more than 10% slower, and on the Apple silicon runner the speed check measured two copies of one addon more than 10% apart.
 
 Each supported tuple has one platform package:
 
@@ -375,7 +377,7 @@ The JavaScript loader adds `LIBFX_NATIVE_UNAVAILABLE` for forced-native selectio
 Build and run the focused native lane from the repository root:
 
 ```sh
-zig build -Dnapi-surface=core -Doptimize=ReleaseSafe
+zig build libfx-napi -Dnapi-surface=core
 npm run --prefix sdk test:node-napi
 ```
 
@@ -406,4 +408,4 @@ For changes to this surface, verify that:
 7. Destruction closes input before joining and cannot free a running runtime.
 8. Multiple workers, concurrent runtimes, garbage collection, and worker termination still pass.
 9. Secrets are not logged, serialized, or moved into process-global environment state.
-10. The exact ReleaseSafe addon is built and exercised through `sdk/node.js` before shipping.
+10. The exact profile-guided ReleaseSafe addon is built and exercised through `sdk/node.js` before shipping.

@@ -1,11 +1,13 @@
 const std = @import("std");
 const profile_paths = @import("../shared/profile_paths.zig");
+const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
+const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -20,6 +22,10 @@ const update_target = @import("../upgrade/update_target.zig");
 const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
+const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
+const copy_targets = @import("copy_targets.zig");
+const picker_state = @import("../input/picker_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const runner = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
@@ -39,9 +45,11 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const skill_commands = @import("../skills/skill_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
-// The on/off helpers the settings menu, the statusline, and the typed commands share (app_agent_runtime.zig).
+// The on/off helpers the settings menu, the statusline, and the typed commands share
+// (setting_change.zig, and app_agent_runtime.zig for holding a setting).
 const onOffText = setting_change.onOffText;
 const previousOnOff = setting_change.previousOnOff;
 const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
@@ -414,6 +422,7 @@ pub fn Handlers(comptime App: type) type {
                 .handle_statusline = commandHandleStatusline,
                 .rename_session = commandRenameSession,
                 .handle_notifications = commandHandleNotifications,
+                .handle_theme = commandHandleTheme,
                 .handle_workspace = commandHandleWorkspace,
                 .handle_shell = commandHandleShell,
                 .handle_sandbox = commandHandleSandbox,
@@ -442,7 +451,8 @@ pub fn Handlers(comptime App: type) type {
             if (comptime !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
             defer app.hook_job.finish();
-            try writeHookNotices(app, output.out, .neutral);
+            // A cancelled run has no result, so its output is not shown. Its errors and the cancel notice still are.
+            if (!output.cancelled) try writeHookNotices(app, output.out, .neutral);
             try writeHookNotices(app, output.err, .warning);
             if (output.cancelled) {
                 try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = "/hook test was cancelled. Its hooks were stopped." }, true);
@@ -612,6 +622,7 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
+            closeFooterMenus(app);
             try app_session_runtime.Runtime(App).openSessionPicker(app, agents.screenAgentOf(app));
         }
 
@@ -625,6 +636,7 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
+            closeFooterMenus(app);
             try app_session_runtime.Runtime(App).openForkMenu(app, agents.screenAgentOf(app));
         }
 
@@ -697,6 +709,26 @@ pub fn Handlers(comptime App: type) type {
             closeFooterMenus(app);
             app.input_runtime.info_panel.open(snapshot);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Finishes a typed `/model <name>` that waited for the catalog, once
+        /// no load runs: the list loaded, failed, or could not start. A name
+        /// whose catalog was reset or replaced, or whose chat closed, is
+        /// dropped with a notice instead. Returns whether it did either, so
+        /// the footer repaints.
+        pub fn collectHeldModelQueryFacts(app: *App, agent: *AppAgent) !bool {
+            if (!app.model_cache.holdsModelQuery()) return false;
+            if (app.model_cache.heldModelQueryIsStale()) {
+                const query = app.model_cache.takeHeldModelQuery() orelse return false;
+                defer app.alloc.free(query);
+                try session_commands.Commands(App).dropStaleHeldModelQuery(app, query);
+                return true;
+            }
+            if (app.isModelCacheLoading()) return false;
+            const query = app.model_cache.takeHeldModelQuery() orelse return false;
+            defer app.alloc.free(query);
+            try session_commands.Commands(App).applyHeldModelQuery(app, agent, query);
+            return true;
         }
 
         /// Rebuilds the open `/status` or `/permissions` panel when a running
@@ -1127,7 +1159,7 @@ pub fn Handlers(comptime App: type) type {
         /// each stdout line as a neutral notice, each stderr line as a warning. `/hook` alone lists the hooks.
         fn runHookVerbs(app: *App, rest: []const u8) !void {
             const alloc = app.alloc;
-            var argv = command_lex.tokenize_argv(alloc, std.mem.trim(u8, rest, " \t")) catch |err| switch (err) {
+            var argv = command_lex.tokenize_argv(alloc, rest) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     try app.writeDomainNotice(.{
@@ -1191,10 +1223,10 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            const command = std.mem.trim(u8, rest, " \t");
             // `/mcp` alone opens the menu, and `/mcp VERB` runs the verbs
-            // `fx mcp` has.
-            if (command.len > 0) return app.runMcpVerbs(command);
+            // `fx mcp` has. The router trimmed `rest` and kept a blank after
+            // a `\`, which is part of the last word.
+            if (rest.len > 0) return app.runMcpVerbs(rest);
             closeFooterMenus(app);
             app.openMcpHostMenu();
             app.shell.render_requests.request(.footer);
@@ -1225,7 +1257,7 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
-            return app.runModVerbs(std.mem.trim(u8, rest, " \t"));
+            return app.runModVerbs(rest);
         }
 
         noinline fn commandHandleSkills(ctx: *anyopaque, rest: []const u8) !void {
@@ -1466,20 +1498,28 @@ pub fn Handlers(comptime App: type) type {
             closeInlineCommandMenusIfPresent(app);
         }
 
-        /// Gives back the draft that a Ctrl+P model picker flow set aside,
-        /// because another surface takes the composer. What the composer
-        /// still holds is the flow's query, or its effort or fast stage once
-        /// the catalog closed, so it is dropped, with a trace when there is
-        /// any. False when no Ctrl+P flow holds a draft.
-        pub fn giveBackShortcutModelPickerDraft(app: *App, reason: []const u8) bool {
+        /// Closes the model picker that set the person's draft aside, because
+        /// another surface takes the composer (`closeQueryMenus`), and gives
+        /// the draft back. What the composer still holds is the picker's
+        /// query, or a Ctrl+P stage once its catalog closed, so it is dropped,
+        /// with a trace when there is any. A picker opened for an agent's
+        /// model lets go of that agent, so its card comes back. False when no
+        /// picker holds a draft.
+        fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
-            if (app.input_runtime.model_picker_draft == null) return false;
+            const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             const query_bytes = app.input_runtime.edit_state.input.items.len;
             if (query_bytes > 0) {
-                debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, query_bytes });
+                debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
             }
-            return app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+            // Cleared before the draft comes back: a draft that itself reads
+            // `/model ...` would keep the picker's target, so the card would
+            // never return.
+            if (comptime @hasField(App, "model_choice_target")) {
+                if (picker == .agent_choice) app.model_choice_target = null;
+            }
+            return app.input_runtime.giveBackModelPickerDraft(app.alloc);
         }
 
         /// The menus `closeQueryMenus` closes, in its order; a trace names
@@ -1492,7 +1532,10 @@ pub fn Handlers(comptime App: type) type {
         /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
         /// `agent`'s session picker, whose row's open is dropped too
         /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
-        /// skill list is not one: its query is part of the draft. Every path
+        /// skill list is not one: its query is part of the draft. A model
+        /// picker that set the person's draft aside, Ctrl+P or the picker
+        /// opened for an agent's model, gives it back, so no menu closed here
+        /// leaves state behind. Every path
         /// that replaces such a menu closes it here. True when one closed.
         /// `agent` is the agent whose session picker counts, of any runtime's
         /// agent type; an app without session pickers passes `{}`.
@@ -1538,21 +1581,29 @@ pub fn Handlers(comptime App: type) type {
                     closed_count += 1;
                 }
             }
-            if (closed_count == 0) return false;
-            // Sized for all five names and their commas, so it always fits.
-            var names: [query_menu_names_max_len]u8 = undefined;
-            var len: usize = 0;
-            for (closed[0..closed_count], 0..) |menu, index| {
-                const name = @tagName(menu);
-                if (index > 0) {
-                    names[len] = ',';
-                    len += 1;
+            if (closed_count > 0) {
+                // Sized for all five names and their commas, so it always fits.
+                var names: [query_menu_names_max_len]u8 = undefined;
+                var len: usize = 0;
+                for (closed[0..closed_count], 0..) |menu, index| {
+                    const name = @tagName(menu);
+                    if (index > 0) {
+                        names[len] = ',';
+                        len += 1;
+                    }
+                    @memcpy(names[len..][0..name.len], name);
+                    len += name.len;
                 }
-                @memcpy(names[len..][0..name.len], name);
-                len += name.len;
+                clearClosedMenuQuery(app, reason, names[0..len]);
             }
-            clearClosedMenuQuery(app, reason, names[0..len]);
-            return true;
+            // A model picker that set the person's draft aside (Ctrl+P, in its
+            // catalog or its inline stages, or the picker opened for an
+            // agent's model) closes here too, and the draft comes back once.
+            // Left set aside, the next key or paste would be dropped to bring
+            // it back (`settleModelPickerDraft`), and Ctrl+C would back out of
+            // a picker that is no longer open.
+            const gave_back = giveBackModelPickerDraft(app, reason);
+            return closed_count > 0 or gave_back;
         }
 
         const query_menu_names_max_len = blk: {
@@ -1583,17 +1634,35 @@ pub fn Handlers(comptime App: type) type {
             if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, "command_menu_opened");
         }
 
-        fn commandCopyLast(ctx: *anyopaque) !void {
+        fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            const last_reply = agents.screenAgentOf(app).session.lastAssistantReply() orelse {
+            var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
+            const replies = agents.screenAgentOf(app).session.copyReplies(&buffer);
+            if (replies.len == 0) {
                 try app.writeDomainNotice(.{
                     .topic = "clipboard",
                     .tone = .neutral,
                     .body = "No assistant reply to copy.",
                 }, true);
                 return;
+            }
+            const copied = if (target.len == 0 or std.mem.eql(u8, target, "all"))
+                app.clipboard().copy(replies[0]) catch false
+            else blk: {
+                const targets = try copy_targets.collect(app.alloc, replies);
+                defer copy_targets.free(app.alloc, targets);
+                for (targets) |candidate| {
+                    if (std.mem.eql(u8, candidate.name, target)) {
+                        break :blk app.clipboard().copy(candidate.text) catch false;
+                    }
+                }
+                try app.writeDomainNotice(.{
+                    .topic = "clipboard",
+                    .tone = .@"error",
+                    .body = "Copy target not found. Type /copy followed by a space to see targets.",
+                }, true);
+                return;
             };
-            const copied = app.clipboard().copy(last_reply) catch false;
             if (!copied) {
                 try app.writeDomainNotice(.{
                     .topic = "clipboard",
@@ -1810,6 +1879,11 @@ pub fn Handlers(comptime App: type) type {
             try handleNotificationsCommand(app, rest);
         }
 
+        fn commandHandleTheme(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            try handleThemeCommand(app, rest);
+        }
+
         fn commandHandleShell(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleShellCommand(app, rest);
@@ -1912,6 +1986,7 @@ test "workspace mutation admission rejects queue-zero processing gap" {
     defer app.agent().worker.deinit(alloc);
 
     try app.agent().worker.enqueuePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "active turn"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -1964,6 +2039,7 @@ test "workspace list refresh waits for an idle turn" {
 
     app.agent().stream.active = false;
     try app.agent().worker.enqueuePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "active turn"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -2311,6 +2387,103 @@ fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
     }, true);
 }
 
+/// The theme list `/theme` reads: the app's live catalog, or, for an app
+/// without one, the themes that need no file, kept in `held`.
+fn themeCatalog(app: anytype, held: *?themes.Catalog) !*const themes.Catalog {
+    if (comptime @hasField(@TypeOf(app.*), "theme_catalog")) return app.theme_catalog.current(app.alloc);
+    held.* = try themes.builtinCatalog(app.alloc);
+    return &held.*.?;
+}
+
+/// `/theme <name>` applies a theme now and saves it as the `theme` setting,
+/// as `fx config set theme <name>` does. Bare `/theme` names the current
+/// theme and the choices. A theme file that does not load says why, and the
+/// current theme stays.
+fn handleThemeCommand(app: anytype, rest: []const u8) !void {
+    const App = @TypeOf(app.*);
+    const value = std.mem.trim(u8, rest, " \t");
+    const parsed = themes.parseValue(value) orelse {
+        var held: ?themes.Catalog = null;
+        defer if (held) |*list| list.deinit();
+        var body: std.Io.Writer.Allocating = .init(app.alloc);
+        defer body.deinit();
+        const active = themes.activeValue();
+        if (try themes.shownValue(app.alloc, ui_render.themeModeLight()) == null) {
+            try body.writer.print("{f} does not load, so fx uses its own colors · choose ", .{text_utils.terminalSafe(active)});
+        } else {
+            try body.writer.print("{f}{s} · choose ", .{ text_utils.terminalSafe(active), if (std.mem.eql(u8, active, "fx")) " (follows the terminal)" else "" });
+        }
+        try themes.writeChoices(&body.writer, try themeCatalog(app, &held));
+        if (terminal_env.noColor()) try body.writer.writeAll(" · NO_COLOR is set, so fx shows no colors");
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body.written() }, true);
+        return;
+    };
+    if (parsed == .named) {
+        const result = try themes.check(app.alloc, parsed.named, ui_render.themeModeLight());
+        if (result != .loads) {
+            var held: ?themes.Catalog = null;
+            defer if (held) |*list| list.deinit();
+            const list = try themeCatalog(app, &held);
+            // The list also holds files whose name /theme cannot take.
+            const broken: ?themes.Broken = switch (result) {
+                .broken => |found| found,
+                else => if (list.find(parsed.named)) |entry| themes.brokenOf(entry) else null,
+            };
+            var body: std.Io.Writer.Allocating = .init(app.alloc);
+            defer body.deinit();
+            if (broken) |*found| {
+                try themes.writeBroken(&body.writer, found);
+                try body.writer.writeAll(", so ");
+                try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
+                try body.writer.writeAll(" · fix the file, or pick another with /theme");
+            } else {
+                try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(parsed.named)});
+                try themes.writeChoices(&body.writer, list);
+            }
+            try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+            return;
+        }
+    }
+    if (comptime !@hasDecl(App, "applyThemeSetting")) return;
+
+    const named_applied = try app.applyThemeSetting(parsed.text());
+    // A host that owns configuration, such as a browser, has no settings
+    // file, so the theme lasts for this session there.
+    if (comptime !runtime_profile.allows(App, .js_host_config)) {
+        const patch: config_runtime.UserSettingsPatch = .{ .theme = parsed.text() };
+        var attempt = config_runtime.attemptUserPreferences(app.alloc, patch);
+        defer attempt.deinit(app.alloc);
+        switch (attempt) {
+            .failure => |failure| try session_commands.reportUserSettingsFailure(app, "theme", failure.err, failure.cleanup, true),
+            .outcome => |outcome| _ = try session_commands.reportUserSettingsCommit(app, "theme", patch, outcome, null, false),
+        }
+    }
+
+    if (terminal_env.noColor()) {
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = "NO_COLOR is set, so fx shows no colors until it is unset" }, true);
+    }
+
+    // FX_THEME wins over the setting at startup; say so, or the next launch
+    // would contradict what this command just reported.
+    if (io_mod.getenv("FX_THEME")) |env_theme| if (env_theme.len > 0) {
+        const env_body = try app.alloc.print("FX_THEME={f} is set, so fx starts with it instead of this setting", .{text_utils.terminalSafe(env_theme)});
+        defer app.alloc.free(env_body);
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = env_body }, true);
+    };
+
+    if (parsed == .named and !named_applied) {
+        // fx applies a named theme only in a terminal of its own mode.
+        const mode = if (shared_theme.current().light) "light" else "dark";
+        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(value), mode, mode });
+        defer app.alloc.free(body);
+        try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
+        return;
+    }
+    const applied_body = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.text())});
+    defer app.alloc.free(applied_body);
+    try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = applied_body }, true);
+}
+
 pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
     return settingsCatalogSnapshotFrom(app, null);
 }
@@ -2321,8 +2494,7 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     const App = @TypeOf(app.*);
     var snapshot: settings_catalog.Snapshot = .{};
     if (comptime provider_runtime.supported(App)) snapshot.model = provider_runtime.model(app);
-    if (comptime agents.hasAgentField(App, "effort")) snapshot.effort = agents.screenAgentOf(app).effort.displayLabel();
-    if (comptime @hasField(App, "fast_mode")) snapshot.fast_mode = app.fast_mode;
+    if (comptime @hasField(App, "fast_mode")) snapshot.fast_mode = session_commands.Commands(App).fastModeOf(app, agents.screenAgentOf(app));
     if (comptime agents.hasAgentField(App, "worker") and
         @hasField(@TypeOf(agents.screenAgentOf(app).worker), "agent_turn_settings"))
     {
@@ -2331,6 +2503,12 @@ pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_cap
     if (comptime @hasDecl(App, "resolvedModelCapabilities") and provider_runtime.supported(App)) {
         const capabilities = screen_capabilities orelse app.resolvedModelCapabilities(provider_runtime.model(app));
         snapshot.reasoning_efforts = capabilities.reasoning_efforts;
+        // The level the model runs at, as Ctrl+T and the status line show it,
+        // so the row selects it and Right steps on from it.
+        if (comptime agents.hasAgentField(App, "effort")) {
+            const runs_at = model_capabilities.effectiveEffortLabel(capabilities, &agents.screenAgentOf(app).effort);
+            snapshot.effort = if (runs_at.len == 0) "default" else runs_at;
+        }
         snapshot.supports_fast_mode = capabilities.supports_fast_mode;
         snapshot.supports_ultrafast_mode = capabilities.supports_ultrafast_mode;
     }
@@ -2397,6 +2575,18 @@ fn persistUserPreferencesSilently(
     }
 }
 
+/// The notice for a level `model` does not offer. A catalog's model id is
+/// outside text, so its escapes show as text (R4.6). Caller owns the result.
+fn effortUnavailableText(alloc: std.mem.Allocator, effort: types.ReasoningEffort, model: []const u8) ![]u8 {
+    return alloc.print("{s} is not available for {f}", .{ effort.displayLabel(), text_utils.terminalSafe(model) });
+}
+
+test "the /settings effort notice draws escapes in the model id as text" {
+    const text = try effortUnavailableText(std.testing.allocator, types.ReasoningEffort.literal("xhigh"), "acme/\x1b[31mred");
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("xhigh is not available for acme/\\x1b[31mred", text);
+}
+
 pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change) !void {
     switch (change.setting) {
         .model => unreachable,
@@ -2432,10 +2622,7 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
                 return error.InvalidSettingsCatalogValue;
             const capabilities = app.resolvedModelCapabilities(provider_runtime.model(app));
             if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) {
-                const message = try app.alloc.print(
-                    "{s} is not available for {s}",
-                    .{ effort.displayLabel(), provider_runtime.model(app) },
-                );
+                const message = try effortUnavailableText(app.alloc, effort, provider_runtime.model(app));
                 defer app.alloc.free(message);
                 try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
                 return;
@@ -2523,7 +2710,7 @@ fn applySessionTitlesNow(app: anytype, enabled: bool) !void {
 }
 
 fn applyFastSettingNow(app: anytype, enabled: bool) !void {
-    if (enabled != app.fast_mode) try session_commands.Commands(@TypeOf(app.*)).applyFastChange(app, agents.screenAgentOf(app), enabled);
+    if (enabled != session_commands.Commands(@TypeOf(app.*)).fastModeOf(app, agents.screenAgentOf(app))) try session_commands.Commands(@TypeOf(app.*)).applyFastChange(app, agents.screenAgentOf(app), enabled);
 }
 
 fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
@@ -2532,31 +2719,32 @@ fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
     }
 }
 
-/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the screen and its
-/// session are the ones it was made for and no hook refused it. A model pick's effort, once allowed, changes its model too.
+/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the change still
+/// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
+/// effort, once allowed, changes its model too.
 pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
     const Notices = app_permission_runtime.Runtime(@TypeOf(app.*));
-    if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-        debug_trace.logf("hooks", "dropped the setting change: the screen or the session changed while its hook check ran", .{});
-        Notices.writeChangeNotice(app, "The setting change was dropped: the session changed while its hooks ran.");
-        if (taken.change.setting.picked != null) session_commands.Commands(@TypeOf(app.*)).finishAbortedModelPick(app);
-        return;
-    }
+    const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
+        .agent => |agent| agent,
+        .dropped => |reach| {
+            debug_trace.logf("hooks", "dropped the setting change: reason={t}", .{reach});
+            Notices.writeChangeNotice(app, reach.droppedNotice("setting change"));
+            return;
+        },
+    };
     switch (taken.result.outcome) {
         .allowed => {},
         .refused => Notices.writeChangeNotice(app, taken.result.refusal orelse "A hook refused this setting change."),
         .cancelled => Notices.writeChangeNotice(app, "The setting change was cancelled. Its hooks were stopped."),
     }
     app_agent_runtime.showHookNotices(app, taken.result.notices, "ConfigChange");
-    if (taken.result.outcome != .allowed) {
-        if (taken.change.setting.picked != null) session_commands.Commands(@TypeOf(app.*)).finishAbortedModelPick(app);
-        return;
-    }
+    // A refused or stopped pick changes nothing: its picker ended when it was submitted.
+    if (taken.result.outcome != .allowed) return;
     const change = taken.change.setting;
     if (change.picked) |pick| {
         // An effort check continues the pick to its speed check and then the model. A speed check goes straight to the model.
         const effort = change.effort orelse return error.MissingPickedEffort;
-        const target = session_commands.Commands(@TypeOf(app.*)).modelChoiceTarget(app) orelse agents.screenAgentOf(app);
+        // The pick carries its own target, the agent its check started for.
         if (change.setting == .effort) {
             return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
         }
@@ -2710,6 +2898,51 @@ test "quit command requests resume handoff before exit" {
     );
 }
 
+/// The parts of the App that `collectHookVerbFacts` reads and writes. `shown` joins every notice body with a newline.
+const HookJobFakeApp = struct {
+    alloc: std.mem.Allocator,
+    hook_job: app_hook_job_runtime.State = .{},
+    shell: struct { render_requests: RenderRequestsFake = .{} } = .{},
+    shown: std.ArrayList(u8) = .empty,
+
+    const RenderRequestsFake = struct {
+        fn request(_: *RenderRequestsFake, _: anytype) void {}
+    };
+
+    noinline fn writeDomainNotice(self: *HookJobFakeApp, notice: types.SemanticNotice, _: bool) !void {
+        try self.shown.appendSlice(self.alloc, notice.body);
+        try self.shown.append(self.alloc, '\n');
+    }
+
+    fn deinit(self: *HookJobFakeApp) void {
+        self.hook_job.deinit();
+        self.shown.deinit(self.alloc);
+    }
+};
+
+test "a /hook test whose cancel flag lands after its last check shows the cancel notice, not its result" {
+    const alloc = std.testing.allocator;
+    const waitFor = @import("../shared/testing_listener.zig").waitFor;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var app = HookJobFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    try app.hook_job.start(home, home, true, &test_words);
+    const job = app.hook_job.job.?;
+    if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
+    // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.
+    job.cancel.store(true, .seq_cst);
+    try std.testing.expect(std.mem.find(u8, app.hook_job.finished().?.out, "No hook matched") != null);
+
+    try Handlers(HookJobFakeApp).collectHookVerbFacts(&app);
+    try std.testing.expect(std.mem.find(u8, app.shown.items, "No hook matched") == null);
+    try std.testing.expect(std.mem.find(u8, app.shown.items, "/hook test was cancelled. Its hooks were stopped.") != null);
+}
+
 const ClipboardCommandFakeApp = struct {
     const CopyOutcome = enum {
         copied,
@@ -2718,19 +2951,28 @@ const ClipboardCommandFakeApp = struct {
     };
 
     const Session = struct {
-        reply: ?[]const u8 = null,
+        replies: []const []const u8 = &.{},
 
-        fn lastAssistantReply(self: *const Session) ?[]const u8 {
-            return self.reply;
+        fn copyReplies(self: *const Session, buffer: [][]const u8) []const []const u8 {
+            var count: usize = 0;
+            var i = self.replies.len;
+            while (i > 0 and count < buffer.len) {
+                i -= 1;
+                if (self.replies[i].len == 0) continue;
+                buffer[count] = self.replies[i];
+                count += 1;
+            }
+            return buffer[0..count];
         }
     };
 
+    alloc: std.mem.Allocator = std.testing.allocator,
     main_agent: struct {
         session: Session = .{},
     } = .{},
     copy_outcome: CopyOutcome = .copied,
     copy_calls: usize = 0,
-    copied_text: ?[]const u8 = null,
+    copied_text: ?[]u8 = null,
     last_topic: ?[]const u8 = null,
     last_tone: ?types.NoticeTone = null,
     last_body: ?[]const u8 = null,
@@ -2745,12 +2987,20 @@ const ClipboardCommandFakeApp = struct {
     fn copy(raw_context: ?*anyopaque, text: []const u8) host.ClipboardError!bool {
         const self: *ClipboardCommandFakeApp = @ptrCast(@alignCast(raw_context.?));
         self.copy_calls += 1;
-        self.copied_text = text;
-        return switch (self.copy_outcome) {
-            .copied => true,
-            .unavailable => false,
-            .failed => error.CopyFailed,
-        };
+        switch (self.copy_outcome) {
+            .copied => {
+                const copied = self.alloc.dupe(u8, text) catch return error.CopyFailed;
+                if (self.copied_text) |previous| self.alloc.free(previous);
+                self.copied_text = copied;
+                return true;
+            },
+            .unavailable => return false,
+            .failed => return error.CopyFailed,
+        }
+    }
+
+    fn deinit(self: *ClipboardCommandFakeApp) void {
+        if (self.copied_text) |text| self.alloc.free(text);
     }
 
     noinline fn writeDomainNotice(
@@ -3030,33 +3280,76 @@ test "app_commands routes clear through carry-forward session reset" {
 
 test "copy command routes exact reply bytes through the host clipboard" {
     var app = ClipboardCommandFakeApp{
-        .main_agent = .{ .session = .{ .reply = "reply\nwith exact bytes" } },
+        .main_agent = .{ .session = .{ .replies = &.{ "older", "reply\nwith exact bytes", "" } } },
     };
+    defer app.deinit();
 
-    try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app));
+    for ([_][]const u8{ "", "all" }) |target| {
+        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
+        try std.testing.expectEqualStrings("reply\nwith exact bytes", app.copied_text.?);
+        try std.testing.expectEqualStrings("clipboard", app.last_topic.?);
+        try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
+        try std.testing.expectEqualStrings("Copied to clipboard.", app.last_body.?);
+    }
+    try std.testing.expectEqual(@as(usize, 2), app.copy_calls);
+}
 
+test "copy command selects scanner targets from the three latest nonempty replies" {
+    var app = ClipboardCommandFakeApp{
+        .main_agent = .{ .session = .{ .replies = &.{
+            "```\nexcluded\n```\n",
+            "```\nrepeated\nthird\n```\n",
+            "```\nrepeated\nsecond\n```\n",
+            "",
+            "```\nrepeated\nfirst\n```\n",
+        } } },
+    };
+    defer app.deinit();
+    for ([_][]const u8{ "code_repeated", "code_repeated_2", "code_repeated_3" }, [_][]const u8{ "repeated\nfirst\n", "repeated\nsecond\n", "repeated\nthird\n" }) |target, expected| {
+        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
+        try std.testing.expectEqualStrings(expected, app.copied_text.?);
+    }
+    try std.testing.expectEqual(@as(usize, 3), app.copy_calls);
+    for ([_][]const u8{ "code_excluded", "missing" }) |target| {
+        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
+        try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
+        try std.testing.expectEqualStrings("Copy target not found. Type /copy followed by a space to see targets.", app.last_body.?);
+    }
+    try std.testing.expectEqual(@as(usize, 3), app.copy_calls);
+}
+
+test "copy command copies deindented nested python" {
+    var app = ClipboardCommandFakeApp{
+        .main_agent = .{ .session = .{ .replies = &.{
+            "- Parent\n  - nested\n    > ```python\n    > if True:\n    >     print(2)\n    > ```\n",
+        } } },
+    };
+    defer app.deinit();
+
+    try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), "code_if_true");
     try std.testing.expectEqual(@as(usize, 1), app.copy_calls);
-    try std.testing.expectEqualStrings("reply\nwith exact bytes", app.copied_text.?);
-    try std.testing.expectEqualStrings("clipboard", app.last_topic.?);
+    try std.testing.expectEqualStrings("if True:\n    print(2)\n", app.copied_text.?);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
-    try std.testing.expectEqualStrings("Copied to clipboard.", app.last_body.?);
 }
 
 test "copy command reports missing replies and host failures" {
     var app = ClipboardCommandFakeApp{};
+    defer app.deinit();
 
-    try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app));
-    try std.testing.expectEqual(@as(usize, 0), app.copy_calls);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
-    try std.testing.expectEqualStrings("No assistant reply to copy.", app.last_body.?);
+    for ([_][]const u8{ "", "all", "missing" }) |target| {
+        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), target);
+        try std.testing.expectEqual(@as(usize, 0), app.copy_calls);
+        try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
+        try std.testing.expectEqualStrings("No assistant reply to copy.", app.last_body.?);
+    }
 
-    app.agent().session.reply = "reply";
+    app.agent().session.replies = &.{"reply"};
     for ([_]ClipboardCommandFakeApp.CopyOutcome{ .unavailable, .failed }) |outcome| {
         app.copy_outcome = outcome;
         app.last_tone = null;
         app.last_body = null;
 
-        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app));
+        try Handlers(ClipboardCommandFakeApp).commandCopyLast(@ptrCast(&app), "");
 
         try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
         try std.testing.expectEqualStrings("Failed to copy to clipboard.", app.last_body.?);
@@ -3764,4 +4057,126 @@ test "sandbox setup command ignores malformed workspace .fx.json" {
     try handleSandboxCommand(&app, "setup");
     const submitted = app.submitted orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.find(u8, submitted, "sandbox_team: acme") != null);
+}
+
+const ThemeCommandTestApp = struct {
+    pub const host_profile = runtime_profile.wasm;
+
+    alloc: std.mem.Allocator,
+    notices: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *ThemeCommandTestApp) void {
+        self.notices.deinit(self.alloc);
+    }
+
+    pub fn applyThemeSetting(_: *ThemeCommandTestApp, _: ?[]const u8) !bool {
+        return true;
+    }
+
+    fn writeDomainNotice(self: *ThemeCommandTestApp, notice: types.SemanticNotice, _: bool) !void {
+        try self.notices.appendSlice(self.alloc, notice.body);
+        try self.notices.append(self.alloc, '\n');
+    }
+};
+
+test "/theme quotes the typed name, FX_THEME, and the saved theme as text" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("FX_THEME", "\x1b[31mINJECTED_ENV\x1b[0m");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "\x1b[31mtyped\x1b]0;owned\x07");
+    try handleThemeCommand(&app, "geist");
+    shared_theme.setSource("\x1b[2Jsaved", .none);
+    try handleThemeCommand(&app, "");
+
+    try std.testing.expect(text_utils.isTerminalSafeText(app.notices.items));
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named \\x1b[31mtyped") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "FX_THEME=\\x1b[31mINJECTED_ENV") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "\\x1b[2Jsaved does not load, so fx uses its own colors · choose") != null);
+}
+
+test "/theme on a light terminal refuses a dark theme whose light file is broken" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/pair-dark.json", .data = "{\"type\":\"dark\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/pair-light.json", .data = "{\"type\": \"light\", \"colors\": " });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+    ui_render.noteTerminalMode(true);
+    defer ui_render.resetTerminalModeForTest();
+
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "pair-dark");
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "~/.fx/themes/pair-light.json is not valid JSON") != null);
+}
+
+test "/theme says fx shows its own colors while the active name does not load" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/half.json", .data = "{ \"type\": \"dark\", \"colors\": " });
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+
+    // As after a startup whose settings name a theme this fx does not have.
+    shared_theme.setSource("nope", .none);
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "half");
+    try handleThemeCommand(&app, "");
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "~/.fx/themes/half.json is not valid JSON, so fx uses its own colors · fix the file") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "nope does not load, so fx uses its own colors · choose") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "fx keeps nope") == null);
+}
+
+test "/theme accepts a theme from an enabled mod" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const mods = @import("../mods/mods.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    try tmp.dir.createDirPath(io, "src-ocean/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/mod.json", .data = "{\"name\":\"oceanpack\",\"version\":\"1.0.0\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/themes/modocean.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#202020\"}}" });
+    const mods_dir = try profile_paths.modsDir(arena, home);
+    try std.testing.expect((try mods.add(arena, mods_dir, "oceanpack", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-ocean"))) == .ok);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, .none);
+    var app = ThemeCommandTestApp{ .alloc = alloc };
+    defer app.deinit();
+    try handleThemeCommand(&app, "modocean");
+    try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named") == null);
 }

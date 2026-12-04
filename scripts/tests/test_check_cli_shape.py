@@ -4,6 +4,7 @@ import io
 import json
 import pathlib
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -177,6 +178,61 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual(1, len(problems), [problem.render() for problem in problems])
         self.assertEqual(check, problems[0].check)
         self.assertIn(fragment, problems[0].message)
+
+    def test_only_the_white_space_zig_reads_separates_tokens(self) -> None:
+        # Python's \s also takes a form feed, a vertical tab, and a no-break
+        # space, which Zig rejects (scripts/zig_imports.py WHITESPACE).
+        for space in ("\t", "\r\n    ", " "):
+            with self.subTest(space=repr(space)):
+                self.assertEqual(["--x"], check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}))
+                self.assertIsNotNone(check_cli_shape.TEST_START.match(f'{space.strip(" ")}test "x" {{'))
+        for space in ("\x0c", "\x0b", "\u00a0"):
+            with self.subTest(space=repr(space)):
+                self.assertEqual([], check_cli_shape.compared_flags(f'std.mem.eql(u8,{space}"--x", arg)', {}))
+                self.assertIsNone(check_cli_shape.TEST_START.match(f'{space}test "x" {{'))
+
+    def test_code_only_is_linear_on_unclosed_quotes(self) -> None:
+        # One line of 20,000 unclosed quote pairs. A closed-only pattern
+        # retries from every quote, which is quadratic: seconds here.
+        cases = {
+            "double": '"\\' * 20_000,
+            "single then double": "'\"\\" * 20_000,
+            # A closed-only char pattern backtracks over each way to pair these.
+            "backslashes in a char": "'" + "\\" * 40,
+            "backslashes in a string": '"' + "\\" * 40,
+        }
+        for label, line in cases.items():
+            with self.subTest(label):
+                start = time.perf_counter()
+                check_cli_shape.code_only(line)
+                elapsed = time.perf_counter() - start
+                self.assertLess(elapsed, 1.0, f"{label} took {elapsed:.2f} s")
+
+    def test_code_only_drops_strings_chars_and_comments_and_keeps_code(self) -> None:
+        self.assertEqual('f("", \' \') {', check_cli_shape.code_only('f("{", \'}\') {'))
+        self.assertEqual('x = ""; {', check_cli_shape.code_only('x = "a\\\\"; {'))
+        self.assertEqual("x = 1; ", check_cli_shape.code_only('x = 1; // "{'))
+        self.assertEqual('x = ""', check_cli_shape.code_only('x = "a { b'))
+        self.assertEqual("x = ' '", check_cli_shape.code_only("x = 'a { b"))
+        self.assertEqual("if (c == ' ') {", check_cli_shape.code_only("if (c == '\"') {"))
+        self.assertEqual('x = ""; {', check_cli_shape.code_only('x = "\'"; {'))
+
+    def test_code_only_reads_a_quote_inside_a_char_before_a_string(self) -> None:
+        self.assertEqual("if (c == ' ') f(\"\"); {", check_cli_shape.code_only("if (c == '\"') f(\"}\"); {"))
+
+    def test_code_only_ends_an_unclosed_literal_after_a_backslash(self) -> None:
+        self.assertEqual('x = ""', check_cli_shape.code_only('x = "a\\'))
+        self.assertEqual("x = ' '", check_cli_shape.code_only("x = 'a\\"))
+        self.assertEqual("    ", check_cli_shape.code_only("    \\\\ {"))
+
+    def test_code_only_drops_a_multiline_string_line_only_to_its_end(self) -> None:
+        self.assertEqual("\ny = {", check_cli_shape.code_only("\\\\ x\ny = {"))
+        self.assertEqual("const s = ", check_cli_shape.code_only("const s = \\\\ab {"))
+        self.assertEqual('x = ""', check_cli_shape.code_only('x = "\\\\ {"'))
+
+    def test_code_only_never_crosses_a_line(self) -> None:
+        self.assertEqual('x = ""\ny = {', check_cli_shape.code_only('x = "a\ny = {'))
+        self.assertEqual("x = ' '\ny = {", check_cli_shape.code_only("x = 'a\ny = {"))
 
     def test_clean_tree_passes_and_test_blocks_are_ignored(self) -> None:
         self.assertEqual([], self.run_check())

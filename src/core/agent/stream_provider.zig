@@ -8,8 +8,6 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
-const model_provider = @import("../config/model_provider.zig");
-const credential_authority = @import("../auth/credential_authority.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const request_deadlines = @import("../../gateway/request_deadlines.zig");
 
@@ -498,6 +496,15 @@ test "the messages lane takes no system message" {
     }, &.{.{ .role = .user, .content = "question" }}));
 }
 
+/// Which agent of a session sends a request, for the provider's trace headers.
+pub const AgentTrace = struct {
+    kind: Kind,
+    /// A subagent's parent session id, borrowed for the request.
+    parent_session_id: ?[]const u8 = null,
+
+    pub const Kind = enum { main, subagent };
+};
+
 /// Borrowed typed request. Providers own validation, wire serialization,
 /// endpoint selection, headers, HTTP, and stream reduction.
 pub const ModelRequest = struct {
@@ -506,6 +513,8 @@ pub const ModelRequest = struct {
     purpose: observation.ModelPurpose = .agent,
     credential: types.CredentialLease,
     session_id: ?[]const u8 = null,
+    /// Null when the sending agent is unknown.
+    agent_trace: ?AgentTrace = null,
     model: []const u8,
     retry_count: usize,
     instructions: []const types.ChatMessage = &.{},
@@ -855,6 +864,14 @@ pub const Provider = struct {
     /// `model` takes a change of reasoning effort as a message in the
     /// conversation through this provider (D106).
     effort_updates_fn: ?*const fn (model: []const u8) bool = null,
+    /// OpenAI or Anthropic made `model`, in any form this provider names it
+    /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
+    from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+
+    pub fn fromOpenAIOrAnthropic(self: Provider, model: []const u8) bool {
+        const made = self.from_openai_or_anthropic_fn orelse return false;
+        return made(model);
+    }
 
     pub fn effortUpdates(self: Provider, model: []const u8) bool {
         const takes = self.effort_updates_fn orelse return false;
@@ -1251,11 +1268,27 @@ test "a provider's replies bind where its compaction policy compacts, unless it 
         }
     };
     const compacting: Provider = .{ .stream_fn = Policy.stream, .provider_compaction_fn = Policy.compaction };
-    try std.testing.expect(compacting.bindsReasoning("anthropic/claude-opus-5.1"));
-    try std.testing.expect(!compacting.bindsReasoning("google/gemini-3-pro"));
+    try std.testing.expect(compacting.bindsReasoning("anthropic/claude-opus-5.5"));
+    try std.testing.expect(!compacting.bindsReasoning("google/gemini-3-flash"));
     // A host that writes no compaction block says which replies bind itself.
     const host: Provider = .{ .stream_fn = Policy.stream, .binds_reasoning_fn = Policy.bindsAll };
-    try std.testing.expect(host.bindsReasoning("google/gemini-3-pro"));
+    try std.testing.expect(host.bindsReasoning("google/gemini-3-flash"));
     const neither: Provider = .{ .stream_fn = Policy.stream };
-    try std.testing.expect(!neither.bindsReasoning("anthropic/claude-opus-5.1"));
+    try std.testing.expect(!neither.bindsReasoning("anthropic/claude-opus-5.5"));
+}
+
+test "a provider says which models OpenAI or Anthropic made, and one that does not say claims none" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn anthropicOnly(model: []const u8) bool {
+            return std.mem.startsWith(u8, model, "anthropic/");
+        }
+    };
+    const said: Provider = .{ .stream_fn = Policy.stream, .from_openai_or_anthropic_fn = Policy.anthropicOnly };
+    try std.testing.expect(said.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
+    try std.testing.expect(!said.fromOpenAIOrAnthropic("google/gemini-3-flash"));
+    const silent: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expect(!silent.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
 }

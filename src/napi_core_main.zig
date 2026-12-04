@@ -22,6 +22,7 @@ const host_google_gemini = @import("gateway/host_google_gemini.zig");
 const google_gemini = @import("gateway/google_gemini.zig");
 const host_chat_completions = @import("gateway/host_chat_completions.zig");
 const configured_provider = @import("core/config/configured_provider.zig");
+const durable_model = @import("core/shared/durable_model.zig");
 const provider_catalog = @import("core/auth/provider_catalog.zig");
 const model_provider = @import("core/config/model_provider.zig");
 const oauth_transport = @import("core/auth/oauth_transport.zig");
@@ -62,7 +63,7 @@ const max_inbound_attachment_bytes = 8 * 1024 * 1024;
 const max_outbound_attachments = 4;
 const max_outbound_attachment_bytes = 8 * 1024 * 1024;
 const max_api_key_bytes = 64 * 1024;
-const max_model_bytes = 1024;
+const max_model_bytes = durable_model.max_bytes;
 // Matches types.ReasoningEffort.max_name_bytes.
 const max_effort_bytes = 64;
 const max_path_bytes = 16 * 1024;
@@ -728,7 +729,7 @@ const Runtime = struct {
             .chat_url = builtin_gateway.provider.chat_url,
         };
         var providers = provider_set.gateway_only(.{
-            .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true, .declares_effort_levels = true },
+            .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true },
             .presentation = builtin_gateway.provider_bundle.presentation,
             .auth_strategy = .vercel,
             .fallback_model_capabilities_fn = builtin_gateway.provider_bundle.fallback_model_capabilities_fn,
@@ -1000,7 +1001,7 @@ const CreateError = error{
 const max_provider_bytes = configured_provider.max_id_bytes;
 const max_configured_providers_bytes = 1024 * 1024;
 
-/// Reads the optional `provider` option: "gateway", "codex", "grok", "google", or the name
+/// Reads the optional `provider` option: a built-in provider's name, or the name
 /// of the provider that the `configuredProviders` option defines.
 fn getProvider(env: c.napi_env, options: c.napi_value) CreateError!?model_provider.ProviderId {
     const alloc = std.heap.c_allocator;
@@ -1135,12 +1136,23 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     return runtime;
 }
 
+/// The `provider` option's error, naming the built-in providers in catalog order.
+const invalid_provider_message: [:0]const u8 = blk: {
+    var text: []const u8 = "provider must be ";
+    for (provider_catalog.provider_names, 0..) |name, index| {
+        text = text ++ (if (index == 0) "" else ", ") ++ "\"" ++ name ++ "\"";
+    }
+    text = text ++ " or a configured provider's name";
+    const terminated = text ++ "\x00";
+    break :blk terminated[0..text.len :0];
+};
+
 fn throwCreateError(env: c.napi_env, err: CreateError) c.napi_value {
     return switch (err) {
         error.JavaScriptException => null,
         error.TooManyRuntimes => throw(env, "LIBFX_NATIVE_LIMIT", "too many active native runtimes"),
         error.InvalidApiKey => throw(env, "LIBFX_INVALID_ARGUMENT", "apiKey is required and must be a bounded string"),
-        error.InvalidProvider => throw(env, "LIBFX_INVALID_ARGUMENT", "provider must be \"gateway\", \"codex\", \"grok\", \"google\" or a configured provider's name"),
+        error.InvalidProvider => throw(env, "LIBFX_INVALID_ARGUMENT", invalid_provider_message.ptr),
         error.InvalidConfiguredProvider => throw(env, "LIBFX_INVALID_ARGUMENT", "configuredProviders must validly define the selected provider, without credentials"),
         error.InvalidModel => throw(env, "LIBFX_INVALID_ARGUMENT", "model must be a bounded string"),
         error.InvalidEffort => throw(env, "LIBFX_INVALID_ARGUMENT", "effort must be a bounded string"),

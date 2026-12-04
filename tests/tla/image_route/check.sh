@@ -4,5 +4,5 @@
 # traceability. `bun run verify` in this folder is the gate; this script is
 # the tests/tla/<area>/check.sh entry point that runs it.
 set -euo pipefail
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 exec bun run verify

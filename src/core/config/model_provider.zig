@@ -1,5 +1,7 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const experiments = @import("experiments.zig");
 
 const configured_provider = @import("configured_provider.zig");
 
@@ -114,17 +116,22 @@ fn configured_with_name(value: []const u8) ProviderId {
     return result;
 }
 
+/// While `experimental.google` is off, "google" names no built-in provider: it
+/// reads as a connection name that no definition matches, as any unknown name
+/// does, on every surface that takes a provider name.
 pub fn parse(value: []const u8) ?ProviderId {
     if (std.ascii.eqlIgnoreCase(value, "gateway")) return .gateway;
     if (std.ascii.eqlIgnoreCase(value, "codex")) return .codex;
     if (std.ascii.eqlIgnoreCase(value, "grok")) return .grok;
-    if (std.ascii.eqlIgnoreCase(value, "google")) return .google;
+    if (std.ascii.eqlIgnoreCase(value, "google") and experiments.on(.google)) return .google;
     configured_provider.validate_id(value) catch return null;
     return configured_with_name(value);
 }
 
 pub fn parse_saved(value: std.json.Value) error{InvalidProviderBinding}!ProviderId {
     if (value == .string) {
+        // A saved Google session stays readable while the experiment is off.
+        if (std.ascii.eqlIgnoreCase(value.string, "google")) return .google;
         const provider = parse(value.string) orelse return error.InvalidProviderBinding;
         if (provider == .configured) return error.InvalidProviderBinding;
         return provider;
@@ -189,7 +196,7 @@ test "configured provider identity serializes its binding and rejects rebinding"
     try std.testing.expect(!unbound.same_authority(bound));
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
-    try std.json.Stringify.value(bound, .{}, &output.writer);
+    try text_utils.writeJsonCompact(bound, &output.writer);
     var decoded = try std.json.parseFromSlice(ProviderId, alloc, output.written(), .{});
     defer decoded.deinit();
     try std.testing.expectEqualStrings("local", decoded.value.label());
@@ -252,4 +259,15 @@ test "provider parsing recognizes builtins and validated configured names" {
     try std.testing.expect(parse("openai-codex").? == .configured);
     try std.testing.expect(parse("bad/name") == null);
     try std.testing.expect(parse("") == null);
+}
+
+test "with experimental.google off, google reads as an unknown connection name but saved sessions still decode" {
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    const parsed = parse("google").?;
+    try std.testing.expect(parsed == .configured);
+    try std.testing.expectEqualStrings("google", parsed.label());
+    try std.testing.expectError(error.UnknownConfiguredProvider, parsed.bind(.{}));
+    try std.testing.expectEqual(ProviderId.google, try parse_saved(.{ .string = "google" }));
+    try std.testing.expectEqual(ProviderId.gateway, parse("gateway").?);
 }

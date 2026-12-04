@@ -1,7 +1,8 @@
 //! Bounded, always-on sign-in breadcrumbs for the user-initiated `/trace`
 //! report: each wait for the fx login's `auth.lock`, each refresh of the
-//! saved login and its request to the issuer, and each prompt that stopped
-//! for its credential. A shared trace then shows why a prompt waits for a
+//! saved login and its request to the issuer, each prompt that stopped for
+//! its credential, and each team list with the teams fx cannot use and the
+//! team sign-ins it started. A shared trace then shows why a prompt waits for a
 //! sign-in even when FX_TRACE is off. Callers supply enum and error names,
 //! counts, and durations only, never a token, an account, or a prompt. A
 //! second ring keeps only the newest failed events, so a failure stays in the
@@ -26,6 +27,12 @@ pub const Kind = enum {
     issuer,
     /// A prompt that stopped for its credential, or went on after a sign-in.
     prompt,
+    /// A loaded team list: how many teams, pages, and `limited` teams.
+    team_list,
+    /// A team fx cannot use as it is, with why (`team_readiness`).
+    team_check,
+    /// A step-up sign-in for one team, and how it ended.
+    team_sso,
 };
 
 pub const Event = struct {
@@ -247,12 +254,19 @@ test "sign-in events from several threads at once are all counted, in order" {
     };
     var done: std.atomic.Value(bool) = .init(false);
     var ordered: std.atomic.Value(bool) = .init(true);
-    const reader = try std.Thread.spawn(.{}, Worker.read, .{ &done, &ordered });
-    var threads: [writers]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.write, .{index});
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    {
+        // Joins every thread on each exit, a failed spawn included, before the
+        // stack values they point at go away.
+        const reader = try std.Thread.spawn(.{}, Worker.read, .{ &done, &ordered });
+        defer reader.join();
+        defer done.store(true, .release);
+        var threads: [writers]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |thread| thread.join();
+        while (spawned < writers) : (spawned += 1) {
+            threads[spawned] = try std.Thread.spawn(.{}, Worker.write, .{spawned});
+        }
+    }
 
     try std.testing.expect(ordered.load(.acquire));
     // The ring is the process's own, and a refresh thread that an earlier test

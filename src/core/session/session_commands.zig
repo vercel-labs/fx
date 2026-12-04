@@ -1,5 +1,4 @@
 const std = @import("std");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
@@ -20,7 +19,6 @@ const model_cache_runtime = @import("../app/model_cache_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -181,6 +179,7 @@ fn postCommitResolutionError(
             .reserved_provider_id,
             .mod_provider_problem,
             .unsupported_proxy,
+            .refused_gateway_base_url,
             => {},
         }
     }
@@ -439,11 +438,45 @@ pub fn Commands(comptime App: type) type {
 
         pub fn handleModel(app: *App, agent: *AppAgent, query: []const u8) !void {
             if (query.len == 0) {
-                try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = provider_runtime.modelOf(app, agent) }, true);
+                // A catalog's model id is outside text (R4.6).
+                const body = try app.alloc.print("{f}", .{text_utils.terminalSafe(provider_runtime.modelOf(app, agent))});
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = body }, true);
                 return;
             }
 
-            const resolved = try resolveModelQuery(app, query);
+            const resolved = (try resolveModelQuery(app, query)) orelse {
+                // No catalog is loaded yet: the query waits for the load off
+                // the input loop, and `applyHeldModelQuery` finishes it. When
+                // no load can start, it resolves now against what fx has.
+                if (comptime @hasDecl(App, "holdModelQueryForCatalog")) {
+                    if (!try app.holdModelQueryForCatalog(query)) return applyHeldModelQuery(app, agent, query);
+                    const message = try app.alloc.print("Loading the model list to find {f}.", .{text_utils.terminalSafe(query)});
+                    defer app.alloc.free(message);
+                    try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = message }, true);
+                }
+                return;
+            };
+            defer app.alloc.free(resolved);
+            try setResolvedModel(app, agent, resolved, true);
+        }
+
+        /// Tells the person a `/model <name>` that waited for the catalog was
+        /// dropped: the chat, provider, or sign-in changed, so the list it
+        /// waited for would name another chat's or provider's models.
+        pub fn dropStaleHeldModelQuery(app: *App, query: []const u8) !void {
+            debug_trace.logf("catalog", "held model query dropped reason=stale bytes={d}", .{query.len});
+            const message = try app.alloc.print("Model not changed: the chat, provider, or sign-in changed before the model list loaded. Run /model {f} again.", .{text_utils.terminalSafe(query)});
+            defer app.alloc.free(message);
+            try app.writeDomainNotice(.{ .topic = "model", .tone = .warning, .body = message }, true);
+        }
+
+        /// Finishes a `/model <name>` that waited for the catalog, once the
+        /// load has ended, or that could not wait: the name resolves against
+        /// the loaded list, or goes as typed when there is none, as a typed
+        /// name no model matches does.
+        pub fn applyHeldModelQuery(app: *App, agent: *AppAgent, query: []const u8) !void {
+            const resolved = (try resolveModelQueryFromCache(app, query)) orelse try app.alloc.dupe(u8, query);
             defer app.alloc.free(resolved);
             try setResolvedModel(app, agent, resolved, true);
         }
@@ -1129,7 +1162,7 @@ pub fn Commands(comptime App: type) type {
         fn announceEffortSelection(app: *App, agent: *AppAgent) !void {
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use reasoning effort " else "Reasoning effort set to ";
-            const line = try app.alloc.print("{s}{s} for {s}", .{ prefix, agent.effort.displayLabel(), provider_runtime.modelOf(app, agent) });
+            const line = try app.alloc.print("{s}{s} for {f}", .{ prefix, agent.effort.displayLabel(), text_utils.terminalSafe(provider_runtime.modelOf(app, agent)) });
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
             if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
@@ -1182,9 +1215,9 @@ pub fn Commands(comptime App: type) type {
         /// capabilities the caller read, so the notice explains the same read that found no levels.
         fn writeNoEffortLevelsNotice(app: *App, model: []const u8, retry: []const u8, loading: bool) !void {
             const message = if (loading)
-                try app.alloc.print("levels for {s} are still loading; try {s} again in a moment", .{ model, retry })
+                try app.alloc.print("levels for {f} are still loading; try {s} again in a moment", .{ text_utils.terminalSafe(model), retry })
             else
-                try app.alloc.print("{s} has no levels to choose from", .{model});
+                try app.alloc.print("{f} has no levels to choose from", .{text_utils.terminalSafe(model)});
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
         }
@@ -1225,9 +1258,9 @@ pub fn Commands(comptime App: type) type {
             }
             // Only a well-formed level name is repeated back.
             const message = if (parsed) |effort|
-                try app.alloc.print("{s} is not available for {s}; levels: {s}", .{ effort.label(), model, offered.items })
+                try app.alloc.print("{s} is not available for {f}; levels: {s}", .{ effort.label(), text_utils.terminalSafe(model), offered.items })
             else
-                try app.alloc.print("levels for {s}: {s}", .{ model, offered.items });
+                try app.alloc.print("levels for {f}: {s}", .{ text_utils.terminalSafe(model), offered.items });
             defer app.alloc.free(message);
             try app.writeDomainNotice(.{ .topic = "effort", .tone = .neutral, .body = message }, true);
             return .done;
@@ -1241,12 +1274,33 @@ pub fn Commands(comptime App: type) type {
             fast_mode: bool,
             ultrafast_mode: bool,
         ) !void {
+            return selectModelFromPickerFrom(app, agent, model, model_capabilities.resolveForApp(App, app, model), effort, fast_mode, ultrafast_mode);
+        }
+
+        /// `selectModelFromPicker` for a model whose capabilities `picked` the caller already read.
+        pub fn selectModelFromPickerFrom(
+            app: *App,
+            agent: *AppAgent,
+            model: []const u8,
+            picked: model_capabilities.Capabilities,
+            effort: types.ReasoningEffort,
+            fast_mode: bool,
+            ultrafast_mode: bool,
+        ) !void {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
+            // Before a hook check can hold the choice: the newer choice wins
+            // even while the check runs.
+            dropHeldModelQueryFor(app, target);
+            // Submitting the choice ends the picker: it lets go of its agent
+            // and gives back the draft it borrowed the composer for. The pick
+            // now owns its target, and a hook check that holds it carries the
+            // target itself (`app_agent_runtime.gatedTarget`), so closing menus
+            // never drops it and its end never touches a newer picker.
+            endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
-            const picked = model_capabilities.resolveForApp(App, app, model);
             const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
             if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
             try continuePickedModel(app, target, pick, effort, picked);
@@ -1304,11 +1358,14 @@ pub fn Commands(comptime App: type) type {
             }, picked);
         }
 
-        /// Gives back the draft a card's "Change model" set aside when it
-        /// opened the picker for a subagent (`openModelPickerForAgent`).
-        fn restoreCardModelPickerDraft(app: *App) void {
+        /// Ends the picker opened for an agent (`openModelPickerForAgent`)
+        /// once its choice is submitted: the picker lets go of the agent and
+        /// gives back the draft it set aside. A Ctrl+P draft settles after
+        /// the key (`settleModelPickerDraft`).
+        fn endPickerOnSubmit(app: *App) void {
+            clearModelChoiceTarget(app);
             if (comptime !@hasField(App, "input_runtime")) return;
-            _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
         }
 
         /// The agent the picker changes: the one a view opened it for, while
@@ -1322,12 +1379,6 @@ pub fn Commands(comptime App: type) type {
         /// screen again.
         fn clearModelChoiceTarget(app: *App) void {
             if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
-        }
-
-        /// Cleans up card model picker state when a gated picker choice is refused or cancelled.
-        pub fn finishAbortedModelPick(app: *App) void {
-            clearModelChoiceTarget(app);
-            restoreCardModelPickerDraft(app);
         }
 
         fn permissionWorkspaceRoot(
@@ -1464,11 +1515,11 @@ pub fn Commands(comptime App: type) type {
                 return;
             };
             defer detailed.deinit(app.alloc);
-            const msg = try app.alloc.print("model: {s}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {s}\nstep_limit: {d}", .{
-                provider_runtime.model(app),
+            const msg = try app.alloc.print("model: {f}\nmodel_config_source: {s}\npermission_mode: {s}\nworkspace: {f}\nstep_limit: {d}", .{
+                text_utils.terminalSafe(provider_runtime.model(app)),
                 @tagName(detailed.sources.models.get(model_provider.NameKey.fromProvider(.gateway))),
                 permissions.permissionModeDisplayLabel(app_permission_runtime.Runtime(App).viewOf(app, agents.screenAgentOf(app)).mode),
-                app.workspace_root,
+                text_utils.terminalSafe(app.workspace_root),
                 app.agent_step_limit,
             });
             defer app.alloc.free(msg);
@@ -1493,7 +1544,20 @@ pub fn Commands(comptime App: type) type {
             return app.fetchModelIds();
         }
 
-        fn resolveModelQuery(app: *App, query: []const u8) ![]u8 {
+        /// The model `query` names in the loaded catalog, the query as typed
+        /// when the catalog matches nothing, or null when no catalog is loaded.
+        /// Caller owns the returned text.
+        fn resolveModelQueryFromCache(app: *App, query: []const u8) !?[]u8 {
+            var ids = (try app.snapshotCachedModelIds(app.alloc)) orelse return null;
+            defer freeStringList(app.alloc, &ids);
+            return (try resolveModelQueryFromIds(app.alloc, ids.items, query)) orelse try app.alloc.dupe(u8, query);
+        }
+
+        /// The model `query` names, or null when it must wait for the catalog
+        /// to load. An app that can hold the query never fetches the list here,
+        /// on the input loop (RULES.md R2.1). Caller owns the returned text.
+        fn resolveModelQuery(app: *App, query: []const u8) !?[]u8 {
+            if (comptime @hasDecl(App, "holdModelQueryForCatalog")) return resolveModelQueryFromCache(app, query);
             if (try app.snapshotCachedModelIds(app.alloc)) |snapshot| {
                 var ids = snapshot;
                 defer freeStringList(app.alloc, &ids);
@@ -1503,7 +1567,7 @@ pub fn Commands(comptime App: type) type {
             }
 
             var ids = fetchModelIds(app) catch {
-                return app.alloc.dupe(u8, query);
+                return try app.alloc.dupe(u8, query);
             };
             defer freeStringList(app.alloc, &ids);
 
@@ -1511,10 +1575,11 @@ pub fn Commands(comptime App: type) type {
                 return resolved;
             }
 
-            return app.alloc.dupe(u8, query);
+            return try app.alloc.dupe(u8, query);
         }
 
         fn setResolvedModel(app: *App, agent: *AppAgent, resolved: []const u8, announce: bool) !void {
+            dropHeldModelQueryFor(app, agent);
             try startModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = resolved,
@@ -1602,6 +1667,16 @@ pub fn Commands(comptime App: type) type {
             }
         }
 
+        /// Drops the `/model <name>` still waiting for the catalog when a model
+        /// choice starts for the agent on screen, which typed it: the newer
+        /// choice wins. A choice for another agent, such as a subagent's from
+        /// its wait card, leaves it. A held name being applied is taken first.
+        fn dropHeldModelQueryFor(app: *App, target: *AppAgent) void {
+            if (comptime !@hasDecl(App, "dropHeldModelQuery")) return;
+            if (target != agents.screenAgentOf(app)) return;
+            app.dropHeldModelQuery("model_chosen");
+        }
+
         /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
         /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
         /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
@@ -1635,7 +1710,7 @@ pub fn Commands(comptime App: type) type {
             const model_changed = !std.mem.eql(u8, provider_runtime.modelOf(app, agent), change.to);
             try applyResolvedModel(app, agent, change.to);
             if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
-            settleStartModel(app);
+            settleStartModel(app, agent);
             if (change.picker) |choice| return finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
             if (model_changed and fastModeOf(app, agent)) {
                 try applyFastMode(app, agent, false, false, false);
@@ -1701,54 +1776,52 @@ pub fn Commands(comptime App: type) type {
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) agent.worker.requestRecoveryContinue();
                 }
             }
-            clearModelChoiceTarget(app);
-            // The pick is done: the draft the picker borrowed the composer for
-            // comes back exactly as the person left it.
-            restoreCardModelPickerDraft(app);
         }
 
-        /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the screen and its session
-        /// are the ones it was made for, and no hook refused it.
+        /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the change still reaches
+        /// the agent it was made for (`gatedTarget`), and no hook refused it; a drop names its cause.
         pub fn finishGatedModelChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
-            if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-                debug_trace.logf("hooks", "dropped the model change: the screen or the session changed while its hook check ran", .{});
-                app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was dropped: the session changed while its hooks ran.");
-                if (taken.change == .model and taken.change.model.picker != null) finishAbortedModelPick(app);
-                return;
-            }
+            const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
+                .agent => |agent| agent,
+                .dropped => |reach| {
+                    debug_trace.logf("hooks", "dropped the model change: reason={t}", .{reach});
+                    app_permission_runtime.Runtime(App).writeChangeNotice(app, reach.droppedNotice("model change"));
+                    return;
+                },
+            };
             switch (taken.result.outcome) {
                 .allowed => {},
                 .refused => app_permission_runtime.Runtime(App).writeChangeNotice(app, taken.result.refusal orelse "A hook refused the model change."),
                 .cancelled => app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was cancelled. Its hooks were stopped."),
             }
             app_agent_runtime.showHookNotices(app, taken.result.notices, "PreModelSwitch");
-            if (taken.result.outcome != .allowed) {
-                if (taken.change == .model and taken.change.model.picker != null) finishAbortedModelPick(app);
-                return;
-            }
+            // A refused or stopped pick changes nothing: its picker ended when
+            // it was submitted.
+            if (taken.result.outcome != .allowed) return;
             switch (taken.change) {
-                .model => |change| {
-                    const target = if (change.picker != null) modelChoiceTarget(app) orelse agents.screenAgentOf(app) else agents.screenAgentOf(app);
-                    try applyModelChange(app, target, change, null);
-                },
+                .model => |change| try applyModelChange(app, target, change, null),
                 .permission_mode, .setting, .model_switched => unreachable,
             }
         }
 
-        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the session's next turn. A
-        /// changed screen or session drops it, with a trace. A cancelled check keeps no context.
+        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the next turn of the session
+        /// that switched, wherever the screen is. An agent that closed or changed session meanwhile drops it, with a
+        /// trace that names the cause. A cancelled check keeps no context.
         pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
-            if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-                debug_trace.logf("hooks", "dropped the PostModelSwitch result: the screen or the session changed while its hooks ran", .{});
-                return;
-            }
+            const switched = switch (app_agent_runtime.gatedTarget(app, taken)) {
+                .agent => |agent| agent,
+                .dropped => |reach| {
+                    debug_trace.logf("hooks", "dropped the PostModelSwitch result: reason={t}", .{reach});
+                    return;
+                },
+            };
             if (taken.result.outcome == .cancelled) {
                 app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model switch hooks were stopped.");
                 return;
             }
             app_agent_runtime.showHookNotices(app, taken.result.notices, "PostModelSwitch");
             const framed = taken.result.context orelse return;
-            const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, agents.screenAgentOf(app)).user_hooks orelse return;
+            const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, switched).user_hooks orelse return;
             runtime_user_hooks.queueObservedContext(hooks_runtime, taken.session_id, framed);
         }
 
@@ -1764,10 +1837,16 @@ pub fn Commands(comptime App: type) type {
             app_session_runtime.Runtime(App).syncTerminalTitle(app, agent);
         }
 
-        /// A model the user chose keeps its place: the Token Pass check no
-        /// longer picks the start model (`src/core/gateway/token_pass_check.zig`).
-        fn settleStartModel(app: *App) void {
-            if (comptime @hasField(App, "token_pass_check")) app.token_pass_check.settle("model_choice");
+        /// A model the user chose for the first instance keeps its place: the
+        /// Token Pass check no longer picks its start model
+        /// (`src/core/gateway/token_pass_check.zig`). A choice for another
+        /// instance or a subagent leaves that start model to the check.
+        fn settleStartModel(app: *App, agent: *const AppAgent) void {
+            if (comptime !@hasField(App, "token_pass_check")) return;
+            if (comptime @hasField(App, "main_agent")) {
+                if (agent != &app.main_agent) return;
+            }
+            app.token_pass_check.settle("model_choice");
         }
 
         /// Puts `agent` on `model` at `fast_mode` for this run, without a
@@ -1790,17 +1869,22 @@ pub fn Commands(comptime App: type) type {
                 "fast"
             else
                 "normal";
+            // The level the new model runs at: a saved effort it does not
+            // list shows the level it fits to (`model_capabilities.effectiveEffort`).
+            const runs_at = model_capabilities.effectiveEffort(capabilities, agent.effort);
+            // A catalog's model id and a subagent's name are outside text, so
+            // their escapes show as text (R4.6).
             if (agent != agents.screenAgentOf(app)) {
-                return app.alloc.print("{s} continues with {s} (effort: {s}, speed: {s})", .{
-                    subagentNameOf(app, agent),
-                    selected,
-                    agent.effort.displayLabel(),
+                return app.alloc.print("{f} continues with {f} (effort: {s}, speed: {s})", .{
+                    text_utils.terminalSafe(subagentNameOf(app, agent)),
+                    text_utils.terminalSafe(selected),
+                    runs_at.displayLabel(),
                     speed,
                 });
             }
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             const prefix: []const u8 = if (active_response) "Next turn will use " else "Switched to ";
-            return app.alloc.print("{s}{s} (effort: {s}, speed: {s})", .{ prefix, selected, agent.effort.displayLabel(), speed });
+            return app.alloc.print("{s}{f} (effort: {s}, speed: {s})", .{ prefix, text_utils.terminalSafe(selected), runs_at.displayLabel(), speed });
         }
 
         /// The view's name for `agent`, when the app names its subagents.
@@ -2119,8 +2203,9 @@ fn hasAllowlistKind(rules: []const types.PermissionRule, kind: AllowlistDisplayK
 }
 
 fn writeAllowlistGroupLine(writer: *std.Io.Writer, rules: []const types.PermissionRule, group: AllowlistRuleGroup) !void {
+    // Rule names and patterns come from the settings files.
     switch (group.kind) {
-        .tool => try writer.print("    {s}: ", .{group.name}),
+        .tool => try writer.print("    {f}: ", .{text_utils.terminalSafe(group.name)}),
         .command, .url, .web_fetch_domain => try writer.writeAll("    "),
     }
 
@@ -2140,7 +2225,7 @@ fn writeAllowlistPattern(writer: *std.Io.Writer, group: AllowlistRuleGroup, patt
         try writer.writeAll("workspace");
         return;
     }
-    try writer.writeAll(pattern);
+    try writer.print("{f}", .{text_utils.terminalSafe(pattern)});
 }
 
 fn isWorkspacePathToolPermission(permission: []const u8) bool {
@@ -2199,15 +2284,48 @@ fn formatAllowlistChange(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.print("{s} ", .{verb});
+    const pattern = text_utils.terminalSafe(target.pattern);
     switch (target.kind) {
-        .command => try out.writer.print("command: \"{s}\"", .{target.pattern}),
-        .url => try out.writer.print("url: \"{s}\"", .{target.pattern}),
-        .tool => try out.writer.print("tool {s}: \"{s}\"", .{ target.category, target.pattern }),
-        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{s}\"", .{target.pattern}),
+        .command => try out.writer.print("command: \"{f}\"", .{pattern}),
+        .url => try out.writer.print("url: \"{f}\"", .{pattern}),
+        .tool => try out.writer.print("tool {f}: \"{f}\"", .{ text_utils.terminalSafe(target.category), pattern }),
+        .web_fetch_domain => try out.writer.print("web-fetch-domain: \"{f}\"", .{pattern}),
     }
     try out.writer.print(" (scope={s})", .{allowlistScopeWord(permission_scope)});
     if (detail.len > 0) try out.writer.print("; {s}", .{detail});
     return out.toOwnedSlice();
+}
+
+test "allowlist notices draw escapes in rule names and patterns as text" {
+    const alloc = std.testing.allocator;
+    var tool_name = "mcp_x\x1b]0;t\x07\u{009b}".*;
+    var tool_pattern = "src/\x1b[31m**".*;
+    var command_name = "bash".*;
+    var command_pattern = "make \u{009b}31m\u{202e}x".*;
+    const rules = [_]types.PermissionRule{
+        .{ .permission = &tool_name, .pattern = &tool_pattern, .action = .allow },
+        .{ .permission = &command_name, .pattern = &command_pattern, .action = .allow },
+    };
+    var status: std.Io.Writer.Allocating = .init(alloc);
+    defer status.deinit();
+    try writeAllowlistRuleGroups(&status.writer, &rules);
+    try std.testing.expectEqualStrings(
+        "  tools:\n    mcp_x\\x1b]0;t\\x07\\u{009b}: src/\\x1b[31m**\n  commands:\n    make \\u{009b}31m\\u{202e}x\n",
+        status.written(),
+    );
+
+    // Each kind of change, with ESC, BEL, a C1 CSI, and a BiDi override.
+    const Case = struct { target: AllowlistTarget, want: []const u8 };
+    for ([_]Case{
+        .{ .target = .{ .kind = .tool, .category = "mcp_x\x1b]0;t\x07", .pattern = "src/\u{009b}31m**" }, .want = "allowed tool mcp_x\\x1b]0;t\\x07: \"src/\\u{009b}31m**\" (scope=global)" },
+        .{ .target = .{ .kind = .command, .category = "command", .pattern = "make \u{202e}x" }, .want = "allowed command: \"make \\u{202e}x\" (scope=global)" },
+        .{ .target = .{ .kind = .url, .category = "url", .pattern = "https://h/\x1b[2J" }, .want = "allowed url: \"https://h/\\x1b[2J\" (scope=global)" },
+        .{ .target = .{ .kind = .web_fetch_domain, .category = "web-fetch-domain", .pattern = "h\u{009b}.example\u{202e}" }, .want = "allowed web-fetch-domain: \"h\\u{009b}.example\\u{202e}\" (scope=global)" },
+    }) |case| {
+        const msg = try formatAllowlistChange(alloc, "allowed", case.target, .user, "");
+        defer alloc.free(msg);
+        try std.testing.expectEqualStrings(case.want, msg);
+    }
 }
 
 const FakeSession = struct {
@@ -2716,6 +2834,31 @@ test "session_commands handleSettings shows settings status" {
     try std.testing.expect(std.mem.find(u8, app.text(), "startup_scrollback") == null);
 }
 
+test "session_commands settings status draws escapes in the model id and workspace as text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "ws\x1b]0;title\x07x");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "ws\x1b]0;title\x07x");
+    defer std.testing.allocator.free(workspace_root);
+
+    const home = try SessionCommandTestHome.install(std.testing.allocator, home_root);
+    defer home.deinit();
+
+    var app = try FakeApp.init(std.testing.allocator, workspace_root, "acme/\x1b[31mred");
+    defer app.deinit();
+
+    try Commands(FakeApp).handleSettings(&app, "");
+
+    try expectTranscriptContains(&app, "model: acme/\\x1b[31mred");
+    try expectTranscriptContains(&app, "/ws\\x1b]0;title\\x07x\n");
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x07) == null);
+}
+
 test "session_commands statusline shadow notice names the preference field" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -2837,8 +2980,8 @@ test "session_commands handleModel picks the model the Models menu lists first" 
 
     // Every word must match, so a query no model matches is used as typed.
     app.fail_fetch = true;
-    try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/gpt-9");
-    try std.testing.expectEqualStrings("openai/gpt-9", app.selected_model.items);
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/test-unknown-model");
+    try std.testing.expectEqualStrings("openai/test-unknown-model", app.selected_model.items);
 }
 
 test "session_commands handleModel falls back to raw query when model fetch fails" {
@@ -3945,6 +4088,38 @@ test "session_commands /effort and ctrl+t say why a model offers no levels" {
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
 }
 
+test "session_commands model and effort notices draw escapes in the model id as text" {
+    const alloc = std.testing.allocator;
+    const model = "acme/\x1b[31mred";
+    var app = try FakeApp.init(alloc, "/tmp/workspace", model);
+    defer app.deinit();
+
+    // No levels, and levels still loading.
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+    try std.testing.expectEqualStrings("* effort: acme/\\x1b[31mred has no levels to choose from\n", app.text());
+    app.model_cache_loading = true;
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+    try std.testing.expectEqualStrings("* effort: levels for acme/\\x1b[31mred are still loading; try ctrl+t again in a moment\n", app.text());
+    app.model_cache_loading = false;
+
+    // A level the model does not list, no level, and one it lists.
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls(model, &efforts, false);
+    for ([_][]const u8{ "low", "?", "high" }) |level| {
+        app.clearTranscript();
+        try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), level) == .done);
+        try std.testing.expect(std.mem.find(u8, app.text(), "acme/\\x1b[31mred") != null);
+        try std.testing.expect(std.mem.find(u8, app.text(), "\x1b[31m") == null);
+    }
+
+    // `/model` with nothing after it names the model in use.
+    app.clearTranscript();
+    try Commands(FakeApp).handleModel(&app, (&app).agent(), "");
+    try std.testing.expect(std.mem.find(u8, app.text(), "acme/\\x1b[31mred") != null);
+    try std.testing.expect(std.mem.find(u8, app.text(), "\x1b[31m") == null);
+}
+
 test "session_commands /effort and ctrl+t say a listed model has no levels while its catalog reloads" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "provider/plain");
@@ -4421,6 +4596,31 @@ test "session_commands startsWithWord matches word boundary" {
     try std.testing.expect(startsWithWord("Add bash", "add"));
 }
 
+/// Just what dropping a waiting `/model <name>` reads: the agent on screen.
+const HeldQueryFakeApp = struct {
+    main_agent: agents.Agent = .{},
+    drops: usize = 0,
+
+    pub fn agent(self: *HeldQueryFakeApp) *agents.Agent {
+        return &self.main_agent;
+    }
+
+    pub fn dropHeldModelQuery(self: *HeldQueryFakeApp, reason: []const u8) void {
+        std.debug.assert(std.mem.eql(u8, reason, "model_chosen"));
+        self.drops += 1;
+    }
+};
+
+test "a model choice drops the waiting /model <name> only for the agent on screen" {
+    var app = HeldQueryFakeApp{};
+    var child: agents.Agent = .{};
+    // A subagent's pick from its wait card leaves the screen's waiting name.
+    Commands(HeldQueryFakeApp).dropHeldModelQueryFor(&app, &child);
+    try std.testing.expectEqual(@as(usize, 0), app.drops);
+    Commands(HeldQueryFakeApp).dropHeldModelQueryFor(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.drops);
+}
+
 /// Just what the picker's target needs: the screen's agent and the agent a
 /// view opened the picker for.
 const ModelTargetFakeApp = struct {
@@ -4479,4 +4679,50 @@ test "wait card: a model change for a subagent is told in its name and its own s
     const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+}
+
+test "a model change's line draws escapes in the model id and the subagent's name as text" {
+    const alloc = std.testing.allocator;
+    const HostileApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
+        child_agent: agents.Agent = .{},
+
+        pub fn agent(self: *@This()) *agents.Agent {
+            return &self.main_agent;
+        }
+
+        pub fn fastModeOf(_: *@This(), _: *const agents.Agent) bool {
+            return false;
+        }
+
+        pub fn agentNameOf(_: *@This(), _: *const agents.Agent) []const u8 {
+            return "pay\x1b[2Jer";
+        }
+    };
+    var app = HostileApp{ .alloc = alloc };
+    const model = "acme/\x1b[31mred\x1b]0;owned\x07";
+
+    const screen_line = try Commands(HostileApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    defer alloc.free(screen_line);
+    try std.testing.expectEqualStrings("Switched to acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", screen_line);
+
+    const child_line = try Commands(HostileApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(HostileApp, &app, model));
+    defer alloc.free(child_line);
+    try std.testing.expectEqualStrings("pay\\x1b[2Jer continues with acme/\\x1b[31mred\\x1b]0;owned\\x07 (effort: default, speed: normal)", child_line);
+}
+
+test "a model choice for another instance or a subagent leaves the first instance's start model to the Token Pass check" {
+    const SettleFakeApp = struct {
+        main_agent: agents.Agent = .{},
+        token_pass_check: @import("../gateway/token_pass_check.zig").State = .{},
+    };
+    var app: SettleFakeApp = .{};
+    defer app.token_pass_check.deinit();
+    var other: agents.Agent = .{};
+
+    Commands(SettleFakeApp).settleStartModel(&app, &other);
+    try std.testing.expect(!app.token_pass_check.start_settled);
+    Commands(SettleFakeApp).settleStartModel(&app, &app.main_agent);
+    try std.testing.expect(app.token_pass_check.start_settled);
 }

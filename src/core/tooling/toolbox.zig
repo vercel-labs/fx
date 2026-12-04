@@ -16,15 +16,35 @@ const core_types = @import("../shared/types.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_args = @import("tool_args.zig");
+const build_options = @import("build_options");
 
 const Allocator = std.mem.Allocator;
+
+/// Whether this build has the toolbox tool. libfx builds have none of fx's
+/// own tools.
+pub const built = build_options.builtin_tools;
 
 /// The name of the tool that opens and runs what the menu lists.
 pub const tool_name = "toolbox";
 
+/// The name a call has when it is the toolbox tool, or null in a build
+/// without it, where a host's own tool may have the name. Code that cannot
+/// import this file, such as the compactor, is handed it; every other reader
+/// of a call's name asks `isCall`.
+pub const call_name: ?[]const u8 = if (built) tool_name else null;
+
+/// Whether a call or tool named `name` is the toolbox tool. Never in a build
+/// without it, where a host's own tool may have the name: there this is false
+/// at compile time, so every toolbox branch after it drops out of the build.
+pub inline fn isCall(name: []const u8) bool {
+    if (comptime call_name == null) return false;
+    return std.mem.eql(u8, name, call_name.?);
+}
+
 /// Whether a request's advertised tools include toolbox.
-pub fn isAdvertised(advertised_names: []const []const u8) bool {
-    for (advertised_names) |name| if (std.mem.eql(u8, name, tool_name)) return true;
+pub inline fn isAdvertised(advertised_names: []const []const u8) bool {
+    if (comptime !built) return false;
+    for (advertised_names) |name| if (isCall(name)) return true;
     return false;
 }
 
@@ -53,7 +73,7 @@ pub fn lookupOf(
     servers: []const []const u8,
     registry: tool_dispatch.Registry,
 ) Allocator.Error!?core_types.ToolboxLookup {
-    if (!std.mem.eql(u8, call.name, tool_name)) return null;
+    if (!isCall(call.name)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -137,7 +157,7 @@ const not_run_keys = [_][]const u8{ "open", "search", "resource", "server", "off
 /// for arguments the tool's decode doesn't read as a run, such as a run that
 /// also opens or searches, so that call reaches decode and gets its reason.
 pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!?Carried {
-    if (!std.mem.eql(u8, name, tool_name)) return null;
+    if (!isCall(name)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -151,7 +171,7 @@ pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u
     if (parsed.object.get("arguments")) |value| {
         const object = (try runArguments(arena, value)) orelse return null;
         from_text = value == .string;
-        std.json.Stringify.value(object, .{}, &arguments.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(object, &arguments.writer) catch return error.OutOfMemory;
     } else arguments.writer.writeAll("{}") catch return error.OutOfMemory;
     return .{ .name = target.string, .arguments_json = arguments.written(), .arguments_from_text = from_text };
 }
@@ -195,7 +215,7 @@ test "the MCP tool a call runs is its own name or the one its toolbox run carrie
 /// `call` and `arena`.
 pub fn shownBuiltinRun(arena: Allocator, registry: tool_dispatch.Registry, call: core_types.ToolCall) Allocator.Error!?core_types.ToolCall {
     const run = (try carriedCall(arena, call.name, call.arguments_json)) orelse return null;
-    if (std.mem.eql(u8, run.name, tool_name) or core_types.isMcpToolName(run.name)) return null;
+    if (isCall(run.name) or core_types.isMcpToolName(run.name)) return null;
     const tool = registry.lookup(run.name) orelse return null;
     if (!runs(tool.*)) return null;
     var shown = call;
@@ -628,7 +648,7 @@ pub const ShortLine = struct {
 /// The first sentence of `description`, trimmed, and no longer than
 /// `max_bytes`, cut at a UTF-8 boundary and a word where it can be.
 pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
-    const trimmed = std.mem.trim(u8, description, " \t\r\n");
+    const trimmed = std.mem.trim(u8, description, &std.ascii.whitespace);
     var end = trimmed.len;
     var index: usize = 0;
     while (index < trimmed.len) : (index += 1) {
@@ -641,11 +661,16 @@ pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
     const sentence = trimmed[0..end];
     if (sentence.len <= max_bytes) return .{ .text = sentence, .cut = false };
     const prefix = text_utils.utf8PrefixByBytes(sentence, max_bytes);
-    const at_word = if (std.mem.findScalarLast(u8, prefix, ' ')) |space|
+    // A cut right before whitespace keeps the whole word before it, as the
+    // skill catalog's cut does.
+    const at_word = if (std.ascii.isWhitespace(sentence[prefix.len]))
+        prefix
+    else if (std.mem.findLastAny(u8, prefix, &std.ascii.whitespace)) |space|
         if (space > prefix.len / 2) prefix[0..space] else prefix
     else
         prefix;
-    return .{ .text = std.mem.trimEnd(u8, at_word, " ,;:"), .cut = true };
+    // The cut drops the punctuation and every kind of whitespace that ends it.
+    return .{ .text = std.mem.trimEnd(u8, at_word, ",;:" ++ std.ascii.whitespace), .cut = true };
 }
 
 test "the menu lists each kind under its own title with one short line" {
@@ -825,6 +850,32 @@ test "a short line keeps the first sentence and cuts long ones at a word" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(unicode.text));
 }
 
+test "a short line cut that falls right on whitespace keeps the word before it" {
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long file name here", 12).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\tfile name here", 12).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\nfile name here", 12).text);
+}
+
+test "a short line cut ends a word at any ASCII whitespace, not only a space" {
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\tfile name here", 13).text);
+    try std.testing.expectEqualStrings("Reads a long", shortLine("Reads a long\nfile name here", 13).text);
+}
+
+test "a short line cut after a vertical tab or form feed drops it, and the punctuation before it" {
+    const vt = shortLine("abcdefgh\x0bmore", 9);
+    try std.testing.expectEqualStrings("abcdefgh", vt.text);
+    try std.testing.expect(vt.cut);
+    try std.testing.expectEqualStrings("Reads files", shortLine("Reads files,\x0b and more words here", 13).text);
+    try std.testing.expectEqualStrings("abcdefgh", shortLine("abcdefgh\x0cmore", 9).text);
+}
+
+test "a short line trims vertical tabs and form feeds as the rest of the menu does" {
+    try std.testing.expectEqualStrings("", shortLine("\x0b\x0c", 80).text);
+    try std.testing.expectEqualStrings("Reads a file.", shortLine("\x0bReads a file.\x0c More.", 80).text);
+    try std.testing.expectEqualStrings("Reads a file", shortLine("Reads a file\x0b\x0c", 80).text);
+    try std.testing.expectEqualStrings("Reads a file.", shortLine("Reads a file.", 80).text);
+}
+
 fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [2048]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -902,4 +953,8 @@ test "toolbox menu stays bounded and well formed on fuzzed entries" {
             "\x00\xc3\xa9\xe2\x82\tdesc\n\x00a\t\x00\x00\x00",
         }) ++ @import("fuzz_corpus").toolbox_menu.*),
     });
+}
+
+test "every saved input of the toolbox_menu fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_menu);
 }

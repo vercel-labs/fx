@@ -506,6 +506,201 @@ describe("fx hook", () => {
     expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow("check", "changed"));
   });
 
+  test("a script that runs after an empty <& target and a | or & stays named, so a change to it needs trust again", async () => {
+    // The bad `<&""` stops only `echo`: /bin/sh still runs `./a.sh` after the `|` or `&`.
+    const commands: Record<string, string> = { pipe: 'echo <&"" | ./a.sh', background: "echo <&'' & ./a.sh; wait" };
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          { matcher: "shell", hooks: Object.entries(commands).map(([id, command]) => ({ type: "command", id, command })) },
+        ],
+      },
+    });
+    const script = join(root.workspace, "a.sh");
+    writeFileSync(script, "exit 0\n");
+    chmodSync(script, 0o755);
+
+    for (const id of Object.keys(commands)) {
+      const shown = await hook(root, ["hook", "show", id, "--json"]);
+      expect(shown.code).toBe(0);
+      expect(JSON.parse(shown.stdout).hook.named_files).toEqual([script]);
+      expect((await hook(root, ["hook", "trust", id])).code).toBe(0);
+    }
+
+    writeFileSync(script, "echo changed\nexit 0\n");
+    const listed = (await hook(root, ["hook", "list"])).stdout;
+    for (const id of Object.keys(commands)) expect(listed).toMatch(statusRow(id, "changed"));
+  });
+
+  test("a script that <> opens, or whose name a >& descriptor shares, stays named, so a change to it needs trust again", async () => {
+    // `sh <> ./a.sh` runs `./a.sh`, and the `1` of `2>&1` is a file descriptor, not the file `./1` that python3 runs.
+    const commands: Record<string, [string, string]> = { rw: ["sh <> ./a.sh", "a.sh"], dup: ["python3 ./1 2>&1", "1"] };
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          { matcher: "shell", hooks: Object.entries(commands).map(([id, [command]]) => ({ type: "command", id, command })) },
+        ],
+      },
+    });
+    for (const [, file] of Object.values(commands)) writeFileSync(join(root.workspace, file), "exit 0\n");
+
+    for (const [id, [, file]] of Object.entries(commands)) {
+      const shown = await hook(root, ["hook", "show", id, "--json"]);
+      expect(shown.code).toBe(0);
+      expect(JSON.parse(shown.stdout).hook.named_files).toEqual([join(root.workspace, file)]);
+      expect((await hook(root, ["hook", "trust", id])).code).toBe(0);
+    }
+
+    for (const [, file] of Object.values(commands)) writeFileSync(join(root.workspace, file), "echo changed\nexit 0\n");
+    const listed = (await hook(root, ["hook", "list"])).stdout;
+    for (const id of Object.keys(commands)) expect(listed).toMatch(statusRow(id, "changed"));
+  });
+
+  test("a script that a command writes and then runs after a file descriptor or a line continuation stays named", async () => {
+    // /bin/sh runs the script in each, though the command also writes it: the digit before `<` or `>` is a file
+    // descriptor, a line continuation joins `<` and `>` into `<>`, and the `1-` of `2>&1-` is a file descriptor too.
+    const written = "false && echo x > ./a.sh; ";
+    const commands: Record<string, [string, string]> = {
+      rw: [`${written}sh 0<>./a.sh`, "a.sh"],
+      dup: [`${written}sh 2>&1 ./a.sh`, "a.sh"],
+      lead: [`${written}2>&1 ./a.sh`, "a.sh"],
+      joined: [`${written}sh <\\\n> ./a.sh`, "a.sh"],
+      moved: ["python3 ./1- 2>&1-", "1-"],
+    };
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          { matcher: "shell", hooks: Object.entries(commands).map(([id, [command]]) => ({ type: "command", id, command })) },
+        ],
+      },
+    });
+    for (const [, file] of Object.values(commands)) writeFileSync(join(root.workspace, file), "exit 0\n");
+
+    for (const [id, [, file]] of Object.entries(commands)) {
+      const shown = await hook(root, ["hook", "show", id, "--json"]);
+      expect(shown.code).toBe(0);
+      expect({ id, named: JSON.parse(shown.stdout).hook.named_files }).toEqual({ id, named: [join(root.workspace, file)] });
+      expect((await hook(root, ["hook", "trust", id])).code).toBe(0);
+    }
+
+    for (const [, file] of Object.values(commands)) writeFileSync(join(root.workspace, file), "echo changed\nexit 0\n");
+    const listed = (await hook(root, ["hook", "list"])).stdout;
+    for (const id of Object.keys(commands)) expect(listed).toMatch(statusRow(id, "changed"));
+  });
+
+  test("digits before a redirect that dash runs stay named though the command also writes them", async () => {
+    // bash reads the `12` of each as a file descriptor, but dash, /bin/sh on Linux, reads a word: the script of
+    // `sh`, or the program. So each runs ./12 there, and ./12 stays named though the command writes it.
+    const written = "false && echo x > ./12; ";
+    const commands: Record<string, [string, string[]]> = {
+      runner: [`${written}sh 12>&1 ./a.sh`, ["12", "a.sh"]],
+      out: [`${written}sh 12>./out`, ["12"]],
+      lead: [`${written}12>&1 ./a.sh`, ["12", "a.sh"]],
+    };
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          { matcher: "shell", hooks: Object.entries(commands).map(([id, [command]]) => ({ type: "command", id, command })) },
+        ],
+      },
+    });
+    for (const file of ["12", "a.sh"]) writeFileSync(join(root.workspace, file), "exit 0\n");
+
+    for (const [id, [, files]] of Object.entries(commands)) {
+      const shown = await hook(root, ["hook", "show", id, "--json"]);
+      expect(shown.code).toBe(0);
+      expect({ id, named: JSON.parse(shown.stdout).hook.named_files }).toEqual({
+        id,
+        named: files.map((file) => join(root.workspace, file)),
+      });
+      expect((await hook(root, ["hook", "trust", id])).code).toBe(0);
+    }
+
+    writeFileSync(join(root.workspace, "12"), "echo changed\nexit 0\n");
+    const listed = (await hook(root, ["hook", "list"])).stdout;
+    for (const id of Object.keys(commands)) expect(listed).toMatch(statusRow(id, "changed"));
+  });
+
+  test("a script that runs after an input redirect stays named though the command also writes it", async () => {
+    // An input redirect before the program, or between sh and its script, hides neither: bash runs ./a.sh in each,
+    // and dash runs ./12 where the digits come first.
+    const commands: Record<string, [string, string[], string]> = {
+      lead12: ["false && echo x > ./12; <./in.txt 12>&1 ./a.sh", ["12", "a.sh", "in.txt"], "12"],
+      leadA: ["false && echo x > ./a.sh; <./in.txt 12>&1 ./a.sh", ["12", "a.sh", "in.txt"], "a.sh"],
+      runner: ["false && echo x > ./a.sh; sh <./in.txt ./a.sh", ["a.sh", "in.txt"], "a.sh"],
+      digits: ["false && echo x > ./a.sh; sh 12<./in.txt ./a.sh", ["12", "a.sh", "in.txt"], "a.sh"],
+    };
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          { matcher: "shell", hooks: Object.entries(commands).map(([id, [command]]) => ({ type: "command", id, command })) },
+        ],
+      },
+    });
+    const files = ["12", "a.sh", "in.txt"];
+    for (const file of files) writeFileSync(join(root.workspace, file), "exit 0\n");
+
+    for (const [id, [, named]] of Object.entries(commands)) {
+      const shown = await hook(root, ["hook", "show", id, "--json"]);
+      expect(shown.code).toBe(0);
+      expect({ id, named: JSON.parse(shown.stdout).hook.named_files }).toEqual({
+        id,
+        named: named.map((file) => join(root.workspace, file)),
+      });
+      expect((await hook(root, ["hook", "trust", id])).code).toBe(0);
+    }
+
+    // A change to the file each command writes and runs needs trust again.
+    for (const [id, [, , written]] of Object.entries(commands)) {
+      writeFileSync(join(root.workspace, written), `echo changed ${id}\nexit 0\n`);
+      expect((await hook(root, ["hook", "list"])).stdout).toMatch(statusRow(id, "changed"));
+      writeFileSync(join(root.workspace, written), "exit 0\n");
+    }
+  });
+
+  test("a script that a shell reads from its input stays named though the command also writes it", async () => {
+    // sh, dash, and bash read ./a.sh as the script in each command: an input redirect before sh, in a subshell,
+    // after the group around sh, or after sh's arguments feeds sh.
+    const commands: Record<string, string> = {
+      lead: "false && echo x > ./a.sh; <./a.sh sh",
+      fd0: "false && echo x > ./a.sh; 0<./a.sh sh",
+      subshell: "false && echo x > ./a.sh; (<./a.sh sh)",
+      group: "false && echo x > ./a.sh; { sh; } <./a.sh",
+      operand: "false && echo x > ./a.sh; sh -s foo <./a.sh",
+    };
+    // `;` ends sh, so cat only reads ./in.txt, and the written ./in.txt is state.
+    const stale = "false && echo x > ./in.txt; sh; <./in.txt cat";
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "shell",
+            hooks: [
+              ...Object.entries(commands).map(([id, command]) => ({ type: "command", id, command })),
+              { type: "command", id: "stale", command: stale },
+            ],
+          },
+        ],
+      },
+    });
+    for (const file of ["a.sh", "in.txt"]) writeFileSync(join(root.workspace, file), "exit 0\n");
+
+    for (const id of Object.keys(commands)) {
+      const shown = await hook(root, ["hook", "show", id, "--json"]);
+      expect(shown.code).toBe(0);
+      expect({ id, named: JSON.parse(shown.stdout).hook.named_files }).toEqual({ id, named: [join(root.workspace, "a.sh")] });
+      expect((await hook(root, ["hook", "trust", id])).code).toBe(0);
+    }
+    const shownStale = await hook(root, ["hook", "show", "stale", "--json"]);
+    expect(shownStale.code).toBe(0);
+    expect(JSON.parse(shownStale.stdout).hook.named_files).toEqual([]);
+
+    // A change to ./a.sh needs trust again for each command that runs it.
+    writeFileSync(join(root.workspace, "a.sh"), "echo changed\nexit 0\n");
+    const listed = (await hook(root, ["hook", "list"])).stdout;
+    for (const id of Object.keys(commands)) expect(listed).toMatch(statusRow(id, "changed"));
+  });
+
   test(
     "SIGINT to fx hook test ends fx and the hook's process group",
     async () => {

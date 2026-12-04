@@ -11,7 +11,6 @@ const runtime_gateway_step = @import("gateway_step.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
-const token_pass = @import("../../gateway/token_pass.zig");
 const token_pass_team = @import("../../gateway/token_pass_team.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const gateway_error_format = @import("../../shared/gateway_error_format.zig");
@@ -31,6 +30,7 @@ pub const Request = struct {
     cooperative_pulse: ?agent_stream_provider.CooperativePulse = null,
     credential: agent_stream_provider.CredentialLease,
     session_id: ?[]const u8 = null,
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
     model: []const u8,
     retry_count: usize,
     cancel_flag: *std.atomic.Value(bool),
@@ -126,6 +126,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             .purpose = request.purpose,
             .credential = request.credential,
             .session_id = request.session_id,
+            .agent_trace = request.agent_trace,
             .model = request.model,
             .retry_count = request.retry_count,
             .instructions = if (conversation) |sent| sent.instructions else &instructions,
@@ -293,6 +294,7 @@ pub const CompactorCaller = struct {
     account_id: ?[]const u8 = null,
     gateway_team: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
     retry_count: usize,
     provider_options: model_capabilities.ResolvedProviderOptions = .{},
     max_output_tokens: ?u32 = null,
@@ -304,6 +306,8 @@ pub const CompactorCaller = struct {
     conversation: ?agent_stream_provider.RequestData = null,
     /// Takes each request's record once it settles, for Ctrl+O.
     model_calls: ?model_call_record.Sink = null,
+    /// Accumulates reported token usage across compaction model calls when set.
+    usage_total: ?*types.Usage = null,
     /// Renews the credential once after the provider rejects it with 401, as
     /// an agent turn does (`credential_renewal.renewRejected`). Null when the
     /// caller cannot renew it. Must outlive the compaction.
@@ -458,6 +462,7 @@ pub const CompactorCaller = struct {
                     .tenant_context = self.gateway_team,
                 } },
                 .session_id = self.session_id,
+                .agent_trace = self.agent_trace,
                 .model = self.model,
                 .retry_count = self.retry_count,
                 .instructions = conversation.instructions,
@@ -515,6 +520,7 @@ pub const CompactorCaller = struct {
         const text = completion.content orelse "";
         if (!std.unicode.utf8ValidateSlice(text)) return .{ .reply = try providerFailed(alloc, .truncated, "bytes={d}", .{text.len}) };
         compactor.traceLog(false, "provider compaction block model={s} text_bytes={d} parts_bytes={d} input_tokens={any} cache_read_tokens={any}", .{ self.model, text.len, parts.len, completion.usage.input_tokens, completion.usage.cache_read_tokens });
+        if (self.usage_total) |total| total.add(completion.usage);
         return .{ .reply = .{ .block = .{ .provider = try alloc.dupe(u8, self.provider.label()), .text = try alloc.dupe(u8, text), .parts_json = try alloc.dupe(u8, parts) } } };
     }
 
@@ -544,6 +550,7 @@ pub const CompactorCaller = struct {
                 .tenant_context = self.gateway_team,
             } },
             .session_id = self.session_id,
+            .agent_trace = self.agent_trace,
             .model = call.model,
             .retry_count = self.retry_count,
             .cancel_flag = call.cancel_flag,
@@ -624,6 +631,7 @@ pub const CompactorCaller = struct {
             call.model,               call.after_conversation, usage.input_tokens, usage.cache_read_tokens,
             usage.cache_write_tokens, usage.output_tokens,
         });
+        if (self.usage_total) |total| total.add(usage);
         return switch (outcome) {
             .text => |text| .{ .text = text },
             .failed => |failure| .{ .failed = .{
@@ -1207,7 +1215,7 @@ test "the summary caller asks its route's stream which replies bind their reason
             return error.UnexpectedRequest;
         }
         fn binds(model: []const u8) bool {
-            return std.mem.eql(u8, model, "anthropic/claude-opus-5.1");
+            return std.mem.eql(u8, model, "anthropic/claude-opus-5.5");
         }
         fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
             return .{};
@@ -1217,7 +1225,7 @@ test "the summary caller asks its route's stream which replies bind their reason
     var summary_model: CompactorCaller = .{
         .stream_provider = .{ .stream_fn = Host.stream, .binds_reasoning_fn = Host.binds },
         .provider = .gateway,
-        .model = "anthropic/claude-opus-5.1",
+        .model = "anthropic/claude-opus-5.5",
         .api_key = "key",
         .retry_count = 0,
         .capabilities_context = &unused,
@@ -1228,14 +1236,14 @@ test "the summary caller asks its route's stream which replies bind their reason
     // The libfx host writes no compaction block, so the conversation's own
     // model does not bind as a caller, but its replies still bind.
     try testing.expect(!caller.bindsReasoning());
-    try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.1"));
-    try testing.expect(!caller.modelBindsReasoning("google/gemini-3-pro"));
+    try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.5"));
+    try testing.expect(!caller.modelBindsReasoning("google/gemini-3-flash"));
     // Another route takes its own stream's answer, and a stream without one
     // counts no reply as bound.
     summary_model.provider = .codex;
-    try testing.expect(summary_model.caller().modelBindsReasoning("anthropic/claude-opus-5.1"));
+    try testing.expect(summary_model.caller().modelBindsReasoning("anthropic/claude-opus-5.5"));
     summary_model.stream_provider.binds_reasoning_fn = null;
-    try testing.expect(!summary_model.caller().modelBindsReasoning("anthropic/claude-opus-5.1"));
+    try testing.expect(!summary_model.caller().modelBindsReasoning("anthropic/claude-opus-5.5"));
 }
 
 test "a stream provider that sets only its compaction policy counts the replies of the models it compacts as bound" {
@@ -1255,7 +1263,7 @@ test "a stream provider that sets only its compaction policy counts the replies 
     var summary_model: CompactorCaller = .{
         .stream_provider = .{ .stream_fn = Policy.stream, .provider_compaction_fn = Policy.compaction },
         .provider = .gateway,
-        .model = "google/gemini-3-pro",
+        .model = "google/gemini-3-flash",
         .api_key = "key",
         .retry_count = 0,
         .capabilities_context = &unused,
@@ -1263,8 +1271,8 @@ test "a stream provider that sets only its compaction policy counts the replies 
     };
     defer summary_model.deinit();
     const caller = summary_model.caller();
-    try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.1"));
-    try testing.expect(!caller.modelBindsReasoning("google/gemini-3-pro"));
+    try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.5"));
+    try testing.expect(!caller.modelBindsReasoning("google/gemini-3-flash"));
 }
 
 test "a marked 401 in the compactor replays once without loading a stored credential" {

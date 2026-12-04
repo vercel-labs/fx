@@ -38,6 +38,7 @@ afterEach(async () => {
 
 function createFixture(prefix: string) {
   const root = realpathSync(mkdtempSync(join("/tmp", prefix)));
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const tracePath = join(root, "trace.log");
@@ -55,7 +56,6 @@ function createFixture(prefix: string) {
   );
   writeFileSync(tracePath, "");
   writeFileSync(stderrPath, "");
-  roots.push(root);
   return {
     root,
     home,

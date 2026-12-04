@@ -3,7 +3,6 @@ const gateway_client = @import("../../gateway/client.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
-const stream_provider = @import("../../core/agent/stream_provider.zig");
 const vercel_protocol = @import("../../gateway/vercel_protocol.zig");
 const vercel_model_policy = @import("../../gateway/vercel_model_policy.zig");
 const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
@@ -199,25 +198,14 @@ fn sendGatewayReview(
         );
         return .{ .failed = failure };
     }
-    if (stream.completion.finish_reason) |reason| switch (reason) {
-        .provider_error => {
-            debug_trace.logf(
-                "permission",
-                "event=auto_review_transport result=failed kind=server reason=provider_error",
-                .{},
-            );
-            return .{ .failed = .{ .kind = .server, .error_name = "provider_error" } };
-        },
-        .content_filter => {
-            debug_trace.logf(
-                "permission",
-                "event=auto_review_transport result=failed kind=content_filter reason=content_filter",
-                .{},
-            );
-            return .{ .failed = .{ .kind = .content_filter, .error_name = "content_filter" } };
-        },
-        .stop, .length, .tool_calls, .other => {},
-    };
+    if (permission_auto_classifier.TransportFailure.ofFinishReason(stream.completion.finish_reason)) |failure| {
+        debug_trace.logf(
+            "permission",
+            "event=auto_review_transport result=failed kind={s} reason={s}",
+            .{ @tagName(failure.kind), failure.error_name },
+        );
+        return .{ .failed = failure };
+    }
     debug_trace.logf(
         "permission",
         "event=auto_review_transport result=completion finish_reason={s} tool_calls={d} content_bytes={d}",
@@ -243,8 +231,11 @@ fn mapTransportError(
     cancel_flag: *std.atomic.Value(bool),
 ) error{OutOfMemory}!permission_auto_classifier.TransportOutcome {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    if (err == error.Cancelled or cancel_flag.load(.seq_cst)) return .cancelled;
-    const failure = permission_auto_classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err));
+    const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), gateway_client.networkFailureCause(err));
+    const failure = switch (outcome) {
+        .failed => |failure| failure,
+        else => return outcome,
+    };
     debug_trace.logf(
         "permission",
         "event=auto_review_transport result=failed kind={s} reason=transport_error error={s}",
@@ -290,6 +281,8 @@ const FakeOutcome = enum {
     ambiguous_error,
     timeout,
     cancelled,
+    /// A cancel that the proxy tunnel hands on, spelled `Canceled`.
+    proxy_canceled,
     transient_http,
     permanent_http,
     /// No connection opened in time: the path to the gateway is down.
@@ -342,6 +335,7 @@ const FakeStream = struct {
             },
             .timeout => error.Timeout,
             .cancelled => error.Cancelled,
+            .proxy_canceled => error.Canceled,
             .transient_http => .{ .status = @fromBackingInt(@intCast(429)) },
             .permanent_http => .{ .status = @fromBackingInt(@intCast(400)) },
             .offline_error => error.ConnectionSetupTimedOut,
@@ -534,9 +528,9 @@ test "gateway review sends Qwen its instructions as one system message" {
 }
 
 test "gateway reviewer transport carries the resolved review-model override" {
-    var fake = FakeStream{ .outcomes = &.{.valid}, .expected_model = "openai/gpt-5-alt" };
+    var fake = FakeStream{ .outcomes = &.{.valid}, .expected_model = "openai/test-review-model" };
     const config = testConfig(&fake, null);
-    var outcome = try reviewGatewayConfig(config, std.testing.allocator, testRequest(), "openai/gpt-5-alt");
+    var outcome = try reviewGatewayConfig(config, std.testing.allocator, testRequest(), "openai/test-review-model");
     defer outcome.deinit(std.testing.allocator);
 
     switch (outcome) {
@@ -614,6 +608,7 @@ test "gateway automatic reviewer distinguishes transient and permanent HTTP fail
 test "gateway transport preserves cancellation timeout transient and permanent outcomes" {
     var fake = FakeStream{ .outcomes = &.{
         .cancelled,
+        .proxy_canceled,
         .timeout,
         .transient_error,
         .permanent_error,
@@ -629,7 +624,7 @@ test "gateway transport preserves cancellation timeout transient and permanent o
         .clock = .awake,
         .raw = .fromMilliseconds(100),
     });
-    const expected = [_]?permission_auto_classifier.TransportFailure.Kind{ null, .timed_out, .dropped, .rejected };
+    const expected = [_]?permission_auto_classifier.TransportFailure.Kind{ null, null, .timed_out, .dropped, .rejected };
     for (expected) |expected_kind| {
         const outcome = try sendGatewayReview(
             @ptrCast(&config),

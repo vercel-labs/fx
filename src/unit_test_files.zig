@@ -4,6 +4,7 @@
 
 test {
     _ = @import("acp/client_instructions.zig");
+    _ = @import("acp/input_watch.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/libfx_journal.zig");
@@ -43,6 +44,7 @@ test {
     _ = @import("core/agent/runtime/cache_warmer.zig");
     _ = @import("core/agent/runtime/cache_warming.zig");
     _ = @import("core/agent/runtime/checkpoint.zig");
+    _ = @import("core/agent/runtime/compaction_note.zig");
     _ = @import("core/agent/runtime/deps.zig");
     _ = @import("core/agent/runtime/effort_anchor.zig");
     _ = @import("core/agent/runtime/execution_memory.zig");
@@ -156,6 +158,7 @@ test {
     _ = @import("core/auth/sign_in_trace.zig");
     _ = @import("core/auth/subscription_logout.zig");
     _ = @import("core/auth/subscription_session.zig");
+    _ = @import("core/child_env/child_env.zig");
     _ = @import("core/cli/agent_run_flags.zig");
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_config.zig");
@@ -185,6 +188,7 @@ test {
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/context_limits.zig");
     _ = @import("core/config/env_settings.zig");
+    _ = @import("core/config/experiments.zig");
     _ = @import("core/config/model_capabilities.zig");
     _ = @import("core/config/model_preferences.zig");
     _ = @import("core/config/model_provider.zig");
@@ -202,6 +206,7 @@ test {
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");
+    _ = @import("core/execution/darwin_pidinfo.zig");
     _ = @import("core/execution/local_executor.zig");
     _ = @import("core/execution/managed_execution.zig");
     _ = @import("core/execution/managed_execution_contract.zig");
@@ -220,6 +225,7 @@ test {
     _ = @import("core/flight_recorder/reader_fuzz.zig");
     _ = @import("core/flight_recorder/segment.zig");
     _ = @import("core/flight_recorder/writer.zig");
+    _ = @import("core/gateway/catalog_failure_text.zig");
     _ = @import("core/gateway/credits_lookup.zig");
     _ = @import("core/gateway/gateway_provider.zig");
     _ = @import("core/gateway/model_catalog.zig");

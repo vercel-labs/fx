@@ -17,10 +17,10 @@ import {
   truncateSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
   AMBIGUOUS_CAPABILITY_CLAUSES,
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
@@ -35,7 +35,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
-import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
+import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -97,7 +97,7 @@ function allReports(raw: string): Record<string, unknown>[] {
   }
   return out;
 }
-const DEFAULT_MODEL = "spacexai/grok-4.7";
+const DEFAULT_MODEL = "google/gemini-4-neon";
 /** What fx says when it cannot connect to the model catalog and drops fast
  * mode (`catalogDownNotice` in `src/core/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_FAST_NOTICE =
@@ -122,13 +122,19 @@ type FixtureRoot = {
 type GatewayFixture = ReturnType<typeof startDynamicFakeGateway>;
 
 function createFixtureRoot(label: string): FixtureRoot {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-gateway-lifecycle-${label}-`)));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), "{}");
-  return { root, home, workspace: realpathSync(workspace) };
+  // Keep the root under /tmp with a short prefix so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-gw-${label}-`)));
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    return { root, home, workspace: realpathSync(workspace) };
+  } catch (err) {
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], true);
+    throw err;
+  }
 }
 
 // Main compacts its turn while a subagent finishes. Both write main's
@@ -1847,7 +1853,7 @@ describe("gateway stream lifecycle", () => {
     }
   }, 30_000);
 
-  test("ask names an effort the gateway catalog does not list, and sends none", async () => {
+  test("ask runs an effort the gateway catalog does not list at the level it fits to, with no notice", async () => {
     const root = createFixtureRoot("ask-unlisted-effort");
     const tracePath = join(root.root, "trace.log");
     const gateway = startDynamicFakeGateway(
@@ -1885,14 +1891,12 @@ describe("gateway stream lifecycle", () => {
       expect(parseAskJson(result.stdout).output).toContain(
         "UNLISTED_EFFORT_COMPLETE",
       );
-      const notices = result.stderr.trim().split("\n");
-      expect(notices).toHaveLength(1);
-      expect(notices[0]).toBe(
-        `[notice] Effort xhigh is not available for ${MODEL}, so it is not sent.`,
-      );
+      expect(result.stderr).not.toContain("[notice]");
+      expect(result.stderr).not.toContain("is not available for");
       expect(gateway.requests).toHaveLength(1);
+      // The catalog lists low and high, so xhigh runs at high.
       const request = JSON.parse(gateway.requests[0]!.body);
-      expect(request).not.toHaveProperty("reasoning");
+      expect(request.reasoning).toBe("high");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -4958,11 +4962,11 @@ describe("gateway stream lifecycle", () => {
       expect(gateway.requests[2].body).toContain("REPLAY_TOOL_RESULT");
       expect(resumedJson.tool_calls).toEqual([]);
 
-      // The resume appends its turn and rewrites nothing before it.
+      // The resume appends its turn and rewrites nothing before it. fx exited
+      // on its own, so the strict reader refuses a torn or blank line.
       const logAfterResume = readFileSync(logPath);
       expect(logAfterResume.subarray(0, logBeforeResume.length)).toEqual(logBeforeResume);
-      const appendedKinds = logAfterResume.subarray(logBeforeResume.length).toString("utf8")
-        .trim().split("\n").map((line) => JSON.parse(line).kind);
+      const appendedKinds = parseEndedJsonlLines<{ kind: string }>(logAfterResume.subarray(logBeforeResume.length).toString("utf8")).map((line) => line.kind);
       expect(appendedKinds).toContain("turn_committed");
     } finally {
       gateway.stop();
@@ -5624,6 +5628,48 @@ describe("gateway stream lifecycle", () => {
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
+    }
+  });
+
+  test("ask keeps a Hangul reply when the request has an invalid word before an English clause", async () => {
+    const root = createFixtureRoot("response-language-invalid-word");
+    const hangul = "잠금 파일이 다시 손상되었습니다. 즉시 확인하겠습니다.";
+    const gateway = startGateway(() => fakeGatewayFinalText(hangul));
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Bunu 1and Korece yaz. The lockfile is broken again."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+        timeoutMs: 15_000,
+      });
+
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(parseAskJson(result.stdout).output).toBe(hangul);
+      expect(gateway.requestCount()).toBe(1);
+      expect(gateway.requests[0]!.body).not.toContain("The previous candidate used a different language");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("ask keeps an English reply that quotes 40 unquoted Han letters", async () => {
+    const root = createFixtureRoot("response-language-quoted-han");
+    const reply = `The README says: ${"中文".repeat(20)}`;
+    const gateway = startGateway(() => fakeGatewayFinalText(reply));
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "What does the README say?"], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+        timeoutMs: 15_000,
+      });
+
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(parseAskJson(result.stdout).output).toBe(reply);
+      expect(gateway.requestCount()).toBe(1);
+      expect(gateway.requests[0]!.body).not.toContain("The previous candidate used a different language");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
     }
   });
 

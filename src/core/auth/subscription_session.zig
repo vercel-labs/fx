@@ -2,6 +2,7 @@
 //! fx profile directory and changed only under an advisory lock.
 
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
 const host = @import("../hosts/host.zig");
@@ -248,11 +249,11 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             var out: std.Io.Writer.Allocating = .init(wiping.allocator());
             errdefer out.deinit();
             try out.writer.writeAll("{\"version\":1,\"access_token\":");
-            try std.json.Stringify.value(session.access_token, .{}, &out.writer);
+            try text_utils.writeJsonCompact(session.access_token, &out.writer);
             try out.writer.writeAll(",\"refresh_token\":");
-            try std.json.Stringify.value(session.refresh_token, .{}, &out.writer);
+            try text_utils.writeJsonCompact(session.refresh_token, &out.writer);
             try out.writer.print(",\"expires_at_ms\":{d},\"account_id\":", .{session.expires_at_ms});
-            try std.json.Stringify.value(session.account_id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(session.account_id, &out.writer);
             try out.writer.writeAll("}\n");
             return out.toOwnedSlice();
         }

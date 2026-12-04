@@ -17,7 +17,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
-const shared_theme = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const notification_sound = @import("../notifications/sound.zig");
@@ -112,8 +112,14 @@ pub const StartupState = struct {
     theme_monitor_enabled: bool = false,
     theme: ?[]const u8 = null,
     /// `shortcuts` from the profile, read by the same settings load as the rest.
-    personal_shortcuts: shortcut_rules.Map = .{},
-    theme_source: shared_theme.PinnedSource = .{},
+    /// Heap-allocated only when the profile defines shortcuts so `StartupState`
+    /// stays ~1 KiB instead of embedding a 38 KiB map. Owned by `StartupState`
+    /// and freed in `deinit`.
+    personal_shortcuts: ?*shortcut_rules.Map = null,
+    theme_source: themes.Source = .{},
+    /// Why fx shows its own colors in place of the configured theme, for the
+    /// first frame's notices. Null when the theme shows.
+    theme_notice: ?[]u8 = null,
 
     pub fn deinit(self: *StartupState, alloc: Allocator) void {
         self.theme_source.deinit(alloc);
@@ -136,6 +142,8 @@ pub const StartupState = struct {
             alloc.free(self.config_diagnostics);
         }
         if (self.theme) |value| alloc.free(value);
+        if (self.theme_notice) |text| alloc.free(text);
+        if (self.personal_shortcuts) |map| alloc.destroy(map);
         self.* = .{ .agent_step_limit = self.agent_step_limit };
     }
 
@@ -253,7 +261,7 @@ pub const StartupState = struct {
     }
 
     /// Moves the held custom-theme source (and any mod pin) out.
-    pub fn takeThemeSource(self: *StartupState) shared_theme.PinnedSource {
+    pub fn takeThemeSource(self: *StartupState) themes.Source {
         const value = self.theme_source;
         self.theme_source = .{};
         return value;
@@ -780,7 +788,15 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.cache_warming = settings.cache_warming orelse true;
     state.rex_session_rename = settings.rex_session_rename orelse true;
     state.message_background = settings.message_background orelse false;
-    state.personal_shortcuts = if (settings.shortcuts) |map| map.* else .{};
+    if (state.personal_shortcuts) |old| {
+        alloc.destroy(old);
+        state.personal_shortcuts = null;
+    }
+    if (settings.shortcuts) |map| {
+        const owned = try alloc.create(shortcut_rules.Map);
+        owned.* = map.*;
+        state.personal_shortcuts = owned;
+    }
     const sound_override = soundEnvOverride();
     const sound_on_override: ?bool = if (sound_override) |level| level != .off else null;
     const max_override: ?bool = if (sound_override) |level| level == .max else null;

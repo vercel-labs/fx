@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const oauth_transport = @import("oauth_transport.zig");
@@ -113,7 +114,7 @@ fn executeRequest(
     var wiping: secret.Wiping = .init(alloc);
     var headers_json: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer headers_json.deinit();
-    try std.json.Stringify.value(headers, .{}, &headers_json.writer);
+    try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
     const response_buffer = try alloc.alloc(u8, max_response_bytes);
     defer secret.zeroAndFree(alloc, response_buffer);

@@ -26,7 +26,7 @@ const protocol_max_message_bytes = 2048;
 const protocol_max_encoded_message_bytes = 2732;
 const protocol_max_report_bytes = 4096;
 const max_message_bytes = protocol_max_message_bytes;
-const base64 = std.base64.standard.Encoder;
+const base64 = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
 const max_report_bytes = prefix.len +
     "state=blocked:kind=permission:app=".len + app_name.len + ":msg=".len +
     base64.calcSize(max_message_bytes) + terminator.len;

@@ -151,10 +151,12 @@ pub fn parseUrl(url: []const u8) ?Url {
         const tail = authority[close + 1 ..];
         if (tail.len > 0) {
             if (tail[0] != ':') return null;
+            if (!elicitation_url.portDigits(tail[1..])) return null;
             port = std.fmt.parseInt(u16, tail[1..], 10) catch return null;
         }
     } else if (std.mem.findScalarLast(u8, authority, ':')) |colon| {
         host = authority[0..colon];
+        if (!elicitation_url.portDigits(authority[colon + 1 ..])) return null;
         port = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return null;
     }
     if (host.len == 0) return null;

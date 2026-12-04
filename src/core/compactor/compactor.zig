@@ -170,6 +170,11 @@ pub const Request = struct {
     /// The toolbox menu the conversation sends. The checkpoint keeps it, so
     /// a resume after the compaction sends it too (D103).
     toolbox_menu: ?ToolboxMenu = null,
+    /// The name a call has when it is fx's toolbox tool, whose calls open and
+    /// run skills and MCP tools (`toolbox.call_name`), or null in a build
+    /// without it, where a host's own tool may have the name: its calls are
+    /// that tool's, and open or run nothing.
+    toolbox_name: ?[]const u8,
     /// The effort the conversation's requests named, for a model that takes
     /// effort changes as messages. A provider block keeps it (D106).
     reasoning_anchor: ?[]const u8 = null,
@@ -298,6 +303,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .conversation_room = if (caller.sends_after_conversation) request.size.roomAfterConversation() else null,
         .max_text_tokens = request.size.compactedTokens(chosen_fx.kept_used),
         .counter = if (counts) &counter else null,
+        .toolbox_name = request.toolbox_name,
         .instructions = request.instructions,
     }, summarizer.model(), request.records) catch |err| {
         if (err == error.Cancelled) trace.log(false, "compaction cancelled; dropping its summary work requests_sent={d}", .{summarizer.summaries});
@@ -415,6 +421,7 @@ fn compactWithProvider(
         .kept = try turnsFrom(out, chosen.kept, request.append_messages),
         .max_text_tokens = request.size.compactedTokens(chosen.kept_used),
         .notes = false,
+        .toolbox_name = request.toolbox_name,
     }, summarizer.model(), request.records);
     defer exact.deinit();
     const older: ?[]const types.ChatMessage = if (chosen.splitsLastTurn()) null else older: {
@@ -570,12 +577,12 @@ test "a kept turn's reasoning counts as bound only when its model's provider bin
     const caller: ModelCaller = .{
         .context = &unused,
         .vtable = &AnthropicBinds.vtable,
-        .model = "google/gemini-3-pro",
+        .model = "google/gemini-3-flash",
         .provider = .gateway,
         .credential_source = null,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
-    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-flash" }, .parts_json = "[]" };
     var claude_steps = [_]types.ToolExecutionStep{.{ .provider_replay = claude }};
     var gemini_steps = [_]types.ToolExecutionStep{.{ .provider_replay = gemini }};
     const plain: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a") } };
@@ -598,12 +605,12 @@ test "a finished turn counts as bound when only one of its tool steps holds boun
     const caller: ModelCaller = .{
         .context = &unused,
         .vtable = &AnthropicBinds.vtable,
-        .model = "google/gemini-3-pro",
+        .model = "google/gemini-3-flash",
         .provider = .gateway,
         .credential_source = null,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
-    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-flash" }, .parts_json = "[]" };
     var steps = [_]types.ToolExecutionStep{ .{ .provider_replay = gemini }, .{ .provider_replay = claude } };
     // The answer's own replay does not bind, so only the second tool step
     // makes the turn bound.
@@ -623,7 +630,7 @@ test "turns fx's own summary kept with reasoning a provider binds are found, and
     };
     const binds: AnthropicOnly = .{};
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-4.6" }, .parts_json = "[]" };
-    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-flash" }, .parts_json = "[]" };
     const signed: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = claude } };
     const unbound: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = gemini } };
     const fx_summary = "fx-compactor-v1\n{\"earlier\":\"e\"}";
@@ -669,11 +676,12 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
     var result = (try compact(std.testing.allocator, std.testing.allocator, .{
         .history = &history,
         .append_messages = Refusing.appendNothing,
+        .toolbox_name = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
             .vtable = &.{ .capabilities = Refusing.capabilities, .send = Refusing.send },
-            .model = "google/gemini-3-pro",
+            .model = "google/gemini-3-flash",
             .provider = .gateway,
             .credential_source = .ai_gateway_api_key,
         },
@@ -689,11 +697,12 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
     var everything = (try compact(std.testing.allocator, std.testing.allocator, .{
         .history = &history,
         .append_messages = Refusing.appendNothing,
+        .toolbox_name = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
             .vtable = &.{ .capabilities = Refusing.capabilities, .send = Refusing.send },
-            .model = "google/gemini-3-pro",
+            .model = "google/gemini-3-flash",
             .provider = .gateway,
             .credential_source = .ai_gateway_api_key,
         },
@@ -733,6 +742,7 @@ test "a provider's block counts the raw turns it keeps, as fx's own summary does
     var result = (try compact(std.testing.allocator, std.testing.allocator, .{
         .history = &history,
         .append_messages = Provider.appendNothing,
+        .toolbox_name = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
@@ -882,12 +892,19 @@ fn fuzzNotesCount(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "the notes count keeps its laws on fuzzed replies" {
+    // Each reply with no notes, with 12 notes that fold from turn 1 read whole, and with 64 notes from
+    // turn 300 that do not fold, fed in pieces of 7 and 32 bytes and then the rest.
+    const tails: []const []const @import("fuzz_seed").Read = &.{
+        &.{},
+        &.{ .{ .int = 12 }, .{ .int = 1 }, .{ .int = 1 } },
+        &.{ .{ .int = 64 }, .{ .int = 300 }, .{ .int = 0 }, .{ .eos = false }, .{ .int = 7 }, .{ .eos = false }, .{ .int = 32 } },
+    };
     try std.testing.fuzz({}, fuzzNotesCount, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &(@import("fuzz_seed").slicesThen(.{
             "",
             "Turn 1\nIn between: none\nT1: ran it\n- **T2**: read it\n\nRules:\nnone\n\n## Facts\nF1 (T1): x\n",
             "T1\u{2013}T999:\nRules:\nFacts:\nDecisions:\nStatus:\nOpen:\nEarlier:\n",
-        }) ++ @import("fuzz_corpus").compaction_progress.*),
+        }, tails) ++ @import("fuzz_corpus").compaction_progress.*),
     });
 }
 
@@ -906,6 +923,10 @@ test "a checkpoint's provider block survives a round trip on fuzzed bytes" {
             "plain summary",
         }) ++ @import("fuzz_corpus").checkpoint_provider_block.*),
     });
+}
+
+test "every saved input of the checkpoint_provider_block fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").checkpoint_provider_block);
 }
 
 /// A provider block a saved checkpoint holds reads back unchanged after fx

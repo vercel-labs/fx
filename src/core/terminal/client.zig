@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 const builtin = @import("builtin");
 const host_target = @import("../hosts/target.zig");
 const contracts = @import("contracts.zig");
@@ -1444,8 +1445,8 @@ const LiveTerminalFixture = struct {
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
-        return std.fmt.parseInt(std.posix.pid_t, parsed.value.pid orelse
-            return error.TestMissingPid, 10);
+        return testing_pid.parse(parsed.value.pid orelse
+            return error.TestMissingPid);
     }
 
     fn recordedLifecycle(
@@ -2279,7 +2280,7 @@ fn readPid(fixture: *LiveTerminalFixture, name: []const u8) !std.posix.pid_t {
         .limited(64),
     );
     defer std.testing.allocator.free(bytes);
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, bytes, " \n"), 10);
+    return testing_pid.parse(bytes);
 }
 
 test "closing owned terminals for exit ends a child the shell started after the process tree was recorded" {
@@ -2478,7 +2479,7 @@ fn expectEndsWhileReleaseIsHeld(ended: EndedProcesses) !void {
     // The shell leads its own process group, so its pid names the group.
     const target = switch (ended) {
         .shell_only => shell.pid,
-        .whole_group => -shell.pid,
+        .whole_group => try testing_pid.group(shell.pid),
     };
     try std.posix.kill(target, std.posix.SIG.KILL);
     try std.testing.expectEqual(

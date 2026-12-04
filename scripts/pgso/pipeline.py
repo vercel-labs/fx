@@ -19,7 +19,7 @@ from scripts.pgso.model import (
     sha256_file,
     size_gate,
 )
-from scripts.pgso.runner import hermetic_environment, run_checked
+from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
 from scripts.pgso.toolchain import DEFAULT_TARGET, Toolchain
 
 
@@ -70,7 +70,7 @@ IR_OUTLINER_ROUNDS = 4
 
 # The platform adds the symbols that stay external (`public_api_flags`).
 OUTLINE_CLEANUP_FLAGS = (
-    "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+    "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
 )
 
 # Zig writes raw bitcode. LLVM's own writer, which the IR size passes use,
@@ -123,6 +123,7 @@ class ArtifactSpec:
     optimize: str = "ReleaseSafe"
     update_channel: str = "stable"
     selector: str = "fx"
+    test_filters: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Platform modules import this one, so load the registry here.
@@ -140,6 +141,11 @@ class ArtifactSpec:
             )
         if self.selector not in ARTIFACT_LAYOUTS:
             raise PgsoError(f"unsupported pipeline artifact: {self.selector}")
+        if self.test_filters:
+            if self.selector != "unit_tests":
+                raise PgsoError("test filters apply only to unit_tests")
+            if any(not item.strip() for item in self.test_filters):
+                raise PgsoError("test filters must not be empty")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -366,6 +372,7 @@ def zig_build_argv(
             f"-Dtarget={spec.target}",
             f"-Doptimize={spec.optimize}",
             f"-Dupdate-channel={spec.update_channel}",
+            *(f"-Dtest-filter={item}" for item in spec.test_filters),
             "--prefix",
             str(prefix),
             "--cache-dir",
@@ -633,11 +640,42 @@ def _require_bitcode_header(path: pathlib.Path) -> None:
             raise PgsoError(f"invalid LLVM bitcode header: {path}")
 
 
+def _check_size_pass_not_skipped(
+    pass_name: str,
+    stdout: str,
+    *,
+    selector: str,
+    allowed_reasons: Sequence[str] = (),
+) -> None:
+    """Fail loudly for the shipped `fx` artifact when a whole-module size pass
+    skips unexpectedly; for non-`fx` artifacts (unit tests, benchmarks), warn
+    and continue while keeping the skip in the pass summary log."""
+    try:
+        summary = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise PgsoError(f"{pass_name} printed no JSON: {stdout!r}") from error
+    if not isinstance(summary, dict):
+        raise PgsoError(f"{pass_name} printed a non-object JSON summary: {stdout!r}")
+    skipped = summary.get("skipped")
+    if skipped is None or skipped in allowed_reasons:
+        return
+    details = []
+    if summary.get("function"):
+        details.append(f"in {summary['function']}")
+    if summary.get("user_kind"):
+        details.append(f"user={summary['user_kind']}")
+    suffix = f" ({', '.join(details)})" if details else ""
+    if selector == "fx":
+        raise PgsoError(f"{pass_name} skipped: {skipped}{suffix}")
+    emit_progress(f"warning: {selector}: {pass_name} skipped: {skipped}{suffix}")
+
+
 def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None:
     """Replace copies of mostly undefined constants with their defined stores,
     pack the constants that are still referenced into one blob, move
-    mostly empty writable globals to zero-fill, and read error names
-    through one function over a compact table."""
+    mostly empty writable globals to zero-fill, read error names through one
+    function over a compact table, and for `fx` and `unit_tests` lower cold
+    constant-length memory intrinsics to `nobuiltin` libc calls."""
     rewritten = paths.profile_use_bitcode.with_name(
         paths.profile_use_bitcode.name + ".sparse"
     )
@@ -674,7 +712,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
     _require_nonempty_file(overlaid, "overlaid-constant bitcode")
     rewritten.unlink()
-    run_checked(
+    zero_fill_result = run_checked(
         ir_size_argv(toolchain, "zero-fill-globals", overlaid, zero_filled),
         cwd=paths.root,
         env=os.environ.copy(),
@@ -683,8 +721,14 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(zero_filled, "zero-filled bitcode")
+    _check_size_pass_not_skipped(
+        "zero-fill-globals",
+        zero_fill_result.stdout,
+        selector=paths.selector,
+        allowed_reasons=() if paths.selector == "fx" else ("no main",),
+    )
     overlaid.unlink()
-    run_checked(
+    compact_result = run_checked(
         ir_size_argv(toolchain, "compact-error-names", zero_filled, compacted),
         cwd=paths.root,
         env=os.environ.copy(),
@@ -693,12 +737,34 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(compacted, "compacted-error-name bitcode")
+    _check_size_pass_not_skipped(
+        "compact-error-names",
+        compact_result.stdout,
+        selector=paths.selector,
+        allowed_reasons=("no error name table",),
+    )
     zero_filled.unlink()
+    cleanup_input = compacted
+    if paths.selector in ("fx", "unit_tests"):
+        memops = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".memops"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "cold-memops", compacted, memops),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-memops.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(memops, "cold-memops bitcode")
+        compacted.unlink()
+        cleanup_input = memops
     run_checked(
         (
             str(toolchain.opt),
             *SPARSE_CLEANUP_FLAGS,
-            str(compacted),
+            str(cleanup_input),
             "-o",
             str(paths.profile_use_bitcode),
         ),
@@ -709,7 +775,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
-    compacted.unlink()
+    cleanup_input.unlink()
 
 
 def validate_bitcode_hash(path: pathlib.Path, expected_sha256: str) -> None:
@@ -1097,6 +1163,10 @@ def exempt_cold_startup_functions(
         require_empty_stderr=True,
     )
     attributes = json.loads(attributes_path.read_text(encoding="utf-8"))
+    if not isinstance(attributes, dict):
+        raise PgsoError(
+            f"minsize-functions wrote a non-object JSON summary: {attributes!r}"
+        )
     defined = set(attributes["defined"])
     cold = set(attributes["minsize"])
     benchmark_functions: set[str] = set()
@@ -1437,8 +1507,10 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
             r"llvm\.[su](?:add|sub|mul)\.with\.overflow"
         ),
         "integer overflow panic": re.compile(r"integer overflow"),
-        "bounds panic": re.compile(r"index out of bounds: index "),
-        "error-unwrapping panic": re.compile(r"attempt to unwrap error: "),
+        # Release builds panic through crash_panic.SimplePanic, whose messages
+        # are whole string constants; FullPanic formats a value after a colon.
+        "bounds panic": re.compile(r'index out of bounds(?:: index |\\00")'),
+        "error-unwrapping panic": re.compile(r'attempt to unwrap error(?:: |\\00")'),
         "null-unwrapping panic": re.compile(r"attempt to use null value"),
         "unreachable panic": re.compile(r"reached unreachable code"),
     }

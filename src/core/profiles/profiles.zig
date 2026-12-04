@@ -10,14 +10,17 @@
 //! resolve outside its own folder or repository.
 
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const io_mod = @import("../shared/io.zig");
 const pathing = @import("../workspace/pathing.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
@@ -133,6 +136,8 @@ pub const Roots = struct {
         return .{
             .home = if (home) |path| try profile_paths.agentsDir(arena, path) else null,
             .mods_dir = if (comptime build_options.libfx)
+                null
+            else if (!experiments.on(.mods))
                 null
             else if (home) |path|
                 try profile_paths.modsDir(arena, path)
@@ -256,7 +261,10 @@ pub fn parse(
         if (std.mem.eql(u8, key, "description")) {
             profile.description = try stringField(arena, failure, name, key, value);
         } else if (std.mem.eql(u8, key, "model")) {
-            profile.model = try stringField(arena, failure, name, key, value);
+            const raw = try stringField(arena, failure, name, key, value);
+            durable_model.validate(raw) catch
+                return fail(arena, failure, "profile '{s}': model must be 1 to {d} bytes of valid text with no control character and no space at either end", .{ name, durable_model.max_bytes });
+            profile.model = raw;
         } else if (std.mem.eql(u8, key, "effort")) {
             const raw = try stringField(arena, failure, name, key, value);
             profile.effort = types.ReasoningEffort.parse(raw) orelse
@@ -301,7 +309,7 @@ pub fn allowsTool(profile: *const Profile, tool: []const u8, behind: []const []c
     // toolbox reaches its skills and MCP tools now. One that lists a tool
     // the run keeps behind toolbox reaches it there. What toolbox runs is
     // still decided against the profile, call by call.
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) {
+    if (toolbox.isCall(tool)) {
         // Leaving toolbox out by name leaves it out, whatever else is kept.
         if (listDenies(tools, toolbox.tool_name)) return false;
         for (toolbox.replaced) |name| if (listAllows(tools, name, false)) return true;
@@ -508,10 +516,227 @@ fn hasProfileSettings(arena: Allocator, dir_path: []const u8, name: []const u8) 
 }
 
 fn traceModPinProblems(op: []const u8, problems: []const []u8) void {
+    if (!debug_trace.isScopeEnabled("profile")) return;
     for (problems) |problem| {
         debug_trace.logf("profile", "mod_pin_skipped op={s} problem={s}", .{ op, problem });
     }
 }
+
+const ListBounds = struct {
+    scratch: *std.heap.ArenaAllocator,
+    visited: usize = 0,
+    budget: usize = max_completion_settings_bytes,
+    limited: bool = false,
+
+    fn consumeEntry(self: *ListBounds) bool {
+        self.visited += 1;
+        if (self.visited > max_completion_dir_entries) {
+            self.limited = true;
+            return false;
+        }
+        return true;
+    }
+};
+
+const ListScanner = struct {
+    alloc: Allocator,
+    scan_arena: Allocator,
+    io: std.Io,
+    entries: *std.ArrayList(Entry),
+    clashed_mod_names: *std.ArrayList([]const u8),
+    bounds: ?*ListBounds,
+
+    noinline fn scanDir(
+        self: *ListScanner,
+        dir_path: []const u8,
+        source: Source,
+        within: ?[]const u8,
+    ) Allocator.Error!void {
+        var dir = std.Io.Dir.openDirAbsolute(self.io, dir_path, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        while (it.next(self.io) catch {
+            if (self.bounds) |b| b.limited = true;
+            return;
+        }) |item| {
+            if (self.bounds) |b| if (!b.consumeEntry()) return;
+            if (item.kind != .directory or !validName(item.name)) continue;
+            if (std.mem.eql(u8, item.name, main_name)) continue;
+            if (hasEntry(self.entries.items, item.name) or hasName(self.clashed_mod_names.items, item.name)) continue;
+
+            const loaded = try self.readEntry(dir_path, item.name, source, null, within);
+            switch (loaded) {
+                .stop => return,
+                .skip => {},
+                .entry => |entry| {
+                    errdefer if (self.bounds != null) freeEntry(self.alloc, entry);
+                    try self.entries.append(self.alloc, entry);
+                },
+            }
+        }
+    }
+
+    noinline fn scanMods(self: *ListScanner, roots: Roots) Allocator.Error!void {
+        if (comptime build_options.libfx) return;
+        if (roots.mod_roots) |mod_roots| {
+            try self.scanModRoots(mod_roots);
+            return;
+        }
+        const root_path = roots.mods_dir orelse return;
+        const op = if (self.bounds != null) "listForCompletion" else "list";
+        const Ctx = struct {
+            scanner: *ListScanner,
+            op: []const u8,
+        };
+        const Body = struct {
+            fn run(ctx: Ctx, pinned: *const mods_mod.ModPins) anyerror!void {
+                traceModPinProblems(ctx.op, pinned.problems);
+                var mod_roots = try pinned.roots(ctx.scanner.scan_arena, .agents);
+                defer mod_roots.deinit(ctx.scanner.scan_arena);
+                const adapted = try modRootsFromPinned(ctx.scanner.scan_arena, mod_roots.items);
+                try ctx.scanner.scanModRoots(adapted);
+            }
+        };
+        mods_mod.withPinnedMods(self.scan_arena, root_path, Ctx{
+            .scanner = self,
+            .op = op,
+        }, void, Body.run) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => debug_trace.logf("profile", "mod_pins_load_failed op={s} err={s}", .{ op, @errorName(err) }),
+        };
+    }
+
+    noinline fn scanModRoots(self: *ListScanner, mod_roots: []const ModRoot) Allocator.Error!void {
+        const SeenMod = struct {
+            name: []const u8,
+            entry_index: ?usize,
+            clashed: bool = false,
+        };
+        var seen: std.ArrayList(SeenMod) = .empty;
+        var mod_entries: std.ArrayList(Entry) = .empty;
+        errdefer if (self.bounds != null) {
+            freeEntries(self.alloc, mod_entries.items);
+            mod_entries.deinit(self.alloc);
+        };
+
+        scan: for (mod_roots) |mod_root| {
+            var dir = std.Io.Dir.openDirAbsolute(self.io, mod_root.dir, .{ .iterate = true }) catch continue;
+            defer dir.close(self.io);
+            var it = dir.iterate();
+            while (it.next(self.io) catch {
+                if (self.bounds) |b| {
+                    b.limited = true;
+                    break :scan;
+                }
+                continue :scan;
+            }) |item| {
+                if (self.bounds) |b| if (!b.consumeEntry()) break :scan;
+                if (item.kind != .directory or !validName(item.name)) continue;
+                if (std.mem.eql(u8, item.name, main_name)) continue;
+                if (hasEntry(self.entries.items, item.name)) continue;
+                if (!(try hasProfileSettings(self.scan_arena, mod_root.dir, item.name))) continue;
+
+                var existing_idx: ?usize = null;
+                for (seen.items, 0..) |s, idx| {
+                    if (std.mem.eql(u8, s.name, item.name)) {
+                        existing_idx = idx;
+                        break;
+                    }
+                }
+                if (existing_idx) |idx| {
+                    if (!seen.items[idx].clashed) {
+                        seen.items[idx].clashed = true;
+                        try self.clashed_mod_names.append(self.scan_arena, seen.items[idx].name);
+                    }
+                    continue;
+                }
+
+                const owned_name = try self.scan_arena.dupe(u8, item.name);
+                const within = mod_root.within orelse mod_root.dir;
+                const loaded = try self.readEntry(mod_root.dir, owned_name, .mod, mod_root.mod_name, within);
+                switch (loaded) {
+                    .stop => break :scan,
+                    .skip => try seen.append(self.scan_arena, .{ .name = owned_name, .entry_index = null }),
+                    .entry => |entry| {
+                        errdefer if (self.bounds != null) freeEntry(self.alloc, entry);
+                        try mod_entries.ensureUnusedCapacity(self.alloc, 1);
+                        try seen.ensureUnusedCapacity(self.scan_arena, 1);
+                        const entry_idx = mod_entries.items.len;
+                        mod_entries.appendAssumeCapacity(entry);
+                        seen.appendAssumeCapacity(.{ .name = owned_name, .entry_index = entry_idx });
+                    },
+                }
+            }
+        }
+
+        try self.entries.ensureUnusedCapacity(self.alloc, mod_entries.items.len);
+        for (mod_entries.items, 0..) |entry, idx| {
+            const keep = for (seen.items) |s| {
+                if (s.entry_index == idx) break !s.clashed;
+            } else false;
+            if (keep) {
+                self.entries.appendAssumeCapacity(entry);
+            } else if (self.bounds != null) {
+                freeEntry(self.alloc, entry);
+            }
+        }
+        if (self.bounds != null) mod_entries.deinit(self.alloc);
+    }
+
+    const ReadResult = union(enum) {
+        stop,
+        skip,
+        entry: Entry,
+    };
+
+    noinline fn readEntry(
+        self: *ListScanner,
+        dir_path: []const u8,
+        name: []const u8,
+        source: Source,
+        mod_name: ?[]const u8,
+        within: ?[]const u8,
+    ) Allocator.Error!ReadResult {
+        if (self.bounds) |b| {
+            _ = b.scratch.reset(.retain_capacity);
+            const read = try readCompletionProfile(b.scratch.allocator(), dir_path, name, source, within, b.budget);
+            b.budget -= read.bytes;
+            return switch (read.outcome) {
+                .missing, .invalid => .skip,
+                .too_large => blk: {
+                    b.limited = true;
+                    break :blk .skip;
+                },
+                // A profile left unread may outrank a later one of the same
+                // name, so the scan stops rather than offer the wrong one.
+                .over_budget => blk: {
+                    b.limited = true;
+                    break :blk .stop;
+                },
+                .loaded => |profile| blk: {
+                    var copy = profile;
+                    copy.mod_name = mod_name;
+                    break :blk .{ .entry = try cloneEntry(self.alloc, copy) };
+                },
+            };
+        }
+        const owned_name = try self.scan_arena.dupe(u8, name);
+        var failure: ?[]const u8 = null;
+        const profile = (readProfile(self.scan_arena, dir_path, owned_name, source, within, &failure) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .skip,
+        }) orelse return .skip;
+        return .{ .entry = .{
+            .name = profile.name,
+            .description = profile.description,
+            .source = profile.source,
+            .mod_name = if (mod_name) |m| try self.scan_arena.dupe(u8, m) else null,
+            .model = profile.model,
+            .effort = profile.effort,
+            .tools = profile.tools,
+        } };
+    }
+};
 
 /// Every profile main can pick, by name, with the user's own over enabled
 /// mods over the repository's over fx's. A profile that fails to load, or a
@@ -520,9 +745,17 @@ fn traceModPinProblems(op: []const u8, problems: []const []u8) void {
 pub fn list(arena: Allocator, roots: Roots) ![]Entry {
     var entries: std.ArrayList(Entry) = .empty;
     var clashed_mod_names: std.ArrayList([]const u8) = .empty;
-    if (roots.home) |dir_path| try listDirInto(arena, &entries, &clashed_mod_names, dir_path, .home, null, roots.fileRoot(.home, dir_path));
-    try listModsInto(arena, &entries, &clashed_mod_names, roots);
-    if (roots.project) |dir_path| try listDirInto(arena, &entries, &clashed_mod_names, dir_path, .project, null, roots.fileRoot(.project, dir_path));
+    var scanner: ListScanner = .{
+        .alloc = arena,
+        .scan_arena = arena,
+        .io = io_mod.getIo(),
+        .entries = &entries,
+        .clashed_mod_names = &clashed_mod_names,
+        .bounds = null,
+    };
+    if (roots.home) |dir_path| try scanner.scanDir(dir_path, .home, roots.fileRoot(.home, dir_path));
+    try scanner.scanMods(roots);
+    if (roots.project) |dir_path| try scanner.scanDir(dir_path, .project, roots.fileRoot(.project, dir_path));
     for ([_][]const u8{ main_name, agent_name }) |name| {
         if (hasEntry(entries.items, name) or hasName(clashed_mod_names.items, name)) continue;
         const profile = builtin(name).?;
@@ -530,147 +763,6 @@ pub fn list(arena: Allocator, roots: Roots) ![]Entry {
     }
     sort_utils.sort(Entry, entries.items, {}, entryLessThan);
     return entries.items;
-}
-
-fn listDirInto(
-    arena: Allocator,
-    entries: *std.ArrayList(Entry),
-    clashed_mod_names: *const std.ArrayList([]const u8),
-    dir_path: []const u8,
-    source: Source,
-    mod_name: ?[]const u8,
-    within: ?[]const u8,
-) Allocator.Error!void {
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{ .iterate = true }) catch return;
-    defer dir.close(io_mod.getIo());
-    var it = dir.iterate();
-    while (it.next(io_mod.getIo()) catch null) |item| {
-        if (item.kind != .directory or !validName(item.name)) continue;
-        if (std.mem.eql(u8, item.name, main_name)) continue;
-        if (hasEntry(entries.items, item.name) or hasName(clashed_mod_names.items, item.name)) continue;
-        const name = try arena.dupe(u8, item.name);
-        var failure: ?[]const u8 = null;
-        const profile = (readProfile(arena, dir_path, name, source, within, &failure) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        }) orelse continue;
-        try entries.append(arena, .{
-            .name = profile.name,
-            .description = profile.description,
-            .source = profile.source,
-            .mod_name = if (mod_name) |m| try arena.dupe(u8, m) else null,
-            .model = profile.model,
-            .effort = profile.effort,
-            .tools = profile.tools,
-        });
-    }
-}
-
-fn listModsInto(
-    arena: Allocator,
-    entries: *std.ArrayList(Entry),
-    clashed_mod_names: *std.ArrayList([]const u8),
-    roots: Roots,
-) Allocator.Error!void {
-    if (comptime build_options.libfx) return;
-    if (roots.mod_roots) |mod_roots| {
-        try listModRootsInto(arena, entries, clashed_mod_names, mod_roots);
-        return;
-    }
-    const root_path = roots.mods_dir orelse return;
-    const Ctx = struct {
-        arena: Allocator,
-        entries: *std.ArrayList(Entry),
-        clashed: *std.ArrayList([]const u8),
-    };
-    const Body = struct {
-        fn run(ctx: Ctx, pinned: *const mods_mod.ModPins) anyerror!void {
-            traceModPinProblems("list", pinned.problems);
-            var mod_roots = try pinned.roots(ctx.arena, .agents);
-            defer mod_roots.deinit(ctx.arena);
-            const adapted = try modRootsFromPinned(ctx.arena, mod_roots.items);
-            try listModRootsInto(ctx.arena, ctx.entries, ctx.clashed, adapted);
-        }
-    };
-    mods_mod.withPinnedMods(arena, root_path, Ctx{
-        .arena = arena,
-        .entries = entries,
-        .clashed = clashed_mod_names,
-    }, void, Body.run) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => debug_trace.logf("profile", "mod_pins_load_failed op=list err={s}", .{@errorName(err)}),
-    };
-}
-
-fn listModRootsInto(
-    arena: Allocator,
-    entries: *std.ArrayList(Entry),
-    clashed_mod_names: *std.ArrayList([]const u8),
-    mod_roots: []const ModRoot,
-) Allocator.Error!void {
-    const SeenMod = struct {
-        name: []const u8,
-        entry_index: ?usize,
-        clashed: bool = false,
-    };
-    var seen: std.ArrayList(SeenMod) = .empty;
-    var mod_entries: std.ArrayList(Entry) = .empty;
-
-    for (mod_roots) |mod_root| {
-        var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), mod_root.dir, .{ .iterate = true }) catch continue;
-        defer dir.close(io_mod.getIo());
-        var it = dir.iterate();
-        while (it.next(io_mod.getIo()) catch null) |item| {
-            if (item.kind != .directory or !validName(item.name)) continue;
-            if (std.mem.eql(u8, item.name, main_name)) continue;
-            if (hasEntry(entries.items, item.name)) continue;
-            if (!(try hasProfileSettings(arena, mod_root.dir, item.name))) continue;
-
-            var existing_idx: ?usize = null;
-            for (seen.items, 0..) |s, idx| {
-                if (std.mem.eql(u8, s.name, item.name)) {
-                    existing_idx = idx;
-                    break;
-                }
-            }
-            if (existing_idx) |idx| {
-                if (!seen.items[idx].clashed) {
-                    seen.items[idx].clashed = true;
-                    try clashed_mod_names.append(arena, seen.items[idx].name);
-                }
-                continue;
-            }
-
-            const name = try arena.dupe(u8, item.name);
-            var failure: ?[]const u8 = null;
-            const within = mod_root.within orelse mod_root.dir;
-            const loaded = readProfile(arena, mod_root.dir, name, .mod, within, &failure) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            };
-            if (loaded) |profile| {
-                const entry_idx = mod_entries.items.len;
-                try mod_entries.append(arena, .{
-                    .name = profile.name,
-                    .description = profile.description,
-                    .source = .mod,
-                    .mod_name = try arena.dupe(u8, mod_root.mod_name),
-                    .model = profile.model,
-                    .effort = profile.effort,
-                    .tools = profile.tools,
-                });
-                try seen.append(arena, .{ .name = name, .entry_index = entry_idx });
-            } else {
-                try seen.append(arena, .{ .name = name, .entry_index = null });
-            }
-        }
-    }
-
-    for (seen.items) |s| {
-        if (s.clashed) continue;
-        const idx = s.entry_index orelse continue;
-        try entries.append(arena, mod_entries.items[idx]);
-    }
 }
 
 fn listNames(arena: Allocator, roots: Roots) ![]const u8 {
@@ -725,7 +817,6 @@ pub const CompletionList = struct {
 /// the entries are sorted by name. Every slice of the result belongs to
 /// `alloc`.
 pub fn listForCompletion(alloc: Allocator, roots: Roots) Allocator.Error!CompletionList {
-    const io = io_mod.getIo();
     var entries: std.ArrayList(Entry) = .empty;
     errdefer {
         freeEntries(alloc, entries.items);
@@ -738,56 +829,21 @@ pub fn listForCompletion(alloc: Allocator, roots: Roots) Allocator.Error!Complet
     // reset before the next so a scan of failing profiles stays bounded.
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
-    var visited: usize = 0;
-    var budget: usize = max_completion_settings_bytes;
-    var limited = false;
+    var bounds: ListBounds = .{ .scratch = &scratch_state };
     var clashed_mod_names: std.ArrayList([]const u8) = .empty;
+    var scanner: ListScanner = .{
+        .alloc = alloc,
+        .scan_arena = scan_arena,
+        .io = io_mod.getIo(),
+        .entries = &entries,
+        .clashed_mod_names = &clashed_mod_names,
+        .bounds = &bounds,
+    };
 
-    if (roots.home) |dir_path| {
-        try listCompletionDirInto(
-            alloc,
-            io,
-            &scratch_state,
-            &entries,
-            &clashed_mod_names,
-            dir_path,
-            .home,
-            roots.fileRoot(.home, dir_path),
-            &visited,
-            &budget,
-            &limited,
-        );
-    }
-    if (!limited) {
-        try listCompletionModsInto(
-            alloc,
-            scan_arena,
-            io,
-            &scratch_state,
-            &entries,
-            &clashed_mod_names,
-            roots,
-            &visited,
-            &budget,
-            &limited,
-        );
-    }
-    if (!limited) {
-        if (roots.project) |dir_path| {
-            try listCompletionDirInto(
-                alloc,
-                io,
-                &scratch_state,
-                &entries,
-                &clashed_mod_names,
-                dir_path,
-                .project,
-                roots.fileRoot(.project, dir_path),
-                &visited,
-                &budget,
-                &limited,
-            );
-        }
+    if (roots.home) |dir_path| try scanner.scanDir(dir_path, .home, roots.fileRoot(.home, dir_path));
+    if (!bounds.limited) try scanner.scanMods(roots);
+    if (!bounds.limited) {
+        if (roots.project) |dir_path| try scanner.scanDir(dir_path, .project, roots.fileRoot(.project, dir_path));
     }
     for ([_][]const u8{ main_name, agent_name }) |name| {
         if (hasEntry(entries.items, name) or hasName(clashed_mod_names.items, name)) continue;
@@ -795,219 +851,7 @@ pub fn listForCompletion(alloc: Allocator, roots: Roots) Allocator.Error!Complet
         entries.appendAssumeCapacity(try cloneEntry(alloc, builtin(name).?));
     }
     sort_utils.sort(Entry, entries.items, {}, entryLessThan);
-    return .{ .entries = try entries.toOwnedSlice(alloc), .limited = limited };
-}
-
-fn listCompletionDirInto(
-    alloc: Allocator,
-    io: std.Io,
-    scratch_state: *std.heap.ArenaAllocator,
-    entries: *std.ArrayList(Entry),
-    clashed_mod_names: *const std.ArrayList([]const u8),
-    dir_path: []const u8,
-    source: Source,
-    within: ?[]const u8,
-    visited: *usize,
-    budget: *usize,
-    limited: *bool,
-) Allocator.Error!void {
-    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return;
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (it.next(io) catch {
-        limited.* = true;
-        return;
-    }) |item| {
-        visited.* += 1;
-        if (visited.* > max_completion_dir_entries) {
-            limited.* = true;
-            return;
-        }
-        if (item.kind != .directory or !validName(item.name)) continue;
-        if (std.mem.eql(u8, item.name, main_name)) continue;
-        if (hasEntry(entries.items, item.name) or hasName(clashed_mod_names.items, item.name)) continue;
-        _ = scratch_state.reset(.retain_capacity);
-        const read = try readCompletionProfile(scratch_state.allocator(), dir_path, item.name, source, within, budget.*);
-        budget.* -= read.bytes;
-        switch (read.outcome) {
-            .missing, .invalid => {},
-            .too_large => limited.* = true,
-            // A profile left unread may outrank a later one of the same
-            // name, so the scan stops rather than offer the wrong one.
-            .over_budget => {
-                limited.* = true;
-                return;
-            },
-            .loaded => |profile| {
-                try entries.ensureUnusedCapacity(alloc, 1);
-                entries.appendAssumeCapacity(try cloneEntry(alloc, profile));
-            },
-        }
-    }
-}
-
-fn listCompletionModsInto(
-    alloc: Allocator,
-    scan_arena: Allocator,
-    io: std.Io,
-    scratch_state: *std.heap.ArenaAllocator,
-    entries: *std.ArrayList(Entry),
-    clashed_mod_names: *std.ArrayList([]const u8),
-    roots: Roots,
-    visited: *usize,
-    budget: *usize,
-    limited: *bool,
-) Allocator.Error!void {
-    if (comptime build_options.libfx) return;
-    if (roots.mod_roots) |mod_roots| {
-        try listCompletionModRootsInto(alloc, scan_arena, io, scratch_state, entries, clashed_mod_names, mod_roots, visited, budget, limited);
-        return;
-    }
-    const root_path = roots.mods_dir orelse return;
-    const Ctx = struct {
-        alloc: Allocator,
-        scan_arena: Allocator,
-        io: std.Io,
-        scratch_state: *std.heap.ArenaAllocator,
-        entries: *std.ArrayList(Entry),
-        clashed: *std.ArrayList([]const u8),
-        visited: *usize,
-        budget: *usize,
-        limited: *bool,
-    };
-    const Body = struct {
-        fn run(ctx: Ctx, pinned: *const mods_mod.ModPins) anyerror!void {
-            traceModPinProblems("listForCompletion", pinned.problems);
-            var mod_roots = try pinned.roots(ctx.scan_arena, .agents);
-            defer mod_roots.deinit(ctx.scan_arena);
-            const adapted = try modRootsFromPinned(ctx.scan_arena, mod_roots.items);
-            try listCompletionModRootsInto(
-                ctx.alloc,
-                ctx.scan_arena,
-                ctx.io,
-                ctx.scratch_state,
-                ctx.entries,
-                ctx.clashed,
-                adapted,
-                ctx.visited,
-                ctx.budget,
-                ctx.limited,
-            );
-        }
-    };
-    mods_mod.withPinnedMods(scan_arena, root_path, Ctx{
-        .alloc = alloc,
-        .scan_arena = scan_arena,
-        .io = io,
-        .scratch_state = scratch_state,
-        .entries = entries,
-        .clashed = clashed_mod_names,
-        .visited = visited,
-        .budget = budget,
-        .limited = limited,
-    }, void, Body.run) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => debug_trace.logf("profile", "mod_pins_load_failed op=listForCompletion err={s}", .{@errorName(err)}),
-    };
-}
-
-fn listCompletionModRootsInto(
-    alloc: Allocator,
-    scan_arena: Allocator,
-    io: std.Io,
-    scratch_state: *std.heap.ArenaAllocator,
-    entries: *std.ArrayList(Entry),
-    clashed_mod_names: *std.ArrayList([]const u8),
-    mod_roots: []const ModRoot,
-    visited: *usize,
-    budget: *usize,
-    limited: *bool,
-) Allocator.Error!void {
-    const SeenMod = struct {
-        name: []const u8,
-        entry_index: ?usize,
-        clashed: bool = false,
-    };
-    var seen: std.ArrayList(SeenMod) = .empty;
-    var mod_entries: std.ArrayList(Entry) = .empty;
-    errdefer {
-        freeEntries(alloc, mod_entries.items);
-        mod_entries.deinit(alloc);
-    }
-
-    scan: for (mod_roots) |mod_root| {
-        var dir = std.Io.Dir.openDirAbsolute(io, mod_root.dir, .{ .iterate = true }) catch continue;
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (it.next(io) catch {
-            limited.* = true;
-            break :scan;
-        }) |item| {
-            visited.* += 1;
-            if (visited.* > max_completion_dir_entries) {
-                limited.* = true;
-                break :scan;
-            }
-            if (item.kind != .directory or !validName(item.name)) continue;
-            if (std.mem.eql(u8, item.name, main_name)) continue;
-            if (hasEntry(entries.items, item.name)) continue;
-            if (!(try hasProfileSettings(scan_arena, mod_root.dir, item.name))) continue;
-
-            var existing_idx: ?usize = null;
-            for (seen.items, 0..) |s, idx| {
-                if (std.mem.eql(u8, s.name, item.name)) {
-                    existing_idx = idx;
-                    break;
-                }
-            }
-            if (existing_idx) |idx| {
-                if (!seen.items[idx].clashed) {
-                    seen.items[idx].clashed = true;
-                    try clashed_mod_names.append(scan_arena, seen.items[idx].name);
-                }
-                continue;
-            }
-
-            const owned_name = try scan_arena.dupe(u8, item.name);
-            _ = scratch_state.reset(.retain_capacity);
-            const within = mod_root.within orelse mod_root.dir;
-            const read = try readCompletionProfile(scratch_state.allocator(), mod_root.dir, item.name, .mod, within, budget.*);
-            budget.* -= read.bytes;
-            switch (read.outcome) {
-                .missing, .invalid => {
-                    try seen.append(scan_arena, .{ .name = owned_name, .entry_index = null });
-                },
-                .too_large => {
-                    limited.* = true;
-                    try seen.append(scan_arena, .{ .name = owned_name, .entry_index = null });
-                },
-                .over_budget => {
-                    limited.* = true;
-                    break :scan;
-                },
-                .loaded => |profile| {
-                    var copy = profile;
-                    copy.mod_name = mod_root.mod_name;
-                    const cloned = try cloneEntry(alloc, copy);
-                    errdefer freeEntry(alloc, cloned);
-                    try mod_entries.append(alloc, cloned);
-                    try seen.append(scan_arena, .{ .name = owned_name, .entry_index = mod_entries.items.len - 1 });
-                },
-            }
-        }
-    }
-
-    for (mod_entries.items, 0..) |entry, idx| {
-        const keep = for (seen.items) |s| {
-            if (s.entry_index == idx) break !s.clashed;
-        } else false;
-        if (keep) {
-            try entries.append(alloc, entry);
-        } else {
-            freeEntry(alloc, entry);
-        }
-    }
-    mod_entries.deinit(alloc);
+    return .{ .entries = try entries.toOwnedSlice(alloc), .limited = bounds.limited };
 }
 
 const CompletionRead = struct {
@@ -1112,6 +956,7 @@ fn freeEntries(alloc: Allocator, entries: []const Entry) void {
 /// via `ModClash.deinit` and the outer slice.
 pub fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
     if (comptime build_options.libfx) return &.{};
+    if (!experiments.on(.mods)) return &.{};
     const root_path = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};
     defer alloc.free(root_path);
     const home_agents = if (home) |h| try profile_paths.agentsDir(alloc, h) else null;
@@ -1290,6 +1135,10 @@ test "profile parsing stays bounded on fuzzed settings and prompts" {
     });
 }
 
+test "every saved input of the profile_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").profile_parse);
+}
+
 fn fuzzProfileParse(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1319,7 +1168,7 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
         if (!pathing.pathInside(root, target)) return error.OutsideRepository;
     }
     // Checked before opening: opening a pipe waits for a writer.
-    const stat = try std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false });
+    const stat = try statProfileFile(target);
     switch (stat.kind) {
         .file => {},
         .directory => return error.IsDir,
@@ -1330,6 +1179,10 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
     // The path may have changed since the check.
     if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
     return io_mod.readFileToEnd(arena, &file, max_bytes);
+}
+
+fn statProfileFile(target: []const u8) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    return io_mod.statFile(std.Io.Dir.cwd(), target, .{ .follow_symlinks = false });
 }
 
 /// Saves `target` at `sub_path` as a link, creating its folders.
@@ -1519,6 +1372,26 @@ test "a profile without a description, with bad JSON, or with a bad value is ref
     }
     var failure: ?[]const u8 = null;
     try testing.expectError(error.InvalidProfile, parse(arena, "Bad Name", .home, "{\"description\": \"x\"}", "", &failure));
+}
+
+test "a profile whose model has a control byte or only spaces is refused, and a model in the saved rule loads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refused = [_][]const u8{
+        "{\"description\": \"x\", \"model\": \"x\\r\\ny\"}",
+        "{\"description\": \"x\", \"model\": \"  \"}",
+    };
+    for (refused) |json| {
+        var failure: ?[]const u8 = null;
+        try testing.expectError(error.InvalidProfile, parse(arena, "reviewer", .home, json, "", &failure));
+        try testing.expectEqualStrings(
+            "profile 'reviewer': model must be 1 to 1024 bytes of valid text with no control character and no space at either end",
+            failure.?,
+        );
+    }
+    const loaded = try testParse(arena, .home, "{\"description\": \"x\", \"model\": \"openai/gpt-5\"}", "");
+    try testing.expectEqualStrings("openai/gpt-5", loaded.model.?);
 }
 
 test "fx's main and agent profiles decide nothing, so an agent in either copies its parent" {
@@ -1978,4 +1851,115 @@ test "profiles resolve home, then mods, then project, then builtins, and mod cla
     try testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
     const updated = try load(arena, roots, "mod-wins", &failure);
     try testing.expectEqualStrings("Alpha prompt v2.", updated.prompt);
+}
+
+test "listForCompletion handles allocation failures across mod roots without leaks or double free" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestProfile(tmp.dir, "home/home-one", "{\"description\":\"home\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p1", "{\"description\":\"one\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p2", "{\"description\":\"two\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p3", "{\"description\":\"three\"}");
+    try writeTestProfile(tmp.dir, "mod-a/clashed", "{\"description\":\"a clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/clashed", "{\"description\":\"b clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/p4", "{\"description\":\"four\"}");
+    try writeTestProfile(tmp.dir, "project/proj-one", "{\"description\":\"project\"}");
+
+    var path_arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer path_arena_state.deinit();
+    const path_arena = path_arena_state.allocator();
+    const home_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "home");
+    const mod_a_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-a");
+    const mod_b_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-b");
+    const proj_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "project");
+    const mod_roots = [_]ModRoot{
+        .{ .mod_name = "alpha", .dir = mod_a_dir, .within = mod_a_dir },
+        .{ .mod_name = "beta", .dir = mod_b_dir, .within = mod_b_dir },
+    };
+    const roots: Roots = .{
+        .home = home_dir,
+        .project = proj_dir,
+        .mod_roots = &mod_roots,
+    };
+
+    const Run = struct {
+        fn run(alloc: Allocator, r: Roots) !void {
+            const comp = try listForCompletion(alloc, r);
+            defer comp.deinit(alloc);
+            try testing.expect(findEntry(comp.entries, "p1") != null);
+            try testing.expect(findEntry(comp.entries, "p4") != null);
+            try testing.expect(findEntry(comp.entries, "clashed") == null);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, Run.run, .{roots});
+}
+
+test "list handles allocation failures across mod roots without leaks" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestProfile(tmp.dir, "home/home-one", "{\"description\":\"home\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p1", "{\"description\":\"one\"}");
+    try writeTestProfile(tmp.dir, "mod-a/p2", "{\"description\":\"two\"}");
+    try writeTestProfile(tmp.dir, "mod-a/clashed", "{\"description\":\"a clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/clashed", "{\"description\":\"b clash\"}");
+    try writeTestProfile(tmp.dir, "mod-b/p3", "{\"description\":\"three\"}");
+    try writeTestProfile(tmp.dir, "project/proj-one", "{\"description\":\"project\"}");
+
+    var path_arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer path_arena_state.deinit();
+    const path_arena = path_arena_state.allocator();
+    const home_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "home");
+    const mod_a_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-a");
+    const mod_b_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "mod-b");
+    const proj_dir = try io_mod.dirRealpathAlloc(path_arena, tmp.dir, "project");
+    const mod_roots = [_]ModRoot{
+        .{ .mod_name = "alpha", .dir = mod_a_dir, .within = mod_a_dir },
+        .{ .mod_name = "beta", .dir = mod_b_dir, .within = mod_b_dir },
+    };
+    const roots: Roots = .{
+        .home = home_dir,
+        .project = proj_dir,
+        .mod_roots = &mod_roots,
+    };
+
+    const Run = struct {
+        fn run(alloc: Allocator, r: Roots) !void {
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            const entries = try list(arena_state.allocator(), r);
+            try testing.expect(findEntry(entries, "p1") != null);
+            try testing.expect(findEntry(entries, "p3") != null);
+            try testing.expect(findEntry(entries, "clashed") == null);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, Run.run, .{roots});
+}
+
+test "profile statProfileFile returns NotDir when parent or ancestor is a regular file" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/profile.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "profile.json" });
+    defer alloc.free(missing);
+    try testing.expectError(error.FileNotFound, statProfileFile(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "profile.json" });
+    defer alloc.free(present);
+    try testing.expectEqual(std.Io.File.Kind.file, (try statProfileFile(present)).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "profile.json" });
+    defer alloc.free(parent_blocked);
+    try testing.expectError(error.NotDir, statProfileFile(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "profile.json" });
+    defer alloc.free(ancestor_blocked);
+    try testing.expectError(error.NotDir, statProfileFile(ancestor_blocked));
 }

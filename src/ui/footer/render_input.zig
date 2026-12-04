@@ -5,7 +5,6 @@ const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
-const app_mcp_runtime = @import("../../core/app/app_mcp_runtime.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
@@ -32,7 +31,6 @@ const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const render_request = @import("../render_request.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
-const interaction_state = @import("interaction_state.zig");
 
 const activity_overlay = render_engine.activity_overlay;
 const StreamState = types.StreamState;
@@ -470,6 +468,7 @@ pub const RenderContext = struct {
     shimmer_pos: i16 = -render_request.animation_padding,
     now_ms: i64 = 0,
     model_query_active: bool = false,
+    copy_query_active: bool = false,
     model_picker_stage: picker_state.ModelPickerStage = .model,
     model_completions_loading: bool = false,
     model_completions_failed: bool = false,
@@ -608,6 +607,14 @@ fn skipBlankLines(message: []const u8, start: usize) usize {
     }
 }
 
+/// The end of `message[start..end]` without the spaces and tabs at its end,
+/// while something is left. A row of only spaces keeps them.
+fn rowEndWithoutBreakSpaces(message: []const u8, start: usize, end: usize) usize {
+    var kept = end;
+    while (kept > start and (message[kept - 1] == ' ' or message[kept - 1] == '\t')) kept -= 1;
+    return if (kept > start) kept else end;
+}
+
 /// Borrows at most `max_message_layout_rows` visible row slices; measurement and
 /// painting share this layout. Blank lines around text take no row, so a preview
 /// never shows an empty row or a lone `…` for them. A message with no text, such
@@ -645,9 +652,13 @@ pub fn steering_message_layout(
             if (cells < layout.content_width) ellipsis_end = offset;
         }
         var end = offset;
+        // A row cut at a space ends at its last word, without the spaces
+        // before the cut.
+        var soft_wrap = false;
         const soft_separator = offset < message.len and (message[offset] == ' ' or message[offset] == '\t');
         if (soft_separator) {
             while (offset < message.len and (message[offset] == ' ' or message[offset] == '\t')) offset += 1;
+            soft_wrap = true;
         }
         const hard_break = offset < message.len and (message[offset] == '\n' or message[offset] == '\r');
         if (hard_break) {
@@ -660,9 +671,11 @@ pub fn steering_message_layout(
                 if (space > start) {
                     end = space;
                     offset = space + 1;
+                    soft_wrap = true;
                 }
             }
         }
+        if (soft_wrap) end = rowEndWithoutBreakSpaces(message, start, end);
         layout.rows[layout.row_count] = message[start..end];
         layout.row_count += 1;
         if (offset == message.len) break;
@@ -731,6 +744,40 @@ test "steering preview layout retains prefix slices at row boundaries" {
         try std.testing.expectEqualStrings(case.first, layout.rows[0]);
         try std.testing.expectEqualStrings(case.second, layout.rows[1]);
         try std.testing.expectEqual(case.truncated, layout.truncated);
+    }
+}
+
+test "steering preview rows never end in the spaces of their wrap point" {
+    const cases = [_]struct { text: []const u8, width: u16, first: []const u8, second: []const u8 }{
+        // The run crosses the cut.
+        .{ .text = "aaaa  bbbb", .width = 5, .first = "aaaa", .second = "bbbb" },
+        // The run comes before the last space that fits.
+        .{ .text = "aa  bbbbbb", .width = 7, .first = "aa", .second = "bbbbbb" },
+        // The run crosses the cut and a line break follows it.
+        .{ .text = "aaaa  \nbbb", .width = 5, .first = "aaaa", .second = "bbb" },
+        // A row of only spaces keeps them, so it still takes its row.
+        .{ .text = "      bbbb", .width = 4, .first = "    ", .second = "bbbb" },
+        // A row that ends at a line break, not at a cut, keeps its spaces.
+        .{ .text = "aaaa \nbbb", .width = 10, .first = "aaaa ", .second = "bbb" },
+        // Tabs in the run stay off the row too, before the last space that
+        // fits and across the cut.
+        .{ .text = "aa\t bbbbbb", .width = 6, .first = "aa", .second = "bbbbbb" },
+        .{ .text = "aaaa\t\tbbbb", .width = 5, .first = "aaaa", .second = "bbbb" },
+    };
+    for (cases) |case| {
+        const layout = steering_message_layout(case.text, case.width, false, 2);
+        try std.testing.expectEqual(@as(u16, 2), layout.row_count);
+        try std.testing.expectEqualStrings(case.first, layout.rows[0]);
+        try std.testing.expectEqualStrings(case.second, layout.rows[1]);
+    }
+}
+
+test "a one-row steering preview cut at a run of spaces ends at its last word before its ellipsis" {
+    for ([_][]const u8{ "aaaa  bbbb", "aaaa\t\tbbbb" }) |text| {
+        const layout = steering_message_layout(text, 6, false, 1);
+        try std.testing.expectEqual(@as(u16, 1), layout.row_count);
+        try std.testing.expect(layout.truncated);
+        try std.testing.expectEqualStrings("aaaa", layout.rows[0]);
     }
 }
 

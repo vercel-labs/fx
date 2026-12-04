@@ -1,5 +1,8 @@
 const std = @import("std");
+const command_router = @import("../core/slash_commands/command_router.zig");
 const command_specs = @import("../core/slash_commands/command_specs.zig");
+const provider_catalog = @import("../core/auth/provider_catalog.zig");
+const experiments = @import("../core/config/experiments.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -23,12 +26,27 @@ const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "E
 /// Options for local commands that only take `--json`.
 pub const json_only_options = [_]command_specs.OptionDoc{json_option};
 
-const login_providers = [_]command_specs.SubcommandDoc{
+/// Puts one doc for each catalog provider, keyed by its slug, in catalog order.
+fn inCatalogOrder(comptime docs: []const command_specs.SubcommandDoc) [provider_catalog.entries.len]command_specs.SubcommandDoc {
+    if (docs.len != provider_catalog.entries.len) @compileError("each catalog provider needs exactly one doc");
+    var ordered: [provider_catalog.entries.len]command_specs.SubcommandDoc = undefined;
+    for (&ordered, provider_catalog.entries) |*slot, entry| {
+        slot.* = for (docs) |doc| {
+            if (std.mem.eql(u8, doc.usage, entry.slug)) break doc;
+        } else @compileError("no doc for provider " ++ entry.slug);
+    }
+    return ordered;
+}
+
+pub const login_usage = "login [" ++ provider_catalog.slug_choices ++ "] [--api-key]";
+pub const logout_usage = "logout [" ++ provider_catalog.slug_choices ++ "] [--disconnect]";
+
+const login_providers = inCatalogOrder(&.{
     .{ .usage = "vercel", .description = "Vercel AI Gateway (the default when fx can't ask in a terminal)", .options = &login_options },
     .{ .usage = "google", .description = "Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
-};
+});
 
 pub const login_options = [_]command_specs.OptionDoc{
     .{ .flag = "--api-key", .description = "Paste an AI Gateway or Gemini API key instead of signing in through the browser" },
@@ -42,12 +60,12 @@ pub const google_logout_options = [_]command_specs.OptionDoc{
     .{ .flag = "--disconnect", .description = "Also disconnect your Google Account from fx" },
 };
 
-const logout_providers = [_]command_specs.SubcommandDoc{
+const logout_providers = inCatalogOrder(&.{
     .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)" },
     .{ .usage = "google", .description = "Google AI Ultra plan or Gemini API key", .options = &google_logout_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
-};
+});
 
 pub const sessions_options = [_]command_specs.OptionDoc{
     .{ .flag = "--live", .description = "List only the sessions an fx process has open now, with their subagents" },
@@ -269,7 +287,7 @@ const mod_subcommands = [_]command_specs.SubcommandDoc{
 
 const permission_modes = [_][]const u8{ "ask", "auto", "full-access" };
 /// The built-in providers. A configured connection's name is also accepted.
-const builtin_providers = [_][]const u8{ "gateway", "google", "codex", "grok" };
+const builtin_providers = provider_catalog.provider_names;
 
 /// Whether a command takes the gateway provider-order flags.
 const ProviderOrder = enum { with_provider_order, without_provider_order };
@@ -286,7 +304,7 @@ fn agentRunOptions(comptime scope: []const u8, comptime provider_order: Provider
         .{ .flag = "--auto", .description = "Automatically review unresolved permission requests" },
         .{ .flag = "--full-access", .description = "Disable fx permission checks" },
         .{ .flag = "--yolo", .description = "Alias for --full-access" },
-        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (gateway, google, codex, grok, or a configured name)", .values = &builtin_providers },
+        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (" ++ provider_catalog.provider_name_list ++ ", or a configured name)", .values = &builtin_providers },
         .{ .flag = "--model <id>", .description = "Override the model for " ++ scope },
         .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope },
         .{ .flag = "--fast", .description = "Enable Fast mode for " ++ scope ++ " when the model supports it" },
@@ -371,7 +389,7 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .login,
         .token = "login",
-        .usage = "login [vercel|google|codex|grok] [--api-key]",
+        .usage = login_usage,
         .summary = "Sign in to Vercel or a selected provider",
         .subcommands = &login_providers,
         .options = &login_options,
@@ -379,7 +397,7 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .logout,
         .token = "logout",
-        .usage = "logout [vercel|google|codex|grok] [--disconnect]",
+        .usage = logout_usage,
         .summary = "Sign out of Vercel or a selected provider session",
         .subcommands = &logout_providers,
         .options = &google_logout_options,
@@ -703,7 +721,7 @@ pub const top_level_flags = [_]TopLevelFlag{
     },
     .{
         .usage = "--provider <name>",
-        .description = "Override the model provider for an interactive session (gateway, google, codex, grok, or a configured name)",
+        .description = "Override the model provider for an interactive session (" ++ provider_catalog.provider_name_list ++ ", or a configured name)",
     },
     .{
         .usage = "--provider-order <a,b,...>",
@@ -792,6 +810,46 @@ pub const top_level_registry = TopLevelRegistry{
     .resources = top_level_resources[0..],
 };
 
+/// The commands this process offers. While `experimental.mods` is off, `fx mod`
+/// leaves the registry, so dispatch, typo suggestions, help, and completion all
+/// treat it as an unknown word.
+pub fn topLevelRegistry() TopLevelRegistry {
+    return if (experiments.on(.mods)) top_level_registry else top_level_registry_without_mods;
+}
+
+const top_level_registry_without_mods = blk: {
+    var registry = top_level_registry;
+    registry.specs = &top_level_specs_without_mods;
+    registry.help_groups = &top_level_help_groups_without_mods;
+    break :blk registry;
+};
+
+const top_level_specs_without_mods = blk: {
+    var specs: [top_level_specs.len - 1]TopLevelSpec = undefined;
+    var index: usize = 0;
+    for (top_level_specs) |spec| {
+        if (spec.kind == .mod) continue;
+        specs[index] = spec;
+        index += 1;
+    }
+    const kept = specs;
+    break :blk kept;
+};
+
+const top_level_help_groups_without_mods = blk: {
+    var groups: [top_level_help_groups.len]TopLevelHelpGroup = undefined;
+    for (top_level_help_groups, &groups) |group, *kept_group| {
+        var entries: []const command_specs.TopLevelHelpEntry = &.{};
+        for (group.entries) |entry| {
+            if (entry.kind) |kind| if (kind == .mod) continue;
+            entries = entries ++ [_]command_specs.TopLevelHelpEntry{entry};
+        }
+        kept_group.* = .{ .entries = entries };
+    }
+    const kept = groups;
+    break :blk kept;
+};
+
 pub fn matchesTopLevel(token: []const u8, kind: TopLevelKind) bool {
     return command_specs.matchesTopLevel(top_level_registry, token, kind);
 }
@@ -829,7 +887,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename <title>", .completion_description = "rename the current session", .presentation_category = .session, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session before a prompt", .presentation_category = .session },
     .{ .kind = .login, .command = "/login", .help_entry = "/login", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
-    .{ .kind = .logout, .command = "/logout", .help_entry = "/logout [vercel|google|codex|grok] [--disconnect]", .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
+    .{ .kind = .logout, .command = "/logout", .help_entry = "/" ++ logout_usage, .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
     .{ .kind = .provider, .command = "/provider", .help_entry = "/provider", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
     .{ .kind = .stats, .command = "/stats", .help_entry = "/stats", .completion_description = "show terminal rendering counters", .presentation_category = .account },
     .{ .kind = .usage, .command = "/usage", .aliases = &.{}, .help_entry = "/usage", .completion_description = "show your provider's usage and spend", .presentation_category = .account },
@@ -845,7 +903,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .mods, .command = "/mods", .help_entry = "/mods [list|show|add|update|enable|disable|remove]", .completion_description = "install and manage mods", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .copy, .command = "/copy", .help_entry = "/copy", .completion_description = "copy the last assistant response", .presentation_category = .session },
+    .{ .kind = .copy, .command = "/copy", .help_entry = "/copy [all|target]", .completion_description = "copy the latest reply or a named target from recent replies", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product, .show_in_welcome = true },
     .{ .kind = .trace, .command = "/trace", .help_entry = "/trace", .completion_description = "copy a private diagnostic trace as JSONL", .presentation_category = .product },
     .{ .kind = .compact, .command = "/compact", .help_entry = "/compact", .completion_description = "summarize context into a fresh window", .presentation_category = .session },
@@ -856,6 +914,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .ultrafast, .command = "/ultrafast", .help_entry = "/ultrafast [on|off|status]", .completion_description = "request Ultrafast mode when supported", .presentation_category = .model, .has_args = true, .accepts_payload = true },
     .{ .kind = .statusline, .command = "/statusline", .help_entry = "/statusline [context|session|workspace]", .completion_description = "toggle status line segments", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .notifications, .command = "/sound", .help_entry = "/sound [on|off|max]", .completion_description = "toggle sounds and terminal bells", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
+    .{ .kind = .theme, .command = "/theme", .help_entry = "/theme [name]", .completion_description = "choose the color theme", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
@@ -865,6 +924,34 @@ pub const slash_specs = [_]SlashSpec{
 };
 
 pub const slash_registry = SlashRegistry{ .commands = slash_specs[0..] };
+
+/// The slash commands this process offers. While `experimental.mods` is off,
+/// `/mods` leaves the registry, so the menu, `/help`, and routing treat it as
+/// an unknown command.
+pub fn slashRegistry() SlashRegistry {
+    return if (experiments.on(.mods)) slash_registry else slash_registry_without_mods;
+}
+
+const slash_registry_without_mods = SlashRegistry{ .commands = &slash_specs_without_mods };
+
+const slash_specs_without_mods = blk: {
+    var specs: [slash_specs.len - 1]SlashSpec = undefined;
+    var index: usize = 0;
+    for (slash_specs) |spec| {
+        if (spec.kind == .mods) continue;
+        specs[index] = spec;
+        index += 1;
+    }
+    const kept = specs;
+    break :blk kept;
+};
+
+/// Whether a personal shortcut may bind this fx command line: the same command-kind
+/// rule the key press applies. A refused command is refused when the profile loads,
+/// when `fx config` writes it, and again when its key is pressed.
+pub fn shortcutMayBind(command: []const u8) bool {
+    return command_router.chordCommandRoute(command_router.parse(slash_registry, command)) != .refuse;
+}
 
 pub fn matchesSlashExact(cmd: []const u8, kind: SlashKind) bool {
     return command_specs.matchesSlashExact(slash_registry, cmd, kind);
@@ -925,7 +1012,7 @@ test "fx config help names settings by their current keys" {
             const dot = std.mem.findScalar(u8, word, '.') orelse continue;
             const key = settings_keys.find(word[0..dot]) orelse continue;
             var known = false;
-            for (key.children) |child| known = known or std.mem.eql(u8, child, word[dot + 1 ..]);
+            for (key.children()) |child| known = known or std.mem.eql(u8, child, word[dot + 1 ..]);
             try std.testing.expect(known);
             checked += 1;
         }
@@ -973,6 +1060,7 @@ test "built-in slash commands register exact active order" {
         "/ultrafast",
         "/statusline",
         "/sound",
+        "/theme",
         "/workspace",
         "/shell",
         "/sandbox",
@@ -1012,6 +1100,21 @@ test "built-in slash registry resolves primary commands and aliases" {
     try std.testing.expect(slash_registry.lookup("/models") == null);
 
     try std.testing.expect(command_specs.matchedSlashPrefix(slash_registry, "/model\nmodel-id", .model) == null);
+}
+
+test "with experimental.mods off, /mods is an unknown slash command and leaves /help" {
+    try std.testing.expect(std.meta.activeTag(command_router.parse(slashRegistry(), "/mods list")) == .mods);
+    const all = command_specs.helpCatalogCount(slashRegistry(), "");
+
+    experiments.forceForTest(.mods, false);
+    defer experiments.forceForTest(.mods, true);
+    const dark = slashRegistry();
+    try std.testing.expectEqual(command_router.ParsedCommand.unknown, command_router.parse(dark, "/mods"));
+    try std.testing.expectEqual(command_router.ParsedCommand.unknown, command_router.parse(dark, "/mods list"));
+    try std.testing.expectEqual(all - 1, command_specs.helpCatalogCount(dark, ""));
+    try std.testing.expectEqual(@as(usize, 0), command_specs.helpCatalogCount(dark, "mods"));
+    for (dark.commands) |spec| try std.testing.expect(spec.kind != .mods);
+    try std.testing.expect(command_router.parse(dark, "/mcp list") == .mcp);
 }
 
 test "retired appearance slash commands are not registered" {

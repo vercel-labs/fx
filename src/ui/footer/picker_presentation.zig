@@ -11,6 +11,7 @@ const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
 const ui_render = @import("../render.zig");
 const input_presentation = @import("input_presentation.zig");
+const menu_frame = @import("menu_frame.zig");
 const row_text = @import("row_text.zig");
 const usage_presentation = @import("usage_presentation.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -783,6 +784,9 @@ pub fn updateEdgeScrollPickerWindowStart(current_start: usize, count: usize, sel
 
 pub const SlashMenuLayout = struct {
     row_count: u16,
+    /// Rows under the header, including the `↓ N more` row.
+    list_rows: u16,
+    /// Rows that show items.
     selectable_rows: u16,
     show_header: bool,
     selected: usize,
@@ -835,6 +839,17 @@ pub fn preparedSlashMenuLayout(
     );
 }
 
+/// Rows that show slash completions, as the footer draws them: the menu
+/// frame for commands and skills, or the plain list for argument
+/// completions. Each gives a row to `↓ N more` when its list overflows.
+pub fn slashCompletionVisibleRows(prefix: []const u8, result_count: usize, terminal_rows: u16, input_extra: u16, banner_rows: u16) u16 {
+    if (command_specs.argCompletionAnchor(prefix) != 0) {
+        return list_window.visibleRowsWithMore(result_count, activeListPickerReservedRows(terminal_rows, input_extra, banner_rows));
+    }
+    const layout = slashMenuLayoutForCounts(result_count, result_count, 0, 0, terminal_rows, input_extra, banner_rows) orelse return 0;
+    return layout.selectable_rows;
+}
+
 fn slashMenuLayoutForCounts(
     command_count: usize,
     result_count: usize,
@@ -847,21 +862,19 @@ fn slashMenuLayoutForCounts(
     if (result_count == 0) return null;
 
     const row_budget = inlinePickerRowBudget(terminal_rows, input_extra, banner_rows);
-    const show_header = row_budget > 2;
-    const header_rows: u16 = if (show_header) 2 else 0;
-    const selectable_rows = row_budget - header_rows;
+    const list_cap = if (row_budget > 2) row_budget - 2 else row_budget;
     const selected = selection_index % result_count;
-    const window_start = updateEdgeScrollPickerWindowStart(current_window_start, result_count, selected, selectable_rows);
-    const window = edgeScrollPickerWindowFromStart(result_count, window_start, selectable_rows);
+    const frame = menu_frame.listLayout(result_count, selected, current_window_start, list_cap, row_budget);
 
     return .{
-        .row_count = selectable_rows + header_rows,
-        .selectable_rows = selectable_rows,
-        .show_header = show_header,
+        .row_count = frame.row_count,
+        .list_rows = frame.list_rows,
+        .selectable_rows = frame.visible_items,
+        .show_header = frame.show_header,
         .selected = selected,
         .command_count = command_count,
         .result_count = result_count,
-        .window = window,
+        .window = .{ .start = frame.window_start, .end = frame.window_start + frame.visible_items },
     };
 }
 
@@ -905,7 +918,7 @@ pub fn annotatedLabelColumnWidth(items: []const []const u8, annotations: []const
     var widest: usize = 0;
     for (items, 0..) |item, i| {
         if (i >= annotations.len or annotations[i].len == 0) continue;
-        widest = @max(widest, display_width.visibleWidth(item));
+        widest = @max(widest, row_text.terminalSafeSingleLineWidth(item));
     }
     return widest;
 }
@@ -923,6 +936,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const width_usize: usize = width;
     if (width_usize == 0 or start_col == 0 or start_col > width) return row;
 
@@ -931,12 +945,14 @@ pub noinline fn composePickerOptionRowAnnotated(
     // brightness alone, like the question panel; other pickers keep the filled row.
     // Exhaustive over PickerKind; `.usage` draws through composeAndPushUsageMenuRows.
     const selected_style = switch (kind) {
-        .model_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
+        .model_stage, .copy_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
         .file, .slash, .skills, .help, .settings, .sessions, .fork, .agents, .mcp, .auth => ui_render.approval_button_inactive_style,
     };
     const base_style = if (selected) selected_style else ui_render.dim_style;
     const available = width_usize - @as(usize, start_col - 1);
-    const item_width = display_width.visibleWidth(item);
+    // An item can be outside text, such as a catalog's model id, so it is
+    // measured and drawn with its escapes shown as text (R4.6).
+    const item_width = row_text.terminalSafeSingleLineWidth(item);
     const annotation_width = if (annotation.len == 0)
         0
     else
@@ -947,7 +963,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     const label_clip_width = if (show_annotation) item_width else available;
 
     try row.appendSlice(alloc, base_style);
-    try row_text.appendClipped(alloc, &row, item, @intCast(label_clip_width));
+    try row_text.appendTerminalSafeClipped(alloc, &row, item, @intCast(label_clip_width));
     if (show_annotation) {
         try row.appendNTimes(alloc, ' ', padded_label_width - item_width);
         try row.appendSlice(alloc, ui_render.reset_style);
@@ -1042,6 +1058,7 @@ pub fn composePickerStatusRowWithProvider(
             .effort => "no matching effort",
             .fast => "no matching mode",
         },
+        .copy_stage => if (failed) "copy targets changed or unavailable; edit to refresh" else "no matching copy targets",
         .provider_stage => switch (provider_stage) {
             .provider => "no matching providers",
             .method => "no matching sign-in methods",
@@ -1352,222 +1369,70 @@ fn mixedSlashCompletionLabel(registry: command_specs.SlashRegistry, prefix: []co
     };
 }
 
-pub fn composeSlashMenuHeaderRow(
-    alloc: Allocator,
-    prefix: []const u8,
-    layout: SlashMenuLayout,
-    width: u16,
-) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    if (width == 0) return row;
-
-    const noun = if (layout.command_count == layout.result_count) "Commands" else "Results";
-    var left_buf: [96]u8 = undefined;
-    const left = if (std.mem.eql(u8, prefix, "/"))
-        std.mem.print(&left_buf, "{s} {d} · type to filter", .{ noun, layout.result_count }) catch noun
-    else
-        std.mem.print(&left_buf, "{s} {d}", .{ noun, layout.result_count }) catch noun;
-
-    var range_buf: [48]u8 = undefined;
-    const range = if (layout.result_count > layout.selectable_rows)
-        std.mem.print(&range_buf, "{d}–{d}", .{ layout.window.start + 1, layout.window.end }) catch ""
-    else
-        "";
-
-    const content_width: usize = @as(usize, width) -| 1;
-    const range_width = display_width.visibleWidth(range);
-    const left_width = if (range_width > 0 and content_width > range_width + 2)
-        content_width - range_width - 2
-    else
-        content_width;
-
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendSingleLineEllipsized(alloc, &row, left, left_width);
-    if (range_width > 0 and content_width > range_width + 2) {
-        try appendSpacesToVisibleWidth(alloc, &row, content_width - range_width);
-        try row.appendSlice(alloc, range);
-    }
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
-}
-
-const SlashMenuRowContent = struct {
-    label: []const u8,
-    description: []const u8,
-    metadata: []const u8,
-};
-
-pub const SlashMenuColumnWidths = struct {
-    label: usize,
-    metadata: usize,
-};
-
-fn slashMenuRowContent(
-    registry: command_specs.SlashRegistry,
-    prefix: []const u8,
-    skills: []const skill_runtime.Skill,
-    match_idx: usize,
-    include_metadata: bool,
-) ?SlashMenuRowContent {
-    return switch (mixedSlashCompletionEntry(registry, prefix, skills, match_idx) orelse return null) {
-        .command => |command_idx| .{
-            .label = command_specs.nthSlashCompletionLabel(registry, prefix, command_idx) orelse return null,
-            .description = command_specs.nthSlashCompletionDescription(registry, prefix, command_idx) orelse "",
-            .metadata = if (include_metadata)
-                if (command_specs.nthSlashCompletionCategory(registry, prefix, command_idx)) |category| category.label() else ""
-            else
-                "",
-        },
-        .skill => |skill| .{
-            .label = skill.name,
-            .description = skill.description,
-            .metadata = if (include_metadata) skill_runtime.skillShortLabel(skill) else "",
-        },
+/// Column `column` of a command's row: 0 its name, 1 its description, and
+/// 2 its category when categories are on.
+fn slashCommandCell(registry: command_specs.SlashRegistry, prefix: []const u8, command_idx: usize, column: usize, include_metadata: bool) []const u8 {
+    return switch (column) {
+        0 => command_specs.nthSlashCompletionLabel(registry, prefix, command_idx) orelse "",
+        1 => command_specs.nthSlashCompletionDescription(registry, prefix, command_idx) orelse "",
+        else => if (!include_metadata)
+            ""
+        else if (command_specs.nthSlashCompletionCategory(registry, prefix, command_idx)) |category|
+            category.label()
+        else
+            "",
     };
 }
 
-fn preparedSlashMenuRowContent(
-    prepared: *const PreparedSlashMenu,
-    match_idx: usize,
-    include_metadata: bool,
-) ?SlashMenuRowContent {
-    return switch (prepared.entryAt(match_idx) orelse return null) {
-        .command => |command_idx| .{
-            .label = command_specs.nthSlashCompletionLabel(prepared.registry, prepared.prefix, command_idx) orelse return null,
-            .description = command_specs.nthSlashCompletionDescription(prepared.registry, prepared.prefix, command_idx) orelse "",
-            .metadata = if (include_metadata)
-                if (command_specs.nthSlashCompletionCategory(prepared.registry, prepared.prefix, command_idx)) |category| category.label() else ""
-            else
-                "",
-        },
-        .skill => |skill| .{
-            .label = skill.name,
-            .description = skill.description,
-            .metadata = if (include_metadata) skill_runtime.skillShortLabel(skill.*) else "",
-        },
+/// Column `column` of a skill's row: 0 its name, 1 its description, and 2
+/// its source when categories are on.
+fn slashSkillCell(skill: skill_runtime.Skill, column: usize, include_metadata: bool) []const u8 {
+    return switch (column) {
+        0 => skill.name,
+        1 => skill.description,
+        else => if (include_metadata) skill_runtime.skillShortLabel(skill) else "",
     };
 }
 
-pub fn mixedSlashMenuColumnWidths(
-    registry: command_specs.SlashRegistry,
-    prefix: []const u8,
-    skills: []const skill_runtime.Skill,
-    window: PickerWindow,
+/// The slash menu's cells for the shared menu frame: the command or skill,
+/// its description, and, when categories are on, its category or source.
+pub const SlashMenuFrame = struct {
+    prepared: ?*const PreparedSlashMenu = null,
+    registry: command_specs.SlashRegistry = .{},
+    prefix: []const u8 = "",
+    skills: []const skill_runtime.Skill = &.{},
     include_metadata: bool,
-) SlashMenuColumnWidths {
-    var widths: SlashMenuColumnWidths = .{ .label = 0, .metadata = 0 };
-    var match_idx = window.start;
-    while (match_idx < window.end) : (match_idx += 1) {
-        const content = slashMenuRowContent(registry, prefix, skills, match_idx, include_metadata) orelse continue;
-        widths.label = @max(widths.label, display_width.visibleWidth(content.label));
-        widths.metadata = @max(widths.metadata, display_width.visibleWidth(content.metadata));
+
+    /// The frame asks for every cell of every item on each paint, so a cell
+    /// looks up only its own column's text.
+    fn cell(ctx: *const anyopaque, item: usize, column: usize, _: []u8) []const u8 {
+        const self: *const SlashMenuFrame = @ptrCast(@alignCast(ctx));
+        if (self.prepared) |prepared| {
+            return switch (prepared.entryAt(item) orelse return "") {
+                .command => |command_idx| slashCommandCell(prepared.registry, prepared.prefix, command_idx, column, self.include_metadata),
+                .skill => |skill| slashSkillCell(skill.*, column, self.include_metadata),
+            };
+        }
+        return switch (mixedSlashCompletionEntry(self.registry, self.prefix, self.skills, item) orelse return "") {
+            .command => |command_idx| slashCommandCell(self.registry, self.prefix, command_idx, column, self.include_metadata),
+            .skill => |skill| slashSkillCell(skill, column, self.include_metadata),
+        };
     }
-    return widths;
-}
 
-pub fn preparedSlashMenuColumnWidths(
-    prepared: *const PreparedSlashMenu,
-    window: PickerWindow,
-    include_metadata: bool,
-) SlashMenuColumnWidths {
-    var widths: SlashMenuColumnWidths = .{ .label = 0, .metadata = 0 };
-    var match_idx = window.start;
-    while (match_idx < window.end) : (match_idx += 1) {
-        const content = preparedSlashMenuRowContent(prepared, match_idx, include_metadata) orelse continue;
-        widths.label = @max(widths.label, display_width.visibleWidth(content.label));
-        widths.metadata = @max(widths.metadata, display_width.visibleWidth(content.metadata));
+    pub fn spec(self: *const SlashMenuFrame, layout: SlashMenuLayout) menu_frame.Spec {
+        return .{
+            .title = if (layout.command_count == layout.result_count) "commands" else "results",
+            .ctx = self,
+            .item_count = layout.result_count,
+            .column_count = if (self.include_metadata) 3 else 2,
+            .cell = cell,
+            .flex_column = 1,
+            .selected = layout.selected,
+            .window_start = layout.window.start,
+            .list_cap = layout.list_rows,
+        };
     }
-    return widths;
-}
-
-pub noinline fn composeSlashMenuOptionRow(
-    alloc: Allocator,
-    registry: command_specs.SlashRegistry,
-    prefix: []const u8,
-    skills: []const skill_runtime.Skill,
-    match_idx: usize,
-    selected: bool,
-    column_widths: SlashMenuColumnWidths,
-    width: u16,
-    include_metadata: bool,
-) !std.ArrayList(u8) {
-    const content = slashMenuRowContent(registry, prefix, skills, match_idx, include_metadata) orelse return .empty;
-    return composeSlashMenuRow(alloc, content, selected, column_widths, width);
-}
-
-pub noinline fn composePreparedSlashMenuOptionRow(
-    alloc: Allocator,
-    prepared: *const PreparedSlashMenu,
-    match_idx: usize,
-    selected: bool,
-    column_widths: SlashMenuColumnWidths,
-    width: u16,
-    include_metadata: bool,
-) !std.ArrayList(u8) {
-    const content = preparedSlashMenuRowContent(prepared, match_idx, include_metadata) orelse return .empty;
-    return composeSlashMenuRow(alloc, content, selected, column_widths, width);
-}
-
-fn composeSlashMenuRow(
-    alloc: Allocator,
-    content: SlashMenuRowContent,
-    selected: bool,
-    column_widths: SlashMenuColumnWidths,
-    width: u16,
-) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    if (width == 0) return row;
-
-    // Selection is signaled by brightness alone (like the model picker); no
-    // caret marker. The two-column indent stays fixed so rows stay aligned.
-    try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
-    try row.appendSlice(alloc, "  ");
-
-    const content_width: usize = @as(usize, width) -| 1;
-    const marker_width: usize = 2;
-    if (content_width <= marker_width) {
-        try row.appendSlice(alloc, ui_render.reset_style);
-        return row;
-    }
-    try row_text.appendSingleLineEllipsized(alloc, &row, content.label, content_width - marker_width);
-
-    const label_width = display_width.visibleWidth(content.label);
-    const column_gap: usize = 3;
-    const description_start = @min(content_width, marker_width + @max(column_widths.label, label_width) + column_gap);
-    try appendSpacesToVisibleWidth(alloc, &row, description_start);
-
-    const metadata_width = display_width.visibleWidth(content.metadata);
-    const min_description_width: usize = 24;
-    const metadata_start = content_width -| column_widths.metadata;
-    const metadata_fits = metadata_width > 0 and column_widths.metadata > 0 and column_widths.metadata <= content_width;
-    const show_metadata = if (content.description.len > 0)
-        metadata_fits and metadata_start >= description_start + min_description_width + column_gap
-    else
-        metadata_fits and metadata_start >= description_start + column_gap;
-    const description_width = if (show_metadata)
-        metadata_start - description_start - column_gap
-    else
-        content_width - description_start;
-
-    if (content.description.len > 0 and description_width > 0) {
-        try row.appendSlice(alloc, ui_render.dim_style);
-        try row_text.appendSingleLineEllipsized(alloc, &row, content.description, description_width);
-    }
-    if (show_metadata) {
-        try appendSpacesToVisibleWidth(alloc, &row, metadata_start);
-        try row.appendSlice(alloc, ui_render.dim_style);
-        try row.appendSlice(alloc, content.metadata);
-    }
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
-}
-
-fn appendSpacesToVisibleWidth(alloc: Allocator, row: *std.ArrayList(u8), target_width: usize) !void {
-    var visible = display_width.visibleWidthIgnoringAnsi(row.items);
-    while (visible < target_width) : (visible += 1) try row.append(alloc, ' ');
-}
+};
 
 pub fn composeSlashCompletionOptionRow(
     alloc: Allocator,
@@ -1609,6 +1474,24 @@ pub fn composeSlashCompletionOptionRow(
         try row.appendSlice(alloc, ui_render.reset_style);
     }
 
+    return row;
+}
+
+/// The plain list's last row when items follow the window: how many, in
+/// the column the items start in.
+pub fn composeListMoreRow(alloc: Allocator, start_col: u16, hidden_below: usize, width: u16) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    if (width == 0 or hidden_below == 0) return row;
+    const label_col: u16 = if (start_col > 1) start_col else 3;
+    const before_label_width: usize = label_col - 1;
+    if (before_label_width >= width) return row;
+    try row_text.appendAbsoluteColumn(alloc, &row, label_col);
+    var buf: [48]u8 = undefined;
+    const more = std.mem.print(&buf, "↓ {d} more", .{hidden_below}) catch "↓ more";
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendClipped(alloc, &row, more, @intCast(@as(usize, width) - before_label_width));
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
@@ -1679,6 +1562,31 @@ const picker_test_slash_specs = [_]command_specs.SlashSpec{
 };
 const picker_test_slash_registry = command_specs.SlashRegistry{ .commands = picker_test_slash_specs[0..] };
 
+test "an argument list that overflows shows one row fewer and says how many follow" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(u16, 5), slashCompletionVisibleRows("/theme ", 11, 40, 0, 0));
+    try std.testing.expectEqual(@as(u16, 4), slashCompletionVisibleRows("/theme ", 4, 40, 0, 0));
+    var row = try composeListMoreRow(alloc, 8, 6, 80);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "↓ 6 more") != null);
+    var none = try composeListMoreRow(alloc, 8, 0, 80);
+    defer none.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), none.items.len);
+}
+
+test "an argument list's more row fits a narrow terminal" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 14, 10, 8 }) |width| {
+        var row = try composeListMoreRow(alloc, 8, 9, width);
+        defer row.deinit(alloc);
+        // The row starts in column 8, so it has the rest of the width.
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width - 7);
+    }
+    var none = try composeListMoreRow(alloc, 8, 9, 7);
+    defer none.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), none.items.len);
+}
+
 test "footer composes slash completions as vertical described rows" {
     const alloc = std.testing.allocator;
     const prefix = "/mo";
@@ -1699,16 +1607,17 @@ test "footer composes slash completions as vertical described rows" {
     try std.testing.expect(saw_model_row);
 }
 
-test "slash menu layout keeps six selectable rows below its header" {
+test "slash menu layout reserves a more row under its header" {
     const first = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 0, 0, 24, 0, 0).?;
     try std.testing.expect(first.show_header);
     try std.testing.expectEqual(@as(u16, 8), first.row_count);
-    try std.testing.expectEqual(@as(u16, 6), first.selectable_rows);
+    try std.testing.expectEqual(@as(u16, 6), first.list_rows);
+    try std.testing.expectEqual(@as(u16, 5), first.selectable_rows);
     try std.testing.expectEqual(@as(usize, 0), first.window.start);
-    try std.testing.expectEqual(@as(usize, 6), first.window.end);
+    try std.testing.expectEqual(@as(usize, 5), first.window.end);
 
     const scrolled = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 6, 0, 24, 0, 0).?;
-    try std.testing.expectEqual(@as(usize, 1), scrolled.window.start);
+    try std.testing.expectEqual(@as(usize, 2), scrolled.window.start);
     try std.testing.expectEqual(@as(usize, 7), scrolled.window.end);
 }
 
@@ -1734,8 +1643,8 @@ test "slash menu layout prioritizes selection at short heights and excludes argu
     const compact = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 5, 0, 16, 0, 0).?;
     try std.testing.expect(compact.show_header);
     try std.testing.expectEqual(@as(u16, 6), compact.row_count);
-    try std.testing.expectEqual(@as(u16, 4), compact.selectable_rows);
-    try std.testing.expectEqual(@as(usize, 2), compact.window.start);
+    try std.testing.expectEqual(@as(u16, 3), compact.selectable_rows);
+    try std.testing.expectEqual(@as(usize, 3), compact.window.start);
     try std.testing.expectEqual(@as(usize, 6), compact.window.end);
 
     const short = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 4, 0, 6, 0, 0).?;
@@ -1747,43 +1656,51 @@ test "slash menu layout prioritizes selection at short heights and excludes argu
     try std.testing.expect(slashMenuLayout(picker_test_slash_registry, "/permissions ", &.{}, 0, 0, 24, 0, 0) == null);
 }
 
-test "slash menu header reports command totals and visible range" {
-    const layout = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 0, 0, 24, 0, 0).?;
-    var row = try composeSlashMenuHeaderRow(std.testing.allocator, "/", layout, 80);
-    defer row.deinit(std.testing.allocator);
-
-    try std.testing.expect(std.mem.find(u8, row.items, "Commands 7 · type to filter") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "1–6") != null);
-    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 80);
+fn testSlashMenuRow(source: *const SlashMenuFrame, layout: SlashMenuLayout, index: u16, width: u16) !std.ArrayList(u8) {
+    return menu_frame.composeRow(std.testing.allocator, source.spec(layout), index, width, layout.row_count);
 }
 
-test "slash menu rows prioritize marker label description and category by width" {
-    const wide_layout = slashMenuLayout(picker_test_slash_registry, "/m", &.{}, 0, 0, 24, 0, 0).?;
-    const column_widths = mixedSlashMenuColumnWidths(picker_test_slash_registry, "/m", &.{}, wide_layout.window, true);
+test "slash menu shows a plain title and counts hidden commands below" {
+    const layout = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 0, 0, 24, 0, 0).?;
+    const source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/", .include_metadata = true };
 
-    var wide = try composeSlashMenuOptionRow(std.testing.allocator, picker_test_slash_registry, "/m", &.{}, 0, true, column_widths, 100, true);
+    var title = try testSlashMenuRow(&source, layout, 0, 80);
+    defer title.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, title.items, "commands") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "7") == null);
+    try std.testing.expect(std.mem.find(u8, title.items, "type to filter") == null);
+
+    var more = try testSlashMenuRow(&source, layout, layout.row_count - 1, 80);
+    defer more.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, more.items, "↓ 2 more") != null);
+}
+
+test "slash menu rows align label, description, and category columns" {
+    const layout = slashMenuLayout(picker_test_slash_registry, "/m", &.{}, 0, 0, 24, 0, 0).?;
+    const source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/m", .include_metadata = true };
+
+    var wide = try testSlashMenuRow(&source, layout, 2, 100);
     defer wide.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.startsWith(u8, wide.items, ui_render.selected_completion_style));
-    try std.testing.expect(std.mem.find(u8, wide.items, ui_render.system_notice_label_style) == null);
+    try std.testing.expect(std.mem.find(u8, wide.items, ui_render.dim_style) == null);
     try std.testing.expect(std.mem.find(u8, wide.items, "❯") == null);
     try std.testing.expect(std.mem.find(u8, wide.items, "/model") != null);
     try std.testing.expect(std.mem.find(u8, wide.items, "Model") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(wide.items) < 100);
 
-    const description_offset = std.mem.find(u8, wide.items, "choose what model") orelse return error.TestExpectedDescription;
-    try std.testing.expectEqual(column_widths.label + 5, display_width.visibleWidthIgnoringAnsi(wide.items[0..description_offset]));
-    const model_offset = std.mem.find(u8, wide.items, "Model") orelse return error.TestExpectedMetadata;
-    const model_column = display_width.visibleWidthIgnoringAnsi(wide.items[0..model_offset]);
-
-    var extensions = try composeSlashMenuOptionRow(std.testing.allocator, picker_test_slash_registry, "/m", &.{}, 1, false, column_widths, 100, true);
+    var extensions = try testSlashMenuRow(&source, layout, 3, 100);
     defer extensions.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.startsWith(u8, extensions.items, ui_render.dim_style));
+    const model_offset = std.mem.find(u8, wide.items, "Model") orelse return error.TestExpectedMetadata;
     const extensions_offset = std.mem.find(u8, extensions.items, "Extensions") orelse return error.TestExpectedMetadata;
-    try std.testing.expectEqual(model_column, display_width.visibleWidthIgnoringAnsi(extensions.items[0..extensions_offset]));
-    try std.testing.expectEqual(@as(usize, 99), display_width.visibleWidthIgnoringAnsi(extensions.items));
+    try std.testing.expectEqual(
+        display_width.visibleWidthIgnoringAnsi(wide.items[0..model_offset]),
+        display_width.visibleWidthIgnoringAnsi(extensions.items[0..extensions_offset]),
+    );
 
-    var narrow = try composeSlashMenuOptionRow(std.testing.allocator, picker_test_slash_registry, "/m", &.{}, 0, true, column_widths, 42, true);
+    // Narrow: the category drops so the description stays readable.
+    var narrow = try testSlashMenuRow(&source, layout, 2, 42);
     defer narrow.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, narrow.items, "❯") == null);
     try std.testing.expect(std.mem.find(u8, narrow.items, "/model") != null);
     try std.testing.expect(std.mem.find(u8, narrow.items, "Model") == null);
     try std.testing.expect(std.mem.find(u8, narrow.items, "…") != null);
@@ -1793,9 +1710,8 @@ test "slash menu rows prioritize marker label description and category by width"
 
 test "slash menu hides metadata for commands and skills" {
     const command_layout = slashMenuLayout(picker_test_slash_registry, "/m", &.{}, 0, 0, 24, 0, 0).?;
-    const command_widths = mixedSlashMenuColumnWidths(picker_test_slash_registry, "/m", &.{}, command_layout.window, false);
-
-    var command = try composeSlashMenuOptionRow(std.testing.allocator, picker_test_slash_registry, "/m", &.{}, 0, true, command_widths, 60, false);
+    const commands: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/m", .include_metadata = false };
+    var command = try testSlashMenuRow(&commands, command_layout, 2, 60);
     defer command.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, command.items, "/model") != null);
     try std.testing.expect(std.mem.find(u8, command.items, "choose what model") != null);
@@ -1808,8 +1724,8 @@ test "slash menu hides metadata for commands and skills" {
         .source = .global_codex,
     }};
     const skill_layout = slashMenuLayout(picker_test_slash_registry, "/fx-test", &skills, 0, 0, 24, 0, 0).?;
-    const skill_widths = mixedSlashMenuColumnWidths(picker_test_slash_registry, "/fx-test", &skills, skill_layout.window, false);
-    var skill = try composeSlashMenuOptionRow(std.testing.allocator, picker_test_slash_registry, "/fx-test", &skills, 0, true, skill_widths, 64, false);
+    const skill_source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/fx-test", .skills = &skills, .include_metadata = false };
+    var skill = try testSlashMenuRow(&skill_source, skill_layout, 2, 64);
     defer skill.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, skill.items, "choose focused regression coverage") != null);
     try std.testing.expect(std.mem.find(u8, skill.items, "codex") == null);
@@ -1826,18 +1742,18 @@ test "slash menu keeps matching skill source labels" {
     try std.testing.expectEqual(@as(usize, 0), layout.command_count);
     try std.testing.expectEqual(@as(usize, 1), layout.result_count);
 
-    var header = try composeSlashMenuHeaderRow(std.testing.allocator, "/fx-test", layout, 80);
-    defer header.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, header.items, "Results 1") != null);
+    const source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/fx-test", .skills = &skills, .include_metadata = true };
+    var title = try testSlashMenuRow(&source, layout, 0, 80);
+    defer title.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, title.items, "results") != null);
 
-    const column_widths = mixedSlashMenuColumnWidths(picker_test_slash_registry, "/fx-test", &skills, layout.window, true);
-    var row = try composeSlashMenuOptionRow(std.testing.allocator, picker_test_slash_registry, "/fx-test", &skills, 0, true, column_widths, 64, true);
+    var row = try testSlashMenuRow(&source, layout, 2, 64);
     defer row.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, row.items, "fx-test-strategy") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "choose focused") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "…") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "codex") != null);
-    try std.testing.expectEqual(@as(usize, 63), display_width.visibleWidthIgnoringAnsi(row.items));
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 63);
     try std.testing.expect(std.mem.findScalar(u8, row.items, '\n') == null);
 }
 
@@ -1948,11 +1864,11 @@ test "prepared slash menu preserves command-first relevance order" {
 
     try std.testing.expectEqual(@as(usize, 1), prepared.commandCount());
     try std.testing.expectEqual(@as(usize, 2), prepared.resultCount());
-    const window = edgeScrollPickerWindow(prepared.resultCount(), 0, 6);
-    const column_widths = preparedSlashMenuColumnWidths(&prepared, window, true);
-    var command_row = try composePreparedSlashMenuOptionRow(std.testing.allocator, &prepared, 0, true, column_widths, 80, true);
+    const layout = preparedSlashMenuLayout(&prepared, 0, 0, 24, 0, 0).?;
+    const source: SlashMenuFrame = .{ .prepared = &prepared, .include_metadata = true };
+    var command_row = try testSlashMenuRow(&source, layout, 2, 80);
     defer command_row.deinit(std.testing.allocator);
-    var skill_row = try composePreparedSlashMenuOptionRow(std.testing.allocator, &prepared, 1, false, column_widths, 80, true);
+    var skill_row = try testSlashMenuRow(&source, layout, 3, 80);
     defer skill_row.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, command_row.items, "/rename") != null);
     try std.testing.expect(std.mem.find(u8, skill_row.items, "workflow-helper") != null);
@@ -2381,6 +2297,26 @@ test "compose model picker rows render raw catalog model ids" {
     var gateway = try composePickerOptionRow(std.testing.allocator, .model_stage, 1, "anthropic/claude-sonnet-4.6", false, 80);
     defer gateway.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, gateway.items, "anthropic/claude-sonnet-4.6") != null);
+}
+
+test "the model picker draws escapes in a catalog model id as text" {
+    const alloc = std.testing.allocator;
+    const id = "acme/\x1b[31mred\x1b]0;owned\x07";
+    var row = try composePickerOptionRow(alloc, .model_stage, 1, id, true, 80);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "acme/\\x1b[31mred\\x1b]0;owned\\x07") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "\x1b[31mred") == null);
+    try std.testing.expect(std.mem.find(u8, row.items, "\x1b]0;") == null);
+    try std.testing.expect(std.mem.findScalar(u8, row.items, 0x07) == null);
+
+    // The label column holds the id as drawn, so its annotation lines up.
+    const items = [_][]const u8{ id, "plain" };
+    const annotations = [_][]const u8{ "a", "b" };
+    try std.testing.expectEqual(row_text.terminalSafeSingleLineWidth(id), annotatedLabelColumnWidth(&items, &annotations));
+    var annotated = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, id, "a", annotatedLabelColumnWidth(&items, &annotations), false, 80);
+    defer annotated.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, annotated.items, "acme/\\x1b[31mred\\x1b]0;owned\\x07") != null);
+    try std.testing.expect(std.mem.findScalar(u8, annotated.items, 0x07) == null);
 }
 
 test "compose model picker status row aligns to active token" {

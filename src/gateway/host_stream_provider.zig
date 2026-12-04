@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const gateway_client = @import("client.zig");
@@ -6,7 +7,6 @@ const vercel_protocol = @import("vercel_protocol.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const vercel_failure_diagnostics = @import("vercel_failure_diagnostics.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
-const credential_authority = @import("../core/auth/credential_authority.zig");
 
 const Allocator = std.mem.Allocator;
 const max_error_body_bytes = 1024 * 1024;
@@ -80,6 +80,7 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
         // The host writes no compaction block, but its replies bind their
         // reasoning as the native Gateway's do.
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+        .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
         // The host sends the native Gateway's request body, so a GPT-6 turn
         // keeps the session's first effort and names a change as an update.
         .effort_updates_fn = vercel_model_policy.effortUpdates,
@@ -98,25 +99,25 @@ test "host provider says which replies bind their reasoning and writes no compac
     var context: ProviderContext = undefined;
     const adapter = provider(&context);
     const binds = adapter.binds_reasoning_fn.?;
-    try std.testing.expect(binds("anthropic/claude-opus-5.1"));
+    try std.testing.expect(binds("anthropic/claude-opus-5.5"));
     try std.testing.expect(binds("openai/gpt-6.1-sol"));
-    try std.testing.expect(!binds("google/gemini-3-pro"));
+    try std.testing.expect(!binds("google/gemini-3-flash"));
     try std.testing.expect(!binds("anthropic/claude-sonnet-4.5"));
     // A reply another route wrote names its model its own way.
     try std.testing.expect(binds("claude-opus-4-6"));
     try std.testing.expect(binds("gpt-6.1-sol"));
     try std.testing.expect(!binds("gemini-4-hydrogen"));
     try std.testing.expect(adapter.provider_compaction_fn == null);
-    try std.testing.expect(adapter.providerCompaction("anthropic/claude-opus-5.1") == null);
+    try std.testing.expect(adapter.providerCompaction("anthropic/claude-opus-5.5") == null);
 }
 
 test "host provider takes effort updates for GPT-6 models only" {
     var context: ProviderContext = undefined;
     const adapter = provider(&context);
     try std.testing.expect(adapter.effortUpdates("openai/gpt-6.1-sol"));
-    try std.testing.expect(!adapter.effortUpdates("openai/gpt-5.6"));
-    try std.testing.expect(!adapter.effortUpdates("anthropic/claude-opus-5.1"));
-    try std.testing.expect(!adapter.effortUpdates("google/gemini-3-pro"));
+    try std.testing.expect(!adapter.effortUpdates("openai/gpt-5.6-sol"));
+    try std.testing.expect(!adapter.effortUpdates("anthropic/claude-opus-5.5"));
+    try std.testing.expect(!adapter.effortUpdates("google/gemini-3-flash"));
 }
 
 test "host provider selects replay without changing canonical input" {
@@ -197,6 +198,8 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         .{ .name = "x-session-id", .value = session_id },
         .{ .name = "x-session-affinity", .value = session_id },
     });
+    var trace_headers: [gateway_client.agent_trace_headers_max]std.http.Header = undefined;
+    try headers.appendSlice(alloc, gateway_client.agentTraceHeaders(&trace_headers, request.session_id, request.agent_trace));
 
     const opened = try openPost(alloc, transport, request, context.endpoint.url(), headers.items, payload);
     defer transport.close(opened.handle);
@@ -266,7 +269,7 @@ pub fn openPost(
 ) !OpenedPost {
     var headers_json: std.Io.Writer.Allocating = .init(alloc);
     defer headers_json.deinit();
-    try std.json.Stringify.value(headers, .{}, &headers_json.writer);
+    try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
     try request.admission.admit();
     request.delivery.markPossiblySent();
@@ -317,7 +320,7 @@ pub fn getBounded(
 ) !GetResponse {
     var headers_json: std.Io.Writer.Allocating = .init(alloc);
     defer headers_json.deinit();
-    try std.json.Stringify.value(headers, .{}, &headers_json.writer);
+    try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const handle = try transport.open("GET", url, headers_json.writer.buffered(), "");
@@ -1139,5 +1142,108 @@ test "a host's Retry-After and status reach the failure, and a host without one 
         try std.testing.expectEqual(stream_provider.FailureKind.server_error, failure.kind);
         try std.testing.expectEqual(@as(?std.http.Status, @fromBackingInt(529)), failure.http_status);
         try std.testing.expectEqual(case.expected, failure.retry_after_seconds);
+    }
+}
+
+test "host provider sends AI Gateway's agent trace headers" {
+    const FakeTransport = struct {
+        headers: ?[]u8 = null,
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+        offset: usize = 0,
+
+        const body = "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"answer\"}\n\n" ++
+            "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
+
+        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return error.UnexpectedRequest;
+        }
+        fn open(raw: ?*anyopaque, _: []const u8, _: []const u8, headers: []const u8, _: []const u8) !i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.headers = try std.testing.allocator.dupe(u8, headers);
+            return 7;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 200;
+            return 1;
+        }
+        fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const len = @min(out.len, body.len - self.offset);
+            @memcpy(out[0..len], body[self.offset..][0..len]);
+            self.offset += len;
+            return @intCast(len);
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+        fn emit(_: *anyopaque, _: stream_provider.Event) void {}
+        fn admit(_: *anyopaque) !void {}
+    };
+    const cases = [_]struct {
+        session_id: ?[]const u8,
+        agent_trace: ?stream_provider.AgentTrace,
+        present: []const []const u8,
+        absent: []const []const u8,
+    }{
+        .{
+            .session_id = "main_123",
+            .agent_trace = .{ .kind = .main },
+            .present = &.{ "{\"name\":\"x-ai-trace-id\",\"value\":\"main_123\"}", "{\"name\":\"x-ai-trace-kind\",\"value\":\"main\"}" },
+            .absent = &.{"x-ai-parent-trace-id"},
+        },
+        .{
+            .session_id = "child_456",
+            .agent_trace = .{ .kind = .subagent, .parent_session_id = "main_123" },
+            .present = &.{
+                "{\"name\":\"x-ai-trace-id\",\"value\":\"child_456\"}",
+                "{\"name\":\"x-ai-trace-kind\",\"value\":\"subagent\"}",
+                "{\"name\":\"x-ai-parent-trace-id\",\"value\":\"main_123\"}",
+            },
+            .absent = &.{},
+        },
+        .{
+            .session_id = "has space",
+            .agent_trace = .{ .kind = .subagent, .parent_session_id = "has/slash" },
+            .present = &.{"{\"name\":\"x-ai-trace-kind\",\"value\":\"subagent\"}"},
+            .absent = &.{ "x-ai-trace-id", "x-ai-parent-trace-id" },
+        },
+    };
+    for (cases) |case| {
+        var fake: FakeTransport = .{};
+        defer if (fake.headers) |headers| std.testing.allocator.free(headers);
+        var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
+            .context = &fake,
+            .open_fn = FakeTransport.open,
+            .status_fn = FakeTransport.status,
+            .next_fn = FakeTransport.next,
+            .close_fn = FakeTransport.close,
+        });
+        var delivery: stream_provider.DeliveryCertainty = .init();
+        var attempt: stream_provider.AttemptEvidence = .{};
+        var owned = try stream(&context, std.testing.allocator, .{
+            .credential = .host_managed,
+            .session_id = case.session_id,
+            .agent_trace = case.agent_trace,
+            .model = "fixture-model",
+            .retry_count = 0,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &attempt,
+            .events = .{ .context = &fake, .emit_fn = FakeTransport.emit },
+            .admission = .{ .context = &fake, .admit_fn = FakeTransport.admit },
+            .cancel_flag = &fake.cancel_flag,
+        });
+        defer owned.deinit(std.testing.allocator);
+        const headers = fake.headers.?;
+        for (case.present) |expected| {
+            if (std.mem.find(u8, headers, expected) == null) {
+                std.debug.print("missing {s} in {s}\n", .{ expected, headers });
+                return error.TestExpectedEqual;
+            }
+        }
+        for (case.absent) |name| try std.testing.expect(std.mem.find(u8, headers, name) == null);
     }
 }

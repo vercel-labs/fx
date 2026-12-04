@@ -1,4 +1,5 @@
 const std = @import("std");
+const command_lex = @import("../shell_command/command_lex.zig");
 const command_specs = @import("command_specs.zig");
 
 const SlashKind = command_specs.SlashKind;
@@ -34,7 +35,7 @@ pub const ParsedCommand = union(enum) {
     trust,
     mods: []const u8,
     skills: []const u8,
-    copy,
+    copy: []const u8,
     feedback,
     trace,
     compact,
@@ -45,6 +46,7 @@ pub const ParsedCommand = union(enum) {
     ultrafast: []const u8,
     statusline: []const u8,
     notifications: []const u8,
+    theme: []const u8,
     workspace: []const u8,
     shell: []const u8,
     sandbox: []const u8,
@@ -144,7 +146,7 @@ pub const CommandHandlers = struct {
     trust: *const fn (ctx: *anyopaque) anyerror!void,
     handle_mods: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_skills: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
-    copy_last: *const fn (ctx: *anyopaque) anyerror!void,
+    copy_last: *const fn (ctx: *anyopaque, target: []const u8) anyerror!void,
     submit_feedback: *const fn (ctx: *anyopaque) anyerror!void,
     create_trace: *const fn (ctx: *anyopaque) anyerror!void,
     compact_history: *const fn (ctx: *anyopaque) anyerror!void,
@@ -156,6 +158,7 @@ pub const CommandHandlers = struct {
     handle_statusline: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     rename_session: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_notifications: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    handle_theme: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_workspace: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_shell: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_sandbox: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
@@ -163,8 +166,16 @@ pub const CommandHandlers = struct {
     unknown: *const fn (ctx: *anyopaque, cmd: []const u8) anyerror!void,
 };
 
-fn command_payload(cmd: []const u8, prefix: []const u8) []const u8 {
-    return std.mem.trim(u8, cmd[prefix.len..], " \t");
+/// The text after the command's name, without the blanks at its ends. `/mcp`,
+/// `/hook`, and `/mods` read it as shell words, so there a blank after a `\`
+/// is part of the last word and stays: `/mcp add x -- echo a\ ` gives echo
+/// the argument `a `.
+fn command_payload(kind: SlashKind, cmd: []const u8, prefix: []const u8) []const u8 {
+    const text = cmd[prefix.len..];
+    return switch (kind) {
+        .mcp, .hook, .mods => command_lex.trimCommand(text),
+        else => std.mem.trim(u8, text, " \t"),
+    };
 }
 
 fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
@@ -198,7 +209,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .trust => .trust,
         .mods => .{ .mods = payload },
         .skills => .{ .skills = payload },
-        .copy => .copy,
+        .copy => .{ .copy = payload },
         .feedback => .feedback,
         .trace => .trace,
         .compact => .compact,
@@ -209,6 +220,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .ultrafast => .{ .ultrafast = payload },
         .statusline => .{ .statusline = payload },
         .notifications => .{ .notifications = payload },
+        .theme => .{ .theme = payload },
         .workspace => .{ .workspace = payload },
         .shell => .{ .shell = payload },
         .sandbox => .{ .sandbox = payload },
@@ -220,7 +232,7 @@ pub fn parse(registry: SlashRegistry, cmd: []const u8) ParsedCommand {
     for (registry.commands) |spec| {
         if (spec.accepts_payload) {
             if (command_specs.matchedSlashPrefix(registry, cmd, spec.kind)) |prefix| {
-                return parsedCommand(spec.kind, command_payload(cmd, prefix));
+                return parsedCommand(spec.kind, command_payload(spec.kind, cmd, prefix));
             }
         } else if (command_specs.matchesSlashExact(registry, cmd, spec.kind)) {
             return parsedCommand(spec.kind, "");
@@ -268,7 +280,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .trust => try handlers.trust(handlers.ctx),
         .mods => |rest| try handlers.handle_mods(handlers.ctx, rest),
         .skills => |rest| try handlers.handle_skills(handlers.ctx, rest),
-        .copy => try handlers.copy_last(handlers.ctx),
+        .copy => |target| try handlers.copy_last(handlers.ctx, target),
         .feedback => try handlers.submit_feedback(handlers.ctx),
         .trace => try handlers.create_trace(handlers.ctx),
         .compact => try handlers.compact_history(handlers.ctx),
@@ -279,6 +291,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .ultrafast => |rest| try handlers.handle_ultrafast(handlers.ctx, rest),
         .statusline => |rest| try handlers.handle_statusline(handlers.ctx, rest),
         .notifications => |rest| try handlers.handle_notifications(handlers.ctx, rest),
+        .theme => |rest| try handlers.handle_theme(handlers.ctx, rest),
         .workspace => |rest| try handlers.handle_workspace(handlers.ctx, rest),
         .shell => |rest| try handlers.handle_shell(handlers.ctx, rest),
         .sandbox => |rest| try handlers.handle_sandbox(handlers.ctx, rest),
@@ -398,8 +411,35 @@ test "parse extracts mcp command payload" {
     }
 }
 
+test "parse keeps a blank after a backslash at the end of a payload that is read as shell words" {
+    const Case = struct { text: []const u8, payload: []const u8 };
+    for ([_]Case{
+        // `/mcp`, `/hook`, and `/mods` read their payload as shell words, so `a\ ` is the word `a `.
+        .{ .text = "/mcp add x -- echo a\\ ", .payload = "add x -- echo a\\ " },
+        .{ .text = "/hook show guard\\ ", .payload = "show guard\\ " },
+        .{ .text = "/mods show m\\\t", .payload = "show m\\\t" },
+        // A blank that no `\` escapes still goes, and so does one after an escaped `\`.
+        .{ .text = "/mcp list  \t", .payload = "list" },
+        .{ .text = "/hooks   trust lint ", .payload = "trust lint" },
+        .{ .text = "/mods show m\\\\ ", .payload = "show m\\\\" },
+    }) |case| {
+        const payload = switch (parse(testSlashRegistry(), case.text)) {
+            .mcp, .hook, .mods => |rest| rest,
+            else => return error.TestExpectedEqual,
+        };
+        std.testing.expectEqualStrings(case.payload, payload) catch |err| {
+            std.debug.print("command: {s}\n", .{case.text});
+            return err;
+        };
+    }
+    // Other payloads are text, not shell words, and keep their old trim.
+    switch (parse(testSlashRegistry(), "/images clear\\ ")) {
+        .images => |rest| try std.testing.expectEqualStrings("clear\\", rest),
+        else => return error.TestExpectedEqual,
+    }
+}
+
 test "parse recognizes exact no-payload commands" {
-    try std.testing.expectEqual(ParsedCommand.copy, parse(testSlashRegistry(), "/copy"));
     try std.testing.expectEqual(ParsedCommand.feedback, parse(testSlashRegistry(), "/feedback"));
     try std.testing.expectEqual(ParsedCommand.trace, parse(testSlashRegistry(), "/trace"));
     try std.testing.expectEqual(ParsedCommand.compact, parse(testSlashRegistry(), "/compact"));
@@ -454,7 +494,6 @@ test "parse treats unknown and malformed command inputs as unknown" {
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/tasks"));
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/subagents"));
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "hello"));
-    try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/copy extra"));
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), " /model claude-opus"));
 }
 
@@ -463,7 +502,6 @@ test "parse tolerates trailing whitespace on exact-match commands" {
     try std.testing.expectEqual(ParsedCommand.quit, parse(testSlashRegistry(), "/quit  "));
     try std.testing.expectEqual(ParsedCommand.quit, parse(testSlashRegistry(), "/exit \t"));
     try std.testing.expectEqual(ParsedCommand.help, parse(testSlashRegistry(), "/help "));
-    try std.testing.expectEqual(ParsedCommand.copy, parse(testSlashRegistry(), "/copy "));
     try std.testing.expectEqual(ParsedCommand.clear_screen, parse(testSlashRegistry(), "/clear\t"));
 }
 
@@ -547,8 +585,9 @@ fn recordShell(ctx: *anyopaque, value: []const u8) anyerror!void {
     testContext(ctx).payload = value;
 }
 
-fn recordCopy(ctx: *anyopaque) anyerror!void {
+fn recordCopy(ctx: *anyopaque, value: []const u8) anyerror!void {
     testContext(ctx).called = "copy";
+    testContext(ctx).payload = value;
 }
 
 fn recordResumeSession(ctx: *anyopaque) anyerror!void {
@@ -580,6 +619,12 @@ fn recordSettings(ctx: *anyopaque, value: []const u8) anyerror!void {
 fn recordNotifications(ctx: *anyopaque, value: []const u8) anyerror!void {
     const test_context = testContext(ctx);
     test_context.called = "notifications";
+    test_context.payload = value;
+}
+
+fn recordTheme(ctx: *anyopaque, value: []const u8) anyerror!void {
+    const test_context = testContext(ctx);
+    test_context.called = "theme";
     test_context.payload = value;
 }
 
@@ -625,7 +670,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .trust = unexpectedNoPayload,
         .handle_mods = unexpectedPayload,
         .handle_skills = unexpectedPayload,
-        .copy_last = unexpectedNoPayload,
+        .copy_last = unexpectedPayload,
         .submit_feedback = unexpectedNoPayload,
         .create_trace = unexpectedNoPayload,
         .compact_history = unexpectedNoPayload,
@@ -637,6 +682,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .handle_statusline = unexpectedPayload,
         .rename_session = unexpectedPayload,
         .handle_notifications = unexpectedPayload,
+        .handle_theme = unexpectedPayload,
         .handle_workspace = unexpectedPayload,
         .handle_shell = unexpectedPayload,
         .handle_sandbox = unexpectedPayload,
@@ -702,15 +748,25 @@ test "removed /setup names /provider, and other commands get no removed notice" 
     try std.testing.expect(removedSlashNotice("/setupx") == null);
 }
 
-test "route calls expected no-payload handler" {
-    var ctx: TestContext = .{};
-    var handlers = testHandlers(&ctx);
-    handlers.copy_last = recordCopy;
-
-    try route(testSlashRegistry(), &handlers, "/copy");
-
-    try std.testing.expectEqualStrings("copy", ctx.called);
-    try std.testing.expectEqualStrings("", ctx.payload);
+test "copy parses and routes its target" {
+    for ([_]struct { cmd: []const u8, target: []const u8 }{
+        .{ .cmd = "/copy", .target = "" },
+        .{ .cmd = "/copy \t", .target = "" },
+        .{ .cmd = "/copy all", .target = "all" },
+        .{ .cmd = "/copy  code_example \t", .target = "code_example" },
+    }) |case| {
+        switch (parse(testSlashRegistry(), case.cmd)) {
+            .copy => |target| try std.testing.expectEqualStrings(case.target, target),
+            else => return error.TestExpectedEqual,
+        }
+        var ctx: TestContext = .{};
+        var handlers = testHandlers(&ctx);
+        handlers.copy_last = recordCopy;
+        try route(testSlashRegistry(), &handlers, case.cmd);
+        try std.testing.expectEqualStrings("copy", ctx.called);
+        try std.testing.expectEqualStrings(case.target, ctx.payload);
+    }
+    try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/copycat"));
 }
 
 test "route calls interactive resume handler" {
@@ -780,6 +836,17 @@ test "route forwards notifications payload" {
 
     try std.testing.expectEqualStrings("notifications", ctx.called);
     try std.testing.expectEqualStrings("off", ctx.payload);
+}
+
+test "route forwards theme payload" {
+    var ctx: TestContext = .{};
+    var handlers = testHandlers(&ctx);
+    handlers.handle_theme = recordTheme;
+
+    try route(testSlashRegistry(), &handlers, "/theme dotmatrix");
+
+    try std.testing.expectEqualStrings("theme", ctx.called);
+    try std.testing.expectEqualStrings("dotmatrix", ctx.payload);
 }
 
 test "route sends original command string to unknown handler" {

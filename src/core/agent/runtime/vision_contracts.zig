@@ -210,7 +210,7 @@ pub fn build_provider_response_schema(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(schema, .{}, &out.writer) catch |err| switch (err) {
+    text_utils.writeJsonCompact(schema, &out.writer) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
@@ -220,7 +220,17 @@ pub fn parse_vision_request(
     alloc: Allocator,
     json: []const u8,
 ) (Allocator.Error || VisionRequestError)!VisionRequest {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{}) catch |err| switch (err) {
+    return parse_vision_request_with_scratch(alloc, alloc, json);
+}
+
+/// Parses `json` into a request whose slices `alloc` owns. The JSON parse tree
+/// lives in `scratch` and is freed before this returns.
+pub fn parse_vision_request_with_scratch(
+    alloc: Allocator,
+    scratch: Allocator,
+    json: []const u8,
+) (Allocator.Error || VisionRequestError)!VisionRequest {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidVisionJson,
     };
@@ -234,6 +244,11 @@ pub fn parse_vision_request(
     if (object.count() - unused_sources != 2 or (image_ids_value == null) == (paths_value == null)) {
         return error.InvalidVisionRequest;
     }
+
+    const focus_value = object.get("focus") orelse return error.InvalidVisionRequest;
+    if (focus_value != .string) return error.InvalidVisionRequest;
+    if (std.mem.trim(u8, focus_value.string, " \t\r\n").len == 0) return error.EmptyFocus;
+    if (focus_value.string.len > max_focus_bytes) return error.FocusTooLong;
 
     const source: VisionSource = if (image_ids_value) |value| blk: {
         if (value != .array) return error.InvalidVisionRequest;
@@ -272,11 +287,6 @@ pub fn parse_vision_request(
     };
     errdefer source.deinit(alloc);
 
-    const focus_value = object.get("focus") orelse return error.InvalidVisionRequest;
-    if (focus_value != .string) return error.InvalidVisionRequest;
-    if (std.mem.trim(u8, focus_value.string, " \t\r\n").len == 0) return error.EmptyFocus;
-    if (focus_value.string.len > max_focus_bytes) return error.FocusTooLong;
-
     return .{
         .source = source,
         .focus = try alloc.dupe(u8, focus_value.string),
@@ -314,9 +324,20 @@ pub fn parse_vision_provider_result(
     json: []const u8,
     max_result_bytes: usize,
 ) (Allocator.Error || VisionResultError)!VisionResult {
+    return parse_vision_provider_result_with_scratch(alloc, alloc, json, max_result_bytes);
+}
+
+/// Parses `json` into a result whose slices `alloc` owns. The JSON parse tree
+/// lives in `scratch` and is freed before this returns.
+pub fn parse_vision_provider_result_with_scratch(
+    alloc: Allocator,
+    scratch: Allocator,
+    json: []const u8,
+    max_result_bytes: usize,
+) (Allocator.Error || VisionResultError)!VisionResult {
     if (json.len > max_result_bytes) return error.ProviderResultTooLarge;
     const payload = single_json_fence_payload(json) orelse json;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, scratch, payload, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidVisionJson,
     };
@@ -417,11 +438,11 @@ fn write_vision_result_json(
         switch (image.outcome) {
             .ok => |evidence| {
                 try writer.writeAll("\"status\":\"ok\",\"summary\":");
-                try std.json.Stringify.value(evidence.summary, .{}, writer);
+                try text_utils.writeJsonCompact(evidence.summary, writer);
                 try writer.writeAll(",\"visible_text\":");
-                try std.json.Stringify.value(evidence.visible_text, .{}, writer);
+                try text_utils.writeJsonCompact(evidence.visible_text, writer);
                 try writer.writeAll(",\"details\":");
-                try std.json.Stringify.value(evidence.details, .{}, writer);
+                try text_utils.writeJsonCompact(evidence.details, writer);
             },
             .failed => |failure| {
                 try writer.writeAll("\"status\":\"failed\",\"error\":");
@@ -438,38 +459,34 @@ fn write_failure_diagnostic(
     failure: VisionFailure,
 ) std.Io.Writer.Error!void {
     try writer.writeAll("{\"code\":");
-    try std.json.Stringify.value(@tagName(failure.code()), .{}, writer);
+    try text_utils.writeJsonCompact(@tagName(failure.code()), writer);
     try writer.writeAll(",\"message\":");
     switch (failure) {
-        .image_unavailable => try std.json.Stringify.value(
+        .image_unavailable => try text_utils.writeJsonCompact(
             "Vision could not safely load or verify this image.",
-            .{},
             writer,
         ),
-        .provider_response_invalid => try std.json.Stringify.value(
+        .provider_response_invalid => try text_utils.writeJsonCompact(
             "Vision received an invalid provider response after one retry.",
-            .{},
             writer,
         ),
         .output_limit_exceeded => |limit| try writer.print(
             "\"Vision produced {d} bytes; the configured budget is {d} bytes.\"",
             .{ limit.observed_bytes, limit.configured_bytes },
         ),
-        .vision_unavailable => try std.json.Stringify.value(
+        .vision_unavailable => try text_utils.writeJsonCompact(
             "Vision could not obtain a usable provider response.",
-            .{},
             writer,
         ),
-        .missing_provider_record => try std.json.Stringify.value(
+        .missing_provider_record => try text_utils.writeJsonCompact(
             "Vision returned no record for this image.",
-            .{},
             writer,
         ),
     }
     try writer.writeAll(",\"retryable\":");
     try writer.writeAll(if (failure.retryable()) "true" else "false");
     try writer.writeAll(",\"suggestion\":");
-    try std.json.Stringify.value(failure.suggestion(), .{}, writer);
+    try text_utils.writeJsonCompact(failure.suggestion(), writer);
     try writer.writeByte('}');
 }
 
@@ -1144,6 +1161,10 @@ test "Vision JSON parsers tolerate arbitrary bounded bytes" {
     });
 }
 
+test "every saved input of the vision_json fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vision_json);
+}
+
 test "Vision request parsing preserves ordered ids and bounded focus" {
     const request = try parse_vision_request(
         std.testing.allocator,
@@ -1204,6 +1225,49 @@ test "Vision request parsing enforces nonempty ids and focus bounds" {
             "{\"image_ids\":[1],\"focus\":\"" ++ text_utils.repeat("x", max_focus_bytes + 1) ++ "\"}",
         ),
     );
+}
+
+test "Vision request with scratch keeps its slices after the parse tree is freed" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const request = try parse_vision_request_with_scratch(
+        std.testing.allocator,
+        scratch_state.allocator(),
+        "{\"paths\":[\"~/Desktop/test.png\"],\"focus\":\"Read the error\"}",
+    );
+    scratch_state.deinit();
+    defer request.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("~/Desktop/test.png", request.paths().?[0]);
+    try std.testing.expectEqualStrings("Read the error", request.focus);
+}
+
+test "Vision request refuses a bad focus before it copies the paths" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try out.writer.writeAll("{\"paths\":[");
+    for (0..2000) |index| {
+        if (index != 0) try out.writer.writeByte(',');
+        try out.writer.print("\"p{d}.png\"", .{index});
+    }
+    try out.writer.writeAll("],\"focus\":\"\"}");
+
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try std.testing.expectError(
+        error.EmptyFocus,
+        parse_vision_request_with_scratch(turn.allocator(), std.testing.allocator, out.written()),
+    );
+    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
+}
+
+test "Vision provider result with scratch keeps the parse tree out of the turn arena" {
+    const padded = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"s\",\"visible_text\":[],\"details\":[],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try std.testing.expectError(
+        error.InvalidVisionResult,
+        parse_vision_provider_result_with_scratch(turn.allocator(), std.testing.allocator, padded, padded.len),
+    );
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "Vision request parsing requires exactly one nonempty source" {

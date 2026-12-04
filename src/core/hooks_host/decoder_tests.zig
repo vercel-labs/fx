@@ -18,10 +18,61 @@ const answer = hooks.answer;
 const limits = hooks.limits;
 const testing = std.testing;
 
+test "a hook command's named files stay absolute, sorted, unique, and bounded for fuzzed commands" {
+    try testing.fuzz({}, fuzzNamedFiles, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "sh ./a.sh",
+            "echo <&\"\" | ./a.sh",
+            "echo x > ./a.sh; sh <&0 ./a.sh",
+            "sh <> ./a.sh",
+            "python3 ./1 2>&1",
+            "cat &>/dev/null ./state",
+            "a \\<&./b",
+            "sh <&0 \"./a.sh",
+            "bash ${CLAUDE_PROJECT_DIR}/x.sh && ~/bin/y $HOME/z",
+            "sh 0<>./a.sh",
+            "false && echo x > ./12; sh 12>&1 ./a.sh",
+            "CI=1 12>./out ./a.sh",
+            "sh <\\\n> ./a.sh",
+            "sh \"./a\\\n.sh\"",
+            "python3 ./1- 2>&1-",
+            "<./in.txt 12>&1 ./a.sh",
+            "false && echo x > ./a.sh; sh 12<./in.txt ./a.sh",
+            "false && echo x > ./a.sh; CI=1 0<./a.sh sh; { sh -s x; } <./a.sh",
+            "false && echo x > ./in.txt; sh; <./in.txt cat | (<>./a.sh sh)",
+        }) ++ @import("fuzz_corpus").hook_named_files.*),
+    });
+}
+
+test "every saved input of the hook_named_files fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_named_files);
+}
+
+/// A hook file's command comes from the repository, so its words can be anything. The workspace folder does not
+/// exist, so no bare word is named, and every named file is a path the words spell out.
+fn fuzzNamedFiles(_: void, smith: *testing.Smith) !void {
+    const alloc = testing.allocator;
+    var buffer: [1024]u8 = undefined;
+    const text = buffer[0..@intCast(smith.slice(&buffer))];
+    var named = try trust.namedFiles(alloc, .{ .shell = text }, "/fx-fuzz-workspace", "/fx-fuzz-home");
+    defer named.deinit(alloc);
+
+    try testing.expect(named.files.len <= trust.max_named_files);
+    for (named.files, 0..) |file, index| {
+        try testing.expect(std.Io.Dir.path.isAbsolute(file));
+        if (index > 0) try testing.expect(std.mem.lessThan(u8, named.files[index - 1], file));
+    }
+}
+
 test "a hook file parses into owned hooks and diagnostics for fuzzed bytes" {
     try testing.fuzz({}, fuzzParseHookFile, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_file_parse.*),
     });
+}
+
+test "every saved input of the hook_file_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_file_parse);
 }
 
 fn fuzzParseHookFile(_: void, smith: *testing.Smith) !void {
@@ -46,6 +97,10 @@ test "a hook matcher compiles or is refused, and a compiled matcher answers any 
     try testing.fuzz({}, fuzzCompile, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_matcher_compile.*),
     });
+}
+
+test "every saved input of the hook_matcher_compile fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_matcher_compile);
 }
 
 fn fuzzCompile(_: void, smith: *testing.Smith) !void {
@@ -82,6 +137,10 @@ test "a hook's stdout and exit code read as one answer or failure, borrowing fro
     try testing.fuzz({}, fuzzReadOutput, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_output_read.*),
     });
+}
+
+test "every saved input of the hook_output_read fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_output_read);
 }
 
 fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
@@ -134,6 +193,10 @@ test "a trust file loads into digests and disabled hooks, or is refused, for fuz
     try testing.fuzz({}, fuzzTrustLoad, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_trust_load.*),
     });
+}
+
+test "every saved input of the hook_trust_load fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_trust_load);
 }
 
 fn fuzzTrustLoad(_: void, smith: *testing.Smith) !void {
@@ -197,6 +260,10 @@ test "a run-log line is read as one run, or skipped, for fuzzed bytes" {
     try testing.fuzz({}, fuzzHookLogLine, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_log_line.*),
     });
+}
+
+test "every saved input of the hook_log_line fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_log_line);
 }
 
 fn fuzzHookLogLine(_: void, smith: *testing.Smith) !void {

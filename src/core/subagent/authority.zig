@@ -1,10 +1,11 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
+const collections = @import("../shared/collections.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
-const session_store = @import("../session/session_store.zig");
 const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -245,10 +246,10 @@ pub const ProfileCache = struct {
     roots: LoadRoots,
     mutex: std.Io.Mutex = .init,
     /// Keyed by child id, owned. Entries live until `deinit`.
-    entries: std.array_hash_map.String(*profiles.Held) = .empty,
+    entries: collections.StringArrayMap(*profiles.Held) = .empty,
     /// Why the profile of a child could not be loaded the last time it was
     /// tried, keyed by child id, owned. A later load that works removes it.
-    failures: std.array_hash_map.String([]u8) = .empty,
+    failures: collections.StringArrayMap([]u8) = .empty,
 
     /// The profile `child_id` runs in, taking `saved` or else loading `name`
     /// the first time. A profile that cannot be loaded fails closed: the child
@@ -308,7 +309,7 @@ pub const ProfileCache = struct {
             .builtin => {},
             .mod => {
                 if (saved.mod_name) |mod_name| {
-                    const mods_dir = if (home) |h| try profile_paths.modsDir(arena, h) else null;
+                    const mods_dir = if (home != null and experiments.on(.mods)) try profile_paths.modsDir(arena, home.?) else null;
                     var failure: ?[]const u8 = null;
                     if (profiles.loadFromMod(arena, mods_dir, mod_name, name, &failure)) |loaded| {
                         profile.prompt = loaded.prompt;

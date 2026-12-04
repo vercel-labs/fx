@@ -5,7 +5,6 @@ const permission_prompter = @import("../permissions/permission_prompter.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const runtime_deps = @import("../agent/runtime/deps.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
-const agents = @import("../agents/agents.zig");
 const authority_mod = @import("authority.zig");
 const approval_registry_mod = @import("approval_registry.zig");
 const child_state = @import("child_state.zig");
@@ -17,9 +16,7 @@ const session = @import("../session/session.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_child_store = @import("../session/session_child_store.zig");
-const session_codec = @import("../session/session_codec.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
-const session_store = @import("../session/session_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const types = @import("../shared/types.zig");
@@ -162,6 +159,10 @@ pub const ServiceError = error{
     AdmissionFailed,
     ProviderFailed,
     Cancelled,
+    /// The child's worker refused the run's message before its turn began,
+    /// as it refuses another agent's message while fx waits to restart for
+    /// an upgrade. The work's report names this cause.
+    ReceiverRestarting,
 };
 
 pub const Services = struct {

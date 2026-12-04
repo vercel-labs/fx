@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const types = @import("../core/shared/types.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
@@ -13,7 +14,7 @@ const max_id_bytes = 64;
 pub const Projection = struct {
     const Entry = struct { wire: []const u8, protected: bool };
 
-    ids: std.StringHashMapUnmanaged(Entry) = .empty,
+    ids: collections.StringArrayMap(Entry) = .empty,
     owned: std.ArrayList([]u8) = .empty,
 
     pub fn init(alloc: std.mem.Allocator, messages: []const types.ChatMessage) !Projection {
@@ -128,11 +129,11 @@ const fx_id_prefix = "fx_call_";
 /// returns until then.
 pub const ReplyIds = struct {
     arena: std.heap.ArenaAllocator,
-    taken: std.StringHashMapUnmanaged(void) = .empty,
+    taken: collections.StringArrayMap(void) = .empty,
     /// The conversation's calls, borrowed, for telling a call sent again.
     earlier_calls: std.ArrayList(types.ToolCall) = .empty,
     /// The ids this reply's calls kept as calls sent again.
-    sent_again: std.StringHashMapUnmanaged(void) = .empty,
+    sent_again: collections.StringArrayMap(void) = .empty,
     next_number: usize = 1,
 
     /// Fails with `InvalidToolCallId` where the request builders' projection
@@ -421,7 +422,7 @@ fn fuzzReplyIds(_: void, smith: *std.testing.Smith) anyerror!void {
     var ids = try ReplyIds.init(std.testing.allocator, .{ .messages = &messages });
     defer ids.deinit();
 
-    var used: std.StringHashMapUnmanaged(void) = .empty;
+    var used: collections.StringArrayMap(void) = .empty;
     for (history) |call| try used.put(arena, call.id, {});
     const projection = try Projection.init(arena, &messages);
     for (projection.owned.items) |alias| try used.put(arena, alias, {});
@@ -441,13 +442,19 @@ fn fuzzReplyIds(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "reply call ids stay usable, new, and the provider's own when they can" {
+    const fuzz_seed = @import("fuzz_seed");
+    const some = comptime fuzz_seed.value(bool, true);
+    const none = comptime fuzz_seed.value(bool, false);
     try std.testing.fuzz({}, fuzzReplyIds, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
+        .corpus = &([_][]const u8{
             "",
-            "\x02dup\x03dup\x01\x03dup\x01\x03dup",
-            "\x01\x09fx_call_1\x04\x01\x00\x01\x09fx_call_1\x00",
-            "\x02\x10functions.read:0\x02 \t\x03\x01\x04bad\xff\x01\x00",
-        }) ++ @import("fuzz_corpus").reply_call_ids.*),
+            // Two saved calls with one id, then a reply that sends it twice more.
+            fuzz_seed.encode(&.{ .{ .int = 2 }, .{ .bytes = "dup" }, .{ .bytes = "dup" }, .{ .int = 3 }, some, .{ .bytes = "dup" }, none, some, .{ .bytes = "dup" } }),
+            // A saved id in fx's own form, then a reply with an empty id, that id, and no ids.
+            fuzz_seed.encode(&.{ .{ .int = 1 }, .{ .bytes = "fx_call_1" }, .{ .int = 4 }, some, .{ .bytes = "" }, some, .{ .bytes = "fx_call_1" }, none, none }),
+            // A provider's id and a blank one saved, then an id that is not text.
+            fuzz_seed.encode(&.{ .{ .int = 2 }, .{ .bytes = "functions.read:0" }, .{ .bytes = " \t" }, .{ .int = 3 }, some, .{ .bytes = "bad\xff" }, some, .{ .bytes = "" }, none }),
+        } ++ @import("fuzz_corpus").reply_call_ids.*),
     });
 }
 

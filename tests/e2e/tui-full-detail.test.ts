@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { onlySessionId } from "./saved-sessions";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
+import { stdoutFrames } from "./render-lab/tape";
 
 // The shared tmux helper imports eval helpers; do not load repository dotenv files.
 process.env.FX_E2E_DISABLE_DOTENV = "1";
@@ -159,6 +160,14 @@ function expectInOrder(rows: string[], steps: string[][]) {
   }
 }
 
+/// The rows of a turn's calls, its kept text, and its end, in order, with
+/// their times left out.
+function turnEndRows(rows: string[]): string[] {
+  return rows
+    .filter((row) => / · (retrying \(try|recovered on try)|Error · |KEPT_BLOCKED_PART|▪ Cancelled/.test(row))
+    .map((row) => row.replace(/\d\d:\d\d:\d\d/, "T").trim());
+}
+
 /// No block headers, rails, tree marks or group lines anywhere. A mark opens
 /// only a tool's own line, at the left edge.
 function expectNoClutter(rows: string[]) {
@@ -296,6 +305,175 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("a blocked reply and a cut-off reply show as tries fx sent again, and only the call that answered recovered, live and after a resume", async () => {
+    const blocked = fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+    // Some text, then the stream ends without its finish.
+    const cutOff = fakeGatewaySse([{ type: "text-delta", id: "answer_1", delta: "CUT_OFF_PART" }]);
+    const env = setup([blocked, cutOff, textReply("Recovered answer.", 90, 4, genId(9))]);
+    // The rows each call shows: its failure and next try, or the try that worked.
+    const callRows = (rows: string[]) => rows.filter((row) => / · (retrying \(try|recovered on try)|Error · /.test(row)).map((row) => row.replace(/\d\d:\d\d:\d\d/, "T"));
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(binary), env.workspace, env.env);
+      await ask(session, "Try the blocked route", "Recovered answer.");
+      const live = await fullDetail(session);
+      expectNoClutter(live);
+      expectInOrder(live, [
+        ["┃ Try the blocked route"],
+        ["content filter · retrying (try 2)"],
+        ["interrupted · retrying (try 3)"],
+        ["Recovered answer."],
+        [MODEL, "in 90", "out 4", "recovered on try 3", genId(9)],
+        ["Turn ·"],
+      ]);
+      expect(live.filter((row) => row.includes("recovered on try"))).toHaveLength(1);
+      expect(live.some((row) => row.includes("Error ·"))).toBe(false);
+      await session.kill();
+      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      expect(callRows(await fullDetail(session))).toEqual(callRows(live));
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a failed call keeps its retry row after fx is killed with that retry on the wire", async () => {
+    let retrySent = false;
+    const unavailable = new Response(JSON.stringify({ error: { message: "upstream busy" } }), {
+      status: 503,
+      headers: { "content-type": "application/json", "retry-after": "1" },
+    });
+    const env = setup([
+      unavailable,
+      () => {
+        retrySent = true;
+        return new Promise<Response>(() => {});
+      },
+      textReply("Answered after the crash.", 40, 3, genId(10)),
+    ]);
+    const retryRow = /^  \d\d:\d\d:\d\d · unavailable · retrying \(try 2\)$/;
+    const hintRow = `    gateway · ${MODEL} · server asked to wait 1 s · no gen ID returned`;
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(binary), env.workspace, env.env);
+      await session.sendText("Retry, then die");
+      await session.waitForText("retrying (try 2)", TIMEOUT);
+      const deadline = Date.now() + TIMEOUT;
+      while (!retrySent && Date.now() < deadline) await Bun.sleep(25);
+      expect(retrySent).toBe(true);
+      // Live, while try 2 is on the wire.
+      const live = await fullDetail(session);
+      const liveRetry = live.filter((row) => retryRow.test(row));
+      expect(liveRetry).toHaveLength(1);
+      expect(live.filter((row) => row === hintRow)).toHaveLength(1);
+      process.kill(session.processPid(), "SIGKILL");
+      await session.kill();
+      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      await session.waitForPane((pane) => pane.includes("Answered after the crash.") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+      const resumed = await fullDetail(session);
+      // The same row, at the same time, and the resumed try that answered.
+      expect(resumed.filter((row) => retryRow.test(row))).toEqual(liveRetry);
+      expect(resumed.filter((row) => row === hintRow)).toHaveLength(1);
+      expect(resumed.some((row) => row.includes("Error ·"))).toBe(false);
+      expectInOrder(resumed, [["┃ Retry, then die"], ["unavailable · retrying (try 2)"], ["Answered after the crash."], [MODEL, "recovered on try 3", genId(10)]]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("Esc in a retry's wait shows the failed call as an error above the turn's end, live and after a resume", async () => {
+    const unavailable = new Response(JSON.stringify({ error: { message: "upstream busy" } }), {
+      status: 503,
+      headers: { "content-type": "application/json", "retry-after": "20" },
+    });
+    const env = setup([unavailable, textReply("must not send", 1, 1, genId(11))]);
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(binary), env.workspace, env.env);
+      await session.sendText("Wait, then stop");
+      await session.waitForText("next try in", TIMEOUT);
+      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const live = await fullDetail(session);
+      expectInOrder(live, [["┃ Wait, then stop"], ["Error ·", "unavailable"], ["▪ Cancelled"]]);
+      expect(live.some((row) => row.includes("retrying (try"))).toBe(false);
+      await session.kill();
+      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      expect(turnEndRows(await fullDetail(session))).toEqual(turnEndRows(live));
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a blocked reply that kept its text shows under that text and above the turn's end, live and after a resume", async () => {
+    const blocked = () =>
+      fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: "KEPT_BLOCKED_PART" },
+        { type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } },
+      ]);
+    const env = setup([blocked(), blocked(), blocked(), blocked()]);
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(binary), env.workspace, env.env);
+      await session.sendText("Block me four times");
+      await session.waitForText("press Esc and rephrase", TIMEOUT);
+      // At fx's question, one Esc ends the turn.
+      await session.sendKeys("Escape");
+      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const live = await fullDetail(session);
+      expectInOrder(live, [
+        ["┃ Block me four times"],
+        ["content filter · retrying (try 4)"],
+        ["KEPT_BLOCKED_PART"],
+        ["Error ·", "content filter"],
+        ["▪ Cancelled"],
+      ]);
+      await session.kill();
+      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      expect(turnEndRows(await fullDetail(session))).toEqual(turnEndRows(live));
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a warning that a command writes after a stopped turn shows below that turn's end", async () => {
+    const unavailable = new Response(JSON.stringify({ error: { message: "upstream busy" } }), {
+      status: 503,
+      headers: { "content-type": "application/json", "retry-after": "20" },
+    });
+    const env = setup([unavailable]);
+    // A skill with an empty name: `/skills` skips it with a warning that
+    // shows only in Ctrl+O.
+    const skill = join(env.workspace, ".fx", "skills", "broken-skill");
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, "SKILL.md"), "---\nname: \"\"\n---\nbody\n");
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(binary), env.workspace, env.env);
+      await session.sendText("Wait, then stop");
+      await session.waitForText("next try in", TIMEOUT);
+      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/skills");
+      await session.waitForText(/^skills\s/m, TIMEOUT);
+      await session.sendKeys("Escape");
+      await session.waitForComposer(TIMEOUT);
+      const live = await fullDetail(session);
+      // The stopped turn's failed call stays above its end; the command's
+      // warning came after the turn, so it shows after it.
+      expectInOrder(live, [["┃ Wait, then stop"], ["Error ·", "unavailable"], ["▪ Cancelled"], ["skill discovery warning"]]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("a call with no gen ID says so, and a step with only tools shows its call line alone before them", async () => {
     const env = setup([toolOnlyStep("run_1", "printf quiet", genId(5)), anonymousReply("Answered without an ID.")]);
     let session: Session | undefined;
@@ -312,6 +490,40 @@ describe("Ctrl+O full detail", () => {
         [MODEL, "in 7", "out 2", "no gen ID"],
         ["Turn ·"],
       ]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a detail row cut before a word too long for any row ends at its last word", async () => {
+    const env = setup([anonymousReply("Answered without an ID.")]);
+    const tapePath = join(env.home, "detail.fxtape");
+    let session: Session | undefined;
+    try {
+      // With color the detail rows are gray, so fx writes their spaces too;
+      // without it, a space at a row's end is never written on any build.
+      session = await start(shellQuote(binary), env.workspace, { ...env.env, NO_COLOR: undefined, FX_RECORD: tapePath });
+      await ask(session, "Answer without an ID", "Answered without an ID.");
+      // At 11 columns a detail row has 7 columns after its 4-column indent.
+      // "gen ID " fills them, and "returned" is longer than any row, so the
+      // row must end at "ID", not in the space before the long word.
+      await session.resizeWindow(11, 70);
+      await session.sendHexBytes(["0f"]);
+      await session.waitForPane((pane) => pane.includes("gen ID") && pane.includes("returne"), TIMEOUT);
+      await session.sendHexBytes(["1b"]);
+      await session.resizeWindow(120, 70);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+      // The tape is whole only after fx exits. fx draws the row from its
+      // indent, with spaces or a move to column 5, and each time the byte
+      // after "gen ID" starts an escape, not a space.
+      const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      const after = [...drawn.matchAll(/(?: {4}|\x1b\[\d+;5H)gen ID(.)/gs)].map((match) => match[1]);
+      expect(after.length).toBeGreaterThan(0);
+      expect(after.filter((next) => next !== "\x1b")).toEqual([]);
     } finally {
       await session?.kill();
       env.cleanup();

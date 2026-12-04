@@ -1,0 +1,654 @@
+"""Checks scripts/check_boundaries.py through each scripts/check-<name>-boundary.sh,
+in a repository of its own for each case: every rule reads a path as its exact
+bytes, resolves it to the file Zig reads, and prints every finding safely."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from scripts import check_boundaries
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+RAW_CONTROL = (b"\x1b", b"\x07", b"\x9b", b"\xff")
+HOSTILE = "src/;touch pwned_marker|"
+
+# Each boundary with a front door: its folder and the front door that code
+# outside may import.
+FRONT_DOORS = {
+    "agents": ("src/core/agents", "agents.zig"),
+    "child-env": ("src/core/child_env", "child_env.zig"),
+    "compactor": ("src/core/compactor", "compactor.zig"),
+    "continuation": ("src/core/continuation", "continuation.zig"),
+    "hooks": ("src/hooks", "hooks.zig"),
+    "indexer": ("src/core/indexer", "indexer.zig"),
+    "recovery": ("src/core/recovery", "recovery.zig"),
+    "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
+}
+# The boundaries whose files import only std and their own files, and the
+# boundaries that scan their files for I/O.
+OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "recovery", "team-readiness")
+ACTING = ("continuation", "hooks", "recovery", "team-readiness")
+# The files that the rules name one by one, which every case's tree holds.
+NAMED_FILES = (
+    "src/core/workspace/file_index.zig",
+    "src/core/workspace/tool_files.zig",
+    "src/core/workspace/grep_search.zig",
+    "src/tools/filesystem/glob_files.zig",
+    "src/tools/filesystem/grep_files.zig",
+    "src/core/mods/store.zig",
+    "src/core/mods/pins.zig",
+    "src/core/mods/manifest.zig",
+    "src/core/tooling/toolbox.zig",
+)
+# Names an inner file may have that a pattern over the path's text left out:
+# a digit, other punctuation, and a byte that is not UTF-8, as the literal
+# writes it, the name of the file, and the name shown.
+ODD_NAMES = (
+    ("state2.zig", "state2.zig", "state2.zig"),
+    ("odd-name.zig", "odd-name.zig", "odd-name.zig"),
+    ("x:y.zig", "x:y.zig", "x:y.zig"),
+    ("state\\xff.zig", "state\udcff.zig", "state\\xff.zig"),
+)
+
+
+def git(cwd: pathlib.Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+class Repo:
+    """A repository with the boundary checks and the files a case writes."""
+
+    def __init__(self, case: unittest.TestCase, folder: str = "repo") -> None:
+        temp = tempfile.TemporaryDirectory()
+        case.addCleanup(temp.cleanup)
+        self.case = case
+        self.path = pathlib.Path(temp.name) / folder
+        self.path.mkdir()
+        git(self.path, "init", "-q")
+        (self.path / "scripts").mkdir()
+        for name in ("__init__.py", "zig_imports.py", "check_boundaries.py"):
+            shutil.copy(ROOT / "scripts" / name, self.path / "scripts" / name)
+        for check in (ROOT / "scripts").glob("check-*-boundary.sh"):
+            shutil.copy(check, self.path / "scripts" / check.name)
+        self.write({name: "" for name in NAMED_FILES})
+        self.write({f"{folder}/{door}": "" for folder, door in FRONT_DOORS.values()})
+
+    def write(self, files: dict[str, str | bytes]) -> None:
+        """Writes each file; a name the file system refuses skips the case."""
+        for name, text in files.items():
+            target = self.path / name
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8", "surrogateescape"))
+            except (OSError, UnicodeEncodeError):
+                self.case.skipTest("this file system refuses a name in this case")
+
+    def check(self, name: str, env: dict[str, str] | None = None, add: bool = True) -> subprocess.CompletedProcess[bytes]:
+        if add:
+            git(self.path, "add", "-A")
+        return subprocess.run(["bash", f"scripts/check-{name}-boundary.sh"], cwd=self.path, capture_output=True, env=env)
+
+
+def inner_import(folder: str, name: str) -> str:
+    """The import path, from a file one folder under src/, of `name` in `folder`."""
+    return f"../{folder.removeprefix('src/')}/{name}"
+
+
+class BoundaryCheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+
+    def assert_safe(self, stderr: bytes) -> None:
+        for raw in RAW_CONTROL:
+            self.assertNotIn(raw, stderr)
+
+    def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
+        for name in (*FRONT_DOORS, "mods-store", "toolbox"):
+            with self.subTest(name):
+                result = self.repo.check(name)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(b"", result.stderr)
+
+    def test_a_split_import_is_found_and_no_file_name_runs(self) -> None:
+        self.repo.write({
+            "src/core/compactor/checkpoint.zig": "",
+            HOSTILE: 'const std = @import("std");\n',
+            "src/app.zig": 'const inner = @import // note\n    ("core/compactor/checkpoint.zig");\n',
+        })
+        result = self.repo.check("compactor")
+        self.assertFalse((self.repo.path / "pwned_marker").exists(), result.stderr)
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/app.zig:1:@import("core/compactor/checkpoint.zig")', result.stderr)
+
+    def test_paths_and_imports_are_printed_safely(self) -> None:
+        self.repo.write({
+            "src/core/compactor/checkpoint.zig": "",
+            "src/app\x1b]0;x\x07.zig": 'const inner = @import("core/compactor/checkpoint.zig");\n',
+            "src/core/compactor/reach.zig": 'const x = @import("../\\x9b\\xff.zig");\n',
+        })
+        result = self.repo.check("compactor")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assert_safe(result.stderr)
+        self.assertIn(b'src/app\\x1b]0;x\\x07.zig:1:@import("core/compactor/checkpoint.zig")', result.stderr)
+        self.assertIn(b'src/core/compactor/reach.zig:1:@import("../\\x9b\\xff.zig")', result.stderr)
+
+    def test_a_source_line_with_control_bytes_and_bytes_that_are_not_utf8_is_found_and_printed_safely(self) -> None:
+        self.repo.write({"src/core/recovery/plan.zig": b"const t = std.time.timestamp(); // \x1b]0;x\x07 \x9b\xff\n"})
+        result = self.repo.check("recovery")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assert_safe(result.stderr)
+        self.assertIn(b"src/core/recovery/plan.zig:1: const t = std.time.timestamp(); // \\x1b]0;x\\x07 \\x9b\\xff", result.stderr)
+
+    def test_a_source_path_that_is_not_utf8_is_found(self) -> None:
+        self.repo.write({"src/core/compactor/checkpoint.zig": "", "src/app\udc9b\udcff.zig": 'const c = @import("core/compactor/checkpoint.zig");\n'})
+        result = self.repo.check("compactor")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assert_safe(result.stderr)
+        self.assertIn(b'src/app\\x9b\\xff.zig:1:@import("core/compactor/checkpoint.zig")', result.stderr)
+
+    def test_a_check_works_with_cdpath_exported(self) -> None:
+        # With CDPATH set, bash's cd prints the folder it enters.
+        elsewhere = self.repo.path / "elsewhere"
+        (elsewhere / "scripts").mkdir(parents=True)
+        self.repo.write({"src/core/agents/a.zig": 'const helper = @import("../../helper.zig");\n', "src/helper.zig": 'const view = @import("ui/view.zig");\n', "src/ui/view.zig": ""})
+        for cdpath in (None, ".", f".:{elsewhere}"):
+            env = {k: v for k, v in os.environ.items() if k != "CDPATH"}
+            if cdpath is not None:
+                env["CDPATH"] = cdpath
+            with self.subTest(cdpath=cdpath):
+                result = self.repo.check("agents", env)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(b'leads to src/helper.zig:1:@import("ui/view.zig")', result.stderr)
+
+    def test_a_file_it_cannot_read_fails_the_check(self) -> None:
+        self.repo.write({"src/locked.zig": 'const a = @import("a.zig");\n'})
+        locked = self.repo.path / "src" / "locked.zig"
+        git(self.repo.path, "add", "-A")
+        locked.chmod(0)
+        try:
+            locked.read_bytes()
+        except PermissionError:
+            pass
+        else:
+            locked.chmod(0o644)
+            self.skipTest("this user reads a file whatever its mode, as root does")
+        try:
+            result = self.repo.check("compactor", add=False)
+        finally:
+            locked.chmod(0o644)
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(b"boundary check: cannot read src/locked.zig", result.stderr)
+
+    def test_a_check_outside_a_repository_fails(self) -> None:
+        # The callers found the root with git rev-parse, which exited 128.
+        shutil.rmtree(self.repo.path / ".git")
+        for name in FRONT_DOORS:
+            with self.subTest(name):
+                result = self.repo.check(name, add=False)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(b"boundary check: git ls-files failed", result.stderr)
+
+    def test_outside_a_repository_git_s_error_is_the_one_shown(self) -> None:
+        # The gate of #4220: with the module folders gone too, the check named
+        # a missing folder instead of the missing repository.
+        shutil.rmtree(self.repo.path / ".git")
+        shutil.rmtree(self.repo.path / "src" / "core")
+        # mods-store reads the files it names without git, so it has no git
+        # error to show.
+        for name in ("agents", "recovery", "toolbox"):
+            with self.subTest(name):
+                result = self.repo.check(name, add=False)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(b"boundary check: git ls-files failed", result.stderr)
+
+    def test_a_check_runs_in_a_repository_whose_folder_name_ends_in_a_line_break(self) -> None:
+        # The callers' command substitution dropped the line break and
+        # entered a folder that is not there.
+        repo = Repo(self, "repo\n")
+        for name in (*FRONT_DOORS, "mods-store"):
+            with self.subTest(name):
+                result = repo.check(name)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(b"", result.stderr)
+        repo.write({"src/core/agents/inner.zig": "", "src/app.zig": 'const inner = @import("core/agents/inner.zig");\n'})
+        result = repo.check("agents")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/app.zig:1:@import("core/agents/inner.zig")', result.stderr)
+
+    def test_a_check_runs_from_any_folder(self) -> None:
+        for cwd, script in ((self.repo.path / "src", "../scripts/check-agents-boundary.sh"), (self.repo.path / "scripts", "check-agents-boundary.sh")):
+            with self.subTest(cwd=cwd.name):
+                git(self.repo.path, "add", "-A")
+                result = subprocess.run(["bash", script], cwd=cwd, capture_output=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_folder_link_loop_fails_the_check(self) -> None:
+        # The test-review and gate of #4220: Python 3.12 raised RuntimeError
+        # with a traceback, and 3.14 passed the import.
+        self.repo.write({"src/a.zig": 'const x = @import("loopdir/x.zig");\n'})
+        try:
+            (self.repo.path / "src" / "loopdir").symlink_to("loopdir")
+        except OSError:
+            self.skipTest("this file system makes no links")
+        result = self.repo.check("agents")
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(b"boundary check: src/a.zig:1: src/loopdir/x.zig ", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_an_unknown_boundary_is_refused(self) -> None:
+        for argv in ([], ["nothing"]):
+            with self.subTest(argv=argv):
+                result = subprocess.run(["python3", "-B", "-m", "scripts.check_boundaries", *argv], cwd=self.repo.path, capture_output=True)
+                self.assertEqual(2, result.returncode)
+                self.assertIn(b"usage: python3 -B -m scripts.check_boundaries NAME...", result.stderr)
+
+    def test_a_file_a_rule_names_that_is_gone_fails_the_check(self) -> None:
+        # A rule about a file that moved would check nothing.
+        (self.repo.path / "src" / "core" / "mods" / "pins.zig").unlink()
+        result = self.repo.check("mods-store")
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(b"src/core/mods/pins.zig is named in a boundary rule but is not in the tree", result.stderr)
+
+    def test_a_module_folder_or_front_door_that_is_gone_fails_the_check(self) -> None:
+        # The test-review of #4220: a rule about a module that moved checked
+        # nothing and passed.
+        for name, (folder, door) in FRONT_DOORS.items():
+            for gone in (folder, f"{folder}/{door}"):
+                with self.subTest(name, gone=gone):
+                    repo = Repo(self)
+                    target = repo.path / gone
+                    shutil.rmtree(target) if target.is_dir() else target.unlink()
+                    result = repo.check(name)
+                    self.assertEqual(2, result.returncode, result.stderr)
+                    self.assertIn(f"boundary check: {gone} is named in a boundary rule but is not in the tree".encode(), result.stderr)
+
+    def test_a_link_loop_fails_the_check(self) -> None:
+        try:
+            (self.repo.path / "src" / "loop.zig").symlink_to("loop.zig")
+        except OSError:
+            self.skipTest("this file system makes no links")
+        result = self.repo.check("recovery")
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(b"boundary check: cannot read src/loop.zig", result.stderr)
+
+    def test_an_import_path_with_a_nul_byte_fails_the_check(self) -> None:
+        for name, (folder, _) in FRONT_DOORS.items():
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f"{folder}/inner.zig": 'const a = @import("a\\x00b.zig");\n'})
+                result = repo.check(name)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(f"boundary check: {folder}/inner.zig:1: an import path holds a NUL byte".encode(), result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+
+
+class FrontDoorTests(unittest.TestCase):
+    """Code outside a module imports only its front door."""
+
+    def test_a_crossing_into_an_inner_file_with_any_name_is_found(self) -> None:
+        for name, (folder, _) in FRONT_DOORS.items():
+            for literal, file, shown in ODD_NAMES:
+                with self.subTest(name, file=shown):
+                    repo = Repo(self)
+                    repo.write({f"{folder}/{file}": "", "src/tools/bad.zig": f'const odd = @import("{inner_import(folder, literal)}");\n'})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f'src/tools/bad.zig:1:@import("{inner_import(folder, shown)}")'.encode(), result.stderr)
+
+    def test_a_crossing_into_a_subfolder_of_the_module_is_found(self) -> None:
+        # A pattern over the path's text took only a file right in the folder.
+        for name, (folder, _) in FRONT_DOORS.items():
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f"{folder}/sub/deep.zig": "", "src/tools/bad.zig": f'const deep = @import("{inner_import(folder, "sub/deep.zig")}");\n'})
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'src/tools/bad.zig:1:@import("{inner_import(folder, "sub/deep.zig")}")'.encode(), result.stderr)
+
+    def test_a_folder_whose_name_ends_with_the_module_s_is_not_the_module(self) -> None:
+        # A pattern over the path's text took `my_recovery/plan.zig` for a file
+        # of the recovery module (the #3949 deep review).
+        for name, (folder, _) in FRONT_DOORS.items():
+            last = folder.rsplit("/", 1)[1]
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f"src/my_{last}/plan.zig": "", "src/a.zig": f'const plan = @import("my_{last}/plan.zig");\n'})
+                result = repo.check(name)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_link_to_an_inner_file_is_a_crossing(self) -> None:
+        # FXC-2862: a link whose name hides its folder passed the checks that
+        # matched names.
+        for name, (folder, _) in FRONT_DOORS.items():
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f"{folder}/inner.zig": "", "src/app.zig": 'const alias = @import("alias.zig");\n'})
+                try:
+                    (repo.path / "src" / "alias.zig").symlink_to(repo.path / folder / "inner.zig")
+                except OSError:
+                    self.skipTest("this file system makes no links")
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'src/app.zig:1:@import("alias.zig"), a link to {folder}/inner.zig'.encode(), result.stderr)
+
+    def test_code_outside_src_reaches_only_the_front_door_too(self) -> None:
+        # The test-review of #4220: the rule read only src/.
+        for name, (folder, door) in FRONT_DOORS.items():
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f"{folder}/inner.zig": "", "build.zig": f'const door = @import("{folder}/{door}");\nconst inner = @import("{folder}/inner.zig");\n'})
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'\nbuild.zig:2:@import("{folder}/inner.zig")\n'.encode(), result.stderr)
+                self.assertNotIn(b"build.zig:1:", result.stderr)
+
+    def test_a_folder_name_that_holds_an_import_of_an_inner_file_is_no_crossing(self) -> None:
+        for name, (folder, _) in FRONT_DOORS.items():
+            last = folder.rsplit("/", 1)[1]
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f'src/x:1:@import("{last}/inner.zig")/clean.zig': 'const std = @import("std");\n'})
+                result = repo.check(name)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_crossing_from_a_folder_or_file_with_an_odd_name_is_found_and_shown_on_one_line(self) -> None:
+        for name, (folder, _) in FRONT_DOORS.items():
+            for source, shown in (("src/sub:x/bad.zig", "src/sub:x/bad.zig"), ('src/odd:1:@import("std")/bad.zig', 'src/odd:1:@import("std")/bad.zig'), ("src/sub\nx/bad.zig", "src/sub\\x0ax/bad.zig")):
+                with self.subTest(name, source=source):
+                    repo = Repo(self)
+                    target = inner_import(folder, "inner.zig")
+                    repo.write({f"{folder}/inner.zig": "", source: f'const inner = @import("{target}");\n'})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f'\n{shown}:1:@import("{target}")\n'.encode(), result.stderr)
+
+
+class OwnImportsTests(unittest.TestCase):
+    """A module imports only what its rule lets it."""
+
+    def test_a_file_inside_may_import_a_sibling_with_any_name(self) -> None:
+        for name in OWN_ONLY:
+            folder, _ = FRONT_DOORS[name]
+            for literal, file, shown in ODD_NAMES:
+                with self.subTest(name, file=shown):
+                    repo = Repo(self)
+                    repo.write({f"{folder}/{file}": "", f"{folder}/a.zig": f'const odd = @import("{literal}");\n'})
+                    result = repo.check(name)
+                    self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_file_whose_name_holds_import_text_may_import_std(self) -> None:
+        for name, (folder, _) in FRONT_DOORS.items():
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f'{folder}/odd:1:@import("x/a.zig': 'const std = @import("std");\n'})
+                result = repo.check(name)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_link_out_of_the_module_is_an_import_from_outside(self) -> None:
+        for name in OWN_ONLY:
+            folder, _ = FRONT_DOORS[name]
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({"src/core/app/screen.zig": "", f"{folder}/a.zig": 'const screen = @import("screen.zig");\n'})
+                try:
+                    (repo.path / folder / "screen.zig").symlink_to(repo.path / "src" / "core" / "app" / "screen.zig")
+                except OSError:
+                    self.skipTest("this file system makes no links")
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'{folder}/a.zig:1:@import("screen.zig")'.encode(), result.stderr)
+
+    def test_a_link_to_a_file_outside_the_repository_is_an_import_from_outside(self) -> None:
+        # The test-review of #4220: a link whose file is outside the
+        # repository has no repository path, and it passed as the module's own.
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (pathlib.Path(outside.name) / "outside.zig").write_text("")
+        for name in (*OWN_ONLY, "mods-store"):
+            folder = FRONT_DOORS[name][0] if name in FRONT_DOORS else "src/core/mods"
+            source = "src/core/mods/store.zig" if name == "mods-store" else f"{folder}/a.zig"
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({source: 'const out = @import("out.zig");\n'})
+                try:
+                    (repo.path / folder / "out.zig").symlink_to(pathlib.Path(outside.name) / "outside.zig")
+                except OSError:
+                    self.skipTest("this file system makes no links")
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'{source}:1:@import("out.zig")'.encode(), result.stderr)
+
+    def test_the_mod_store_check_reads_each_target_whole(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/core/mods/store.zig": 'const p = @import("pins.zig");\n'})
+        self.assertEqual(0, repo.check("mods-store").returncode)
+        repo.write({"src/core/mods/store.zig": r'const p = @import("std:1:@import(\"pins.zig");' + "\n"})
+        result = repo.check("mods-store")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/core/mods/store.zig:1:@import("std:1:@import("pins.zig")', result.stderr)
+
+
+class NoReachTests(unittest.TestCase):
+    """An agent reaches no screen, also through one file it imports."""
+
+    def setUp(self) -> None:
+        self.repo = Repo(self)
+
+    def one_step(self, files: dict[str, str], expected: str) -> None:
+        self.repo.write({"src/ui/screen.zig": "", **files})
+        result = self.repo.check("agents")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(expected.encode(), result.stderr)
+
+    def test_a_folder_name_that_ends_in_a_line_break_still_leads_to_the_screen(self) -> None:
+        # The #3949 deep review: the shell's command substitution dropped the
+        # line break at the end of the folder's name, so the check looked for
+        # a file that is not there and passed.
+        self.one_step(
+            {"src/core/agents/a.zig": 'const util = @import("../dir\\n/util.zig");\n', "src/core/dir\n/util.zig": 'const screen = @import("../../ui/screen.zig");\n'},
+            'src/core/agents/a.zig:1:@import("../dir\\x0a/util.zig") leads to src/core/dir\\x0a/util.zig:1:@import("../../ui/screen.zig")',
+        )
+
+    def test_a_link_into_the_folder_is_followed_from_the_folder_it_is_in(self) -> None:
+        # The gate of #4220: a link whose real file is in the folder was
+        # skipped, but Zig reads its imports from the link's own folder.
+        try:
+            self.repo.write({"src/core/agents/a.zig": 'const x = @import("../x.zig");\n', "src/core/agents/y.zig": 'const z = @import("../ui/z.zig");\n', "src/ui/z.zig": "", "src/core/ui/z.zig": ""})
+            (self.repo.path / "src" / "core" / "x.zig").symlink_to("agents/y.zig")
+        except OSError:
+            self.skipTest("this file system makes no links")
+        result = self.repo.check("agents")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/core/agents/a.zig:1:@import("../x.zig") leads to src/core/x.zig:1:@import("../ui/z.zig")', result.stderr)
+
+    def test_an_import_from_a_folder_whose_name_has_a_colon_is_followed_from_its_folder(self) -> None:
+        self.one_step(
+            {"src/core/agents/sub:x/a.zig": 'const helper = @import("../../../helper.zig");\n', "src/helper.zig": 'const screen = @import("ui/screen.zig");\n'},
+            'src/core/agents/sub:x/a.zig:1:@import("../../../helper.zig") leads to src/helper.zig:1:@import("ui/screen.zig")',
+        )
+
+    def test_a_target_named_with_import_text_a_quote_or_a_backslash_is_found(self) -> None:
+        for literal, path in (("../../x:1:@import(/../helper.zig", "src/helper.zig"), (r"../../util\"z\".zig", 'src/util"z".zig'), (r"../../util\\z.zig", "src/util\\z.zig")):
+            with self.subTest(path=path):
+                repo = Repo(self)
+                repo.write({"src/x:1:@import(/keep.zig": "", "src/ui/screen.zig": "", "src/core/agents/a.zig": f'const util = @import("{literal}");\n', path: 'const screen = @import("ui/screen.zig");\n'})
+                result = repo.check("agents")
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'leads to {path}:1:@import("ui/screen.zig")'.encode(), result.stderr)
+
+    def test_a_direct_import_of_the_screen_the_terminal_or_main_is_found(self) -> None:
+        for target in ("../../ui/screen.zig", "../terminal/engine.zig", "../../main.zig"):
+            with self.subTest(target):
+                repo = Repo(self)
+                repo.write({"src/ui/screen.zig": "", "src/core/terminal/engine.zig": "", "src/main.zig": "", "src/core/agents/a.zig": f'const x = @import("{target}");\n'})
+                result = repo.check("agents")
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'src/core/agents/a.zig:1:@import("{target}")'.encode(), result.stderr)
+
+
+class ScanTests(unittest.TestCase):
+    """A module that decides never acts above its tests."""
+
+    def test_an_acting_line_prints_its_file_name_safely_on_one_line(self) -> None:
+        acting = 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n'
+        for name in ACTING:
+            folder, _ = FRONT_DOORS[name]
+            for odd, shown in (("ctl\x1b[2J.zig", "ctl\\x1b[2J.zig"), ("line\nbreak.zig", "line\\x0abreak.zig"), ("c1\u0085.zig", "c1\\x85.zig")):
+                with self.subTest(name, file=odd):
+                    repo = Repo(self)
+                    repo.write({f"{folder}/{odd}": acting})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f'\n{folder}/{shown}:3:     std.debug.print("x", .{{}});\n'.encode(), result.stderr)
+                    self.assertFalse(any(byte < 0x20 and byte != 0x0A or byte == 0x7F for byte in result.stderr))
+
+    def test_a_file_with_very_many_findings_is_reported_in_full(self) -> None:
+        for name in ACTING:
+            folder, _ = FRONT_DOORS[name]
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f"{folder}/big.zig": "var a: u8 = 0;\n" * 60_000})
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr[-2000:])
+                self.assertIn(f"\n{folder}/big.zig:60000: var a: u8 = 0;\n".encode(), result.stderr)
+
+    def test_a_thread_local_exported_or_extern_global_is_mutable_state(self) -> None:
+        # The test-review of #4220: only `var` and `pub var` counted.
+        for name in ACTING:
+            folder, _ = FRONT_DOORS[name]
+            for line in ("pub threadlocal var g: u8 = 0;", "threadlocal var g: u8 = 0;", "export var g: u8 = 0;", "pub extern var g: u8;"):
+                with self.subTest(name, line=line):
+                    repo = Repo(self)
+                    repo.write({f"{folder}/state.zig": line + "\n"})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f"{folder}/state.zig:1: {line}".encode(), result.stderr)
+
+    def test_the_scan_stops_at_the_first_test_and_skips_comments(self) -> None:
+        for name in ACTING:
+            folder, _ = FRONT_DOORS[name]
+            with self.subTest(name):
+                repo = Repo(self)
+                repo.write({f"{folder}/plan.zig": '    // std.debug.print in a note\ntest "x" {\n    std.debug.print("x", .{});\n}\n'})
+                self.assertEqual(0, repo.check(name).returncode)
+
+    def test_the_indexer_never_starts_a_process(self) -> None:
+        repo = Repo(self)
+        repo.write({"src/core/indexer/walk.zig": 'test "x" {\n    // fork(\n}\n', "src/tools/filesystem/glob_files.zig": "const c = std.process.Child;\n"})
+        result = repo.check("indexer")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/indexer/walk.zig:2:     // fork(", result.stderr)
+        self.assertIn(b"src/tools/filesystem/glob_files.zig:1: const c = std.process.Child;", result.stderr)
+
+
+class NameFrontDoorTests(unittest.TestCase):
+    """Only toolbox.zig compares a name with the toolbox tool's (the #3890
+    deep review): everyone else asks isCall or isAdvertised."""
+
+    def found(self, text: str, path: str = "src/core/agent/pick.zig") -> subprocess.CompletedProcess[bytes]:
+        repo = Repo(self)
+        repo.write({path: text})
+        return repo.check("toolbox")
+
+    def test_a_compare_with_the_toolbox_name_is_found(self) -> None:
+        cases = {
+            "through the import": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, toolbox.tool_name);\n}\n',
+            "through another name": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return mem.eql(u8, tb.tool_name, n);\n}\n',
+            "through a bound constant": 'const toolbox = @import("../tooling/toolbox.zig");\nconst own_name = toolbox.tool_name;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, own_name);\n}\n',
+            "with the text": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox");\n}\n',
+            "over lines, as zig fmt splits it": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(\n        u8,\n        n,\n        toolbox.tool_name,\n    );\n}\n',
+            "after a test that holds braces in strings": 'test "x" {\n    const s = "{s}";\n    _ = s;\n}\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox");\n}\n',
+            # The test-review of #4227 found the ones below missed.
+            "through a quoted name": 'const @"tb" = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, @"tb".tool_name);\n}\n',
+            "through an import on the next line": 'const tb =\n    @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
+            "through a constant bound to the import's field": 'const own_name = @import("../tooling/toolbox.zig").tool_name;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, own_name);\n}\n',
+            "through the import's field in the call": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, @import("../tooling/toolbox.zig").tool_name);\n}\n',
+            "with the text written with an escape": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "\\x74oolbox");\n}\n',
+            "through a name for std.mem": 'const m = std.mem;\nfn f(n: []const u8) bool {\n    return m.eql(u8, n, "toolbox");\n}\n',
+            "through a name for std.mem.eql": 'const same = std.mem.eql;\nfn f(n: []const u8) bool {\n    return same(u8, n, "toolbox");\n}\n',
+            "with std.mem on its own line": 'fn f(n: []const u8) bool {\n    return std.mem\n        .eql(u8, n, "toolbox");\n}\n',
+            # Its second run found the ones below missed.
+            "with the text written with a long escape": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "\\u{' + "0" * 60 + '74}oolbox");\n}\n',
+            "through a constant bound to a bound constant": 'const toolbox = @import("../tooling/toolbox.zig");\nconst a = toolbox.tool_name;\nconst b = a;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, b);\n}\n',
+            # The gate of #4227 found a var missed: only const counted.
+            "through a var": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    var own = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, n, own);\n}\n',
+            # The type is not []const u8 here: with u8 the old check took u8
+            # as the name, and every compare names u8, so it passed by chance.
+            "through a typed var": 'const toolbox = @import("../tooling/toolbox.zig");\nconst Byte = u8;\nfn f(n: []const u8) bool {\n    var own: []const Byte = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, own, n);\n}\n',
+            "through a comptime var": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    comptime var own = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, n, own);\n}\n',
+            "through a var bound to the import": 'fn f(n: []const u8) bool {\n    var tb = @import("../tooling/toolbox.zig");\n    _ = &tb;\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                result = self.found(text)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(b"\nsrc/core/agent/pick.zig:", result.stderr)
+                self.assertIn(b": return ", result.stderr)
+
+    def test_what_is_no_compare_with_the_toolbox_name_passes(self) -> None:
+        cases = {
+            "isCall": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return toolbox.isCall(n);\n}\n',
+            "a test": 'test "x" {\n    try std.testing.expect(std.mem.eql(u8, "toolbox", "toolbox"));\n}\n',
+            "a comment": '// std.mem.eql(u8, n, "toolbox")\nfn f() void {}\n',
+            "another text": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox_x");\n}\n',
+            "another file's field of that name": 'fn f(call: anytype, n: []const u8) bool {\n    return std.mem.eql(u8, n, call.tool_name);\n}\n',
+            "the name as data": 'const toolbox = @import("../tooling/toolbox.zig");\nconst names = [_][]const u8{toolbox.tool_name};\n',
+            # The test-review of #4227 found the ones below flagged.
+            "a comment in a call": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    return std.mem.eql(\n        u8,\n        a, // toolbox.tool_name is not compared here\n        b,\n    );\n}\n',
+            "a call written in a string": 'const doc = "std.mem.eql(u8, n, toolbox.tool_name) and \\"toolbox\\"";\n',
+            "a call written in a multiline string": 'const doc =\n    \\\\std.mem.eql(u8, n, "toolbox")\n;\n',
+            # Its second run found the one below flagged: a constant bound in
+            # one function holds only there.
+            "a name bound in another function": 'const toolbox = @import("../tooling/toolbox.zig");\nfn a(n: []const u8) bool {\n    const tn = toolbox.tool_name;\n    return toolbox.isCall(n) and tn.len > 0;\n}\nfn b(tn: []const u8) bool {\n    return std.mem.eql(u8, tn, "x");\n}\n',
+            # The gate of #4227 found the ones below flagged: in `[]const u8`
+            # const qualifies the pointer, and the check took u8 as the name.
+            "a typed constant, and a compare of other names": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    const own: []const u8 = toolbox.tool_name;\n    return toolbox.isCall(own) and std.mem.eql(u8, a, b);\n}\n',
+            "a typed var, and a compare of other names": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    var own: []const u8 = toolbox.tool_name;\n    _ = &own;\n    return toolbox.isCall(own) and std.mem.eql(u8, a, b);\n}\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                result = self.found(text)
+                self.assertEqual(0, result.returncode, result.stderr)
+        result = self.found('pub const tool_name = "toolbox";\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tool_name);\n}\n', "src/core/tooling/toolbox.zig")
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_byte_that_is_not_utf8_in_a_string_or_a_path_is_read_as_a_byte(self) -> None:
+        # The second test-review run of #4227: the decoder raised
+        # UnicodeEncodeError and the check exited with a traceback.
+        for text, code in (
+            (b'const toolbox = @import("../tooling/toolbox.zig");\nconst s = "a\xffb";\n', 0),
+            (b'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, toolbox.tool_name) and n[0] == "\xff"[0];\n}\n', 1),
+            (b'const x = @import("a\xff.zig");\nconst toolbox = @import("../tooling/toolbox.zig");\n', 0),
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/agent/pick.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(code, result.returncode, result.stderr)
+                self.assertNotIn(b"Traceback", result.stderr)
+
+    def test_the_rule_needs_toolbox_zig(self) -> None:
+        repo = Repo(self)
+        (repo.path / "src" / "core" / "tooling" / "toolbox.zig").unlink()
+        result = repo.check("toolbox")
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertIn(b"src/core/tooling/toolbox.zig is named in a boundary rule but is not in the tree", result.stderr)
+
+
+class RulesTests(unittest.TestCase):
+    def test_every_check_script_runs_its_rule(self) -> None:
+        scripts = {path.name for path in (ROOT / "scripts").glob("check-*-boundary.sh")} - {"check-libfx-boundary.sh"}
+        self.assertEqual({f"check-{name}-boundary.sh" for name in check_boundaries.RULES}, scripts)
+        for name in check_boundaries.RULES:
+            with self.subTest(name):
+                text = (ROOT / "scripts" / f"check-{name}-boundary.sh").read_text(encoding="utf-8")
+                self.assertIn(f"exec python3 -B -m scripts.check_boundaries {name}\n", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

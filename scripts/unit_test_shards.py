@@ -37,6 +37,8 @@ import re
 import sys
 from collections import defaultdict
 
+from scripts.zig_imports import WHITESPACE, display, import_paths
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
 BUILD_ZIG = REPO_ROOT / "build.zig"
@@ -94,14 +96,19 @@ OUTSIDE_FX_TESTS = {
     "core/session_manager/session": "zig build test-session-manager",
     "core/session_manager/storage": "zig build test-session-manager",
     "core/session_manager/storage_fault": "zig build test-session-manager (hooks)",
+    "core/session_manager/testing_allocator": "zig build test-session-manager",
+    "core/session_manager/testing_corpus": "zig build test-session-manager",
     "core/session_manager/trace": "zig build test-session-manager (hooks)",
     "fuzz_seed": "its own module in zig build test",
     "core/flight_recorder/lab": "zig build test-flight-recorder-lab",
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
 
-# A named test: `test "description"` or `test identifier`.
-_NAMED_TEST = re.compile(r'^\s*test\s+(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+# A named test: `test "description"` or `test identifier`. A description that
+# is not closed on its line names no test, and the indent before `test` stays
+# on its line: one that crossed lines would rescan every blank line after each
+# line start, which is quadratic.
+_NAMED_TEST = re.compile(rf'^[ \t]*test{WHITESPACE}+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
 
 
 def _named_tests(path: pathlib.Path) -> list[str]:
@@ -197,12 +204,13 @@ def problems(files: dict[str, int], count: int, names: dict[str, list[str]] | No
     shard with no tests. Without `names`, it checks each file's test name
     prefix only."""
     shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count)]
+    non_empty = [(i, shard) for i, shard in enumerate(shard_filters) if shard]
     found = []
     for namespace in files:
         prefix = test_name_prefix(namespace)
         for description in (names or {}).get(namespace, [""]):
             name = prefix + description
-            selecting = [i for i, shard in enumerate(shard_filters) if any(f in name for f in shard)]
+            selecting = [i for i, shard in non_empty if any(f in name for f in shard)]
             if len(selecting) != 1:
                 found.append(f"src/{namespace}.zig: test {name!r} is selected by shards {selecting}")
     for index, shard in enumerate(shard_filters):
@@ -245,7 +253,8 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     path = src / IMPORTS_FILE
     if not path.is_file():
         return [f"src/{IMPORTS_FILE} is missing"]
-    text = path.read_text(encoding="utf-8")
+    # The file keeps its bytes, so a line that is not UTF-8 is named, not a crash.
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
     fix = f"run python3 -m scripts.unit_test_shards imports > src/{IMPORTS_FILE}"
     listed = _IMPORT_LINE.findall(text)
     found = []
@@ -260,9 +269,6 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
         elif name not in test_paths:
             found.append(f"src/{IMPORTS_FILE} imports src/{name}, which has no named tests: {fix}")
     return found
-
-
-_ZIG_IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)')
 
 
 # A string on one line, which a comment marker may sit inside, or a Zig `//`
@@ -306,10 +312,19 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
             reachable.add(current.relative_to(src_resolved).as_posix())
         except ValueError:
             continue
-        code = _without_comments(current.read_text(encoding="utf-8", errors="replace"), _ZIG_COMMENT)
-        for rel in _ZIG_IMPORT.findall(code):
-            target = (current.parent / rel).resolve()
-            if target not in seen and target.is_file():
+        # The reader every repository script uses, so space, comments, and
+        # zig fmt's trailing comma inside the call never hide an import.
+        for _, rel in import_paths(current.read_text(encoding="utf-8", errors="replace")):
+            if not rel.endswith(".zig"):
+                continue
+            try:
+                target = (current.parent / rel).resolve()
+                found = target not in seen and target.is_file()
+            except (OSError, ValueError):
+                # A path with a NUL or a lone surrogate names no file; Zig
+                # rejects it too.
+                continue
+            if found:
                 queue.append(target)
     return reachable
 
@@ -369,11 +384,27 @@ def outside_problems(
     return found
 
 
+MAX_SHARD_DIGITS = 4
+MAX_SHARD_ERROR_PREVIEW = 40
+
+
+def error_preview(text: str) -> str:
+    """Truncate long raw CLI input for error messages."""
+    if len(text) <= MAX_SHARD_ERROR_PREVIEW:
+        return text
+    return f"{text[:MAX_SHARD_ERROR_PREVIEW - 3]}..."
+
+
 def usage_error(argv: list[str]) -> str | None:
     """Why the shard index or count in `argv` is not usable, if it is not."""
     numbers = argv[2:]
     if not all(re.fullmatch(r"-?[0-9]+", value) for value in numbers):
-        return f"the shard index and count must be whole numbers, not {' '.join(numbers)}"
+        return f"the shard index and count must be whole numbers, not {error_preview(' '.join(numbers))}"
+    if any(len(value.removeprefix("-")) > MAX_SHARD_DIGITS for value in numbers):
+        return (
+            f"the shard index and count must be at most {MAX_SHARD_DIGITS} digits, "
+            f"not {error_preview(' '.join(numbers))}"
+        )
     count = int(numbers[-1])
     if count < 1:
         return "the shard count must be at least 1"
@@ -386,7 +417,7 @@ def main(argv: list[str]) -> int:
     if (len(argv) == 4 and argv[1] == "filters") or (len(argv) == 3 and argv[1] == "check"):
         problem = usage_error(argv)
         if problem is not None:
-            print(f"error: {problem}", file=sys.stderr)
+            print(f"error: {display(problem)}", file=sys.stderr)
             print(__doc__, file=sys.stderr)
             return 2
     return run(argv)
@@ -401,8 +432,9 @@ def run(argv: list[str]) -> int:
         names = test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
         found = imports_problems(SRC, files) + outside_problems() + problems(files, int(argv[2]), names)
+        # A problem names paths and imports from the repository.
         for line in found:
-            print(line, file=sys.stderr)
+            print(display(line), file=sys.stderr)
         return 1 if found else 0
     if len(argv) == 2 and argv[1] == "imports":
         sys.stdout.write(imports_text(test_files()))

@@ -5,6 +5,7 @@
 //! and the request for the server's model list. Each protocol's adapter
 //! builds the body and reads the reply.
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const build_options = @import("build_options");
 const client_mod = @import("client.zig");
 const chat_codec = @import("chat_completions_protocol.zig");
@@ -120,8 +121,23 @@ fn headerNamed(headers: []const std.http.Header, name: []const u8) bool {
 }
 
 fn maskOne(alloc: Allocator, detail: []u8, value: []const u8) Allocator.Error![]u8 {
-    defer alloc.free(detail);
+    defer secret.zeroAndFree(alloc, detail);
     return chat_codec.redact_error_detail(alloc, detail, value);
+}
+
+test "maskOne wipes the detail it replaces, echoed credential included" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    const echoed = try alloc.dupe(u8, "{\"error\":{\"message\":\"bad SECRET_MARK\"}}");
+    alloc.free(try maskOne(alloc, echoed, "SECRET_MARK"));
+    const escaped = try alloc.dupe(u8, "{\"error\":{\"message\":\"bad \\u0053ECRET_MARK\"}}");
+    alloc.free(try maskOne(alloc, escaped, "SECRET_MARK"));
+    const filler: [3000]u8 = @splat('x');
+    const long_text = try std.testing.allocator.print("{{\"error\":{{\"message\":\"bad SECRET_MARK {s}\"}}}}", .{filler[0..]});
+    defer std.testing.allocator.free(long_text);
+    alloc.free(try maskOne(alloc, try alloc.dupe(u8, long_text), "SECRET_MARK"));
+    try scan.expectWiped();
 }
 
 fn expired(deadline: std.Io.Clock.Timestamp) bool {
@@ -234,7 +250,7 @@ fn post(
 ) !streams.Result {
     const url = try definition.request_url(alloc);
     defer alloc.free(url);
-    const authorization = if (token) |value| try alloc.print("Bearer {s}", .{value}) else null;
+    const authorization = if (token) |value| try secret.allocPrint(alloc, "Bearer {s}", .{value}) else null;
     defer if (authorization) |value| secret.zeroAndFree(alloc, value);
     var uri = try std.Uri.parse(url);
     uri.scheme = if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) "https" else if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) "http" else return error.UnsupportedUriScheme;
@@ -498,7 +514,7 @@ pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsR
     };
     var ids: std.ArrayList([]u8) = .empty;
     errdefer freeIds(alloc, &ids);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: collections.StringArrayMap(void) = .empty;
     defer seen.deinit(alloc);
     for (list.items) |entry| {
         if (entry != .object) continue;

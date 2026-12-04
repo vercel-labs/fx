@@ -6,6 +6,8 @@
 //! a masked entry field and never reaches the composer.
 
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const host_target = @import("../hosts/target.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("provider_catalog.zig");
@@ -22,11 +24,12 @@ pub const Method = enum {
     api_key,
 };
 
-pub const max_provider_options = provider_catalog.entries.len;
+pub const max_provider_options = provider_catalog.entries.len + configured_provider.max_providers;
 const max_method_options = 2;
-/// The team column lists at most this many teams; accounts beyond it see the
-/// first 128 and can still change teams through the sign-in flow.
-pub const max_team_options = 128;
+/// The team column lists at most this many teams: the 10 pages of 20 teams
+/// that fx reads from `/v2/teams` (`login_flow.max_team_pages`). A longer
+/// list shows its first 200, and the default row is one of them.
+pub const max_team_options = 200;
 pub const max_column_options = @max(max_team_options, @max(max_provider_options, max_method_options));
 
 /// The API key column shows a cursor bar and one bullet per typed byte, or a
@@ -113,20 +116,44 @@ pub fn parseMethod(value: []const u8) ?Method {
     return null;
 }
 
+/// The WASM runtime cannot sign in to Grok or Google, so its lists leave them out.
 fn providerVisible(id: model_provider.ProviderId) bool {
     if (comptime host_target.is_wasm) return id != .grok and id != .google;
     return true;
 }
 
-/// Writes the visible provider slugs into `out` and returns how many landed.
-pub fn providerOptions(out: *[max_provider_options][]const u8) usize {
-    var count: usize = 0;
-    for (&provider_catalog.entries) |*entry| {
-        if (!providerVisible(entry.id)) continue;
-        out[count] = entry.slug;
-        count += 1;
+/// The providers a person can choose on this host, in catalog order.
+pub const visible_providers: []const model_provider.ProviderId = blk: {
+    var ids: []const model_provider.ProviderId = &.{};
+    for (provider_catalog.entries) |entry| {
+        if (providerVisible(entry.id)) ids = ids ++ [_]model_provider.ProviderId{entry.id};
     }
-    return count;
+    break :blk ids;
+};
+
+/// `visible_providers` without Google, for a profile that leaves
+/// `experimental.google` off.
+pub const visible_providers_without_google: []const model_provider.ProviderId = blk: {
+    var ids: []const model_provider.ProviderId = &.{};
+    for (visible_providers) |id| {
+        if (id != .google) ids = ids ++ [_]model_provider.ProviderId{id};
+    }
+    break :blk ids;
+};
+
+/// The providers this process offers, in catalog order. Every provider list
+/// reads it: `/provider`, `/login`, the `fx login` question, the setup picker,
+/// and ACP. While `experimental.google` is off, Google is left out as the WASM
+/// host leaves it out.
+pub fn offeredProviders() []const model_provider.ProviderId {
+    return if (experiments.on(.google)) visible_providers else visible_providers_without_google;
+}
+
+/// Writes the offered provider slugs into `out` and returns how many landed.
+pub fn providerOptions(out: *[max_provider_options][]const u8) usize {
+    const offered = offeredProviders();
+    for (offered, 0..) |id, index| out[index] = provider_catalog.find(id).slug;
+    return offered.len;
 }
 
 pub fn providerMethods(id: model_provider.ProviderId) []const Method {
@@ -232,4 +259,16 @@ test "provider options follow the catalog order" {
         &[_][]const u8{ "vercel", "google", "codex", "grok" };
     try std.testing.expectEqual(expected.len, count);
     for (expected, buf[0..count]) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "with experimental.google off, no provider list offers google" {
+    try std.testing.expectEqual(visible_providers.len, offeredProviders().len);
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    for (offeredProviders()) |id| try std.testing.expect(id != .google);
+    try std.testing.expectEqual(visible_providers.len - @intFromBool(!host_target.is_wasm), offeredProviders().len);
+    var buf: [max_provider_options][]const u8 = undefined;
+    const count = providerOptions(&buf);
+    for (buf[0..count]) |slug| try std.testing.expect(!std.mem.eql(u8, slug, "google"));
+    try std.testing.expectEqualStrings("vercel", buf[0]);
 }

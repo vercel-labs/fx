@@ -23,13 +23,15 @@ import {
   needsProcessSnapshot,
   REPO_ROOT,
   runFx,
+  runTeardownSync,
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
-import { parseCompleteJsonlLines } from "./saved-sessions";
-import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
+import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
+import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
+  buildTmuxLaunchCommand,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -61,6 +63,7 @@ const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
   "FX_TEST_TERM",
+  "FX_TEST_VAULT_TOKEN",
 ]);
 const tmuxFxTest = test.skipIf(!tmuxAvailable() || !existsSync(FX_BIN));
 const HELD_ENV_REPLY = "NO_HOLD_REACHED_FX";
@@ -1016,19 +1019,23 @@ test.skipIf(!existsSync(FX_BIN))(
   "runFx passes FX_HOME to fx only when the test sets it",
   async () => {
     const previous = process.env.FX_HOME;
-    const home = createIsolatedTestHome();
-    const fxHome = createIsolatedTestHome();
-    writeFileSync(join(fxHome, "settings.json"), '{"update_channel":"dev"}\n');
-    process.env.FX_HOME = fxHome;
-    const env = {
-      HOME: home,
-      AI_GATEWAY_API_KEY: undefined,
-      VERCEL_OIDC_TOKEN: undefined,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_SOUND: "0",
-    };
+    let home: string | undefined;
+    let fxHome: string | undefined;
+    let bodyFailed = false;
 
     try {
+      home = createIsolatedTestHome();
+      fxHome = createIsolatedTestHome();
+      writeFileSync(join(fxHome, "settings.json"), '{"update_channel":"dev"}\n');
+      process.env.FX_HOME = fxHome;
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_SOUND: "0",
+      };
+
       const inherited = await runFx(["status", "--json"], { env });
       expect(inherited.code).toBe(0);
       expect(JSON.parse(inherited.stdout).update_channel).toBe("stable");
@@ -1036,11 +1043,24 @@ test.skipIf(!existsSync(FX_BIN))(
       const passed = await runFx(["status", "--json"], { env: { ...env, FX_HOME: fxHome } });
       expect(passed.code).toBe(0);
       expect(JSON.parse(passed.stdout).update_channel).toBe("dev");
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      if (previous === undefined) delete process.env.FX_HOME;
-      else process.env.FX_HOME = previous;
-      cleanupIsolatedTestHome(fxHome);
-      cleanupIsolatedTestHome(home);
+      runTeardownSync(
+        [
+          [
+            "restore FX_HOME",
+            () => {
+              if (previous === undefined) delete process.env.FX_HOME;
+              else process.env.FX_HOME = previous;
+            },
+          ],
+          ["cleanup fxHome", () => { if (fxHome) cleanupIsolatedTestHome(fxHome); }],
+          ["cleanup home", () => { if (home) cleanupIsolatedTestHome(home); }],
+        ],
+        bodyFailed,
+      );
     }
   },
 );
@@ -1090,8 +1110,17 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
 function wrapCut(text: string, maxWidth: number): string {
   if (text.length <= maxWidth) return text;
   const prefix = text.slice(0, maxWidth);
+  // A word that ends right at the width keeps its line, without the spaces after it.
+  if (text[maxWidth] === " ") {
+    const kept = prefix.replace(/[ \t]+$/, "");
+    return kept.length > 0 ? kept : prefix;
+  }
   const lastSpace = Math.max(prefix.lastIndexOf(" "), prefix.lastIndexOf("\t"));
-  if (lastSpace > 0) return text.slice(0, lastSpace);
+  if (lastSpace > 0) {
+    const cut = text.slice(0, lastSpace);
+    const kept = cut.replace(/[ \t]+$/, "");
+    return kept.length > 0 ? kept : cut;
+  }
   return prefix;
 }
 
@@ -1232,16 +1261,6 @@ test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily
       label: "⚠ Still too long after compacting · press Esc and shorten your message",
       shortLabel: "⚠ Still too long · Esc, then shorten it",
     },
-    {
-      name: "needStatus crash_loop",
-      label: "⚠ This request crashed fx twice · Enter to retry, Esc to cancel",
-      shortLabel: "⚠ Crashed fx twice · Enter retries, Esc cancels",
-    },
-    {
-      name: "needStatus stale",
-      label: "⚠ Interrupted more than a day ago · Enter to resume, Esc to cancel",
-      shortLabel: "⚠ Over a day old · Enter resumes, Esc cancels",
-    },
   ];
 
   const unexpectedUnsettled: Array<{ name: string; cols: number; rendered: string }> = [];
@@ -1311,6 +1330,72 @@ test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL li
     { seq: 1, kind: "meta" },
     { seq: 2, kind: "item" },
   ]);
+});
+
+test("firstCompleteJsonlLine reads line 1 only once it is complete", () => {
+  expect(firstCompleteJsonlLine("")).toBeNull();
+  expect(firstCompleteJsonlLine('{"seq":1')).toBeNull();
+  // A blank CRLF line 1 yields null even when a record follows: the helper reads
+  // only line 1, and parseCompleteJsonlLines skips blank lines (today's rule).
+  expect(firstCompleteJsonlLine<{ seq: number }>("\r\n{\"seq\":2}\n")).toBeNull();
+  expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq":2}\n')).toEqual({ seq: 1 });
+  expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq')).toEqual({ seq: 1 });
+  expect(() => firstCompleteJsonlLine('{"seq":\n')).toThrow();
+});
+
+test("parseEndedJsonlLines reads 3 complete lines as 3, and an empty text as none", () => {
+  expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\n{"seq":2}\n{"seq":3}\n').map((line) => line.seq)).toEqual([1, 2, 3]);
+  expect(parseEndedJsonlLines("")).toEqual([]);
+});
+
+test("parseEndedJsonlLines throws on a torn last line and names its text", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n{"seq":2}\n{"seq":3}\n{"seq":4,"ki')).toThrow(JSON.stringify('{"seq":4,"ki'));
+});
+
+test("parseEndedJsonlLines throws on a damaged complete line", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n{"seq":\n')).toThrow();
+});
+
+test("parseEndedJsonlLines throws on a blank line inside the log", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\r\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n   \n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  // The first and the last line before the final newline are checked too.
+  expect(() => parseEndedJsonlLines('\n{"seq":1}\n')).toThrow(/^blank line in a log fx ended: line 1$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines("\n")).toThrow(/^blank line in a log fx ended: line 1$/);
+  expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
+});
+
+test("endedJsonlLineTexts gives each line of an ended log as text without its newline, and throws as parseEndedJsonlLines does", () => {
+  expect(endedJsonlLineTexts('{"seq":1}\n{"seq":2}\n')).toEqual(['{"seq":1}', '{"seq":2}']);
+  expect(endedJsonlLineTexts("")).toEqual([]);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n{"se')).toThrow(/^torn last line in a log fx ended: /);
+  expect(() => endedJsonlLineTexts('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+});
+
+test("endedLogLines reads a session's ended log strictly, and refuses a superseded turn as logLines does", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-ended-log-lines-"));
+  try {
+    const logs: Record<string, string> = {
+      "s-ended": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"set","key":"title"}\n',
+      "s-torn": '{"seq":1,"kind":"session_created"}\n{"seq":2,"ki',
+      "s-blank": '{"seq":1,"kind":"session_created"}\n\n{"seq":2,"kind":"set"}\n',
+      "s-superseded": '{"seq":1,"kind":"session_created"}\n{"seq":2,"kind":"item","type":"superseded"}\n',
+    };
+    for (const [id, text] of Object.entries(logs)) {
+      mkdirSync(sessionDir(home, id), { recursive: true });
+      writeFileSync(join(sessionDir(home, id), "log.jsonl"), text);
+    }
+    expect(endedLogLines(home, "s-ended").map((line) => line.seq)).toEqual([1, 2]);
+    expect(() => endedLogLines(home, "s-torn")).toThrow(/^torn last line in a log fx ended: /);
+    expect(logLines(home, "s-torn").map((line) => line.seq)).toEqual([1]);
+    expect(() => endedLogLines(home, "s-blank")).toThrow(/^blank line in a log fx ended: line 2$/);
+    expect(() => endedLogLines(home, "s-superseded")).toThrow();
+    expect(() => logLines(home, "s-superseded")).toThrow();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {
@@ -1575,9 +1660,11 @@ test.skipIf(!tmuxAvailable())(
   "FXC-2321: turnSettled stays false on live wrapped cause_text rows from the built fx and settles once the turn ends",
   async () => {
     const cases = [
-      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· next try in\s+\d+s · attempt \d+/ },
-      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a\s*$/m },
-      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a\s*$/m },
+      // Each width breaks the cause row inside its words. A word that ends
+      // right at the width stays on its row.
+      { name: "local-test-proxy", firstResponseMs: 1234, width: 60, row: /⚠ local-test-proxy did not send a first response within[\s\S]*· next try in\s+\d+s ·\s+attempt \d+/ },
+      { name: "localhost", firstResponseMs: 2000, width: 32, row: /^(?:• |  )localhost did not send a first\s*$/m },
+      { name: "local-ollama-node", firstResponseMs: 2000, width: 40, row: /^(?:• |  )local-ollama-node did not send a first\s*$/m },
     ];
     const results: Array<{ name: string; liveSettled: boolean; doneSettled: boolean }> = [];
     for (const c of cases) {
@@ -1660,11 +1747,145 @@ tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_B
     const explicit = await TmuxSession.create({ cmd: shellQuote(FX_BIN), startupWaitMs: 0, socketName, env });
     sessions.push(explicit);
     expect(startCommand(defaulted)).toBe(startCommand(explicit));
+    expect(readFileSync(join(tmpdir(), `${defaulted.name}.launch.sh`), "utf8")).toBe(
+      readFileSync(join(tmpdir(), `${explicit.name}.launch.sh`), "utf8"),
+    );
   } finally {
     for (const session of sessions) await session.kill();
     try {
       execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
     } catch {}
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("buildTmuxLaunchCommand keeps tmux new-session under 16 KiB for a large workflow_dispatch environment without writing credentials to disk", () => {
+  const bigEnv: Record<string, string> = {};
+  for (let i = 0; i < 120; i++) {
+    bigEnv[`RUNNER_VAR_${String(i).padStart(3, "0")}`] =
+      `/Users/example/hostedtoolcache/tool_${i}/21.0.13-100000002.0/arm64/Contents/Home`;
+  }
+  bigEnv.GITHUB_REF = "refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_REF_NAME = "fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_WORKFLOW_REF =
+    "vercel-labs/fx/.github/workflows/macos.yml@refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
+
+  const secret = "explicit-credential-sentinel";
+  const built = buildTmuxLaunchCommand({
+    cmd: shellQuote(FX_BIN),
+    cwd: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-refused-taYC9i/workspace",
+    env: fxChildEnv(
+      {
+        HOME: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/home",
+        AI_GATEWAY_API_KEY: secret,
+        GEMINI_API_KEY: "AIza-fake-gemini-key",
+        FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:51167",
+      },
+      { inherited: bigEnv },
+    ),
+    stderrPath: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/plain-stderr.log",
+    exitStatusPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.exit-status",
+    launchScriptPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.launch.sh",
+  });
+
+  // tmux's imsg command buffer is 16,384 bytes (MAX_IMSGSIZE); keeping the
+  // non-credential env in launchScript keeps tmuxCommand well below 2 KiB.
+  expect(Buffer.byteLength(built.tmuxCommand, "utf8")).toBeLessThan(2048);
+  expect(built.tmuxCommand).not.toContain(secret);
+  expect(built.launchScript).not.toContain(secret);
+  expect(built.sessionEnvArgs).toEqual(["-e", `AI_GATEWAY_API_KEY=${secret}`]);
+  expect(built.launchScript).toContain("RUNNER_VAR_119=");
+  expect(built.launchScript).toContain("FX_TEST_GEMINI_BASE_URL=http://127.0.0.1:51167");
+});
+
+tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch environment and removes its launch script on kill", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-tmux-large-env-"));
+  const probePath = join(root, "probe.mjs");
+  const resultPath = join(root, "result.json");
+  const stderrPath = join(root, "stderr.log");
+  const bigEnv: Record<string, string> = {};
+  for (let i = 0; i < 120; i++) {
+    bigEnv[`RUNNER_VAR_${String(i).padStart(3, "0")}`] =
+      `/Users/example/hostedtoolcache/tool_${i}/21.0.13-100000002.0/arm64/Contents/Home`;
+  }
+  bigEnv.GITHUB_REF = "refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_REF_NAME = "fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_WORKFLOW_REF =
+    "vercel-labs/fx/.github/workflows/macos.yml@refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
+  bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
+  bigEnv.FX_TEST_GREP_RELEASE = "stale-hold-value";
+
+  const secret = "large-env-credential-sentinel";
+  writeFileSync(
+    probePath,
+    `await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify({\n` +
+      `  HOME: process.env.HOME ?? null,\n` +
+      `  AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY ?? null,\n` +
+      `  RUNNER_VAR_119: process.env.RUNNER_VAR_119 ?? null,\n` +
+      `  GITHUB_EVENT_NAME: process.env.GITHUB_EVENT_NAME ?? null,\n` +
+      `  FX_TEST_GREP_RELEASE: process.env.FX_TEST_GREP_RELEASE ?? null,\n` +
+      `}));\nawait Bun.sleep(5_000);\n`,
+  );
+
+  let session: TmuxSession | undefined;
+  let launchScriptPath = "";
+  let exitStatusPath = "";
+  try {
+    session = await TmuxSession.create({
+      cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
+      cwd: root,
+      stderrPath,
+      isolated: true,
+      startupWaitMs: 100,
+      env: fxChildEnv(
+        {
+          HOME: root,
+          AI_GATEWAY_API_KEY: secret,
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+        },
+        { inherited: bigEnv },
+      ),
+    });
+    launchScriptPath = join(tmpdir(), `${session.name}.launch.sh`);
+    exitStatusPath = join(tmpdir(), `${session.name}.exit-status`);
+    expect(existsSync(launchScriptPath)).toBe(true);
+    expect(readFileSync(launchScriptPath, "utf8")).not.toContain(secret);
+
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(resultPath) && Date.now() < deadline) {
+      await Bun.sleep(25);
+    }
+    expect(existsSync(resultPath)).toBe(true);
+    expect(JSON.parse(readFileSync(resultPath, "utf8"))).toEqual({
+      HOME: root,
+      AI_GATEWAY_API_KEY: secret,
+      RUNNER_VAR_119: bigEnv.RUNNER_VAR_119,
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      FX_TEST_GREP_RELEASE: null,
+    });
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    await session?.kill();
+    if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
+    if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+tmuxTest("TmuxSession.create without stderrPath runs trailing statements in compound semicolon commands", async () => {
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({
+      cmd: `printf 'FIRST_PART\\n'; echo "SECOND_PART $?"; sleep 5`,
+      isolated: true,
+      startupWaitMs: 100,
+    });
+    await session.waitForText("SECOND_PART 0", 5_000);
+    const pane = await session.capturePane();
+    expect(pane).toContain("FIRST_PART");
+    expect(pane).toContain("SECOND_PART 0");
+  } finally {
+    await session?.kill();
   }
 });

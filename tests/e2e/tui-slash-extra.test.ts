@@ -16,12 +16,13 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
 } from "../evals/eval-helpers";
-import { readTrace } from "./tui-render-assertions";
+import { catalogMenuItemCount, readTrace } from "./tui-render-assertions";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   hasEmptyComposer,
+  isComposerLine,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -242,7 +243,708 @@ describe.skipIf(!tmuxAvailable())("tui: credits slash command", () => {
   );
 });
 
+describe.skipIf(!tmuxAvailable())("tui: copy history", () => {
+  test(
+    "recalling /copy leaves Up available for older history",
+    async () => {
+      const home = createIsolatedTestHome();
+      try {
+        session = await TmuxSession.create({ env: { HOME: home } });
+        await session.waitForComposer(10_000);
+        await session.sendText("/copy older");
+        await session.waitForText("No assistant reply to copy.", 5_000);
+        await session.sendText("/copy");
+        await session.waitForPane((pane) => (pane.match(/No assistant reply to copy\./g) ?? []).length >= 2, 5_000);
+        await session.sendKeys("Up");
+        await session.waitForPane((pane) => pane.split("\n").filter(isComposerLine).at(-1)?.includes("/copy") ?? false, 5_000);
+        await session.sendKeys("Up");
+        await session.sendKeys("Up");
+        await session.waitForPane((pane) => pane.split("\n").filter(isComposerLine).at(-1)?.includes("/copy older") ?? false, 5_000);
+        expect(session.isAlive()).toBe(true);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+});
+
 describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard host", () => {
+  test(
+    "/copy picker lists session targets, filters, completes, and survives resize",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const stderrPath = join(home, "stderr.log");
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      const replies = [
+        "Ancient reply\n```\nextinctzzzz\n```",
+        "Command reply\n```sh\nfind . -name ...\n```",
+        "Table reply\n| A | B | C |\n| - | - | - |\n| 1 | 2 | 3 |\n",
+        "Newer reply\n```\nnewer code\n```\n> Once upon a time...\n> the end\n\n" +
+          Array.from({ length: 40 }, (_, i) => `\`\`\`\nitem_${i}\n\`\`\`\n`).join("\n"),
+      ];
+      let request = 0;
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(replies[request++]));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("/copy");
+        await session.waitForText("No assistant reply to copy.", 5_000);
+        await session.waitForComposer(10_000);
+        for (const [i, marker] of ["Ancient reply", "Command reply", "Table reply", "item_39"].entries()) {
+          await session.sendText(`reply ${i}`);
+          await session.waitForText(marker, 10_000);
+          await session.waitForComposer(10_000);
+        }
+
+        await session.sendLiteral("/copy");
+        await session.waitForText("all", 5_000);
+        await session.resizeWindow(70, 20);
+        await session.waitForText("all", 5_000);
+        await session.sendLiteral(" code_newer");
+        await session.waitForText("code_newer_code", 5_000);
+        await session.sendKeys("Tab");
+        await session.waitForText("/copy code_newer_code", 5_000);
+        await session.sendKeys("Enter");
+        await session.waitForText("Copied to clipboard.", 5_000);
+        expect(readFileSync(capturePath, "utf8")).toBe("newer code\n");
+
+        // Up wraps to the final target, past all 40 code blocks in the newest reply.
+        rmSync(capturePath);
+        await session.sendLiteral("/copy ");
+        await session.sendKeys("Up");
+        await session.waitForText("cmd_find_name", 5_000);
+        await session.sendKeys("Tab");
+        await session.waitForText("/copy cmd_find_name", 5_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === "find . -name ...\n", 5_000);
+        expect(readFileSync(capturePath, "utf8")).toBe("find . -name ...\n");
+
+        for (const [query, target, text] of [
+          ["table_a", "table_a_b_c", "| A | B | C |\n| - | - | - |\n| 1 | 2 | 3 |\n"],
+          ["quote_once", "quote_once_upon_a_time", "> Once upon a time...\n> the end\n"],
+          ["code_item_39", "code_item_39", "item_39\n"],
+        ]) {
+          rmSync(capturePath);
+          await session.sendLiteral(`/copy ${query}`);
+          await session.waitForText(target, 5_000);
+          await session.sendKeys("Tab");
+          await session.waitForText(`/copy ${target}`, 5_000);
+          await session.sendKeys("Enter");
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000);
+          expect(readFileSync(capturePath, "utf8")).toBe(text);
+        }
+
+        await session.sendLiteral("/copy code_extinctzzzz");
+        await session.waitForText("no matching copy targets", 5_000);
+        await session.sendKeys("Escape");
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/copy ends a command whose $ a line continuation carries onto an empty line at its closing quote",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      // sh, dash, bash, and zsh read `$\<newline><newline>(` as a plain `$`
+      // and a newline, so each command ends at its closing quote, and the
+      // `$` and `(hello` lines after it are its output.
+      const reply =
+        "Two commands\n" +
+        "```bash\n$ echo \"$\\\n\n(hello\"\n$\n(hello\n$ echo done\ndone\n```\n" +
+        "```bash\n$ printf \"${x:-$\\\n\n(hello}\"\n$\n(hello\n$ echo done\ndone\n```\n";
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("show the commands");
+        await session.waitForReplyAndTurnEnd("Two commands", 10_000);
+        for (const [target, text] of [
+          ["cmd_echo", "echo \"$\\\n\n(hello\"\necho done\n"],
+          ["cmd_printf_x", "printf \"${x:-$\\\n\n(hello}\"\necho done\n"],
+        ]) {
+          if (existsSync(capturePath)) rmSync(capturePath);
+          await session.sendText(`/copy ${target}`);
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000).catch(() => {});
+          expect({ target, copied: existsSync(capturePath) ? readFileSync(capturePath, "utf8") : null }).toEqual({ target, copied: text });
+        }
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/copy reads a # after a subshell's ) as a comment, and after a process substitution's ) as part of the word",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      // dash, bash, and zsh read `# don't` after the subshell's `)` as a
+      // comment, so the first command ends at the `)` of its `$( )`. bash and
+      // zsh read `<(echo 1)#2` as one word, so its `'a` opens a quote that the
+      // next line closes. The other lines are output.
+      const reply =
+        "Two blocks\n" +
+        "```bash\n$ echo $( (echo 2)# don't\n)\n2\n$ echo next\nnext\n```\n" +
+        "```bash\n$ echo <(echo 1)#2 'a\nb'\n/dev/fd/63#2 a\nb\n$ echo $(printf %s <(echo 1)#2)\n/dev/fd/63#2\n$ echo next\nnext\n```\n";
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("show the commands");
+        await session.waitForReplyAndTurnEnd("Two blocks", 10_000);
+        for (const [target, text] of [
+          ["cmd_echo_echo_2_don", "echo $( (echo 2)# don't\n)\necho next\n"],
+          ["cmd_echo_echo_1_2", "echo <(echo 1)#2 'a\nb'\necho $(printf %s <(echo 1)#2)\necho next\n"],
+        ]) {
+          if (existsSync(capturePath)) rmSync(capturePath);
+          await session.sendText(`/copy ${target}`);
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000).catch(() => {});
+          expect({ target, copied: existsSync(capturePath) ? readFileSync(capturePath, "utf8") : null }).toEqual({ target, copied: text });
+        }
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/copy keeps a process substitution whose < and ( a line continuation splits",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      // bash reads `<\<newline>(` as `<(`, so the `#` after its `)` is part
+      // of the word: the `'a` opens a quote that the next line closes, and
+      // the `)` after `#2` closes the `$( )`. The other lines are output.
+      const reply =
+        "Two blocks\n" +
+        "```bash\n$ echo b1 <\\\n(echo 1)#2 'a\nb'\n/dev/fd/63#2 a\nb\n$ echo next\nnext\n```\n" +
+        "```bash\n$ echo b3 $(printf %s <\\\n(echo 1)#2)\n/dev/fd/63#2\n$ echo next\nnext\n```\n";
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("show the commands");
+        await session.waitForReplyAndTurnEnd("Two blocks", 10_000);
+        for (const [target, text] of [
+          ["cmd_echo_b1", "echo b1 <\\\n(echo 1)#2 'a\nb'\necho next\n"],
+          ["cmd_echo_b3_printf_s", "echo b3 $(printf %s <\\\n(echo 1)#2)\necho next\n"],
+        ]) {
+          if (existsSync(capturePath)) rmSync(capturePath);
+          await session.sendText(`/copy ${target}`);
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000).catch(() => {});
+          expect({ target, copied: existsSync(capturePath) ? readFileSync(capturePath, "utf8") : null }).toEqual({ target, copied: text });
+        }
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/copy keeps the words after a pattern's ) in its command",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      // bash with extglob and zsh read `@(a|b)#'multi` as one word, so its
+      // `'` opens a quote that the next line closes, and the `)` after
+      // `#2 | wc -c` closes the `$( )`. A line continuation changes nothing:
+      // bash reads `@\<newline>( )` as a pattern, while `a=\<newline>(` opens
+      // an array and `f(\<newline>)` is a function's empty `()`, so the `#` in
+      // or after each starts a comment. A `\` before a ksh pattern's operator
+      // makes it a plain byte, so bash reads `g\@( )` as a function's empty
+      // `()` too. The other lines are output.
+      const reply =
+        "Six blocks\n" +
+        "```bash\n$ echo p1 @(a|b)#'multi\nline'\n@(a|b)#multi\nline\n$ echo next\nnext\n```\n" +
+        "```bash\n$ echo p2 $(printf %s @(a|b)#2 | wc -c)\np2 8\n$ echo next\nnext\n```\n" +
+        "```bash\n$ echo p3 @\\\n( )#'q\nr'\np3 @( )#q\nr\n$ echo next\nnext\n```\n" +
+        "```bash\n$ echo p4 $(a=\\\n(1 # 'q\n2); echo \"${#a[@]}\")\np4 2\n$ echo next\nnext\n```\n" +
+        "```bash\n$ f(\\\n)# don't\nout\n$ echo next\nnext\n```\n" +
+        "```bash\n$ g\\@( )# don't\nout\n$ echo next\nnext\n```\n";
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 60,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("show the commands");
+        await session.waitForReplyAndTurnEnd("Six blocks", 10_000);
+        for (const [target, text] of [
+          ["cmd_echo_p1_a_b", "echo p1 @(a|b)#'multi\nline'\necho next\n"],
+          ["cmd_echo_p2_printf_s", "echo p2 $(printf %s @(a|b)#2 | wc -c)\necho next\n"],
+          ["cmd_echo_p3", "echo p3 @\\\n( )#'q\nr'\necho next\n"],
+          ["cmd_echo_p4_a", "echo p4 $(a=\\\n(1 # 'q\n2); echo \"${#a[@]}\")\necho next\n"],
+          ["cmd_f", "f(\\\n)# don't\necho next\n"],
+          ["cmd_g", "g\\@( )# don't\necho next\n"],
+        ]) {
+          if (existsSync(capturePath)) rmSync(capturePath);
+          await session.sendText(`/copy ${target}`);
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000).catch(() => {});
+          expect({ target, copied: existsSync(capturePath) ? readFileSync(capturePath, "utf8") : null }).toEqual({ target, copied: text });
+        }
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/copy copies the newest reply after a moved or space-padded picker was dismissed",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      let release = () => {};
+      const pending = new Promise<void>((resolve) => { release = resolve; });
+      let releaseThird = () => {};
+      const pendingThird = new Promise<void>((resolve) => { releaseThird = resolve; });
+      const replies = ["first reply text", "newest reply text", "third reply text"];
+      let request = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        const index = request++;
+        if (index === 1) await pending;
+        if (index === 2) await pendingThird;
+        return fakeGatewayFinalText(replies[index] ?? "extra reply");
+      });
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("first question");
+        await session.waitForReplyAndTurnEnd(replies[0], 10_000);
+        await session.sendText("second question");
+        await session.waitForPane(() => request >= 2, 10_000);
+        await session.sendLiteral("/copy ");
+        await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "paragraph_first_reply_text"), 5_000);
+        await session.sendKeys("Down");
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.split("\n").some((line) => line.trim() === "paragraph_first_reply_text"), 5_000);
+        release();
+        await session.waitForReplyAndTurnEnd(replies[1], 10_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === replies[1], 5_000);
+        expect(readFileSync(capturePath, "utf8")).toBe(replies[1]);
+
+        // Spaces after /copy name no target, as the router reads them.
+        await session.sendText("third question");
+        await session.waitForPane(() => request >= 3, 10_000);
+        await session.sendLiteral("/copy  ");
+        await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "paragraph_newest_reply_text"), 5_000);
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.split("\n").some((line) => line.trim() === "paragraph_newest_reply_text"), 5_000);
+        releaseThird();
+        await session.waitForReplyAndTurnEnd(replies[2], 10_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane(() => readFileSync(capturePath, "utf8") === replies[2], 5_000);
+        expect(readFileSync(capturePath, "utf8")).toBe(replies[2]);
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        release();
+        releaseThird();
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/copy rejects a selected duplicate when replies change",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      writeFileSync(capturePath, "unchanged");
+      let release = () => {};
+      const pending = new Promise<void>((resolve) => { release = resolve; });
+      const replies = ["first_value", "old_value", "new_value", "later_value"];
+      let request = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        const index = request++;
+        if (index === 3) await pending;
+        return fakeGatewayFinalText(`\`\`\`\nsame\n${replies[index]}\n\`\`\``);
+      });
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 28,
+        });
+        await session.waitForComposer(10_000);
+        for (const [i, marker] of replies.slice(0, 3).entries()) {
+          await session.sendText(`request ${i}`);
+          await session.waitForText(marker, 10_000);
+          await session.waitForComposer(10_000);
+        }
+        await session.sendText("reply later");
+        await session.waitForPane(() => request >= 4, 10_000);
+        await session.sendLiteral("/copy code_same_2");
+        await session.waitForPane((pane) => pane.split("code_same_2").length >= 3, 5_000);
+        await session.sendKeys("Tab");
+        await session.waitForText("/copy code_same_2", 5_000);
+        release();
+        const stale = "copy targets changed or unavailable; edit to refresh";
+        await session.waitForText(stale, 10_000);
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes(stale), 5_000);
+        await session.sendKeys("Enter");
+        await session.waitForText(stale, 5_000);
+        expect(readFileSync(capturePath, "utf8")).toBe("unchanged");
+        await session.sendKeys("BSpace");
+        await session.sendLiteral("2");
+        await session.waitForPane((pane) => !pane.includes(stale) && pane.split("\n").filter(isComposerLine).at(-1)?.includes("/copy code_same_2") === true, 5_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane(() => readFileSync(capturePath, "utf8") === "same\nnew_value\n", 5_000);
+        expect(readFileSync(capturePath, "utf8")).toBe("same\nnew_value\n");
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        release();
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/copy command targets copy what a shell runs, and indented code stops at its last line",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      const reply = "Commands ready.\n\n" +
+        "```bash\ncat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n```\n\n" +
+        "```bash\n# setup\n$ echo foo\\\\\nfoo\\\n$ docker run \\\n  $ HOME\nstarted\n```\n\n" +
+        "```bash\n$ echo \"msg: $(echo \"don't # x\")\" `echo hi # note` \\\n  more\nmsg: don't # x hi more\n" +
+        "$ echo \"${msg:-\"it's\"}\" # tail \\\nit's\n$ echo \"first\nsecond\"\nfirst\nsecond\n" +
+        "$ v=$(echo a\n# 1) don't stop\necho b)\nv_out\n```\n\n" +
+        "    indented one\n\n    indented two\n\n\nAfter.\n";
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("show commands");
+        await session.waitForReplyAndTurnEnd("After.", 10_000);
+        await session.waitForComposer(10_000);
+        for (const [target, text] of [
+          ["cmd_cat_eof_docs_md", "cat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n"],
+          ["cmd_echo_foo", "echo foo\\\\\ndocker run \\\n  $ HOME\n"],
+          // Quotes and comments nest in $(...), ${...}, and backquotes as in a shell.
+          ["cmd_echo_msg_echo_don", "echo \"msg: $(echo \"don't # x\")\" `echo hi # note` \\\n  more\necho \"${msg:-\"it's\"}\" # tail \\\necho \"first\nsecond\"\nv=$(echo a\n# 1) don't stop\necho b)\n"],
+          ["code_indented_one", "indented one\n\nindented two\n"],
+        ]) {
+          rmSync(capturePath, { force: true });
+          await session.sendLiteral(`/copy ${target}`);
+          await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === target), 5_000);
+          await session.sendKeys("Enter");
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000);
+          expect(readFileSync(capturePath, "utf8")).toBe(text);
+          await session.waitForComposer(5_000);
+        }
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/copy keeps code indentation when spaces sit between a task box and its fence",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      const reply = "Steps:\n" +
+        "- [X]   ```python\n  def extra_sp():\n      return 2\n  ```\n" +
+        "- [ ]     ```\n          deep\n            nested\n          ```\n\n" +
+        "Plain:\n\n" +
+        "-   ```\n  def g():\n      return 3\n  ```\n\nAfter.\n";
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("show steps");
+        await session.waitForReplyAndTurnEnd("After.", 10_000);
+        await session.waitForComposer(10_000);
+        for (const [target, text] of [
+          ["code_def_extra_sp", "def extra_sp():\n    return 2\n"],
+          ["code_deep", "deep\n  nested\n"],
+          // Without a task box the fence strips its own indent, as CommonMark reads it.
+          ["code_def_g", "def g():\n  return 3\n"],
+        ]) {
+          rmSync(capturePath, { force: true });
+          await session.sendLiteral(`/copy ${target}`);
+          await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === target), 5_000);
+          await session.sendKeys("Enter");
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000);
+          expect(readFileSync(capturePath, "utf8")).toBe(text);
+          await session.waitForComposer(5_000);
+        }
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "/copy sends exact reply bytes to the host clipboard and reports process failure",
     async () => {
@@ -839,11 +1541,11 @@ describe.skipIf(!tmuxAvailable())("tui: MCP commands", () => {
         const before = await session.captureFullScrollback();
 
         await session.sendText("/mcp");
-        await session.waitForText("MCP servers  1", 5_000);
+        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
         await session.sendKeys("Enter");
         await session.waitForText("esc back", 5_000);
         await session.sendKeys("Escape");
-        await session.waitForText("MCP servers  1", 5_000);
+        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
         await session.sendKeys("Escape");
         const closed = await session.waitForPane(
           (pane) => !pane.includes("MCP servers"),
@@ -871,7 +1573,7 @@ describe.skipIf(SKIP)("tui: extra slash commands", () => {
     async () => {
       session = await launchAndWait();
       await session.sendText("/skills");
-      const pane = await session.waitForText(/Skills [0-9]+|No skills available|All [0-9]+/i, 5_000);
+      const pane = await session.waitForText(/^skills   < All >/m, 5_000);
       expect(pane).not.toContain("Visible skills (");
     },
     TIMEOUT,
@@ -920,3 +1622,66 @@ function countOccurrences(value: string, needle: string): number {
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+describe.skipIf(!tmuxAvailable())("tui: model command case", () => {
+  test(
+    "only lowercase /model <id> <effort> switches the model from the composer",
+    async () => {
+      const home = createIsolatedTestHome();
+      const stderrPath = join(home, "stderr.log");
+      const after = "prompt after the switch";
+      const gateway = startDynamicFakeGateway((body) =>
+        fakeGatewayFinalText(body.includes(after) ? "switched reply" : "plain reply"),
+      );
+      const upper = "/MODEL anthropic/claude-opus-4.7 auto";
+      // fx names the model in the ai-language-model-id header, not in the body.
+      const modelsFor = (text: string) =>
+        gateway.requests
+          .filter((request) => request.body.includes(text))
+          .map((request) => request.headers.get("ai-language-model-id"));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "model-case-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+        // The router runs only the lowercase command, so this goes out as a prompt.
+        await session.pasteText(upper);
+        await session.sendKeys("Enter");
+        await session.waitForReplyAndTurnEnd("plain reply", 10_000);
+        expect(modelsFor(upper)).toEqual([FAKE_GATEWAY_MODEL]);
+        expect(await session.capturePane()).not.toContain("Switched to anthropic/claude-opus-4.7");
+
+        await session.waitForComposer(10_000);
+        await session.pasteText("/model anthropic/claude-opus-4.7 auto");
+        await session.sendKeys("Enter");
+        await session.waitForText("* Switched to anthropic/claude-opus-4.7", 10_000);
+        await session.waitForComposer(10_000);
+        await session.pasteText(after);
+        await session.sendKeys("Enter");
+        await session.waitForReplyAndTurnEnd("switched reply", 10_000);
+        expect(modelsFor(after)).toEqual(["anthropic/claude-opus-4.7"]);
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+});

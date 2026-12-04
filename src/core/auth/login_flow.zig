@@ -7,6 +7,7 @@ const chatgpt_session = @import("chatgpt_session.zig");
 const google_session = @import("google_session.zig");
 const grok_session = @import("grok_session.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const display_width = @import("../shared/display_width.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
@@ -18,17 +19,31 @@ const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const team_readiness = @import("../team_readiness/team_readiness.zig");
+const sign_in_trace = @import("sign_in_trace.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
+else
+    struct {};
+const test_vt = if (builtin.is_test)
+    @import("../terminal/engine.zig")
 else
     struct {};
 
 const Allocator = std.mem.Allocator;
 const teams_endpoint = "https://api.vercel.com/v2/teams";
-/// A team list returns full team objects, so it can far exceed the OAuth
-/// transport's default response limit.
+/// A team list page returns full team objects, so it can far exceed the
+/// OAuth transport's default response limit.
 const teams_response_max_bytes: usize = 4 * 1024 * 1024;
+/// The cap of a page's first request. The transport reserves and zeroes the
+/// whole cap for each request, and fx reads up to `max_team_pages` pages, so
+/// a page asks for 1 MiB, about 52 KiB for each of its 20 teams, and asks
+/// again with `teams_response_max_bytes` only when its reply is larger.
+const teams_page_first_max_bytes: usize = 1024 * 1024;
+/// Pages of `/v2/teams` fx reads, at the default 20 teams a page.
+const max_team_pages: usize = 10;
 const poll_wait_slice_ms: u64 = 100;
 pub const poll_request_timeout_ms: i64 = 15_000;
 const max_poll_interval_ms = std.math.maxInt(u64) / std.time.ns_per_ms;
@@ -62,12 +77,22 @@ pub const Team = struct {
     id: []u8,
     slug: []u8,
     name: []u8,
+    /// What the team list says about the login's access to the team.
+    listed: team_readiness.Listed = .{},
+    /// What fx knows about the team; `checkTeams` fills it in.
+    state: team_readiness.State = .unchecked,
 
     pub fn deinit(self: *Team, alloc: Allocator) void {
         alloc.free(self.id);
         alloc.free(self.slug);
         alloc.free(self.name);
         self.* = undefined;
+    }
+
+    pub fn clone(self: Team, alloc: Allocator) Allocator.Error!Team {
+        var copy = try dupeTeam(alloc, self.id, self.slug, self.name, self.listed);
+        copy.state = self.state;
+        return copy;
     }
 };
 
@@ -159,9 +184,346 @@ pub const TeamSelection = struct {
     }
 };
 
+/// Asks AI Gateway for one team's model list with `credential`, and says
+/// what it answered. The context must outlive every `checkTeams` call.
+pub const TeamChecker = struct {
+    context: ?*anyopaque = null,
+    check_fn: *const fn (
+        ?*anyopaque,
+        Allocator,
+        credentials.Credential,
+        *std.atomic.Value(bool),
+    ) Allocator.Error!team_readiness.Answer,
+
+    pub fn check(
+        self: TeamChecker,
+        alloc: Allocator,
+        credential: credentials.Credential,
+        cancel_flag: *std.atomic.Value(bool),
+    ) Allocator.Error!team_readiness.Answer {
+        return self.check_fn(self.context, alloc, credential, cancel_flag);
+    }
+};
+
+/// One team's check: its requests, retried as `team_readiness` says.
+const TeamCheckJob = struct {
+    alloc: Allocator,
+    checker: TeamChecker,
+    credential: credentials.Credential,
+    cancel_flag: *std.atomic.Value(bool),
+    tries: u8 = 0,
+    state: team_readiness.State = .unchecked,
+    failure: ?Allocator.Error = null,
+
+    fn run(self: *TeamCheckJob) void {
+        while (!self.cancel_flag.load(.acquire)) {
+            const answer = self.checker.check(self.alloc, self.credential, self.cancel_flag) catch |err| {
+                self.failure = err;
+                return;
+            };
+            if (self.cancel_flag.load(.acquire)) return;
+            const next = team_readiness.afterAnswer(self.tries, answer);
+            self.tries += 1;
+            switch (next) {
+                .settled => |state| {
+                    self.state = state;
+                    return;
+                },
+                .retry_after_ms => |wait_ms| sleepUnlessCancelled(self.cancel_flag, wait_ms),
+            }
+        }
+    }
+};
+
+/// Sleeps `wait_ms` in short steps, so a cancel ends the wait at once.
+fn sleepUnlessCancelled(cancel_flag: *const std.atomic.Value(bool), wait_ms: u32) void {
+    const step_ms: u32 = 50;
+    var waited_ms: u32 = 0;
+    while (waited_ms < wait_ms and !cancel_flag.load(.acquire)) : (waited_ms += step_ms) {
+        io_mod.sleep(@as(u64, step_ms) * std.time.ns_per_ms);
+    }
+}
+
+/// Checks each team of `selection` that the list does not mark limited, up
+/// to `team_readiness.max_checked_teams`, with `max_checks_in_flight` at
+/// once, and stores what fx learned in each team's `state`. A cancel, or
+/// `team_readiness.max_check_wait_ms` without every answer, leaves the teams
+/// not yet answered `unchecked`.
+pub fn checkTeams(
+    alloc: Allocator,
+    selection: *TeamSelection,
+    checker: TeamChecker,
+    cancel_flag: *std.atomic.Value(bool),
+) Allocator.Error!void {
+    return checkTeamsWithin(alloc, selection, checker, cancel_flag, team_readiness.max_check_wait_ms);
+}
+
+/// Stops the checks when the caller cancels or `limit_ms` passes, through
+/// the flag every check request watches.
+const CheckDeadline = struct {
+    outer: *const std.atomic.Value(bool),
+    limit_ms: u32,
+    stop: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    reached: bool = false,
+
+    fn watch(self: *CheckDeadline) void {
+        const step_ms: u32 = 25;
+        var waited_ms: u32 = 0;
+        while (!self.done.load(.acquire)) : (waited_ms += step_ms) {
+            if (self.outer.load(.acquire)) break;
+            if (waited_ms >= self.limit_ms) {
+                self.reached = true;
+                break;
+            }
+            io_mod.sleep(@as(u64, step_ms) * std.time.ns_per_ms);
+        }
+        self.stop.store(true, .release);
+    }
+};
+
+fn checkTeamsWithin(
+    alloc: Allocator,
+    selection: *TeamSelection,
+    checker: TeamChecker,
+    cancel_flag: *std.atomic.Value(bool),
+    limit_ms: u32,
+) Allocator.Error!void {
+    var deadline: CheckDeadline = .{ .outer = cancel_flag, .limit_ms = limit_ms };
+    // Without a thread to spare, only the caller's cancel stops the checks.
+    var watcher = io_mod.getIo().concurrent(CheckDeadline.watch, .{&deadline}) catch null;
+    const stop_flag = if (watcher != null) &deadline.stop else cancel_flag;
+    defer if (watcher) |*future| {
+        deadline.done.store(true, .release);
+        future.await(io_mod.getIo());
+    };
+    try checkTeamsUntil(alloc, selection, checker, stop_flag);
+    deadline.done.store(true, .release);
+    if (watcher) |*future| {
+        future.await(io_mod.getIo());
+        watcher = null;
+    }
+    if (deadline.reached) {
+        var unchecked: usize = 0;
+        for (selection.teams.items) |team| {
+            if (team.state == .unchecked) unchecked += 1;
+        }
+        debug_trace.logf("auth", "team checks stopped reason=time_limit limit_ms={d} unchecked={d}", .{ limit_ms, unchecked });
+        sign_in_trace.record(.team_check, true, "outcome=time_limit limit_ms={d} unchecked={d}", .{ limit_ms, unchecked });
+    }
+}
+
+fn checkTeamsUntil(
+    alloc: Allocator,
+    selection: *TeamSelection,
+    checker: TeamChecker,
+    cancel_flag: *std.atomic.Value(bool),
+) Allocator.Error!void {
+    const session = selection.session orelse return;
+    var checkable: std.ArrayList(usize) = .empty;
+    defer checkable.deinit(alloc);
+    for (selection.teams.items, 0..) |team, index| {
+        if (team.state != .unchecked) {
+            // The list already says why a team needs a sign-in. A team that
+            // `checkOneTeam` answered has its own record, with its tries.
+            if (team.state == .needs_team_sign_in) traceTeamCheck(index, team, 0);
+            continue;
+        }
+        if (checkable.items.len == team_readiness.max_checked_teams) continue;
+        try checkable.append(alloc, index);
+    }
+    var start: usize = 0;
+    while (start < checkable.items.len and !cancel_flag.load(.acquire)) {
+        const batch = checkable.items[start..@min(start + team_readiness.max_checks_in_flight, checkable.items.len)];
+        try checkTeamBatch(alloc, selection, session.access_token, batch, checker, cancel_flag);
+        start += batch.len;
+    }
+}
+
+/// Checks the team at `index` on this thread, unless the list already says
+/// it needs a sign-in. A cancel leaves it `unchecked`.
+fn checkOneTeam(
+    alloc: Allocator,
+    selection: *TeamSelection,
+    index: usize,
+    checker: TeamChecker,
+    cancel_flag: *std.atomic.Value(bool),
+) Allocator.Error!void {
+    const session = selection.session orelse return;
+    const team = &selection.teams.items[index];
+    if (team.state != .unchecked) return;
+    var job: TeamCheckJob = .{
+        .alloc = alloc,
+        .checker = checker,
+        // Borrowed: the token and the team outlive the check.
+        .credential = .{ .token = @constCast(session.access_token), .source = .fx_login, .team_id = team.id, .team_slug = team.slug },
+        .cancel_flag = cancel_flag,
+    };
+    job.run();
+    if (job.failure) |err| return err;
+    team.state = job.state;
+    traceTeamCheck(index, team.*, job.tries);
+}
+
+fn checkTeamBatch(
+    alloc: Allocator,
+    selection: *TeamSelection,
+    access_token: []const u8,
+    batch: []const usize,
+    checker: TeamChecker,
+    cancel_flag: *std.atomic.Value(bool),
+) Allocator.Error!void {
+    var jobs: [team_readiness.max_checks_in_flight]TeamCheckJob = undefined;
+    var futures: [team_readiness.max_checks_in_flight]?std.Io.Future(void) = @splat(null);
+    for (batch, 0..) |team_index, slot| {
+        const team = selection.teams.items[team_index];
+        jobs[slot] = .{
+            .alloc = alloc,
+            .checker = checker,
+            // Borrowed: the token and the team outlive the batch.
+            .credential = .{ .token = @constCast(access_token), .source = .fx_login, .team_id = team.id, .team_slug = team.slug },
+            .cancel_flag = cancel_flag,
+        };
+        futures[slot] = io_mod.getIo().concurrent(TeamCheckJob.run, .{&jobs[slot]}) catch null;
+        // Without a thread to spare, the check runs here.
+        if (futures[slot] == null) jobs[slot].run();
+    }
+    // Every job of the batch lives in this frame, so all of them finish
+    // before any failure returns (RULES.md R3.9).
+    for (futures[0..batch.len]) |*slot_future| {
+        if (slot_future.*) |*future| future.await(io_mod.getIo());
+        slot_future.* = null;
+    }
+    for (jobs[0..batch.len]) |job| {
+        if (job.failure) |err| return err;
+    }
+    for (batch, 0..) |team_index, slot| {
+        const team = &selection.teams.items[team_index];
+        team.state = jobs[slot].state;
+        traceTeamCheck(team_index, team.*, jobs[slot].tries);
+    }
+}
+
+/// The warning when fx switched to a team that AI Gateway did not answer
+/// for. `http_status` 0 means fx could not reach AI Gateway. The team list
+/// and `fx teams` share it. The team's name comes from Vercel, so it is
+/// written terminal-safe. The caller owns the returned text.
+pub fn teamUnansweredText(alloc: Allocator, team_label: []const u8, http_status: u16) Allocator.Error![]u8 {
+    if (http_status == 0) {
+        return alloc.print("fx could not reach AI Gateway to check {f}. fx switched to it; check your network connection if your next prompt fails.", .{text_utils.terminalSafe(team_label)});
+    }
+    return alloc.print("AI Gateway did not answer for {f} (HTTP {d}). fx switched to it and retries on your next prompt.", .{ text_utils.terminalSafe(team_label), http_status });
+}
+
+/// Why fx kept the team and the provider when a team pick must also switch
+/// to AI Gateway and AI Gateway did not answer. `http_status` 0 means fx
+/// could not reach AI Gateway. The team list and `fx teams` share it. The
+/// caller owns the returned text.
+pub fn teamUnansweredSwitchText(alloc: Allocator, team_label: []const u8, http_status: u16) Allocator.Error![]u8 {
+    if (http_status == 0) {
+        return alloc.print("fx could not reach AI Gateway to check {f}, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.", .{text_utils.terminalSafe(team_label)});
+    }
+    return alloc.print("AI Gateway did not answer for {f} (HTTP {d}), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.", .{ text_utils.terminalSafe(team_label), http_status });
+}
+
+test "a team AI Gateway did not answer for gets the same words with and without an HTTP status" {
+    const alloc = std.testing.allocator;
+    const Case = struct { switched: bool, status: u16, want: []const u8 };
+    for ([_]Case{
+        .{ .switched = true, .status = 0, .want = "fx could not reach AI Gateway to check Labs. fx switched to it; check your network connection if your next prompt fails." },
+        .{ .switched = true, .status = 503, .want = "AI Gateway did not answer for Labs (HTTP 503). fx switched to it and retries on your next prompt." },
+        .{ .switched = false, .status = 0, .want = "fx could not reach AI Gateway to check Labs, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged." },
+        .{ .switched = false, .status = 429, .want = "AI Gateway did not answer for Labs (HTTP 429), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged." },
+    }) |case| {
+        const text = if (case.switched) try teamUnansweredText(alloc, "Labs", case.status) else try teamUnansweredSwitchText(alloc, "Labs", case.status);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(case.want, text);
+    }
+}
+
+test "a team AI Gateway did not answer for has its name drawn as text" {
+    const alloc = std.testing.allocator;
+    const name = "Labs\x1b]0;t\x07\u{009b}31m\u{202e}";
+    for ([_]bool{ true, false }) |switched| {
+        for ([_]u16{ 0, 503 }) |status| {
+            const text = if (switched) try teamUnansweredText(alloc, name, status) else try teamUnansweredSwitchText(alloc, name, status);
+            defer alloc.free(text);
+            try std.testing.expect(std.mem.find(u8, text, "Labs\\x1b]0;t\\x07\\u{009b}31m\\u{202e}") != null);
+            try expectNoRawEscapes(text);
+        }
+    }
+}
+
+/// Fails when `text` holds ESC, BEL, a C1 CSI, or a BiDi override as is.
+fn expectNoRawEscapes(text: []const u8) !void {
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
+    try std.testing.expect(std.mem.find(u8, text, "\u{009b}") == null);
+    try std.testing.expect(std.mem.find(u8, text, "\u{202e}") == null);
+}
+
+test "team picker rows and the selected-team line draw escapes in a team's name and slug as text" {
+    const alloc = std.testing.allocator;
+    const plain: Team = .{ .id = @constCast("team_h"), .slug = @constCast("labs\u{009b}"), .name = @constCast("Labs\x1b]0;t\x07\u{202e}") };
+    var refused = plain;
+    refused.state = .{ .refused = .{ .reason = .no_models, .http_status = 0 } };
+    const shown = "Labs\\x1b]0;t\\x07\\u{202e} (labs\\u{009b})";
+
+    const selected = try selectedTeamText(alloc, plain);
+    defer alloc.free(selected);
+    try std.testing.expectEqualStrings("Selected Vercel team: " ++ shown ++ ".\n", selected);
+    for ([_]struct { team: Team, current: bool }{ .{ .team = plain, .current = true }, .{ .team = refused, .current = false } }) |case| {
+        const row = try teamPickerRow(alloc, case.team, case.current);
+        defer alloc.free(row);
+        try std.testing.expect(std.mem.startsWith(u8, row, shown ++ " ("));
+        try expectNoRawEscapes(row);
+    }
+
+    // The numbered list a choices file answers.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "choices.txt", .data = "1\n" });
+    const choices = try tmp.dir.openFile(std.testing.io, "choices.txt", .{});
+    defer choices.close(std.testing.io);
+    var out_buf: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    const teams = [_]Team{ plain, refused };
+    try std.testing.expectEqual(@as(usize, 0), try pickTeamFromLines(alloc, &teams, 0, choices, .{ .ctx = &out, .write = writeTeamOutputForTest }));
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "  1. " ++ shown ++ " (default)\n") != null);
+    try expectNoRawEscapes(out.buffered());
+}
+
+/// Records each team fx cannot use as it is, with why, in the sign-in ring
+/// for `/trace` (`tests/tla/team_readiness/TeamPick.tla` RefusalRecorded).
+/// The record names the team by its row in the list, counted from 1, and
+/// never by its id or name.
+pub fn traceTeamCheck(index: usize, team: Team, tries: u8) void {
+    const row = index + 1;
+    switch (team.state) {
+        .usable, .unchecked => {},
+        .refused => |refused| sign_in_trace.record(.team_check, true, "team={d} outcome=refused reason={t} http_status={d} tries={d}", .{ row, refused.reason, refused.http_status, tries }),
+        .busy => |busy| sign_in_trace.record(.team_check, true, "team={d} outcome=busy reason=passing http_status={d} tries={d}", .{ row, busy.http_status, tries }),
+        .needs_team_sign_in => |needs| sign_in_trace.record(.team_check, true, "team={d} outcome={s} reason={s} http_status=0 tries=0", .{
+            row,
+            if (needs.saml) "needs_sso" else "needs_sign_in",
+            limitedReason(team.listed.limited_by),
+        }),
+    }
+}
+
+fn limitedReason(limited_by: team_readiness.LimitedBy) []const u8 {
+    if (limited_by.scope) return "limited_scope";
+    if (limited_by.mfa) return "limited_mfa";
+    if (limited_by.invalidated) return "limited_invalidated";
+    return "limited";
+}
+
 pub const TeamValidationResult = enum {
     accepted,
     rejected,
+    /// AI Gateway did not answer, and the caller cannot switch without its
+    /// answer: nothing is saved.
+    unanswered,
 };
 
 pub const TeamValidator = struct {
@@ -189,8 +551,10 @@ pub fn validateAndSelectTeam(
 ) !SelectedTeam {
     var candidate = try selection.validationCredential(alloc, selected_index);
     defer candidate.deinit(alloc);
-    if (try validator.validate(candidate) != .accepted) {
-        return error.TeamValidationFailed;
+    switch (try validator.validate(candidate)) {
+        .accepted => {},
+        .rejected => return error.TeamValidationFailed,
+        .unanswered => return error.TeamUnanswered,
     }
     return selection.select(alloc, selected_index);
 }
@@ -331,7 +695,79 @@ pub const SignInRuntimeDeps = struct {
     save: SaveSignInFn = saveSignIn,
     finish: ?FinishSignInFn = null,
     submit_manual_code: ?SubmitManualCodeFn = null,
+    /// A Vercel team id the sign-in page asks for, so the page requires
+    /// that team's sign-in, such as its SAML single sign-on. Borrowed from
+    /// `ctx`, which outlives the flow.
+    device_team_id: ?[]const u8 = null,
 };
+
+/// What a team sign-in needs besides the sign-in itself.
+pub const TeamSignInOptions = struct {
+    team_id: []const u8,
+    /// Checks the teams with the new login; null skips the checks.
+    checker: ?TeamChecker = null,
+    /// Frees `checker`'s context when the sign-in ends. Runs once, also
+    /// when the sign-in does not start.
+    checker_deinit: ?*const fn (?*anyopaque, Allocator) void = null,
+};
+
+/// The sign-in runtime's context during a team sign-in.
+const TeamSignInContext = struct {
+    team_id: []u8,
+    checker: ?TeamChecker,
+    checker_deinit: ?*const fn (?*anyopaque, Allocator) void,
+    cancel_flag: *std.atomic.Value(bool),
+
+    fn of(raw: ?*anyopaque) *TeamSignInContext {
+        return @ptrCast(@alignCast(raw.?));
+    }
+
+    fn deinit(raw: ?*anyopaque, alloc: Allocator) void {
+        const self = of(raw);
+        releaseChecker(alloc, self.checker, self.checker_deinit);
+        alloc.free(self.team_id);
+        alloc.destroy(self);
+    }
+};
+
+fn releaseChecker(alloc: Allocator, checker: ?TeamChecker, checker_deinit: ?*const fn (?*anyopaque, Allocator) void) void {
+    const release = checker_deinit orelse return;
+    release(if (checker) |value| value.context else null, alloc);
+}
+
+/// `url` with `team_id=<team_id>` added to its query, before any fragment.
+/// Vercel's device page then requires that team's sign-in. A team id is
+/// letters, digits, `_`, and `-`; any other byte is an error.
+fn withTeamQuery(alloc: Allocator, url: []const u8, team_id: []const u8) ![]u8 {
+    if (team_id.len == 0) return error.InvalidTeamId;
+    for (team_id) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return error.InvalidTeamId;
+    }
+    const fragment_at = std.mem.findScalar(u8, url, '#') orelse url.len;
+    const base = url[0..fragment_at];
+    const separator: []const u8 = if (std.mem.findScalar(u8, base, '?') == null)
+        "?"
+    else if (std.mem.endsWith(u8, base, "?") or std.mem.endsWith(u8, base, "&"))
+        ""
+    else
+        "&";
+    return alloc.print("{s}{s}team_id={s}{s}", .{ base, separator, team_id, url[fragment_at..] });
+}
+
+/// Points the device page of `device` at `team_id`: the page the browser
+/// opens, `verification_uri_complete`, and the page the sign-in screen links
+/// to, `verification_uri`. A page opened by hand without the team would
+/// sign in without the team's own sign-in, so both carry it, as the link
+/// that Vercel's CLI opens does (`team_id` on the complete URL).
+fn addTeamToDevice(alloc: Allocator, device: *oauth.DeviceAuthorization, team_id: []const u8) !void {
+    const url = try withTeamQuery(alloc, device.verification_uri_complete orelse device.verification_uri, team_id);
+    errdefer alloc.free(url);
+    const shown = try alloc.dupe(u8, url);
+    alloc.free(device.verification_uri);
+    device.verification_uri = shown;
+    if (device.verification_uri_complete) |old| alloc.free(old);
+    device.verification_uri_complete = url;
+}
 
 pub const SignInRuntime = struct {
     const Self = @This();
@@ -369,6 +805,49 @@ pub const SignInRuntime = struct {
             });
         }
         return self.startPreparedWithMode(alloc, null, .{ .oauth_transport = transport }, false);
+    }
+
+    /// Starts a sign-in for one Vercel team that the current login is not
+    /// signed in to, such as a team with SAML single sign-on: Vercel's
+    /// step-up sign-in. When it succeeds, fx lists and checks the teams with
+    /// the new login, and saves it only when `team_readiness.afterTeamSignIn`
+    /// says so; else it revokes the new login and the old one stays. The
+    /// completion always has the new login's teams, and has its session
+    /// only when it was saved.
+    pub fn startTeamSignIn(
+        self: *Self,
+        alloc: Allocator,
+        transport: oauth_transport.Provider,
+        options: TeamSignInOptions,
+    ) !bool {
+        if (comptime host_target.is_wasm) {
+            releaseChecker(alloc, options.checker, options.checker_deinit);
+            return error.TeamSignInUnavailable;
+        }
+        const context = alloc.create(TeamSignInContext) catch |err| {
+            releaseChecker(alloc, options.checker, options.checker_deinit);
+            return err;
+        };
+        const team_id = alloc.dupe(u8, options.team_id) catch |err| {
+            alloc.destroy(context);
+            releaseChecker(alloc, options.checker, options.checker_deinit);
+            return err;
+        };
+        context.* = .{
+            .team_id = team_id,
+            .checker = options.checker,
+            .checker_deinit = options.checker_deinit,
+            .cancel_flag = &self.cancel_requested,
+        };
+        // From here the deps own the context: every path frees it.
+        return self.startPreparedWithMode(alloc, null, .{
+            .ctx = context,
+            .deinit_ctx = TeamSignInContext.deinit,
+            .oauth_transport = transport,
+            .complete = completeTeamSignIn,
+            .save = saveTeamSignIn,
+            .device_team_id = context.team_id,
+        }, false);
     }
 
     /// Whether `token` is the access token the newest sign-in saved.
@@ -584,7 +1063,12 @@ pub const SignInRuntime = struct {
     /// transport `cancel` can stop. Returns whether the flow can poll.
     fn prepareFlow(self: *Self, alloc: Allocator) bool {
         var transport: oauth_transport.Cancellable = .{ .inner = self.deps.oauth_transport, .cancel_flag = &self.cancel_requested };
-        const prepared = prepareLogin(alloc, transport.provider()) catch |err| {
+        var prepared = prepareLogin(alloc, transport.provider()) catch |err| {
+            self.publishFailure(err);
+            return false;
+        };
+        if (self.deps.device_team_id) |team_id| addTeamToDevice(alloc, &prepared.device, team_id) catch |err| {
+            prepared.deinit(alloc);
             self.publishFailure(err);
             return false;
         };
@@ -813,6 +1297,66 @@ fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: SignInCompletion) !v
     try oauth_session.saveNewSession(alloc, session);
 }
 
+/// Lists and checks the teams with a team sign-in's new login, on the
+/// sign-in worker. A login that cannot use the team is revoked and left out
+/// of the completion, so nothing saves it.
+fn completeTeamSignIn(
+    raw_context: ?*anyopaque,
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    issuer_url: []const u8,
+    client_id: []const u8,
+    token: *oauth.TokenSet,
+) !SignInCompletion {
+    const context = TeamSignInContext.of(raw_context);
+    var selection: TeamSelection = .{ .teams = try fetchTeamsForSignIn(alloc, transport, token.access_token, issuer_url) };
+    errdefer selection.deinit(alloc);
+    const target_index = teamIndexById(selection.teams.items, context.team_id);
+    const target: ?*const Team = if (target_index) |index| &selection.teams.items[index] else null;
+    selection.session = try take_login_session(alloc, issuer_url, client_id, token, target, io_mod.milliTimestamp());
+    if (context.checker) |checker| {
+        // The save rests on the team itself, so fx asks about it first, by
+        // itself, with every try and no list time limit: a team past the
+        // list's checks is never saved unchecked.
+        if (target_index) |index| try checkOneTeam(alloc, &selection, index, checker, context.cancel_flag);
+        // A login that cannot use its own team is revoked, so its other
+        // teams need no requests.
+        const target_state: ?team_readiness.State = if (target_index) |index| selection.teams.items[index].state else null;
+        if (team_readiness.savesNewLogin(team_readiness.afterTeamSignIn(target_state))) {
+            try checkTeams(alloc, &selection, checker, context.cancel_flag);
+        }
+    }
+
+    const plan = team_readiness.afterTeamSignIn(if (target_index) |index| selection.teams.items[index].state else null);
+    sign_in_trace.record(.team_sso, !team_readiness.savesNewLogin(plan), "outcome=signed_in plan={t}", .{plan});
+    if (team_readiness.savesNewLogin(plan)) return .{ .vercel = selection };
+
+    var session = selection.session.?;
+    selection.session = null;
+    defer session.deinit(alloc);
+    revokeLoggedOutSession(alloc, transport, session) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        debug_trace.logf("auth", "team sign-in login not revoked err={s}", .{@errorName(err)});
+        sign_in_trace.record(.team_sso, true, "outcome=revoke_failed", .{});
+    };
+    return .{ .vercel = selection };
+}
+
+/// Saves a team sign-in's new login, when `completeTeamSignIn` kept it.
+fn saveTeamSignIn(_: ?*anyopaque, alloc: Allocator, completion: SignInCompletion) !void {
+    switch (completion) {
+        .vercel => |selection| if (selection.session) |session| try oauth_session.saveNewSession(alloc, session),
+        .chatgpt, .grok, .google => return error.InvalidSignInCompletion,
+    }
+}
+
+fn teamIndexById(teams: []const Team, team_id: []const u8) ?usize {
+    for (teams, 0..) |team, index| {
+        if (std.mem.eql(u8, team.id, team_id)) return index;
+    }
+    return null;
+}
+
 fn tokenDigest(token: []const u8) [std.crypto.hash.sha2.Sha256.digest_length]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
@@ -838,6 +1382,8 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var prepared = try prepareLogin(alloc, transport);
     defer prepared.deinit(alloc);
 
@@ -974,20 +1520,42 @@ fn take_login_session(
     return session;
 }
 
+/// `fx teams`. `checker` checks each team before the list shows, as the TUI
+/// does; null skips the checks.
 pub fn runTeams(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     validator: TeamValidator,
+    checker: ?TeamChecker,
 ) !void {
     var selection = try loadTeamSelection(alloc, transport);
     defer selection.deinit(alloc);
+    if (checker) |value| {
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        try checkTeams(alloc, &selection, value, &cancel_flag);
+    }
 
     const selected_index = (try selectTeam(alloc, selection.teams.items, selection.currentTeam())) orelse
         return LoginError.NoTeams;
     const selected = selection.teams.items[selected_index];
+    switch (team_readiness.pickPlan(selected.state)) {
+        // The CLI has no team sign-in; the TUI's /login does it.
+        .sign_in_to_team => return error.TeamNeedsSignIn,
+        // fx knows the answer, so it sends no request.
+        .show_refusal => return error.TeamValidationFailed,
+        .switch_now, .switch_with_warning, .check_first => {},
+    }
     var changed_team = try validateAndSelectTeam(alloc, &selection, selected_index, validator);
     defer changed_team.deinit(alloc);
-    try writeStdoutFmt("Selected Vercel team: {s} ({s}).\n", .{ selected.name, selected.slug });
+    const line = try selectedTeamText(alloc, selected);
+    defer alloc.free(line);
+    try writeStdout(line);
+}
+
+/// The line `fx teams` prints for the team it switched to. The name and
+/// slug come from Vercel. The caller owns the returned text.
+fn selectedTeamText(alloc: Allocator, team: Team) Allocator.Error![]u8 {
+    return alloc.print("Selected Vercel team: {f} ({f}).\n", .{ text_utils.terminalSafe(team.name), text_utils.terminalSafe(team.slug) });
 }
 
 pub fn loadTeamSelection(
@@ -1516,66 +2084,93 @@ fn fetchTeamsForSignIn(
     };
 }
 
-/// Lists the account's teams through `transport`, which bounds the request
-/// with a deadline and the caller's cancel flag.
+/// Lists the account's teams through `transport`, which bounds each request
+/// with a deadline and the caller's cancel flag. `/v2/teams` returns a page
+/// at a time; fx follows `pagination.next` up to `max_team_pages` pages, so
+/// a saved team on a later page is still listed.
 fn fetchTeams(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     access_token: []const u8,
     issuer_url: []const u8,
 ) !std.ArrayList(Team) {
-    if (comptime host_target.is_wasm) return fetchTeamsFromJsHost(alloc, access_token, issuer_url);
     const e2e_endpoint = if (oauth_session.isLoopbackE2EIssuer(issuer_url))
         try alloc.print("{s}/v2/teams", .{issuer_url})
     else
         null;
     defer if (e2e_endpoint) |endpoint| alloc.free(endpoint);
     const endpoint = e2e_endpoint orelse teams_endpoint;
-
-    const auth_header = try alloc.print("Bearer {s}", .{access_token});
-    defer secret.zeroAndFree(alloc, auth_header);
-
-    var response = try transport.execute(alloc, .{
-        .method = .get,
-        .url = endpoint,
-        .authorization = auth_header,
-        .max_response_bytes = teams_response_max_bytes,
-    });
-    defer response.deinit(alloc);
-    if (response.disposition != .accepted) return error.TeamRequestFailed;
-    return parseTeams(alloc, response.body);
-}
-
-fn fetchTeamsFromJsHost(
-    alloc: Allocator,
-    access_token: []const u8,
-    issuer_url: []const u8,
-) !std.ArrayList(Team) {
-    const e2e_endpoint = if (oauth_session.isLoopbackE2EIssuer(issuer_url))
-        try alloc.print("{s}/v2/teams", .{issuer_url})
-    else
-        null;
-    defer if (e2e_endpoint) |endpoint| alloc.free(endpoint);
-    const endpoint = e2e_endpoint orelse teams_endpoint;
-
-    var response = try js_host_auth.executeBearerGet(alloc, endpoint, access_token);
-    defer response.deinit(alloc);
-    if (response.disposition != .accepted) return error.TeamRequestFailed;
-    return parseTeams(alloc, response.body);
-}
-
-fn parseTeams(alloc: Allocator, bytes: []const u8) !std.ArrayList(Team) {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
-
-    const teams_value = if (parsed.value == .object)
-        parsed.value.object.get("teams") orelse return error.InvalidTeamsResponse
-    else
-        return error.InvalidTeamsResponse;
-    if (teams_value != .array) return error.InvalidTeamsResponse;
 
     var teams: std.ArrayList(Team) = .empty;
     errdefer freeTeams(alloc, &teams);
+    var until: ?i64 = null;
+    var pages: usize = 0;
+    for (0..max_team_pages) |page| {
+        const url = if (until) |cursor| try alloc.print("{s}?until={d}", .{ endpoint, cursor }) else try alloc.dupe(u8, endpoint);
+        defer alloc.free(url);
+        const body = try fetchTeamsPage(alloc, transport, access_token, url);
+        defer alloc.free(body);
+        const next = try parseTeamsPage(alloc, body, &teams);
+        pages = page + 1;
+        // A cursor that does not move back in time would repeat a page.
+        until = if (next) |cursor| (if (until == null or cursor < until.?) cursor else null) else null;
+        if (until == null) break;
+        if (page + 1 == max_team_pages) {
+            debug_trace.logf("auth", "team list cut at {d} pages teams={d}", .{ max_team_pages, teams.items.len });
+        }
+    }
+    var limited: usize = 0;
+    for (teams.items) |team| {
+        if (team.listed.limited) limited += 1;
+    }
+    sign_in_trace.record(.team_list, false, "outcome=loaded teams={d} pages={d} limited={d}", .{ teams.items.len, pages, limited });
+    return teams;
+}
+
+/// One page of `/v2/teams`. The caller owns the returned body.
+fn fetchTeamsPage(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    access_token: []const u8,
+    url: []const u8,
+) ![]u8 {
+    if (comptime host_target.is_wasm) {
+        var response = try js_host_auth.executeBearerGet(alloc, url, access_token);
+        defer response.deinit(alloc);
+        if (response.disposition != .accepted) return error.TeamRequestFailed;
+        return alloc.dupe(u8, response.body);
+    }
+    const auth_header = try alloc.print("Bearer {s}", .{access_token});
+    defer secret.zeroAndFree(alloc, auth_header);
+
+    const request: oauth_transport.Request = .{
+        .method = .get,
+        .url = url,
+        .authorization = auth_header,
+        .max_response_bytes = teams_page_first_max_bytes,
+    };
+    var response = transport.execute(alloc, request) catch |err| retry: {
+        if (err != error.OAuthResponseTooLarge) return err;
+        debug_trace.logf("auth", "team page asked again reason=reply_over_cap cap_bytes={d}", .{teams_page_first_max_bytes});
+        var larger = request;
+        larger.max_response_bytes = teams_response_max_bytes;
+        break :retry try transport.execute(alloc, larger);
+    };
+    defer response.deinit(alloc);
+    if (response.disposition != .accepted) return error.TeamRequestFailed;
+    return alloc.dupe(u8, response.body);
+}
+
+/// Adds the teams of one `/v2/teams` page to `teams` and returns the
+/// page's `pagination.next` cursor, or null on the last page.
+fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Team)) !?i64 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidTeamsResponse;
+    const teams_value = parsed.value.object.get("teams") orelse return error.InvalidTeamsResponse;
+    if (teams_value != .array) return error.InvalidTeamsResponse;
+
     for (teams_value.array.items) |entry| {
         if (entry != .object) continue;
         const id = entry.object.get("id") orelse continue;
@@ -1595,13 +2190,50 @@ fn parseTeams(alloc: Allocator, bytes: []const u8) !std.ArrayList(Team) {
             name_value.?.string
         else
             slug.string;
-        var team = try dupeTeam(alloc, id.string, slug.string, name);
+        var team = try dupeTeam(alloc, id.string, slug.string, name, listedOf(entry.object));
         teams.append(alloc, team) catch |err| {
             team.deinit(alloc);
             return err;
         };
     }
+    return nextPageCursor(parsed.value.object);
+}
+
+/// The teams of one page, as a list the caller owns.
+fn parseTeams(alloc: Allocator, bytes: []const u8) !std.ArrayList(Team) {
+    var teams: std.ArrayList(Team) = .empty;
+    errdefer freeTeams(alloc, &teams);
+    _ = try parseTeamsPage(alloc, bytes, &teams);
     return teams;
+}
+
+/// What the team list says about the login's access: `limited` with its
+/// `limitedBy` reasons, and whether the team enforces SAML.
+fn listedOf(entry: std.json.ObjectMap) team_readiness.Listed {
+    var listed: team_readiness.Listed = .{};
+    if (entry.get("limited")) |limited| listed.limited = limited == .bool and limited.bool;
+    if (entry.get("limitedBy")) |reasons| if (reasons == .array) for (reasons.array.items) |reason| {
+        if (reason != .string) continue;
+        if (std.mem.eql(u8, reason.string, "scope")) listed.limited_by.scope = true;
+        if (std.mem.eql(u8, reason.string, "mfa")) listed.limited_by.mfa = true;
+        if (std.mem.eql(u8, reason.string, "invalidated")) listed.limited_by.invalidated = true;
+    };
+    if (entry.get("saml")) |saml| if (saml == .object) if (saml.object.get("enforced")) |enforced| {
+        listed.saml_enforced = enforced == .bool and enforced.bool;
+    };
+    return listed;
+}
+
+fn nextPageCursor(page: std.json.ObjectMap) ?i64 {
+    const pagination = page.get("pagination") orelse return null;
+    if (pagination != .object) return null;
+    const next = pagination.object.get("next") orelse return null;
+    return switch (next) {
+        .integer => |value| if (value > 0) value else null,
+        // A cursor below 1 would truncate to `until=0`.
+        .float => |value| if (value >= 1 and value < 9.0e15) @intFromFloat(value) else null,
+        else => null,
+    };
 }
 
 fn selectTeam(alloc: Allocator, teams: []const Team, current: ?[]const u8) !?usize {
@@ -1613,7 +2245,7 @@ fn selectTeam(alloc: Allocator, teams: []const Team, current: ?[]const u8) !?usi
     }
 
     const current_index = currentTeamIndex(teams, current);
-    const default_index = current_index orelse 0;
+    const default_index = team_readiness.defaultIndex(teams, current_index);
     const index = if (canUseInteractiveTeamPicker())
         selectTeamInteractive(alloc, teams, default_index, current_index) catch |err| switch (err) {
             error.NotATerminal => try selectTeamByLine(alloc, teams, default_index),
@@ -1650,7 +2282,13 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
     try sink.write(sink.ctx, "Model requests will use the selected team; Gateway access may still require billing or API setup.\n\n");
     for (teams, 0..) |team, i| {
         const marker = if (i == default_index) " (default)" else "";
-        const text = try alloc.print("  {d}. {s} ({s}){s}\n", .{ i + 1, team.name, team.slug, marker });
+        const mark = team_readiness.rowMark(team.state);
+        const name = text_utils.terminalSafe(team.name);
+        const slug = text_utils.terminalSafe(team.slug);
+        const text = if (mark.len > 0)
+            try alloc.print("  {d}. {f} ({f}) ({s}){s}\n", .{ i + 1, name, slug, mark, marker })
+        else
+            try alloc.print("  {d}. {f} ({f}){s}\n", .{ i + 1, name, slug, marker });
         defer alloc.free(text);
         try sink.write(sink.ctx, text);
     }
@@ -1676,6 +2314,17 @@ fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize
     }
 }
 
+/// One team's row in the interactive team picker: its name and slug, which
+/// come from Vercel, then why it cannot be used, or "(current)" for the
+/// team the login already uses. The caller owns the returned text.
+fn teamPickerRow(alloc: Allocator, team: Team, current: bool) Allocator.Error![]u8 {
+    const mark = team_readiness.rowMark(team.state);
+    const name = text_utils.terminalSafe(team.name);
+    const slug = text_utils.terminalSafe(team.slug);
+    if (mark.len > 0) return alloc.print("{f} ({f}) ({s})", .{ name, slug, mark });
+    return alloc.print("{f} ({f}){s}", .{ name, slug, if (current) " (current)" else "" });
+}
+
 /// `current_index` is the team the login already uses, labeled "(current)";
 /// null when it has none in `teams`.
 fn selectTeamInteractive(alloc: Allocator, teams: []const Team, default_index: usize, current_index: ?usize) !usize {
@@ -1686,8 +2335,7 @@ fn selectTeamInteractive(alloc: Allocator, teams: []const Team, default_index: u
         alloc.free(rows);
     }
     for (teams, 0..) |team, i| {
-        const marker = if (current_index == i) " (current)" else "";
-        rows[i] = try alloc.print("{s} ({s}){s}", .{ team.name, team.slug, marker });
+        rows[i] = try teamPickerRow(alloc, team, current_index == i);
         filled += 1;
     }
     const heading = "\nSelect a Vercel team for AI Gateway:\n" ++
@@ -1712,18 +2360,19 @@ pub fn pickRow(alloc: Allocator, heading: []const u8, rows: []const []const u8, 
     try writeStdout(heading);
 
     var selected = @min(default_index, rows.len - 1);
-    var first_render = true;
-    try renderPickerRows(alloc, rows, selected, &first_render);
+    // The terminal's width when the rows were last drawn, if they were.
+    var drawn_cols: ?usize = null;
+    try renderPickerRows(alloc, rows, selected, &drawn_cols);
 
     while (true) {
         switch (try readTeamPickerKey()) {
             .up => {
                 selected = if (selected == 0) rows.len - 1 else selected - 1;
-                try renderPickerRows(alloc, rows, selected, &first_render);
+                try renderPickerRows(alloc, rows, selected, &drawn_cols);
             },
             .down => {
                 selected = if (selected + 1 == rows.len) 0 else selected + 1;
-                try renderPickerRows(alloc, rows, selected, &first_render);
+                try renderPickerRows(alloc, rows, selected, &drawn_cols);
             },
             .enter => return selected,
             .cancel => return null,
@@ -1739,19 +2388,291 @@ fn renderPickerRows(
     alloc: Allocator,
     rows: []const []const u8,
     selected: usize,
-    first_render: *bool,
+    drawn_cols: *?usize,
 ) !void {
-    if (!first_render.*) {
-        const move_up = try alloc.print("\x1b[{d}A\r", .{rows.len});
-        defer alloc.free(move_up);
-        try writeStdout(move_up);
+    const cols = terminal_env.stdoutColumns() orelse 80;
+    const frame = try pickerFrame(alloc, rows, selected, drawn_cols.*, cols);
+    defer alloc.free(frame);
+    try writeStdout(frame);
+    drawn_cols.* = cols;
+}
+
+/// The picker's numbered rows, with `selected` marked, each on one line of
+/// `cols` columns (`pickerLine`). After the first frame, whose width
+/// `drawn_cols` names, it starts by moving the cursor up over the rows drawn
+/// and clearing them. The terminal counts that move in lines: rows drawn
+/// wider than `cols` now take more lines each, because a terminal made
+/// narrower wraps its lines again, as tmux, iTerm2, Ghostty, and
+/// Terminal.app do. The caller owns the returned text.
+fn pickerFrame(alloc: Allocator, rows: []const []const u8, selected: usize, drawn_cols: ?usize, cols: usize) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    if (drawn_cols) |old_cols| {
+        var lines: usize = 0;
+        for (rows, 0..) |row, i| {
+            var head_buf: [32]u8 = undefined;
+            lines += pickerLine(&head_buf, row, i, false, old_cols).wrappedLines(cols);
+        }
+        out.writer.print("\x1b[{d}A\r\x1b[J", .{lines}) catch return error.OutOfMemory;
+    }
+    for (rows, 0..) |row, i| {
+        var head_buf: [32]u8 = undefined;
+        const line = pickerLine(&head_buf, row, i, i == selected, cols);
+        out.writer.print("\x1b[2K{s}{s}{s}\n", .{ line.head, line.row, if (line.cut) "…" else "" }) catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice();
+}
+
+/// One picker row as drawn on a line: its number, with "›" on the row
+/// picked, then the row's text.
+const PickerLine = struct {
+    head: []const u8,
+    row: []const u8,
+    /// Whether the line is cut, and "…" follows it.
+    cut: bool,
+
+    /// The lines the row takes on a terminal `cols` columns wide that wraps
+    /// it. A character that does not fit in what is left of a line starts
+    /// the next one, so a wide one, such as 漢 or an emoji, can leave the
+    /// last column of a line empty. A mark that takes no column, such as a
+    /// combining accent, stays with the character before it.
+    fn wrappedLines(self: PickerLine, cols: usize) usize {
+        if (cols == 0) return 1;
+        var lines: usize = 1;
+        var col: usize = 0;
+        for ([_][]const u8{ self.head, self.row, if (self.cut) "…" else "" }) |part| {
+            var index: usize = 0;
+            while (index < part.len) {
+                const unit = display_width.displayUnitAt(part, index);
+                index += @max(unit.byte_len, 1);
+                if (unit.cell_width == 0) continue;
+                if (col > 0 and col + unit.cell_width > cols) {
+                    lines += 1;
+                    col = 0;
+                }
+                col += unit.cell_width;
+            }
+        }
+        return lines;
+    }
+};
+
+/// Row `index` of the picker on a line of `cols` columns, with its number
+/// written to `head_buf`. A line too wide is cut, the number too on a
+/// terminal only a few columns wide, and "…" ends it. The last column stays
+/// empty: a line that fills it leaves the cursor waiting to wrap on some
+/// terminals.
+fn pickerLine(head_buf: *[32]u8, row: []const u8, index: usize, selected: bool, cols: usize) PickerLine {
+    var head: std.Io.Writer = .fixed(head_buf);
+    head.print("{s}{d}. ", .{ if (selected) "  › " else "    ", index + 1 }) catch unreachable;
+    const full = head.buffered();
+    const line_width = cols -| 1;
+    if (display_width.visibleWidth(full) + display_width.visibleWidth(row) <= line_width) return .{ .head = full, .row = row, .cut = false };
+    if (line_width == 0) return .{ .head = "", .row = "", .cut = false };
+    // "…" takes the line's last column.
+    const room = line_width - 1;
+    const shown_head = display_width.prefixByWidth(full, room);
+    return .{
+        .head = shown_head,
+        .row = display_width.prefixByWidth(row, room - display_width.visibleWidth(shown_head)),
+        .cut = true,
+    };
+}
+
+/// Feeds `frame` to `grid` as a terminal gets it: the tty turns each "\n"
+/// into "\r\n".
+fn feedPickerFrameForTest(alloc: Allocator, grid: *test_vt.Grid, frame: []const u8) !void {
+    const bytes = try std.mem.replaceOwned(u8, alloc, frame, "\n", "\r\n");
+    defer alloc.free(bytes);
+    try grid.feed(bytes);
+}
+
+test "the row picker keeps each row on one line, so Down and Up draw it again in place" {
+    const alloc = std.testing.allocator;
+    const long = "Labs " ++ text_utils.repeat("x", 600) ++ " (labs)";
+    // 315 bytes and 210 columns wide.
+    const wide = text_utils.repeat("漢", 105);
+    const rows = [_][]const u8{ long, "Beta (beta)", wide };
+    var grid = try test_vt.Grid.init(alloc, 80, 10);
+    defer grid.deinit();
+
+    // The first frame, then Down, Up, and Up again to the last row.
+    for ([_]struct { selected: usize, first: bool }{
+        .{ .selected = 0, .first = true },
+        .{ .selected = 1, .first = false },
+        .{ .selected = 0, .first = false },
+        .{ .selected = 2, .first = false },
+    }) |step| {
+        const frame = try pickerFrame(alloc, &rows, step.selected, if (step.first) null else 80, 80);
+        defer alloc.free(frame);
+        try feedPickerFrameForTest(alloc, &grid, frame);
+
+        var lines: [4]std.ArrayList(u8) = @splat(.empty);
+        defer {
+            for (&lines) |*line| line.deinit(alloc);
+        }
+        for (&lines, 1..) |*line, row| try grid.rowTextTrimmed(@intCast(row), line);
+        // One line for each row, with one marker, on the row picked.
+        for (lines[0..3], 0..) |line, i| {
+            const marker = if (i == step.selected) "  › " else "    ";
+            try std.testing.expect(std.mem.startsWith(u8, line.items, marker));
+            try std.testing.expect(display_width.visibleWidth(line.items) <= 79);
+        }
+        try std.testing.expect(std.mem.endsWith(u8, lines[0].items, " 1. Labs " ++ text_utils.repeat("x", 66) ++ "…"));
+        try std.testing.expect(std.mem.endsWith(u8, lines[1].items, " 2. Beta (beta)"));
+        try std.testing.expect(std.mem.endsWith(u8, lines[2].items, " 3. " ++ text_utils.repeat("漢", 35) ++ "…"));
+        try std.testing.expectEqualStrings("", lines[3].items);
     }
 
-    for (rows, 0..) |row, i| {
-        const prefix = if (i == selected) "  › " else "    ";
-        try writeStdoutFmt("\x1b[2K{s}{d}. {s}\n", .{ prefix, i + 1, row });
+    // A terminal wide enough shows the whole row, past 512 bytes.
+    const whole = try pickerFrame(alloc, &rows, 0, null, 1000);
+    defer alloc.free(whole);
+    try std.testing.expect(std.mem.startsWith(u8, whole, "\x1b[2K  › 1. " ++ long ++ "\n"));
+}
+
+test "the row picker counts no line for a mark that takes no column, also on a 1-column terminal" {
+    // A 2-column character overfills a 1-column line, and the accent after
+    // it still belongs to that line.
+    const accented: PickerLine = .{ .head = "", .row = "漢\u{0301}", .cut = false };
+    try std.testing.expectEqual(@as(usize, 1), accented.wrappedLines(1));
+    try std.testing.expectEqual(@as(usize, 1), accented.wrappedLines(2));
+    // Each 2-column character takes its own line, with the accent after the
+    // first one on the first line.
+    const two: PickerLine = .{ .head = "", .row = "漢\u{0301}漢", .cut = false };
+    try std.testing.expectEqual(@as(usize, 2), two.wrappedLines(1));
+    try std.testing.expectEqual(@as(usize, 2), two.wrappedLines(2));
+    // An accent on an ASCII letter at the end of a full line starts no line.
+    const ascii: PickerLine = .{ .head = "1. ", .row = "ab\u{0301}", .cut = false };
+    try std.testing.expectEqual(@as(usize, 1), ascii.wrappedLines(5));
+    try std.testing.expectEqual(@as(usize, 5), ascii.wrappedLines(1));
+}
+
+test "the row picker shows a row that fits whole and cuts a row one column longer" {
+    const alloc = std.testing.allocator;
+    // 20 columns leave 19 for a line, and 12 for a row after "    2. ".
+    const rows = [_][]const u8{ "first", "abcdefghijkl", "abcdefghijklm" };
+    const frame = try pickerFrame(alloc, &rows, 0, null, 20);
+    defer alloc.free(frame);
+    try std.testing.expectEqualStrings("\x1b[2K  › 1. first\n\x1b[2K    2. abcdefghijkl\n\x1b[2K    3. abcdefghijk…\n", frame);
+
+    // A terminal that says it has no columns gets empty lines, one a row.
+    const none = try pickerFrame(alloc, rows[0..2], 1, 0, 0);
+    defer alloc.free(none);
+    try std.testing.expectEqualStrings("\x1b[2A\r\x1b[J\x1b[2K\n\x1b[2K\n", none);
+}
+
+test "the row picker keeps each row on one line on a terminal of 1 to 12 columns" {
+    const alloc = std.testing.allocator;
+    // Twelve rows, so the numbers reach two digits. At 1 column each line
+    // is empty.
+    const rows: [12][]const u8 = @splat("Team (team)");
+    var cols: u16 = 1;
+    while (cols <= 12) : (cols += 1) {
+        var grid = try test_vt.Grid.init(alloc, cols, 20);
+        defer grid.deinit();
+        // The first frame, then Down.
+        for ([_]?usize{ null, cols }, 0..) |drawn, selected| {
+            const frame = try pickerFrame(alloc, &rows, selected, drawn, cols);
+            defer alloc.free(frame);
+            try feedPickerFrameForTest(alloc, &grid, frame);
+            try std.testing.expectEqual(@as(u16, rows.len + 1), grid.cursor_row);
+            for (1..rows.len + 1) |row| {
+                var line: std.ArrayList(u8) = .empty;
+                defer line.deinit(alloc);
+                try grid.rowTextTrimmed(@intCast(row), &line);
+                try std.testing.expect(display_width.visibleWidth(line.items) <= cols - 1);
+            }
+        }
     }
-    first_render.* = false;
+}
+
+test "the row picker draws again in place after the terminal gets narrower and wraps its rows again" {
+    const alloc = std.testing.allocator;
+    const rows = [_][]const u8{ text_utils.repeat("A", 120), "Beta (beta)", "Other (other-team)" };
+    var wide = try test_vt.Grid.init(alloc, 120, 10);
+    defer wide.deinit();
+    try wide.feed("Heading\r\n");
+    const first = try pickerFrame(alloc, &rows, 0, null, 120);
+    defer alloc.free(first);
+    try feedPickerFrameForTest(alloc, &wide, first);
+
+    // At 50 columns the terminal wraps the 119-column first row onto three
+    // lines; the cursor stays after the rows.
+    var narrow = try test_vt.Grid.init(alloc, 50, 10);
+    defer narrow.deinit();
+    for (1..rows.len + 2) |row| {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(alloc);
+        try wide.rowTextTrimmed(@intCast(row), &line);
+        try narrow.feed(line.items);
+        try narrow.feed("\r\n");
+    }
+    try std.testing.expectEqual(@as(u16, 7), narrow.cursor_row);
+
+    // Down draws the rows again where they were, at 50 columns.
+    const down = try pickerFrame(alloc, &rows, 1, 120, 50);
+    defer alloc.free(down);
+    try feedPickerFrameForTest(alloc, &narrow, down);
+    var lines: [5]std.ArrayList(u8) = @splat(.empty);
+    defer {
+        for (&lines) |*line| line.deinit(alloc);
+    }
+    for (&lines, 1..) |*line, row| try narrow.rowTextTrimmed(@intCast(row), line);
+    try std.testing.expectEqualStrings("Heading", lines[0].items);
+    try std.testing.expectEqualStrings("    1. " ++ text_utils.repeat("A", 41) ++ "…", lines[1].items);
+    try std.testing.expectEqualStrings("  › 2. Beta (beta)", lines[2].items);
+    try std.testing.expectEqualStrings("    3. Other (other-team)", lines[3].items);
+    try std.testing.expectEqualStrings("", lines[4].items);
+    try std.testing.expectEqual(@as(u16, 5), narrow.cursor_row);
+}
+
+test "the row picker draws again in place after a resize when wide characters wrap a line early" {
+    const alloc = std.testing.allocator;
+    // A 2-column character with 1 column left on a line starts the next,
+    // so these rows take a line more than their width divided by the new
+    // width, and the last one gets wider.
+    const kanji = text_utils.repeat("漢", 100);
+    for ([_]struct { row: []const u8, old: u16, new: u16 }{
+        .{ .row = kanji, .old = 102, .new = 50 },
+        .{ .row = kanji, .old = 80, .new = 26 },
+        .{ .row = "A" ++ kanji, .old = 100, .new = 33 },
+        .{ .row = text_utils.repeat("🚀", 100), .old = 80, .new = 26 },
+        .{ .row = kanji, .old = 50, .new = 100 },
+    }) |case| {
+        const rows = [_][]const u8{ case.row, "Other Team (other-team)" };
+        var before = try test_vt.Grid.init(alloc, case.old, 12);
+        defer before.deinit();
+        try before.feed("Heading\r\n");
+        const first = try pickerFrame(alloc, &rows, 0, null, case.old);
+        defer alloc.free(first);
+        try feedPickerFrameForTest(alloc, &before, first);
+
+        // The resized terminal wraps the lines drawn before again.
+        var after = try test_vt.Grid.init(alloc, case.new, 20);
+        defer after.deinit();
+        for (1..rows.len + 2) |row| {
+            var line: std.ArrayList(u8) = .empty;
+            defer line.deinit(alloc);
+            try before.rowTextTrimmed(@intCast(row), &line);
+            try after.feed(line.items);
+            try after.feed("\r\n");
+        }
+
+        // Down draws the rows again where they were.
+        const down = try pickerFrame(alloc, &rows, 1, case.old, case.new);
+        defer alloc.free(down);
+        try feedPickerFrameForTest(alloc, &after, down);
+        var lines: [4]std.ArrayList(u8) = @splat(.empty);
+        defer {
+            for (&lines) |*line| line.deinit(alloc);
+        }
+        for (&lines, 1..) |*line, row| try after.rowTextTrimmed(@intCast(row), line);
+        try std.testing.expectEqualStrings("Heading", lines[0].items);
+        try std.testing.expect(std.mem.startsWith(u8, lines[1].items, "    1. "));
+        try std.testing.expect(std.mem.startsWith(u8, lines[2].items, "  › 2. "));
+        try std.testing.expectEqualStrings("", lines[3].items);
+        try std.testing.expectEqual(@as(u16, 4), after.cursor_row);
+    }
 }
 
 const TeamPickerKey = union(enum) {
@@ -1907,7 +2828,7 @@ fn vtimeIndex() usize {
     };
 }
 
-fn dupeTeam(alloc: Allocator, source_id: []const u8, source_slug: []const u8, source_name: []const u8) !Team {
+fn dupeTeam(alloc: Allocator, source_id: []const u8, source_slug: []const u8, source_name: []const u8, listed: team_readiness.Listed) !Team {
     const id = try alloc.dupe(u8, source_id);
     errdefer alloc.free(id);
     const slug = try alloc.dupe(u8, source_slug);
@@ -1918,6 +2839,8 @@ fn dupeTeam(alloc: Allocator, source_id: []const u8, source_slug: []const u8, so
         .id = id,
         .slug = slug,
         .name = name,
+        .listed = listed,
+        .state = team_readiness.fromList(listed),
     };
 }
 
@@ -1956,6 +2879,80 @@ test "parseTeams keeps only teams fx can use, under a name that is safe for the 
     );
     defer freeTeams(alloc, &none);
     try std.testing.expectEqual(@as(usize, 0), none.items.len);
+}
+
+test "a teams page keeps what the list says about access to each team, and its next cursor" {
+    const alloc = std.testing.allocator;
+    var teams: std.ArrayList(Team) = .empty;
+    defer freeTeams(alloc, &teams);
+    const next = try parseTeamsPage(alloc,
+        \\{"teams":[
+        \\{"id":"team_saml","slug":"internal-playground","name":"Internal Playground","limited":true,"limitedBy":["scope"],"saml":{"enforced":true}},
+        \\{"id":"team_mfa","slug":"mfa-team","name":"MFA","limited":true,"limitedBy":["mfa","invalidated","unknown",7]},
+        \\{"id":"team_labs","slug":"labs","name":"Labs","limited":false,"saml":{"enforced":true}},
+        \\{"id":"team_odd","slug":"odd","name":"Odd","limited":"yes","limitedBy":"scope","saml":true}
+        \\],"pagination":{"count":4,"next":1612,"prev":null}}
+    , &teams);
+    try std.testing.expectEqual(@as(?i64, 1612), next);
+    try std.testing.expectEqual(@as(usize, 4), teams.items.len);
+    try std.testing.expectEqualDeep(team_readiness.Listed{ .limited = true, .limited_by = .{ .scope = true }, .saml_enforced = true }, teams.items[0].listed);
+    try std.testing.expectEqualDeep(team_readiness.Listed{ .limited = true, .limited_by = .{ .mfa = true, .invalidated = true } }, teams.items[1].listed);
+    try std.testing.expectEqualDeep(team_readiness.Listed{ .saml_enforced = true }, teams.items[2].listed);
+    try std.testing.expectEqualDeep(team_readiness.Listed{}, teams.items[3].listed);
+
+    for ([_][]const u8{
+        \\{"teams":[],"pagination":{"next":null}}
+        ,
+        \\{"teams":[]}
+        ,
+        \\{"teams":[],"pagination":{"next":0}}
+        ,
+        \\{"teams":[],"pagination":{"next":"1612"}}
+        ,
+        \\{"teams":[],"pagination":[]}
+        ,
+        // A cursor below 1 would ask for `until=0`.
+        \\{"teams":[],"pagination":{"next":0.5}}
+        ,
+        \\{"teams":[],"pagination":{"next":-3}}
+    }) |last_page| {
+        try std.testing.expectEqual(@as(?i64, null), try parseTeamsPage(alloc, last_page, &teams));
+    }
+    try std.testing.expectEqual(@as(?i64, 1), try parseTeamsPage(alloc, "{\"teams\":[],\"pagination\":{\"next\":1.5}}", &teams));
+}
+
+fn fuzzParseTeamsPage(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [2048]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var teams: std.ArrayList(Team) = .empty;
+    defer freeTeams(alloc, &teams);
+    const next = parseTeamsPage(alloc, buffer[0..len], &teams) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    if (next) |cursor| try std.testing.expect(cursor > 0);
+    for (teams.items) |team| {
+        try std.testing.expect(types.validGatewayTeam(team.id));
+        try std.testing.expect(types.validGatewayTeam(team.slug));
+        try std.testing.expect(text_utils.isTerminalSafe(team.name));
+    }
+}
+
+test "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzParseTeamsPage, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"teams\":[{\"id\":\"team_1\",\"slug\":\"one\",\"name\":\"One\",\"limited\":true,\"limitedBy\":[\"scope\"],\"saml\":{\"enforced\":true}}],\"pagination\":{\"next\":1612}}",
+            "{\"teams\":[],\"pagination\":{\"next\":-5}}",
+            "{\"teams\":[{\"id\":\"team 2\",\"slug\":\"two\"}],\"pagination\":{\"next\":1e300}}",
+            "{\"teams\":{}}",
+            "[]",
+        }) ++ @import("fuzz_corpus").teams_page.*),
+    });
+}
+
+test "every saved input of the teams_page fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").teams_page);
 }
 
 fn check_parse_teams_allocation_failures(alloc: Allocator) !void {
@@ -2157,12 +3154,6 @@ fn writeStdout(text: []const u8) !void {
         if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
-}
-
-fn writeStdoutFmt(comptime fmt: []const u8, args: anytype) !void {
-    var buf: [512]u8 = undefined;
-    const text = try std.mem.print(&buf, fmt, args);
-    try writeStdout(text);
 }
 
 test "login flow parses teams" {
@@ -2613,6 +3604,347 @@ test "a sign-in whose team list fails fails without saving" {
         else => return error.TestExpectedFailedSignIn,
     }
     try std.testing.expectEqual(@as(usize, 0), saves);
+}
+
+test "a team sign-in's device page asks for the team, and a team id that is not plain is refused" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, want: []const u8 }{
+        .{ .url = "https://vercel.com/oauth/device?user_code=ABCD", .want = "https://vercel.com/oauth/device?user_code=ABCD&team_id=team_Tt9" },
+        .{ .url = "https://vercel.com/oauth/device", .want = "https://vercel.com/oauth/device?team_id=team_Tt9" },
+        .{ .url = "https://vercel.com/oauth/device?", .want = "https://vercel.com/oauth/device?team_id=team_Tt9" },
+        .{ .url = "https://vercel.com/device?a=1#code", .want = "https://vercel.com/device?a=1&team_id=team_Tt9#code" },
+    };
+    for (cases) |case| {
+        const url = try withTeamQuery(alloc, case.url, "team_Tt9");
+        defer alloc.free(url);
+        try std.testing.expectEqualStrings(case.want, url);
+    }
+    for ([_][]const u8{ "", "team&x=1", "team 1", "team#1", "team/1" }) |bad| {
+        try std.testing.expectError(error.InvalidTeamId, withTeamQuery(alloc, "https://vercel.com/oauth/device", bad));
+    }
+
+    var device = try oauth.parseDeviceAuthorization(alloc, "{\"device_code\":\"d\",\"user_code\":\"U\",\"verification_uri\":\"https://vercel.com/oauth/device\",\"expires_in\":60,\"interval\":1}");
+    defer device.deinit(alloc);
+    try addTeamToDevice(alloc, &device, "team_Tt9");
+    try std.testing.expectEqualStrings("https://vercel.com/oauth/device?team_id=team_Tt9", device.verification_uri_complete.?);
+    try std.testing.expectEqualStrings("https://vercel.com/oauth/device?team_id=team_Tt9", device.verification_uri);
+
+    // The link on the sign-in screen carries the code and the team, so a
+    // page opened by hand asks for the team's sign-in too.
+    var complete = try oauth.parseDeviceAuthorization(alloc, "{\"device_code\":\"d\",\"user_code\":\"U\",\"verification_uri\":\"https://vercel.com/oauth/device\",\"verification_uri_complete\":\"https://vercel.com/oauth/device?user_code=U\",\"expires_in\":60,\"interval\":1}");
+    defer complete.deinit(alloc);
+    try addTeamToDevice(alloc, &complete, "team_Tt9");
+    try std.testing.expectEqualStrings("https://vercel.com/oauth/device?user_code=U&team_id=team_Tt9", complete.verification_uri);
+    try std.testing.expectEqualStrings("https://vercel.com/oauth/device?user_code=U&team_id=team_Tt9", complete.verification_uri_complete.?);
+}
+
+/// Serves one team page of `page_bytes` bytes, and refuses it, as the
+/// OAuth transport does, when the request's cap is smaller.
+const LargeTeamPageTransport = struct {
+    page_bytes: usize,
+    caps: std.ArrayList(usize) = .empty,
+
+    fn provider(self: *LargeTeamPageTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *LargeTeamPageTransport = @ptrCast(@alignCast(raw.?));
+        const cap = request.max_response_bytes.?;
+        try self.caps.append(std.testing.allocator, cap);
+        if (self.page_bytes > cap) return error.OAuthResponseTooLarge;
+        const head = "{\"teams\":[{\"id\":\"team_big\",\"slug\":\"big\",\"name\":\"Big\",\"padding\":\"";
+        const tail = "\"}]}";
+        const body = try alloc.alloc(u8, self.page_bytes);
+        @memcpy(body[0..head.len], head);
+        @memset(body[head.len .. body.len - tail.len], 'x');
+        @memcpy(body[body.len - tail.len ..], tail);
+        return .{ .disposition = .accepted, .body = body };
+    }
+};
+
+test "a team page over the first cap is asked for again with the full cap, and one over the full cap still fails" {
+    const alloc = std.testing.allocator;
+    var large: LargeTeamPageTransport = .{ .page_bytes = teams_page_first_max_bytes + teams_page_first_max_bytes / 2 };
+    defer large.caps.deinit(alloc);
+    var teams = try fetchTeams(alloc, large.provider(), "token", "https://vercel.test");
+    defer freeTeams(alloc, &teams);
+    try std.testing.expectEqual(@as(usize, 1), teams.items.len);
+    try std.testing.expectEqualSlices(usize, &.{ teams_page_first_max_bytes, teams_response_max_bytes }, large.caps.items);
+
+    var small: LargeTeamPageTransport = .{ .page_bytes = 4096 };
+    defer small.caps.deinit(alloc);
+    var one = try fetchTeams(alloc, small.provider(), "token", "https://vercel.test");
+    defer freeTeams(alloc, &one);
+    try std.testing.expectEqualSlices(usize, &.{teams_page_first_max_bytes}, small.caps.items);
+
+    var huge: LargeTeamPageTransport = .{ .page_bytes = teams_response_max_bytes + 1 };
+    defer huge.caps.deinit(alloc);
+    try std.testing.expectError(error.OAuthResponseTooLarge, fetchTeams(alloc, huge.provider(), "token", "https://vercel.test"));
+    try std.testing.expectEqual(@as(usize, 2), huge.caps.items.len);
+}
+
+/// Serves a team sign-in's requests: the team list, the issuer metadata,
+/// and token revocation, which it counts.
+const TeamSignInTransport = struct {
+    teams_body: []const u8,
+    revocations: usize = 0,
+
+    fn provider(self: *TeamSignInTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *TeamSignInTransport = @ptrCast(@alignCast(raw.?));
+        const body: []const u8 = if (std.mem.find(u8, request.url, "/v2/teams") != null)
+            self.teams_body
+        else if (std.mem.find(u8, request.url, "/.well-known/") != null)
+            "{\"issuer\":\"https://vercel.test\",\"device_authorization_endpoint\":\"https://vercel.test/device\",\"token_endpoint\":\"https://vercel.test/token\",\"revocation_endpoint\":\"https://vercel.test/revoke\"}"
+        else if (std.mem.endsWith(u8, request.url, "/revoke")) body: {
+            self.revocations += 1;
+            break :body "{}";
+        } else return error.UnexpectedTestRequest;
+        return .{ .disposition = .accepted, .body = try alloc.dupe(u8, body) };
+    }
+};
+
+/// Answers each team's model list request by team id.
+const TeamAnswers = struct {
+    answers: []const struct { team_id: []const u8, answer: team_readiness.Answer },
+    /// Counts the model list requests the checks send, when set.
+    calls: ?*std.atomic.Value(usize) = null,
+
+    fn checker(self: *const TeamAnswers) TeamChecker {
+        return .{ .context = @constCast(self), .check_fn = check };
+    }
+
+    fn check(raw: ?*anyopaque, _: Allocator, credential: credentials.Credential, _: *std.atomic.Value(bool)) Allocator.Error!team_readiness.Answer {
+        const self: *const TeamAnswers = @ptrCast(@alignCast(raw.?));
+        if (self.calls) |calls| _ = calls.fetchAdd(1, .seq_cst);
+        for (self.answers) |entry| {
+            if (std.mem.eql(u8, entry.team_id, credential.team_id.?)) return entry.answer;
+        }
+        return .{ .models = 1 };
+    }
+};
+
+fn testTeamSignInContext(alloc: Allocator, team_id: []const u8, answers: *const TeamAnswers, cancel_flag: *std.atomic.Value(bool)) !*TeamSignInContext {
+    const context = try alloc.create(TeamSignInContext);
+    context.* = .{
+        .team_id = try alloc.dupe(u8, team_id),
+        .checker = answers.checker(),
+        .checker_deinit = null,
+        .cancel_flag = cancel_flag,
+    };
+    return context;
+}
+
+test "a team sign-in checks its own team first, so a team past the list's checks is never saved unchecked" {
+    const alloc = std.testing.allocator;
+    // 17 usable teams come before the target, so the list's 16 checks never
+    // reach it; AI Gateway refuses the target for the new login.
+    var body: std.Io.Writer.Allocating = .init(alloc);
+    defer body.deinit();
+    try body.writer.writeAll("{\"teams\":[");
+    for (0..17) |n| try body.writer.print("{{\"id\":\"team_u{d}\",\"slug\":\"u-{d}\",\"name\":\"U {d}\"}},", .{ n, n, n });
+    try body.writer.writeAll("{\"id\":\"team_saml\",\"slug\":\"playground\",\"name\":\"Playground\",\"saml\":{\"enforced\":true}}]}");
+    var transport: TeamSignInTransport = .{ .teams_body = body.written() };
+    var calls = std.atomic.Value(usize).init(0);
+    const answers: TeamAnswers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }}, .calls = &calls };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    defer TeamSignInContext.deinit(context, alloc);
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+
+    var completion = try completeTeamSignIn(context, alloc, transport.provider(), "https://vercel.test", "client", &token);
+    defer completion.deinit(alloc);
+
+    // The old login stays: nothing to save, and the new login is revoked.
+    try std.testing.expect(completion.vercel.session == null);
+    try std.testing.expectEqual(@as(usize, 2), transport.revocations);
+    try std.testing.expectEqualDeep(
+        team_readiness.State{ .refused = .{ .reason = .no_access, .http_status = 403 } },
+        completion.vercel.teams.items[17].state,
+    );
+    // The revoked login sends no request for the other teams, and /trace
+    // names the target once, with its real tries.
+    try std.testing.expectEqual(@as(usize, 1), calls.load(.seq_cst));
+    var events: [64]sign_in_trace.Event = undefined;
+    const count = sign_in_trace.snapshot(&events);
+    var target_rows: usize = 0;
+    for (events[0..count]) |*event| {
+        if (event.kind == .team_check and std.mem.startsWith(u8, event.detail(), "team=18 ")) {
+            target_rows += 1;
+            try std.testing.expectEqualStrings("team=18 outcome=refused reason=no_access http_status=403 tries=1", event.detail());
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), target_rows);
+}
+
+test "a team check that fails waits for every other check of its batch before it returns" {
+    const alloc = std.testing.allocator;
+    const Checks = struct {
+        var finished = std.atomic.Value(usize).init(0);
+        fn check(_: ?*anyopaque, _: Allocator, credential: credentials.Credential, _: *std.atomic.Value(bool)) Allocator.Error!team_readiness.Answer {
+            if (std.mem.eql(u8, credential.team_id.?, "team_0")) return error.OutOfMemory;
+            io_mod.sleep(100 * std.time.ns_per_ms);
+            _ = finished.fetchAdd(1, .seq_cst);
+            return .{ .models = 1 };
+        }
+    };
+    Checks.finished.store(0, .seq_cst);
+    var transport: TeamSignInTransport = .{ .teams_body =
+        \\{"teams":[{"id":"team_0","slug":"t-0","name":"T 0"},{"id":"team_1","slug":"t-1","name":"T 1"},{"id":"team_2","slug":"t-2","name":"T 2"},{"id":"team_3","slug":"t-3","name":"T 3"}]}
+    };
+    var selection: TeamSelection = .{ .teams = try fetchTeams(alloc, transport.provider(), "token", "https://vercel.test") };
+    defer selection.deinit(alloc);
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    selection.session = try take_login_session(alloc, "https://vercel.test", "client", &token, null, 0);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    try std.testing.expectError(error.OutOfMemory, checkTeams(alloc, &selection, .{ .check_fn = Checks.check }, &cancel_flag));
+    // No check still runs on the returned batch's memory.
+    try std.testing.expectEqual(@as(usize, 3), Checks.finished.load(.seq_cst));
+}
+
+test "a team sign-in keeps the new login only when AI Gateway serves the team with it, and revokes it otherwise" {
+    const alloc = std.testing.allocator;
+    // Dec 3, with fx's own client: after SSO the target team is no longer
+    // limited, and Vercel Labs becomes limited instead.
+    const signed_in_teams =
+        \\{"teams":[
+        \\{"id":"team_saml","slug":"internal-playground","name":"Internal Playground","limited":false,"saml":{"enforced":true}},
+        \\{"id":"team_labs","slug":"vercel-labs","name":"Vercel Labs","limited":true,"limitedBy":["scope"],"saml":{"enforced":true}}
+        \\]}
+    ;
+    const still_limited_teams =
+        \\{"teams":[
+        \\{"id":"team_saml","slug":"internal-playground","name":"Internal Playground","limited":true,"limitedBy":["scope"],"saml":{"enforced":true}},
+        \\{"id":"team_ok","slug":"ok","name":"Ok","limited":false}
+        \\]}
+    ;
+    const other_account_teams =
+        \\{"teams":[{"id":"team_other","slug":"other","name":"Other","limited":false}]}
+    ;
+    const Case = struct {
+        teams_body: []const u8,
+        answers: @FieldType(TeamAnswers, "answers"),
+        saved: bool,
+        target_state: ?team_readiness.State,
+        /// Model list requests the new login sends: only a kept login
+        /// checks the other teams.
+        requests: usize,
+        /// Every `team_check` row `/trace` gets, in order: each team once.
+        trace: []const []const u8,
+    };
+    const needs_sso_labs = "team=2 outcome=needs_sso reason=limited_scope http_status=0 tries=0";
+    const cases = [_]Case{
+        .{ .teams_body = signed_in_teams, .answers = &.{.{ .team_id = "team_saml", .answer = .{ .models = 176 } }}, .saved = true, .target_state = .usable, .requests = 1, .trace = &.{needs_sso_labs} },
+        .{ .teams_body = signed_in_teams, .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 503 } }}, .saved = true, .target_state = .{ .busy = .{ .http_status = 503 } }, .requests = 2, .trace = &.{ "team=1 outcome=busy reason=passing http_status=503 tries=2", needs_sso_labs } },
+        .{ .teams_body = still_limited_teams, .answers = &.{}, .saved = false, .target_state = .{ .needs_team_sign_in = .{ .saml = true } }, .requests = 0, .trace = &.{} },
+        .{ .teams_body = signed_in_teams, .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }}, .saved = false, .target_state = .{ .refused = .{ .reason = .no_access, .http_status = 403 } }, .requests = 1, .trace = &.{"team=1 outcome=refused reason=no_access http_status=403 tries=1"} },
+        .{ .teams_body = other_account_teams, .answers = &.{}, .saved = false, .target_state = null, .requests = 0, .trace = &.{} },
+    };
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    for (cases) |case| {
+        sign_in_trace.reset();
+        var calls = std.atomic.Value(usize).init(0);
+        const answers: TeamAnswers = .{ .answers = case.answers, .calls = &calls };
+        var transport: TeamSignInTransport = .{ .teams_body = case.teams_body };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
+        defer TeamSignInContext.deinit(context, alloc);
+        var token = try testTokenSet(alloc);
+        defer token.deinit(alloc);
+
+        var completion = try completeTeamSignIn(context, alloc, transport.provider(), "https://vercel.test", "client", &token);
+        defer completion.deinit(alloc);
+        const selection = &completion.vercel;
+        try std.testing.expectEqual(case.saved, selection.session != null);
+        // A kept-out login is revoked: its refresh token and its access token.
+        try std.testing.expectEqual(@as(usize, if (case.saved) 0 else 2), transport.revocations);
+        if (selection.session) |session| try std.testing.expectEqualStrings("team_saml", session.team_id.?);
+        const target = teamIndexById(selection.teams.items, "team_saml");
+        if (case.target_state) |want| {
+            try std.testing.expectEqualDeep(want, selection.teams.items[target.?].state);
+        } else try std.testing.expectEqual(@as(?usize, null), target);
+        try std.testing.expectEqual(case.requests, calls.load(.seq_cst));
+        var events: [64]sign_in_trace.Event = undefined;
+        const count = sign_in_trace.snapshot(&events);
+        var rows: usize = 0;
+        for (events[0..count]) |*event| {
+            if (event.kind != .team_check) continue;
+            try std.testing.expect(rows < case.trace.len);
+            try std.testing.expectEqualStrings(case.trace[rows], event.detail());
+            rows += 1;
+        }
+        try std.testing.expectEqual(case.trace.len, rows);
+    }
+}
+
+test "the team checks stop at their time limit, and a team still unanswered stays unchecked" {
+    const alloc = std.testing.allocator;
+    const Blocking = struct {
+        fn check(_: ?*anyopaque, _: Allocator, credential: credentials.Credential, cancel_flag: *std.atomic.Value(bool)) Allocator.Error!team_readiness.Answer {
+            if (std.mem.eql(u8, credential.team_id.?, "team_fast")) return .{ .models = 3 };
+            // A request that never answers ends only when fx stops it.
+            while (!cancel_flag.load(.acquire)) io_mod.sleep(5 * std.time.ns_per_ms);
+            return .no_answer;
+        }
+    };
+    var transport: TeamSignInTransport = .{ .teams_body =
+        \\{"teams":[{"id":"team_fast","slug":"fast","name":"Fast"},{"id":"team_hung","slug":"hung","name":"Hung"}]}
+    };
+    var selection: TeamSelection = .{ .teams = try fetchTeams(alloc, transport.provider(), "token", "https://vercel.test") };
+    defer selection.deinit(alloc);
+    var token = try testTokenSet(alloc);
+    defer token.deinit(alloc);
+    selection.session = try take_login_session(alloc, "https://vercel.test", "client", &token, null, 0);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    const started = io_mod.milliTimestamp();
+    try checkTeamsWithin(alloc, &selection, .{ .check_fn = Blocking.check }, &cancel_flag, 100);
+    const took = io_mod.milliTimestamp() - started;
+
+    try std.testing.expectEqual(team_readiness.State.usable, selection.teams.items[0].state);
+    try std.testing.expectEqual(team_readiness.State.unchecked, selection.teams.items[1].state);
+    // The caller's cancel flag stays its own.
+    try std.testing.expect(!cancel_flag.load(.acquire));
+    try std.testing.expect(took < 2_000);
+}
+
+test "a team sign-in saves nothing when its completion has no login" {
+    // No session means `completeTeamSignIn` revoked it; the default save
+    // would fail the sign-in instead.
+    try saveTeamSignIn(null, std.testing.allocator, .{ .vercel = .{} });
+}
+
+test "a team sign-in that cannot start frees its checker once" {
+    const alloc = std.testing.allocator;
+    const Release = struct {
+        var count: usize = 0;
+        fn release(_: ?*anyopaque, _: Allocator) void {
+            count += 1;
+        }
+    };
+    Release.count = 0;
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    var poll = LoginPollTestState.init(alloc, &.{.pending});
+    defer poll.deinit();
+    try std.testing.expect(try runtime.startPreparedCooperative(alloc, try makeTestPreparedLogin(alloc), .{ .poll = poll.deps() }));
+    const answers: TeamAnswers = .{ .answers = &.{} };
+    try std.testing.expect(!try runtime.startTeamSignIn(alloc, oauth_transport.unavailable_provider, .{
+        .team_id = "team_saml",
+        .checker = answers.checker(),
+        .checker_deinit = Release.release,
+    }));
+    try std.testing.expectEqual(@as(usize, 1), Release.count);
 }
 
 fn makeTestPreparedLogin(alloc: Allocator) !PreparedLogin {
@@ -3145,8 +4477,10 @@ test "FXC-2595: a login poll reads process stdin for Enter only when the CLI ask
 
 test "FXC-2615: an unavailable Enter wait sleeps its timeout before it reports no Enter" {
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-    try std.testing.expect(!(try unavailableWaitForEnter(null, 20)));
-    try std.testing.expect(elapsedAwakeMs(started) >= 20);
+    try std.testing.expect(!(try unavailableWaitForEnter(null, 25)));
+    // The sleep runs on the real clock and this reads the awake clock in whole
+    // milliseconds, so the check leaves a margin. An instant return gives 0.
+    try std.testing.expect(elapsedAwakeMs(started) >= 15);
 }
 
 test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {

@@ -6,9 +6,9 @@
 // run saves the session, which subagents need).
 // Shared by tests/e2e/mcp-stdio.test.ts and the TLA+ driver
 // tests/tla/drivers/mcp_host/mcp-rules.test.ts.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runTeardownSync } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { fakeGatewayFinalText, fakeGatewayToolCall, startDynamicFakeGateway } from "./tmux-helpers";
@@ -126,97 +126,103 @@ const MODEL = "openai/gpt-5";
 
 export async function runPaths(options: PathsOptions): Promise<PathsRun> {
   const agent = options.agent ?? "main";
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-mcp-rules-${options.label ?? options.mode}-`)));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  const wireLog = join(root, "mcp-wire.jsonl");
-  mkdirSync(join(home, ".fx", "agents", "limited"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 12, resultText: LARGE_RESULT });
-  const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
-  const locked = options.extraServers?.includes("locked")
-    ? Bun.serve({ port: 0, fetch: () => new Response("", { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="locked"' } }) })
-    : null;
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission: options.rules }));
-  writeFileSync(
-    join(home, ".fx", "mcp.json"),
-    JSON.stringify({ mcp: {
-      fixture: {
-        type: "local",
-        command: options.down ? [process.execPath, "-e", "process.exit(0)"] : [process.execPath, fixture],
-        enabled: true,
-        environment: {
-          FX_MCP_WIRE_LOG: wireLog,
-          ...(options.listChange
-            ? {
-              FX_MCP_MODE: "subscription_cache",
-              FX_MCP_RECOVERED_TOOL_NAME: options.listChange.to,
-              FX_MCP_LIST_CHANGE_RELEASE_PATH: join(workspace, LIST_CHANGE_RELEASE),
-            }
-            : {}),
-        },
-      },
-      big: { type: "http", url: many.url(0) },
-      ...(options.extraServers?.includes("keyed")
-        ? { keyed: { type: "http", url: "https://keyed.example/mcp", bearer_token_env: NOT_SET_VARIABLE } }
-        : {}),
-      ...(locked ? { locked: { type: "http", url: `http://127.0.0.1:${locked.port}/mcp` } } : {}),
-      ...(options.extraServers?.includes("linear")
-        ? { linear: { type: "http", url: "https://linear.example/mcp", bearer_token_env: NOT_SET_VARIABLE } }
-        : {}),
-      ...(options.extraServers?.includes("linear_dev")
-        ? { linear_dev: { type: "local", command: [process.execPath, fixture], enabled: true } }
-        : {}),
-    } }),
-  );
-  writeFileSync(
-    join(home, ".fx", "agents", "limited", "profile.json"),
-    JSON.stringify({
-      description: "Uses the servers it is limited to",
-      mcp_servers: options.childServers ?? ["fixture", "big"],
-      ...(options.childMode ? { permission_mode: options.childMode === "full" ? "full-access" : options.childMode } : {}),
-    }),
-  );
-  const built = steps(options.bin);
-  const keyOf = (s: Step) => `${s.path}:${s.tool}`;
-  const pick = (keys: string[]) => keys.map((key) => built.find((s) => keyOf(s) === key) ?? (() => { throw new Error(`no built-in step ${key}`); })());
-  const all = [
-    ...built
-      .filter((s) => !options.readOnly || s.name === "toolbox" && !("run" in s.args))
-      .filter((s) => !options.only || options.only.includes(keyOf(s))),
-    ...(options.extra ?? []).map((s): Step => ({ ...s, path: "bridge_call", tool: s.id, shown: () => false })),
-  ];
-  const first = pick(options.parentFirst ?? []);
-  const texts: Record<string, string> = {};
-  // The parent's turn waits until the subagent's last step, so fx ask stays alive for it.
-  let releaseParent: (response: Response) => void = () => {};
-  const parentHold = new Promise<Response>((resolve) => { releaseParent = resolve; });
-  const gateway = startDynamicFakeGateway(
-    async (body) => {
-      if (body.includes("Subagent report (untrusted agent output")) return fakeGatewayFinalText("PARENT_DONE");
-      const parent = agent === "child" && (!body.includes("CHILD_TASK") || body.includes('"toolCallId":"start_child"'));
-      if (parent) {
-        if (body.includes('"toolCallId":"start_child"')) return parentHold;
-        for (const step of first) {
-          const r = resultOf(body, step.id);
-          if (r !== null) texts[`parent:${step.id}`] = r;
-        }
-        for (const step of first) if (resultOf(body, step.id) === null) return fakeGatewayToolCall(step.id, step.name, step.args);
-        return fakeGatewayToolCall("start_child", "subagent", {
-          request: { action: "message", agent: "worker", ...(options.childServers || options.childMode ? { profile: "limited" } : {}), message: "CHILD_TASK" },
-        });
-      }
-      for (const step of all) {
-        const r = resultOf(body, step.id);
-        if (r !== null) texts[step.id] = r;
-      }
-      for (const step of all) if (resultOf(body, step.id) === null) return fakeGatewayToolCall(step.id, step.name, step.args);
-      if (agent === "child") releaseParent(fakeGatewayFinalText("PARENT_SENT"));
-      return fakeGatewayFinalText(agent === "child" ? "CHILD_DONE" : "MAIN_DONE");
-    },
-    { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
-  );
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", `fx-mcp-rules-${options.label ?? options.mode}-`)));
+  let many: ReturnType<typeof startManyMcpHttpServers> | undefined;
+  let locked: ReturnType<typeof Bun.serve> | null = null;
+  let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let bodyFailed = false;
   try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const wireLog = join(root, "mcp-wire.jsonl");
+    mkdirSync(join(home, ".fx", "agents", "limited"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 12, resultText: LARGE_RESULT });
+    const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+    locked = options.extraServers?.includes("locked")
+      ? Bun.serve({ port: 0, fetch: () => new Response("", { status: 401, headers: { "WWW-Authenticate": 'Bearer realm="locked"' } }) })
+      : null;
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission: options.rules }));
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({ mcp: {
+        fixture: {
+          type: "local",
+          command: options.down ? [process.execPath, "-e", "process.exit(0)"] : [process.execPath, fixture],
+          enabled: true,
+          environment: {
+            FX_MCP_WIRE_LOG: wireLog,
+            ...(options.listChange
+              ? {
+                FX_MCP_MODE: "subscription_cache",
+                FX_MCP_RECOVERED_TOOL_NAME: options.listChange.to,
+                FX_MCP_LIST_CHANGE_RELEASE_PATH: join(workspace, LIST_CHANGE_RELEASE),
+              }
+              : {}),
+          },
+        },
+        big: { type: "http", url: many.url(0) },
+        ...(options.extraServers?.includes("keyed")
+          ? { keyed: { type: "http", url: "https://keyed.example/mcp", bearer_token_env: NOT_SET_VARIABLE } }
+          : {}),
+        ...(locked ? { locked: { type: "http", url: `http://127.0.0.1:${locked.port}/mcp` } } : {}),
+        ...(options.extraServers?.includes("linear")
+          ? { linear: { type: "http", url: "https://linear.example/mcp", bearer_token_env: NOT_SET_VARIABLE } }
+          : {}),
+        ...(options.extraServers?.includes("linear_dev")
+          ? { linear_dev: { type: "local", command: [process.execPath, fixture], enabled: true } }
+          : {}),
+      } }),
+    );
+    writeFileSync(
+      join(home, ".fx", "agents", "limited", "profile.json"),
+      JSON.stringify({
+        description: "Uses the servers it is limited to",
+        mcp_servers: options.childServers ?? ["fixture", "big"],
+        ...(options.childMode ? { permission_mode: options.childMode === "full" ? "full-access" : options.childMode } : {}),
+      }),
+    );
+    const built = steps(options.bin);
+    const keyOf = (s: Step) => `${s.path}:${s.tool}`;
+    const pick = (keys: string[]) => keys.map((key) => built.find((s) => keyOf(s) === key) ?? (() => { throw new Error(`no built-in step ${key}`); })());
+    const all = [
+      ...built
+        .filter((s) => !options.readOnly || s.name === "toolbox" && !("run" in s.args))
+        .filter((s) => !options.only || options.only.includes(keyOf(s))),
+      ...(options.extra ?? []).map((s): Step => ({ ...s, path: "bridge_call", tool: s.id, shown: () => false })),
+    ];
+    const first = pick(options.parentFirst ?? []);
+    const texts: Record<string, string> = {};
+    // The parent's turn waits until the subagent's last step, so fx ask stays alive for it.
+    let releaseParent: (response: Response) => void = () => {};
+    const parentHold = new Promise<Response>((resolve) => { releaseParent = resolve; });
+    gateway = startDynamicFakeGateway(
+      async (body) => {
+        if (body.includes("Subagent report (untrusted agent output")) return fakeGatewayFinalText("PARENT_DONE");
+        const parent = agent === "child" && (!body.includes("CHILD_TASK") || body.includes('"toolCallId":"start_child"'));
+        if (parent) {
+          if (body.includes('"toolCallId":"start_child"')) return parentHold;
+          for (const step of first) {
+            const r = resultOf(body, step.id);
+            if (r !== null) texts[`parent:${step.id}`] = r;
+          }
+          for (const step of first) if (resultOf(body, step.id) === null) return fakeGatewayToolCall(step.id, step.name, step.args);
+          return fakeGatewayToolCall("start_child", "subagent", {
+            request: { action: "message", agent: "worker", ...(options.childServers || options.childMode ? { profile: "limited" } : {}), message: "CHILD_TASK" },
+          });
+        }
+        for (const step of all) {
+          const r = resultOf(body, step.id);
+          if (r !== null) texts[step.id] = r;
+        }
+        for (const step of all) if (resultOf(body, step.id) === null) return fakeGatewayToolCall(step.id, step.name, step.args);
+        if (agent === "child") releaseParent(fakeGatewayFinalText("PARENT_SENT"));
+        return fakeGatewayFinalText(agent === "child" ? "CHILD_DONE" : "MAIN_DONE");
+      },
+      { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+    );
     const flag = options.mode === "full" ? ["--full-access"] : options.mode === "auto" ? ["--auto"] : [];
     const proc = Bun.spawn([options.bin, "ask", "--json", ...flag, ...(agent === "child" ? [] : ["--no-save"]), agent === "child" ? "Start the worker." : "Go."], {
       cwd: workspace,
@@ -238,17 +244,28 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
         ...(options.mode === "ask" ? { FX_PERMISSION_MODE: "ask" } : {}),
       },
     });
-    const timer = setTimeout(() => proc.kill(), 150_000);
+    timer = setTimeout(() => proc.kill(), 150_000);
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     clearTimeout(timer);
+    timer = undefined;
     const observations = all
       .filter((s) => texts[s.id] !== undefined)
       .map((s) => ({ path: s.path, tool: s.tool, shown: s.shown(texts[s.id]!), text: texts[s.id]! }));
     return { code, stdout, stderr, observations, texts, fixtureCalls: fixtureCalls(wireLog) };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    gateway.stop();
-    many.stop();
-    locked?.stop(true);
+    runTeardownSync(
+      [
+        ["clearTimeout", () => { if (timer) clearTimeout(timer); }],
+        ["gateway.stop", () => gateway?.stop()],
+        ["many.stop", () => many?.stop()],
+        ["locked.stop", () => locked?.stop(true)],
+        ["rmSync(root)", () => rmSync(root, { recursive: true, force: true })],
+      ],
+      bodyFailed,
+    );
   }
 }
 

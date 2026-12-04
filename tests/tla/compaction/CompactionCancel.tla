@@ -7,10 +7,10 @@
 (* request and sends it.                                                   *)
 (*                                                                         *)
 (* The provider decides whether building a request looks at the cancel:   *)
-(* the Gateway's build returns it as an error, and the custom connections *)
-(* and direct routes build theirs without looking. The request may also    *)
-(* have shown a retry status before the compaction, as when it failed once *)
-(* and was then refused for its size.                                      *)
+(* the Gateway's build returns it, and the custom connections and direct   *)
+(* routes build theirs without looking. The request may also have shown a  *)
+(* retry status before the compaction, as when it failed once and was then *)
+(* refused for its size.                                                   *)
 (*                                                                         *)
 (* What must hold:                                                         *)
 (*   PromptKept            the turn's prompt is in the session log however *)
@@ -29,10 +29,10 @@
 (* (src/core/agent/runtime/text_completion.zig), the commit                *)
 (* (`compactWithProgress`, and in the TUI the main thread's save that a    *)
 (* cancel does not end, `awaitHistoryPublicationLocked` in                 *)
-(* src/core/agent/worker_runtime.zig), the cancel check at the head of     *)
-(* each attempt and the step's error exit (`processQueuedPromptLoop`), and *)
-(* the end of a turn whose loop returned the cancel as an error            *)
-(* (`processQueuedPrompt`).                                                *)
+(* src/core/agent/worker_runtime.zig), and the cancel check at the head of *)
+(* each attempt, where a build that sees the cancel returns too, which     *)
+(* ends the step as every cancel in it ends (`StepCancel` in               *)
+(* `processQueuedPromptLoop`).                                             *)
 (* tests/tla/drivers/compaction/cancel.test.ts runs `fx ask` along it on   *)
 (* the Gateway and on a custom connection;                                 *)
 (* tests/e2e/tui-compaction-activity.test.ts cancels the TUI's.            *)
@@ -45,20 +45,14 @@ CONSTANTS
     \* A cancel ends only the follow-up, a reply the model ended stays
     \* whole, and a finished summary is saved.
     KeepsFinished,
-    \* A cancel that reaches the turn as an error, as when the Gateway's
-    \* build sees it, ends the turn as every cancel does.
-    CancelsEndInterrupted,
     \* Each attempt of the request looks at the cancel before it builds the
     \* request, so a cancel seen there builds and sends nothing.
-    ChecksEachAttempt,
-    \* A request that leaves the turn as an error while the cancel is set
-    \* ends as cancelled.
-    CancelEndsRecovery
+    ChecksEachAttempt
 
-ASSUME {SavesAtStart, KeepsFinished, CancelsEndInterrupted, ChecksEachAttempt, CancelEndsRecovery} \subseteq BOOLEAN
+ASSUME {SavesAtStart, KeepsFinished, ChecksEachAttempt} \subseteq BOOLEAN
 
-\* "gateway": the build returns a cancel as an error. "other": the build
-\* does not look at the cancel.
+\* "gateway": the build returns a cancel it sees. "other": the build does
+\* not look at the cancel.
 Providers == {"gateway", "other"}
 Phases == {"notes", "followup", "summary", "installed", "attempt", "build", "sent", "ended", "crashed"}
 Running == Phases \ {"ended", "crashed"}
@@ -190,22 +184,14 @@ Build ==
     /\ phase' = "build"
     /\ UNCHANGED <<cancelled, cancelledAt, notes, logPrompt, logSummary, ending, provider, recovery>>
 
-\* The Gateway's build returns the cancel as an error, which leaves the
-\* step. Without the rules, the turn fails: the log ends a saved turn as
-\* failed and holds nothing of one never saved; and the request's status
-\* says failed.
+\* The Gateway's build returns the cancel, and the attempt starts again,
+\* whose check ends the step.
 BuildCancelled ==
     /\ phase = "build"
     /\ cancelled
     /\ provider = "gateway"
-    /\ IF CancelsEndInterrupted
-       THEN /\ logPrompt' = TRUE
-            /\ ending' = "interrupted"
-       ELSE /\ ending' = IF logPrompt THEN "failed" ELSE "open"
-            /\ UNCHANGED logPrompt
-    /\ phase' = "ended"
-    /\ recovery' = Settle(IF CancelEndsRecovery THEN "cancelled" ELSE "failed")
-    /\ UNCHANGED <<cancelled, cancelledAt, notes, logSummary, provider>>
+    /\ phase' = "attempt"
+    /\ UNCHANGED <<cancelled, cancelledAt, notes, logPrompt, logSummary, ending, provider, recovery>>
 
 \* The turn is saved before its request goes out. Another provider's build
 \* sends it under a cancel.

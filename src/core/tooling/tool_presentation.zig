@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const command_lex = @import("../shell_command/command_lex.zig");
 const command_policy = @import("command_policy.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
@@ -366,6 +368,97 @@ fn largeReadArguments(alloc: Allocator) ![]u8 {
     return args.toOwnedSlice();
 }
 
+test "a started command's row reads the call's own command, and a call that acts on a session names the session" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const run: ToolCall = .{ .id = "run", .name = "shell", .arguments_json =
+        \\{"action":"run","command":"API_KEY=FAKEVALUE1 python3 /work/rexboard/board.py send 925 \"hi\""}
+    };
+    switch (startedCommandRow(alloc, registry, "/work", null, run)) {
+        .named => |row| {
+            defer alloc.free(row.display);
+            try std.testing.expectEqualStrings("API_KEY=FAKEVALUE1 python3 ./rexboard/board.py send 925 \"hi\"", row.display);
+            try std.testing.expectEqualStrings("Ran", row.action_label);
+        },
+        else => return error.TestExpectedNamedRow,
+    }
+    // With no live session, as in a resumed session, a call that acts on a
+    // session gives its verb for the caller's recorded label, whatever its
+    // arguments say of a command: strict-schema models send null for the
+    // fields an action does not use.
+    const session_cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"command\":null}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"command\":\"\"}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}", .label = "Stopped" },
+    };
+    for (session_cases) |case| {
+        const call: ToolCall = .{ .id = "session", .name = "shell", .arguments_json = case.arguments_json };
+        switch (startedCommandRow(alloc, registry, "/work", null, call)) {
+            .session => |label| try std.testing.expectEqualStrings(case.label, label),
+            else => return error.TestExpectedSessionRow,
+        }
+    }
+    // A `command` key alone does not make a command row.
+    const read: ToolCall = .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\",\"command\":\"rm -rf /\"}" };
+    try std.testing.expect(startedCommandRow(alloc, registry, "/work", null, read) == .none);
+    const cut: ToolCall = .{ .id = "cut", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls" };
+    try std.testing.expect(startedCommandRow(alloc, registry, "/work", null, cut) == .unnamed);
+}
+
+test "a call that acts on a live session names the session's command, whatever its arguments say of a command" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var executions = managed_execution.Runtime.init(alloc);
+    defer executions.deinit();
+    var terminal_client: terminal_client_runtime.Runtime = .{};
+    const command = "printf LABEL";
+    const admission = @import("../permissions/command_admission.zig");
+    var started = try executions.startCaptured(alloc, .{
+        .execution_id = "shell-label",
+        .command = command,
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = .{ .shell_allowed = .{
+            .fingerprint = .init(admission.CommandContext{
+                .command = command,
+                .resolved_cwd = "/tmp",
+                .target_os = builtin.target.os.tag,
+                .environment = .legacy,
+            }),
+            .source = .yolo,
+        } },
+        .max_output_bytes = 4096,
+        .timeout_ms = 2_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    });
+    defer started.deinit(alloc);
+    try executions.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+    var completed = try executions.wait(alloc, "shell-label", 2_000, null);
+    defer completed.deinit(alloc);
+    try executions.commitDelivery(completed.snapshot.execution_id, completed.reservation_id);
+
+    const sessions: LiveSessions = .{ .terminal_client = &terminal_client, .managed_executions = &executions };
+    const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-label\"}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-label\",\"command\":null}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-label\",\"command\":\"\"}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-label\",\"command\":\"null\"}", .label = "Stopped" },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "session", .name = "shell", .arguments_json = case.arguments_json };
+        switch (startedCommandRow(alloc, test_tool_registry, "/tmp", sessions, call)) {
+            .named => |row| {
+                defer alloc.free(row.display);
+                try std.testing.expectEqualStrings(command, row.display);
+                try std.testing.expectEqualStrings(case.label, row.action_label);
+            },
+            else => return error.TestExpectedNamedRow,
+        }
+    }
+}
+
 test "a row's line leaves only itself in the caller's arena, not the parse of the call" {
     const registry = test_builtin_tools.advertisement_set.registry;
     const arguments = try largeReadArguments(std.testing.allocator);
@@ -523,6 +616,12 @@ test "a streaming call names nothing after a closer of the wrong kind, and well-
         .{ .reader = .path, .json = "{\"a\":[1", .value = null },
         .{ .reader = .run_url, .json = "{\"run\":\"web_fetch\",\"arguments\":{\"h\":[1],\"url\":\"http://a/x\"", .value = "http://a/x" },
         .{ .reader = .toolbox, .json = "{\"a\":[1],\"run\":\"glob_files\"", .value = "{\"run\":\"glob_files\"}" },
+        .{ .reader = .path, .json = "}{\"path\":\"notes.txt\"}", .value = null },
+        .{ .reader = .path, .json = "]{\"path\":\"notes.txt\"}", .value = null },
+        .{ .reader = .path, .json = "{\"a\":[[[[[[[1]]]]]]],\"path\":\"notes.txt\"}", .value = "notes.txt" },
+        .{ .reader = .path, .json = "{\"a\":[[[[[[[[1]]]]]]]],\"path\":\"notes.txt\"}", .value = null },
+        .{ .reader = .path, .json = "{\"a\":\"[1}\",\"path\":\"notes.txt\"}", .value = "notes.txt" },
+        .{ .reader = .path, .json = "{\"a\":\"{]\",\"path\":\"notes.txt\"}", .value = "notes.txt" },
     };
     for (cases) |case| {
         errdefer std.debug.print("json: {s}\n", .{case.json});
@@ -541,6 +640,455 @@ test "a streaming call names nothing after a closer of the wrong kind, and well-
             try std.testing.expect(got == null);
         }
     }
+}
+
+/// The choices a fuzzed call is built from: one byte per choice, and 0 once
+/// the fuzzer's input runs out.
+const StreamedTape = struct {
+    bytes: []const u8,
+    at: usize = 0,
+
+    fn next(self: *StreamedTape) u8 {
+        if (self.at == self.bytes.len) return 0;
+        self.at += 1;
+        return self.bytes[self.at - 1];
+    }
+
+    /// A choice from `0..count`, which must be at least 1.
+    fn pick(self: *StreamedTape, count: usize) usize {
+        return @as(usize, self.next()) % count;
+    }
+};
+
+/// The other keys a fuzzed call mixes in. None is a key a streaming reader
+/// reads, so no nested object can carry one.
+const streamed_filler_keys = [_][]const u8{ "note", "mode", "limit", "flag", "items", "meta", "x", "y" };
+const streamed_filler_scalars = [_][]const u8{
+    "0",       "-12.5e3", "7",         "true",          "false",    "null",
+    "\"[1}\"", "\"{]\"",  "\"a,b:c\"", "\"\\\"q\\\"\"", "\"\\\\\"", "\"]\"",
+};
+const streamed_spacing = [_][]const u8{ "", "", " ", "\n\t" };
+/// The bytes a named value holds between its quotes. None is a quote or a backslash.
+const streamed_plain_chars = "xyz./-_ []{},:9";
+const streamed_escapes = [_][]const u8{ "\\n", "\\\"", "\\\\", "\\u0041", "\\/" };
+const streamed_insert_bytes = "{}[],:\"\\x";
+/// Filler stops once a call's text reaches this length, so every prefix stays quick to read.
+const streamed_filler_limit = 240;
+/// The deepest container a filler opens. A call's own object is level 1.
+const streamed_filler_depth = 10;
+const no_pairs = [_]StreamedPair{};
+
+const StreamedPair = struct { key: []const u8, json: []const u8 };
+
+fn writeStreamedArguments(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    switch (tape.pick(3)) {
+        0 => try writeStreamedBuiltinCall(alloc, out, tape),
+        1 => try writeStreamedSubagentCall(alloc, out, tape),
+        else => try writeStreamedToolboxCall(alloc, out, tape),
+    }
+}
+
+fn writeStreamedBuiltinCall(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    const keys = [_][]const u8{ "path", "query", "url" };
+    const value = try streamedNamedValue(alloc, tape);
+    defer alloc.free(value);
+    const pairs = [_]StreamedPair{.{ .key = keys[tape.pick(keys.len)], .json = value }};
+    try writeStreamedObject(alloc, out, tape, 1, if (tape.pick(4) == 0) pairs[0..0] else pairs[0..]);
+}
+
+/// A subagent call with `agent` and `action` either at its top level or in its
+/// `request` object, as the subagent readers read them.
+fn writeStreamedSubagentCall(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    const agent = try streamedNamedValue(alloc, tape);
+    defer alloc.free(agent);
+    const action = try streamedNamedValue(alloc, tape);
+    defer alloc.free(action);
+    var pairs_buf: [2]StreamedPair = undefined;
+    var count: usize = 0;
+    if (tape.pick(4) != 0) {
+        pairs_buf[count] = .{ .key = "agent", .json = agent };
+        count += 1;
+    }
+    if (tape.pick(4) != 0) {
+        pairs_buf[count] = .{ .key = "action", .json = action };
+        count += 1;
+    }
+    const pairs = pairs_buf[0..count];
+    if (tape.pick(2) == 0) return writeStreamedObject(alloc, out, tape, 1, pairs);
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(alloc);
+    try writeStreamedObject(alloc, &request, tape, 2, pairs);
+    const outer = [_]StreamedPair{.{ .key = "request", .json = request.items }};
+    try writeStreamedObject(alloc, out, tape, 1, &outer);
+}
+
+/// A toolbox call with one of `run`, `search`, or `open`, and sometimes an
+/// `arguments` object, or arguments written as JSON text.
+fn writeStreamedToolboxCall(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    const keys = [_][]const u8{ "run", "search", "open" };
+    const value = try streamedNamedValue(alloc, tape);
+    defer alloc.free(value);
+    var pairs_buf: [2]StreamedPair = undefined;
+    pairs_buf[0] = .{ .key = keys[tape.pick(keys.len)], .json = value };
+    switch (tape.pick(4)) {
+        0 => try writeStreamedObject(alloc, out, tape, 1, pairs_buf[0..1]),
+        1 => {
+            pairs_buf[1] = .{ .key = "arguments", .json = "\"{\\\"url\\\":\\\"x\\\"}\"" };
+            try writeStreamedObject(alloc, out, tape, 1, &pairs_buf);
+        },
+        else => {
+            var arguments: std.ArrayList(u8) = .empty;
+            defer arguments.deinit(alloc);
+            try writeStreamedArgumentsObject(alloc, &arguments, tape);
+            pairs_buf[1] = .{ .key = "arguments", .json = arguments.items };
+            try writeStreamedObject(alloc, out, tape, 1, &pairs_buf);
+        },
+    }
+}
+
+fn writeStreamedArgumentsObject(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    const url = try streamedNamedValue(alloc, tape);
+    defer alloc.free(url);
+    const path = try streamedNamedValue(alloc, tape);
+    defer alloc.free(path);
+    var pairs_buf: [2]StreamedPair = undefined;
+    var count: usize = 0;
+    if (tape.pick(3) != 0) {
+        pairs_buf[count] = .{ .key = "url", .json = url };
+        count += 1;
+    }
+    if (tape.pick(3) != 0) {
+        pairs_buf[count] = .{ .key = "path", .json = path };
+        count += 1;
+    }
+    try writeStreamedObject(alloc, out, tape, 2, pairs_buf[0..count]);
+}
+
+/// Writes one object at `level`: its named pairs at a random place among
+/// filler pairs, with spacing between tokens.
+fn writeStreamedObject(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, level: usize, pairs: []const StreamedPair) Allocator.Error!void {
+    try out.append(alloc, '{');
+    var first = true;
+    const named_at = tape.pick(streamed_filler_keys.len + 1);
+    for (streamed_filler_keys, 0..) |key, slot| {
+        if (slot == named_at) try writeStreamedPairs(alloc, out, tape, &first, pairs);
+        if (tape.pick(3) != 0 or out.items.len > streamed_filler_limit) continue;
+        try writeStreamedSeparator(alloc, out, tape, &first);
+        try out.append(alloc, '"');
+        try out.appendSlice(alloc, key);
+        try out.append(alloc, '"');
+        try writeStreamedColon(alloc, out, tape);
+        try writeStreamedFiller(alloc, out, tape, level + 1);
+    }
+    if (named_at == streamed_filler_keys.len) try writeStreamedPairs(alloc, out, tape, &first, pairs);
+    try out.append(alloc, '}');
+}
+
+fn writeStreamedPairs(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, first: *bool, pairs: []const StreamedPair) !void {
+    for (pairs) |pair| {
+        try writeStreamedSeparator(alloc, out, tape, first);
+        try out.append(alloc, '"');
+        try out.appendSlice(alloc, pair.key);
+        try out.append(alloc, '"');
+        try writeStreamedColon(alloc, out, tape);
+        try out.appendSlice(alloc, pair.json);
+    }
+}
+
+fn writeStreamedSeparator(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, first: *bool) !void {
+    if (!first.*) try out.append(alloc, ',');
+    first.* = false;
+    try out.appendSlice(alloc, streamed_spacing[tape.pick(streamed_spacing.len)]);
+}
+
+/// The `:` after a key, with the spacing JSON allows on either side of it.
+fn writeStreamedColon(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    try out.appendSlice(alloc, streamed_spacing[tape.pick(streamed_spacing.len)]);
+    try out.append(alloc, ':');
+    try out.appendSlice(alloc, streamed_spacing[tape.pick(streamed_spacing.len)]);
+}
+
+/// A filler value: a scalar, or a nested array or object while the depth allows.
+fn writeStreamedFiller(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, level: usize) Allocator.Error!void {
+    if (out.items.len > streamed_filler_limit) return out.appendSlice(alloc, "null");
+    const choice = tape.pick(8);
+    if (level <= streamed_filler_depth and choice == 0) return writeStreamedObject(alloc, out, tape, level, &no_pairs);
+    if (level <= streamed_filler_depth and choice == 1) return writeStreamedArray(alloc, out, tape, level);
+    try out.appendSlice(alloc, streamed_filler_scalars[tape.pick(streamed_filler_scalars.len)]);
+}
+
+fn writeStreamedArray(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, level: usize) Allocator.Error!void {
+    if (out.items.len > streamed_filler_limit) return out.appendSlice(alloc, "[]");
+    try out.append(alloc, '[');
+    const count = tape.pick(3);
+    for (0..count) |index| {
+        if (index > 0) try out.append(alloc, ',');
+        try writeStreamedFiller(alloc, out, tape, level + 1);
+    }
+    try out.append(alloc, ']');
+}
+
+/// A named argument's JSON string: empty, with an escape, or plain. The caller frees it.
+fn streamedNamedValue(alloc: Allocator, tape: *StreamedTape) ![]u8 {
+    var value: std.ArrayList(u8) = .empty;
+    errdefer value.deinit(alloc);
+    try value.append(alloc, '"');
+    const kind = tape.pick(8);
+    if (kind >= 2) {
+        try appendStreamedPlain(alloc, &value, tape);
+    } else if (kind == 1) {
+        try appendStreamedPlain(alloc, &value, tape);
+        try value.appendSlice(alloc, streamed_escapes[tape.pick(streamed_escapes.len)]);
+        try appendStreamedPlain(alloc, &value, tape);
+    }
+    try value.append(alloc, '"');
+    return value.toOwnedSlice(alloc);
+}
+
+fn appendStreamedPlain(alloc: Allocator, value: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    const count = tape.pick(9);
+    for (0..count) |_| try value.append(alloc, streamed_plain_chars[tape.pick(streamed_plain_chars.len)]);
+}
+
+/// What each streaming reader returns for one text. `toolbox` is owned.
+const StreamedReadings = struct {
+    agent: ?[]const u8 = null,
+    action: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    query: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    run_path: ?[]const u8 = null,
+    run_url: ?[]const u8 = null,
+    toolbox: ?[]const u8 = null,
+
+    fn deinit(self: StreamedReadings, alloc: Allocator) void {
+        if (self.toolbox) |bytes| alloc.free(bytes);
+    }
+};
+
+fn readStreamedReadings(alloc: Allocator, json: []const u8) !StreamedReadings {
+    return .{
+        .agent = subagentStreamedAgent(json),
+        .action = subagentStreamedAction(json),
+        .path = streamedLabelValue(.path, json),
+        .query = streamedLabelValue(.query, json),
+        .url = streamedLabelValue(.url, json),
+        .run_path = streamedRunLabelValue(.path, json),
+        .run_url = streamedRunLabelValue(.url, json),
+        .toolbox = try toolboxStreamedAction(alloc, json),
+    };
+}
+
+/// The value each reader names in a complete call, read by std.json. A
+/// `subagent` call's `agent` and `action` come from its `request` object when
+/// it has one. A `toolbox` call's value is the `{"key":"value"}` text the
+/// reader returns. The caller frees `toolbox`.
+fn expectedStreamedReadings(alloc: Allocator, root: std.json.ObjectMap) !StreamedReadings {
+    const scope = objectField(root, "request") orelse root;
+    const arguments = objectField(root, "arguments");
+    return .{
+        .agent = tool_args.optionalStringArg(scope, "agent"),
+        .action = tool_args.optionalStringArg(scope, "action"),
+        .path = tool_args.optionalStringArg(root, "path"),
+        .query = tool_args.optionalStringArg(root, "query"),
+        .url = tool_args.optionalStringArg(root, "url"),
+        .run_path = if (arguments) |object| tool_args.optionalStringArg(object, "path") else null,
+        .run_url = if (arguments) |object| tool_args.optionalStringArg(object, "url") else null,
+        .toolbox = try expectedToolboxAction(alloc, root),
+    };
+}
+
+fn expectedToolboxAction(alloc: Allocator, root: std.json.ObjectMap) !?[]const u8 {
+    for ([_][]const u8{ "run", "search", "open" }) |key| {
+        const value = tool_args.optionalStringArg(root, key) orelse continue;
+        if (std.mem.eql(u8, key, "search") and std.mem.trim(u8, value, " \t\r\n").len == 0) continue;
+        return try std.mem.concat(alloc, u8, &.{ "{\"", key, "\":\"", value, "\"}" });
+    }
+    return null;
+}
+
+fn objectField(object: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
+    const value = object.get(key) orelse return null;
+    return switch (value) {
+        .object => |nested| nested,
+        else => null,
+    };
+}
+
+/// A reader may return nothing, or the value the whole call has. A reader
+/// value with an escape differs from std.json's decoded text, so it fails here.
+fn expectStreamedReading(got: ?[]const u8, want: ?[]const u8) !void {
+    const value = got orelse return;
+    const expected = want orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(expected, value);
+}
+
+fn expectStreamedReadingsMatch(got: StreamedReadings, want: StreamedReadings) !void {
+    try expectStreamedReading(got.agent, want.agent);
+    try expectStreamedReading(got.action, want.action);
+    try expectStreamedReading(got.path, want.path);
+    try expectStreamedReading(got.query, want.query);
+    try expectStreamedReading(got.url, want.url);
+    try expectStreamedReading(got.run_path, want.run_path);
+    try expectStreamedReading(got.run_url, want.run_url);
+    try expectStreamedReading(got.toolbox, want.toolbox);
+}
+
+fn checkStreamedArguments(alloc: Allocator, json: []const u8) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    var want = try expectedStreamedReadings(alloc, parsed.value.object);
+    defer want.deinit(alloc);
+    for (0..json.len + 1) |end| {
+        errdefer std.debug.print("arguments: {s}\nprefix length: {d}\n", .{ json, end });
+        var got = try readStreamedReadings(alloc, json[0..end]);
+        defer got.deinit(alloc);
+        try expectStreamedReadingsMatch(got, want);
+    }
+}
+
+/// A damaged text may read as anything, but each value a reader returns must
+/// lie inside the text and hold no quote or backslash. When the damage is a
+/// structural closer flipped at `damage_at`, no value may end past it: a
+/// closer of the wrong kind leaves nothing after it readable.
+fn checkDamagedStreamedArguments(alloc: Allocator, json: []const u8, damage_at: ?usize) !void {
+    for (0..json.len + 1) |end| {
+        const prefix = json[0..end];
+        var got = try readStreamedReadings(alloc, prefix);
+        defer got.deinit(alloc);
+        for ([_]?[]const u8{ got.agent, got.action, got.path, got.query, got.url, got.run_path, got.run_url }) |value| {
+            try expectSafeStreamedValue(prefix, value);
+            if (damage_at) |at| try expectStreamedValueBefore(prefix, value, at);
+        }
+        try expectSafeToolboxValue(prefix, got.toolbox);
+        if (damage_at) |at| try expectToolboxValueBefore(alloc, prefix, got.toolbox, at);
+    }
+}
+
+fn expectStreamedValueBefore(json: []const u8, value: ?[]const u8, damage_at: usize) !void {
+    const slice = value orelse return;
+    const offset = @intFromPtr(slice.ptr) - @intFromPtr(json.ptr);
+    try std.testing.expect(offset + slice.len < damage_at);
+}
+
+/// The reader returns a value only once its closing quote has streamed in. So
+/// the value must be complete before the damage exactly when the reader, given
+/// the text cut at the damage, returns the same value. The copy is not in the
+/// text as written, because the text may space its colon.
+fn expectToolboxValueBefore(alloc: Allocator, json: []const u8, owned: ?[]const u8, damage_at: usize) !void {
+    const result = owned orelse return;
+    const before = try toolboxStreamedAction(alloc, json[0..@min(damage_at, json.len)]);
+    defer if (before) |bytes| alloc.free(bytes);
+    try std.testing.expectEqualStrings(result, before orelse return error.TestUnexpectedResult);
+}
+
+/// Whether `index` lies outside every string in `json`, so a closer there is structural.
+fn isStructuralStreamedByte(json: []const u8, index: usize) bool {
+    var in_string = false;
+    var escaped = false;
+    for (json[0..index]) |byte| {
+        if (escaped) {
+            escaped = false;
+        } else if (in_string and byte == '\\') {
+            escaped = true;
+        } else if (byte == '"') {
+            in_string = !in_string;
+        }
+    }
+    return !in_string;
+}
+
+fn expectSafeStreamedValue(json: []const u8, value: ?[]const u8) !void {
+    const slice = value orelse return;
+    const start = @intFromPtr(json.ptr);
+    const at = @intFromPtr(slice.ptr);
+    try std.testing.expect(at >= start and at + slice.len <= start + json.len);
+    try std.testing.expect(std.mem.findAny(u8, slice, "\"\\") == null);
+}
+
+/// The toolbox reader's copy is `{"key":"value"}`, so the value is what sits
+/// between `:"` and the closing `"}`.
+fn expectSafeToolboxValue(json: []const u8, owned: ?[]const u8) !void {
+    const result = owned orelse return;
+    const start = (std.mem.find(u8, result, ":\"") orelse return error.TestUnexpectedResult) + 2;
+    const value = result[start .. result.len - 2];
+    try std.testing.expect(std.mem.find(u8, json, value) != null);
+    try std.testing.expect(std.mem.findAny(u8, value, "\"\\") == null);
+}
+
+/// Damages `text` once: flips one closer to the other kind, deletes one byte,
+/// or inserts one byte. The result goes in `out`. Returns the index of a flipped
+/// closer that sits outside every string, or null.
+fn damageStreamedArguments(alloc: Allocator, tape: *StreamedTape, text: []const u8, out: *std.ArrayList(u8)) !?usize {
+    try out.appendSlice(alloc, text);
+    if (out.items.len == 0) return null;
+    switch (tape.pick(3)) {
+        0 => return flipStreamedCloser(out.items, tape),
+        1 => _ = out.orderedRemove(tape.pick(out.items.len)),
+        else => try out.insert(alloc, tape.pick(out.items.len + 1), streamed_insert_bytes[tape.pick(streamed_insert_bytes.len)]),
+    }
+    return null;
+}
+
+fn flipStreamedCloser(bytes: []u8, tape: *StreamedTape) ?usize {
+    var closers: usize = 0;
+    for (bytes) |byte| {
+        if (byte == '}' or byte == ']') closers += 1;
+    }
+    if (closers == 0) return null;
+    var pick = tape.pick(closers);
+    for (bytes, 0..) |*byte, index| {
+        if (byte.* != '}' and byte.* != ']') continue;
+        if (pick == 0) {
+            const structural = isStructuralStreamedByte(bytes, index);
+            byte.* = if (byte.* == '}') ']' else '}';
+            return if (structural) index else null;
+        }
+        pick -= 1;
+    }
+    return null;
+}
+
+/// The raw fuzz bytes are no call, so no value is expected. Each reader may
+/// return only a safe slice of them.
+fn checkRawStreamedArguments(alloc: Allocator, bytes: []const u8) !void {
+    var got = try readStreamedReadings(alloc, bytes);
+    defer got.deinit(alloc);
+    for ([_]?[]const u8{ got.agent, got.action, got.path, got.query, got.url, got.run_path, got.run_url }) |value| {
+        try expectSafeStreamedValue(bytes, value);
+    }
+    try expectSafeToolboxValue(bytes, got.toolbox);
+}
+
+fn fuzzStreamedArguments(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [1024]u8 = undefined;
+    const len = smith.slice(&buffer);
+    var tape: StreamedTape = .{ .bytes = buffer[0..len] };
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try writeStreamedArguments(alloc, &text, &tape);
+    try checkStreamedArguments(alloc, text.items);
+    try checkRawStreamedArguments(alloc, buffer[0..len]);
+    if (tape.pick(4) != 0) return;
+    var damaged: std.ArrayList(u8) = .empty;
+    defer damaged.deinit(alloc);
+    const damage_at = try damageStreamedArguments(alloc, &tape, text.items, &damaged);
+    try checkDamagedStreamedArguments(alloc, damaged.items, damage_at);
+}
+
+test "a streaming call's row shows only a value the whole call will have, for fuzzed arguments" {
+    try std.testing.fuzz({}, fuzzStreamedArguments, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09",
+            "\x05\x02\x07\x01\x03\x00\x06\x01\x02\x09\x08\x04",
+        }) ++ @import("fuzz_corpus").tool_streamed_arguments.*),
+    });
+}
+
+test "every saved input of the tool_streamed_arguments fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_streamed_arguments);
 }
 
 test "subagent rows name the subagents a call concerns when their host listed them" {
@@ -869,11 +1417,27 @@ pub const RunCommandActivity = struct {
     compatibility_tool: ?*const tool_dispatch.Tool,
 };
 
-/// fx's own web search, or a provider's that a row counts as one: OpenAI's
-/// `web_search_preview` and Google's `google_search`. A provider's search
-/// under its own name, such as `exa_search`, is `isProviderSearchAlias`.
+/// fx's own web search, or a provider's: OpenAI's `web_search_preview`,
+/// Google's `google_search`, and a search under the provider's own name,
+/// such as `exa_search` (`isProviderSearchAlias`).
 pub fn isWebSearchName(name: []const u8) bool {
-    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search");
+    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search") or
+        isProviderSearchAlias(name);
+}
+
+/// The argument in which each web search names the sites it keeps to. fx
+/// does not know the words Perplexity and Parallel take sites in from a
+/// model, only the ones it sends them itself, so their searches name none.
+const web_search_site_arguments = [_]struct { tool: []const u8, argument: []const u8 }{
+    .{ .tool = "web_search", .argument = "allowed_domains" },
+    .{ .tool = "exa_search", .argument = "include_domains" },
+};
+
+/// The argument in which the web search `name` names the sites it keeps to,
+/// or null for a search whose sites fx cannot name.
+pub fn webSearchSiteArgument(name: []const u8) ?[]const u8 {
+    for (web_search_site_arguments) |entry| if (std.mem.eql(u8, entry.tool, name)) return entry.argument;
+    return null;
 }
 
 pub fn isProviderSearchAlias(name: []const u8) bool {
@@ -942,9 +1506,10 @@ fn projectRunCommandActivitySource(
 fn stripNoopCurrentDirectoryPrefix(command: []const u8) []const u8 {
     const prefix = "cd . &&";
     if (!std.mem.startsWith(u8, command, prefix)) return command;
-    if (command.len == prefix.len or !std.ascii.isWhitespace(command[prefix.len])) return command;
+    // Only the shell's blanks end the `&&`: after `\r`, the next word starts with it.
+    if (command.len == prefix.len or !command_lex.is_whitespace(command[prefix.len])) return command;
 
-    const remainder = std.mem.trimStart(u8, command[prefix.len..], " \t\r\n");
+    const remainder = std.mem.trimStart(u8, command[prefix.len..], command_lex.whitespace);
     return if (remainder.len > 0) remainder else command;
 }
 
@@ -1003,20 +1568,121 @@ pub fn isAdvertisedDynamicMcpName(registry: tool_dispatch.Registry, name: []cons
     return false;
 }
 
-/// Returns a borrowed static label when the call is a captured command.
-pub fn runCommandCompletedActionLabel(
+/// What a started call's transcript row says of its command. Every view
+/// that draws rows reads it here (R1.4): the TUI and `fx ask` while a call
+/// runs, and a resumed session from the saved call (`attachCommandDisplay`
+/// in src/core/app/app_session_runtime.zig).
+pub const StartedCommandRow = union(enum) {
+    /// The call neither runs a command nor acts on a terminal session.
+    none,
+    /// The call acts on a terminal session, such as an interact or a stop,
+    /// and no live session names its command, as in a resumed session, whose
+    /// caller names the row from the session's recorded label. The value,
+    /// static, is the verb the finished row puts first, such as "Stopped".
+    session: []const u8,
+    /// The command has no name the row can use; the trace says why.
+    unnamed,
+    /// `display`, owned by the caller, is the command as its status line
+    /// shows it, bounded for reflow; `action_label`, static, is the verb
+    /// its finished row puts first, such as "Ran".
+    named: struct { display: []const u8, action_label: []const u8 },
+};
+
+/// Where a running terminal session's launch command is read, for the row
+/// of a call that acts on the session, such as an interact or a stop.
+pub const LiveSessions = struct {
+    terminal_client: *terminal_client_runtime.Runtime,
+    managed_executions: *managed_execution.Runtime,
+};
+
+/// The row a started `call` names. What the call does decides it, by the
+/// rules core's status line reads it with (`isCapturedCommandCall`,
+/// `terminalSessionCompletedActionLabel`), never which keys its arguments
+/// hold: a strict-schema model sends `"command": null`, `""` or `"null"` on
+/// an interact or a stop, and the tool drops those fields before it runs.
+/// A call that runs a command names that command, read from its own
+/// arguments as core's status line reads them: a masked command never ends
+/// that line, so the row would keep the raw line. A call that acts on a
+/// terminal session names the command the session runs, read from
+/// `sessions`.
+pub fn startedCommandRow(
     alloc: Allocator,
     registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    sessions: ?LiveSessions,
     call: ToolCall,
-) !?[]const u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{});
+) StartedCommandRow {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| {
+        debug_trace.logf("ui_activity", "command metadata parse failed call={s} err={s}", .{ call.id, @errorName(err) });
+        return .unnamed;
+    };
     defer parsed.deinit();
-    if (parsed.value != .object or !isCapturedCommandCall(registry, call, parsed.value.object)) return null;
-    const command = tool_args.optionalStringArg(parsed.value.object, "command") orelse return null;
-    return if (try tool_dispatch.matchRunCommandCompatibility(registry, command)) |matched|
-        matched.tool.completed_action_label
-    else
-        "Ran";
+    if (parsed.value != .object) return .unnamed;
+    if (isCapturedCommandCall(registry, call, parsed.value.object))
+        return capturedCommandRow(alloc, registry, workspace_root, call, parsed.value.object);
+    const session_label = terminalSessionCompletedActionLabel(registry, call) catch |err| {
+        debug_trace.logf("ui_activity", "session command action label unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        return .unnamed;
+    } orelse return .none;
+    const live = sessions orelse return .{ .session = session_label };
+    return sessionCommandRow(alloc, registry, workspace_root, live, call, session_label);
+}
+
+/// The row of a call that runs a command: the command as its status line
+/// shows it, bounded for reflow, with the verb its finished row puts first.
+fn capturedCommandRow(
+    alloc: Allocator,
+    registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    call: ToolCall,
+    args: std.json.ObjectMap,
+) StartedCommandRow {
+    const command = tool_args.optionalStringArg(args, "command") orelse {
+        debug_trace.logf("ui_activity", "command missing call={s}", .{call.id});
+        return .unnamed;
+    };
+    const matched = tool_dispatch.matchRunCommandCompatibility(registry, command) catch |err| {
+        debug_trace.logf("ui_activity", "command action label unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        return .unnamed;
+    };
+    const display = formatRunCommandDetailBounded(alloc, command, workspace_root, max_run_command_reflow_bytes) catch |err| {
+        debug_trace.logf("ui_activity", "command display unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        return .unnamed;
+    } orelse {
+        debug_trace.logf("ui_activity", "command display withheld call={s}", .{call.id});
+        return .unnamed;
+    };
+    const action_label = if (matched) |compatible| compatible.tool.completed_action_label else "Ran";
+    return .{ .named = .{ .display = display, .action_label = action_label } };
+}
+
+/// The row of a call that acts on a running terminal session: the
+/// session's launch command, bounded for reflow, as the call's status line
+/// names it (`resolveToolActionDisplayTarget`), with `action_label`.
+fn sessionCommandRow(
+    alloc: Allocator,
+    registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    sessions: LiveSessions,
+    call: ToolCall,
+    action_label: []const u8,
+) StartedCommandRow {
+    const display = resolveTerminalDisplayTargetBounded(
+        alloc,
+        registry,
+        workspace_root,
+        sessions.terminal_client,
+        sessions.managed_executions,
+        call,
+        max_run_command_reflow_bytes,
+    ) catch |err| {
+        debug_trace.logf("ui_activity", "session command display unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        return .unnamed;
+    } orelse {
+        debug_trace.logf("ui_activity", "session command display withheld call={s}", .{call.id});
+        return .unnamed;
+    };
+    return .{ .named = .{ .display = display, .action_label = action_label } };
 }
 
 pub fn formatRunCommandActivity(
@@ -1107,12 +1773,24 @@ fn terminalDisplayTargetSessionId(
 ) ?[]const u8 {
     const spec = registry.lookup(call.name) orelse return null;
     if (spec.executor_kind != .terminal) return null;
-    const args = tool_args.parseToolArgsObject(
-        scratch,
-        call.arguments_json,
-    ) catch return null;
-    const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-    if (presentation.label_arg_kind != .session_id) return null;
+    return sessionTargetId(scratch, registry, call);
+}
+
+/// The session a call acts on, such as a shell interact or stop or a
+/// monitor stop: its `session_id` argument, read only when the call's
+/// presentation names a session target, as its status line does. Any other
+/// call acts on no session, whatever its arguments hold: a shell `run`
+/// drops a strict-schema model's `"session_id": "null"` before it runs
+/// (src/tools/shell/shell.zig elideKnownNullFields), and a `read_file`
+/// ignores a `session_id` it does not take. Borrows from `scratch`.
+pub fn sessionTargetId(
+    scratch: Allocator,
+    registry: tool_dispatch.Registry,
+    call: ToolCall,
+) ?[]const u8 {
+    const spec = registry.lookup(call.name) orelse return null;
+    const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
+    if (tool_dispatch.presentationForArgs(spec.*, args).label_arg_kind != .session_id) return null;
     return tool_args.optionalStringArg(args, "session_id");
 }
 
@@ -1168,7 +1846,7 @@ pub fn resolveTerminalDisplayTarget(
 /// status line keeps the compact activity bound; the transcript stores the
 /// reflow-bound variant so group projection can reclip to the live width.
 /// The caller owns the returned allocation and must free it with `alloc`.
-pub fn resolveTerminalDisplayTargetBounded(
+fn resolveTerminalDisplayTargetBounded(
     alloc: Allocator,
     registry: tool_dispatch.Registry,
     workspace_root: []const u8,
@@ -1197,7 +1875,7 @@ pub fn resolveTerminalDisplayTargetBounded(
         &.{},
         max_encoded_bytes,
     ));
-    var snapshot = try runtime.terminalProjection(std.heap.c_allocator);
+    var snapshot = try runtime.terminalProjection(tool_dispatch.presentation_scratch_allocator);
     defer snapshot.deinit();
     return @as(?[]const u8, try resolveTerminalSessionTargetFromRows(
         alloc,
@@ -1587,7 +2265,10 @@ fn runCommandCompatibilitySource(
     return .{ .tool = matched.tool, .command = command };
 }
 
-fn isCapturedCommandCall(
+/// Whether `call` runs a command, such as a shell `run`, which can start a
+/// session. A call that acts on a running session, such as an interact or a
+/// stop, does not, whatever its arguments say of a command.
+pub fn isCapturedCommandCall(
     registry: tool_dispatch.Registry,
     call: ToolCall,
     args: std.json.ObjectMap,
@@ -1907,6 +2588,9 @@ test "run command activity hides only a leading no-op current directory prefix" 
         .{ .command = "cd . || pwd", .expected = "cd . || pwd" },
         .{ .command = "printf 'cd . && pwd'", .expected = "printf 'cd . && pwd'" },
         .{ .command = "cd . &&", .expected = "cd . &&" },
+        // `\r` is not a blank to the shell, so the next command's name starts
+        // with it and the prefix stays. The detail shows the `\r` as a space.
+        .{ .command = "cd . &&\rzig build", .expected = "cd . && zig build" },
     };
 
     for (cases) |case| {
@@ -1995,6 +2679,11 @@ test "tool presentation formats permission labels" {
     defer alloc.free(assigned);
     try expectContains(assigned, "risk: command may remove files forcefully");
     try expectContains(assigned, "safer: inspect targets first");
+
+    // Nor does a comment with a `)` inside a substitution in the value.
+    const commented = try formatRunCommandPermissionLabel(alloc, "CI=$(echo a\n# 1) step\necho b) rm -rf /tmp/x");
+    defer alloc.free(commented);
+    try expectContains(commented, "risk: command may remove files forcefully");
 }
 
 test "tool presentation preserves plain action fallbacks" {
@@ -2181,6 +2870,33 @@ test "terminal session completed action label matches the interact and stop pres
     try std.testing.expect(try terminalSessionCompletedActionLabel(test_tool_registry, read) == null);
 }
 
+test "a call acts on the session its presentation names, whatever session_id its arguments hold" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &[_]tool_dispatch.Tool{
+        test_builtin_tools.shell,
+        test_builtin_tools.read_file,
+        test_builtin_tools.monitor,
+    } };
+    const cases = [_]struct { name: []const u8, arguments_json: []const u8, expected: ?[]const u8 }{
+        .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .expected = "shell-1" },
+        .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}", .expected = "shell-1" },
+        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"monitor-1\"}", .expected = "monitor-1" },
+        // A run takes no session id, and a read acts on no session.
+        .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"null\"}", .expected = null },
+        .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"shell-1\"}", .expected = null },
+        .{ .name = "read_file", .arguments_json = "{\"path\":\"notes.md\",\"session_id\":\"shell-1\"}", .expected = null },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "call", .name = case.name, .arguments_json = case.arguments_json };
+        const got = sessionTargetId(scratch, registry, call);
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, got orelse return error.TestExpectedSession);
+        } else try std.testing.expect(got == null);
+    }
+}
+
 test "terminal display target is call-local across a cold inspect projection update" {
     const alloc = std.testing.allocator;
     const session_id = "terminal-cold-session";
@@ -2246,6 +2962,39 @@ test "terminal display target is call-local across a cold inspect projection upd
     ) orelse return error.TestExpectedEqual;
     defer alloc.free(next_target);
     try std.testing.expectEqualStrings("npm run dev", next_target);
+}
+
+test "the live terminal display target frees its copy of the session rows" {
+    const alloc = std.testing.allocator;
+    const session_id = "terminal-live-session";
+    const facts = terminal_contracts.SessionFacts{
+        .session_id = session_id,
+        .lifecycle = .running,
+        .attention = .{},
+        .backend = .native,
+        .output_cursor = .{ .segment = 1, .offset = 0 },
+        .screen_recovery = .{ .unavailable = .missing },
+    };
+    var terminal_client: terminal_client_runtime.Runtime = .{};
+    defer terminal_client.projection.deinit(alloc);
+    try terminal_client.projection.observe(
+        alloc,
+        .{ .inspect = .{ .session_id = session_id } },
+        .{ .success = .{ .inspect = .{
+            .session = facts,
+            .shell = "/bin/zsh",
+            .cwd = "/tmp/workspace",
+            .command = "npm run dev",
+        } } },
+    );
+
+    const target = (try resolveTerminalDisplayTarget(alloc, test_tool_registry, "/tmp/workspace", &terminal_client, null, .{
+        .id = "interact",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"terminal-live-session\"}",
+    })).?;
+    defer alloc.free(target);
+    try std.testing.expectEqualStrings("npm run dev", target);
 }
 
 test "tool presentation frees all formatted output with a normal allocator" {

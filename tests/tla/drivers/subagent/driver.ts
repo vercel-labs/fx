@@ -46,8 +46,10 @@
 // build, or harness failure.
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { binary, targetHelpers, testEnvironment } from "../lib/context";
+import { binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, tlcToolchain, writeJson } from "../lib/tlc";
+
+const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 
 const CAP = 64;
 const MAIN_MARK = "DRIVER_MAIN";
@@ -320,9 +322,7 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     for (const id of readdirSync(root)) {
       const log = join(root, id, "log.jsonl");
       if (!existsSync(log)) continue;
-      const records = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => {
-        try { return JSON.parse(line); } catch { return {}; }
-      });
+      const records = parseCompleteJsonlLines(readFileSync(log, "utf8"));
       for (const r of records) if (r.kind === "child_spawned" && r.data?.agent === c) ids.add(r.child);
       for (const r of records) if (r.kind === "child_finished" && ids.has(r.child)) count += 1;
     }
@@ -336,12 +336,8 @@ async function runWalk(label: string, children: string[], plan: Planned[], scrat
     for (const id of readdirSync(root)) {
       const log = join(root, id, "log.jsonl");
       if (!existsSync(log)) continue;
-      for (const line of readFileSync(log, "utf8").split("\n")) {
-        if (!line.includes("child_spawned")) continue;
-        try {
-          const r = JSON.parse(line);
-          if (r.kind === "child_spawned" && r.data?.agent === c) ids.add(r.child);
-        } catch {}
+      for (const r of parseCompleteJsonlLines(readFileSync(log, "utf8"))) {
+        if (r.kind === "child_spawned" && r.data?.agent === c) ids.add(r.child);
       }
     }
     return ids;

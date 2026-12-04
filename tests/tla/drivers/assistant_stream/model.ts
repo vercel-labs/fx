@@ -5,10 +5,11 @@
 // Blank rows are not compared. The model's empty lines add no cells, and fx
 // draws paragraph breaks that the model does not have.
 //
-// A held line whose newline has come shows its final cells. Only the open line
-// (no newline yet) shows repaired cells. Rule A: an open line whose tokens are only
-// "o" and "c" shows nothing. Rule B: an "o" opens bold, and a run of "c" with no open
-// "o" before it shows as marks once a token other than "c" follows the run on the line.
+// A held line whose newline has come shows its final cells. The open line (no
+// newline yet) shows only its decided prefix, in its final cells: its last word
+// waits, and so does everything from an "o" that has no "c" yet. The wrap then
+// holds each of the last two words that another word comes before on its row.
+// Rule A: a decided prefix whose tokens are only "o" and "c" shows nothing.
 
 export const TOKENS = ["w", "o", "c", "nl", "u"] as const;
 export type Tok = (typeof TOKENS)[number];
@@ -125,10 +126,9 @@ function isFinal(i: number, lines: Token[][], end: boolean): boolean {
   return end || i + 1 < lines.length - 1;
 }
 
-// The model's Cells rule. "final" hides a paired mark and shows an unpaired "o"
-// or a lone "c" as a mark cell. "tail" opens bold at an "o"; a "c" with no open
-// "o" before it is a mark only when a token other than "c" follows it on the line.
-function cellsOf(line: readonly Token[], heading: boolean, mode: "final" | "tail"): Row {
+// The model's Cells rule in "final" mode: a paired mark is hidden, and an
+// unpaired "o" or a lone "c" is a mark cell.
+function cellsOf(line: readonly Token[], heading: boolean): Row {
   const out: Row = [];
   let bold = false;
   for (let j = 0; j < line.length; j++) {
@@ -136,21 +136,62 @@ function cellsOf(line: readonly Token[], heading: boolean, mode: "final" | "tail
     const hasClose = line.slice(j + 1).some((t) => t.tok === "c");
     if (tok === "w") {
       out.push({ k: heading ? "heading" : bold ? "bold" : "plain", n });
-    } else if (tok === "o" && mode === "tail") {
-      bold = true;
     } else if (tok === "o" && (bold || !hasClose)) {
       out.push({ k: "mark", n });
     } else if (tok === "o") {
       bold = true;
-    } else if (tok === "c" && mode !== "final" && !bold && line.slice(j + 1).some((t) => t.tok !== "c")) {
-      out.push({ k: "mark", n });
-    } else if (tok === "c" && (mode !== "final" || bold)) {
+    } else if (tok === "c" && bold) {
       bold = false;
     } else if (tok === "c") {
       out.push({ k: "mark", n });
     }
   }
   return out;
+}
+
+// A blank comes before token j unless it is a "c" or the token before it is an
+// "o" (pieceOf in encode.ts), so a word starts there. The model's WordStart.
+const wordStart = (line: readonly Token[], j: number) =>
+  j === 0 || (line[j - 1]!.tok !== "o" && line[j]!.tok !== "c");
+
+function wordOf(line: readonly Token[], k: number): number {
+  let g = k;
+  while (!wordStart(line, g)) g--;
+  return g;
+}
+
+// The model's Settle: drops everything from the word of the first unpaired "o".
+function settle(line: readonly Token[]): readonly Token[] {
+  for (;;) {
+    const marks = new Set(cellsOf(line, false).filter((cell) => cell.k === "mark").map((cell) => cell.n));
+    const first = line.findIndex((t) => t.tok === "o" && marks.has(t.n));
+    if (first < 0) return line;
+    line = line.slice(0, wordOf(line, first));
+  }
+}
+
+// The model's Decided: the last word waits, then every unpaired "o" does.
+function decided(line: readonly Token[]): readonly Token[] {
+  if (line.length === 0) return line;
+  return settle(line.slice(0, wordOf(line, line.length - 1)));
+}
+
+// The model's WrapShown: each of the open line's last two words waits when another
+// word comes before it on its row (src/ui/render_engine/assistant_wrap.zig
+// OpenLineWords). A word is a group of tokens between blanks that shows a cell; the
+// driver's rows are wide, so the open line is one row.
+function wrapShown(line: readonly Token[], cells: Row): Row {
+  const posOf = (n: number) => line.findIndex((t) => t.n === n);
+  const starts = [...new Set(cells.map((cell) => wordOf(line, posOf(cell.n))))].sort((a, b) => a - b);
+  const k = starts.length;
+  const cut = k >= 3 ? starts[k - 2]! : k === 2 ? starts[1]! : line.length;
+  return cells.filter((cell) => posOf(cell.n) < cut);
+}
+
+// The model's OpenCells: the decided prefix in final cells, less what the wrap holds.
+function openCells(line: readonly Token[], heading: boolean): Row {
+  const kept = decided(line);
+  return marksOnly(kept) ? [] : wrapShown(kept, cellsOf(kept, heading));
 }
 
 type LineState = { final: boolean; ended: boolean; skip: boolean; shown: Row; pending: Row };
@@ -162,8 +203,8 @@ function linesState(seq: Sequence, end: boolean): LineState[] {
     final: isFinal(i, lines, end),
     ended: i < last,
     skip: isUnderline(line) || (i === last && line.length === 0),
-    shown: cellsOf(line, headingAt(i, lines), "final"),
-    pending: i === last && marksOnly(line) ? [] : cellsOf(line, headingAt(i, lines), "tail"),
+    shown: cellsOf(line, headingAt(i, lines)),
+    pending: openCells(line, headingAt(i, lines)),
   }));
 }
 

@@ -197,6 +197,25 @@ test('status reports missing installation without contacting Slack', async () =>
   expect(f.calls).toHaveLength(0);
 });
 
+test('a saved installation whose text is a list of bytes is refused, and Slack is not contacted', async () => {
+  const f = fixture(); await f.install();
+  const saved = JSON.parse(readFileSync(f.file, 'utf8'));
+  // Each as an array of its bytes, which fx never writes.
+  for (const key of ['team_id', 'bot_user_id', 'access_token', 'refresh_token']) {
+    writeFileSync(f.file, JSON.stringify({ ...saved, [key]: [...Buffer.from(saved[key])] }));
+    const status = await f.spawn('status').result();
+    expect(status.code).not.toBe(0);
+    expect(status.stdout + status.stderr).not.toContain(access);
+    expect((await f.spawn('refresh').result()).code).not.toBe(0);
+  }
+  expect(f.calls).toHaveLength(2);
+  // The file as fx wrote it still reads.
+  writeFileSync(f.file, JSON.stringify(saved));
+  const status = await f.spawn('status').result();
+  expect(status.code).toBe(0);
+  expect(JSON.parse(status.stdout)).toMatchObject({ installed: true, team_id: 'TVERCEL', bot_user_id: 'WBOT' });
+}, 20000);
+
 // Only the config endpoint answers: install reads it before it waits for the browser.
 function slackConfigOrigin(): string {
   const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
@@ -213,6 +232,40 @@ const progressLines = /^Authorize the workspace installation in your browser\. K
 function slackHangupEnv(home: string, origin: string) {
   return fxChildEnv({ HOME: home, FX_NO_OPEN_BROWSER: '1', FX_TEST_SLACK_ORIGIN: origin, FX_DISABLE_KEYCHAIN: '1', FX_AUTO_UPGRADE: '0', FX_TEST_SKIP_ONBOARDING: '1', FX_SOUND: '0' });
 }
+
+test('a Slack config whose fields are lists of bytes is refused before fx waits for the browser', async () => {
+  const config: Record<string, string> = { client_id: '123.456', app_id: 'AFX', team_id: 'TVERCEL', scope: 'app_mentions:read', redirect_uri: 'https://fx.sh/api/slack/oauth/callback' };
+  // The config as fx.sh sends it, then a field as an array of its bytes.
+  for (const key of [null, 'client_id', 'team_id']) {
+    const home = mkdtempSync(join(tmpdir(), 'fx-slack-config-'));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const served = key === null ? config : { ...config, [key]: [...Buffer.from(config[key]!)] };
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      if (new URL(request.url).pathname === '/api/slack/install/config') return Response.json(served);
+      return new Response('Not found', { status: 404 });
+    } });
+    cleanup.push(() => server.stop(true));
+    const proc = Bun.spawn([FX_BIN, 'slack', 'install', '--json'], { env: slackHangupEnv(home, `http://127.0.0.1:${server.port}`), stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+    cleanup.push(() => { try { proc.kill(); } catch {} });
+    let stderr = '';
+    const reading = (async () => { for await (const chunk of proc.stderr) stderr += new TextDecoder().decode(chunk); })();
+    const until = Date.now() + 10_000;
+    while (Date.now() < until && proc.exitCode === null && !stderr.includes('Open on this computer')) await Bun.sleep(10);
+    if (key === null) {
+      // A config fx can read: fx waits for the browser.
+      expect(stderr).toContain('Open on this computer');
+      expect(proc.exitCode).toBeNull();
+      proc.kill();
+    } else {
+      // fx refuses the config and never starts to wait.
+      expect(stderr).not.toContain('Open on this computer');
+      expect(await proc.exited).not.toBe(0);
+      await reading;
+      expect(stderr).not.toContain('Open on this computer');
+    }
+    expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
+  }
+}, 40_000);
 
 test('FXC-2568: fx slack install exits 129 quietly when its terminal hangs up while it waits for the browser', async () => {
   const home = mkdtempSync(join(tmpdir(), 'fx-slack-hangup-'));
@@ -283,13 +336,21 @@ test('FXC-2615: fx slack install exits 141 with empty stdout when its stderr is 
   const home = mkdtempSync(join(tmpdir(), 'fx-slack-reader-gone-'));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   const stdoutPath = join(home, 'stdout.log');
-  const statusPath = join(home, 'fx.status');
-  // `true` reads stderr and exits at once, and the short sleep lets it go before fx writes, as cli.test.ts does. stdout is a file.
-  const script = '(sleep 0.2; "$0" "$@" > "$FX_STDOUT_PATH"; echo $? > "$FX_STATUS_PATH") 2>&1 | true';
-  const env = { ...slackHangupEnv(home, slackConfigOrigin()), FX_STDOUT_PATH: stdoutPath, FX_STATUS_PATH: statusPath };
-  const proc = Bun.spawn(['sh', '-c', script, FX_BIN, 'slack', 'install'], { cwd: home, env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
-  await proc.exited;
-  expect(Number(readFileSync(statusPath, 'utf8').trim())).toBe(141);
+  // stderr is a pipe whose read end is closed before fx starts, so its first write fails with a broken pipe. stdout is a file.
+  // The runner prints fx's exit status as a shell does: 128 plus the signal when a signal ended it.
+  const runner = [
+    'import os, subprocess, sys',
+    'r, w = os.pipe()',
+    'os.close(r)',
+    'with open(sys.argv[1], "w") as out:',
+    '    p = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=out, stderr=w)',
+    'print(128 - p.returncode if p.returncode < 0 else p.returncode)',
+  ].join('\n');
+  const env = slackHangupEnv(home, slackConfigOrigin());
+  const proc = Bun.spawn(['python3', '-c', runner, stdoutPath, FX_BIN, 'slack', 'install'], { cwd: home, env, stdin: 'ignore', stdout: 'pipe', stderr: 'inherit' });
+  const status = (await new Response(proc.stdout).text()).trim();
+  expect(await proc.exited).toBe(0);
+  expect(Number(status)).toBe(141);
   expect(readFileSync(stdoutPath, 'utf8')).toBe('');
   expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
 }, 30_000);

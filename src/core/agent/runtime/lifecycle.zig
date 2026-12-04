@@ -6,6 +6,7 @@ const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const host_target = @import("../../hosts/target.zig");
 const hooks_host = @import("../../hooks_host/hooks_host.zig");
 const runtime_user_hooks = @import("user_hooks.zig");
+const agent_stream_provider = @import("../stream_provider.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -20,6 +21,7 @@ pub const UserHooksRuntime = if (host_target.is_wasm) opaque {} else hooks_host.
 pub const LifecycleContext = struct {
     view: hooks.RuntimeView,
     scope: hooks.Scope,
+    /// Must be the same allocator that frees the `Agent` (owns the kept toolbox menu), never a per-turn arena.
     outcome_allocator: Allocator,
     /// The user's hooks runtime, or null when this surface runs none.
     user_hooks: ?*UserHooksRuntime = null,
@@ -28,6 +30,16 @@ pub const LifecycleContext = struct {
     trust_required: bool = true,
     /// The turn runs inside the libfx SDK (reported as surface "libfx").
     libfx: bool = false,
+    /// A subagent's parent session id, borrowed for the turn. Null for the main agent.
+    parent_session_id: ?[]const u8 = null,
+
+    /// Which agent sends the turn's model requests, for the provider's trace headers.
+    pub fn agentTrace(self: LifecycleContext) agent_stream_provider.AgentTrace {
+        return switch (self.scope.kind) {
+            .subagent => .{ .kind = .subagent, .parent_session_id = self.parent_session_id },
+            .interactive, .ask, .acp => .{ .kind = .main },
+        };
+    }
 };
 
 pub const StopCheckpoint = struct {
@@ -113,6 +125,27 @@ pub const PreparedToolCall = union(enum) {
         }
     }
 };
+
+test "agent trace names a subagent's parent and leaves the main agent without one" {
+    const main_context = LifecycleContext{
+        .view = hooks.RuntimeView.empty(),
+        .scope = .{ .kind = .interactive, .workspace_root = "/tmp/fx-test", .session_id = "main_1" },
+        .outcome_allocator = std.testing.allocator,
+    };
+    const main_trace = main_context.agentTrace();
+    try std.testing.expectEqual(agent_stream_provider.AgentTrace.Kind.main, main_trace.kind);
+    try std.testing.expect(main_trace.parent_session_id == null);
+
+    const child_context = LifecycleContext{
+        .view = hooks.RuntimeView.empty(),
+        .scope = .{ .kind = .subagent, .workspace_root = "/tmp/fx-test", .session_id = "child_1", .subagent_id = 1 },
+        .outcome_allocator = std.testing.allocator,
+        .parent_session_id = "main_1",
+    };
+    const child_trace = child_context.agentTrace();
+    try std.testing.expectEqual(agent_stream_provider.AgentTrace.Kind.subagent, child_trace.kind);
+    try std.testing.expectEqualStrings("main_1", child_trace.parent_session_id.?);
+}
 
 test "PreparedToolCall exposes only consuming blocked output access" {
     try std.testing.expect(!@hasDecl(PreparedToolCall, "blockedOutput"));

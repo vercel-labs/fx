@@ -64,6 +64,8 @@
 //! taken as it is; its worktree key includes the work tree, so two folders
 //! that point at it never share a capture index or a ref.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
@@ -935,7 +937,7 @@ fn readSmallRegularFile(arena: Allocator, io: std.Io, path: []const u8, max_byte
 /// than `max_index_bytes`. Anything else is rebuilt from HEAD, which is
 /// always correct.
 fn copyableIndex(io: std.Io, path: []const u8) bool {
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
+    const stat = io_mod.statFileWithIo(io, std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| {
         keepCancel(io, err);
         if (err != error.FileNotFound) logIoError("index_stat", path, err);
         return false;
@@ -1563,7 +1565,7 @@ pub fn encodeRecord(alloc: Allocator, phase: Phase, outcome: Outcome) EncodeErro
     };
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
-    std.json.Stringify.value(record, .{}, &writer.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(record, &writer.writer) catch return error.OutOfMemory;
     return writer.toOwnedSlice();
 }
 
@@ -2233,7 +2235,7 @@ fn copyStoreRefs(
     };
     const Source = struct { worktree: []const u8, oid: []const u8 };
     var sources: std.ArrayList(Source) = .empty;
-    var existing: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var existing: collections.StringArrayMap([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, listing, '\n');
     while (lines.next()) |line| {
         const parsed = parseRefLine(line) orelse continue;
@@ -6912,4 +6914,44 @@ test "capture retention: a marker left before the intent costs only a prune, and
     const tmp_left = try TestRepos.existsAbsolute(try repos.arena.print("{s}/usage.tmp-0", .{captures}));
     try testing.expect(old_kept);
     try testing.expect(!tmp_left);
+}
+
+test "copyableIndex logs NotDir when parent or ancestor is a regular file" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/index", .data = "DIRC" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "index" });
+    defer alloc.free(present);
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "index" });
+    defer alloc.free(missing);
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "index" });
+    defer alloc.free(parent_blocked);
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "index" });
+    defer alloc.free(ancestor_blocked);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    try testing.expect(copyableIndex(io, present));
+    try testing.expect(!copyableIndex(io, missing));
+    try testing.expect(!copyableIndex(io, parent_blocked));
+    try testing.expect(!copyableIndex(io, ancestor_blocked));
+
+    const log_bytes = try tmp.dir.readFileAlloc(io, "trace.log", alloc, .limited(64 * 1024));
+    defer alloc.free(log_bytes);
+    try testing.expect(std.mem.find(u8, log_bytes, missing) == null);
+    try testing.expect(std.mem.find(u8, log_bytes, "step=index_stat") != null);
+    try testing.expect(std.mem.find(u8, log_bytes, parent_blocked) != null);
+    try testing.expect(std.mem.find(u8, log_bytes, ancestor_blocked) != null);
+    try testing.expect(std.mem.find(u8, log_bytes, "err=NotDir") != null);
 }

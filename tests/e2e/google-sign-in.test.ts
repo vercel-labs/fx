@@ -5,7 +5,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync
 import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
-  createIsolatedTestHome,
+  createIsolatedTestHome as createBareTestHome,
   FX_BIN,
   fxChildEnv,
   REPO_ROOT,
@@ -21,6 +21,21 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import { startFakeGateway, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { endedLogLines } from "./saved-sessions";
+
+/**
+ * The Google provider ships dark: fx offers it only when the profile sets
+ * `experimental.google` (`src/core/config/experiments.zig`), so each test home
+ * here turns it on.
+ */
+const GOOGLE_ON = { experimental: { google: true } };
+
+function createIsolatedTestHome(_prefix?: string): string {
+  const home = createBareTestHome();
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(GOOGLE_ON) + "\n", { mode: 0o600 });
+  return home;
+}
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -375,7 +390,7 @@ test("fx login google completes via loopback callback, verifies PKCE and code-ha
     models: { google: string };
   };
   expect(settings.provider).toBe("google");
-  expect(settings.models.google).toBe("gemini-4-hydrogen");
+  expect(settings.models.google).toBe("gemini-4-neon");
 }, TIMEOUT);
 
 test("fx login google on access_denied prints Sign-in was canceled. and keeps an earlier account", async () => {
@@ -577,7 +592,7 @@ tmuxTest(
     await session.waitForPane(
       (pane) =>
         pane.includes("Google AI Ultra plan connected (tui-ultra@example.com).") &&
-        pane.includes("Switched to Google with gemini-4-hydrogen."),
+        pane.includes("Switched to Google with gemini-4-neon."),
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
@@ -642,7 +657,7 @@ test("fx ask on Google plan route shows daily-limit CLI hints with fx login goog
           error: {
             code: "too_many_requests",
             message:
-              "You've reached today's AI Ultra limit for gemini-4-hydrogen in third-party apps. Your daily limit refreshes in 5 hours, 18 minutes. Until then, you can switch to other models.",
+              "You've reached today's AI Ultra limit for gemini-4-neon in third-party apps. Your daily limit refreshes in 5 hours, 18 minutes. Until then, you can switch to other models.",
             details: [
               {
                 "@type": "type.googleapis.com/google.rpc.RetryInfo",
@@ -676,7 +691,7 @@ test("fx ask on Google plan route shows daily-limit CLI hints with fx login goog
 
   expect(result.code).not.toBe(0);
   const combined = `${result.stderr}\n${result.stdout}`;
-  expect(combined).toContain("Daily limit reached for gemini-4-hydrogen; resets in 5 h 18 min.");
+  expect(combined).toContain("Daily limit reached for gemini-4-neon; resets in 5 h 18 min.");
   expect(combined).toContain("Or use a Gemini API key: fx login google --api-key.");
   expect(combined).not.toContain("one.google.com");
   expect(combined.toLowerCase()).not.toContain("upgrade");
@@ -789,7 +804,7 @@ tmuxTest(
             error: {
               code: "too_many_requests",
               message:
-                "You've reached today's AI Ultra limit for gemini-4-hydrogen in third-party apps. Your daily limit refreshes in 5 hours, 18 minutes. Until then, you can switch to other models.",
+                "You've reached today's AI Ultra limit for gemini-4-neon in third-party apps. Your daily limit refreshes in 5 hours, 18 minutes. Until then, you can switch to other models.",
               details: [
                 {
                   "@type": "type.googleapis.com/google.rpc.RetryInfo",
@@ -832,7 +847,7 @@ tmuxTest(
     await session.sendText("Trigger TUI daily limit");
     const pane = await session.waitForPane(
       (value) =>
-        value.includes("Daily limit reached for gemini-4-hydrogen. What should fx do?") &&
+        value.includes("Daily limit reached for gemini-4-neon. What should fx do?") &&
         value.includes("Use a Gemini API key"),
       TIMEOUT,
     );
@@ -843,10 +858,11 @@ tmuxTest(
 
     // Notices wrap to the pane width, so join the wrapped rows before reading them.
     const scrollback = (await session.captureFullScrollback()).replace(/\n +/g, " ");
-    const matches = scrollback.match(/Daily limit reached for gemini-4-hydrogen; resets in/g) ?? [];
+    const matches = scrollback.match(/Daily limit reached for gemini-4-neon; resets in/g) ?? [];
     expect(matches).toHaveLength(1);
     expect(scrollback).toContain("Switch models: /model");
-    expect(scrollback).toContain("Use a Gemini API key: /provider google api-key");
+    // The wrap can fall after the slash of /provider, which the join above turns into "/ provider".
+    expect(scrollback).toMatch(/Use a Gemini API key: \/ ?provider google api-key/);
 
     await session.sendKeys("2");
     const keyPane = await session.waitForPane(
@@ -949,7 +965,7 @@ test("fx login google announces provider switch when changing from gateway and s
   cleanups.push(() => google.stop());
 
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "gateway" }) + "\n", {
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ ...GOOGLE_ON, provider: "gateway" }) + "\n", {
     mode: 0o600,
   });
 
@@ -961,7 +977,7 @@ test("fx login google announces provider switch when changing from gateway and s
   expect(firstResult.stdout).toContain(
     "Google AI Ultra plan connected (ultra@example.com).\n" +
       "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services\n" +
-      "New chats now use Google with gemini-4-hydrogen. To go back, run fx provider gateway.\n",
+      "New chats now use Google with gemini-4-neon. To go back, run fx provider gateway.\n",
   );
 
   // Re-running while settings.provider is already google prints nothing extra.
@@ -1064,7 +1080,7 @@ function rootSessionLogs(home: string): LogEntry[][] {
   for (const name of readdirSync(store)) {
     const path = join(store, name, "log.jsonl");
     if (!existsSync(path)) continue;
-    const lines = readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as LogEntry & { role?: string });
+    const lines = endedLogLines(home, name) as (LogEntry & { role?: string })[];
     if (lines[0] && (lines[0] as { role?: string }).role === "child") continue;
     logs.push(lines);
   }
@@ -1140,7 +1156,7 @@ for (const scenario of accountErrorCases) {
         expect((await login.closePromise).code).toBe(0);
       } else {
         mkdirSync(join(home, ".fx"), { recursive: true });
-        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "google", model: "gemini-4-hydrogen" }));
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ ...GOOGLE_ON, provider: "google", model: "gemini-4-hydrogen" }));
       }
 
       const launch = async (fxHome: string, args: string, label: string) => {
