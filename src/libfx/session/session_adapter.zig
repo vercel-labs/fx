@@ -37,7 +37,7 @@
 //! - `tests/tla/session_manager/rollout/pr-1116/PR1116Terminal.tla`: hosted terminal state
 
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const sm = @import("session_manager");
 const session_storage = @import("session_storage");
@@ -46,15 +46,15 @@ pub const LogCursor = sm.Cursor;
 /// The session manager's rule for a session id, for code that may not
 /// import the session manager itself.
 pub const validSessionId = sm.validId;
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const write_test_controls = @import("write_test_controls.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const types = @import("../../core/shared/types.zig");
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
 const route_recovery_status = @import("../agent/agent.zig").route_recovery_status;
-const agent_frame = @import("../../core/shared/agent_frame.zig");
+const agent_frame = @import("shared").agent_frame;
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const image_data = @import("../../core/images/image_data.zig");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const session_event = @import("session_event.zig");
 const result_store = @import("result_store.zig");
 const session_log = @import("session_log.zig");
@@ -71,9 +71,9 @@ const subagent_domain = @import("../subagent/subagent.zig").domain;
 const artifact_digest = @import("artifact_digest.zig");
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
 const model_provider = @import("../../core/config/model_provider.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const history_range = @import("../../core/shared/history_range.zig");
-const json_decode = @import("../../core/shared/json_decode.zig");
+const text_utils = @import("shared").text_utils;
+const history_range = @import("shared").history_range;
+const json_decode = @import("shared").json_decode;
 const continuation_rule = @import("../continuation/continuation.zig");
 const runtime_profile = @import("../../core/hosts/runtime_profile.zig");
 

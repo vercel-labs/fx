@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const agent_steps = @import("agent_steps.zig");
 const env_settings = @import("env_settings.zig");
 const config_runtime = @import("config_runtime.zig");
@@ -15,7 +15,7 @@ const credentials = @import("../auth/credentials.zig");
 const host = @import("../hosts/host.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const skill_runtime = @import("../../libfx/skills/skills.zig").skill_runtime;
 const theme_loading = @import("../../host/theme/theme_loading.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -23,7 +23,7 @@ const update_target = @import("../upgrade/update_target.zig");
 const notification_sound = @import("../notifications/sound.zig");
 const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
 const compactor = @import("../../libfx/compactor/compactor.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 const PermissionMode = types.PermissionMode;

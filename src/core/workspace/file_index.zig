@@ -9,17 +9,17 @@
 //! same placement.
 
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const file_picker_path = @import("../shared/file_picker_path.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const display_width = @import("../shared/display_width.zig");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const file_picker_path = @import("shared").file_picker_path;
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 const unicode_simple_fold = @import("unicode_simple_fold.zig");
 const pathing = @import("pathing.zig");
 const workspace_access = @import("workspace_access.zig");
 const indexer = @import("../indexer/indexer.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 
 const Allocator = std.mem.Allocator;
 

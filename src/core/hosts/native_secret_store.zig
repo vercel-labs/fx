@@ -1,10 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const host = @import("host.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const keychain = @import("native_keychain.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const secret = @import("../auth/secret.zig");
 
 const Allocator = std.mem.Allocator;

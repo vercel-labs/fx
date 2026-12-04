@@ -10,8 +10,8 @@ const approval_registry_mod = @import("approval_registry.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
 const live_metrics = @import("live_metrics.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
 const session = @import("../session/session.zig");
 const session_adapter = @import("../session/session.zig").session_adapter;
 const turn_capture = @import("../../core/workspace/turn_capture.zig");
@@ -19,10 +19,10 @@ const session_child_store = @import("../session/session.zig").session_child_stor
 const session_codec = @import("../session/session.zig").session_codec;
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
 const session_store = @import("../session/session.zig").session_store;
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const tool_dispatch = @import("../tools/tools.zig").tool_dispatch;
-const types = @import("../../core/shared/types.zig");
-const history_range = @import("../../core/shared/history_range.zig");
+const types = @import("shared").types;
+const history_range = @import("shared").history_range;
 
 const Allocator = std.mem.Allocator;
 
@@ -508,7 +508,7 @@ pub const TurnContext = struct {
         alloc: Allocator,
         request: permission_request.PermissionRequest,
         call: types.ToolCall,
-        review: ?*const @import("../../core/shared/diff.zig").FileReview,
+        review: ?*const @import("shared").diff.FileReview,
         grant_offer: ?[]const types.PermissionGrant,
     ) !permission_request.OwnedPermissionResponse {
         const self: *TurnContext = @ptrCast(@alignCast(raw));

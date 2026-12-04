@@ -1,23 +1,23 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const stored_login_testing = @import("../auth/stored_login_testing.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
-const collections = @import("../shared/collections.zig");
+const collections = @import("shared").collections;
 const model_catalog = @import("../gateway/model_catalog.zig");
 const model_catalog_metadata = @import("../gateway/model_catalog_metadata.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const token_pass_mod = @import("../shared/token_pass.zig");
+const token_pass_mod = @import("shared").token_pass;
 const token_pass_team = @import("../gateway/token_pass_team.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const diagnostics = @import("../workspace/diagnostics.zig");
-const io_mod = @import("../shared/io.zig");
-const list_window = @import("../shared/list_window.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
+const io_mod = @import("shared").io;
+const list_window = @import("shared").list_window;
+const fuzzy_match = @import("shared").fuzzy_match;
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 const test_builtin_gateway = if (@import("builtin").is_test)
     @import("../../builtins/gateway.zig")
 else

@@ -1,8 +1,8 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const file_index = @import("../workspace/file_index.zig");
-const file_picker_path = @import("../shared/file_picker_path.zig");
-const list_window = @import("../shared/list_window.zig");
+const file_picker_path = @import("shared").file_picker_path;
+const list_window = @import("shared").list_window;
 
 pub const capacity = 32;
 pub const Status = enum { loading, ready, empty, unavailable, stale };

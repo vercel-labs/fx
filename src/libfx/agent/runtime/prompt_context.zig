@@ -1,10 +1,10 @@
 const std = @import("std");
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
-const token_estimate = @import("../../../core/shared/token_estimate.zig");
-const types = @import("../../../core/shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const token_estimate = @import("shared").token_estimate;
+const types = @import("shared").types;
 const stream_provider = @import("../stream_provider.zig");
-const text_utils = @import("../../../core/shared/text_utils.zig");
-const json_decode = @import("../../../core/shared/json_decode.zig");
+const text_utils = @import("shared").text_utils;
+const json_decode = @import("shared").json_decode;
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;

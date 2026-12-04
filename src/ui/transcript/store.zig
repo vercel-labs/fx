@@ -18,12 +18,12 @@
 //   markTranscriptContentDirty, which sets transcript_band_dirty itself.
 
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const shared_theme = @import("../../core/shared/theme.zig");
-const theme_retint = @import("../../core/shared/theme_retint.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const types = @import("../../core/shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const debug_trace = @import("shared").debug_trace;
+const shared_theme = @import("shared").theme;
+const theme_retint = @import("shared").theme_retint;
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const command_output_runtime = @import("command_output_runtime.zig");
 const render_engine = @import("../render_engine.zig");

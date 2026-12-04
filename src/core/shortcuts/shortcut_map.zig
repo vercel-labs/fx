@@ -8,9 +8,9 @@
 const std = @import("std");
 const key_chord = @import("chord.zig");
 const model_provider = @import("../config/model_provider.zig");
-const durable_model = @import("../shared/durable_model.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
+const durable_model = @import("shared").durable_model;
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 /// The one chord type. Config reads and writes chords only through shortcuts.zig.
 pub const Chord = key_chord.Chord;

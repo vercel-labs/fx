@@ -37,10 +37,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const recovery = @import("../../recovery/recovery.zig");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const route_recovery_status = @import("../route_recovery_status.zig");
-const io_mod = @import("../../../core/shared/io.zig");
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const agent_stream_provider = @import("../stream_provider.zig");
 const runtime_deps = @import("deps.zig");
 
@@ -975,7 +975,7 @@ test "a transient failure waits with the module's status, then resends" {
 
 test "a custom connection's longest words for a first response that ran out fit the status line" {
     const configured_provider = @import("../../../core/config/configured_provider.zig");
-    const text_utils = @import("../../../core/shared/text_utils.zig");
+    const text_utils = @import("shared").text_utils;
     var buf: [max_cause_text_bytes]u8 = undefined;
     const longest = agent_stream_provider.expiredWaitCause(&buf, .{
         .wait = .awaiting_head,

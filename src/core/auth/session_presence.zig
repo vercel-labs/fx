@@ -1,9 +1,9 @@
 const std = @import("std");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
-const io_mod = @import("../shared/io.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
+const debug_trace = @import("shared").debug_trace;
 
 pub fn profileFile(
     file_name: []const u8,

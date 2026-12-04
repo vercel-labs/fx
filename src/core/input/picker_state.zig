@@ -1,9 +1,9 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const file_picker_path = @import("../shared/file_picker_path.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const file_picker_path = @import("shared").file_picker_path;
 const file_completion_state = @import("file_completion_state.zig");
 const editor_state = @import("editor_state.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const fuzzy_match = @import("shared").fuzzy_match;
 
 const Allocator = std.mem.Allocator;
 

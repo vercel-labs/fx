@@ -57,14 +57,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const io_mod = @import("../shared/io.zig");
-const testing_threads = @import("../shared/testing_threads.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const testing_threads = @import("shared").testing_threads;
+const debug_trace = @import("shared").debug_trace;
 const capture_store = @import("capture_store.zig");
 const capture_retention = @import("capture_retention.zig");
 const capture_policy = @import("workspace_capture.zig");
 const session_adapter = @import("../../libfx/session/session.zig").session_adapter;
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const repo_root = @import("repo_root.zig");
 const test_controls = @import("turn_capture_test_controls.zig");
 
@@ -1037,7 +1037,7 @@ const TestSession = struct {
         t.model = "m".*;
         t.session = try Session.create(std.testing.allocator, &t.store, "/w", .ask, .{
             .preferences = .{ .model = &t.model, .effort = .auto, .fast_mode = false },
-            .language = @import("../shared/types.zig").ConversationLanguage.default(),
+            .language = @import("shared").types.ConversationLanguage.default(),
             .permission_state = .{},
         });
     }
@@ -1644,7 +1644,7 @@ test "two turns that end before the UI commits the first: each commit writes onl
     var captures: TurnCapture = .{ .recorder = &SavingRecorder.record };
     defer captures.deinit();
     const context = t.context();
-    const language = @import("../shared/types.zig").ConversationLanguage.default();
+    const language = @import("shared").types.ConversationLanguage.default();
     // Prompt A's answer is still drawn when B arrives as steering after A's
     // end capture, and C after B's, all before the UI commits A. Each
     // finished prompt carries the token its end returned.
@@ -1684,7 +1684,7 @@ test "an ordinary prompt after an ended, uncommitted turn keeps that turn's capt
     var captures: TurnCapture = .{ .recorder = &SavingRecorder.record };
     defer captures.deinit();
     const context = t.context();
-    const language = @import("../shared/types.zig").ConversationLanguage.default();
+    const language = @import("shared").types.ConversationLanguage.default();
     // A ended and waits for the UI's late commit when B arrives as an
     // ordinary prompt, not as steering. C begins fresh after B began but
     // before B took its end capture: B is abandoned. D then runs alone.
@@ -1817,7 +1817,7 @@ test "a fork copy finished at once skips what it has not begun and leaves no tas
     var model = "m".*;
     const fork = try Session.create(std.testing.allocator, &t.store, "/w", .ask, .{
         .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
-        .language = @import("../shared/types.zig").ConversationLanguage.default(),
+        .language = @import("shared").types.ConversationLanguage.default(),
         .permission_state = .{},
     });
     defer fork.close();
@@ -1871,13 +1871,13 @@ test "a fork keeps the source's and a copied subagent's captures, even once the 
     var model = "m".*;
     const fork = try Session.create(std.testing.allocator, &t.store, "/w", .ask, .{
         .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
-        .language = @import("../shared/types.zig").ConversationLanguage.default(),
+        .language = @import("shared").types.ConversationLanguage.default(),
         .permission_state = .{},
     });
     defer fork.close();
     // A fork holds the source's turns; its subagent copy is registered
     // after them.
-    try fork.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("ok") } }, @import("../shared/types.zig").ConversationLanguage.default());
+    try fork.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("ok") } }, @import("shared").types.ConversationLanguage.default());
     try fork.appendChildLines(&.{.{ .spawned = .{ .child = fork_child, .work_id = "w1" } }});
     // The app's fork copy: started as a task, finished once done.
     const task = ForkCopy.start(t.home, t.session.id(), fork, &.{.{ .id = source_child, .work_id = "w1", .outcome = .ok }}) orelse return error.TestUnexpectedResult;
@@ -1924,7 +1924,7 @@ test "retention finds a subagent's captures under a saved session, never as an o
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try t.session.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("ok") } }, @import("../shared/types.zig").ConversationLanguage.default());
+    try t.session.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("ok") } }, @import("shared").types.ConversationLanguage.default());
     const child = "1786460757753-child";
     try t.session.appendChildLines(&.{.{ .spawned = .{ .child = child, .work_id = "w1" } }});
     var lookup: SessionLookup = .{ .store = &t.store, .arena = arena };
@@ -1947,20 +1947,20 @@ test "workspace capture maintenance finds a session made after its first catalog
     // The first question finds the session the fixture made, so it lists the
     // catalog without a miss and leaves the relist for later. A session
     // reaches the catalog at its first turn (D2), so the fixture runs one.
-    try t.session.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("ok") } }, @import("../shared/types.zig").ConversationLanguage.default());
+    try t.session.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("ok") } }, @import("shared").types.ConversationLanguage.default());
     try std.testing.expect(!lookup.unknown);
     try std.testing.expect(sessions.exists(sessions.ctx, try capture_store.sessionKey(arena, t.session.id())));
 
     var model = "m".*;
     const later = try Session.create(std.testing.allocator, &t.store, "/w", .ask, .{
         .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
-        .language = @import("../shared/types.zig").ConversationLanguage.default(),
+        .language = @import("shared").types.ConversationLanguage.default(),
         .permission_state = .{},
     });
     defer later.close();
     // Another process made it, and its first turn put it in the catalog
     // after this one listed it, so only the relist can find it.
-    try later.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("later") }, .assistant = @constCast("ok") } }, @import("../shared/types.zig").ConversationLanguage.default());
+    try later.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("later") }, .assistant = @constCast("ok") } }, @import("shared").types.ConversationLanguage.default());
     try std.testing.expect(sessions.exists(sessions.ctx, try capture_store.sessionKey(arena, later.id())));
     try std.testing.expect(lookup.relisted);
 }
@@ -2163,7 +2163,7 @@ const BriefCapture = struct {
 test "a follow-up sent during a capture leaves it running, and the user's cancel still ends it" {
     if (!supported) return error.SkipZigTest;
     const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
-    const types = @import("../shared/types.zig");
+    const types = @import("shared").types;
     const Turn = struct {
         fn followUp(worker: *worker_runtime.WorkerRuntime) void {
             io_mod.sleep(50 * std.time.ns_per_ms);

@@ -1,8 +1,8 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const host = @import("../hosts/host.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const mcp_access = @import("../../libfx/lib.zig").mcp_access_policy;
@@ -17,13 +17,13 @@ const mcp_menu = @import("../mcp_host/menu.zig");
 const login_words = @import("../mcp_host/login_words.zig");
 const config_file = @import("../mcp_host/config_file.zig");
 const config_runtime = @import("../config/config_runtime.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const editor_state = @import("../input/editor_state.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const mod_registry = @import("../mods/registry.zig");
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

@@ -1,14 +1,14 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
-const diff_mod = @import("../../core/shared/diff.zig");
+const diff_mod = @import("shared").diff;
 const file_mutation_contract = @import("file_mutation_contract.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const testing_fifo = @import("../../core/shared/testing_fifo.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const io_mod = @import("shared").io;
+const testing_fifo = @import("shared").testing_fifo;
+const model_context_encoding = @import("shared").model_context_encoding;
 const pathing = @import("../../core/workspace/pathing.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const types = @import("../../core/shared/types.zig");
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 const testing_permissions = if (builtin.is_test)
     @import("../../libfx/permissions/permissions.zig")

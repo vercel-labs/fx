@@ -2,11 +2,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("host.zig");
 const native_secret_store = @import("native_secret_store.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const child_wait = @import("../shared/child_wait.zig");
-const poll_once = @import("../shared/poll_once.zig");
-const signal_storm = @import("../shared/testing_signal_storm.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const child_wait = @import("shared").child_wait;
+const poll_once = @import("shared").poll_once;
+const signal_storm = @import("shared").testing_signal_storm;
 
 pub const clipboard = host.Clipboard{
     .copy_fn = copyToClipboard,

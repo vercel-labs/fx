@@ -1,6 +1,6 @@
 const std = @import("std");
-const display_width = @import("../../core/shared/display_width.zig");
-const shared_theme = @import("../../core/shared/theme.zig");
+const display_width = @import("shared").display_width;
+const shared_theme = @import("shared").theme;
 const languages = @import("code_highlight_languages.zig");
 
 const Allocator = std.mem.Allocator;

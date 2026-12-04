@@ -1,5 +1,5 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
 const terminal_engine = @import("engine.zig");
@@ -9,7 +9,7 @@ const host_capabilities = @import("../hosts/host.zig");
 const session_layout = @import("../../libfx/session/session.zig").session_layout;
 const process_identity = @import("../execution/process_identity.zig");
 const managed_execution_contract = @import("../execution/managed_execution_contract.zig");
-const json_decode = @import("../shared/json_decode.zig");
+const json_decode = @import("shared").json_decode;
 const process_provider_mod = @import(
     "../execution/process_provider.zig",
 );
@@ -17,11 +17,11 @@ const process_tree = @import("../execution/process_tree.zig");
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const command_runner = @import("../execution/command_runner.zig");
 const execution_router = @import("../execution/router.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const env_settings = @import("../config/env_settings.zig");
-const self_exe = @import("../shared/self_exe.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const types = @import("../shared/types.zig");
+const self_exe = @import("shared").self_exe;
+const debug_trace = @import("shared").debug_trace;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

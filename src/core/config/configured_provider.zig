@@ -1,9 +1,9 @@
 const std = @import("std");
-const provider_id = @import("../shared/provider_id.zig");
+const provider_id = @import("shared").provider_id;
 const request_fragment = @import("request_fragment.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const mod_program = @import("../shared/mod_program.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
+const mod_program = @import("shared").mod_program;
 const Allocator = std.mem.Allocator;
 
 pub const max_providers = 32;

@@ -1,5 +1,5 @@
 const std = @import("std");
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

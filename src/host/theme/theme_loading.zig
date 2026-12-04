@@ -6,11 +6,11 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
-const theme_mod = @import("../../core/shared/theme.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const profile_paths = @import("shared").profile_paths;
+const sort_utils = @import("shared").sort_utils;
+const theme_mod = @import("shared").theme;
 const mods_mod = if (build_options.libfx) struct {} else @import("../../core/mods/mods.zig");
 
 pub const LoadError = error{ InvalidName, ThemeNotFound, InvalidTheme, OutOfMemory };

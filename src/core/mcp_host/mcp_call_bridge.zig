@@ -23,10 +23,10 @@
 //! model.
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const poll_once = @import("../shared/poll_once.zig");
-const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const poll_once = @import("shared").poll_once;
+const text_utils = @import("shared").text_utils;
 const command_runner = @import("../execution/command_runner.zig");
 const capability_mod = @import("../../libfx/tools/tools.zig").mcp_call_capability;
 const mcp_call = @import("mcp_call.zig");

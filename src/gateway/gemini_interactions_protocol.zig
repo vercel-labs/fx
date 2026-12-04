@@ -3,19 +3,19 @@
 //! The transport owns the connection, headers, deadlines, and credentials;
 //! nothing here does I/O beyond the reader it is handed.
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse = @import("sse.zig");
 const function_tools = @import("function_tools.zig");
-const json_depth = @import("../core/shared/json_depth.zig");
+const json_depth = @import("shared").json_depth;
 const configured_provider = @import("../core/config/configured_provider.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const io_mod = @import("../core/shared/io.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

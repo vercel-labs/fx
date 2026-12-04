@@ -1,10 +1,10 @@
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
-const poll_once = @import("../shared/poll_once.zig");
-const signal_storm = @import("../shared/testing_signal_storm.zig");
+const debug_trace = @import("shared").debug_trace;
+const io_mod = @import("shared").io;
+const poll_once = @import("shared").poll_once;
+const signal_storm = @import("shared").testing_signal_storm;
 const secret = @import("secret.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
 const Allocator = std.mem.Allocator;
 

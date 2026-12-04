@@ -5,11 +5,11 @@ const std = @import("std");
 const child_state = @import("child_state.zig");
 const session_adapter = @import("../session/session.zig").session_adapter;
 const tool_result_limits = @import("../tools/tools.zig").tool_result_limits;
-const types = @import("../../core/shared/types.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const agent_frame = @import("../../core/shared/agent_frame.zig");
-const json_decode = @import("../../core/shared/json_decode.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const types = @import("shared").types;
+const debug_trace = @import("shared").debug_trace;
+const agent_frame = @import("shared").agent_frame;
+const json_decode = @import("shared").json_decode;
+const text_utils = @import("shared").text_utils;
 const tool_presentation = @import("../tools/tools.zig").tool_presentation;
 
 const Allocator = std.mem.Allocator;

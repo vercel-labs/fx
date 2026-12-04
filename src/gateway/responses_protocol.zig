@@ -1,14 +1,14 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const model_provider = @import("../core/config/model_provider.zig");
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
-const json_depth = @import("../core/shared/json_depth.zig");
-const json_comparison = @import("../core/shared/json_comparison.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const json_depth = @import("shared").json_depth;
+const json_comparison = @import("shared").json_comparison;
+const text_utils = @import("shared").text_utils;
 const served_model = @import("../core/config/served_model.zig");
 
 pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
@@ -412,7 +412,7 @@ const ImageInputTest = struct {
     const limits = ReplayLimits{ .tool_calls = 128, .tool_identity_bytes = 256, .tool_arguments_bytes = 4096, .provider_state_bytes = 4096 };
 
     fn capture(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8, bytes: []const u8, id: usize) !types.ImageAttachment {
-        const io_mod = @import("../core/shared/io.zig");
+        const io_mod = @import("shared").io;
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = bytes });
         const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, name);
         defer alloc.free(path);

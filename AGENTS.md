@@ -74,6 +74,8 @@ Key rules:
 
 * `src/core/` owns contracts, runtimes, config, and sessions. The MCP core, skills, permissions, and fx's own hook kinds live under `src/libfx/`, as the rules below say.
 
+* `src/core/shared/` is the named module `shared`: the small helpers that the engine, the host and the screen all use, with no engine rule and no import outside the folder. Its root, `shared.zig`, names each file, so code outside the folder imports one as `@import("shared").<name>`, and the files inside import each other by path. `python3 -m scripts.shared_module_imports` rewrites a path import into that form. `build.zig` gives each artifact one instance (`addShared`), and the module's tests run in `zig build test-shared`, which `zig build test` includes.
+
 * `src/libfx/compactor/` owns context compaction. Outside code imports only its front door, `compactor.zig`, and the compactor imports only shared basics and model configuration; its caller hands in the model caller, the record store, and the session's projection of saved turns into chat messages. `scripts/check-compactor-boundary.sh` enforces this in CI.
 
 * `src/libfx/skills/` owns skills: the catalog and its search, the skill file contract, loading, invocation, and the skill commands. Outside code imports only its front door, `skills.zig`, and the import rules driver rejects an import past it (`FrontDoorOnly` in `tests/tla/import_rules/ImportRules.tla`).

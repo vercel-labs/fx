@@ -3,7 +3,7 @@ const agents = @import("../agents/agents.zig");
 const session_codec = @import("../../libfx/lib.zig").session_codec;
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
-const http_pool = @import("../shared/http_pool.zig");
+const http_pool = @import("shared").http_pool;
 
 const Allocator = std.mem.Allocator;
 

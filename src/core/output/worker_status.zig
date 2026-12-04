@@ -1,6 +1,6 @@
 const std = @import("std");
 const activity_runtime = @import("activity_runtime.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 
 /// The warning sign before a waiting or "needs you" status.

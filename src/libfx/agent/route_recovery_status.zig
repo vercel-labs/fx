@@ -5,7 +5,7 @@
 //! `lib.zig`.
 
 const std = @import("std");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const recovery = @import("../recovery/recovery.zig");
 
 pub const RouteRecoveryStatusTone = enum {

@@ -6,12 +6,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const model_provider = @import("../../core/config/model_provider.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const host_target = @import("../../core/hosts/target.zig");
 const runtime_profile = @import("../../core/hosts/runtime_profile.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const list_window = @import("../../core/shared/list_window.zig");
+const io_mod = @import("shared").io;
+const list_window = @import("shared").list_window;
 const session_catalog = @import("session_catalog.zig");
 const session_codec = @import("session_codec.zig");
 const js_host_session_store = @import("js_host_session_store.zig");
@@ -25,8 +25,8 @@ const session_catalog_cache = @import("session_catalog_cache.zig");
 const session_summary_codec = @import("session_summary_codec.zig");
 const subagent_tool_host = @import("../../host/subagent/tool_host.zig");
 const subagent_child_state = @import("../subagent/subagent.zig").child_state;
-const text_utils = @import("../../core/shared/text_utils.zig");
-const types = @import("../../core/shared/types.zig");
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

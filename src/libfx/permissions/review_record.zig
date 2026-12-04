@@ -2,11 +2,11 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const host_target = @import("../../core/hosts/target.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const local_time = @import("../../core/shared/local_time.zig");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
+const io_mod = @import("shared").io;
+const local_time = @import("shared").local_time;
+const profile_paths = @import("shared").profile_paths;
 
 const testing = std.testing;
 

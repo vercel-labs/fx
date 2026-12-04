@@ -15,9 +15,9 @@ const cache_warming = @import("cache_warming.zig");
 const gateway_step = @import("gateway_step.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const credentials = @import("../../../core/auth/credentials.zig");
-const types = @import("../../../core/shared/types.zig");
-const io_mod = @import("../../../core/shared/io.zig");
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
+const types = @import("shared").types;
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 
 const Allocator = std.mem.Allocator;
 
@@ -556,7 +556,7 @@ test "pingBody frees everything on allocation failure" {
     const body =
         \\{"k\u0065y":1,"maxOutputTokens":64}
     ;
-    try testing.checkAllAllocationFailures(@import("../../../core/shared/testing_allocator.zig").no_resize, struct {
+    try testing.checkAllAllocationFailures(@import("shared").testing_allocator.no_resize, struct {
         fn run(alloc: Allocator, input: []const u8) !void {
             const out = (try pingBody(alloc, input)).?;
             alloc.free(out);

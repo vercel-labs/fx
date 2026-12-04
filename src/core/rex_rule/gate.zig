@@ -4,8 +4,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 
 pub const Env = struct {
     rex_bin_dir: ?[]const u8, // REX_BIN_DIR

@@ -1,9 +1,9 @@
 const builtin = @import("builtin");
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
-const child_wait = @import("../../core/shared/child_wait.zig");
-const types = @import("../../core/shared/types.zig");
-const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
+const io_mod = @import("shared").io;
+const child_wait = @import("shared").child_wait;
+const types = @import("shared").types;
+const terminal_hangup = @import("shared").terminal_hangup;
 
 pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?5522h\x1b[?7l";
 pub const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
@@ -172,7 +172,7 @@ test "interactive mode leaves native terminal scrollback enabled" {
 }
 
 test "terminalGone returns true for InputOutput on a closed TestPty" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -187,7 +187,7 @@ test "terminalGone returns true for InputOutput on a closed TestPty" {
 }
 
 test "terminalGone returns false for InputOutput on an open TestPty" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -200,7 +200,7 @@ test "terminalGone returns false for InputOutput on an open TestPty" {
 }
 
 test "terminalGone returns false for non-InputOutput errors" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -215,7 +215,7 @@ test "terminalGone returns false for non-InputOutput errors" {
 }
 
 test "terminalInputGone returns true on a closed TestPty and false on an open TestPty or file" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -285,7 +285,7 @@ test "requireTerminals calls pipes and character devices that are not terminals 
 }
 
 test "requireTerminals calls a hung-up pty on either side a hang-up, never not a terminal" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
@@ -318,7 +318,7 @@ test "requireTerminals calls a hung-up pty on either side a hang-up, never not a
 }
 
 test "requireTerminals reads /dev/zero beside a live terminal at once, as not a terminal" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -338,7 +338,7 @@ test "requireTerminals reads /dev/zero beside a live terminal at once, as not a 
 }
 
 test "requireTerminals beside a closed descriptor and a live terminal is not a terminal, not a hang-up" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -353,7 +353,7 @@ test "requireTerminals beside a closed descriptor and a live terminal is not a t
 }
 
 test "terminalHungUp is true only for a pty whose master closed" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -406,7 +406,7 @@ test "queryLayout on a closed descriptor reports an unreadable size, not a hang-
 }
 
 test "queryLayout reports a 0x0 pty that hung up as a hang-up, and an open 0x0 pty as an unreadable size" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -417,7 +417,7 @@ test "queryLayout reports a 0x0 pty that hung up as a hang-up, and an open 0x0 p
 }
 
 test "tcsetattrOrHangUp reports a pty that hung up after its attributes were read as a hang-up" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -436,7 +436,7 @@ test "terminalInputGone is false for /dev/null, which macOS poll reports as POLL
 }
 
 test "isNullDevice matches /dev/null by device number, so no pty counts as /dev/null" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{});
@@ -465,7 +465,7 @@ test "isNullDevice matches /dev/null by device number, so no pty counts as /dev/
 }
 
 test "terminalGone returns true when a foreign foreground group owns the terminal" {
-    const test_pty = @import("../../core/shared/test_pty.zig");
+    const test_pty = @import("shared").test_pty;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
 

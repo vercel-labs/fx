@@ -4,7 +4,7 @@
 //! images leave the request first, each with a note for loading it again.
 //! History is never changed.
 const std = @import("std");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const image_attachments = @import("../../../core/images/image_attachments.zig");
 const image_data = @import("../../../core/images/image_data.zig");
 const utf8PrefixLength = @import("../../../core/config/context_limits.zig").utf8PrefixLength;

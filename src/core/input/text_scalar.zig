@@ -1,5 +1,5 @@
 const std = @import("std");
-const display_width = @import("../shared/display_width.zig");
+const display_width = @import("shared").display_width;
 
 pub const Owner = enum {
     composer,

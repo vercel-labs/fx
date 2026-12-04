@@ -9,17 +9,17 @@ const builtin = @import("builtin");
 const config = @import("config.zig");
 const consent = @import("consent.zig");
 const decide = @import("decide.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const host_target = @import("../hosts/target.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const launch = @import("launch.zig");
 const remote_slot = @import("remote_slot.zig");
 const runner_main = @import("runner_main.zig");
-const self_exe = @import("../shared/self_exe.zig");
+const self_exe = @import("shared").self_exe;
 const sha256 = @import("sha256.zig");
 const setup_host = @import("setup_host.zig");
 const vercel = @import("vercel/vercel.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 
 const Allocator = std.mem.Allocator;
 

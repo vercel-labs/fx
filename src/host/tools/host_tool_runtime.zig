@@ -1,10 +1,10 @@
 const std = @import("std");
 const stream_provider = @import("../../libfx/agent/agent.zig").stream_provider;
-const mem_utils = @import("../../core/shared/mem_utils.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const mem_utils = @import("shared").mem_utils;
+const testing_allocator = @import("shared").testing_allocator;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_set = @import("../../libfx/tools/tools.zig").tool_set;
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 

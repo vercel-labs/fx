@@ -7,8 +7,8 @@
 //! A missing, corrupt, or older-version index is ignored, and every session
 //! is classified from its directory, which remains the only authority.
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const child_state = @import("../subagent/subagent.zig").child_state;
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
@@ -16,7 +16,7 @@ const session_discovery = @import("session_discovery.zig");
 const session_layout = @import("session_layout.zig");
 const session_store = @import("session_store.zig");
 const summary_codec = @import("session_summary_codec.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;

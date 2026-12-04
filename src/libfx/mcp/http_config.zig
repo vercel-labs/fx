@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const mcp_contract = @import("mcp_contract.zig");
-const url_authority = @import("../../core/shared/url_authority.zig");
+const url_authority = @import("shared").url_authority;
 
 /// Why `validateEndpoint` refuses a URL. Every caller refuses on any of them;
 /// the config reader names the reason in its skip note (`project_config.zig`).

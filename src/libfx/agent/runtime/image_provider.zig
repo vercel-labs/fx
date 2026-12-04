@@ -2,8 +2,8 @@ const std = @import("std");
 const observation = @import("observation.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const image_attachments = @import("../../../core/images/image_attachments.zig");
-const types = @import("../../../core/shared/types.zig");
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
+const types = @import("shared").types;
+const debug_trace = @import("shared").debug_trace;
 const runtime_gateway_step = @import("gateway_step.zig");
 
 const Allocator = std.mem.Allocator;

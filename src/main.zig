@@ -2,11 +2,11 @@ const std = @import("std");
 const agents = @import("core/agents/agents.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const io_mod = @import("core/shared/io.zig");
+const io_mod = @import("shared").io;
 const hooks_host = @import("core/hooks_host/hooks_host.zig");
-const self_exe = @import("core/shared/self_exe.zig");
-const profile_paths = @import("core/shared/profile_paths.zig");
-const terminal_env = @import("core/shared/terminal_env.zig");
+const self_exe = @import("shared").self_exe;
+const profile_paths = @import("shared").profile_paths;
+const terminal_env = @import("shared").terminal_env;
 const env_settings = @import("core/config/env_settings.zig");
 
 pub const version = "0.0.18";
@@ -77,7 +77,7 @@ const trace_report = @import("core/app/trace_report.zig");
 const change_tracker_mod = @import("core/workspace/change_tracker.zig");
 const context_contract = @import("core/workspace/context_contract.zig");
 const statusline_identity = @import("core/workspace/statusline_identity.zig");
-const collections = @import("core/shared/collections.zig");
+const collections = @import("shared").collections;
 const agent_steps = @import("core/config/agent_steps.zig");
 const config_runtime = @import("core/config/config_runtime.zig");
 const model_provider = @import("core/config/model_provider.zig");
@@ -105,8 +105,8 @@ const js_host_url_opener = @import("core/hosts/js_host_url_opener.zig");
 const js_host_workspace = @import("core/hosts/js_host_workspace.zig");
 const host_target = @import("core/hosts/target.zig");
 const native_host = @import("core/hosts/native.zig");
-const debug_trace = @import("core/shared/debug_trace.zig");
-const display_width = @import("core/shared/display_width.zig");
+const debug_trace = @import("shared").debug_trace;
+const display_width = @import("shared").display_width;
 const file_index_mod = @import("core/workspace/file_index.zig");
 const mcp_host = @import("core/mcp_host/host.zig");
 const mcp_access_policy = @import("libfx/lib.zig").mcp_access_policy;
@@ -122,11 +122,11 @@ const github_publish = @import("core/github/github_publish.zig");
 const subagent_domain = @import("libfx/lib.zig").subagent_domain;
 const subagent_execution = @import("libfx/lib.zig").subagent_execution;
 const subagent_reports = @import("libfx/lib.zig").subagent_reports;
-const agent_frame = @import("core/shared/agent_frame.zig");
+const agent_frame = @import("shared").agent_frame;
 const subagent_tool_host = @import("libfx/lib.zig").subagent_tool_host;
-const types = @import("core/shared/types.zig");
+const types = @import("shared").types;
 const route_recovery_status = @import("libfx/lib.zig").route_recovery_status;
-const text_utils = @import("core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const image_attachments = @import("core/images/image_attachments.zig");
 const clipboard_read_mod = @import("core/images/clipboard_read.zig");
 const permissions = @import("libfx/lib.zig").permissions;
@@ -3247,7 +3247,7 @@ const App = struct {
         presentation: types.CommittedFilePresentation,
     ) !agent_runtime.DiffEntryPayload {
         _ = self;
-        const diff_mod = @import("core/shared/diff.zig");
+        const diff_mod = @import("shared").diff;
         return diff_mod.formatPersistedFileChangePayload(
             std.heap.c_allocator,
             presentation,
@@ -3256,7 +3256,7 @@ const App = struct {
     }
 
     /// Reads the active theme, so it is evaluated at each use.
-    fn persistedDiffStyles() @import("core/shared/diff.zig").FormatStyles {
+    fn persistedDiffStyles() @import("shared").diff.FormatStyles {
         return .{
             .added_fg = ui_render.diff_added_style,
             .removed_fg = ui_render.diff_removed_style,
@@ -3268,7 +3268,7 @@ const App = struct {
     }
 
     pub fn registerAndEmitDiffBlock(self: *App, agent: *agents.Agent, payload: agent_runtime.DiffEntryPayload) !void {
-        const diff_mod = @import("core/shared/diff.zig");
+        const diff_mod = @import("shared").diff;
         const c_alloc = std.heap.c_allocator;
 
         const id = agent.next_diff_id;
@@ -5798,7 +5798,7 @@ test "follow up prompt card does not over-pad when assistant ends with blank row
 test "diff block writes are classified" {
     const alloc = std.testing.allocator;
     const c_alloc = std.heap.c_allocator;
-    const diff_mod = @import("core/shared/diff.zig");
+    const diff_mod = @import("shared").diff;
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -5842,7 +5842,7 @@ test "diff block writes are classified" {
 test "deferred resumed diff builds once and degrades to its preview" {
     const alloc = std.testing.allocator;
     const c_alloc = std.heap.c_allocator;
-    const diff_mod = @import("core/shared/diff.zig");
+    const diff_mod = @import("shared").diff;
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -6067,8 +6067,8 @@ test {
     _ = @import("core/shortcuts/shortcuts.zig");
     _ = @import("gateway/chat_completions_protocol.zig");
     _ = @import("gateway/function_tools.zig");
-    _ = @import("core/shared/json_depth.zig");
-    _ = @import("core/shared/net_proxy.zig");
+    _ = @import("shared").json_depth;
+    _ = @import("shared").net_proxy;
     _ = provider_runtime;
     _ = @import("acp/prompt.zig");
     _ = @import("acp/server.zig");
@@ -6164,7 +6164,7 @@ test {
     _ = @import("core/cli/hook_verbs.zig");
     _ = @import("core/slack/install.zig");
     _ = @import("core/workspace/change_tracker.zig");
-    _ = @import("core/shared/collections.zig");
+    _ = @import("shared").collections;
     _ = @import("core/slash_commands/command_router.zig");
     _ = @import("core/slash_commands/command_specs.zig");
     _ = @import("core/config/config_runtime.zig");
@@ -6180,15 +6180,15 @@ test {
     _ = @import("builtins/gateway.zig");
     _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("builtins/hooks.zig");
-    _ = @import("core/shared/child_wait.zig");
-    _ = @import("core/shared/tls_roots.zig");
-    _ = @import("core/shared/debug_trace.zig");
-    _ = @import("core/shared/diff.zig");
+    _ = @import("shared").child_wait;
+    _ = @import("shared").tls_roots;
+    _ = @import("shared").debug_trace;
+    _ = @import("shared").diff;
     _ = @import("core/output/full_transcript_metadata.zig");
-    _ = @import("core/shared/display_width.zig");
-    _ = @import("core/shared/gateway_error_format.zig");
-    _ = @import("core/shared/history_range.zig");
-    _ = @import("core/shared/hold_marker.zig");
+    _ = @import("shared").display_width;
+    _ = @import("shared").gateway_error_format;
+    _ = @import("shared").history_range;
+    _ = @import("shared").hold_marker;
     _ = @import("core/output/doctor_check.zig");
     _ = @import("core/cli/doctor_runtime.zig");
     _ = @import("core/cli/doctor_probes.zig");
@@ -6225,15 +6225,15 @@ test {
     _ = @import("core/auth/secret.zig");
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/auth/browser_callback.zig");
-    _ = @import("core/shared/testing_allocator.zig");
-    _ = @import("core/shared/testing_threads.zig");
+    _ = @import("shared").testing_allocator;
+    _ = @import("shared").testing_threads;
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/workspace_capture.zig");
     _ = @import("core/workspace/capture_store.zig");
     _ = @import("libfx/lib.zig").agent_deps;
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/turn_capture.zig");
-    _ = @import("core/shared/repo_path.zig");
+    _ = @import("shared").repo_path;
     _ = @import("core/workspace/path_completion.zig");
     _ = @import("core/workspace/directory_completion_job.zig");
     _ = @import("core/indexer/indexer.zig");
@@ -6263,11 +6263,11 @@ test {
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
-    _ = @import("core/shared/input_loop_guard.zig");
-    _ = @import("core/shared/io.zig");
-    _ = @import("core/shared/leased_lock.zig");
-    _ = @import("core/shared/message.zig");
-    _ = @import("core/shared/token_estimate.zig");
+    _ = @import("shared").input_loop_guard;
+    _ = @import("shared").io;
+    _ = @import("shared").leased_lock;
+    _ = @import("shared").message;
+    _ = @import("shared").token_estimate;
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/safe_git.zig");
     _ = @import("core/execution/router.zig");
@@ -6320,7 +6320,7 @@ test {
     _ = @import("libfx/lib.zig").subagent_authority;
     _ = @import("libfx/lib.zig").subagent_approval_registry;
     _ = @import("libfx/lib.zig").subagent_reports;
-    _ = @import("core/shared/agent_frame.zig");
+    _ = @import("shared").agent_frame;
     _ = @import("core/terminal/contracts.zig");
     _ = @import("core/terminal/operation.zig");
     _ = @import("core/terminal/shell_resolver.zig");
@@ -6334,9 +6334,9 @@ test {
     _ = @import("tools/shell/process_provider.zig");
     _ = @import("core/app/input_approval_runtime.zig");
     _ = @import("acp/sessions.zig");
-    _ = @import("core/shared/text_utils.zig");
-    _ = @import("core/shared/wildcard.zig");
-    _ = @import("core/shared/testing_listener.zig");
+    _ = @import("shared").text_utils;
+    _ = @import("shared").wildcard;
+    _ = @import("shared").testing_listener;
     _ = @import("libfx/lib.zig").tool_projection;
     _ = @import("libfx/lib.zig").tool_dispatch;
     _ = @import("libfx/lib.zig").tool_set;
@@ -6375,7 +6375,7 @@ test {
     _ = @import("tools/capabilities/toolbox.zig");
     _ = @import("core/upgrade/upgrade_helpers.zig");
     _ = @import("core/upgrade/upgrade_runtime.zig");
-    _ = @import("core/shared/types.zig");
+    _ = @import("shared").types;
     _ = @import("core/input/composer_history.zig");
     _ = @import("core/input/kill_ring.zig");
     _ = @import("core/input/horizontal_navigation.zig");
@@ -6399,7 +6399,7 @@ test {
     _ = @import("libfx/lib.zig").worker_runtime;
     _ = @import("gateway/client.zig");
     _ = @import("gateway/host_stream_provider.zig");
-    _ = @import("core/shared/open_job.zig");
+    _ = @import("shared").open_job;
     _ = @import("gateway/vercel_failure_diagnostics.zig");
     _ = @import("gateway/host_model_catalog.zig");
     _ = @import("gateway/host_openai_codex.zig");
@@ -6901,7 +6901,7 @@ test "after the first instance closes, a cue left in its slot never visits its c
 
 test "a theme change after the first instance closes retints the hidden agents but not the closed first screen" {
     const alloc = std.testing.allocator;
-    const shared_theme = @import("core/shared/theme.zig");
+    const shared_theme = @import("shared").theme;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
@@ -7012,7 +7012,7 @@ test "the per-step refresh of an MCP tool takes the rules of the mode of the age
     const Permission = app_permission_runtime.Runtime(App);
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
     const mcp_contract = @import("libfx/lib.zig").mcp_contract;
-    const lexical_relevance = @import("core/shared/lexical_relevance.zig");
+    const lexical_relevance = @import("shared").lexical_relevance;
 
     var f: Fixture = undefined;
     try f.init();
@@ -7149,7 +7149,7 @@ test "one catalog adapter: a search keeps the limits its caller narrowed in the 
     const alloc = std.testing.allocator;
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
     const mcp_contract = @import("libfx/lib.zig").mcp_contract;
-    const lexical_relevance = @import("core/shared/lexical_relevance.zig");
+    const lexical_relevance = @import("shared").lexical_relevance;
 
     var f: Fixture = undefined;
     try f.init();
@@ -7185,7 +7185,7 @@ test "one catalog adapter: the per-step refresh of an MCP tool keeps the servers
     const Permission = app_permission_runtime.Runtime(App);
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
     const mcp_contract = @import("libfx/lib.zig").mcp_contract;
-    const lexical_relevance = @import("core/shared/lexical_relevance.zig");
+    const lexical_relevance = @import("shared").lexical_relevance;
 
     var f: Fixture = undefined;
     try f.init();
@@ -7228,7 +7228,7 @@ test "one catalog adapter: a context asks the host there is when an operation ru
     const alloc = std.testing.allocator;
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
     const mcp_contract = @import("libfx/lib.zig").mcp_contract;
-    const lexical_relevance = @import("core/shared/lexical_relevance.zig");
+    const lexical_relevance = @import("shared").lexical_relevance;
 
     var f: Fixture = undefined;
     try f.init();
@@ -7842,7 +7842,7 @@ test "inline file approval flushes turn 1 pending text when begin_prompt boundar
     try app.pacer.enqueue(alloc, "turn 1 pending text");
     try std.testing.expect(app.pacer.hasPending());
 
-    const diff_mod = @import("core/shared/diff.zig");
+    const diff_mod = @import("shared").diff;
     var lines = [_]diff_mod.PreviewLine{
         .{ .op = .addition, .new_line = 1, .text = "SWITCH_WROTE" },
     };
@@ -7901,7 +7901,7 @@ test "open file approval alternate screen keeps later pending text paused out of
     defer app.main_agent.worker.deinit(gpa);
     defer app.main_agent.approval_prompt.deinit(alloc);
 
-    const diff_mod = @import("core/shared/diff.zig");
+    const diff_mod = @import("shared").diff;
     var lines = [_]diff_mod.PreviewLine{
         .{ .op = .addition, .new_line = 1, .text = "must not be written" },
     };
@@ -9952,7 +9952,7 @@ const IdleSubagentHost = struct {
 fn expectCrashReportSkipsBusySubagent(on_screen: bool) !void {
     const alloc = std.testing.allocator;
     const child_state = @import("libfx/lib.zig").subagent_child_state;
-    const testing_event = @import("core/shared/testing_event.zig");
+    const testing_event = @import("shared").testing_event;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -10048,7 +10048,7 @@ test "a crash report does not wait on a busy subagent on screen" {
 /// save must not wait on, see whether the save finished within the test limit,
 /// and then let go, so the thread always ends.
 const CrashSave = struct {
-    const testing_event = @import("core/shared/testing_event.zig");
+    const testing_event = @import("shared").testing_event;
 
     app: *App,
     thread: std.Thread = undefined,
@@ -12023,7 +12023,7 @@ test "a subagent on screen keeps its resume flow for its first paint" {
 
 test "a theme change rewrites hidden agents' transcripts and paced text" {
     const alloc = std.testing.allocator;
-    const shared_theme = @import("core/shared/theme.zig");
+    const shared_theme = @import("shared").theme;
     var app = App{ .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
@@ -12147,7 +12147,7 @@ test "a hidden agent's turn that its own tick commits reaches the report queued 
 
 test "a theme change leaves hidden agents alone while a scrollback handoff is pending" {
     const alloc = std.testing.allocator;
-    const shared_theme = @import("core/shared/theme.zig");
+    const shared_theme = @import("shared").theme;
     var app = App{ .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
@@ -14163,7 +14163,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
 
     const job = app.hook_gate.gate.current orelse return error.HookGateNotStarted;
-    try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 10_000));
+    try std.testing.expect(@import("shared").testing_listener.waitFor(&job.done, 10_000));
     try app_commands.Handlers(App).collectHookGateFacts(&app);
     try std.testing.expect(app.hook_gate.pending == null);
 

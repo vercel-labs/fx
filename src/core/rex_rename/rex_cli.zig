@@ -3,8 +3,8 @@
 //! path kills that group and reaps the child before the call returns.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
 const process_tree = @import("../execution/process_tree.zig");
 
 /// A `rex` call talks to a local socket; a slower one is treated as failed.

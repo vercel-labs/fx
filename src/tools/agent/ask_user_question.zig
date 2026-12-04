@@ -2,11 +2,11 @@ const std = @import("std");
 const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
 const question_answer = @import("../../libfx/agent/agent.zig").question_answer;
 const question_prompt = @import("../../host/agent/question_prompt.zig");
-const display_width = @import("../../core/shared/display_width.zig");
-const core_types = @import("../../core/shared/types.zig");
+const display_width = @import("shared").display_width;
+const core_types = @import("shared").types;
 const subagent_model_contract = @import("../../libfx/subagent/subagent.zig").model_contract;
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
 const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 

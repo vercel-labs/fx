@@ -23,12 +23,12 @@ const provider_picker_catalog = @import("provider_picker_catalog.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const stored_login_testing = @import("stored_login_testing.zig");
 const secret = @import("secret.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const config_runtime = @import("../config/config_runtime.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
-const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
+const fuzzy_match = @import("shared").fuzzy_match;
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 

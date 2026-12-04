@@ -9,7 +9,7 @@ const std = @import("std");
 const host_target = @import("../hosts/target.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("provider_catalog.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 /// How a provider is authenticated. Subscription providers expose no methods;
 /// choosing one acts directly instead of opening the method column.

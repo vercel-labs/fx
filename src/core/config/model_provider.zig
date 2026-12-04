@@ -1,8 +1,8 @@
 const std = @import("std");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 const configured_provider = @import("configured_provider.zig");
-const provider_id = @import("../shared/provider_id.zig");
+const provider_id = @import("shared").provider_id;
 
 pub const ProviderId = provider_id.ProviderId;
 pub const ProviderSelection = provider_id.ProviderSelection;

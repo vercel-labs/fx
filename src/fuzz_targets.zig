@@ -2,7 +2,10 @@
 //! file that holds an fx fuzz target listed in `tests/fuzz/targets.json`.
 //! The build filters this binary to the registered fuzz tests, so ordinary
 //! unit tests in these files never run here. A new fx fuzz target needs its
-//! file imported here and an entry in the registry.
+//! file imported here and an entry in the registry. A target in a file of
+//! `src/core/shared/` is a `shared` module target instead: it runs in that
+//! module's own fuzz binary, whose root `src/core/shared/shared.zig` names
+//! every file there.
 
 test {
     _ = @import("acp/command_output_text_fuzz.zig");
@@ -58,7 +61,6 @@ test {
     _ = @import("libfx/mcp/mcp.zig").tool_result;
     _ = @import("libfx/mcp/mcp.zig").tool_search;
     _ = @import("core/monitor/saved.zig");
-    _ = @import("core/shared/diff.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/output/turn_clock.zig");
     _ = @import("core/mcp_host/credentials.zig");
@@ -75,13 +77,6 @@ test {
     _ = @import("libfx/session/session.zig").session_codec;
     _ = @import("libfx/session/session.zig").session_event;
     _ = @import("core/shell_command/safe_git.zig");
-    _ = @import("core/shared/cert_der_check.zig");
-    _ = @import("core/shared/display_width.zig");
-    _ = @import("core/shared/fuzzy_match.zig");
-    _ = @import("core/shared/gateway_error_format.zig");
-    _ = @import("core/shared/net_proxy.zig");
-    _ = @import("core/shared/text_utils.zig");
-    _ = @import("core/shared/types.zig");
     _ = @import("core/workspace/network_metrics.zig");
     _ = @import("core/shell_command/command_classification.zig");
     _ = @import("core/shell_command/command_effect.zig");

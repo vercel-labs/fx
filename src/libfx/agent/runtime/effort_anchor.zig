@@ -7,7 +7,7 @@
 //! `tests/tla/compaction/ProviderCompaction.tla` RunsAsAsked).
 
 const std = @import("std");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const compactor = @import("../../compactor/compactor.zig");
 const model_capabilities = @import("../../../core/config/model_capabilities.zig");
 const session = @import("../../session/session.zig");

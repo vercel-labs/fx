@@ -1,14 +1,14 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const image_data = @import("../../core/images/image_data.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const types = @import("../../core/shared/types.zig");
+const io_mod = @import("shared").io;
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 const artifact_digest = @import("artifact_digest.zig");
 const session_child_store = @import("session_child_store.zig");
 const session_codec = @import("session_codec.zig");
 const compactor = @import("../compactor/compactor.zig");
-const json_decode = @import("../../core/shared/json_decode.zig");
+const json_decode = @import("shared").json_decode;
 
 const Allocator = std.mem.Allocator;
 
@@ -619,7 +619,7 @@ pub fn deleteManaged(
 ) !void {
     try validateHandle(handle);
     if (capability.holdsBlobs()) {
-        @import("../../core/shared/debug_trace.zig").logf("session", "event=sessions_v2_result_kept handle_bytes={d} reason=blob", .{handle.len});
+        @import("shared").debug_trace.logf("session", "event=sessions_v2_result_kept handle_bytes={d} reason=blob", .{handle.len});
         return;
     }
     capability.delete(.tool_results, handle) catch |err| switch (err) {

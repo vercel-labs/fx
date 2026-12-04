@@ -1,6 +1,6 @@
 const std = @import("std");
 const types = @import("session_store_types.zig");
-const sort_utils = @import("../../core/shared/sort_utils.zig");
+const sort_utils = @import("shared").sort_utils;
 
 const Allocator = std.mem.Allocator;
 const SessionSummary = types.SessionSummary;

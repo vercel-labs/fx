@@ -1,7 +1,7 @@
 const std = @import("std");
 const toolbox = @import("../../libfx/tools/tools.zig").toolbox;
 const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -14,22 +14,22 @@ const command_contract = @import("../../core/execution/command_contract.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const monitor = @import("../../core/monitor/monitor.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
-const io_mod = @import("../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const tool_contracts = @import("../../libfx/agent/agent.zig").runtime_tool_contracts;
 const result_commit = @import("../../libfx/tools/tools.zig").result_commit;
 const vision_executor = @import("../../libfx/agent/agent.zig").runtime_vision_executor;
 const image_provider = @import("../../libfx/agent/agent.zig").runtime_image_provider;
-const token_pass = @import("../../core/shared/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 const change_tracker = @import("../../core/workspace/change_tracker.zig");
-const diff_mod = @import("../../core/shared/diff.zig");
+const diff_mod = @import("shared").diff;
 const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const hooks = @import("../../libfx/hooks/hooks.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const model_context_encoding = @import("shared").model_context_encoding;
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const permissions = @import("../../libfx/permissions/permissions.zig");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
@@ -49,7 +49,7 @@ const session_permission_state = @import("../../libfx/permissions/permissions.zi
 const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
 const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
 const session_store = @import("../../libfx/session/session.zig").session_store;
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const mcp_access_policy = @import("../../libfx/mcp/mcp.zig").access_policy;
 const tool_admission = @import("tool_admission.zig");
@@ -67,8 +67,8 @@ const mcp_call_capability = @import("../../libfx/tools/tools.zig").mcp_call_capa
 const model_tool_schema = @import("../../libfx/tools/tools.zig").model_tool_schema;
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const capability_retrieval = @import("../../libfx/tools/tools.zig").capability_retrieval;
-const sort_utils = @import("../../core/shared/sort_utils.zig");
-const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
+const sort_utils = @import("shared").sort_utils;
+const lexical_relevance = @import("shared").lexical_relevance;
 const mcp_tool_lookup = @import("../../libfx/mcp/mcp.zig").tool_lookup;
 const tool_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
 const shell_impl = @import("../../tools/shell/shell.zig");
@@ -76,7 +76,7 @@ const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_search_contract = @import("web_search_contract.zig");
 const web_fetch_artifacts = @import("../../libfx/session/session.zig").web_fetch_artifacts;
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const model_provider = @import("../../core/config/model_provider.zig");
 const provider_set = @import("../../core/gateway/provider_set.zig");
 const credential_authority = @import("../../core/auth/credential_authority.zig");
@@ -9810,7 +9810,7 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
             resp_alloc: Allocator,
             _: permission_request.PermissionRequest,
             _: ToolCall,
-            _: ?*const @import("../../core/shared/diff.zig").FileReview,
+            _: ?*const @import("shared").diff.FileReview,
             _: ?[]const PermissionGrant,
         ) anyerror!permission_request.OwnedPermissionResponse {
             return permission_request.OwnedPermissionResponse.init(resp_alloc, .always, null);

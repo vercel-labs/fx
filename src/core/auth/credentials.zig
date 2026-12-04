@@ -7,18 +7,18 @@ const google_oauth = @import("google_oauth.zig");
 const google_session = @import("google_session.zig");
 const grok_oauth = @import("grok_oauth.zig");
 const grok_session = @import("grok_session.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const host = @import("../hosts/host.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("provider_catalog.zig");
 const oauth = @import("oauth.zig");
 const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
+const profile_paths = @import("shared").profile_paths;
 const secret = @import("secret.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 pub const Source = types.CredentialSource;
 

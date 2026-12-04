@@ -1,10 +1,10 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const types = @import("../core/shared/types.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
-const json_comparison = @import("../core/shared/json_comparison.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const types = @import("shared").types;
+const text_utils = @import("shared").text_utils;
+const json_comparison = @import("shared").json_comparison;
 const tool_args = @import("../libfx/tools/tools.zig").tool_args;
-const json_depth = @import("../core/shared/json_depth.zig");
+const json_depth = @import("shared").json_depth;
 
 const max_id_bytes = 64;
 

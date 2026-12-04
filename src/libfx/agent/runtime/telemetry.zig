@@ -1,11 +1,11 @@
 const std = @import("std");
 const model_capabilities = @import("../../../core/config/model_capabilities.zig");
-const types = @import("../../../core/shared/types.zig");
-const token_estimate = @import("../../../core/shared/token_estimate.zig");
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
+const types = @import("shared").types;
+const token_estimate = @import("shared").token_estimate;
+const debug_trace = @import("shared").debug_trace;
 const diagnostics = @import("../../../core/workspace/diagnostics.zig");
-const io_mod = @import("../../../core/shared/io.zig");
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
+const io_mod = @import("shared").io;
+const testing_allocator = @import("shared").testing_allocator;
 
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const network_metrics = @import("../../../core/workspace/network_metrics.zig");

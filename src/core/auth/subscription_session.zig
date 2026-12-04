@@ -2,13 +2,13 @@
 //! fx profile directory and changed only under an advisory lock.
 
 const std = @import("std");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const host_target = @import("../hosts/target.zig");
 const host = @import("../hosts/host.zig");
-const io_mod = @import("../shared/io.zig");
-const leased_lock = @import("../shared/leased_lock.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const types = @import("../shared/types.zig");
+const io_mod = @import("shared").io;
+const leased_lock = @import("shared").leased_lock;
+const profile_paths = @import("shared").profile_paths;
+const types = @import("shared").types;
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
@@ -396,7 +396,7 @@ test "subscription session refuses to save an account ID it could not load" {
 }
 
 test "saving and loading a subscription session gives back no block that still holds its tokens" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const testing_allocator = @import("shared").testing_allocator;
     // A short token, and one long enough to outgrow a buffer that grows.
     var long: [1200]u8 = @splat('x');
     @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");

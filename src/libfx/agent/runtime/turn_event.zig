@@ -10,7 +10,7 @@
 //! tool lifecycle stay ordered relative to each other
 //! (`tests/tla/agent_runtime/TurnEvents.tla` InOrder).
 const std = @import("std");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const worker_runtime = @import("../worker_runtime.zig");
 
 /// Ordered text emitted by the agent runtime.

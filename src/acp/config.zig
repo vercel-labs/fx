@@ -15,7 +15,7 @@ const model_provider = @import("../core/config/model_provider.zig");
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const prompt_policy = @import("../core/config/prompt_policy.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 
 pub const Config = struct {
     auth_mode: credentials.AuthMode = .local,

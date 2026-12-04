@@ -1,5 +1,5 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const host_target = @import("../hosts/target.zig");
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
@@ -7,16 +7,16 @@ const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const command_runner = @import("command_runner.zig");
 const contract = @import("managed_execution_contract.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const execution_router = @import("router.zig");
 const sandbox_launch = @import("../runner/runner.zig");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const process_tree = @import("process_tree.zig");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
-const quiet_notice = @import("../shared/quiet_notice.zig");
+const quiet_notice = @import("shared").quiet_notice;
 const session_child_store = @import("../../libfx/session/session.zig").session_child_store;
-const text_utils = @import("../shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const yield_test_controls = @import("yield_test_controls.zig");
 
 const Allocator = std.mem.Allocator;
@@ -796,7 +796,7 @@ const Entry = struct {
         return alloc.print("{s}{s}[... {d} bytes truncated ...]\n{s}", .{ head, line_break, omitted, tail });
     }
 
-    fn appendOutput(raw: *anyopaque, _: ?@import("../shared/types.zig").ToolLifecycleId, stream: command_contract.CommandOutputStream, chunk: []const u8) !void {
+    fn appendOutput(raw: *anyopaque, _: ?@import("shared").types.ToolLifecycleId, stream: command_contract.CommandOutputStream, chunk: []const u8) !void {
         const self: *Entry = @ptrCast(@alignCast(raw));
         if (chunk.len == 0) return;
         const zio = io_mod.getIo();

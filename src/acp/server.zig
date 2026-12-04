@@ -1,10 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const managed_execution = @import("../core/execution/managed_execution.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
-const io_mod = @import("../core/shared/io.zig");
+const io_mod = @import("shared").io;
 const host_target = @import("../core/hosts/target.zig");
 const hooks_host = @import("../core/hooks_host/hooks_host.zig");
 const runtime_user_hooks = @import("../libfx/agent/agent.zig").runtime_user_hooks;
@@ -43,9 +43,9 @@ const secret = @import("../core/auth/secret.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
 const model_provider = @import("../core/config/model_provider.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
-const token_pass = @import("../core/shared/token_pass.zig");
+const token_pass = @import("shared").token_pass;
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
@@ -66,7 +66,7 @@ const subagent_tool_host = @import("../host/subagent/tool_host.zig");
 const subagent_reports = @import("../libfx/subagent/subagent.zig").reports;
 const subagent_child_state = @import("../libfx/subagent/subagent.zig").child_state;
 const subagent_authority = @import("../libfx/subagent/subagent.zig").authority;
-const types = @import("../core/shared/types.zig");
+const types = @import("shared").types;
 const context_contract = @import("../core/workspace/context_contract.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 const web_fetch_runtime = @import("../host/tools/web_fetch_runtime.zig");
@@ -7179,7 +7179,7 @@ fn applyTokenPassStartModel(state: *ServerState) void {
     state.ultrafast_mode = if (has_pass) false else profile.ultrafast_mode;
 }
 
-const FakeAwakeClock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
+const FakeAwakeClock = @import("shared").awake_clock_testing.FakeAwakeClock;
 const HeldCredits = @import("../core/gateway/credits_lookup_testing.zig").HeldCredits;
 
 /// A server signed in with an AI Gateway key whose team has no saved Token

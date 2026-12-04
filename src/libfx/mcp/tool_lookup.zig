@@ -9,8 +9,8 @@
 //! non-printing characters become visible escapes), and every part is
 //! bounded. Pure: it formats bytes it is given.
 const std = @import("std");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const model_context_encoding = @import("shared").model_context_encoding;
+const text_utils = @import("shared").text_utils;
 const tool_args = @import("../tools/tools.zig").tool_args;
 const tool_search = @import("tool_search.zig");
 
@@ -341,7 +341,7 @@ test "a long description is cut at a character, and the last page has no cursor"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var out: Writer.Allocating = .init(arena);
-    const long = @import("../../core/shared/text_utils.zig").repeat("é", 100);
+    const long = @import("shared").text_utils.repeat("é", 100);
     const page = try writeToolLines(arena, &out.writer, "{\"tools\":[{\"name\":\"t\",\"description\":\"" ++ long ++ "\"}],\"next_cursor\":null}");
     try testing.expect(page.next_cursor == null);
     const line = out.written();

@@ -4,10 +4,10 @@
 //! ignored so the integration cannot block or terminate an fx session.
 
 const std = @import("std");
-const io_mod = @import("../../core/shared/io.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const poll_once = @import("../../core/shared/poll_once.zig");
-const signal_storm = @import("../../core/shared/testing_signal_storm.zig");
+const io_mod = @import("shared").io;
+const debug_trace = @import("shared").debug_trace;
+const poll_once = @import("shared").poll_once;
+const signal_storm = @import("shared").testing_signal_storm;
 const host_target = @import("../../core/hosts/target.zig");
 const jsonrpc = @import("../../protocol/jsonrpc.zig");
 

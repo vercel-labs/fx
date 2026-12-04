@@ -47,8 +47,8 @@
 //! belongs to the turn it arrives in; a follow-up waits for the turn that
 //! runs it.
 const std = @import("std");
-const types = @import("../../../core/shared/types.zig");
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
+const types = @import("shared").types;
+const testing_allocator = @import("shared").testing_allocator;
 const session_codec = @import("../../session/session.zig").session_codec;
 const image_data = @import("../../../core/images/image_data.zig");
 const checkpoint_codec = @import("checkpoint.zig");

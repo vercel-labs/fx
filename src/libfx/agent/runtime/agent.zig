@@ -1,14 +1,14 @@
 const std = @import("std");
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
-const types = @import("../../../core/shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const types = @import("shared").types;
 const checkpoint_codec = @import("checkpoint.zig");
 const session_codec = @import("../../session/session.zig").session_codec;
 const runtime_prompt_context = @import("prompt_context.zig");
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
-const text_utils = @import("../../../core/shared/text_utils.zig");
+const debug_trace = @import("shared").debug_trace;
+const text_utils = @import("shared").text_utils;
 const toolbox = @import("../../tools/tools.zig").toolbox;
 const compactor = @import("../../compactor/compactor.zig");
-const io_mod = @import("../../../core/shared/io.zig");
+const io_mod = @import("shared").io;
 
 const Allocator = std.mem.Allocator;
 

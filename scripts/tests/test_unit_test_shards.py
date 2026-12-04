@@ -537,17 +537,17 @@ class UnitTestShardTests(unittest.TestCase):
         )
         for ci_yml in commented:
             with self.subTest(ci_yml=ci_yml):
-                found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+                found = shards.outside_problems({}, folders={}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
                 self.assertEqual([CI_MESSAGE], found)
 
     def test_a_hash_inside_a_quoted_string_does_not_hide_the_check(self) -> None:
         ci_yml = 'echo "# not a comment"; if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nzig build "$step"\n'
-        found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+        found = shards.outside_problems({}, folders={}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
         self.assertEqual([], found)
 
     def test_a_hash_inside_a_single_quoted_string_does_not_hide_the_check(self) -> None:
         ci_yml = 'if [ "$UNIT_SHARD" = 0 ]; then\n  echo \'a # b\'; step="test"\nfi\nzig build "$step"\n'
-        found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+        found = shards.outside_problems({}, folders={}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
         self.assertEqual([], found)
 
     def test_a_longer_name_does_not_satisfy_the_shard_zero_check(self) -> None:
@@ -556,7 +556,7 @@ class UnitTestShardTests(unittest.TestCase):
             'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nmyzig build "$step"\n',
         ):
             with self.subTest(ci_yml=ci_yml):
-                found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+                found = shards.outside_problems({}, folders={}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
                 self.assertEqual([CI_MESSAGE], found)
 
     def test_an_if_with_a_longer_prefix_does_not_satisfy_the_shard_zero_check(self) -> None:
@@ -565,7 +565,7 @@ class UnitTestShardTests(unittest.TestCase):
             'elif [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n',
         ):
             with self.subTest(ci_yml=ci_yml):
-                found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+                found = shards.outside_problems({}, folders={}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
                 self.assertEqual([CI_MESSAGE], found)
 
     def test_a_missing_build_zig_snippet_fails(self) -> None:

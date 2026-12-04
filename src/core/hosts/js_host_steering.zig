@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const steering_limits = @import("../shared/steering_limits.zig");
+const steering_limits = @import("shared").steering_limits;
 const Allocator = std.mem.Allocator;
 const max_message_bytes: usize = steering_limits.max_message_bytes;
 const max_messages: usize = steering_limits.max_messages;

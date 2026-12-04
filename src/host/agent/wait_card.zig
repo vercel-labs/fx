@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const recovery = @import("../../libfx/recovery/recovery.zig");
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 
 pub const Kind = enum {

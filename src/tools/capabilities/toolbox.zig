@@ -12,20 +12,20 @@
 //! strands nothing (RunWorksWhenAllowed).
 const std = @import("std");
 const tool_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
-const core_types = @import("../../core/shared/types.zig");
+const core_types = @import("shared").types;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const mcp_call_capability = @import("../../libfx/tools/tools.zig").mcp_call_capability;
 const capability_retrieval = @import("../../libfx/tools/tools.zig").capability_retrieval;
 const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
-const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
+const lexical_relevance = @import("shared").lexical_relevance;
 const capability_search_impl = @import("capability_search.zig");
 const skill_impl = @import("../skills/skill.zig");
 const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
 const skill_search = @import("../skills/skill_search.zig");
 const toolbox_core = @import("../../libfx/tools/tools.zig").toolbox;
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const model_context_encoding = @import("shared").model_context_encoding;
+const testing_allocator = @import("shared").testing_allocator;
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 
@@ -1020,7 +1020,7 @@ fn expectScratchStaysOutOfTurn(base: tool_dispatch.DispatchContext, args_json: [
 
 test "each toolbox action works in the scratch allocator and leaves only its result in the turn" {
     const io = std.testing.io;
-    const io_mod = @import("../../core/shared/io.zig");
+    const io_mod = @import("shared").io;
     const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1064,7 +1064,7 @@ test "a server opens whole only when every tool it has came back with its argume
     // or no tools all open as a list instead.
     try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[" ++ with ++ "," ++ without ++ "],\"count\":2,\"total_matches\":2}"));
     try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[" ++ with ++ "],\"count\":1,\"total_matches\":11}"));
-    const eleven = "{\"tools\":[" ++ @import("../../core/shared/text_utils.zig").repeat(with ++ ",", 10) ++ with ++ "],\"count\":11,\"total_matches\":11}";
+    const eleven = "{\"tools\":[" ++ @import("shared").text_utils.repeat(with ++ ",", 10) ++ with ++ "],\"count\":11,\"total_matches\":11}";
     try std.testing.expect(!try wholeWithArguments(arena, eleven));
     try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[" ++ with ++ "],\"count\":1,\"total_matches\":1,\"context_limit\":{}}"));
     try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[],\"count\":0,\"total_matches\":0,\"state\":\"server_not_found\"}"));

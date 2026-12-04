@@ -2,12 +2,12 @@
 //! the terminal, and every shared service; an agent holds none of them.
 
 const std = @import("std");
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const context_contract = @import("../workspace/context_contract.zig");
-const diff = @import("../shared/diff.zig");
+const diff = @import("shared").diff;
 const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const question_prompt = @import("../../host/agent/question_prompt.zig");
 const wait_card = @import("../../host/agent/wait_card.zig");

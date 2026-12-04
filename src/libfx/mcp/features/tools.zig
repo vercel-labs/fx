@@ -1,10 +1,10 @@
 const std = @import("std");
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
-const json_depth = @import("../../../core/shared/json_depth.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const json_depth = @import("shared").json_depth;
 const json_number = @import("../json_number.zig");
 const mcp_contract = @import("../mcp_contract.zig");
 const server_json_depth = @import("../server_json_depth.zig");
-const mem_utils = @import("../../../core/shared/mem_utils.zig");
+const mem_utils = @import("shared").mem_utils;
 
 const Allocator = std.mem.Allocator;
 

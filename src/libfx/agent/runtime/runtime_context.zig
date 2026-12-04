@@ -10,9 +10,9 @@
 //! (D94, `tests/tla/prompt_context/PromptCache.tla` "outside" and "switch").
 
 const std = @import("std");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const compactor = @import("../../compactor/compactor.zig");
-const model_context_encoding = @import("../../../core/shared/model_context_encoding.zig");
+const model_context_encoding = @import("shared").model_context_encoding;
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;

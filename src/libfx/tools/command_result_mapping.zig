@@ -1,9 +1,9 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const debug_trace = @import("shared").debug_trace;
 const command_contract = @import("../../core/execution/command_contract.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const types = @import("../../core/shared/types.zig");
+const io_mod = @import("shared").io;
+const types = @import("shared").types;
 const tool_contracts = @import("../agent/agent.zig").runtime_tool_contracts;
 const tool_result_errors = @import("tool_result_errors.zig");
 

@@ -8,7 +8,7 @@
 //! `tests/tla/indexer/SnapshotSources.tla`.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const bounded_read = @import("bounded_read.zig");
 const git_config = @import("git_config.zig");
 const ignore = @import("ignore.zig");

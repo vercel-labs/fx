@@ -3,13 +3,13 @@ const observation = @import("observation.zig");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../stream_provider.zig");
 const context_limits = @import("../../../core/config/context_limits.zig");
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const image_attachments = @import("../../../core/images/image_attachments.zig");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const image_provider = @import("image_provider.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const vision_contracts = @import("vision_contracts.zig");
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 
 const Allocator = std.mem.Allocator;
 

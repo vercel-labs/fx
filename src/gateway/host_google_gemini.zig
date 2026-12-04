@@ -239,7 +239,7 @@ test "host Google stream maps a 429 rate-limit body like the CLI path" {
 }
 
 test "host Google stream refuses non-host credentials and unsupported effort without sending" {
-    const types = @import("../core/shared/types.zig");
+    const types = @import("shared").types;
     var fake = FakeTransport{
         .model = "gemini-4-carbon",
         .responses = &.{.{ .status = 200, .body = reply_sse }},

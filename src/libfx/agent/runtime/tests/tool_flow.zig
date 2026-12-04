@@ -1,20 +1,20 @@
 const std = @import("std");
-const testing_allocator = @import("../../../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const builtin_context = @import("../../../../builtins/context.zig");
 const builtin_tools = @import("../../../../builtins/tools.zig");
 const ask_user_question = @import("../../../../tools/agent/ask_user_question.zig");
-const types = @import("../../../../core/shared/types.zig");
+const types = @import("shared").types;
 const worker_runtime = @import("../../worker_runtime.zig");
 const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session.zig").session_codec;
 const continuation = @import("../../../continuation/continuation.zig");
 const session_child_store = @import("../../../session/session.zig").session_child_store;
 const result_store = @import("../../../session/session.zig").result_store;
-const debug_trace = @import("../../../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const image_attachments = @import("../../../../core/images/image_attachments.zig");
-const io_mod = @import("../../../../core/shared/io.zig");
-const diff = @import("../../../../core/shared/diff.zig");
+const io_mod = @import("shared").io;
+const diff = @import("shared").diff;
 const file_mutation = @import("../../../../host/tools/file_mutation.zig");
 const file_mutation_contract = @import("../../../../host/tools/file_mutation_contract.zig");
 const command_result_mapping = @import("../../../tools/tools.zig").command_result_mapping;
@@ -47,7 +47,7 @@ const permissions = @import("../../../permissions/permissions.zig");
 const auto_classifier_context = @import("../../../../host/permissions/auto_classifier_context.zig");
 
 const test_support = @import("support.zig");
-const text_utils = @import("../../../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 const compactor = @import("../../../compactor/compactor.zig");
 
 const ChatMessage = types.ChatMessage;

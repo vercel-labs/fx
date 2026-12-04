@@ -4,10 +4,10 @@ const permission_auto_classifier = @import("../../../host/permissions/auto_class
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
 const permissions = @import("../../permissions/permissions.zig");
 const shell_snapshot = @import("../../../core/terminal/shell_snapshot.zig");
-const types = @import("../../../core/shared/types.zig");
+const types = @import("shared").types;
 const route_recovery_status = @import("../route_recovery_status.zig");
 const pathing = @import("../../../core/workspace/pathing.zig");
-const debug_trace = @import("../../../core/shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
 const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
@@ -16,8 +16,8 @@ const test_builtin_tools = if (builtin.is_test)
     @import("../../../builtins/tools.zig")
 else
     struct {};
-const io_mod = @import("../../../core/shared/io.zig");
-const testing_allocator = @import("../../../core/shared/testing_allocator.zig");
+const io_mod = @import("shared").io;
+const testing_allocator = @import("shared").testing_allocator;
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");

@@ -3,9 +3,9 @@ const selected_schema = @import("selected_schema.zig");
 const tool_names = @import("tool_names.zig");
 const permissions = @import("../permissions/permissions.zig");
 const tool_result_limits = @import("../tools/tools.zig").tool_result_limits;
-const types = @import("../../core/shared/types.zig");
+const types = @import("shared").types;
 const context_limits = @import("../../core/config/context_limits.zig");
-const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const model_context_encoding = @import("shared").model_context_encoding;
 const capability_retrieval = @import("../tools/tools.zig").capability_retrieval;
 const tool_mcp_runtime = @import("../tools/tools.zig").tool_mcp_runtime;
 const Allocator = std.mem.Allocator;
@@ -659,8 +659,8 @@ test "MCP search names why the server it names is down" {
     );
 }
 
-const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const lexical_relevance = @import("shared").lexical_relevance;
+const testing_allocator = @import("shared").testing_allocator;
 
 /// Three tools on one server, searched by its inventory.
 const SearchFixture = struct {

@@ -4,9 +4,9 @@ const provider_runtime = @import("provider_runtime.zig");
 const js_host_config_store = @import("../config/js_host_config_store.zig");
 const mode_registry = @import("../../libfx/modes/modes.zig").mode_registry;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
+const debug_trace = @import("shared").debug_trace;
 const session_codec = @import("../../libfx/lib.zig").session_codec;
-const types = @import("../shared/types.zig");
+const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;
 const PermissionMode = types.PermissionMode;

@@ -11,14 +11,14 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const diff_mod = @import("../shared/diff.zig");
+const debug_trace = @import("shared").debug_trace;
+const diff_mod = @import("shared").diff;
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
-const io_mod = @import("../shared/io.zig");
+const io_mod = @import("shared").io;
 const permission_request = @import("../../libfx/lib.zig").permission_request;
-const text_utils = @import("../shared/text_utils.zig");
-const shared_theme = @import("../shared/theme.zig");
-const types = @import("../shared/types.zig");
+const text_utils = @import("shared").text_utils;
+const shared_theme = @import("shared").theme;
+const types = @import("shared").types;
 const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
@@ -2728,8 +2728,8 @@ const NoopBridge = struct {
     fn notice(_: *anyopaque, _: types.SemanticNotice) !void {}
     fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) !void {}
     fn outputComplete(_: *anyopaque, _: ?types.ToolLifecycleId) !void {}
-    fn diff(_: *anyopaque, payload: @import("../shared/diff.zig").DiffEntryPayload) !void {
-        @import("../shared/diff.zig").freeDiffEntryPayload(std.heap.c_allocator, payload);
+    fn diff(_: *anyopaque, payload: @import("shared").diff.DiffEntryPayload) !void {
+        @import("shared").diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
     }
     fn history(_: *anyopaque, _: types.FinishedPrompt) !HistoryDelivery {
         return .{ .settled = .committed };
@@ -5922,9 +5922,9 @@ test "core.app_worker_runtime cancelled drain skips diff block" {
         fn notice(_: *anyopaque, _: types.SemanticNotice) !void {}
         fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) !void {}
         fn outputComplete(_: *anyopaque, _: ?types.ToolLifecycleId) !void {}
-        fn diff(raw: *anyopaque, payload: @import("../shared/diff.zig").DiffEntryPayload) !void {
+        fn diff(raw: *anyopaque, payload: @import("shared").diff.DiffEntryPayload) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            defer @import("../shared/diff.zig").freeDiffEntryPayload(std.heap.c_allocator, payload);
+            defer @import("shared").diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
             self.diff_count += 1;
         }
         fn history(_: *anyopaque, _: types.FinishedPrompt) !HistoryDelivery {

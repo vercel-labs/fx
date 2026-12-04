@@ -1,9 +1,9 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
-const display_width = @import("../../core/shared/display_width.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const shared_theme = @import("../../core/shared/theme.zig");
-const types = @import("../../core/shared/types.zig");
+const testing_allocator = @import("shared").testing_allocator;
+const display_width = @import("shared").display_width;
+const io_mod = @import("shared").io;
+const shared_theme = @import("shared").theme;
+const types = @import("shared").types;
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const full_transcript_screen = @import("../full_transcript_screen.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
@@ -16,7 +16,7 @@ const transcript_writer = @import("writer.zig");
 const ui_render = @import("../render.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const text_utils = @import("shared").text_utils;
 
 const Allocator = std.mem.Allocator;
 const Layout = types.Layout;

@@ -1,13 +1,13 @@
 const std = @import("std");
-const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const testing_allocator = @import("shared").testing_allocator;
 const elicitation = @import("elicitation.zig");
 const mrtr = @import("mrtr.zig");
-const mem_utils = @import("../../core/shared/mem_utils.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
-const types = @import("../../core/shared/types.zig");
+const mem_utils = @import("shared").mem_utils;
+const text_utils = @import("shared").text_utils;
+const types = @import("shared").types;
 const tool_mcp_runtime = @import("../tools/tools.zig").tool_mcp_runtime;
-const json_decode = @import("../../core/shared/json_decode.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const json_decode = @import("shared").json_decode;
+const debug_trace = @import("shared").debug_trace;
 
 const Allocator = std.mem.Allocator;
 
@@ -2116,7 +2116,7 @@ test "form interaction releases an accepted response when review fails" {
 }
 
 test "a form that ends before it is sent traces how many typed answers it dropped and why, never their text" {
-    const io_mod = @import("../../core/shared/io.zig");
+    const io_mod = @import("shared").io;
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
