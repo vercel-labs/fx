@@ -18255,6 +18255,48 @@ describe("acp: model-independent", () => {
       },
       TIMEOUT,
     );
+
+    // A manual compaction's summary carries the whole conversation, so it
+    // keeps the routing of the session's prompts.
+    test(
+      `ACP /compact sends the profile's provider_order ${strict ? "as only, with provider_strict," : "as order"} on its summary request`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-compact-routing-");
+        const order = ["azure", "anthropic"];
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ provider_order: order, provider_strict: strict }));
+        writeFileSync(join(root.workspace, "notes.txt"), "ACP_COMPACT_ROUTING_LINE\n".repeat(3_500));
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("compact_routing_read", "read_file", { path: "notes.txt" }),
+          finalText("Read notes.txt."),
+          finalText("Second reply."),
+          finalText("Condensed notes from reading notes.txt."),
+        ], {
+          models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+        });
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await startAutoSession(client);
+          expect((await runPrompt(client, "Read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+          expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+          const compact = await runPrompt(client, "/compact", TIMEOUT);
+          expect(compact.promptResult.error).toBeUndefined();
+          expect(gateway.requests).toHaveLength(4);
+          expect(gateway.requests[3]!.body).toContain("You write compaction notes");
+          const routing = gateway.requests.map((request) => {
+            const options = JSON.parse(request.body).providerOptions?.gateway ?? {};
+            return { order: options.order, only: options.only };
+          });
+          const expected = strict ? { order: undefined, only: order } : { order, only: undefined };
+          expect(routing).toEqual([expected, expected, expected, expected]);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
   }
 
   test(
