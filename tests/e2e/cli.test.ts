@@ -418,7 +418,9 @@ describe("cli: help", () => {
       expect(outputs[2]).toBe(outputs[0]);
       const stdout = outputs[0]!;
       expect(stdout).not.toContain("\x1b[");
+      expect(stdout).not.toContain("\x1b]0;");
       expect(stdout).not.toContain("\x1b]2;");
+      expect(stdout).not.toContain("\x1b]9;4;");
       expect(stdout).toStartWith(
         `𝒇x v${sourceVersion()}\nFast, native coding agent for the terminal.\n`,
       );

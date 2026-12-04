@@ -12966,6 +12966,22 @@ pub const TranscriptRuntime = struct {
         }
     }
 
+    /// Writes an OSC 9;4 progress report between frames, like OSC 7501.
+    pub fn writeTerminalProgress(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        report: []const u8,
+    ) void {
+        switch (transcript_io.writeFrameBytes(self, metrics, report)) {
+            .complete => {},
+            .partial => |partial| debug_trace.logf(
+                "terminal",
+                "progress write failed accepted_bytes={d} err={s}",
+                .{ partial.accepted_bytes, @errorName(partial.err) },
+            ),
+        }
+    }
+
     /// Writes an OSC 7577 report between frames, like the notification bell.
     pub fn writeProgramResume(
         self: *TranscriptRuntime,
