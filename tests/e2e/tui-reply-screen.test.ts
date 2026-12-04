@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { createStoryRoot, sh, storyReply, type StoryRoot } from "./fixtures/story-model";
+import { completion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -296,6 +297,38 @@ function boundaryPrompt(body: string): string | undefined {
   }
   return found;
 }
+
+// A custom connection that answers as another model: fx shows the
+// served-model notice as the response ends, before the response's model call
+// line, while the reply still holds its last table row open. The pin holds
+// where the notice lands against the reply's text.
+const SERVED_REPLY = [
+  "The connection answered.",
+  "",
+  "| Model | Served |",
+  "| --- | --- |",
+  "| local-model | served-model-AAA |",
+].join("\n");
+
+test.skipIf(!tmuxAvailable())(
+  "the TUI draws a reply that ends open before the served-model notice the same way",
+  async () => {
+    const fixture = createConfiguredProviderFixture(() => completion("served-model-AAA", SERVED_REPLY));
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({ cwd: fixture.workspace, env: { ...fixture.env, NO_COLOR: "1", FX_SOUND: "0" }, width: 100, height: 40 });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("PIN_SERVED hello");
+      await session.waitForReplyAndTurnEnd("but the server answered with", TIMEOUT);
+      const screen = await session.waitForComposer(TIMEOUT);
+      expectGolden("served-model", normalizeScreen(screen, fixture.home));
+    } finally {
+      await session?.kill();
+      fixture.close();
+    }
+  },
+  TIMEOUT * 2,
+);
 
 const UNKNOWN_PROMPT = "PIN_UNKNOWN call the tool";
 const ASK_PROMPT = "PIN_ASK run the build";
