@@ -7524,6 +7524,35 @@ const ConfiguredCatalogForTest = struct {
     }
 };
 
+/// The configured provider whose catalog fetch is gated, so a switch to it waits on the fetch.
+const GatedConfiguredForTest = struct {
+    fn bundle(raw: ?*anyopaque, _: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+        return .{ .model_catalog = .{ .context = raw, .fetch_fn = GatedCatalogForTest.fetch, .reports_connection = true, .refresh_interval_ms = 0 } };
+    }
+};
+
+/// Sends `session/set_config_option` for `provider` on a session, on its own thread,
+/// with the value the session already has: it takes the session's settings and answers.
+const SameProviderForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    value: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *SameProviderForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = std.fmt.allocPrint(alloc, "{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"{s}\"}}", .{ self.session_id, self.value }) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 4 }, .method = "session/set_config_option", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
 test "a session/new answer on one connection does not wait for another connection's catalog load" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -7629,6 +7658,56 @@ test "a provider switch during a catalog load neither waits for the load nor is 
     // The first load's gateway answer must not replace the switched provider's catalog.
     const installed = fixture.host.capability_resolver.catalogEntries() orelse return error.StaleLoadOverwroteSwitchedCatalog;
     if (!std.mem.eql(u8, installed[0].id, "openai/fresh")) return error.StaleLoadOverwroteSwitchedCatalog;
+}
+
+test "a provider switch that fetches its catalog does not hold its session's settings through the fetch" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
+    });
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    catalog_set.configured_fn = GatedConfiguredForTest.bundle;
+    catalog_set.configured_context = &gated;
+    fixture.host.cfg.provider_set = catalog_set;
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var created = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const created_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&created});
+    joinCatalogThreadWithin(created_thread, &created.done, 5_000);
+    if (created.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const session = server.firstSession(&first) orelse return error.SessionNewFailed;
+
+    // The switch's catalog fetch is the next one, and it waits on the gate.
+    gated.armed.store(true, .seq_cst);
+    var switch_answer = SwitchProviderForCatalogTest{ .state = &first, .session_id = session.session_id };
+    const switch_thread = try std.Thread.spawn(.{}, SwitchProviderForCatalogTest.run, .{&switch_answer});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+        return error.SwitchFetchNeverConnected;
+    }
+
+    // Another request on the same session reads its settings while the fetch waits.
+    var same = SameProviderForCatalogTest{ .state = &first, .session_id = session.session_id, .value = "gateway" };
+    const same_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&same});
+    const answered_during_fetch = awaitFlagForCatalogTest(&same.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+    joinCatalogThreadWithin(same_thread, &same.done, 5_000);
+    if (!answered_during_fetch) return error.SameSessionRequestWaitedForFetch;
+    if (switch_answer.failed.load(.seq_cst) or same.failed.load(.seq_cst)) return error.SwitchOrSameRequestFailed;
 }
 
 /// Sends `initialize` on each connection in `states`, and then `then` on one
