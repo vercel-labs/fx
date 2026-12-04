@@ -2971,15 +2971,23 @@ tmuxTest(
   60_000,
 );
 
-tmuxTest(
-  "fx login draws the team picker again in place after the terminal gets narrower",
+// The first row wraps onto more lines at 50 columns: an ASCII name drawn
+// 100 columns wide onto two, and a name of wide characters drawn 102
+// columns wide onto three, because a line ends early when a 漢 does not
+// fit. tmux wraps wide characters again in its own way at some widths;
+// at 102 to 50 it agrees with other terminals.
+for (const [label, name, drawCols, firstRow] of [
+  ["", `Long ${"n".repeat(600)} Team`, 100, /^ {4}1\. Long n+…$/],
+  [" with a wide team name", "漢".repeat(100), 102, /^ {4}1\. 漢+…$/],
+] as const) tmuxTest(
+  `fx login draws the team picker again in place after the terminal gets narrower${label}`,
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-login-narrower-"));
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
     oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: [
-      { id: "team_123", slug: "long-team", name: `Long ${"n".repeat(600)} Team` },
+      { id: "team_123", slug: "long-team", name },
       { id: "team_456", slug: "other-team", name: "Other Team" },
     ] });
     // The lines after the picker's heading, which ends "API setup.".
@@ -2994,16 +3002,17 @@ tmuxTest(
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
       AI_GATEWAY_API_KEY: undefined,
     }, undefined, undefined, ["login"]);
+    if (drawCols !== 100) await session.resizeWindow(drawCols, 30);
     await chooseVercelLogin(session);
     await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
-    await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 1. Long nnnn")), TIMEOUT);
-    // The terminal wraps the 99-column first row onto two lines.
+    await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes(`› 1. ${name.slice(0, 2)}`)), TIMEOUT);
     await session.resizeWindow(50, 30);
     await session.sendKeys("Down");
     const lines = pickerLines(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT));
     expect(lines).toHaveLength(2);
-    expect(lines[0]).toMatch(/^ {4}1\. Long n+…$/);
-    expect(lines[0]!.length).toBeLessThanOrEqual(49);
+    expect(lines[0]).toMatch(firstRow);
+    // One column a character for the ASCII name: the line leaves the last one empty.
+    if (!label) expect(lines[0]!.length).toBeLessThanOrEqual(49);
     expect(lines[1]).toBe("  › 2. Other Team (other-team)");
     await session.sendKeys("Enter");
     const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
