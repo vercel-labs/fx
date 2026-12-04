@@ -335,22 +335,44 @@ pub const TurnUpdates = struct {
         if (audience.reachedNobody()) return error.BrokenPipe;
     }
 
-    /// The params of an agent text chunk, with ANSI stripped. The caller frees them.
-    fn agentTextParams(self: *TurnUpdates, message_id: []const u8, text: []const u8) ![]u8 {
-        return self.textParams(message_id, text, false);
+    /// Sends text that fx wrote, not the model: a member that lists `sh.fx/fxText` gets the chunk
+    /// with its kind, every other member the plain chunk.
+    pub fn sendFxText(self: *TurnUpdates, message_id: []const u8, text: []const u8, kind: sh_fx.FxTextKind) !void {
+        const marked = try self.textParams(message_id, text, .{ .fx_text = kind });
+        defer self.alloc.free(marked);
+        const plain = try self.agentTextParams(message_id, text);
+        defer self.alloc.free(plain);
+        const audience = self.sink.hold();
+        defer audience.release();
+        try audience.deliver(self.alloc, "session/update", .{ .extension = .fx_text }, marked, plain);
+        if (audience.reachedNobody()) return error.BrokenPipe;
     }
 
-    /// The params of an agent text chunk, with ANSI stripped; `marked` makes it a context notice's
-    /// chunk, which carries `sh.fx/contextNotice`. The caller frees them.
-    fn textParams(self: *TurnUpdates, message_id: []const u8, text: []const u8, marked: bool) ![]u8 {
+    /// The params of an agent text chunk, with ANSI stripped. The caller frees them.
+    fn agentTextParams(self: *TurnUpdates, message_id: []const u8, text: []const u8) ![]u8 {
+        return self.textParams(message_id, text, .plain);
+    }
+
+    /// How a text chunk is marked in its `_meta`.
+    const TextMark = union(enum) {
+        plain,
+        /// A context notice's chunk, which carries `sh.fx/contextNotice`.
+        context_notice,
+        /// Text fx wrote, which carries `sh.fx/fxText` with its kind.
+        fx_text: sh_fx.FxTextKind,
+    };
+
+    /// The params of an agent text chunk, with ANSI stripped and marked by `mark`. The caller
+    /// frees them.
+    fn textParams(self: *TurnUpdates, message_id: []const u8, text: []const u8, mark: TextMark) ![]u8 {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
         var update: std.Io.Writer.Allocating = .init(self.alloc);
         defer update.deinit();
-        if (marked) {
-            try acp_types.writeContextNoticeChunk(&update.writer, message_id, plain);
-        } else {
-            try acp_types.writeAgentMessageChunk(&update.writer, message_id, plain);
+        switch (mark) {
+            .plain => try acp_types.writeAgentMessageChunk(&update.writer, message_id, plain),
+            .context_notice => try acp_types.writeContextNoticeChunk(&update.writer, message_id, plain),
+            .fx_text => |kind| try acp_types.writeFxTextChunk(&update.writer, message_id, plain, kind),
         }
         return self.updateParams(update.writer.buffered());
     }
@@ -1006,7 +1028,14 @@ pub fn pushText(ctx: *TurnUpdates, emission: agent_runtime.TextEmission) !void {
         // error, and session/load replays what fx saved
         // (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage,
         // ConversationStaysMessages).
-        .turn_failure, .saved_reply => |text| .{ text, ctx.operationalMessageId() },
+        .turn_failure, .saved_reply => |text| {
+            if (text.len == 0) return;
+            const kind: sh_fx.FxTextKind = if (emission == .turn_failure) .turn_failure else .saved_reply;
+            ctx.sendFxText(ctx.operationalMessageId(), text, kind) catch |err| {
+                debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
+            };
+            return;
+        },
     };
     if (text.len == 0) return;
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
@@ -1107,7 +1136,7 @@ pub fn deliverContextNotice(ctx: *TurnUpdates, with: ?[]const u8, text: []const 
         };
     }
     const id = message_id orelse return;
-    const marked = ctx.textParams(id, text, true) catch |err| {
+    const marked = ctx.textParams(id, text, .context_notice) catch |err| {
         debug_trace.logf("acp", "dropped context notice message for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
         return;
     };
@@ -1205,7 +1234,7 @@ pub fn pushDiffBlock(ctx: *TurnUpdates, payload: agent_runtime.DiffEntryPayload)
     const message_id = ctx.operationalMessageId();
     if (payload.preview.len == 0) return;
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
-    ctx.sendAgentText(message_id, payload.preview) catch |err| {
+    ctx.sendFxText(message_id, payload.preview, .diff_preview) catch |err| {
         debug_trace.logf("acp", "dropped diff preview for ACP: bytes={d}: {s}", .{ payload.preview.len, @errorName(err) });
     };
 }
@@ -1226,7 +1255,7 @@ pub fn pushHttpError(ctx: *TurnUpdates, status: std.http.Status, detail: []const
     // client that shows notices: a failed turn returns only its stop reason,
     // and ACP v1 says an agent must not rely on a notice to report a fatal
     // error (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
-    ctx.sendAgentText(ctx.operationalMessageId(), msg) catch {};
+    ctx.sendFxText(ctx.operationalMessageId(), msg, .http_failure) catch {};
 }
 
 test "a hook's tone is the ACP notice severity" {

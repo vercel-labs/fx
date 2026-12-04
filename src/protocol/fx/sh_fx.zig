@@ -86,6 +86,28 @@ pub const Extension = enum {
 
 pub const Set = std.EnumSet(Extension);
 
+/// The kind of fx's own text that `sh.fx/fxText` names on an `agent_message_chunk`. A chunk without
+/// the key is the model's reply. A client reads a kind it doesn't know as fx's text of no special kind.
+pub const FxTextKind = enum {
+    /// Why the turn failed.
+    turn_failure,
+    /// The reply fx saves for a turn whose model wrote none, such as "Done.".
+    saved_reply,
+    /// A file change's diff preview.
+    diff_preview,
+    /// The HTTP failure that ended a model request.
+    http_failure,
+
+    pub fn jsonName(self: FxTextKind) []const u8 {
+        return switch (self) {
+            .turn_failure => "turnFailure",
+            .saved_reply => "savedReply",
+            .diff_preview => "diffPreview",
+            .http_failure => "httpFailure",
+        };
+    }
+};
+
 /// The extensions a client lists in `clientCapabilities._meta`. Each entry's
 /// value is an object; an entry with any other value doesn't list its
 /// extension, and names fx doesn't know are ignored.

@@ -47,6 +47,7 @@
         "sh.fx/permissionMode": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelResponseRecovery": { "$ref": "#/$defs/Capability" },
         "sh.fx/contextNotice": { "$ref": "#/$defs/Capability" },
+        "sh.fx/fxText": { "$ref": "#/$defs/Capability" },
         "sh.fx/turnProgress": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelCalls": { "$ref": "#/$defs/Capability" },
         "sh.fx/usage": { "$ref": "#/$defs/Capability" },
@@ -82,6 +83,7 @@
         "sh.fx/permissionMode": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelResponseRecovery": { "$ref": "#/$defs/Capability" },
         "sh.fx/contextNotice": { "$ref": "#/$defs/Capability" },
+        "sh.fx/fxText": { "$ref": "#/$defs/Capability" },
         "sh.fx/turnProgress": { "$ref": "#/$defs/Capability" },
         "sh.fx/modelCalls": { "$ref": "#/$defs/Capability" },
         "sh.fx/usage": { "$ref": "#/$defs/Capability" },
@@ -380,6 +382,14 @@
         "stderrFile": { "description": "The name under which fx saved the whole standard error, in the session's own store.", "type": "string" }
       },
       "required": ["command", "cwd", "timedOut", "stdoutBytes", "stderrBytes", "truncated"]
+    },
+    "FxText": {
+      "description": "The value of sh.fx/fxText in the _meta of an agent_message_chunk that carries text fx wrote, not the model. A chunk without the key is the model's reply. Peers ignore fields they don't know, and read a kind they don't know as fx's text of no special kind.",
+      "type": "object",
+      "properties": {
+        "kind": { "description": "Which of fx's texts the chunk carries: turnFailure, savedReply, diffPreview, or httpFailure. Later kinds may follow, so this is a string, not an enum.", "type": "string", "minLength": 1 }
+      },
+      "required": ["kind"]
     }
   }
 }

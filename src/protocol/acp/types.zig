@@ -154,6 +154,18 @@ pub fn writeContextNoticeChunk(w: *std.Io.Writer, message_id: []const u8, text: 
     try w.writeAll("},\"_meta\":{\"sh.fx/contextNotice\":{}}}");
 }
 
+/// An agent text chunk that carries text fx wrote: `_meta` names its kind for a client that lists
+/// `sh.fx/fxText`.
+pub fn writeFxTextChunk(w: *std.Io.Writer, message_id: []const u8, text: []const u8, kind: sh_fx.FxTextKind) !void {
+    try w.writeAll("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":");
+    try writeJsonStr(message_id, w);
+    try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(text, w);
+    try w.writeAll("},\"_meta\":{\"sh.fx/fxText\":{\"kind\":");
+    try writeJsonStr(kind.jsonName(), w);
+    try w.writeAll("}}}");
+}
+
 /// ACP v1 Session Notice: shown to the user, never part of the session's
 /// history. Only for a client that advertised `session.notices`.
 pub fn writeNotice(w: *std.Io.Writer, severity: []const u8, title: []const u8) !void {

@@ -55,6 +55,7 @@ const LISTED = [
   "sh.fx/sessionState",
   "sh.fx/listChanges",
   "sh.fx/contextNotice",
+  "sh.fx/fxText",
 ];
 const CAPABILITIES = { session: { compaction: {}, notices: {} }, _meta: Object.fromEntries(LISTED.map((name) => [name, {}])) };
 
