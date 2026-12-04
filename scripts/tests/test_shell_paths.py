@@ -12,6 +12,7 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -27,7 +28,38 @@ echo "$FAKE_JAVA_SAYS"
 """
 
 
+def wait_for_content(path: pathlib.Path, deadline: float) -> str:
+    """Returns the file's text once it holds any, or "" at the deadline.
+
+    A shell writer such as `echo 0 > file` creates the file empty and then
+    writes it, so a reader waits for content, not for the file, as
+    provider-fixture.sh does with [ -s ].
+    """
+    while time.monotonic() < deadline:
+        if path.exists() and path.stat().st_size > 0:
+            return path.read_text()
+        time.sleep(0.02)
+    return ""
+
+
 class ShellPathTests(unittest.TestCase):
+    def test_a_file_created_empty_is_read_once_it_holds_text(self) -> None:
+        path = self.root / "status"
+
+        def write_late() -> None:
+            path.write_text("")
+            time.sleep(0.3)
+            path.write_text("0\n")
+
+        writer = threading.Thread(target=write_late)
+        writer.start()
+        try:
+            while not path.exists():
+                time.sleep(0.005)
+            self.assertEqual("0\n", wait_for_content(path, time.monotonic() + 10))
+        finally:
+            writer.join()
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.temp.name)
@@ -140,14 +172,11 @@ class ShellPathTests(unittest.TestCase):
                 stdout=subprocess.DEVNULL, stderr=stderr,
             )
         try:
-            deadline = time.monotonic() + 20
-            while not (spool / "job-1.status").exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
+            status = wait_for_content(spool / "job-1.status", time.monotonic() + 20)
         finally:
             daemon.terminate()
             daemon.wait(timeout=10)
-        self.assertTrue((spool / "job-1.status").exists(), errors.read_text())
-        self.assertEqual("0", (spool / "job-1.status").read_text().strip())
+        self.assertEqual("0", status.strip(), errors.read_text())
         self.assertEqual(os.path.realpath(self.root / "-"), os.path.realpath((spool / "job-1.out").read_text().strip()))
 
     def test_crash_reports_are_copied_into_a_folder_whose_name_starts_with_a_dash(self) -> None:
