@@ -2478,7 +2478,8 @@ pub const PermissionsSnapshot = struct {
         for (self.grants) |grant| {
             const display_target = try displayGrantTarget(alloc, self.workspace_root, grant);
             defer alloc.free(display_target);
-            try out.writer.print(" - {s} -> {s}\n", .{ grant.tool_name, display_target });
+            // A target holds a path or a command the agent asked for.
+            try out.writer.print(" - {f} -> {f}\n", .{ text_utils.terminalSafe(grant.tool_name), text_utils.terminalSafe(display_target) });
         }
 
         return try out.toOwnedSlice();
@@ -4006,8 +4007,9 @@ fn writePermissionRulesText(writer: *std.Io.Writer, rules: types.PermissionRuleS
     }
 
     try writer.writeAll("[permissions] configured rules:\n");
+    // Rules come from the settings files.
     for (rules.rules) |rule| {
-        try writer.print(" - {s} {s} -> {s}\n", .{ @tagName(rule.action), rule.permission, rule.pattern });
+        try writer.print(" - {s} {f} -> {f}\n", .{ @tagName(rule.action), text_utils.terminalSafe(rule.permission), text_utils.terminalSafe(rule.pattern) });
     }
 }
 
@@ -4981,6 +4983,29 @@ test "core permissions snapshot text and json stay stable" {
     try std.testing.expectEqualStrings(
         "{\"kind\":\"permissions\",\"mode\":\"auto\",\"grant_count\":2,\"grant_scope\":\"session\",\"runtime_grants_available\":true,\"rules_scope\":\"persistent_config\",\"rules\":[{\"permission\":\"edit\",\"pattern\":\"src/*\",\"action\":\"allow\"},{\"permission\":\"open_url\",\"pattern\":\"*\",\"action\":\"ask\"}],\"grants\":[{\"tool_name\":\"write_file\",\"target_path\":\"/tmp/workspace/src/app.zig\",\"display_target\":\"src/app.zig\"},{\"tool_name\":\"run_command\",\"target_path\":\"/tmp/workspace::npm test\",\"display_target\":\"/tmp/workspace::npm test\"}]}",
         json,
+    );
+}
+
+test "permissions snapshot text draws escapes in rules and grants as text" {
+    const grants = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("write_file"), .target_path = @constCast("/tmp/workspace/src/\x1b]0;t\x07.zig"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("/tmp/workspace::make \u{202e}x"), .shell_epoch = 0 },
+    };
+    const rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_\x1b[31mx"), .pattern = @constCast("src/\x1b[2J*"), .action = .allow },
+    };
+    const snapshot = PermissionsSnapshot{
+        .workspace_root = "/tmp/workspace",
+        .mode = .auto,
+        .grants = &grants,
+        .rules = .{ .rules = @constCast(&rules) },
+    };
+
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(
+        "[permissions] mode=auto\n[permissions] configured rules:\n - allow mcp_\\x1b[31mx -> src/\\x1b[2J*\n[permissions] session grants:\n - write_file -> src/\\x1b]0;t\\x07.zig\n - run_command -> /tmp/workspace::make \\u{202e}x\n",
+        text,
     );
 }
 

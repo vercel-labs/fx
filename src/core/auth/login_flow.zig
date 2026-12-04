@@ -400,12 +400,13 @@ fn checkTeamBatch(
 
 /// The warning when fx switched to a team that AI Gateway did not answer
 /// for. `http_status` 0 means fx could not reach AI Gateway. The team list
-/// and `fx teams` share it. The caller owns the returned text.
+/// and `fx teams` share it. The team's name comes from Vercel, so it is
+/// written terminal-safe. The caller owns the returned text.
 pub fn teamUnansweredText(alloc: Allocator, team_label: []const u8, http_status: u16) Allocator.Error![]u8 {
     if (http_status == 0) {
-        return alloc.print("fx could not reach AI Gateway to check {s}. fx switched to it; check your network connection if your next prompt fails.", .{team_label});
+        return alloc.print("fx could not reach AI Gateway to check {f}. fx switched to it; check your network connection if your next prompt fails.", .{text_utils.terminalSafe(team_label)});
     }
-    return alloc.print("AI Gateway did not answer for {s} (HTTP {d}). fx switched to it and retries on your next prompt.", .{ team_label, http_status });
+    return alloc.print("AI Gateway did not answer for {f} (HTTP {d}). fx switched to it and retries on your next prompt.", .{ text_utils.terminalSafe(team_label), http_status });
 }
 
 /// Why fx kept the team and the provider when a team pick must also switch
@@ -414,9 +415,9 @@ pub fn teamUnansweredText(alloc: Allocator, team_label: []const u8, http_status:
 /// caller owns the returned text.
 pub fn teamUnansweredSwitchText(alloc: Allocator, team_label: []const u8, http_status: u16) Allocator.Error![]u8 {
     if (http_status == 0) {
-        return alloc.print("fx could not reach AI Gateway to check {s}, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.", .{team_label});
+        return alloc.print("fx could not reach AI Gateway to check {f}, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.", .{text_utils.terminalSafe(team_label)});
     }
-    return alloc.print("AI Gateway did not answer for {s} (HTTP {d}), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.", .{ team_label, http_status });
+    return alloc.print("AI Gateway did not answer for {f} (HTTP {d}), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.", .{ text_utils.terminalSafe(team_label), http_status });
 }
 
 test "a team AI Gateway did not answer for gets the same words with and without an HTTP status" {
@@ -431,6 +432,21 @@ test "a team AI Gateway did not answer for gets the same words with and without 
         const text = if (case.switched) try teamUnansweredText(alloc, "Labs", case.status) else try teamUnansweredSwitchText(alloc, "Labs", case.status);
         defer alloc.free(text);
         try std.testing.expectEqualStrings(case.want, text);
+    }
+}
+
+test "a team AI Gateway did not answer for has its name drawn as text" {
+    const alloc = std.testing.allocator;
+    const name = "Labs\x1b]0;t\x07\u{202e}";
+    for ([_]bool{ true, false }) |switched| {
+        for ([_]u16{ 0, 503 }) |status| {
+            const text = if (switched) try teamUnansweredText(alloc, name, status) else try teamUnansweredSwitchText(alloc, name, status);
+            defer alloc.free(text);
+            try std.testing.expect(std.mem.find(u8, text, "Labs\\x1b]0;t\\x07\\u{202e}") != null);
+            try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+            try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
+            try std.testing.expect(std.mem.find(u8, text, "\u{202e}") == null);
+        }
     }
 }
 
