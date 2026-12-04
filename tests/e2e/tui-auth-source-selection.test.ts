@@ -12955,9 +12955,12 @@ async function runTeamsOnBusyTeam(provider: "gateway" | "codex") {
   writeFileSync(settingsPath, JSON.stringify({ provider, models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }));
   const authPath = join(home, ".fx", "auth.json");
   const beforeAuth = readFileSync(authPath, "utf8");
+  const tracePath = join(home, "trace.log");
   const result = await runFx(["teams"], {
     env: {
       HOME: home,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "auth",
       AI_GATEWAY_API_KEY: ENV_TOKEN,
       VERCEL_OIDC_TOKEN: undefined,
       FX_DISABLE_KEYCHAIN: "1",
@@ -12973,12 +12976,15 @@ async function runTeamsOnBusyTeam(provider: "gateway" | "codex") {
     stdin: "\n",
     timeoutMs: TIMEOUT,
   });
-  return { result, authPath, beforeAuth, settingsPath };
+  // The pick's own check keeps the HTTP status in the trace.
+  const traced = readFileSync(tracePath, "utf8").includes("team catalog failed category=gateway_unavailable http_status=503");
+  return { result, authPath, beforeAuth, settingsPath, traced };
 }
 
 test("fx teams switches to a team AI Gateway is only busy for, with a warning", async () => {
-  const { result, authPath } = await runTeamsOnBusyTeam("gateway");
+  const { result, authPath, traced } = await runTeamsOnBusyTeam("gateway");
   expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+  expect(traced).toBe(true);
   expect(result.stdout).toContain("Busy Team (busy-team) (AI Gateway busy)");
   expect(result.stdout).toContain("Selected Vercel team: Busy Team (busy-team).");
   expect(result.stderr).toContain("AI Gateway did not answer for busy-team (HTTP 503). fx switched to it and retries on your next prompt.");
@@ -12987,8 +12993,9 @@ test("fx teams switches to a team AI Gateway is only busy for, with a warning", 
 }, 60_000);
 
 test("fx teams keeps the team and the provider when the switch to AI Gateway gets no answer", async () => {
-  const { result, authPath, beforeAuth, settingsPath } = await runTeamsOnBusyTeam("codex");
+  const { result, authPath, beforeAuth, settingsPath, traced } = await runTeamsOnBusyTeam("codex");
   expect(result.code).toBe(1);
+  expect(traced).toBe(true);
   expect(result.stderr).toContain("fx teams: AI Gateway did not answer for busy-team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.");
   expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
   expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");

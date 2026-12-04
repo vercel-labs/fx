@@ -1346,19 +1346,24 @@ fn validateCliTeamCredential(
         .view = .picker,
     });
     return switch (fetched) {
-        // The pick's request is the team's last try: only a lasting answer
-        // refuses it (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
-        .failure => |failure| switch (team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, auth_runtime.answerOfCatalogFailure(failure))) {
-            .settled => |state| switch (state) {
-                .busy => |busy| result: {
-                    const slug = try context.alloc.dupe(u8, candidate.team_slug orelse candidate.team_id orelse "");
-                    if (context.unanswered) |old| context.alloc.free(old.slug);
-                    context.unanswered = .{ .status = busy.http_status, .slug = slug };
-                    break :result if (context.gateway_ready) .accepted else .unanswered;
+        .failure => |failure| failed: {
+            // The same line as the team list's own check, so a trace shows
+            // why `fx teams` kept or refused the team.
+            debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
+            // The pick's request is the team's last try: only a lasting answer
+            // refuses it (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
+            break :failed switch (team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, auth_runtime.answerOfCatalogFailure(failure))) {
+                .settled => |state| switch (state) {
+                    .busy => |busy| result: {
+                        const slug = try context.alloc.dupe(u8, candidate.team_slug orelse candidate.team_id orelse "");
+                        if (context.unanswered) |old| context.alloc.free(old.slug);
+                        context.unanswered = .{ .status = busy.http_status, .slug = slug };
+                        break :result if (context.gateway_ready) .accepted else .unanswered;
+                    },
+                    .usable, .unchecked, .refused, .needs_team_sign_in => .rejected,
                 },
-                .usable, .unchecked, .refused, .needs_team_sign_in => .rejected,
-            },
-            .retry_after_ms => .rejected,
+                .retry_after_ms => .rejected,
+            };
         },
         .catalog => |catalog_value| result: {
             var catalog = catalog_value;
