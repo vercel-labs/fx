@@ -562,6 +562,15 @@ class NameFrontDoorTests(unittest.TestCase):
             "with the text": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox");\n}\n',
             "over lines, as zig fmt splits it": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(\n        u8,\n        n,\n        toolbox.tool_name,\n    );\n}\n',
             "after a test that holds braces in strings": 'test "x" {\n    const s = "{s}";\n    _ = s;\n}\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox");\n}\n',
+            # The test-review of #4227 found the ones below missed.
+            "through a quoted name": 'const @"tb" = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, @"tb".tool_name);\n}\n',
+            "through an import on the next line": 'const tb =\n    @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
+            "through a constant bound to the import's field": 'const own_name = @import("../tooling/toolbox.zig").tool_name;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, own_name);\n}\n',
+            "through the import's field in the call": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, @import("../tooling/toolbox.zig").tool_name);\n}\n',
+            "with the text written with an escape": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "\\x74oolbox");\n}\n',
+            "through a name for std.mem": 'const m = std.mem;\nfn f(n: []const u8) bool {\n    return m.eql(u8, n, "toolbox");\n}\n',
+            "through a name for std.mem.eql": 'const same = std.mem.eql;\nfn f(n: []const u8) bool {\n    return same(u8, n, "toolbox");\n}\n',
+            "with std.mem on its own line": 'fn f(n: []const u8) bool {\n    return std.mem\n        .eql(u8, n, "toolbox");\n}\n',
         }
         for case, text in cases.items():
             with self.subTest(case):
@@ -578,6 +587,10 @@ class NameFrontDoorTests(unittest.TestCase):
             "another text": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox_x");\n}\n',
             "another file's field of that name": 'fn f(call: anytype, n: []const u8) bool {\n    return std.mem.eql(u8, n, call.tool_name);\n}\n',
             "the name as data": 'const toolbox = @import("../tooling/toolbox.zig");\nconst names = [_][]const u8{toolbox.tool_name};\n',
+            # The test-review of #4227 found the ones below flagged.
+            "a comment in a call": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    return std.mem.eql(\n        u8,\n        a, // toolbox.tool_name is not compared here\n        b,\n    );\n}\n',
+            "a call written in a string": 'const doc = "std.mem.eql(u8, n, toolbox.tool_name) and \\"toolbox\\"";\n',
+            "a call written in a multiline string": 'const doc =\n    \\\\std.mem.eql(u8, n, "toolbox")\n;\n',
         }
         for case, text in cases.items():
             with self.subTest(case):

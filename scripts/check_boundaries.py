@@ -23,6 +23,7 @@ when an import path holds a NUL byte.
 
 from __future__ import annotations
 
+import bisect
 import os
 import re
 import stat
@@ -31,7 +32,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import WHITESPACE, ImportPathError, display, import_path, import_paths, real_path
+from scripts.zig_imports import OPEN_CHAR, OPEN_STRING, WHITESPACE, ImportPathError, display, import_path, import_paths, real_path, string_value
 
 # A generated, test-only list that imports every file with tests for the unit
 # test shards; it is not a dependency.
@@ -89,8 +90,8 @@ class Scan:
 MUTABLE_GLOBAL = r"^(?:pub )?(?:export |extern )?(?:threadlocal )?var "
 @dataclass(frozen=True)
 class NameFrontDoor:
-    """Production code outside `module`, everything outside its files' test
-    blocks, compares no name with the module's `constant`, through any import
+    """Production code outside `module`, everything outside its files'
+    top-level test blocks, compares no name with the module's `constant`, through any import
     of the module or a constant bound to it, or with the text `value`: only
     the module's own functions read such a name."""
 
@@ -211,9 +212,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, 
 
 TEST_START = re.compile(r"test(?![A-Za-z0-9_])")
 COMMENT_LINE = re.compile(rf"{WHITESPACE}*//")
-# A name bound at the start of a declaration, such as `const toolbox = @import(...)`.
-BOUND_NAME = re.compile(rf"(?:pub{WHITESPACE}+)?const{WHITESPACE}+([A-Za-z_][A-Za-z0-9_]*){WHITESPACE}*(?::[^=]*)?=")
-NAME_COMPARE = re.compile(r"\bmem\.eql\(")
 
 
 class CheckError(Exception):
@@ -406,53 +404,87 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     return found
 
 
-def literal_end(text: str, index: int) -> int:
-    """Where the string, char literal, or comment that starts at `index` ends,
-    or `index` when none starts there. None runs past its line."""
-    char = text[index]
-    if char in "\"'":
-        end = index + 1
-        while end < len(text) and text[end] not in (char, "\n"):
-            end += 2 if text[end] == "\\" else 1
-        return min(end + 1, len(text))
-    if text.startswith("//", index) or text.startswith("\\\\", index):
-        newline = text.find("\n", index)
-        return len(text) if newline < 0 else newline
-    return index
+class Code:
+    """A Zig file's text read as Zig's tokenizer reads it, with the same
+    string, char literal, and comment rules as the reader. `code` is the text
+    with every string, char literal, comment, and multiline string line
+    blanked, offsets and line breaks kept, so brackets and names in it are
+    code; a quoted name such as @"tb" stays. `strings` holds each string's
+    offset and decoded value. `tests` holds each top-level test block's span."""
+
+    TOKEN = re.compile(
+        rf"(?P<name>@{OPEN_STRING})|(?P<string>{OPEN_STRING})|{OPEN_CHAR}|//[^\n]*|\\\\[^\n]*",
+        re.MULTILINE,
+    )
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        parts = []
+        self.strings: list[tuple[int, str]] = []
+        written = 0
+        for token in self.TOKEN.finditer(text):
+            if token.group("name") is not None:
+                continue
+            if token.group("string") is not None:
+                literal = token.group("string")
+                closed = len(literal) > 1 and literal.endswith('"')
+                self.strings.append((token.start(), string_value(literal[1:-1] if closed else literal[1:])))
+            parts.append(text[written : token.start()])
+            parts.append(" " * (token.end() - token.start()))
+            written = token.end()
+        parts.append(text[written:])
+        self.code = "".join(parts)
+        self.tests: list[tuple[int, int]] = []
+        for test in re.finditer(r"(?m)^test(?![A-Za-z0-9_])", self.code):
+            if self.tests and test.start() < self.tests[-1][1]:
+                continue
+            brace = self.code.find("{", test.end())
+            self.tests.append((test.start(), len(self.code) if brace < 0 else self.closing(brace, "{", "}")))
+
+    BRACKETS = {"(": re.compile(r"[()]"), "{": re.compile(r"[{}]")}
+
+    def closing(self, opening_at: int, opening: str, closer: str) -> int:
+        """Where the bracket that closes the one at `opening_at` ends."""
+        depth = 0
+        for bracket in self.BRACKETS[opening].finditer(self.code, opening_at):
+            depth += 1 if bracket.group() == opening else -1
+            if depth == 0:
+                return bracket.end()
+        return len(self.code)
+
+    def in_test(self, offset: int) -> bool:
+        index = bisect.bisect_right(self.tests, (offset, len(self.code))) - 1
+        return index >= 0 and self.tests[index][0] <= offset < self.tests[index][1]
+
+    def line(self, offset: int) -> int:
+        return self.text.count("\n", 0, offset) + 1
 
 
-def closing(text: str, index: int, opening: str, closer: str) -> int:
-    """Where the bracket that closes the one just before `index` ends, past
-    any bracket inside a string, a char literal, or a comment."""
-    depth = 1
-    while index < len(text) and depth > 0:
-        end = literal_end(text, index)
-        if end != index:
-            index = end
-            continue
-        depth += {opening: 1, closer: -1}.get(text[index], 0)
-        index += 1
-    return index
+IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_]*|@"[^"\n]*")'
+# A declaration `const name = value;` whose value is a short path such as
+# std.mem or toolbox.tool_name.
+DECLARATION = re.compile(
+    rf"(?<![A-Za-z0-9_.@])(?:pub{WHITESPACE}+)?const{WHITESPACE}+({IDENTIFIER}){WHITESPACE}*(?::[^=;]*)?={WHITESPACE}*([A-Za-z0-9_@\"{WHITESPACE[1:-1]}.]{{1,200}}?){WHITESPACE}*;"
+)
+# A string that holds an escape, which can spell a name in other letters.
+ESCAPED_STRING = re.compile(r'"((?:[^"\\\n]|\\.)*\\(?:[^"\\\n]|\\.)*)"')
 
 
-def without_tests(text: str) -> str:
-    """A Zig file's text with each top-level test block blanked, line breaks
-    kept, so what is left is its production code, on its own lines."""
-    out = []
-    written = 0
-    for test in re.finditer(r"(?m)^test(?![A-Za-z0-9_])", text):
-        if test.start() < written:
-            continue
-        index = test.end()
-        while index < len(text) and text[index] != "{":
-            end = literal_end(text, index)
-            index = end if end != index else index + 1
-        end = closing(text, index + 1, "{", "}")
-        out.append(text[written : test.start()])
-        out.append(re.sub(r"[^\n]", " ", text[test.start() : end]))
-        written = end
-    out.append(text[written:])
-    return "".join(out)
+def declarations(code: str) -> dict[str, list[str]]:
+    """Each short value a file declares a constant as, with no white space,
+    and the names it declares as it."""
+    found: dict[str, list[str]] = {}
+    for declaration in DECLARATION.finditer(code):
+        found.setdefault(re.sub(WHITESPACE, "", declaration.group(2)), []).append(declaration.group(1))
+    return found
+
+
+def spells(text: str, value: str) -> bool:
+    """Whether a string in `text` may hold `value`, written as it is or with
+    escapes."""
+    if f'"{value}"' in text:
+        return True
+    return any(len(match.group(1)) <= 8 * len(value) and string_value(match.group(1)) == value for match in ESCAPED_STRING.finditer(text))
 
 
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
@@ -460,28 +492,61 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
     tree.need(rule.module)
     found = []
     for source in sources:
-        text = without_tests(tree.text(source))
-        lines = text.split("\n")
-        # The names a file gives the module, and the constants it binds to the
-        # module's constant, such as `const tool_name = toolbox.tool_name;`.
-        aliases = []
-        for imported in tree.imports(source):
-            if imported.line <= len(lines) and rule.module in imported.paths():
-                bound = BOUND_NAME.match(lines[imported.line - 1].lstrip(" \t"))
-                if bound:
-                    aliases.append(bound.group(1))
-        names = [rf"\b{re.escape(alias)}\.{re.escape(rule.constant)}(?![A-Za-z0-9_])" for alias in aliases]
-        for alias in aliases:
-            for bound in re.finditer(rf"\bconst{WHITESPACE}+([A-Za-z_][A-Za-z0-9_]*){WHITESPACE}*={WHITESPACE}*{re.escape(alias)}\.{re.escape(rule.constant)}{WHITESPACE}*;", text):
-                names.append(rf"(?<![A-Za-z0-9_.]){re.escape(bound.group(1))}(?![A-Za-z0-9_])")
-        compared = re.compile("|".join([*names, re.escape(f'"{rule.value}"')]))
-        for call in NAME_COMPARE.finditer(text):
-            number = text.count("\n", 0, call.start()) + 1
-            line = lines[number - 1]
-            if "//" in line[: call.start() - (text.rfind("\n", 0, call.start()) + 1)]:
+        imports = [i for i in tree.imports(source) if rule.module in i.paths()]
+        text = tree.text(source)
+        if not imports and not spells(text, rule.value):
+            continue
+        code = Code(text)
+        declared = declarations(code.code)
+        line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
+        # Each `@import(...)` of the module, and what the file binds it to:
+        # a name for the module, or the module's constant itself.
+        aliases: list[str] = []
+        constants: list[str] = []
+        spans: list[tuple[int, int]] = []
+        for imported in imports:
+            at = code.code.find("@import", line_starts[imported.line - 1])
+            if at < 0:
                 continue
-            if compared.search(text[call.end() : closing(text, call.end(), "(", ")")]):
-                found.append(f"{display(source)}:{number}: {display(line.strip())}")
+            after = code.closing(code.code.find("(", at), "(", ")")
+            field = re.compile(rf"{WHITESPACE}*\.{WHITESPACE}*{re.escape(rule.constant)}(?![A-Za-z0-9_])").match(code.code, after)
+            statement = max(code.code.rfind(mark, 0, at) for mark in ";{}") + 1
+            bound = re.search(rf"const{WHITESPACE}+({IDENTIFIER}){WHITESPACE}*(?::[^=;]*)?={WHITESPACE}*$", code.code[statement:at])
+            if field is None:
+                if bound is not None:
+                    aliases.append(bound.group(1))
+            elif bound is not None:
+                constants.append(bound.group(1))
+            else:
+                spans.append((at, field.end()))
+        for alias in aliases:
+            constants += declared.get(f"{alias}.{rule.constant}", [])
+        names = [rf"(?<![A-Za-z0-9_.@]){re.escape(alias)}{WHITESPACE}*\.{WHITESPACE}*{re.escape(rule.constant)}(?![A-Za-z0-9_])" for alias in aliases]
+        names += [rf"(?<![A-Za-z0-9_.@]){re.escape(constant)}(?![A-Za-z0-9_])" for constant in constants]
+        compared = re.compile("|".join(names)) if names else None
+        named = [at for at, value in code.strings if value == rule.value]
+        # std.mem.eql, and the names the file gives std.mem or std.mem.eql.
+        # std.mem.eql has a dot before mem; a name the file gives it has none.
+        calls = re.compile(
+            "|".join(
+                [rf"(?<![A-Za-z0-9_@])mem{WHITESPACE}*\.{WHITESPACE}*eql{WHITESPACE}*\("]
+                + [rf"(?<![A-Za-z0-9_.@]){re.escape(m)}{WHITESPACE}*\.{WHITESPACE}*eql{WHITESPACE}*\(" for m in declared.get("std.mem", [])]
+                + [rf"(?<![A-Za-z0-9_.@]){re.escape(e)}{WHITESPACE}*\(" for e in declared.get("std.mem.eql", [])]
+            )
+        )
+        for call in calls.finditer(code.code):
+            if code.in_test(call.start()):
+                continue
+            opening = call.end() - 1
+            closing = code.closing(opening, "(", ")")
+            hit = (
+                (compared is not None and compared.search(code.code, opening, closing) is not None)
+                or any(opening <= at < closing for at, _ in spans)
+                or any(opening <= at < closing for at in named)
+            )
+            if hit:
+                number = code.line(call.start())
+                found.append(f"{display(source)}:{number}: {display(text[line_starts[number - 1] :].split(chr(10), 1)[0].strip())}")
     return found
 
 
