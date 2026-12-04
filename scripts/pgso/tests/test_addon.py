@@ -101,6 +101,16 @@ class CompileAndLinkTests(unittest.TestCase):
             argv[-5:],
         )
 
+    def test_reads_the_minimum_macos_and_compiler_runtime_of_the_zig_link(self) -> None:
+        output = (
+            "       zig ld -dynamic -dylib -install_name @rpath/liblibfx.dylib -platform_version macos 15.0.0 27.0 "
+            "-dead_strip -o /c/o/3/liblibfx.dylib -undefined dynamic_lookup /o/instrumented.o -lSystem /g/o/4/libcompiler_rt.a\n"
+        )
+        self.assertEqual(("15.0.0", pathlib.Path("/g/o/4/libcompiler_rt.a")), addon.darwin_link_facts(output))
+        for broken in ("", output + output, output.replace("-platform_version macos 15.0.0 27.0 ", ""), output.replace(" /g/o/4/libcompiler_rt.a", "")):
+            with self.subTest(broken=broken[:40]), self.assertRaises(PgsoError):
+                addon.darwin_link_facts(broken)
+
     def test_target_flags_take_only_target_and_cpu(self) -> None:
         self.assertEqual(["-Dtarget=x86_64-linux-gnu.2.34", "-Dcpu=baseline"], addon.parse_target_flags("-Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline"))
         self.assertEqual([], addon.parse_target_flags(""))

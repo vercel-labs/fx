@@ -30,6 +30,7 @@ import struct
 import sys
 from collections.abc import Mapping, Sequence
 
+from scripts.pgso.macos import PROFILE_SECTION_ALIGNMENTS
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
@@ -370,40 +371,71 @@ def profile_runtime(tools: Tools, paths: AddonPaths) -> pathlib.Path:
 PROFILE_SECTIONS = ("__llvm_prf_cnts", "__llvm_prf_data")
 
 
-def raw_profile_name() -> str:
-    """Where each process writes its counts.
+# Each process keeps its counts in its own file as it runs, as for the fx
+# candidate. A process that wrote them at exit while one of the addon's
+# threads still ran would crash, which
+# sdk/tests/test-native-core-worker-termination.mjs does.
+RAW_PROFILE_NAME = "%m-%p-%c.profraw"
 
-    On Linux the counts live in the file as the addon runs (`%c`, as for the
-    fx candidate): a process that writes them at exit while one of the
-    addon's threads still runs crashes, which
-    sdk/tests/test-native-core-worker-termination.mjs does. Darwin's
-    continuous mode needs a page-aligned counter section, which Zig's linker
-    does not give, so there each process writes them at exit, to a file of
-    its own: `%m` would merge into an existing file, and temporal profiles
-    cannot merge at run time."""
-    return "%p.profraw" if sys.platform == "darwin" else "%m-%p-%c.profraw"
+
+def darwin_link_facts(verbose_link_output: str) -> tuple[str, pathlib.Path]:
+    """The minimum macOS version and the compiler runtime of the Mach-O link
+    that `--verbose-link` printed."""
+    links = [line[line.index("zig ld "):] for line in verbose_link_output.splitlines() if "zig ld " in line]
+    if len(links) != 1:
+        raise PgsoError(f"the Zig link must print one zig ld line, found {len(links)}")
+    argv = shlex.split(links[0])
+    try:
+        at = argv.index("-platform_version")
+        platform_name, minimum = argv[at + 1], argv[at + 2]
+    except (ValueError, IndexError):
+        raise PgsoError("the Zig link names no platform version") from None
+    runtimes = [item for item in argv if pathlib.Path(item).name == "libcompiler_rt.a"]
+    if platform_name != "macos" or len(runtimes) != 1:
+        raise PgsoError(f"unexpected Zig Mach-O link: {links[0][:200]}")
+    return minimum, pathlib.Path(runtimes[0])
+
+
+def link_instrumented_darwin(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], obj: pathlib.Path, runtime: pathlib.Path) -> None:
+    """Zig's Mach-O linker resolves each profile record's relative reference
+    to its counters wrongly, so this links with Apple's linker, as the fx
+    candidate's macOS build does, with its page-aligned profile sections."""
+    probe = run_checked(
+        link_argv(compile_argv, obj, paths.root / "zig-link-probe" / "libfx.node", flags=("--verbose-link",)),
+        cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "zig-link-probe.json",
+    )
+    minimum, compiler_runtime = darwin_link_facts(probe.stdout + "\n" + probe.stderr)
+    sdk = _run(tools, ("xcrun", "--show-sdk-path"), paths, "macos-sdk").stdout.strip()
+    _run(
+        tools,
+        (
+            tools.llvm("clang"), "-target", f"{platform.machine()}-apple-macos{minimum}", "-isysroot", sdk,
+            # Node resolves the addon's Node-API imports when it loads it; Apple's
+            # linker warns that chained fixups may not resolve them that way.
+            "-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-Wl,-no_fixup_chains", *PROFILE_SECTION_ALIGNMENTS,
+            obj, runtime, compiler_runtime, "-o", paths.instrumented, "-lc",
+        ),
+        paths, "link-instrumented",
+    )
 
 
 def build_instrumented(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str]) -> None:
     instrumented_bitcode = paths.root / "instrumented.bc"
     instrumented_object = paths.root / "instrumented.o"
-    default_profile = paths.raw_profiles / f"default-{raw_profile_name()}"
+    default_profile = paths.raw_profiles / f"default-{RAW_PROFILE_NAME}"
     _run(tools, (tools.llvm("opt"), *GENERATION_FLAGS, f"-profile-file={default_profile}", paths.bitcode, "-o", instrumented_bitcode), paths, "instrument")
     compile_object(tools, paths, instrumented_bitcode, instrumented_object, (), "instrumented-object")
-    # Darwin's instrumented code names the runtime itself; on Linux clang adds this reference.
-    keep_runtime = () if sys.platform == "darwin" else ("--force_undefined", "__llvm_profile_runtime")
-    # Nothing references a function's profile record, so Zig's Mach-O
-    # dead stripping drops every one, and the profile comes out empty.
-    keep_records = ("--no-gc-sections",)
     paths.instrumented.parent.mkdir(parents=True, exist_ok=True)
-    run_checked(
-        link_argv(
-            compile_argv, instrumented_object, paths.instrumented,
-            inputs=(profile_runtime(tools, paths),), flags=(*keep_runtime, *keep_records),
-        ),
-        cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "link-instrumented.json",
-        require_empty_stderr=True,
-    )
+    runtime = profile_runtime(tools, paths)
+    if sys.platform == "darwin":
+        link_instrumented_darwin(tools, paths, compile_argv, instrumented_object, runtime)
+    else:
+        # clang adds this reference on Linux; without it the link drops the runtime's registration.
+        run_checked(
+            link_argv(compile_argv, instrumented_object, paths.instrumented, inputs=(runtime,), flags=("--force_undefined", "__llvm_profile_runtime")),
+            cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "link-instrumented.json",
+            require_empty_stderr=True,
+        )
     sections = describe_addon(tools, paths.instrumented, paths.logs, "instrumented")["profile_sections"]
     missing = [name for name in PROFILE_SECTIONS if name not in sections]
     if missing:
@@ -445,7 +477,7 @@ def train(tools: Tools, paths: AddonPaths) -> dict[str, object]:
             folder = paths.raw_profiles / scenario.name
             folder.mkdir(parents=True, exist_ok=True)
             result = run_checked(
-                scenario.argv, cwd=REPO_ROOT, env=scenario_environment(paths, scenario, folder / raw_profile_name()),
+                scenario.argv, cwd=REPO_ROOT, env=scenario_environment(paths, scenario, folder / RAW_PROFILE_NAME),
                 timeout_s=SCENARIO_TIMEOUT_S, log_path=paths.logs / f"train-{scenario.name}.json",
             )
             profiles = sorted(folder.glob("*.profraw"))
