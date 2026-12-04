@@ -11496,6 +11496,7 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
             9 => "live_row",
             10 => "storm",
             11 => "switch",
+            12 => "partial",
             else => "frame",
         }});
         switch (step) {
@@ -11568,6 +11569,24 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
                 live.prompt = 0;
                 live.rows_after_prompt = 0;
             },
+            12 => {
+                // The terminal takes only the first bytes of this frame, as a
+                // busy one does; the frames after it finish the work
+                // (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial).
+                const cut = in.next();
+                var partial = PartialFrameSink{ .file = h.file };
+                if (cut & 1 == 0) partial.accept = @as(usize, cut >> 1) * 64 else partial.leave = cut >> 1;
+                h.shell.test_frame_sink = partial.sink();
+                defer h.shell.test_frame_sink = null;
+                fillFrame(&h, &screen, &input, &approval) catch |err| switch (err) {
+                    // A cut inside the history append cannot be undone, so
+                    // fx ends (`terminal_diff`: every cut in the append
+                    // segment is terminal); the run ends with it.
+                    error.DocumentAppendInterrupted => return,
+                    else => return err,
+                };
+                try live.note("accepted={d}", .{partial.accepted});
+            },
             else => {},
         }
         try fillFrame(&h, &screen, &input, &approval);
@@ -11592,6 +11611,37 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
     }
     try expectFillScrollbackIsStore(&h, &screen, markers.items);
 }
+
+/// A terminal that takes only part of the next frame write, as a busy
+/// terminal does, then takes every later write whole.
+const PartialFrameSink = struct {
+    file: std.Io.File,
+    /// The most bytes it takes, counted from the start of the write.
+    accept: usize = std.math.maxInt(usize),
+    /// The bytes it leaves, counted from the end of the write.
+    leave: usize = 0,
+    accepted: usize = 0,
+    used: bool = false,
+
+    fn sink(self: *PartialFrameSink) vt_emulator_frame_sink {
+        return .{ .ctx = self, .write_frame = writeFrame };
+    }
+
+    fn writeFrame(ctx: *anyopaque, _: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {
+        const self: *PartialFrameSink = @ptrCast(@alignCast(ctx));
+        const first = !self.used;
+        self.used = true;
+        const taken = if (first) @min(self.accept, bytes.len - @min(self.leave, bytes.len)) else bytes.len;
+        self.file.writeStreamingAll(io_mod.getIo(), bytes[0..taken]) catch |err| {
+            return .{ .partial = .{ .accepted_bytes = 0, .err = err } };
+        };
+        if (first) self.accepted = taken;
+        if (taken < bytes.len) return .{ .partial = .{ .accepted_bytes = taken, .err = error.WouldBlock } };
+        return .complete;
+    }
+};
+
+const vt_emulator_frame_sink = render_engine.terminal_diff.FrameSink;
 
 fn sendFuzzPrompt(h: *Harness, live: *FillLive) !void {
     live.prompt += 1;
@@ -12270,4 +12320,97 @@ test "a tool group that grows past the screen reaches scrollback with its final 
     }
     try std.testing.expectEqual(@as(usize, 1), headers);
     try expectFillScrollbackIsStore(&h, &screen, &.{});
+}
+
+/// Installs `lines` numbered rows as a resume does, with a slice budget that
+/// takes several frames to write them all.
+fn installNumberedHistoryForTest(h: *Harness, lines: usize) !void {
+    var projection = try resume_projection.ResumeProjection.initEmpty(h.alloc, &h.shell, 0, 1);
+    defer projection.deinit();
+    for (0..lines) |i| {
+        var buf: [64]u8 = undefined;
+        _ = try projection.appendRawClassified(try std.mem.print(&buf, "history row {d:0>5} with some words\n", .{i}), .unknown_raw);
+    }
+    try projection.finalize();
+    projection.install(&h.shell);
+}
+
+/// Runs a resumed fill the way fx's event loop does: after the first frame,
+/// a frame runs only when one is asked for. After a frame the terminal took
+/// only part of, the frame coordinator keeps the frame's requests, so the
+/// next frame runs anyway. `partial_frame` names that frame, if any.
+fn expectPartialFrameKeepsOwedRows(partial_frame: ?usize, cut: PartialFrameSink) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    h.shell.history_slice_bytes = 1024;
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    try installNumberedHistoryForTest(&h, 400);
+    var frames: usize = 0;
+    var frame_due = true;
+    while (frames < 200) : (frames += 1) {
+        if (frames > (partial_frame orelse 0) and try fillWritten(&h)) break;
+        if (!frame_due and !h.shell.render_requests.hasPending()) {
+            std.debug.print("partial frame test: no frame asked for after frame {d}; {any}\n", .{ frames, h.shell.transcriptCommitDiagnostic() });
+            return error.TestFillStalled;
+        }
+        frame_due = false;
+        h.shell.render_requests.pending_reasons = .empty;
+        h.shell.render_requests.clearPendingInvalidations();
+        if (frames == partial_frame) {
+            var partial = cut;
+            partial.file = h.file;
+            h.shell.test_frame_sink = partial.sink();
+            defer h.shell.test_frame_sink = null;
+            fillFrame(&h, &screen, &input, &approval) catch |err| {
+                std.debug.print("partial frame test: the partial frame {d} failed: {s}; {any}\n", .{ frames, @errorName(err), h.shell.transcriptCommitDiagnostic() });
+                return err;
+            };
+            try std.testing.expectEqual(.terminal_partial_write, h.last_frame.shadow_state);
+            frame_due = true;
+            continue;
+        }
+        fillFrame(&h, &screen, &input, &approval) catch |err| {
+            std.debug.print("partial frame test: frame {d} failed: {s}; {any}\n", .{ frames, @errorName(err), h.shell.transcriptCommitDiagnostic() });
+            return err;
+        };
+    }
+    if (frames >= 200) std.debug.print("partial frame test {?d}: rows still owed: {any}\n", .{ partial_frame, h.shell.transcriptCommitDiagnostic() });
+    try std.testing.expect(frames < 200);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+    var markers: usize = 0;
+    for (screen.rows.items) |row| {
+        if (std.mem.startsWith(u8, row, "history row 00000")) markers += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), markers);
+}
+
+test "a resumed fill asks for every frame it needs, from the first" {
+    // The first frame paints the live view and writes no history row, so it
+    // must ask for the frame that writes the first slice; an idle terminal
+    // has no other event that would draw it.
+    try expectPartialFrameKeepsOwedRows(null, .{ .file = undefined });
+}
+
+test "a partial frame in the middle of a resumed fill keeps every owed row owed" {
+    // The terminal takes the history rows and all but the last bytes of the
+    // live view behind them.
+    try expectPartialFrameKeepsOwedRows(2, .{ .file = undefined, .leave = 16 });
+}
+
+test "a frame the terminal took none of in the middle of a resumed fill keeps every owed row owed" {
+    // Nothing of the frame reaches the terminal, so its history slice never
+    // reached scrollback; scrolling the live view cannot write it.
+    try expectPartialFrameKeepsOwedRows(2, .{ .file = undefined, .accept = 0 });
+}
+
+test "a partial first frame of a resumed fill keeps every row owed" {
+    // The terminal takes only the first 200 bytes of the first frame.
+    try expectPartialFrameKeepsOwedRows(0, .{ .file = undefined, .accept = 200 });
 }
