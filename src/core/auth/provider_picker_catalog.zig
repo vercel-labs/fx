@@ -6,7 +6,7 @@
 //! a masked entry field and never reaches the composer.
 
 const std = @import("std");
-const host_target = @import("../hosts/target.zig");
+const host_target = @import("../shared/target.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_catalog = @import("provider_catalog.zig");
 const types = @import("shared").types;

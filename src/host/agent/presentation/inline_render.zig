@@ -8,7 +8,7 @@ const unicode_classes = @import("shared").unicode_classes;
 const payload = @import("payload.zig");
 const shared_theme = @import("shared").theme;
 const build_options = @import("build_options");
-const host_target = @import("../../../core/hosts/target.zig");
+const host_target = @import("../../../core/shared/target.zig");
 
 /// Renders heading content: emphasis is resolved normally, but bold tags are
 /// suppressed because the heading style already owns bold.
