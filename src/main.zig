@@ -2342,7 +2342,7 @@ const App = struct {
 
     pub fn refreshMcpHostMenu(self: *App) void {
         // The refresh keeps the selection in the lines drawn now.
-        if (self.mcp.hostMenuActive()) input_completion_runtime.CompletionRuntime(App).syncMcpHostMenuWindow(self, self.screenAgent());
+        input_completion_runtime.CompletionRuntime(App).syncMcpHostMenuWindow(self, self.screenAgent());
         const was = self.mcp.host_menu.screen;
         const changed = self.mcp.refreshHostMenu(self.input_runtime.edit_state.input.items);
         self.mcp.swapHostMenuFilter(was, self.alloc, &self.input_runtime.edit_state) catch |err|
