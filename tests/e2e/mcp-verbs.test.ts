@@ -4,6 +4,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
 import { type AddressInfo, createServer } from "node:net";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { logLines, onlySessionId } from "./saved-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
@@ -1533,6 +1534,77 @@ describe("/mcp in the shell", () => {
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeUndefined();
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp: after the terminal shrinks, a move on a server's screen keeps the lines it draws", async () => {
+    const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 20 });
+    try {
+      const root = createRoot({ mcpServers: { many: { type: "http", url: many.url(0) } } });
+      gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 100,
+        height: 40,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      const session = tui;
+      // The server screen's rows between its title and the hint line, and
+      // which tool is highlighted.
+      const serverRows = (escapes: string) => {
+        const lines = escapes.split("\n");
+        const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").replace(/\x1b\][^\x1b]*\x1b\\/g, ""));
+        const bottom = plain.findIndex((line) => line.includes("esc back"));
+        const top = plain.slice(0, Math.max(bottom, 0)).findLastIndex((line) => line.trim() === "many");
+        const rows: Array<{ text: string; selected: boolean }> = [];
+        for (let index = top + 1; top >= 0 && index < bottom; index += 1) {
+          if (!/^ {2}\S/.test(plain[index]!)) continue;
+          const text = plain[index]!.trim();
+          const raw = lines[index]!;
+          const tool = /^tool_\d\d/.test(text) ? raw.slice(0, raw.indexOf(text.slice(0, 7))) : "";
+          rows.push({ text, selected: tool !== "" && /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/.test(tool) });
+        }
+        return rows;
+      };
+      const waitForRows = async (check: (rows: Array<{ text: string; selected: boolean }>) => boolean) => {
+        const deadline = Date.now() + 10_000;
+        for (;;) {
+          const rows = serverRows(await session.capturePaneEscapes());
+          if (check(rows)) return rows;
+          if (Date.now() > deadline) throw new Error(`/mcp never drew the rows wanted: ${JSON.stringify(rows)}`);
+          await Bun.sleep(25);
+        }
+      };
+      const selectedTool = (rows: Array<{ text: string; selected: boolean }>) => rows.find((row) => row.selected)?.text.slice(0, 7);
+      const showsRemove = (rows: Array<{ text: string; selected: boolean }>) => rows.some((row) => row.text.startsWith("Remove "));
+
+      await session.waitForComposer(15_000);
+      await session.sendText("/mcp");
+      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+      await session.sendKeys("Enter");
+      await session.waitForText("tool_00", 15_000);
+      // From Remove down to tool_02: the full panel still shows Remove.
+      for (const tool of ["tool_00", "tool_01", "tool_02"]) {
+        await session.sendKeys("Down");
+        await waitForRows((rows) => selectedTool(rows) === tool);
+      }
+      expect(showsRemove(await waitForRows((rows) => selectedTool(rows) === "tool_02"))).toBe(true);
+
+      // A short terminal draws only the lines down to the highlighted tool.
+      await session.resizeWindow(100, 18);
+      const short = await waitForRows((rows) => selectedTool(rows) === "tool_02" && !showsRemove(rows));
+      expect(short.at(-1)?.text).toMatch(/^↓ \d+ more$/);
+
+      // Up highlights the tool above among the same lines: the screen does not scroll.
+      await session.sendKeys("Up");
+      const after = await waitForRows((rows) => selectedTool(rows) === "tool_01");
+      expect(after.map((row) => row.text)).toEqual(short.map((row) => row.text));
+      // The lines stay through the menu's refreshes.
+      await Bun.sleep(600);
+      expect(serverRows(await session.capturePaneEscapes()).map((row) => row.text)).toEqual(short.map((row) => row.text));
+    } finally {
+      many.stop();
+    }
+  }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp blinks fx's working marker on the row of a server that connects or lists its first tools, and drops it once its tools are in", async () => {
     // An HTTP server that answers initialize, then tools/list, only when the test lets it.
