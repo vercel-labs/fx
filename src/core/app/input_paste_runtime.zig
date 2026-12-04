@@ -195,8 +195,8 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// The capture target for a paste that starts now: whichever prompt or
         /// the auth code entry owns input, otherwise the composer.
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
-            const owner: paste_framing.Owner = if (agent.question_prompt.isActive())
-                if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
+            const owner: paste_framing.Owner = if (agent_prompts.of(app, agent).question.isActive())
+                if (agent_prompts.of(app, agent).question.isFreeformSelected()) .question_freeform else .decision_prompt
             else if (agent.approval_prompt.isAmending())
                 .approval_amendment
             else if (agent.approval_prompt.isActive())
@@ -417,9 +417,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .none => {},
                 .decision_prompt => app.input_runtime.paste.resetWithTrace(.decision_prompt_active),
                 .question_freeform => {
-                    if (comptime agents.hasAgentField(App, "question_prompt")) {
+                    if (comptime agent_prompts.has(App, "question")) {
                         if (onlyDroppedBytes(app)) return rejectFilteredPaste(app, .question_freeform, .modal);
-                        const outcome = agent.question_prompt.insertFreeformSlice(
+                        const outcome = agent_prompts.of(app, agent).question.insertFreeformSlice(
                             app.alloc,
                             app.input_runtime.paste.buffer.items,
                             max_input_len,

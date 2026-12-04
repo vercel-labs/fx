@@ -370,12 +370,12 @@ const ClipboardTestFakeApp = struct {
     auth: TestAuthRuntime.Runtime = .{},
     main_agent: struct {
         pending_images: TestStd.ArrayList(TestTypes.ImageAttachment) = .empty,
-        question_prompt: TestQuestionPrompt.QuestionPrompt = .{},
         approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
         session_persistence: TestSessionRuntime.Persistence = .{},
     } = .{},
     main_prompts: struct {
         wait_card: TestWaitCard.WaitCardPrompt = .{},
+        question: TestQuestionPrompt.QuestionPrompt = .{},
     } = .{},
     next_image_id_counter: usize = 1,
     notice_count: usize = 0,
@@ -398,7 +398,7 @@ const ClipboardTestFakeApp = struct {
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
         self.auth.deinit(self.alloc);
-        self.main_agent.question_prompt.deinit(self.alloc);
+        self.main_prompts.question.deinit(self.alloc);
         self.main_agent.approval_prompt.deinit(self.alloc);
         self.main_agent.session_persistence.deinit(self.alloc);
         for (self.main_agent.pending_images.items) |image| TestTypes.freeImageAttachment(self.alloc, image);
@@ -546,7 +546,7 @@ test "terminal clipboard paste event dropped at a question prompt leaves an open
     const entries = [_]TestTypes.QuestionBatchEntry{
         .{ .question = "Choose", .options = &opts },
     };
-    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
     try openTestForkMenu(&app);
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
@@ -632,9 +632,9 @@ fn showTestPromptThatTakesText(app: *ClipboardTestFakeApp, prompt: TestPromptOve
             const entries = [_]TestTypes.QuestionBatchEntry{
                 .{ .question = "Choose", .options = &opts },
             };
-            try app.main_agent.question_prompt.syncFrom(app.alloc, &entries);
-            app.main_agent.question_prompt.moveChoice(-1);
-            try TestStd.testing.expect(app.main_agent.question_prompt.isFreeformSelected());
+            try app.main_prompts.question.syncFrom(app.alloc, &entries);
+            app.main_prompts.question.moveChoice(-1);
+            try TestStd.testing.expect(app.main_prompts.question.isFreeformSelected());
         },
         .amending_approval => {
             try TestStd.testing.expect(try app.main_agent.approval_prompt.syncRequest(app.alloc, .{ .label = "shell.run npm test" }));
@@ -769,8 +769,8 @@ test "terminal clipboard listing with image/png while question is open requests 
     const entries = [_]TestTypes.QuestionBatchEntry{
         .{ .question = "Answer?", .options = &opts },
     };
-    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
-    app.main_agent.question_prompt.moveChoice(-1);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    app.main_prompts.question.moveChoice(-1);
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "image/png text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
@@ -787,7 +787,7 @@ test "terminal clipboard listing with image/png while question is open requests 
 
     try TestStd.testing.expectEqualStrings(
         "custom answer",
-        app.main_agent.question_prompt.entries.items[0].freeform_buffer.items,
+        app.main_prompts.question.entries.items[0].freeform_buffer.items,
     );
 }
 
@@ -803,7 +803,7 @@ test "terminal clipboard listing while decision prompt is open sends no request 
     const entries = [_]TestTypes.QuestionBatchEntry{
         .{ .question = "Choose", .options = &opts },
     };
-    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);

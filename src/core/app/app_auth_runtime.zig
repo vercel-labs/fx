@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -3085,6 +3086,7 @@ test "post OAuth catalog selection keeps valid current then saved then first" {
 const ProviderSwitchFakeApp = struct {
     alloc: std.mem.Allocator = std.testing.allocator,
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     child_agent: agents.Agent = .{},
     screen_owner: ?*agents.Agent = null,
     provider_selection: provider_runtime.Runtime,

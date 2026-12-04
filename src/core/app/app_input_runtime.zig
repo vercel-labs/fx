@@ -711,7 +711,7 @@ pub fn Runtime(comptime App: type) type {
                 .now_ms = io_mod.milliTimestamp(),
                 .paste_active = false,
                 .cancel_pending = interrupt_rt.hasActiveOperation(app, agent),
-                .question_freeform_selected = agent.question_prompt.isFreeformSelected(),
+                .question_freeform_selected = agent_prompts.of(app, agent).question.isFreeformSelected(),
             };
         }
 
@@ -723,7 +723,7 @@ pub fn Runtime(comptime App: type) type {
                 if (agent_prompts.of(app, agent).wait_card.isActive()) return false;
             }
             if (terminalPasteActive(app)) return false;
-            if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
+            if (agent_prompts.of(app, agent).question.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
             if (agentsMenuActive(app) or modelPickerShortcutBlocked(app, agent)) return false;
             if (modelMenuActive(app) or modelPickerDraftStashed(app)) return false;
             if (completion_rt.hasModelQuery(app) or app.input_runtime.effort_menu.active or
@@ -1319,7 +1319,7 @@ pub fn Runtime(comptime App: type) type {
 
             // The open agent list covers the prompt, and its search box
             // takes the keys it passes on.
-            if (agents.screenAgentOf(app).question_prompt.isActive() and !agentsMenuActive(app)) {
+            if (agent_prompts.of(app, agents.screenAgentOf(app)).question.isActive() and !agentsMenuActive(app)) {
                 try question_rt.routeQuestionEscapeAction(
                     app,
                     agents.screenAgentOf(app),
@@ -1551,7 +1551,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn composerPickerSurfaceVisible(app: *App, agent: *AppAgent) bool {
-            if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
+            if (agent_prompts.of(app, agent).question.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
             if (comptime @hasField(App, "terminal")) {
                 if (app.terminal.fullTranscriptScreenActive()) return false;
             }
@@ -1576,13 +1576,13 @@ pub fn Runtime(comptime App: type) type {
             // The open agent list covers the prompt; its search box takes the
             // bytes it passes on.
             if (agentsMenuActive(app)) return false;
-            if ((agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) and byte == ctrl_g_upgrade_byte) {
+            if ((agent_prompts.of(app, agent).question.isActive() or approvalOwnsCurrentSurface(app, agent)) and byte == ctrl_g_upgrade_byte) {
                 _ = try routeUpgradeShortcut(app, agent, byte);
                 return true;
             }
-            if (agent.question_prompt.isActive()) {
+            if (agent_prompts.of(app, agent).question.isActive()) {
                 if (byte >= 0x80) {
-                    if (agent.question_prompt.isFreeformSelected()) {
+                    if (agent_prompts.of(app, agent).question.isFreeformSelected()) {
                         try handleTextByte(app, agent, .question_freeform, byte, max_input_len);
                     } else {
                         input_reset.resetPendingTextScalarWithTrace(
@@ -1700,7 +1700,7 @@ pub fn Runtime(comptime App: type) type {
         /// existing question prompt and the out-of-credits picker both cancel
         /// on it (`src/ui/input/runtime.zig:141`), so the card cancels too.
         fn composerOwnsKeys(app: *App, agent: *AppAgent) bool {
-            if (agent.approval_prompt.isActive() or agent.question_prompt.isActive()) return false;
+            if (agent.approval_prompt.isActive() or agent_prompts.of(app, agent).question.isActive()) return false;
             if (comptime agent_prompts.has(App, "wait_card")) {
                 if (agent_prompts.of(app, agent).wait_card.isActive()) return false;
             }
@@ -1745,7 +1745,7 @@ pub fn Runtime(comptime App: type) type {
             const scalar = step.scalar orelse return;
             const bytes = scalar.slice();
             switch (scalar.owner) {
-                .question_freeform => switch (try agent.question_prompt.insertFreeformSlice(app.alloc, bytes, max_input_len)) {
+                .question_freeform => switch (try agent_prompts.of(app, agent).question.insertFreeformSlice(app.alloc, bytes, max_input_len)) {
                     .inserted => {
                         app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
                         app.shell.render_requests.request(.modal);
@@ -2623,7 +2623,7 @@ pub fn Runtime(comptime App: type) type {
         /// The open agent list covers them all, as in `routeActiveModalInput`.
         pub fn modalPromptShows(app: *App, agent: *AppAgent) bool {
             if (agentsMenuActive(app)) return false;
-            if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return true;
+            if (agent_prompts.of(app, agent).question.isActive() or approvalOwnsCurrentSurface(app, agent)) return true;
             return waitCardHoldsKeys(app, agent);
         }
 
@@ -3812,20 +3812,20 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (was_cancel_pending) {
-                if (agent.question_prompt.isActive()) {
+                if (agent_prompts.of(app, agent).question.isActive()) {
                     // Freeform answers mirror the composer's Esc contract:
                     // Esc on a non-empty draft arms, a second press within
                     // the window clears it, and only an empty field lets
                     // Esc cancel the batch.
                     _ = disarmEscapeInterrupt(app, "question_prompt");
-                    if (agent.question_prompt.freeformDraftLen() > 0) {
+                    if (agent_prompts.of(app, agent).question.freeformDraftLen() > 0) {
                         const transition = gesture_state.pressEscapeClear(
                             app.input_runtime.gestures,
                             now,
                         );
                         app.input_runtime.gestures = transition.next;
                         if (transition.result == .activated) {
-                            agent.question_prompt.clearFreeformDraft("escape_clear");
+                            agent_prompts.of(app, agent).question.clearFreeformDraft("escape_clear");
                         }
                         app.shell.render_requests.request(.modal);
                         app.shell.render_requests.request(.footer);
@@ -4191,9 +4191,11 @@ const FakeApprovalCancelApp = struct {
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
-        question_prompt: question_prompt.QuestionPrompt = .{},
         worker: FakeApprovalCancelWorker = .{},
         stream: types.StreamState = .{ .active = true },
+    } = .{},
+    main_prompts: struct {
+        question: question_prompt.QuestionPrompt = .{},
     } = .{},
     shell: FakeApprovalShell = .{},
     pacer: FakeApprovalPacer = .{},
@@ -4209,7 +4211,7 @@ const FakeApprovalCancelApp = struct {
 
     fn deinit(self: *FakeApprovalCancelApp) void {
         self.agent().approval_prompt.deinit(self.alloc);
-        self.agent().question_prompt.deinit(self.alloc);
+        self.main_prompts.question.deinit(self.alloc);
         self.clearPendingImages(&self.main_agent);
         self.agent().pending_images.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
@@ -4599,13 +4601,13 @@ const RoutingFakeApp = struct {
         effort: types.ReasoningEffort = .auto,
         total_input_tokens: u64 = 0,
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
-        question_prompt: question_prompt.QuestionPrompt = .{},
         session_persistence: app_session_runtime.Persistence = .{},
         worker: RoutingWorker = .{},
         stream: types.StreamState = .{},
     } = .{},
     main_prompts: struct {
         wait_card: wait_card.WaitCardPrompt = .{},
+        question: question_prompt.QuestionPrompt = .{},
     } = .{},
     next_image_id_counter: usize = 1,
     selected_model: std.ArrayList(u8) = .empty,
@@ -4734,7 +4736,7 @@ const RoutingFakeApp = struct {
         self.clipboard_read.deinit(self.alloc);
         self.auth.deinit(self.alloc);
         self.agent().approval_prompt.deinit(self.alloc);
-        self.agent().question_prompt.deinit(self.alloc);
+        self.main_prompts.question.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
         self.subagents.deinit(self.alloc);
@@ -8779,33 +8781,33 @@ test "app_input_runtime question escape arrows preserve modal contracts" {
         .{ .question = "First?", .options = &opts },
         .{ .question = "Second?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
-    app.agent().question_prompt.entries.items[0].choice_index = 1;
+    app.main_prompts.question.entries.items[0].choice_index = 1;
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .cursor_up, null);
-    try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
+    try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.main_prompts.question));
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 
     app.shell.render_requests.clearReason(.modal);
-    app.agent().question_prompt.entries.items[0].choice_index = 1;
+    app.main_prompts.question.entries.items[0].choice_index = 1;
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .cursor_down, null);
-    try std.testing.expectEqual(@as(u8, 2), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
+    try std.testing.expectEqual(@as(u8, 2), currentQuestionChoiceForRoutingTest(&app.main_prompts.question));
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 
     app.shell.render_requests.clearReason(.modal);
-    app.agent().question_prompt.current_index = 1;
+    app.main_prompts.question.current_index = 1;
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .cursor_left, null);
-    try std.testing.expectEqual(@as(u8, 0), app.agent().question_prompt.current_index);
+    try std.testing.expectEqual(@as(u8, 0), app.main_prompts.question.current_index);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 
     app.shell.render_requests.clearReason(.modal);
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .cursor_right, null);
-    try std.testing.expectEqual(@as(u8, 0), app.agent().question_prompt.current_index);
+    try std.testing.expectEqual(@as(u8, 0), app.main_prompts.question.current_index);
     try std.testing.expect(!app.shell.render_requests.hasReason(.modal));
 
-    app.agent().question_prompt.entries.items[0].choice_index = 3;
-    try app.agent().question_prompt.entries.items[0].freeform_buffer.appendSlice(alloc, "hi");
-    app.agent().question_prompt.entries.items[0].freeform_cursor = 2;
+    app.main_prompts.question.entries.items[0].choice_index = 3;
+    try app.main_prompts.question.entries.items[0].freeform_buffer.appendSlice(alloc, "hi");
+    app.main_prompts.question.entries.items[0].freeform_cursor = 2;
 
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(
         &app,
@@ -8813,7 +8815,7 @@ test "app_input_runtime question escape arrows preserve modal contracts" {
         .cursor_left,
         .{ .edit_freeform = .cursor_left },
     );
-    try std.testing.expectEqual(@as(usize, 1), app.agent().question_prompt.entries.items[0].freeform_cursor);
+    try std.testing.expectEqual(@as(usize, 1), app.main_prompts.question.entries.items[0].freeform_cursor);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 
     app.shell.render_requests.clearReason(.modal);
@@ -8823,7 +8825,7 @@ test "app_input_runtime question escape arrows preserve modal contracts" {
         .cursor_right,
         .{ .edit_freeform = .cursor_right },
     );
-    try std.testing.expectEqual(@as(usize, 2), app.agent().question_prompt.entries.items[0].freeform_cursor);
+    try std.testing.expectEqual(@as(usize, 2), app.main_prompts.question.entries.items[0].freeform_cursor);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 }
 
@@ -8837,8 +8839,8 @@ test "app_input_runtime routes question freeform home end delete and word moveme
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
-    app.agent().question_prompt.moveChoice(-1);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    app.main_prompts.question.moveChoice(-1);
     try feedRoutingBytes(&app, "alpha beta");
 
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(
@@ -8847,21 +8849,21 @@ test "app_input_runtime routes question freeform home end delete and word moveme
         .home,
         .{ .edit_freeform = .cursor_home },
     );
-    try std.testing.expectEqual(@as(usize, 0), app.agent().question_prompt.entries.items[0].freeform_cursor);
+    try std.testing.expectEqual(@as(usize, 0), app.main_prompts.question.entries.items[0].freeform_cursor);
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(
         &app,
         (&app).agent(),
         .word_right,
         .{ .edit_freeform = .cursor_word_right },
     );
-    try std.testing.expectEqual(@as(usize, "alpha".len), app.agent().question_prompt.entries.items[0].freeform_cursor);
+    try std.testing.expectEqual(@as(usize, "alpha".len), app.main_prompts.question.entries.items[0].freeform_cursor);
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(
         &app,
         (&app).agent(),
         .delete_next,
         .{ .edit_freeform = .delete_next },
     );
-    try std.testing.expectEqualStrings("alphabeta", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("alphabeta", app.main_prompts.question.entries.items[0].freeform_buffer.items);
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(
         &app,
         (&app).agent(),
@@ -8869,8 +8871,8 @@ test "app_input_runtime routes question freeform home end delete and word moveme
         .{ .edit_freeform = .cursor_end },
     );
     try std.testing.expectEqual(
-        app.agent().question_prompt.entries.items[0].freeform_buffer.items.len,
-        app.agent().question_prompt.entries.items[0].freeform_cursor,
+        app.main_prompts.question.entries.items[0].freeform_buffer.items.len,
+        app.main_prompts.question.entries.items[0].freeform_cursor,
     );
 }
 
@@ -8886,47 +8888,47 @@ test "app_input_runtime routes focused editor aliases into question freeform onl
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '2', RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "alpha beta gamma");
 
     try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().question_prompt.entries.items[0].freeform_cursor);
+    try std.testing.expectEqual(@as(usize, 0), app.main_prompts.question.entries.items[0].freeform_cursor);
     try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(
-        app.agent().question_prompt.entries.items[0].freeform_buffer.items.len,
-        app.agent().question_prompt.entries.items[0].freeform_cursor,
+        app.main_prompts.question.entries.items[0].freeform_buffer.items.len,
+        app.main_prompts.question.entries.items[0].freeform_cursor,
     );
     try Runtime(RoutingFakeApp).handleByte(&app, 2, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(
-        app.agent().question_prompt.entries.items[0].freeform_buffer.items.len - 1,
-        app.agent().question_prompt.entries.items[0].freeform_cursor,
+        app.main_prompts.question.entries.items[0].freeform_buffer.items.len - 1,
+        app.main_prompts.question.entries.items[0].freeform_cursor,
     );
     try Runtime(RoutingFakeApp).handleByte(&app, 6, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(
-        app.agent().question_prompt.entries.items[0].freeform_buffer.items.len,
-        app.agent().question_prompt.entries.items[0].freeform_cursor,
+        app.main_prompts.question.entries.items[0].freeform_buffer.items.len,
+        app.main_prompts.question.entries.items[0].freeform_cursor,
     );
 
     try Runtime(RoutingFakeApp).handleByte(&app, 23, RoutingFakeApp.input_byte_limit, 100);
-    try std.testing.expectEqualStrings("alpha beta ", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("alpha beta ", app.main_prompts.question.entries.items[0].freeform_buffer.items);
     try Runtime(RoutingFakeApp).handleByte(&app, 21, RoutingFakeApp.input_byte_limit, 100);
-    try std.testing.expectEqualStrings("", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("", app.main_prompts.question.entries.items[0].freeform_buffer.items);
 
     try feedRoutingBytes(&app, "alpha beta");
     try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1bd");
-    try std.testing.expectEqualStrings("beta", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("beta", app.main_prompts.question.entries.items[0].freeform_buffer.items);
     try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1b\x7f");
-    try std.testing.expectEqualStrings("", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("", app.main_prompts.question.entries.items[0].freeform_buffer.items);
 
     try feedRoutingBytes(&app, "left right");
     try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try Runtime(RoutingFakeApp).handleByte(&app, 6, RoutingFakeApp.input_byte_limit, 100);
     try Runtime(RoutingFakeApp).handleByte(&app, 11, RoutingFakeApp.input_byte_limit, 100);
-    try std.testing.expectEqualStrings("l", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("l", app.main_prompts.question.entries.items[0].freeform_buffer.items);
     try std.testing.expectEqualStrings("hidden composer", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 }
@@ -8942,22 +8944,22 @@ test "app_input_runtime plain question arrows stay within multiline freeform ans
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
-    app.agent().question_prompt.moveChoice(-1);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    app.main_prompts.question.moveChoice(-1);
     try std.testing.expectEqual(
         question_prompt.FreeformInsertResult.inserted,
-        try app.agent().question_prompt.insertFreeformSlice(alloc, "first\nxy\nthird", 4096),
+        try app.main_prompts.question.insertFreeformSlice(alloc, "first\nxy\nthird", 4096),
     );
 
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .cursor_up, null);
-    try std.testing.expect(app.agent().question_prompt.isFreeformSelected());
-    try std.testing.expectEqual(@as(usize, 8), app.agent().question_prompt.entries.items[0].freeform_cursor);
+    try std.testing.expect(app.main_prompts.question.isFreeformSelected());
+    try std.testing.expectEqual(@as(usize, 8), app.main_prompts.question.entries.items[0].freeform_cursor);
 
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .cursor_up, null);
-    try std.testing.expectEqual(@as(usize, 5), app.agent().question_prompt.entries.items[0].freeform_cursor);
+    try std.testing.expectEqual(@as(usize, 5), app.main_prompts.question.entries.items[0].freeform_cursor);
 
     try Runtime(RoutingFakeApp).routeQuestionEscapeAction(&app, (&app).agent(), .cursor_down, null);
-    try std.testing.expectEqual(@as(usize, 8), app.agent().question_prompt.entries.items[0].freeform_cursor);
+    try std.testing.expectEqual(@as(usize, 8), app.main_prompts.question.entries.items[0].freeform_cursor);
 }
 
 test "app_input_runtime question modal ignores non-modal text" {
@@ -8972,13 +8974,13 @@ test "app_input_runtime question modal ignores non-modal text" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
     try feedRoutingBytes(&app, "compose sentinel text");
 
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.agent().question_prompt.isActive());
+    try std.testing.expect(app.main_prompts.question.isActive());
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
 }
 
@@ -9009,7 +9011,7 @@ test "app_input_runtime modal controls win before ordinary modal input" {
         const entries = [_]types.QuestionBatchEntry{
             .{ .question = "Continue?", .options = &opts },
         };
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        try app.main_prompts.question.syncFrom(alloc, &entries);
 
         try Runtime(RoutingFakeApp).handleByte(&app, '2', RoutingFakeApp.input_byte_limit, 100);
 
@@ -9092,15 +9094,15 @@ test "app_input_runtime raw CSI-u digits stay isolated from question selection" 
     for (sequences) |sequence| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
-        app.agent().question_prompt.entries.items[0].choice_index = 1;
+        try app.main_prompts.question.syncFrom(alloc, &entries);
+        app.main_prompts.question.entries.items[0].choice_index = 1;
 
         try feedRoutingBytes(&app, sequence);
-        try std.testing.expectEqual(@as(u8, 1), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
+        try std.testing.expectEqual(@as(u8, 1), currentQuestionChoiceForRoutingTest(&app.main_prompts.question));
         try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len);
 
         try feedRoutingBytes(&app, "\t");
-        try std.testing.expectEqual(@as(u8, 1), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
+        try std.testing.expectEqual(@as(u8, 1), currentQuestionChoiceForRoutingTest(&app.main_prompts.question));
         try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len);
     }
 }
@@ -9117,11 +9119,11 @@ test "app_input_runtime raw CSI-u digits stay isolated from question freeform te
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
-    app.agent().question_prompt.entries.items[0].choice_index = 2;
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    app.main_prompts.question.entries.items[0].choice_index = 2;
 
     try feedRoutingBytes(&app, "\x1b[49;5u");
-    try std.testing.expectEqual(@as(usize, 0), app.agent().question_prompt.entries.items[0].freeform_buffer.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.main_prompts.question.entries.items[0].freeform_buffer.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len);
 
     try feedRoutingBytes(&app, "x\r");
@@ -9142,12 +9144,12 @@ test "app_input_runtime decoded kitty Escape follows the raw Escape policy" {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.agent().stream.active = true;
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        try app.main_prompts.question.syncFrom(alloc, &entries);
 
         try feedRoutingBytes(&app, sequence);
 
         try std.testing.expect(app.agent().worker.question_cancelled);
-        try std.testing.expect(!app.agent().question_prompt.isActive());
+        try std.testing.expect(!app.main_prompts.question.isActive());
         try std.testing.expect(!app.agent().stream.active);
         try std.testing.expect(app.agent().worker.cancel_requested);
         try std.testing.expect(app.agent().worker.cancel_requested_when_question_cancelled);
@@ -9158,7 +9160,7 @@ test "app_input_runtime decoded kitty Escape follows the raw Escape policy" {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.agent().stream.active = true;
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        try app.main_prompts.question.syncFrom(alloc, &entries);
         app.terminal_input_runtime.terminal_action_decoder.stage = 1;
         app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
         app.terminal_input_runtime.terminal_action_decoder.started_ms = 0;
@@ -9166,7 +9168,7 @@ test "app_input_runtime decoded kitty Escape follows the raw Escape policy" {
         try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
 
         try std.testing.expect(app.agent().worker.question_cancelled);
-        try std.testing.expect(!app.agent().question_prompt.isActive());
+        try std.testing.expect(!app.main_prompts.question.isActive());
         try std.testing.expect(!app.agent().stream.active);
         try std.testing.expect(app.agent().worker.cancel_requested);
         try std.testing.expect(app.agent().worker.cancel_requested_when_question_cancelled);
@@ -9829,7 +9831,7 @@ test "Ctrl+C that a question or approval prompt takes ends an exit armed before 
                 const entries = [_]types.QuestionBatchEntry{
                     .{ .question = "Continue?", .options = &opts },
                 };
-                try app.agent().question_prompt.syncFrom(alloc, &entries);
+                try app.main_prompts.question.syncFrom(alloc, &entries);
             },
             .approval => try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" })),
         }
@@ -10347,12 +10349,12 @@ test "app_input_runtime remapped ctrl+c reaches prompt cancellation" {
         const entries = [_]types.QuestionBatchEntry{
             .{ .question = "Continue?", .options = &opts },
         };
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        try app.main_prompts.question.syncFrom(alloc, &entries);
 
         try feedRoutingBytes(&app, "\x1b[99;5u");
 
         try std.testing.expect(app.agent().worker.question_cancelled);
-        try std.testing.expect(!app.agent().question_prompt.isActive());
+        try std.testing.expect(!app.main_prompts.question.isActive());
         try std.testing.expect(!app.agent().stream.active);
         try std.testing.expect(app.agent().worker.cancel_requested);
         try std.testing.expect(app.agent().worker.cancel_requested_when_question_cancelled);
@@ -10525,13 +10527,13 @@ test "app_input_runtime ctrl+g is denied while stream or modal owns state" {
         const entries = [_]types.QuestionBatchEntry{
             .{ .question = "Continue?", .options = &opts },
         };
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        try app.main_prompts.question.syncFrom(alloc, &entries);
 
         try Runtime(RoutingFakeApp).handleByte(&app, ctrl_g_upgrade_byte, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqual(@as(usize, 0), app.upgrade_apply_count);
         try std.testing.expectEqual(@as(usize, 1), app.upgrade_denied_count);
-        try std.testing.expect(app.agent().question_prompt.isActive());
+        try std.testing.expect(app.main_prompts.question.isActive());
     }
 }
 
@@ -10776,7 +10778,7 @@ fn activateRoutingDecision(app: *RoutingFakeApp, kind: RoutingDecisionKind) !voi
             const entries = [_]types.QuestionBatchEntry{
                 .{ .question = "Continue?", .options = &options },
             };
-            try agents.screenAgentOf(app).question_prompt.syncFrom(app.alloc, &entries);
+            try agent_prompts.of(app, agents.screenAgentOf(app)).question.syncFrom(app.alloc, &entries);
         },
         .approval => try std.testing.expect(try agents.screenAgentOf(app).approval_prompt.syncRequest(app.alloc, .{
             .label = "shell.run npm test",
@@ -11629,7 +11631,6 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
             shell: transcript_runtime.TranscriptRuntime = .{},
             pacer: RoutingPacer = .{},
             main_agent: struct {
-                question_prompt: question_prompt.QuestionPrompt = .{},
                 approval_prompt: approval_prompt.ApprovalPrompt = .{},
                 effort: types.ReasoningEffort = .auto,
                 pending_images: std.ArrayList(types.ImageAttachment) = .empty,
@@ -11638,6 +11639,7 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
             } = .{},
             main_prompts: struct {
                 wait_card: wait_card.WaitCardPrompt = .{},
+                question: question_prompt.QuestionPrompt = .{},
             } = .{},
             mcp: McpState = .{},
 
@@ -12879,7 +12881,7 @@ test "app_input_runtime modal-only controls do not reach the composer" {
             try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
             try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
             try std.testing.expect(app.auth.pickerView().active);
-            try std.testing.expect(app.agent().question_prompt.isActive() or app.agent().approval_prompt.isActive());
+            try std.testing.expect(app.main_prompts.question.isActive() or app.agent().approval_prompt.isActive());
             try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
             try std.testing.expect(app.agent().worker.submitted_permission == null);
             try std.testing.expectEqual(@as(usize, 0), app.subagents.handled_keys);
@@ -13001,7 +13003,7 @@ test "app_input_runtime a paste over a wait card, question, or approval never an
                 },
                 .question => {
                     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
-                    try std.testing.expect(app.agent().question_prompt.isActive());
+                    try std.testing.expect(app.main_prompts.question.isActive());
                 },
                 .approval => {
                     try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -13055,7 +13057,7 @@ test "app_input_runtime a card that shows mid-paste over the key field or a devi
                 },
                 .question => {
                     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
-                    try std.testing.expect(app.agent().question_prompt.isActive());
+                    try std.testing.expect(app.main_prompts.question.isActive());
                 },
                 .approval => {
                     try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -13648,7 +13650,7 @@ test "app_input_runtime decision prompts consume raw and kitty ctrl+l" {
 
             try std.testing.expect(app.last_command == null);
             try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
-            try std.testing.expect(app.agent().question_prompt.isActive() or app.agent().approval_prompt.isActive());
+            try std.testing.expect(app.main_prompts.question.isActive() or app.agent().approval_prompt.isActive());
             try std.testing.expectEqual(@as(usize, 0), app.subagents.handled_keys);
         }
     }
@@ -14193,15 +14195,15 @@ test "app_input_runtime question freeform paste of only dropped bytes shows the 
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
-    app.agent().question_prompt.moveChoice(-1);
-    try std.testing.expect(app.agent().question_prompt.isFreeformSelected());
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    app.main_prompts.question.moveChoice(-1);
+    try std.testing.expect(app.main_prompts.question.isFreeformSelected());
     const notices_before = app.notice_write_count;
 
     try feedRoutingBytes(&app, "\x1b[200~\x01\x02\x1b[201~");
 
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-    try std.testing.expectEqualStrings("", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("", app.main_prompts.question.entries.items[0].freeform_buffer.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
     try std.testing.expectEqualStrings(
         "Pasted text contains unsupported bytes and was not added to the draft.",
@@ -14235,14 +14237,14 @@ test "app_input_runtime question freeform empty paste adds nothing and shows no 
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
-    app.agent().question_prompt.moveChoice(-1);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    app.main_prompts.question.moveChoice(-1);
     const notices_before = app.notice_write_count;
 
     try feedRoutingBytes(&app, "\x1b[200~\x1b[201~");
 
-    try std.testing.expect(app.agent().question_prompt.isFreeformSelected());
-    try std.testing.expectEqualStrings("", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expect(app.main_prompts.question.isFreeformSelected());
+    try std.testing.expectEqualStrings("", app.main_prompts.question.entries.items[0].freeform_buffer.items);
     try std.testing.expectEqual(notices_before, app.notice_write_count);
     debug_trace.shutdown();
 
@@ -14601,21 +14603,21 @@ test "app_input_runtime question prompt owns and discards bracketed paste" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
     const payload = "typing\t\r\n" ++ "\x03" ++ "\x1b[99;5u" ++ "\x1b[A" ++ "\x1b[200~";
     try feedRoutingBytes(&app, "\x1b[200~");
     try std.testing.expectEqual(paste_framing.Owner.decision_prompt, app.input_runtime.paste.owner);
     try feedRoutingBytes(&app, payload);
-    try std.testing.expect(app.agent().question_prompt.isActive());
-    try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
+    try std.testing.expect(app.main_prompts.question.isActive());
+    try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.main_prompts.question));
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.paste.buffer.items.len);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().question_prompt.entries.items[0].freeform_buffer.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.main_prompts.question.entries.items[0].freeform_buffer.items.len);
 
     try feedRoutingBytes(&app, "\x1b[201~");
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-    try std.testing.expect(app.agent().question_prompt.isActive());
+    try std.testing.expect(app.main_prompts.question.isActive());
 }
 
 test "app_input_runtime question freeform accepts bracketed paste atomically" {
@@ -14630,18 +14632,18 @@ test "app_input_runtime question freeform accepts bracketed paste atomically" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
-    app.agent().question_prompt.moveChoice(-1);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    app.main_prompts.question.moveChoice(-1);
 
     try feedRoutingBytes(&app, "\x1b[200~");
     try std.testing.expectEqual(paste_framing.Owner.question_freeform, app.input_runtime.paste.owner);
     try feedRoutingBytes(&app, "first\rsecond\tvalue\x03");
-    try std.testing.expectEqual(@as(usize, 0), app.agent().question_prompt.entries.items[0].freeform_buffer.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.main_prompts.question.entries.items[0].freeform_buffer.items.len);
     try std.testing.expectEqualStrings("first\rsecond value", app.input_runtime.paste.buffer.items);
 
     try feedRoutingBytes(&app, "\x1b[201~");
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-    try std.testing.expectEqualStrings("first\nsecond value", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("first\nsecond value", app.main_prompts.question.entries.items[0].freeform_buffer.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 }
@@ -14688,17 +14690,17 @@ test "app_input_runtime keeps a modal paste but never runs its same-epoch suffix
         const entries = [_]types.QuestionBatchEntry{
             .{ .question = "Continue?", .options = &opts },
         };
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
-        app.agent().question_prompt.moveChoice(-1);
+        try app.main_prompts.question.syncFrom(alloc, &entries);
+        app.main_prompts.question.moveChoice(-1);
         try feedRoutingBytes(&app, "keep");
 
         try feedRoutingBytes(&app, "\x1b[200~new\x1b[201~\r");
 
         try std.testing.expectEqualStrings(
             "keepnew",
-            app.agent().question_prompt.entries.items[0].freeform_buffer.items,
+            app.main_prompts.question.entries.items[0].freeform_buffer.items,
         );
-        try std.testing.expect(app.agent().question_prompt.isActive());
+        try std.testing.expect(app.main_prompts.question.isActive());
         try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     }
 }
@@ -14714,15 +14716,15 @@ test "app_input_runtime question freeform rejects paste beyond input limit" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
-    app.agent().question_prompt.moveChoice(-1);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    app.main_prompts.question.moveChoice(-1);
 
     try feedRoutingBytes(&app, "\x1b[200~");
     try feedRoutingBytes(&app, text_utils.repeat("x", 4097));
     try feedRoutingBytes(&app, "\x1b[201~");
 
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().question_prompt.entries.items[0].freeform_buffer.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.main_prompts.question.entries.items[0].freeform_buffer.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     try std.testing.expectEqualStrings("input", app.notice_topic.items);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
@@ -14803,12 +14805,12 @@ test "app_input_runtime bounds typed question and approval drafts with visible f
         const entries = [_]types.QuestionBatchEntry{
             .{ .question = "Continue?", .options = &opts },
         };
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
-        app.agent().question_prompt.moveChoice(-1);
+        try app.main_prompts.question.syncFrom(alloc, &entries);
+        app.main_prompts.question.moveChoice(-1);
 
         try feedRoutingBytesWithLimit(&app, "abcc", 2);
 
-        try std.testing.expectEqualStrings("ab", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+        try std.testing.expectEqualStrings("ab", app.main_prompts.question.entries.items[0].freeform_buffer.items);
         try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
         try std.testing.expect(app.shell.render_requests.hasReason(.modal));
     }
@@ -14875,13 +14877,13 @@ test "app_input_runtime routes typed utf8 scalars to modal editors" {
         const entries = [_]types.QuestionBatchEntry{
             .{ .question = "Continue?", .options = &opts },
         };
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
-        app.agent().question_prompt.entries.items[0].choice_index =
-            @intCast(app.agent().question_prompt.entries.items[0].options.items.len - 1);
+        try app.main_prompts.question.syncFrom(alloc, &entries);
+        app.main_prompts.question.entries.items[0].choice_index =
+            @intCast(app.main_prompts.question.entries.items[0].options.items.len - 1);
 
         try feedRoutingBytes(&app, "🙂");
 
-        try std.testing.expectEqualStrings("🙂", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+        try std.testing.expectEqualStrings("🙂", app.main_prompts.question.entries.items[0].freeform_buffer.items);
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     }
 
@@ -14914,15 +14916,15 @@ test "app_input_runtime question prompt owns paste over an approval amendment" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
     try feedRoutingBytes(&app, "\x1b[200~");
     try std.testing.expectEqual(paste_framing.Owner.decision_prompt, app.input_runtime.paste.owner);
     try feedRoutingBytes(&app, "question paste\x1b[201~");
 
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-    try std.testing.expect(app.agent().question_prompt.isActive());
-    try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
+    try std.testing.expect(app.main_prompts.question.isActive());
+    try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.main_prompts.question));
     try std.testing.expectEqualStrings("keep", app.agent().approval_prompt.decision.selectedDraft());
     try std.testing.expect(app.agent().worker.submitted_permission == null);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
@@ -14941,14 +14943,14 @@ test "app_input_runtime routes input to the innermost active modal" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
-    try std.testing.expect(app.agent().question_prompt.isActive());
+    try std.testing.expect(app.main_prompts.question.isActive());
     try std.testing.expect(!app.agent().approval_prompt.isAmending());
     try std.testing.expectEqual(@as(usize, 0), app.subagents.handled_keys);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
 
-    app.agent().question_prompt.discard(alloc, "test_cleanup");
+    app.main_prompts.question.discard(alloc, "test_cleanup");
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.agent().approval_prompt.isAmending());
     try std.testing.expectEqual(@as(usize, 0), app.subagents.handled_keys);
@@ -16145,10 +16147,10 @@ test "escape on a freeform draft arms then clears before cancelling the batch" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "What next?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
-    app.agent().question_prompt.moveChoice(-1);
-    try std.testing.expect(app.agent().question_prompt.isFreeformSelected());
-    _ = try app.agent().question_prompt.apply(alloc, .{ .insert_ascii = 'k' });
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    app.main_prompts.question.moveChoice(-1);
+    try std.testing.expect(app.main_prompts.question.isFreeformSelected());
+    _ = try app.main_prompts.question.apply(alloc, .{ .insert_ascii = 'k' });
 
     app.terminal_input_runtime.terminal_action_decoder.stage = 1;
     app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
@@ -16156,8 +16158,8 @@ test "escape on a freeform draft arms then clears before cancelling the batch" {
     try Runtime(FakeApprovalCancelApp).flushPendingEscape(&app, (&app).agent(), 0);
 
     try std.testing.expect(app.input_runtime.gestures.escapeClearArmed());
-    try std.testing.expectEqual(@as(usize, 1), app.agent().question_prompt.freeformDraftLen());
-    try std.testing.expect(app.agent().question_prompt.isActive());
+    try std.testing.expectEqual(@as(usize, 1), app.main_prompts.question.freeformDraftLen());
+    try std.testing.expect(app.main_prompts.question.isActive());
     try std.testing.expect(!app.agent().worker.cancel_requested);
 
     app.terminal_input_runtime.terminal_action_decoder.stage = 1;
@@ -16165,9 +16167,9 @@ test "escape on a freeform draft arms then clears before cancelling the batch" {
     app.terminal_input_runtime.terminal_action_decoder.started_ms = 0;
     try Runtime(FakeApprovalCancelApp).flushPendingEscape(&app, (&app).agent(), 0);
 
-    try std.testing.expectEqual(@as(usize, 0), app.agent().question_prompt.freeformDraftLen());
-    try std.testing.expect(app.agent().question_prompt.isFreeformSelected());
-    try std.testing.expect(app.agent().question_prompt.isActive());
+    try std.testing.expectEqual(@as(usize, 0), app.main_prompts.question.freeformDraftLen());
+    try std.testing.expect(app.main_prompts.question.isFreeformSelected());
+    try std.testing.expect(app.main_prompts.question.isActive());
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
     try std.testing.expect(!app.agent().worker.cancel_requested);
 
@@ -16176,7 +16178,7 @@ test "escape on a freeform draft arms then clears before cancelling the batch" {
     app.terminal_input_runtime.terminal_action_decoder.started_ms = 0;
     try Runtime(FakeApprovalCancelApp).flushPendingEscape(&app, (&app).agent(), 0);
 
-    try std.testing.expect(!app.agent().question_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.question.isActive());
 }
 
 test "bare escape during approval uses worker-owned cancellation" {
@@ -16767,10 +16769,10 @@ test "question resolution append does not add a second gap after prompt card" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "What would you like to do next?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
     try std.testing.expectEqual(
         question_prompt.QuestionInputEvent.all_decided,
-        try app.agent().question_prompt.apply(alloc, .submit),
+        try app.main_prompts.question.apply(alloc, .submit),
     );
 
     try Runtime(FakeApprovalCancelApp).submitQuestionBatch(&app, (&app).agent());
@@ -16793,18 +16795,18 @@ test "a question submission the worker refuses keeps the question open" {
         defer app.deinit();
         app.agent().worker.question_source = source;
         app.agent().worker.question_submission_fails = true;
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        try app.main_prompts.question.syncFrom(alloc, &entries);
         try std.testing.expectEqual(
             question_prompt.QuestionInputEvent.all_decided,
-            try app.agent().question_prompt.apply(alloc, .submit),
+            try app.main_prompts.question.apply(alloc, .submit),
         );
 
         try std.testing.expectError(error.OutOfMemory, Runtime(RoutingFakeApp).submitQuestionBatch(&app, (&app).agent()));
-        try std.testing.expect(app.agent().question_prompt.isActive());
+        try std.testing.expect(app.main_prompts.question.isActive());
 
         app.agent().worker.question_submission_fails = false;
         try Runtime(RoutingFakeApp).submitQuestionBatch(&app, (&app).agent());
-        try std.testing.expect(!app.agent().question_prompt.isActive());
+        try std.testing.expect(!app.main_prompts.question.isActive());
     }
 }
 
@@ -16821,10 +16823,10 @@ test "route recovery question submit does not write agent question transcript" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Route failed after 3 attempts. What should fx do?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
     try std.testing.expectEqual(
         question_prompt.QuestionInputEvent.all_decided,
-        try app.agent().question_prompt.apply(alloc, .submit),
+        try app.main_prompts.question.apply(alloc, .submit),
     );
 
     try Runtime(RoutingFakeApp).submitQuestionBatch(&app, (&app).agent());
@@ -16834,7 +16836,7 @@ test "route recovery question submit does not write agent question transcript" {
         "Change model",
         app.agent().worker.submitted_question_answers[0][0..app.agent().worker.submitted_question_answer_lens[0]],
     );
-    try std.testing.expect(!app.agent().question_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.question.isActive());
     try std.testing.expectEqual(@as(usize, 0), countOccurrences(app.transcript.items, "Route failed after 3 attempts. What should fx do?"));
 }
 
@@ -16851,14 +16853,14 @@ test "route recovery question cancel stays local" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Route failed. What should fx do?", .options = &opts },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
     try input_question_runtime.QuestionRuntime(RoutingFakeApp).cancelQuestionPrompt(&app, (&app).agent());
 
     try std.testing.expect(app.agent().worker.question_cancelled);
     try std.testing.expect(!app.agent().worker.cancel_requested_when_question_cancelled);
     try std.testing.expect(!app.agent().worker.cancel_requested);
-    try std.testing.expect(!app.agent().question_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.question.isActive());
     try std.testing.expect(!app.agent().stream.active);
     try std.testing.expectEqual(@as(usize, 0), countOccurrences(app.transcript.items, "Route failed. What should fx do?"));
 }
@@ -16880,10 +16882,10 @@ test "app_input_runtime submits multi-question answers in entry order" {
         .{ .question = "Choose the first answer", .options = &first_options },
         .{ .question = "Choose the second answer", .options = &second_options },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
     try feedRoutingBytes(&app, "\r");
-    try std.testing.expect(app.agent().question_prompt.isActive());
+    try std.testing.expect(app.main_prompts.question.isActive());
     try feedRoutingBytes(&app, "2");
 
     try std.testing.expectEqual(@as(usize, 2), app.agent().worker.submitted_question_count);
@@ -16895,7 +16897,7 @@ test "app_input_runtime submits multi-question answers in entry order" {
         "Fourth",
         app.agent().worker.submitted_question_answers[1][0..app.agent().worker.submitted_question_answer_lens[1]],
     );
-    try std.testing.expect(!app.agent().question_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.question.isActive());
     try std.testing.expectEqual(
         @as(usize, 1),
         countOccurrences(app.transcript.items, "Choose the first answer"),
@@ -20844,15 +20846,15 @@ test "app_input_runtime decoded paste routes to question freeform and approval a
         const entries = [_]types.QuestionBatchEntry{
             .{ .question = "Continue?", .options = &opts },
         };
-        try app.agent().question_prompt.syncFrom(alloc, &entries);
-        app.agent().question_prompt.moveChoice(-1);
+        try app.main_prompts.question.syncFrom(alloc, &entries);
+        app.main_prompts.question.moveChoice(-1);
 
         const target = paste_rt.pasteCaptureTarget(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
         try std.testing.expectEqual(paste_framing.Owner.question_freeform, target.owner);
         try paste_rt.pasteDecodedText(&app, (&app).agent(), target, "first\rsecond\tvalue\x03", RoutingFakeApp.input_byte_limit);
 
         try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-        try std.testing.expectEqualStrings("first\nsecond value", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
+        try std.testing.expectEqualStrings("first\nsecond value", app.main_prompts.question.entries.items[0].freeform_buffer.items);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
         try std.testing.expect(app.shell.render_requests.hasReason(.modal));
     }

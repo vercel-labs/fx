@@ -1218,7 +1218,7 @@ const App = struct {
         self.shell.stopBackgroundLoads();
         shutdown_trace.mark("transcript_loads_stopped");
         SessionAppRuntime.deinitPersistenceForProcessExit(self, main_agent);
-        main_agent.question_prompt.deinit(self.alloc);
+        agent_prompts.of(self, main_agent).question.deinit(self.alloc);
         shutdown_trace.mark("persistence_finalized");
 
         // Waits for an in-flight API key or credential save to land.
@@ -1331,7 +1331,7 @@ const App = struct {
         self.permission_engine.deinit(self.alloc);
         app_permission_runtime.Runtime(App).deinitSessionGrants(self, main_agent);
         main_agent.approval_prompt.deinit(self.alloc);
-        main_agent.question_prompt.deinit(self.alloc);
+        agent_prompts.of(self, main_agent).question.deinit(self.alloc);
 
         main_agent.change_tracker.deinit(std.heap.c_allocator);
         for (main_agent.diff_entries.items) |*entry| entry.deinit(std.heap.c_allocator);
@@ -3417,7 +3417,7 @@ const App = struct {
             self.terminal_input_runtime.native_clear_probe.active() or
             self.input_runtime.paste.active() or
             self.terminal_input_runtime.hasPendingTerminalAction() or
-            agent.question_prompt.isActive() or
+            agent_prompts.of(self, agent).question.isActive() or
             agent.approval_prompt.isActive() or
             self.auth.apiKeyEntryActive() or
             !self.shell.has_committed_frame or
@@ -3765,7 +3765,7 @@ const App = struct {
         }
         // Terminal width changed with the modal open, so the footer
         // panel needs to re-wrap labels and descriptions.
-        if (self.screenAgent().question_prompt.isActive() and cols_before_resize != self.shell.layout.cols) {
+        if (agent_prompts.of(self, self.screenAgent()).question.isActive() and cols_before_resize != self.shell.layout.cols) {
             self.shell.render_requests.request(.modal);
         }
         if (cols_before_resize != self.shell.layout.cols) {
@@ -7801,13 +7801,13 @@ test "open question prompt keeps later turn streamed text paused in pacer until 
     const writer = try addTestChildAgent(&app, "writer-id");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
-    try writer.agent.question_prompt.syncFrom(alloc, &entries);
+    try writer.prompts.question.syncFrom(alloc, &entries);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.main_agent.question_prompt.isActive());
+    try std.testing.expect(app.main_prompts.question.isActive());
 
     try app.main_agent.worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("later turn reply") } });
     try App.tickAgentInContext({}, &app, &app.main_agent);
@@ -7815,9 +7815,9 @@ test "open question prompt keeps later turn streamed text paused in pacer until 
     try std.testing.expect(app.pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 0), app.shell.notebook.entries.items.len);
 
-    app.main_agent.question_prompt.discard(alloc, "answered");
+    app.main_prompts.question.discard(alloc, "answered");
     app.question_lender = null;
-    try std.testing.expect(!app.main_agent.question_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.question.isActive());
 
     var now_ns: i128 = io_mod.nanoTimestamp();
     var ticks: usize = 0;
@@ -10503,7 +10503,7 @@ test "a hidden subagent's approval is lent to main's screen, answered on its wor
     writer.name = try alloc.dupe(u8, "writer");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     const request: permission_request.PermissionRequest = .{ .id = 7, .label = "shell ls", .origin = .{ .subagent = "writer" } };
     _ = try writer.agent.approval_prompt.syncRequest(alloc, request);
@@ -10521,10 +10521,10 @@ test "a hidden subagent's approval is lent to main's screen, answered on its wor
     try std.testing.expect(app.keepLentApproval(app.screenAgent(), null));
     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
-    try writer.agent.question_prompt.syncFrom(alloc, &entries);
+    try writer.prompts.question.syncFrom(alloc, &entries);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.question_lender == null);
-    writer.agent.question_prompt.discard(alloc, "test");
+    writer.prompts.question.discard(alloc, "test");
 
     // Switching to the subagent gives it back to its own screen, and nothing
     // is lent while a subagent is on screen.
@@ -10567,7 +10567,7 @@ test "an approval answered on main's screen goes back, so the next one of the tr
     reader.name = try alloc.dupe(u8, "reader");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent, &reader.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = 7, .label = "shell ls", .origin = .{ .subagent = "writer" } });
     _ = try reader.agent.approval_prompt.syncRequest(alloc, .{ .id = 9, .label = "shell pwd", .origin = .{ .subagent = "reader" } });
@@ -10611,13 +10611,13 @@ test "main's screen shows its tree's oldest prompt first, approval or question" 
     reader.name = try alloc.dupe(u8, "reader");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent, &asker.agent, &reader.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     // The asker's question comes first, then the reader's approval, then the
     // writer's, though the writer started first.
     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
-    try asker.agent.question_prompt.syncFrom(alloc, &entries);
+    try asker.prompts.question.syncFrom(alloc, &entries);
     app.notePromptAsked(&asker.agent, .question);
     _ = try reader.agent.approval_prompt.syncRequest(alloc, .{ .id = 9, .label = "shell pwd", .origin = .{ .subagent = "reader" } });
     app.notePromptAsked(&reader.agent, .approval);
@@ -10630,7 +10630,7 @@ test "main's screen shows its tree's oldest prompt first, approval or question" 
 
     // Once the question is answered, the reader's approval, asked next, shows.
     _ = App.AgentsAppRuntime.returnQuestion(&app);
-    asker.agent.question_prompt.discard(alloc, "test");
+    asker.prompts.question.discard(alloc, "test");
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.approval_lender == reader);
     try std.testing.expectEqual(@as(u64, 9), app.main_agent.approval_prompt.request.?.id);
@@ -10654,29 +10654,29 @@ test "a hidden subagent's question is lent to main's screen and goes back on a s
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const asker = try addTestChildAgent(&app, "asker-id");
     asker.name = try alloc.dupe(u8, "asker");
-    defer for ([_]*agents.Agent{ &app.main_agent, &asker.agent }) |agent| agent.question_prompt.deinit(alloc);
+    defer for ([_]*agents.Agent{ &app.main_agent, &asker.agent }) |agent| agent_prompts.of(&app, agent).question.deinit(alloc);
     const options = [_]types.QuestionOption{
         .{ .label = "Alpha", .description = null },
         .{ .label = "Beta", .description = null },
     };
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
-    try asker.agent.question_prompt.syncFrom(alloc, &entries);
+    try asker.prompts.question.syncFrom(alloc, &entries);
 
     // Main is on screen with no question of its own: it shows the subagent's,
     // named for it, and the subagent no longer holds it.
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.question_lender == asker);
-    try std.testing.expect(app.main_agent.question_prompt.isActive());
-    try std.testing.expect(!asker.agent.question_prompt.isActive());
-    try std.testing.expectEqualStrings("asker", app.main_agent.question_prompt.projection().?.asker);
+    try std.testing.expect(app.main_prompts.question.isActive());
+    try std.testing.expect(!asker.prompts.question.isActive());
+    try std.testing.expectEqualStrings("asker", app.main_prompts.question.projection().?.asker);
 
     // Switching to the subagent gives the question back to its own screen,
     // and nothing is lent while a subagent is on screen.
     try App.AgentsAppRuntime.show(&app, asker);
     try std.testing.expect(app.question_lender == null);
-    try std.testing.expect(asker.agent.question_prompt.isActive());
-    try std.testing.expect(!app.main_agent.question_prompt.isActive());
-    try std.testing.expectEqualStrings("", asker.agent.question_prompt.projection().?.asker);
+    try std.testing.expect(asker.prompts.question.isActive());
+    try std.testing.expect(!app.main_prompts.question.isActive());
+    try std.testing.expectEqualStrings("", asker.prompts.question.projection().?.asker);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.question_lender == null);
 
@@ -10687,8 +10687,8 @@ test "a hidden subagent's question is lent to main's screen and goes back on a s
     try std.testing.expect(app.question_lender == asker);
     App.AgentsAppRuntime.settleLentQuestion(&app);
     try std.testing.expect(app.question_lender == null);
-    try std.testing.expect(!app.main_agent.question_prompt.isActive());
-    try std.testing.expect(!asker.agent.question_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.question.isActive());
+    try std.testing.expect(!asker.prompts.question.isActive());
 }
 
 test "attaching a subagent's session restores only that agent's conversation" {
@@ -12195,7 +12195,7 @@ test "wait card: a hidden subagent's wait is lent to the view that owns it, and 
     const instance = try addTestInstanceAgent(&app, "instance-id");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent, &instance.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
 
@@ -12207,7 +12207,7 @@ test "wait card: a hidden subagent's wait is lent to the view that owns it, and 
     try std.testing.expectEqualStrings("writer", app.main_prompts.wait_card.nameText());
     try std.testing.expectEqualStrings("The provider rejected this request", app.main_prompts.wait_card.reasonText());
     // The card takes the keys, so the subagent's own prompt stays empty.
-    try std.testing.expect(!writer.agent.question_prompt.isActive());
+    try std.testing.expect(!writer.prompts.question.isActive());
 
     // The footer does not name it, and the row does not ask the busy state.
     var buf: [128]u8 = undefined;
@@ -12244,7 +12244,7 @@ test "wait card: a newer wait, or a wait that ended, returns the copy" {
     writer.name = try alloc.dupe(u8, "writer");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -12285,7 +12285,7 @@ test "wait card: the view's own prompt and the alternate screen return the copy"
     writer.name = try alloc.dupe(u8, "writer");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, writer, testWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 12s \u{b7} next try in 8s"));
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -12294,15 +12294,15 @@ test "wait card: the view's own prompt and the alternate screen return the copy"
     // The view gets a question of its own: the card yields the footer first.
     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
-    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
     App.AgentsAppRuntime.settleLentWaitCard(&app);
     try std.testing.expect(app.wait_card_lender == null);
     try std.testing.expect(!app.main_prompts.wait_card.isActive());
-    try std.testing.expect(app.main_agent.question_prompt.isActive());
+    try std.testing.expect(app.main_prompts.question.isActive());
     // Nothing is lent over the view's own prompt.
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    app.main_agent.question_prompt.discard(alloc, "test");
+    app.main_prompts.question.discard(alloc, "test");
 
     // The alternate screen takes the terminal: the card goes back, and
     // nothing is lent until it closes.
@@ -12335,7 +12335,7 @@ test "wait card: a row left by a finished turn never shows, and a live one does"
     writer.name = try alloc.dupe(u8, "writer");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -12371,7 +12371,7 @@ test "wait card: the view holds only what it was lent, and the footer asks for t
     reader.name = try alloc.dupe(u8, "reader");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent, &reader.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     testLiveWait(&app, reader, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
@@ -12398,12 +12398,12 @@ test "wait card: the view holds only what it was lent, and the footer asks for t
     writer.agent.approval_prompt.clear(alloc);
     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
-    try reader.agent.question_prompt.syncFrom(alloc, &entries);
+    try reader.prompts.question.syncFrom(alloc, &entries);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.question_lender == reader);
     try std.testing.expect(App.AgentsAppRuntime.viewShows(&app, reader));
     _ = App.AgentsAppRuntime.returnQuestion(&app);
-    reader.agent.question_prompt.discard(alloc, "test");
+    reader.prompts.question.discard(alloc, "test");
 
     // Nothing lent means the view holds nothing of either child.
     try std.testing.expect(!App.AgentsAppRuntime.viewShows(&app, writer));
@@ -12430,7 +12430,7 @@ test "wait card: deinit gives the card back before a child's screen is freed" {
     // deinit gives it back first.
     for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     }
     App.AgentsAppRuntime.deinitChildren(&app);
     try std.testing.expect(app.wait_card_lender == null);
@@ -12451,7 +12451,7 @@ test "wait card: each choice reaches the subagent that waits" {
     writer.name = try alloc.dupe(u8, "writer");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -12504,7 +12504,7 @@ test "wait card: the Enter after an answer reaches a picker that opened meanwhil
     writer.name = try alloc.dupe(u8, "writer");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     const input = @import("core/app/app_input_runtime.zig").Runtime(App);
 
@@ -12519,14 +12519,14 @@ test "wait card: the Enter after an answer reaches a picker that opened meanwhil
     app.wait_card_enter_guard.arm();
     const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &options }};
-    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
-    try std.testing.expect(app.main_agent.question_prompt.isActive());
+    try app.main_prompts.question.syncFrom(alloc, &entries);
+    try std.testing.expect(app.main_prompts.question.isActive());
     try std.testing.expect(!input.dropEnterAfterCardAnswer(&app, &app.main_agent, '\r'));
     try std.testing.expect(!app.wait_card_enter_guard.armed);
 
     // With the prompt gone, a fresh answer's Enter is dropped again: the
     // prompt spent the guard, not the rule.
-    app.main_agent.question_prompt.discard(alloc, "test");
+    app.main_prompts.question.discard(alloc, "test");
     app.wait_card_enter_guard.arm();
     try std.testing.expect(input.dropEnterAfterCardAnswer(&app, &app.main_agent, '\r'));
 }
@@ -12544,7 +12544,7 @@ test "wait card: the sign-in wait is read for the subagent, not the screen" {
     signer.name = try alloc.dupe(u8, "signer");
     defer for ([_]*agents.Agent{ &app.main_agent, &signer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
 
     // The child waits for a sign-in; the screen waits for nothing.
@@ -12574,7 +12574,7 @@ test "wait card: a model change from the card targets the subagent and keeps the
     writer.name = try alloc.dupe(u8, "writer");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -12611,7 +12611,7 @@ test "wait card: the picker opened for the subagent's wait keeps the card out of
     payer.name = try alloc.dupe(u8, "payer");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -12641,7 +12641,7 @@ test "wait card: the card comes back with its choices once the picker closes wit
     payer.name = try alloc.dupe(u8, "payer");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     try app.openModelPickerFor(&payer.agent);
@@ -12676,7 +12676,7 @@ test "wait card: Ctrl+C over the card's model picker gives back a draft that rea
     payer.name = try alloc.dupe(u8, "payer");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     try app.input_runtime.edit_state.setText(alloc, "/model claude");
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
@@ -12736,7 +12736,7 @@ test "wait card: Ctrl+X over the card's model picker gives the draft back and cl
     payer.name = try alloc.dupe(u8, "payer");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
@@ -13654,7 +13654,7 @@ test "wait card: the Enter after Change model reaches the /model picker the card
     refuser.name = try alloc.dupe(u8, "refuser");
     defer for ([_]*agents.Agent{ &app.main_agent, &refuser.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, refuser, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
 
@@ -13695,7 +13695,7 @@ test "wait card: a draft survives the Change model picker, through the pick and 
     try giveTestPreferences(alloc, refuser, "openai/gpt-5");
     defer for ([_]*agents.Agent{ &app.main_agent, &refuser.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
         if (agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
     };
     testLiveWait(&app, refuser, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
@@ -13743,7 +13743,7 @@ test "wait card: a closed subagent takes the view's model target with it" {
     refuser.name = try alloc.dupe(u8, "refuser");
     // The close below frees the child, prompts included.
     defer app.main_agent.approval_prompt.deinit(alloc);
-    defer app.main_agent.question_prompt.deinit(alloc);
+    defer app.main_prompts.question.deinit(alloc);
     testLiveWait(&app, refuser, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
 
     // The person has a draft, and the card's Change model opened the picker
@@ -13775,7 +13775,7 @@ test "wait card: the picker the out-of-credits answer opens keeps the view's dra
     payer.name = try alloc.dupe(u8, "payer");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
 
@@ -13808,7 +13808,7 @@ test "wait card: the view holds the subagent's item while its picker is open" {
     payer.name = try alloc.dupe(u8, "payer");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     try app.openModelPickerFor(&payer.agent);
@@ -13835,7 +13835,7 @@ test "wait card: the picker the subagent's own answer opened keeps the card back
     payer.name = try alloc.dupe(u8, "payer");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
 
@@ -13863,7 +13863,7 @@ test "wait card: a view's picker for one subagent lends no other item" {
     later.name = try alloc.dupe(u8, "later");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent, &later.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     testLiveWait(&app, later, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
@@ -13892,7 +13892,7 @@ test "wait card: the view lends the oldest item again once the picker closes" {
     later.name = try alloc.dupe(u8, "later");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent, &later.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     testLiveWait(&app, later, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
@@ -13928,7 +13928,7 @@ test "wait card: a finished turn's row shows no card, and the footer names it" {
     payer.name = try alloc.dupe(u8, "payer");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     // The turn ends and leaves the recovery's row behind. The live-wait guard
@@ -13955,7 +13955,7 @@ test "wait card: the alternate screen holds the card back until it closes" {
     writer.name = try alloc.dupe(u8, "writer");
     defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -14036,7 +14036,7 @@ test "wait card: a model chosen for a subagent in the view is kept in its sessio
     try giveTestPreferences(alloc, payer, "openai/gpt-5");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
         if (agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
     };
 
@@ -14141,7 +14141,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     try giveTestPreferences(alloc, payer, "openai/gpt-5");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
         if (agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
     };
 
@@ -14200,7 +14200,7 @@ test "wait card: a subagent's own model choice on its screen is kept in its sess
     try giveTestPreferences(alloc, payer, "openai/gpt-5");
     defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
         if (agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
     };
 
@@ -14241,7 +14241,7 @@ test "wait card: the screen's own model choice still writes the user settings" {
     defer App.AgentsAppRuntime.deinitChildren(&app);
     defer for ([_]*agents.Agent{&app.main_agent}) |agent| {
         agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
+        agent_prompts.of(&app, agent).question.deinit(alloc);
         if (agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
     };
 

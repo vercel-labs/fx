@@ -420,9 +420,9 @@ fn moreUrgent(a: InstanceState, b: InstanceState) InstanceState {
 /// `request_waits` is whether the agent's status row shows a request that
 /// waits for the user. `last_end` is how a subagent's last turn ended, and
 /// `.done` for an instance, whose states it never changes.
-fn instanceState(agent: *agents.Agent, request_waits: bool, last_end: LastEnd, worker: WorkerRead) InstanceState {
+fn instanceState(agent: *agents.Agent, prompts: *const agent_prompts.AgentPrompts, request_waits: bool, last_end: LastEnd, worker: WorkerRead) InstanceState {
     if (agent.approval_prompt.isActive()) return .needs_approval;
-    if (agent.question_prompt.isActive()) return .has_question;
+    if (prompts.question.isActive()) return .has_question;
     if (request_waits) return .needs_you;
     if (worker.inFlight(agent)) return .working;
     if (agent.finished_unseen) return .finished;
@@ -584,17 +584,18 @@ test "a failed or stopped row asks no more of the user than an idle one and sort
 
 test "an agent's state says how its last turn ended only when nothing else claims the row" {
     var agent: agents.Agent = .{};
-    try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, false, .done, .live));
-    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed, .live));
-    try std.testing.expectEqual(InstanceState.stopped, instanceState(&agent, false, .stopped, .live));
+    const prompts: agent_prompts.AgentPrompts = .{};
+    try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, &prompts, false, .done, .live));
+    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, &prompts, false, .failed, .live));
+    try std.testing.expectEqual(InstanceState.stopped, instanceState(&agent, &prompts, false, .stopped, .live));
     // A request only the user can continue outranks it.
-    try std.testing.expectEqual(InstanceState.needs_you, instanceState(&agent, true, .failed, .live));
+    try std.testing.expectEqual(InstanceState.needs_you, instanceState(&agent, &prompts, true, .failed, .live));
     // So does a turn going: the next turn starts over.
     agent.worker.worker_processing = true;
-    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .failed, .live));
-    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .stopped, .live));
+    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, &prompts, false, .failed, .live));
+    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, &prompts, false, .stopped, .live));
     agent.worker.worker_processing = false;
-    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed, .live));
+    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, &prompts, false, .failed, .live));
 }
 
 test "a subagent's footer name says how its last turn ended once no turn is going" {
@@ -1487,7 +1488,7 @@ pub fn Runtime(comptime App: type) type {
             if (alternateScreenOwned(app)) return;
             const borrower = instanceOnScreen(app) orelse return;
             if (viewPickerHoldsItem(app)) return;
-            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or agent_prompts.of(app, borrower).wait_card.isActive()) return;
+            if (borrower.approval_prompt.isActive() or agent_prompts.of(app, borrower).question.isActive() or agent_prompts.of(app, borrower).wait_card.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
@@ -1495,7 +1496,7 @@ pub fn Runtime(comptime App: type) type {
                 if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
                 }
-                if (child.agent.question_prompt.isActive()) {
+                if (child.prompts.question.isActive()) {
                     if (oldest == null or child.question_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .question, .asked = child.question_asked };
                 }
                 if (childWaitsForCard(app, child)) {
@@ -1515,8 +1516,8 @@ pub fn Runtime(comptime App: type) type {
         /// subagent. It goes back before anything but the input that edits
         /// it touches it.
         fn lendQuestion(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
-            std.mem.swap(question_prompt.QuestionPrompt, &borrower.question_prompt, &child.agent.question_prompt);
-            borrower.question_prompt.asker = child.displayName();
+            std.mem.swap(question_prompt.QuestionPrompt, &agent_prompts.of(app, borrower).question, &child.prompts.question);
+            agent_prompts.of(app, borrower).question.asker = child.displayName();
             app.question_lender = child;
             debug_trace.eventf("host", "question_lent", .{}, "agent={s}", .{child.id});
         }
@@ -1526,8 +1527,8 @@ pub fn Runtime(comptime App: type) type {
         pub fn returnQuestion(app: *App) ?*ChildAgent {
             const child = app.question_lender orelse return null;
             const borrower = rootInstance(app, child);
-            borrower.question_prompt.asker = "";
-            std.mem.swap(question_prompt.QuestionPrompt, &borrower.question_prompt, &child.agent.question_prompt);
+            agent_prompts.of(app, borrower).question.asker = "";
+            std.mem.swap(question_prompt.QuestionPrompt, &agent_prompts.of(app, borrower).question, &child.prompts.question);
             app.question_lender = null;
             app.shell.render_requests.request(.modal);
             return child;
@@ -1539,7 +1540,7 @@ pub fn Runtime(comptime App: type) type {
             const child = app.question_lender orelse return;
             if (child.agent.worker.hasPendingQuestionBatch()) return;
             _ = returnQuestion(app);
-            child.agent.question_prompt.discard(app.alloc, "owner_cleared");
+            child.prompts.question.discard(app.alloc, "owner_cleared");
         }
 
         /// Runs `body`, an answer or a cancel, in the context of the subagent
@@ -1574,7 +1575,7 @@ pub fn Runtime(comptime App: type) type {
         /// in its turn (`tests/tla/subagent/ViewWaits.tla` NoStaleShown).
         fn childWaitsForCard(app: *App, child: *ChildAgent) bool {
             if (app.approval_lender == child or app.question_lender == child) return false;
-            if (child.agent.question_prompt.isActive()) return false;
+            if (child.prompts.question.isActive()) return false;
             if (!child.agent.worker.isProcessing()) return false;
             if (modelPickerOpenFor(app, child)) return false;
             // The picker the wait's own answer opened waits for the main loop:
@@ -1670,7 +1671,7 @@ pub fn Runtime(comptime App: type) type {
             if (viewPickerHoldsItem(app)) return false;
             const borrower = rootInstance(app, child);
             if (instanceOnScreen(app) != borrower) return false;
-            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return false;
+            if (borrower.approval_prompt.isActive() or agent_prompts.of(app, borrower).question.isActive()) return false;
             if (agent_prompts.of(app, borrower).wait_card.asked != child.wait_asked) return false;
             return childWaitsForCard(app, child);
         }
@@ -2123,7 +2124,7 @@ pub fn Runtime(comptime App: type) type {
                     request.origin == .active_session
                 else
                     false;
-                const asks = app.main_agent.question_prompt.isActive();
+                const asks = app.main_prompts.question.isActive();
                 if (main_waiting or asks or requestWaitsForUser(app, null)) {
                     found = true;
                     state = if (main_waiting) .needs_approval else if (asks) .has_question else .needs_you;
@@ -2137,7 +2138,7 @@ pub fn Runtime(comptime App: type) type {
                 // A request main answers is not a wait for the person: the
                 // screen shows no prompt for it and the footer stays quiet.
                 const approval = child.agent.approval_prompt.isActive() and !parentRoutedApproval(child);
-                const asks = child.agent.question_prompt.isActive();
+                const asks = child.prompts.question.isActive();
                 if (!approval and !asks and !requestWaitsForUser(app, child)) continue;
                 if (!found) {
                     first = child;
@@ -2549,7 +2550,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn subagentQuestion(app: *App, child: *ChildAgent) *question_prompt.QuestionPrompt {
-            return if (app.question_lender == child) &rootInstance(app, child).question_prompt else &child.agent.question_prompt;
+            return if (app.question_lender == child) &agent_prompts.of(app, rootInstance(app, child)).question else &child.prompts.question;
         }
 
         fn hostBusy(app: *App, host: ?*subagent_tool_host.Runtime) bool {
@@ -3552,7 +3553,8 @@ pub fn Runtime(comptime App: type) type {
                 if (parentRoutedApproval(child) and child.agent.approval_prompt.isActive()) return .working;
             }
             const last_end: LastEnd = if (target) |child| (if (child.agent.role == .subagent) child.last_end else .done) else .done;
-            const state = instanceState(targetAgent(app, target), requestWaitsForUser(app, target), last_end, worker);
+            const target_agent = targetAgent(app, target);
+            const state = instanceState(target_agent, agent_prompts.of(app, target_agent), requestWaitsForUser(app, target), last_end, worker);
             const child = target orelse return state;
             if (child.agent.role != .subagent) return state;
             return switch (state) {
@@ -4682,7 +4684,7 @@ pub fn Runtime(comptime App: type) type {
             app_session_runtime.Runtime(App).deinitPersistence(app, agent);
             agent.session.deinit(app.alloc);
             agent.approval_prompt.deinit(app.alloc);
-            agent.question_prompt.deinit(app.alloc);
+            agent_prompts.of(app, agent).question.deinit(app.alloc);
             app_permission_runtime.Runtime(App).deinitSessionGrants(app, agent);
             agent.change_tracker.deinit(std.heap.c_allocator);
             for (agent.diff_entries.items) |*entry| entry.deinit(std.heap.c_allocator);

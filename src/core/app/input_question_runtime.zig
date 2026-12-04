@@ -1,4 +1,5 @@
 const std = @import("std");
+const agent_prompts = @import("agent_prompts.zig");
 const question_prompt = @import("../../host/agent/question_prompt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
@@ -40,9 +41,9 @@ pub fn QuestionRuntime(comptime App: type) type {
             max_len: ?usize,
         ) !edit_contract.ByteResult {
             const event = if (max_len) |limit|
-                try agent.question_prompt.applyBounded(app.alloc, action, limit)
+                try agent_prompts.of(app, agent).question.applyBounded(app.alloc, action, limit)
             else
-                try agent.question_prompt.apply(app.alloc, action);
+                try agent_prompts.of(app, agent).question.apply(app.alloc, action);
             switch (event) {
                 .none => return if (questionActionConsumesNoop(action)) .consumed else .ignored,
                 .redraw, .decision => {
@@ -79,7 +80,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_question");
             if (!route_recovery and !mcp_elicitation) try finalizeQuestionTranscript(app, agent, true);
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
-            agent.question_prompt.discard(app.alloc, "cancelled");
+            agent_prompts.of(app, agent).question.discard(app.alloc, "cancelled");
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
             const gesture_transition = gesture_state.disarmEscapeClear(
                 app.input_runtime.gestures,
@@ -101,8 +102,8 @@ pub fn QuestionRuntime(comptime App: type) type {
             }
             var labels: std.ArrayList([]const u8) = .empty;
             defer labels.deinit(app.alloc);
-            try labels.ensureTotalCapacity(app.alloc, agent.question_prompt.entries.items.len);
-            for (agent.question_prompt.entries.items) |entry| {
+            try labels.ensureTotalCapacity(app.alloc, agent_prompts.of(app, agent).question.entries.items.len);
+            for (agent_prompts.of(app, agent).question.entries.items) |entry| {
                 labels.appendAssumeCapacity(entry.answer.?);
             }
 
@@ -110,7 +111,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                 try finalizeQuestionTranscript(app, agent, false);
             }
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, labels.items, null);
-            agent.question_prompt.resetAfterSubmission(app.alloc);
+            agent_prompts.of(app, agent).question.resetAfterSubmission(app.alloc);
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
             app.shell.render_requests.request(.modal);
         }
@@ -139,7 +140,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             if (cancelled) {
                 const text = try question_ui.composeQuestionResolutions(
                     app.alloc,
-                    &agent.question_prompt,
+                    &agent_prompts.of(app, agent).question,
                     true,
                     app.shell.layout.cols,
                 );
@@ -148,7 +149,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             } else {
                 // The transcript keeps the answers, not rows, so the block
                 // re-wraps when the terminal is resized.
-                const answers = try question_ui.resolvedAnswers(app.alloc, &agent.question_prompt);
+                const answers = try question_ui.resolvedAnswers(app.alloc, &agent_prompts.of(app, agent).question);
                 defer app.alloc.free(answers);
                 _ = try app.appendQuestionAnswers(answers);
             }
@@ -166,20 +167,20 @@ pub fn QuestionRuntime(comptime App: type) type {
             if (question_action) |typed| {
                 if (try handleQuestionAction(app, agent, typed)) return;
             }
-            if (agent.question_prompt.isFreeformSelected()) {
+            if (agent_prompts.of(app, agent).question.isFreeformSelected()) {
                 switch (action) {
                     .cursor_up => {
                         // At the top of the freeform draft, Up leaves the
                         // slot and resumes option navigation.
                         if (!moveFreeformCursorVertical(app, agent, .up)) {
-                            agent.question_prompt.moveChoice(-1);
+                            agent_prompts.of(app, agent).question.moveChoice(-1);
                         }
                         try rerenderQuestionBlock(app);
                         return;
                     },
                     .cursor_down => {
                         if (!moveFreeformCursorVertical(app, agent, .down)) {
-                            agent.question_prompt.moveChoice(1);
+                            agent_prompts.of(app, agent).question.moveChoice(1);
                         }
                         try rerenderQuestionBlock(app);
                         return;
@@ -190,15 +191,15 @@ pub fn QuestionRuntime(comptime App: type) type {
 
             switch (action) {
                 .cursor_up => {
-                    agent.question_prompt.moveChoice(-1);
+                    agent_prompts.of(app, agent).question.moveChoice(-1);
                     try rerenderQuestionBlock(app);
                 },
                 .cursor_down => {
-                    agent.question_prompt.moveChoice(1);
+                    agent_prompts.of(app, agent).question.moveChoice(1);
                     try rerenderQuestionBlock(app);
                 },
                 .cursor_left, .word_left => {
-                    switch (agent.question_prompt.retreatToPrevious()) {
+                    switch (agent_prompts.of(app, agent).question.retreatToPrevious()) {
                         .redraw => try rerenderQuestionBlock(app),
                         else => {},
                     }
@@ -215,7 +216,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             agent: *AppAgent,
             direction: question_freeform_layout.Direction,
         ) bool {
-            const view = agent.question_prompt.freeformCursorView() orelse return false;
+            const view = agent_prompts.of(app, agent).question.freeformCursorView() orelse return false;
             const movement = question_freeform_layout.moveCursor(
                 view.buffer,
                 view.cursor,
@@ -226,7 +227,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                 direction,
                 view.preferred_column,
             );
-            agent.question_prompt.applyFreeformCursorMove(
+            agent_prompts.of(app, agent).question.applyFreeformCursorMove(
                 movement.cursor,
                 movement.preferred_column,
             );

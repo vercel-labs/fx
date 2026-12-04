@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
@@ -1450,7 +1451,7 @@ pub fn Runtime(comptime App: type) type {
                 app.approval_screen.clear();
             }
             if (comptime @hasDecl(App, "returnLentQuestion")) app.returnLentQuestion();
-            agent.question_prompt.discard(app.alloc, "session_reset");
+            agent_prompts.of(app, agent).question.discard(app.alloc, "session_reset");
             cancelSessionPicker(app, agent);
             agent.session_persistence.fork_menu.close(app.alloc);
             invalidateSessionPickerCaches(agent);
@@ -14572,6 +14573,7 @@ const Eb03SwitchApp = struct {
     alloc: Allocator,
     workspace_root: []u8,
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     input_runtime: core_input_runtime.Runtime = .{},
     terminal_input_runtime: ui_input.Runtime = .{},
     shell: transcript_runtime.TranscriptRuntime = .{ .layout = .{
@@ -14620,7 +14622,7 @@ const Eb03SwitchApp = struct {
         self.agent().change_tracker.deinit(std.heap.c_allocator);
         self.agent().context_snapshot.deinit(self.alloc);
         self.agent().approval_prompt.deinit(self.alloc);
-        self.agent().question_prompt.deinit(self.alloc);
+        self.main_prompts.question.deinit(self.alloc);
         self.alloc.free(self.workspace_root);
         self.* = undefined;
     }
@@ -16155,6 +16157,7 @@ const SwitchSaveNoticeApp = struct {
     alloc: Allocator,
     workspace_root: []u8,
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     input_runtime: core_input_runtime.Runtime = .{},
     terminal_input_runtime: ui_input.Runtime = .{},
     shell: transcript_runtime.TranscriptRuntime = .{ .layout = .{
@@ -16203,7 +16206,7 @@ const SwitchSaveNoticeApp = struct {
         self.agent().change_tracker.deinit(std.heap.c_allocator);
         self.agent().context_snapshot.deinit(self.alloc);
         self.agent().approval_prompt.deinit(self.alloc);
-        self.agent().question_prompt.deinit(self.alloc);
+        self.main_prompts.question.deinit(self.alloc);
         self.alloc.free(self.workspace_root);
         self.* = undefined;
     }

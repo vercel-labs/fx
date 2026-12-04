@@ -3,10 +3,14 @@
 //! and in each `ChildAgent`, so `Agent` holds no screen state (X131).
 
 const std = @import("std");
+const question_prompt = @import("../../host/agent/question_prompt.zig");
 const wait_card = @import("../../host/agent/wait_card.zig");
 
 /// One agent's prompts. Main loop only.
 pub const AgentPrompts = struct {
+    /// The question the agent asks the person, page by page. It owns its
+    /// copy of the questions and answers: free it with `deinit`.
+    question: question_prompt.QuestionPrompt = .{},
     /// The card a view shows for a wait only the person can continue, while
     /// the view holds it; empty on the subagent that waits.
     wait_card: wait_card.WaitCardPrompt = .{},
@@ -62,5 +66,6 @@ test "an app finds main's prompts and each child's own" {
     try std.testing.expect(!first.prompts.wait_card.isActive());
     try std.testing.expect(!app.main_prompts.wait_card.isActive());
     try std.testing.expect(has(TestApp, "wait_card"));
-    try std.testing.expect(!has(TestApp, "question"));
+    try std.testing.expect(has(TestApp, "question"));
+    try std.testing.expect(!has(TestApp, "approval"));
 }

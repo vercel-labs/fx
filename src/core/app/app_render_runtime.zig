@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const question_prompt = @import("../../host/agent/question_prompt.zig");
 const wait_card = @import("../../host/agent/wait_card.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
@@ -2265,7 +2266,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn shownQuestion(app: *const App, agent: *AppAgent) ?question_prompt.Projection {
             if (agentsMenuActive(app)) return null;
-            return agent.question_prompt.projection();
+            return agent_prompts.of(app, agent).question.projection();
         }
 
         /// The wait card the agent on screen holds. The open agent list takes
@@ -4703,11 +4704,13 @@ const CoordinatorTestApp = struct {
         effort: types.ReasoningEffort = .auto,
         total_input_tokens: u64 = 0,
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
-        question_prompt: question_prompt.QuestionPrompt = .{},
         submission: @import("input_submit_runtime.zig").State = .{},
         session_persistence: app_session_runtime.Persistence = .{},
         worker: CoordinatorTestWorker = .{},
         stream: types.StreamState = .{},
+    } = .{},
+    main_prompts: struct {
+        question: question_prompt.QuestionPrompt = .{},
     } = .{},
     skills: skill_runtime.Runtime = .{},
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.testing.allocator, "/v1/models"),
@@ -4739,7 +4742,7 @@ const CoordinatorTestApp = struct {
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
         self.agent().approval_prompt.deinit(self.alloc);
-        self.agent().question_prompt.deinit(self.alloc);
+        self.main_prompts.question.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
         self.workspace_identity.deinit(self.alloc);
         self.agent().pending_images.deinit(self.alloc);
@@ -6925,13 +6928,13 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "What should fx do next?", .options = &options },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Inspect repo state"));
 
-    app.agent().question_prompt.discard(alloc, "test_cleanup");
+    app.main_prompts.question.discard(alloc, "test_cleanup");
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
@@ -7870,7 +7873,7 @@ test "core.app_render_runtime question prompt exits the full transcript screen b
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "What should fx do next?", .options = &options },
     };
-    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    try app.main_prompts.question.syncFrom(alloc, &entries);
 
     app.shell.render_requests.request(.modal);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());

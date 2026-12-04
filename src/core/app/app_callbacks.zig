@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -590,8 +591,8 @@ pub fn Bindings(comptime App: type) type {
                 agent.approval_prompt.isActive()
             else
                 false;
-            const question = if (comptime agents.hasAgentField(App, "question_prompt"))
-                agent.question_prompt.isActive()
+            const question = if (comptime agent_prompts.has(App, "question"))
+                agent_prompts.of(app, agent).question.isActive()
             else
                 false;
             const api_key = if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "apiKeyEntryActive"))
@@ -3669,6 +3670,7 @@ test "eb03: copyOwnedSteering preserves input_id across arena copy" {
 const CallbackSessionApp = struct {
     alloc: Allocator,
     main_agent: agents.Agent = .{},
+    main_prompts: agent_prompts.AgentPrompts = .{},
     shell: FakeShell = .{},
     pacer: FakePacer = .{},
     selected_model: std.ArrayList(u8) = .empty,
@@ -4063,14 +4065,16 @@ const CommitSplitTestApp = struct {
                 return false;
             }
         } = .{},
-        question_prompt: struct {
+        change_tracker: change_tracker_mod.ChangeTracker = .{},
+    } = .{},
+    main_prompts: struct {
+        question: struct {
             pub fn isActive(_: *const @This()) bool {
                 return false;
             }
             pub fn syncFrom(_: *@This(), _: Allocator, _: anytype) !void {}
             pub fn discard(_: *@This(), _: Allocator, _: []const u8) void {}
         } = .{},
-        change_tracker: change_tracker_mod.ChangeTracker = .{},
     } = .{},
     input_runtime: core_input_runtime.Runtime = .{},
     shell: transcript_runtime.TranscriptRuntime = .{},
