@@ -3246,25 +3246,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentati
     // Set from each turn's own ending, so a later turn in the same prompt
     // never keeps an earlier one's value.
     ctx.turn_kept = disposition == .kept_failure;
-    if (disposition == .length_limited) {
-        ctx.stop_reason = .max_output_tokens;
-    } else if (disposition == .step_limited) {
-        // The turn keeps its prompt and tool calls for a follow-up, so it is
-        // not a refusal, which ACP drops from the next prompt
-        // (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut).
-        ctx.stop_reason = .max_model_turns;
-    } else if (disposition == .kept_failure) {
-        // fx saved this failed turn, so the next prompt holds it. ACP drops a
-        // refused turn from the next prompt, so the turn ends with end_turn
-        // (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut).
-        ctx.stop_reason = .end_turn;
-    } else if (outcome == .failed or outcome == .paused) {
-        ctx.stop_reason = .refused;
-    } else if (outcome == .completed) {
-        // A refused turn earlier in the same prompt must not carry over: the
-        // answer is the last turn's (`tests/tla/acp/AcpStopReasons.tla`).
-        ctx.stop_reason = .end_turn;
-    }
+    ctx.stop_reason = turn_messages.turnStopReason(ctx.stop_reason, outcome, disposition);
     turn_messages.endTurn(&ctx.updates, outcome, ctx.session.turn.cancel_flag.load(.seq_cst));
 }
 

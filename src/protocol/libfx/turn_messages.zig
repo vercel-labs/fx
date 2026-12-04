@@ -319,6 +319,30 @@ pub fn startCall(updates: *TurnUpdates, host: Host, arena: Allocator, call: Tool
     return id;
 }
 
+/// The stop reason the prompt's answer takes from a turn's end, given
+/// `current`, the answer's reason so far in the same prompt: an interrupted
+/// turn keeps it (`tests/tla/acp/AcpStopReasons.tla`).
+pub fn turnStopReason(
+    current: acp_types.StopReason,
+    outcome: types.TurnPresentationOutcome,
+    disposition: ?types.ProviderCompletionDisposition,
+) acp_types.StopReason {
+    if (disposition == .length_limited) return .max_output_tokens;
+    // The turn keeps its prompt and tool calls for a follow-up, so it is
+    // not a refusal, which ACP drops from the next prompt
+    // (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut).
+    if (disposition == .step_limited) return .max_model_turns;
+    // fx saved this failed turn, so the next prompt holds it. ACP drops a
+    // refused turn from the next prompt, so the turn ends with end_turn
+    // (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut).
+    if (disposition == .kept_failure) return .end_turn;
+    if (outcome == .failed or outcome == .paused) return .refused;
+    // A refused turn earlier in the same prompt must not carry over: the
+    // answer is the last turn's (`tests/tla/acp/AcpStopReasons.tla`).
+    if (outcome == .completed) return .end_turn;
+    return current;
+}
+
 /// The turn's end: the core reports no more tool events once a turn
 /// finishes, so close what it left open, as the terminal transcript does at
 /// the same point.
