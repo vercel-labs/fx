@@ -372,8 +372,10 @@ const ClipboardTestFakeApp = struct {
         pending_images: TestStd.ArrayList(TestTypes.ImageAttachment) = .empty,
         question_prompt: TestQuestionPrompt.QuestionPrompt = .{},
         approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
-        wait_card_prompt: TestWaitCard.WaitCardPrompt = .{},
         session_persistence: TestSessionRuntime.Persistence = .{},
+    } = .{},
+    main_prompts: struct {
+        wait_card: TestWaitCard.WaitCardPrompt = .{},
     } = .{},
     next_image_id_counter: usize = 1,
     notice_count: usize = 0,
@@ -607,7 +609,7 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     defer app.deinit();
     app.attachWriteSink();
     try enterTestSignIn(&app, true);
-    app.main_agent.wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
@@ -616,7 +618,7 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     // goes out and the code entry behind it stays closed.
     try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
-    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try TestStd.testing.expect(app.main_prompts.wait_card.isActive());
 }
 
 const TestPromptOverPicker = enum { freeform_question, amending_approval };
@@ -829,7 +831,7 @@ test "terminal clipboard paste event into the key field answers no card that sho
     );
 
     // A card shows after fx asked for the text and before the text came.
-    app.main_agent.wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
     deliverTestClipboardPacket(&app, "type=read:status=OK");
     try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-1\r");
     deliverTestClipboardPacket(&app, "type=read:status=DONE");
@@ -837,7 +839,7 @@ test "terminal clipboard paste event into the key field answers no card that sho
 
     // The paste was the key field's from its start, so its text goes there
     // and its Enter submits nothing; the card is still waiting.
-    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try TestStd.testing.expect(app.main_prompts.wait_card.isActive());
     try TestStd.testing.expect(app.auth.apiKeyEntryActive());
     try TestStd.testing.expectEqualStrings("sk-1", app.auth.api_key_input.items);
     try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);

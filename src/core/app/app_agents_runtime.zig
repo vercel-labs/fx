@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const question_prompt = @import("../../host/agent/question_prompt.zig");
 const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const wait_card = @import("../../host/agent/wait_card.zig");
@@ -78,6 +79,8 @@ pub const ChildAgent = struct {
     /// The child's session id. Owned.
     id: []u8,
     agent: agents.Agent = .{},
+    /// The prompts the person answers for this agent.
+    prompts: agent_prompts.AgentPrompts = .{},
     screen: ScreenSlot = .{},
     /// Slot-thread turns bound to this agent's worker. The agent is freed
     /// only once none is left.
@@ -1484,7 +1487,7 @@ pub fn Runtime(comptime App: type) type {
             if (alternateScreenOwned(app)) return;
             const borrower = instanceOnScreen(app) orelse return;
             if (viewPickerHoldsItem(app)) return;
-            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
+            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or agent_prompts.of(app, borrower).wait_card.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
@@ -1621,7 +1624,7 @@ pub fn Runtime(comptime App: type) type {
         fn lendWaitCard(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
             if (child.wait_asked == 0) return;
             const status = waitStatusOf(app, child) orelse return;
-            _ = borrower.wait_card_prompt.sync(child.wait_asked, status, child.displayName());
+            _ = agent_prompts.of(app, borrower).wait_card.sync(child.wait_asked, status, child.displayName());
             app.wait_card_lender = child;
             debug_trace.eventf("host", "wait_card_lent", .{}, "agent={s}", .{child.id});
         }
@@ -1630,7 +1633,7 @@ pub fn Runtime(comptime App: type) type {
         /// subagent that waits.
         pub fn returnWaitCard(app: *App) ?*ChildAgent {
             const child = app.wait_card_lender orelse return null;
-            rootInstance(app, child).wait_card_prompt.clear();
+            agent_prompts.of(app, rootInstance(app, child)).wait_card.clear();
             app.wait_card_lender = null;
             app.shell.render_requests.request(.modal);
             return child;
@@ -1655,7 +1658,7 @@ pub fn Runtime(comptime App: type) type {
                 _ = returnWaitCard(app);
                 return;
             };
-            if (borrower.wait_card_prompt.sync(child.wait_asked, status, child.displayName())) {
+            if (agent_prompts.of(app, borrower).wait_card.sync(child.wait_asked, status, child.displayName())) {
                 app.shell.render_requests.request(.modal);
             }
         }
@@ -1668,7 +1671,7 @@ pub fn Runtime(comptime App: type) type {
             const borrower = rootInstance(app, child);
             if (instanceOnScreen(app) != borrower) return false;
             if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return false;
-            if (borrower.wait_card_prompt.asked != child.wait_asked) return false;
+            if (agent_prompts.of(app, borrower).wait_card.asked != child.wait_asked) return false;
             return childWaitsForCard(app, child);
         }
 
@@ -1703,10 +1706,10 @@ pub fn Runtime(comptime App: type) type {
         /// footer. The alternate screen does, so the card waits for it to
         /// close (`tests/tla/subagent/ViewWaits.tla` HeldUnderAltScreen).
         pub fn waitCardFor(app: *const App, agent: *const AppAgent) ?*const wait_card.WaitCardPrompt {
-            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
+            if (comptime agent_prompts.has(App, "wait_card")) {
                 if (alternateScreenOwned(app)) return null;
-                if (!agent.wait_card_prompt.isActive()) return null;
-                return &agent.wait_card_prompt;
+                if (!agent_prompts.of(app, agent).wait_card.isActive()) return null;
+                return &agent_prompts.of(app, agent).wait_card;
             }
             return null;
         }

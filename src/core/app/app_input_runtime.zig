@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_o_byte: u8 = 15;
 const ctrl_p_byte: u8 = 16;
@@ -718,8 +719,8 @@ pub fn Runtime(comptime App: type) type {
         /// question, transcript, agents, pickers, menus, and an open model
         /// picker all keep their own keys.
         fn composerOwnsKeyboard(app: *App, agent: *AppAgent) bool {
-            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
-                if (agent.wait_card_prompt.isActive()) return false;
+            if (comptime agent_prompts.has(App, "wait_card")) {
+                if (agent_prompts.of(app, agent).wait_card.isActive()) return false;
             }
             if (terminalPasteActive(app)) return false;
             if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
@@ -1389,8 +1390,8 @@ pub fn Runtime(comptime App: type) type {
 
             if (try full_transcript_rt.routeComposerAction(app, agents.screenAgentOf(app), resolved)) return .done;
 
-            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
-                const card = &agents.screenAgentOf(app).wait_card_prompt;
+            if (comptime agent_prompts.has(App, "wait_card")) {
+                const card = &agent_prompts.of(app, agents.screenAgentOf(app)).wait_card;
                 if (card.isActive() and !agentsMenuActive(app)) {
                     switch (resolved) {
                         .cursor_up => {
@@ -1605,8 +1606,8 @@ pub fn Runtime(comptime App: type) type {
                 }
                 return true;
             }
-            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
-                const card = &agent.wait_card_prompt;
+            if (comptime agent_prompts.has(App, "wait_card")) {
+                const card = &agent_prompts.of(app, agent).wait_card;
                 if (card.isActive()) {
                     switch (waitCardKey(byte, raw.question_action)) {
                         .choose => |index| {
@@ -1700,8 +1701,8 @@ pub fn Runtime(comptime App: type) type {
         /// on it (`src/ui/input/runtime.zig:141`), so the card cancels too.
         fn composerOwnsKeys(app: *App, agent: *AppAgent) bool {
             if (agent.approval_prompt.isActive() or agent.question_prompt.isActive()) return false;
-            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
-                if (agent.wait_card_prompt.isActive()) return false;
+            if (comptime agent_prompts.has(App, "wait_card")) {
+                if (agent_prompts.of(app, agent).wait_card.isActive()) return false;
             }
             if (provider_picker_runtime.Runtime(App).hasQuery(app)) return false;
             if (inlinePickerTakesEnter(app)) return false;
@@ -2604,8 +2605,8 @@ pub fn Runtime(comptime App: type) type {
         /// Whether a subagent's wait card holds the keys. The agent list open
         /// over the card takes them instead, its search box in the composer.
         fn waitCardHoldsKeys(app: *App, agent: *AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "wait_card_prompt")) return false;
-            return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
+            if (comptime !agent_prompts.has(App, "wait_card")) return false;
+            return agent_prompts.of(app, agent).wait_card.isActive() and !agentsMenuActive(app);
         }
 
         /// Whether the sign-in or key picker takes `action` as its key. A
@@ -3796,8 +3797,8 @@ pub fn Runtime(comptime App: type) type {
             }
             // Esc on the wait card ends that subagent's turn, and touches
             // nothing of the view's own agent.
-            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
-                if (agent.wait_card_prompt.isActive()) {
+            if (comptime agent_prompts.has(App, "wait_card")) {
+                if (agent_prompts.of(app, agent).wait_card.isActive()) {
                     _ = try answerWaitCard(app, .cancel);
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "wait_card");
@@ -4599,10 +4600,12 @@ const RoutingFakeApp = struct {
         total_input_tokens: u64 = 0,
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
         question_prompt: question_prompt.QuestionPrompt = .{},
-        wait_card_prompt: wait_card.WaitCardPrompt = .{},
         session_persistence: app_session_runtime.Persistence = .{},
         worker: RoutingWorker = .{},
         stream: types.StreamState = .{},
+    } = .{},
+    main_prompts: struct {
+        wait_card: wait_card.WaitCardPrompt = .{},
     } = .{},
     next_image_id_counter: usize = 1,
     selected_model: std.ArrayList(u8) = .empty,
@@ -4701,7 +4704,7 @@ const RoutingFakeApp = struct {
     pub fn answerWaitCard(self: *RoutingFakeApp, choice: wait_card.Choice) !bool {
         self.last_wait_card_choice = choice;
         self.wait_card_answers += 1;
-        self.main_agent.wait_card_prompt.clear();
+        self.main_prompts.wait_card.clear();
         return true;
     }
 
@@ -11461,7 +11464,7 @@ test "FXC-2133: wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/A
         app.permission_engine.mode = .auto;
         app.setGatewayControls("test/model", &routing_cycle_efforts, false);
         try app.input_runtime.textReplacementState().replace(alloc, "keep draft");
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         // Shift+Tab must not toggle permission mode behind the card.
         _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, RoutingFakeApp.input_byte_limit);
@@ -11481,17 +11484,17 @@ test "FXC-2133: wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/A
         try feedRoutingBytes(&app, "\x1b[13;2u");
         try feedRoutingBytes(&app, "\x1b\r");
         try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
-        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expect(app.main_prompts.wait_card.isActive());
     }
 
     // Super+R (.open_all_sessions) with an empty draft must not open the session picker behind the card.
     {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
         _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(!app.agent().session_persistence.session_picker.active);
-        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expect(app.main_prompts.wait_card.isActive());
     }
 }
 
@@ -11499,7 +11502,7 @@ test "FXC-2133: waitCardHoldsKeys yields to agent list and empty-draft Ctrl+D be
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
     try std.testing.expectEqual(true, Runtime(RoutingFakeApp).waitCardHoldsKeys(&app, (&app).agent()));
 
     // Empty-draft Ctrl+D (raw and Kitty) must not quit fx behind the card.
@@ -11507,7 +11510,7 @@ test "FXC-2133: waitCardHoldsKeys yields to agent list and empty-draft Ctrl+D be
     try std.testing.expectEqual(false, app.should_exit);
     try feedRoutingBytes(&app, "\x1b[100;5u");
     try std.testing.expectEqual(false, app.should_exit);
-    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    try std.testing.expect(app.main_prompts.wait_card.isActive());
 
     // When the agent list opens over the card, waitCardHoldsKeys yields so
     // the list owns the keys.
@@ -11517,14 +11520,15 @@ test "FXC-2133: waitCardHoldsKeys yields to agent list and empty-draft Ctrl+D be
                 open: bool = false,
             } = .{},
         } = .{},
-        main_agent: struct {
-            wait_card_prompt: wait_card.WaitCardPrompt = .{},
+        main_agent: struct {} = .{},
+        main_prompts: struct {
+            wait_card: wait_card.WaitCardPrompt = .{},
         } = .{},
 
         pub fn openAgentsMenu(_: *@This()) !void {}
     };
     var card_app: AgentsMenuWaitCardApp = .{};
-    card_app.main_agent.wait_card_prompt.active = true;
+    card_app.main_prompts.wait_card.active = true;
     try std.testing.expectEqual(true, Runtime(AgentsMenuWaitCardApp).waitCardHoldsKeys(&card_app, &card_app.main_agent));
     card_app.instances.agents_menu.open = true;
     try std.testing.expectEqual(false, Runtime(AgentsMenuWaitCardApp).waitCardHoldsKeys(&card_app, &card_app.main_agent));
@@ -11545,13 +11549,13 @@ test "FXC-2247: wait card holds Shift+Tab before hidden catalog menu cyclers" {
         app.input_runtime.settings_menu.open();
         app.input_runtime.usage_menu.active = true;
         app.input_runtime.usage_menu.period = .today;
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         try feedRoutingBytes(&app, "\x1b[Z");
         try std.testing.expectEqual(@import("../config/settings_catalog.zig").Category.all, app.input_runtime.settings_menu.category);
         try std.testing.expectEqual(usage.Period.today, app.input_runtime.usage_menu.period);
         try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
-        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expect(app.main_prompts.wait_card.isActive());
     }
 
     {
@@ -11560,7 +11564,7 @@ test "FXC-2247: wait card holds Shift+Tab before hidden catalog menu cyclers" {
         app.permission_engine.mode = .auto;
         app.input_runtime.usage_menu.active = true;
         app.input_runtime.usage_menu.period = .today;
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         try feedRoutingBytes(&app, "\x1b[Z");
         try std.testing.expectEqual(usage.Period.today, app.input_runtime.usage_menu.period);
@@ -11587,7 +11591,7 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
         defer app.deinit();
         app.input_runtime.usage_menu.active = true;
         app.input_runtime.usage_menu.period = .today;
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         try feedRoutingBytes(&app, "\x1b[D");
         try feedRoutingBytes(&app, "\x1b[C");
@@ -11601,7 +11605,7 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
         defer app.deinit();
         app.input_runtime.settings_menu.open();
         app.input_runtime.settings_menu.category = .agent;
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         try feedRoutingBytes(&app, "\x1b[D");
         try feedRoutingBytes(&app, "\x1b[C");
@@ -11625,13 +11629,15 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
             shell: transcript_runtime.TranscriptRuntime = .{},
             pacer: RoutingPacer = .{},
             main_agent: struct {
-                wait_card_prompt: wait_card.WaitCardPrompt = .{},
                 question_prompt: question_prompt.QuestionPrompt = .{},
                 approval_prompt: approval_prompt.ApprovalPrompt = .{},
                 effort: types.ReasoningEffort = .auto,
                 pending_images: std.ArrayList(types.ImageAttachment) = .empty,
                 stream: types.StreamState = .{},
                 worker: RoutingWorker = .{},
+            } = .{},
+            main_prompts: struct {
+                wait_card: wait_card.WaitCardPrompt = .{},
             } = .{},
             mcp: McpState = .{},
 
@@ -11729,7 +11735,7 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
         defer app.model_cache.deinit();
         defer app.auth.deinit(alloc);
         defer app.selected_model.deinit(alloc);
-        app.main_agent.wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         _ = try Runtime(McpWaitCardApp).routeResolvedEscapeAction(&app, .cursor_left, .{ .move = .{ .kind = .character_left } }, null, null, false, 4096);
         _ = try Runtime(McpWaitCardApp).routeResolvedEscapeAction(&app, .cursor_right, .{ .move = .{ .kind = .character_right } }, null, null, false, 4096);
@@ -11755,11 +11761,11 @@ test "FXC-2247: wait card holds Ctrl+R before hidden usage menu reload" {
     defer app.deinit();
     app.input_runtime.usage_menu.active = true;
     app.input_runtime.usage_menu.period = .today;
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
 
     try Runtime(RoutingFakeApp).handleByte(&app, ctrl_r_byte, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 0), app.usage_reload_count);
-    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    try std.testing.expect(app.main_prompts.wait_card.isActive());
 
     debug_trace.shutdown();
     const trace = try readTraceFileForTest(alloc, trace_path);
@@ -11779,7 +11785,7 @@ test "FXC-2247: wait card holds Left and Right before hidden /statusline menu wh
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.input_runtime.statusline_menu.open();
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         try feedRoutingBytes(&app, "\x1b[D");
         try feedRoutingBytes(&app, "\x1b[C");
@@ -11787,7 +11793,7 @@ test "FXC-2247: wait card holds Left and Right before hidden /statusline menu wh
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.statusline_menu.selected_index);
         try std.testing.expect(!app.statusline_context);
         try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
-        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expect(app.main_prompts.wait_card.isActive());
     }
 
     // Full-transcript overlay still owns Left before the wait-card guard.
@@ -11800,13 +11806,13 @@ test "FXC-2247: wait card holds Left and Right before hidden /statusline menu wh
         try Runtime(RoutingFakeApp).handleByte(&app, ctrl_o_byte, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
         app.input_runtime.statusline_menu.open();
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         try feedRoutingBytes(&app, "\x1b[D");
         try feedRoutingBytes(&app, "\x1b[C");
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
         try std.testing.expect(app.input_runtime.statusline_menu.active);
-        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expect(app.main_prompts.wait_card.isActive());
     }
 
     debug_trace.shutdown();
@@ -11827,14 +11833,14 @@ test "FXC-2247: wait card holds Left and Right before hidden /info panel" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     app.input_runtime.info_panel.active = true;
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
 
     try feedRoutingBytes(&app, "\x1b[D");
     try feedRoutingBytes(&app, "\x1b[C");
     try std.testing.expect(app.input_runtime.info_panel.active);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.info_panel.scroll);
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
-    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    try std.testing.expect(app.main_prompts.wait_card.isActive());
 
     debug_trace.shutdown();
     const trace = try readTraceFileForTest(alloc, trace_path);
@@ -11854,14 +11860,14 @@ test "FXC-2247: wait card holds Left and Right before hidden /workspace menu" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     app.input_runtime.workspace_menu.open();
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
 
     try feedRoutingBytes(&app, "\x1b[D");
     try feedRoutingBytes(&app, "\x1b[C");
     try std.testing.expect(app.input_runtime.workspace_menu.active);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.workspace_menu.selected_index);
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
-    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    try std.testing.expect(app.main_prompts.wait_card.isActive());
 
     debug_trace.shutdown();
     const trace = try readTraceFileForTest(alloc, trace_path);
@@ -11907,11 +11913,11 @@ test "FXC-2429: wait card over hidden /statusline and /status takes Down and Ent
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.input_runtime.statusline_menu.open();
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         try feedRoutingBytes(&app, "\x1b[B");
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.statusline_menu.selected_index);
-        try std.testing.expectEqual(wait_card.Choice.sign_in, app.agent().wait_card_prompt.highlighted().?);
+        try std.testing.expectEqual(wait_card.Choice.sign_in, app.main_prompts.wait_card.highlighted().?);
         try feedRoutingBytes(&app, "\r");
         try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
         try std.testing.expectEqual(wait_card.Choice.sign_in, app.last_wait_card_choice.?);
@@ -11920,21 +11926,21 @@ test "FXC-2429: wait card over hidden /statusline and /status takes Down and Ent
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.input_runtime.statusline_menu.open();
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         try feedRoutingBytes(&app, "\x1bOB");
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.statusline_menu.selected_index);
-        try std.testing.expectEqual(wait_card.Choice.sign_in, app.agent().wait_card_prompt.highlighted().?);
+        try std.testing.expectEqual(wait_card.Choice.sign_in, app.main_prompts.wait_card.highlighted().?);
     }
     {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.input_runtime.info_panel.open(try hiddenStatusPanelForTest(alloc));
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         try feedRoutingBytes(&app, "\x1b[B");
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.info_panel.scroll);
-        try std.testing.expectEqual(wait_card.Choice.sign_in, app.agent().wait_card_prompt.highlighted().?);
+        try std.testing.expectEqual(wait_card.Choice.sign_in, app.main_prompts.wait_card.highlighted().?);
         try feedRoutingBytes(&app, "\r");
         try std.testing.expectEqual(wait_card.Choice.sign_in, app.last_wait_card_choice.?);
     }
@@ -11950,11 +11956,11 @@ test "FXC-2429: wait card over hidden /statusline lets Ctrl+O open the full tran
     defer app.deinit();
     app.shell.stdout_file = sink;
     app.input_runtime.statusline_menu.open();
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
 
     try feedRoutingBytes(&app, &.{ctrl_o_byte});
     try std.testing.expect(app.terminal.fullTranscriptScreenActive());
-    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    try std.testing.expect(app.main_prompts.wait_card.isActive());
 }
 
 test "FXC-2429: wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+T, Super+R, and Shift+Enter with a trace" {
@@ -11969,7 +11975,7 @@ test "FXC-2429: wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+
     defer app.deinit();
     app.permission_engine.mode = .auto;
     app.input_runtime.statusline_menu.open();
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
     const effort_before = app.agent().effort;
 
     try feedRoutingBytes(&app, "\x1b[Z");
@@ -11985,7 +11991,7 @@ test "FXC-2429: wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+
     try std.testing.expect(app.input_runtime.statusline_menu.active);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.statusline_menu.selected_index);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    try std.testing.expect(app.main_prompts.wait_card.isActive());
 
     debug_trace.shutdown();
     const trace = try readTraceFileForTest(alloc, trace_path);
@@ -12036,12 +12042,12 @@ test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.input_runtime.settings_menu.open();
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(app.input_runtime.settings_menu.active);
         try std.testing.expect(!app.agent().session_persistence.session_picker.active);
-        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expect(app.main_prompts.wait_card.isActive());
     }
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -12049,12 +12055,12 @@ test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held
         const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
         points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
         app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 0 };
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(app.agent().session_persistence.fork_menu.active());
         try std.testing.expect(!app.agent().session_persistence.session_picker.active);
-        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expect(app.main_prompts.wait_card.isActive());
     }
 
     debug_trace.shutdown();
@@ -12083,11 +12089,11 @@ test "FXC-2484: wait card over hidden /workspace takes Down and Enter for its ow
     defer app.deinit();
     app.workspace_access = try app_workspace_runtime.Access.init(alloc, primary, &.{ saved_a, saved_b }, &.{}, false);
     app.input_runtime.workspace_menu.open();
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
 
     try feedRoutingBytes(&app, "\x1b[B");
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.workspace_menu.selected_index);
-    try std.testing.expectEqual(wait_card.Choice.sign_in, app.agent().wait_card_prompt.highlighted().?);
+    try std.testing.expectEqual(wait_card.Choice.sign_in, app.main_prompts.wait_card.highlighted().?);
     try feedRoutingBytes(&app, "\r");
     try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
     try std.testing.expectEqual(wait_card.Choice.sign_in, app.last_wait_card_choice.?);
@@ -12893,7 +12899,7 @@ test "app_input_runtime keys behind a wait card move no hidden picker, close no 
         try openRoutingAuthPicker(&app);
         try app.input_runtime.textReplacementState().replace(alloc, "ab");
         app.input_runtime.edit_state.cursor = 1;
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
 
         try feedRoutingBytes(&app, bytes);
 
@@ -12901,17 +12907,17 @@ test "app_input_runtime keys behind a wait card move no hidden picker, close no 
         try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
         try std.testing.expect(app.auth.pickerView().active);
         // Ctrl+J is no Enter: the card keeps its question.
-        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+        try std.testing.expect(app.main_prompts.wait_card.isActive());
         try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
     }
 
     // Enter still answers the card with its highlighted choice.
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
     try feedRoutingBytes(&app, "\r");
     try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
-    try std.testing.expect(!app.agent().wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
 }
 
 test "app_input_runtime a paste behind a wait card is dropped, and a sign-in code still pastes" {
@@ -12919,7 +12925,7 @@ test "app_input_runtime a paste behind a wait card is dropped, and a sign-in cod
     const paste_rt = input_paste_runtime.PasteEditRuntime(RoutingFakeApp);
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
     try std.testing.expectEqual(paste_framing.Owner.decision_prompt, paste_rt.pasteCaptureTarget(&app, (&app).agent(), RoutingFakeApp.input_byte_limit).owner);
 
     // A subagent's card can be lent while the sign-in code entry is open: the
@@ -12941,7 +12947,7 @@ test "app_input_runtime a wait card, question, or approval over the sign-in scre
         defer app.deinit();
         try enterPendingDecodedTestSignIn(&app, alloc);
         switch (prompt) {
-            .wait_card => app.agent().wait_card_prompt.active = true,
+            .wait_card => app.main_prompts.wait_card.active = true,
             .question => try activateRoutingDecision(&app, .question),
             .approval => try activateRoutingDecision(&app, .approval),
         }
@@ -12949,7 +12955,7 @@ test "app_input_runtime a wait card, question, or approval over the sign-in scre
             // Down moves the card's choice, and Tab, which would open the
             // sign-in's code entry, is the card's to drop.
             try feedRoutingBytes(&app, "\x1b[B");
-            try std.testing.expectEqual(@as(usize, 1), app.agent().wait_card_prompt.selected);
+            try std.testing.expectEqual(@as(usize, 1), app.main_prompts.wait_card.selected);
             try feedRoutingBytes(&app, "\t");
             try std.testing.expect(!app.auth.signInCodeEntryActive());
         }
@@ -12980,7 +12986,7 @@ test "app_input_runtime a paste over a wait card, question, or approval never an
                 .api_key_entry => app.auth.openApiKeyPicker(alloc),
             }
             switch (prompt) {
-                .wait_card => app.agent().wait_card_prompt.active = true,
+                .wait_card => app.main_prompts.wait_card.active = true,
                 .question => try activateRoutingDecision(&app, .question),
                 .approval => try activateRoutingDecision(&app, .approval),
             }
@@ -12991,7 +12997,7 @@ test "app_input_runtime a paste over a wait card, question, or approval never an
             switch (prompt) {
                 .wait_card => {
                     try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
-                    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+                    try std.testing.expect(app.main_prompts.wait_card.isActive());
                 },
                 .question => {
                     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
@@ -13032,7 +13038,7 @@ test "app_input_runtime a card that shows mid-paste over the key field or a devi
             // The paste starts while the picker shows, so the picker takes it.
             try feedRoutingBytes(&app, "\x1b[200~ab");
             switch (prompt) {
-                .wait_card => app.agent().wait_card_prompt.active = true,
+                .wait_card => app.main_prompts.wait_card.active = true,
                 .question => try activateRoutingDecision(&app, .question),
                 .approval => try activateRoutingDecision(&app, .approval),
             }
@@ -13044,8 +13050,8 @@ test "app_input_runtime a card that shows mid-paste over the key field or a devi
             switch (prompt) {
                 .wait_card => {
                     try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
-                    try std.testing.expect(app.agent().wait_card_prompt.isActive());
-                    try std.testing.expectEqual(@as(usize, 0), app.agent().wait_card_prompt.selected);
+                    try std.testing.expect(app.main_prompts.wait_card.isActive());
+                    try std.testing.expectEqual(@as(usize, 0), app.main_prompts.wait_card.selected);
                 },
                 .question => {
                     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
@@ -13077,7 +13083,7 @@ test "app_input_runtime a picker paste that never ends stops after a stall, so t
     try feedRoutingBytes(&app, "\x03");
     try std.testing.expect(!app.auth.apiKeyEntryActive());
 
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
     try feedRoutingBytes(&app, "\r");
 
     try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
@@ -13095,7 +13101,7 @@ test "app_input_runtime a picker paste that never ends does not follow the perso
 
     // The person opens the key field again, and a card shows over it.
     app.auth.openApiKeyPicker(alloc);
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
     try feedRoutingBytes(&app, "\r");
 
     try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
@@ -13107,12 +13113,12 @@ test "app_input_runtime a lone Esc that ends a read in a picker's paste never re
     defer app.deinit();
     app.auth.openApiKeyPicker(alloc);
     try feedRoutingBytes(&app, "\x1b[200~ab");
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
     // The read ends on an Esc, which only the escape timeout resolves.
     try feedRoutingBytes(&app, "\x1b");
     try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
 
-    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    try std.testing.expect(app.main_prompts.wait_card.isActive());
     try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
     try std.testing.expect(!app.agent().worker.cancel_requested);
 }
@@ -13152,7 +13158,7 @@ test "app_input_runtime an Esc in a sign-in paste that never ends closes no pick
             try openTestSignInPicker(&app, alloc, picker);
             try feedRoutingBytes(&app, "\x1b[200~ab");
             try feedRoutingBytes(&app, esc);
-            app.agent().wait_card_prompt.active = true;
+            app.main_prompts.wait_card.active = true;
 
             // The end marker never comes, so the paste stalls and ends.
             try passStalledSignInPaste(&app);
@@ -13174,7 +13180,7 @@ test "app_input_runtime a sign-in that closes by itself during a paste that neve
     // The sign-in fails or finishes on its own, with no key pressed.
     _ = app.auth.popPickerStage(alloc);
     try std.testing.expect(!app.auth.signInEntryActive());
-    app.agent().wait_card_prompt.active = true;
+    app.main_prompts.wait_card.active = true;
 
     try passStalledSignInPaste(&app);
     try feedRoutingBytes(&app, "\r");
@@ -13189,14 +13195,14 @@ test "app_input_runtime a sign-in paste whose first read holds Ctrl+C answers no
         defer app.deinit();
         try openTestSignInPicker(&app, alloc, picker);
         try feedRoutingBytes(&app, "\x1b[200~ab\x03");
-        app.agent().wait_card_prompt.active = true;
+        app.main_prompts.wait_card.active = true;
         // Typed, `1` then Enter would answer the card. They are the rest of
         // the paste.
         try feedRoutingBytes(&app, "1\r\x1b[201~");
 
         try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
-        try std.testing.expect(app.agent().wait_card_prompt.isActive());
-        try std.testing.expectEqual(@as(usize, 0), app.agent().wait_card_prompt.selected);
+        try std.testing.expect(app.main_prompts.wait_card.isActive());
+        try std.testing.expectEqual(@as(usize, 0), app.main_prompts.wait_card.selected);
 
         // The paste is over, so a typed Enter is the card's.
         try feedRoutingBytes(&app, "\r");

@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("core/agents/agents.zig");
+const agent_prompts = @import("core/app/agent_prompts.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
@@ -670,6 +671,9 @@ const App = struct {
     clipboard_read: clipboard_read_mod.Runtime = .{},
     /// The main conversation's own state.
     main_agent: agents.Agent = .{},
+    /// The prompts the person answers for main. `agent_prompts.zig` finds
+    /// them, and each child agent's, for an agent.
+    main_prompts: agent_prompts.AgentPrompts = .{},
     /// The agent the main loop is working for. Null means main, so `App` can
     /// move by value before the loop starts; a visit to main while a
     /// subagent is on screen points it at `main_agent`. Read only through
@@ -12199,9 +12203,9 @@ test "wait card: a hidden subagent's wait is lent to the view that owns it, and 
     // and the card keeps the reason without the keys.
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expectEqualStrings("writer", app.main_agent.wait_card_prompt.nameText());
-    try std.testing.expectEqualStrings("The provider rejected this request", app.main_agent.wait_card_prompt.reasonText());
+    try std.testing.expect(app.main_prompts.wait_card.isActive());
+    try std.testing.expectEqualStrings("writer", app.main_prompts.wait_card.nameText());
+    try std.testing.expectEqualStrings("The provider rejected this request", app.main_prompts.wait_card.reasonText());
     // The card takes the keys, so the subagent's own prompt stays empty.
     try std.testing.expect(!writer.agent.question_prompt.isActive());
 
@@ -12214,10 +12218,10 @@ test "wait card: a hidden subagent's wait is lent to the view that owns it, and 
     // back and that view shows nothing of it. The footer names it there.
     try App.AgentsAppRuntime.show(&app, instance);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!instance.agent.wait_card_prompt.isActive());
+    try std.testing.expect(!instance.prompts.wait_card.isActive());
     try std.testing.expectEqualStrings("writer needs you", app.hiddenAgentWaitingNote(&buf));
     try std.testing.expectEqual(app_agents_runtime.Busiest.needs_you, App.AgentsAppRuntime.busiest(&app));
 
@@ -12253,17 +12257,17 @@ test "wait card: a newer wait, or a wait that ended, returns the copy" {
     try std.testing.expectEqual(@as(u64, 2), writer.wait_asked);
     App.AgentsAppRuntime.settleLentWaitCard(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expectEqual(@as(u64, 2), app.main_agent.wait_card_prompt.asked);
-    try std.testing.expectEqualStrings("Blocked by the content filter", app.main_agent.wait_card_prompt.reasonText());
+    try std.testing.expectEqual(@as(u64, 2), app.main_prompts.wait_card.asked);
+    try std.testing.expectEqualStrings("Blocked by the content filter", app.main_prompts.wait_card.reasonText());
 
     // The wait ends by itself: the row clears and the card follows it.
     _ = writer.screen.transcript.notebook.worker_status.clear();
     App.AgentsAppRuntime.settleLentWaitCard(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
 }
@@ -12293,7 +12297,7 @@ test "wait card: the view's own prompt and the alternate screen return the copy"
     try app.main_agent.question_prompt.syncFrom(alloc, &entries);
     App.AgentsAppRuntime.settleLentWaitCard(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
     try std.testing.expect(app.main_agent.question_prompt.isActive());
     // Nothing is lent over the view's own prompt.
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -12315,7 +12319,7 @@ test "wait card: the view's own prompt and the alternate screen return the copy"
     app.terminal.alternate_screen_owner = .none;
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expectEqualStrings("waiting 12s \u{b7} next try in 8s", app.main_agent.wait_card_prompt.detailText());
+    try std.testing.expectEqualStrings("waiting 12s \u{b7} next try in 8s", app.main_prompts.wait_card.detailText());
 }
 
 test "wait card: a row left by a finished turn never shows, and a live one does" {
@@ -12344,7 +12348,7 @@ test "wait card: a row left by a finished turn never shows, and a live one does"
     try std.testing.expect(app.wait_card_lender == null);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
 
     // A turn that waits again is live again, so the card returns.
     writer.agent.worker.worker_processing = true;
@@ -12420,7 +12424,7 @@ test "wait card: deinit gives the card back before a child's screen is freed" {
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expectEqualStrings("writer", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expectEqualStrings("writer", app.main_prompts.wait_card.nameText());
 
     // The view's copy points at the child that is about to be freed, so the
     // deinit gives it back first.
@@ -12430,8 +12434,8 @@ test "wait card: deinit gives the card back before a child's screen is freed" {
     }
     App.AgentsAppRuntime.deinitChildren(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expectEqualStrings("", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
+    try std.testing.expectEqualStrings("", app.main_prompts.wait_card.nameText());
 }
 
 test "wait card: each choice reaches the subagent that waits" {
@@ -12484,7 +12488,7 @@ test "wait card: each choice reaches the subagent that waits" {
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .stop));
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
 }
 
 test "wait card: the Enter after an answer reaches a picker that opened meanwhile" {
@@ -12619,7 +12623,7 @@ test "wait card: the picker opened for the subagent's wait keeps the card out of
     try std.testing.expect(app.model_choice_target == &payer.agent);
     App.AgentsAppRuntime.settleLentWaitCard(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
 }
@@ -12655,8 +12659,8 @@ test "wait card: the card comes back with its choices once the picker closes wit
     try std.testing.expect(app.model_choice_target == null);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == payer);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expectEqualStrings("payer", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expect(app.main_prompts.wait_card.isActive());
+    try std.testing.expectEqualStrings("payer", app.main_prompts.wait_card.nameText());
 }
 
 test "wait card: Ctrl+C over the card's model picker gives back a draft that reads /model and the card returns" {
@@ -13841,7 +13845,7 @@ test "wait card: the picker the subagent's own answer opened keeps the card back
     try payer.agent.worker.pushEvent(std.heap.c_allocator, .open_model_picker);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
 }
 
 test "wait card: a view's picker for one subagent lends no other item" {
@@ -13870,7 +13874,7 @@ test "wait card: a view's picker for one subagent lends no other item" {
     try app.openModelPickerFor(&payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
 }
 
 test "wait card: the view lends the oldest item again once the picker closes" {
@@ -13908,7 +13912,7 @@ test "wait card: the view lends the oldest item again once the picker closes" {
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == payer);
-    try std.testing.expectEqualStrings("payer", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expectEqualStrings("payer", app.main_prompts.wait_card.nameText());
 }
 
 test "wait card: a finished turn's row shows no card, and the footer names it" {
@@ -13933,7 +13937,7 @@ test "wait card: a finished turn's row shows no card, and the footer names it" {
     payer.agent.worker.worker_processing = false;
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_prompts.wait_card.isActive());
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("payer needs you", app.hiddenAgentWaitingNote(&buf));
 }

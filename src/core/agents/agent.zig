@@ -10,7 +10,6 @@ const context_contract = @import("../workspace/context_contract.zig");
 const diff = @import("../output/diff.zig");
 const approval_prompt = @import("../../host/permissions/approval_prompt.zig");
 const question_prompt = @import("../../host/agent/question_prompt.zig");
-const wait_card = @import("../../host/agent/wait_card.zig");
 const submission_state = @import("../../libfx/session/session.zig").submission_state;
 const session_runtime = @import("../../libfx/session/session.zig");
 const session_persistence = @import("../../libfx/session/session.zig").session_persistence;
@@ -38,9 +37,6 @@ pub const Agent = struct {
     stream: types.StreamState = .{},
     approval_prompt: approval_prompt.ApprovalPrompt = .{},
     question_prompt: question_prompt.QuestionPrompt = .{},
-    /// The card a view shows for a wait only the person can continue, while
-    /// the view holds it; empty on the subagent that waits.
-    wait_card_prompt: wait_card.WaitCardPrompt = .{},
     /// The work id the next prompt queued for this agent carries: main's
     /// message to a subagent, so its saved turn can be found. Set only
     /// while that prompt is queued. Borrowed.

@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_prompts = @import("agent_prompts.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
 const login_flow = @import("../auth/login_flow.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -158,9 +159,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         /// A subagent's wait card holds the keys, so a paste must not reach
         /// the composer it covers, nor an empty one read the clipboard.
-        fn waitCardActive(agent: *const AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "wait_card_prompt")) return false;
-            return agent.wait_card_prompt.isActive();
+        fn waitCardActive(app: *const App, agent: *const AppAgent) bool {
+            if (comptime !agent_prompts.has(App, "wait_card")) return false;
+            return agent_prompts.of(app, agent).wait_card.isActive();
         }
 
         fn forkMenuAsking(agent: *const AppAgent) bool {
@@ -205,7 +206,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             else if (authCodeEntryActive(app))
                 .auth_code
                 // After the code entry: a subagent's card can be lent while it is open.
-            else if (waitCardActive(agent))
+            else if (waitCardActive(app, agent))
                 .decision_prompt
             else if (authPickerEntryActive(app))
                 .auth_picker
