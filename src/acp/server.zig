@@ -8025,6 +8025,167 @@ pub fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     try state.writer.writeResponse(alloc, msg.id, "{}");
 }
 
+/// A provider switch's credential and model catalog, fetched by
+/// `prepareProviderSwitch` before the session's settings lock is taken.
+const ProviderFetch = struct {
+    credential: ?credentials.Credential,
+    catalog_provider: model_catalog.Provider,
+    access: credentials.CatalogAccess,
+    catalog: std.ArrayList(model_catalog.ModelCatalogEntry),
+};
+
+/// What `session/set_config_option` for `provider` carries from before the
+/// settings lock to the switch under it. `fetched` is null when the session
+/// already runs `target`.
+const ProviderPrep = struct {
+    target: model_provider.ProviderId,
+    fetched: ?ProviderFetch,
+
+    fn deinit(self: *ProviderPrep, alloc: Allocator) void {
+        if (self.fetched) |*fetched| {
+            if (fetched.credential) |*credential| credential.deinit(alloc);
+            model_catalog.freeModelCatalog(alloc, &fetched.catalog);
+        }
+        self.fetched = null;
+    }
+};
+
+/// Parses a provider switch and fetches the target's credential and model
+/// catalog, with no lock held, so that no other request on the session waits
+/// for the network. Writes the error answer and returns null when the request
+/// is rejected.
+fn prepareProviderSwitch(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+    value: []const u8,
+) !?ProviderPrep {
+    const parsed_provider = model_provider.parse(value) orelse {
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid provider" });
+        return null;
+    };
+    const target = parsed_provider.bind(state.configuredProviders()) catch {
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
+        return null;
+    };
+    const current = blk: {
+        session.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer session.settings_mutex.unlock(io_mod.getIo());
+        break :blk session.provider;
+    };
+    if (target.eql(current)) return ProviderPrep{ .target = target, .fetched = null };
+    if (host_target.is_wasm and !hostManagesRoute(state.host.cfg, target)) {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Subscription provider switching is unavailable in this WASM runtime",
+        });
+        return null;
+    }
+    const own_member = ownMember(state, session);
+    var staged_credential: ?credentials.Credential = if (state.host.cfg.auth_mode == .host_managed)
+        null
+    else if (hostManagesRoute(state.host.cfg, target))
+        hostManagedCredential()
+    else if (target == .gateway and state.host.cfg.credential_override != null)
+        credentials.Credential{
+            .token = try alloc.dupe(u8, state.host.cfg.credential_override.?),
+            .source = .ai_gateway_api_key,
+        }
+    else credential: {
+        const prepared = auth_runtime.prepareCredential(
+            alloc,
+            state.host.cfg.gateway_provider.oauth_transport,
+            state.host.cfg.secret_store,
+            target,
+            if (target == .gateway) own_member.gateway_source_preference else null,
+        ) catch |err| switch (err) {
+            error.GoogleSignInRequired => {
+                try state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_request,
+                    .message = credentials.google_sign_in_required_message,
+                });
+                return null;
+            },
+            error.GoogleSessionDamaged => {
+                try state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_request,
+                    .message = credentials.google_session_damaged_message,
+                });
+                return null;
+            },
+            else => return err,
+        };
+        break :credential prepared orelse {
+            try state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = missingCredentialMessage(target),
+            });
+            return null;
+        };
+    };
+    defer if (staged_credential) |*credential| credential.deinit(alloc);
+    if (staged_credential) |credential| if (!model_provider.authorizesCredential(target, credential.source)) {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Credential cannot authorize the selected provider",
+        });
+        return null;
+    };
+    const catalog_provider = catalogProviderFor(state.providerSet(), target) orelse {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Selected provider is unavailable in this host",
+        });
+        return null;
+    };
+    const access: credentials.CatalogAccess = if (state.host.cfg.auth_mode == .host_managed)
+        .host_managed
+    else
+        credentials.catalogAccessForCredentialAndAccount(
+            staged_credential.?.source,
+            staged_credential.?.token,
+            staged_credential.?.gatewayTeam(),
+            staged_credential.?.accountId(),
+        );
+    // Provider selection is independent of earlier prompt cancellation.
+    var catalog_cancel_flag = std.atomic.Value(bool).init(false);
+    const fetched = try catalog_provider.fetch(alloc, .{
+        .access = access,
+        .endpoint = state.host.cfg.gateway_models_path,
+        .cancel_flag = &catalog_cancel_flag,
+        .view = .picker,
+    });
+    var catalog = switch (fetched) {
+        .catalog => |catalog| catalog,
+        .failure => {
+            try state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = "Failed to load provider model catalog",
+            });
+            return null;
+        },
+    };
+    defer model_catalog.freeModelCatalog(alloc, &catalog);
+    if (target != .configured and catalog.items.len == 0) {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Provider returned no supported models",
+        });
+        return null;
+    }
+    const owned_credential = staged_credential;
+    staged_credential = null;
+    const owned_catalog = catalog;
+    catalog = .empty;
+    return ProviderPrep{ .target = target, .fetched = .{
+        .credential = owned_credential,
+        .catalog_provider = catalog_provider,
+        .access = access,
+        .catalog = owned_catalog,
+    } };
+}
+
 /// Handles `session/set_config_option`. The `mode` option is modeled in
 /// `tests/tla/acp/AcpPermissionModes.tla`, and `fast` and `ultrafast` in
 /// `tests/tla/acp/AcpSpeed.tla`.
@@ -8042,11 +8203,6 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     if (root != .object) return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Params must be object" });
     const target_session = (try requireParsedSessionTarget(state, alloc, msg.id, root)) orelse return;
     const own_member = ownMember(state, target_session);
-    // Held for every branch and the response, so a turn that publishes a
-    // renewed credential sees the settings either before or after this change.
-    target_session.settings_mutex.lockUncancelable(io_mod.getIo());
-    defer target_session.settings_mutex.unlock(io_mod.getIo());
-
     const config_id = blk: {
         if (root.object.get("configId")) |v| {
             if (v == .string) break :blk v.string;
@@ -8060,6 +8216,18 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         }
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing value" });
     };
+
+    // A provider switch's network work runs before the settings lock, so no
+    // other request on the session waits for it.
+    var provider_prep: ?ProviderPrep = null;
+    defer if (provider_prep) |*prep| prep.deinit(alloc);
+    if (std.mem.eql(u8, config_id, "provider")) {
+        provider_prep = (try prepareProviderSwitch(state, alloc, msg, target_session, value)) orelse return;
+    }
+    // Held for every branch and the response, so a turn that publishes a
+    // renewed credential sees the settings either before or after this change.
+    target_session.settings_mutex.lockUncancelable(io_mod.getIo());
+    defer target_session.settings_mutex.unlock(io_mod.getIo());
 
     if (std.mem.eql(u8, config_id, "model")) {
         const session = target_session;
@@ -8164,97 +8332,25 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
         if (!try speeds_kept) return;
     } else if (std.mem.eql(u8, config_id, "provider")) {
-        const parsed_provider = model_provider.parse(value) orelse
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_params,
-                .message = "Invalid provider",
-            });
-        const target = parsed_provider.bind(state.configuredProviders()) catch
-            return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
         const session = target_session;
-        if (!target.eql(session.provider)) {
-            if (host_target.is_wasm and !hostManagesRoute(state.host.cfg, target)) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Subscription provider switching is unavailable in this WASM runtime",
-                });
-            }
-            var staged_credential: ?credentials.Credential = if (state.host.cfg.auth_mode == .host_managed)
-                null
-            else if (hostManagesRoute(state.host.cfg, target))
-                hostManagedCredential()
-            else if (target == .gateway and state.host.cfg.credential_override != null)
-                credentials.Credential{
-                    .token = try alloc.dupe(u8, state.host.cfg.credential_override.?),
-                    .source = .ai_gateway_api_key,
-                }
-            else credential: {
-                const prepared = auth_runtime.prepareCredential(
-                    alloc,
-                    state.host.cfg.gateway_provider.oauth_transport,
-                    state.host.cfg.secret_store,
-                    target,
-                    if (target == .gateway) own_member.gateway_source_preference else null,
-                ) catch |err| switch (err) {
-                    error.GoogleSignInRequired => return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = credentials.google_sign_in_required_message,
-                    }),
-                    error.GoogleSessionDamaged => return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = credentials.google_session_damaged_message,
-                    }),
-                    else => return err,
-                };
-                break :credential prepared orelse
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = missingCredentialMessage(target),
-                    });
-            };
-            defer if (staged_credential) |*credential| credential.deinit(alloc);
-            if (staged_credential) |credential| if (!model_provider.authorizesCredential(target, credential.source)) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Credential cannot authorize the selected provider",
-                });
-            };
-            const catalog_provider = catalogProviderFor(state.providerSet(), target) orelse
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Selected provider is unavailable in this host",
-                });
-            const access: credentials.CatalogAccess = if (state.host.cfg.auth_mode == .host_managed)
-                .host_managed
-            else
-                credentials.catalogAccessForCredentialAndAccount(
-                    staged_credential.?.source,
-                    staged_credential.?.token,
-                    staged_credential.?.gatewayTeam(),
-                    staged_credential.?.accountId(),
-                );
-            // Provider selection is independent of earlier prompt cancellation.
-            var catalog_cancel_flag = std.atomic.Value(bool).init(false);
-            const fetched = try catalog_provider.fetch(alloc, .{
-                .access = access,
-                .endpoint = state.host.cfg.gateway_models_path,
-                .cancel_flag = &catalog_cancel_flag,
-                .view = .picker,
+        const prep = &provider_prep.?;
+        if (!prep.target.eql(session.provider)) {
+            // The switch fetched for this target before the lock. A request
+            // that changed the provider meanwhile leaves no fetch to adopt.
+            var fetched = prep.fetched orelse return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = "Session provider changed during the request; send it again",
             });
-            var catalog = switch (fetched) {
-                .catalog => |catalog| catalog,
-                .failure => return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Failed to load provider model catalog",
-                }),
-            };
+            prep.fetched = null;
+            const target = prep.target;
+            var staged_credential = fetched.credential;
+            fetched.credential = null;
+            defer if (staged_credential) |*credential| credential.deinit(alloc);
+            const catalog_provider = fetched.catalog_provider;
+            const access = fetched.access;
+            var catalog = fetched.catalog;
+            fetched.catalog = .empty;
             defer model_catalog.freeModelCatalog(alloc, &catalog);
-            if (target != .configured and catalog.items.len == 0) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Provider returned no supported models",
-                });
-            }
             var settings = if (state.host.cfg.home_override) |home|
                 try config_runtime.loadMergedSettingsFromHome(alloc, home, session.workspace_root)
             else
