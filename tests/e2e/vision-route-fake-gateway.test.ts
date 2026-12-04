@@ -4267,14 +4267,22 @@ describe("vision: agent trace headers", () => {
   test.skipIf(!tmuxAvailable())("the TUI's Vision requests name the main agent, and a hosted subagent with its parent", async () => {
     const root = createIsolatedRoot();
     copyFileSync(IMAGE_PATH, join(root.workspace, "logo.png"));
-    const gateway = startDynamicFakeGateway((body) => {
+    // The child's first answer waits until the test has seen main's turn end,
+    // so the child reads the image only after main stopped waiting for it.
+    let releaseChild!: () => void;
+    const childReleased = new Promise<void>((resolve) => { releaseChild = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
       if (isVision(body)) return sseText(visionResult(1, "FX LOGO"));
       if (body.includes(SUB_MARK)) {
         if (body.includes('"tui_child_vision"')) return sseText("TUI_CHILD_DONE");
+        await childReleased;
         return sseToolCall("vision", { paths: ["logo.png"], focus: "describe the image" }, "tui_child_vision");
       }
       if (body.includes("TUI_VISION_DELEGATE")) {
-        if (body.includes('"tui_delegate"')) return sseText("TUI_DELEGATE_DONE");
+        // The subagent runs in the background: main ends its turn, and the
+        // child's report starts main's next one.
+        if (body.includes("TUI_CHILD_DONE")) return sseText("TUI_DELEGATE_DONE");
+        if (body.includes('"tui_delegate"')) return sseText("TUI_WAITING_FOR_CHILD");
         return sseToolCall("subagent", { request: { action: "message", agent: "worker", message: "Describe logo.png." } }, "tui_delegate");
       }
       if (body.includes('"tui_main_vision"')) return sseText("TUI_MAIN_VISION_DONE");
@@ -4293,11 +4301,18 @@ describe("vision: agent trace headers", () => {
       await session.sendText("TUI_VISION_MAIN describe logo.png");
       await session.waitForReplyAndTurnEnd("TUI_MAIN_VISION_DONE", TIMEOUT);
       await session.sendText("TUI_VISION_DELEGATE now");
+      await session.waitForReplyAndTurnEnd("TUI_WAITING_FOR_CHILD", TIMEOUT);
+      releaseChild();
       await session.waitForReplyAndTurnEnd("TUI_DELEGATE_DONE", TIMEOUT * 2);
 
-      const mainId = gateway.requests.find((request) => !isVision(request.body) && !request.body.includes(SUB_MARK))!
-        .headers.get("x-session-id")!;
-      const childId = gateway.requests.find((request) => request.body.includes(SUB_MARK))!.headers.get("x-session-id")!;
+      const mainTurn = gateway.requests.find((request) => !isVision(request.body) && !request.body.includes(SUB_MARK));
+      const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK));
+      expect(mainTurn).toBeDefined();
+      expect(childTurn).toBeDefined();
+      const mainId = mainTurn!.headers.get("x-session-id");
+      const childId = childTurn!.headers.get("x-session-id");
+      expect(mainId).toBeTruthy();
+      expect(childId).toBeTruthy();
       expect(childId).not.toBe(mainId);
       const vision = gateway.requests.filter((request) => isVision(request.body));
       expect(vision).toHaveLength(2);

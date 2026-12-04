@@ -16059,16 +16059,19 @@ describe("acp: model-independent", () => {
           { type: "text", text: "Describe the image." },
           { type: "image", data: imageData, mimeType: "image/png" },
         ], TIMEOUT);
+        expect(prompt.promptResult.error).toBeUndefined();
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(3);
         const vision = gateway.requests[1]!;
         expect(vision.body).toContain('"type":"file"');
+        expect(vision.headers.get("ai-language-model-id")).toBe("google/gemini-2.5-flash");
         expect({
           session: vision.headers.get("x-session-id"),
           trace: vision.headers.get("x-ai-trace-id"),
           kind: vision.headers.get("x-ai-trace-kind"),
           parent: vision.headers.get("x-ai-parent-trace-id"),
         }).toEqual({ session: sessionId, trace: sessionId, kind: "main", parent: null });
+        expect(traceClient.stderr).toBe("");
       } finally {
         await traceClient?.close();
         gateway.stop();
