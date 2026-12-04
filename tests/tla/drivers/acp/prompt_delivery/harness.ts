@@ -229,7 +229,11 @@ export class Fixture {
       (entry) => this.acpLog.push(entry),
     );
     const initialized = await acp.request("initialize", init);
-    if (initialized.error) throw new Error(`initialize failed: ${JSON.stringify(initialized.error)}`);
+    if (initialized.error) {
+      // Nothing holds this child yet, so close it here; dispose cannot reach it.
+      await acp.close();
+      throw new Error(`initialize failed: ${JSON.stringify(initialized.error)}`);
+    }
     return acp;
   }
 

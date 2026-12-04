@@ -71,7 +71,15 @@ function statusOf(response: any): StatusAnswer {
 
 // ------------------------------------------------------------------ runs --
 
-async function runPlan(plan: Plan, dir: string) {
+/// Waits up to `ms` for `done`, and returns whether it held. It never throws, so
+/// a server that never sends the notification is still checked, and rejected.
+async function settle(done: () => boolean, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (!done() && Date.now() < deadline) await Bun.sleep(10);
+  return done();
+}
+
+async function runPlan(plan: Plan, dir: string, rules: boolean) {
   mkdirSync(dir, { recursive: true });
   const fixture = new Fixture(binary);
   const observations: Observation[] = [];
@@ -113,10 +121,16 @@ async function runPlan(plan: Plan, dir: string) {
     let peer: Acp | null = null;
     for (const step of plan.steps) {
       if (step.op === "new") {
+        const statesBefore = acp.notifications.filter((n) => n.method === STATE_METHOD).length;
         const created = await acp.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
         const sessionId = created.result?.sessionId;
         if (typeof sessionId !== "string") throw new Error(`session/new failed: ${JSON.stringify(created.error)}`);
         ids.set(step.s, sessionId);
+        // sh-fx.md: after session/new, fx sends idle after its response. The rules
+        // wait for that notification; today's fx never sends it, so the wait ends at its deadline.
+        if (rules) {
+          await settle(() => acp.notifications.filter((n) => n.method === STATE_METHOD).length > statesBefore, 3_000);
+        }
         observations.push(base("open", { s: step.s }));
         sync();
       } else if (step.op === "prompt") {
@@ -215,10 +229,11 @@ async function main() {
   });
 
   const plans = PLANS.filter((plan) => !only || new RegExp(only).test(plan.name));
+  if (plans.length === 0) throw new Error(`--only ${only} matches no plan`);
   const results = [];
   for (const plan of plans) {
     const dir = join(reportDir, "traces", plan.name);
-    const run = await runPlan(plan, dir);
+    const run = await runPlan(plan, dir, rules);
     const bounds: Bounds = { rules, sessions: run.sessions, maxTurns: plan.steps.filter((step) => step.op === "prompt").length };
     const processFailed = run.processes.some((proc) => proc.exit !== 0);
     const checked = run.error ? null : await validate(run.observations, dir, bounds);
