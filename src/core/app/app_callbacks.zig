@@ -1539,7 +1539,7 @@ pub fn Bindings(comptime App: type) type {
         };
 
         /// The reads for the main agent's turn messages, or null when the
-        /// test control is off or `agent` is another agent.
+        /// build makes none (libfx, unit tests) or `agent` is another agent.
         fn messageReads(agent: *AppAgent) ?tui_messages.Reads {
             if (comptime !shows_messages) return null;
             if (!tui_messages.enabled()) return null;

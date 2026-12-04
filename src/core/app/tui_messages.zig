@@ -1,15 +1,16 @@
-//! A test control that shows the TUI's own turns as the protocol messages a
-//! joining client reads (S14c, shadow mode). With `FX_TEST_TUI_MESSAGES` set
-//! to an absolute path, the main agent's turns build their messages with the
-//! same functions fx acp uses (`src/protocol/libfx/turn_messages.zig`), at
-//! the same hook points, and each message is written to that file as one
-//! JSON line, `{"method":...,"params":...}`, in the order the turn sends it.
-//! The TUI still draws from its own worker events and reads nothing back
-//! (`tests/tla/acp/AcpTuiClient.tla` Mode "shadow"). The one thing the
-//! control puts on the TUI's turn is a file edit's deferred completion, so
-//! the loop reaches the point where fx acp sends that edit's completed
-//! update (`ReachesDeferred`). Unset, nothing runs.
-//! Only tests set the control, so the libfx artifacts leave it out.
+//! The TUI's own turns as the protocol messages a joining client reads
+//! (S14c). The main agent's turns build their messages with the same
+//! functions fx acp uses (`src/protocol/libfx/turn_messages.zig`), at the
+//! same hook points, in the order the turn sends them. The TUI still draws
+//! from its own worker events (`tests/tla/acp/AcpTuiClient.tla` Mode
+//! "shadow"). The one thing the messages put on the TUI's turn is a file
+//! edit's deferred completion, so the loop reaches the point where fx acp
+//! sends that edit's completed update (`ReachesDeferred`).
+//!
+//! With `FX_TEST_TUI_MESSAGES` set to an absolute path, each message is also
+//! written to that file as one JSON line, `{"method":...,"params":...}`, for
+//! `tests/tla/drivers/acp/tui_client/driver.ts`. The libfx artifacts and the
+//! unit tests build none of it.
 //!
 //! The client the messages are for lists every `sh.fx` extension that
 //! changes only what a client is shown, shows notices and takes compaction
@@ -48,7 +49,8 @@ pub const Reads = struct {
 };
 
 const State = struct {
-    file: std.Io.File,
+    /// The test file each message is written to, when `FX_TEST_TUI_MESSAGES` names one.
+    file: ?std.Io.File = null,
     write_mutex: std.Io.Mutex = .init,
     turn_mutex: std.Io.Mutex = .init,
     /// The running turn's messages, made at its first hook.
@@ -65,29 +67,33 @@ var state: ?*State = null;
 var state_mutex: std.Io.Mutex = .init;
 var checked = false;
 
-/// The control's state, or null when it is off: in a libfx build, a test
-/// build, or with `FX_TEST_TUI_MESSAGES` unset or not absolute.
+/// The messages' state, or null in a libfx build, a unit test build, or when
+/// it could not be made.
 fn active() ?*State {
     if (comptime build_options.libfx or builtin.is_test) return null;
     state_mutex.lockUncancelable(io_mod.getIo());
     defer state_mutex.unlock(io_mod.getIo());
     if (checked) return state;
     checked = true;
-    const path = io_mod.getenvAbsolutePath("FX_TEST_TUI_MESSAGES") orelse return null;
-    const file = std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{ .truncate = true }) catch |err| {
-        debug_trace.logf("tui_messages", "event=open_failed err={s}", .{@errorName(err)});
-        return null;
-    };
     const created = std.heap.c_allocator.create(State) catch {
-        file.close(io_mod.getIo());
+        debug_trace.logf("tui_messages", "event=off err=OutOfMemory", .{});
         return null;
     };
-    created.* = .{ .file = file };
+    created.* = .{ .file = testFile() };
     state = created;
     return created;
 }
 
-/// Whether the control is on.
+/// The file `FX_TEST_TUI_MESSAGES` names, made empty, or null.
+fn testFile() ?std.Io.File {
+    const path = io_mod.getenvAbsolutePath("FX_TEST_TUI_MESSAGES") orelse return null;
+    return std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{ .truncate = true }) catch |err| {
+        debug_trace.logf("tui_messages", "event=open_failed err={s}", .{@errorName(err)});
+        return null;
+    };
+}
+
+/// Whether the TUI's turns build their messages.
 pub fn enabled() bool {
     return active() != null;
 }
@@ -155,9 +161,10 @@ fn takes(need: turn_sink.Need) bool {
 fn sinkDeliver(context: *anyopaque, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) anyerror!void {
     const self = stateOf(context);
     const params = if (takes(need)) with else without orelse return;
+    const file = self.file orelse return;
     const line = try alloc.print("{{\"method\":\"{s}\",\"params\":{s}}}\n", .{ method, params });
     defer alloc.free(line);
-    try self.file.writeStreamingAll(io_mod.getIo(), line);
+    try file.writeStreamingAll(io_mod.getIo(), line);
 }
 
 /// The TUI's own prompts and steers are its own: no other client gets them from it here.
@@ -397,7 +404,7 @@ pub fn endTurn(outcome: types.TurnPresentationOutcome, cancel_requested: bool) v
     std.heap.c_allocator.destroy(updates);
 }
 
-test "the control is off in a test build, and every hook does nothing" {
+test "a unit test build makes no messages, and every hook does nothing" {
     try std.testing.expect(!enabled());
     endTurn(.completed, false);
     commandOutput(null, .stdout, "x");
