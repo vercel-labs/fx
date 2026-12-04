@@ -394,6 +394,16 @@ async function waitForMenu(
   }, TIMEOUT * 4);
 }
 
+/// Waits until `text` is in the pane's scrollback. A resumed history fills
+/// scrollback behind the live view a slice a frame, after the live view shows.
+async function waitForScrollback(session: TmuxSession, text: string, timeout: number): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!(await session.captureFullScrollback()).includes(text)) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${text} in scrollback`);
+    await Bun.sleep(50);
+  }
+}
+
 async function time(
   values: number[],
   action: () => Promise<void>,
@@ -595,6 +605,8 @@ async function runStress(config: Config): Promise<Paths> {
       () => session!.sendKeys("Enter"),
       () => session!.waitForText(FINAL_MARKER, TIMEOUT * 20),
     );
+    // The live view shows first; the history then fills scrollback behind it.
+    await waitForScrollback(session, "RESUME_CHAT_000000", TIMEOUT * 4);
     expect(await session.captureFullScrollback()).toContain("RESUME_CHAT_000000");
     expect(await session.captureFullScrollback()).toContain(
       `RESUME_CHAT_${pad(config.chatBatches * config.chatLinesPerBatch - 1)}`,
