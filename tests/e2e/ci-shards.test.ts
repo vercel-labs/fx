@@ -802,6 +802,23 @@ describe("TmuxSession environments", () => {
       aliasedVariable: `import { FX_BIN, fxChildEnv as childEnv } from "../evals/eval-helpers";\nconst env = childEnv();\nawait TmuxSession.create({ env });`,
       destructuredAlias: `const { fxChildEnv: makeEnv } = await import("../evals/eval-helpers");\nawait TmuxSession.create({ env: makeEnv() });`,
       namespace: `import * as helpers from "../evals/eval-helpers";\nawait TmuxSession.create({ env: helpers.fxChildEnv() });`,
+      assignedAlias: `const makeEnv = fxChildEnv;\nawait TmuxSession.create({ env: makeEnv({ HOME: home }) });`,
+      assignedAliasTyped: `const makeEnv: typeof fxChildEnv = fxChildEnv;\nawait TmuxSession.create({ env: makeEnv({ HOME: home }) });`,
+      dollarPrefixVar: `const $env = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env: $env });`,
+      dollarSuffixVar: `const env$ = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env: env$ });`,
+      dollarFn: `const $make = () => fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env: $make() });`,
+      dollarDestructure: `function fix() { return { env: fxChildEnv() }; }\nconst { env: $e } = fix();\nawait TmuxSession.create({ env: $e });`,
+      dollarCopyLoop: [
+        `const $env: Record<string, string> = {};`,
+        `for (const [$k, v] of Object.entries(fxChildEnv())) if (v !== undefined) $env[$k] = v;`,
+        `await TmuxSession.create({ env: $env });`,
+      ].join("\n"),
+      uninitLetThenAssign: `let env: Record<string, string | undefined>;\nenv = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
+      uninitLetSimple: `let env;\nenv = fxChildEnv({ HOME: home });\nawait TmuxSession.create({ env });`,
+      returnRegexBacktick: "function isTick() { return /`/; }\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
+      returnRegexQuote: "function isQuote() { return /'/; } await TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
+      objectAssignFreshTarget: `const base = fxChildEnv({ HOME: home });\nconst env = Object.assign({ FX_SOUND: "0" }, base);\nawait TmuxSession.create({ env });`,
+      templateCommentBrace: "const s = `${/* } */ x}`;\nawait TmuxSession.create({ env: fxChildEnv({ HOME: home }) });",
       copiedInFixture: [
         `function fixture() {`,
         `  const env: Record<string, string> = {};`,
@@ -829,14 +846,27 @@ describe("TmuxSession environments", () => {
         `await TmuxSession.create({ env: { HOME: f.home } });`,
       ].join("\n"),
       aliasOfOther: `import { fxChildEnv as makeEnv, localEnv as childEnv } from "./envs";\nawait TmuxSession.create({ env: childEnv() });`,
+      // Without semicolons: `let env` has no initializer, and the next
+      // line's `=` belongs to `other`.
+      asiLetFalsePositive: `let env\nconst other = fxChildEnv({ HOME: home })\nenv = { HOME: home }\nawait TmuxSession.create({ env })`,
+      dollarNameOwn: `const $env = { HOME: home };\nconst env = fxChildEnv();\nawait TmuxSession.create({ env: $env });`,
     };
     const scan = (cases: Record<string, string>) =>
       Object.fromEntries(Object.entries(cases).map(([name, source]) => [name, wholeEnvTmuxLines(source)]));
     expect(scan(whole)).toEqual({
       inline: [1], variable: [2], spread: [2], assign: [3], helper: [2],
-      aliasedImport: [2], aliasedVariable: [3], destructuredAlias: [2], namespace: [2], copiedInFixture: [7],
+      aliasedImport: [2], aliasedVariable: [3], destructuredAlias: [2], namespace: [2],
+      assignedAlias: [2], assignedAliasTyped: [2],
+      dollarPrefixVar: [2], dollarSuffixVar: [2], dollarFn: [2], dollarDestructure: [3], dollarCopyLoop: [3],
+      uninitLetThenAssign: [3], uninitLetSimple: [3],
+      returnRegexBacktick: [2], returnRegexQuote: [1],
+      objectAssignFreshTarget: [3], templateCommentBrace: [2],
+      copiedInFixture: [7],
     });
-    expect(scan(own)).toEqual({ literal: [], otherProcess: [], otherFunction: [], inString: [], otherMember: [], aliasOfOther: [] });
+    expect(scan(own)).toEqual({
+      literal: [], otherProcess: [], otherFunction: [], inString: [], otherMember: [], aliasOfOther: [],
+      asiLetFalsePositive: [], dollarNameOwn: [],
+    });
   });
 
   test("no TmuxSession under tests/e2e or tests/tla gets the whole environment that fxChildEnv builds", () => {

@@ -13,6 +13,15 @@ const KEYWORDS = new Set([
 ]);
 const NAME = /[A-Za-z_$][\w$]*/y;
 const MAX_DEPTH = 12;
+// After these words a `/` starts a regular expression, not a division.
+const REGEX_AFTER = new Set([
+  "case", "delete", "do", "else", "in", "instanceof", "new", "of", "return", "throw", "typeof", "void", "yield",
+]);
+
+// `text` as a pattern that matches only itself. Names can hold `$`.
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 // The source with comments, strings, template literals, and regular
 // expressions blanked to spaces, so that brackets and names inside them are
@@ -74,6 +83,15 @@ function codeOnly(source: string): string {
     }
     return -1;
   };
+  // The word that ends before `at`, past blanks, or "" when the code there
+  // does not end with a word or ends with a property such as `x.return`.
+  const wordBefore = (at: number): string => {
+    let j = at - 1;
+    while (j >= 0 && /\s/.test(out[j]!)) j -= 1;
+    const end = j + 1;
+    while (j >= 0 && /[\w$]/.test(out[j]!)) j -= 1;
+    return out[j] === "." ? "" : out.slice(j + 1, end).join("");
+  };
   let last = "";
   let i = 0;
   while (i < source.length) {
@@ -93,7 +111,7 @@ function codeOnly(source: string): string {
     } else if (c === "`") {
       end = templateEnd(i);
       literal = true;
-    } else if (c === "/" && (last === "" || "(,=:[!&|?{};".includes(last))) {
+    } else if (c === "/" && (last === "" || "(,=:[!&|?{};".includes(last) || (/[\w$]/.test(last) && REGEX_AFTER.has(wordBefore(i))))) {
       end = regexEnd(i);
       literal = end >= 0;
     }
@@ -112,7 +130,7 @@ function codeOnly(source: string): string {
 // A pattern for a call of fxChildEnv in `code`: by its own name, also as a
 // namespace member such as `helpers.fxChildEnv(`, or by a name the file
 // imports (`fxChildEnv as name`), destructures (`{ fxChildEnv: name }`), or
-// assigns (`const name = fxChildEnv;`) it as.
+// assigns (`const name = fxChildEnv;`, also with a type) it as.
 function fxChildEnvCall(code: string): RegExp {
   const aliases = new Set<string>();
   const collect = (list: string, entry: RegExp) => {
@@ -127,11 +145,10 @@ function fxChildEnvCall(code: string): RegExp {
   for (const match of code.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}\s*=/g)) {
     collect(match[1]!, /^fxChildEnv\s*:\s*([A-Za-z_$][\w$]*)$/);
   }
-  for (const match of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\.)?fxChildEnv\s*[;\n]/g)) {
-    aliases.add(match[1]!);
-  }
-  const byAlias = [...aliases].map((name) => `|(?<![\\w$.])${name.replaceAll("$", "\\$")}\\s*\\(`).join("");
-  return new RegExp(`\\bfxChildEnv\\s*\\(${byAlias}`);
+  const assigned = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*(?:[A-Za-z_$][\w$]*\.)?fxChildEnv\s*(?:[;\n]|$)/g;
+  for (const match of code.matchAll(assigned)) aliases.add(match[1]!);
+  const byAlias = [...aliases].map((name) => `|(?<![\\w$.])${escapeRegex(name)}\\s*\\(`).join("");
+  return new RegExp(`(?<![\\w$])fxChildEnv\\s*\\(${byAlias}`);
 }
 
 // The 1-based lines of the TmuxSession.create calls in `source` whose env
@@ -232,6 +249,14 @@ export function wholeEnvTmuxLines(source: string): number[] {
         const after = skipSpace(i + name.length);
         i += name.length - 1;
         if (KEYWORDS.has(name)) continue;
+        // Object.assign(...) holds what any of its arguments holds.
+        const assign = name === "Object" ? /^\.\s*assign\s*\(/.exec(code.slice(after, after + 32)) : null;
+        const assignCall = assign ? after + assign[0].length - 1 : -1;
+        if (assign && closer.has(assignCall)) {
+          for (const [argStart, argEnd] of items(assignCall)) if (whole(argStart, argEnd, member)) return true;
+          i = closer.get(assignCall)!;
+          continue;
+        }
         if (code[after] === "(") {
           if (callWhole(name, member)) return true;
           i = closer.get(after) ?? i;
@@ -263,11 +288,40 @@ export function wholeEnvTmuxLines(source: string): number[] {
     return false;
   }
 
+  // Where the declaration whose name or pattern ends at `afterName` has the
+  // `=` of its initializer, past any type annotation, or -1 when it has none:
+  // the declaration ends first at `;`, at `,` or `)` outside brackets, or at
+  // a line break that does not go on with its type.
+  const initializerEquals = (afterName: number): number => {
+    let angles = 0;
+    for (let i = afterName; i < code.length; i += 1) {
+      if (closer.has(i)) {
+        i = closer.get(i)!;
+        continue;
+      }
+      const c = code[i]!;
+      if (c === ";" || c === ")" || (c === "," && angles === 0)) return -1;
+      if (c === "<") angles += 1;
+      if (c === ">" && code[i - 1] !== "=" && angles > 0) angles -= 1;
+      if (c === "=" && !"=>".includes(code[i + 1]!) && !"=!<>".includes(code[i - 1]!)) return i;
+      if (c === "\n" && angles === 0) {
+        const before = code.slice(afterName, i).trimEnd().at(-1) ?? "";
+        const next = skipSpace(i);
+        const goesOn = (before !== "" && ":|&".includes(before)) ||
+          (code[next] === "=" && code[next + 1] !== "=") || code[next] === "|" || code[next] === "&";
+        if (!goesOn) return -1;
+      }
+    }
+    return -1;
+  };
+
   // Follows the declaration of `name` that `at` sees, and what the code after
   // it in its block puts into it before `at`.
   function nameWhole(name: string, at: number, member: string | undefined): boolean {
+    const quoted = escapeRegex(name);
+    // `init` is -1 for a declaration without an initializer, such as `let env;`.
     let found: { start: number; init: number; member: string | undefined } | undefined;
-    for (const match of code.slice(0, at).matchAll(new RegExp(`\\b(?:const|let|var)\\s+(?:${name}\\b|\\{)`, "g"))) {
+    for (const match of code.slice(0, at).matchAll(new RegExp(`\\b(?:const|let|var)\\s+(?:${quoted}(?![\\w$])|\\{)`, "g"))) {
       const index = match.index!;
       const [blockStart, blockEnd] = enclosingBlock(index);
       if (!(blockStart < at && at <= blockEnd)) continue;
@@ -277,36 +331,24 @@ export function wholeEnvTmuxLines(source: string): number[] {
         const pattern = afterName - 1;
         const entry = items(pattern)
           .map(([a, b]) => code.slice(a, b).trim())
-          .find((text) => text === name || new RegExp(`^[\\w$]+\\s*:\\s*${name}$`).test(text));
+          .find((text) => text === name || new RegExp(`^[\\w$]+\\s*:\\s*${quoted}$`).test(text));
         if (entry === undefined) continue;
         initMember = entry.includes(":") ? entry.split(":")[0]!.trim() : name;
         afterName = (closer.get(pattern) ?? pattern) + 1;
       }
-      // The `=` of the initializer, past any type annotation.
-      let equals = -1;
-      for (let i = afterName; i < code.length; i += 1) {
-        if (closer.has(i)) {
-          i = closer.get(i)!;
-          continue;
-        }
-        if (code[i] === ";") break;
-        if (code[i] === "=" && !"=>".includes(code[i + 1]!) && !"=!<>".includes(code[i - 1]!)) {
-          equals = i;
-          break;
-        }
-      }
-      if (equals >= 0) found = { start: index, init: equals + 1, member: initMember };
+      const equals = initializerEquals(afterName);
+      found = { start: index, init: equals < 0 ? -1 : equals + 1, member: initMember };
     }
     if (found === undefined) return false;
-    if (whole(found.init, expressionEnd(found.init), found.member)) return true;
+    if (found.init >= 0 && whole(found.init, expressionEnd(found.init), found.member)) return true;
 
     const base = found.start;
     const later = code.slice(base, Math.min(at, enclosingBlock(base)[1]));
-    for (const match of later.matchAll(new RegExp(`Object\\.assign\\s*\\(\\s*${name}\\s*,`, "g"))) {
+    for (const match of later.matchAll(new RegExp(`Object\\.assign\\s*\\(\\s*${quoted}\\s*,`, "g"))) {
       const call = base + match.index! + match[0].indexOf("(");
       for (const [start, end] of items(call).slice(1)) if (whole(start, end, member)) return true;
     }
-    for (const match of later.matchAll(new RegExp(`(?<![\\w$.])${name}\\s*=(?![=>])`, "g"))) {
+    for (const match of later.matchAll(new RegExp(`(?<![\\w$.])${quoted}\\s*=(?![=>])`, "g"))) {
       if (/\b(?:const|let|var)\s+$/.test(later.slice(0, match.index))) continue;
       const init = base + match.index! + match[0].length;
       if (whole(init, expressionEnd(init), member)) return true;
@@ -320,7 +362,7 @@ export function wholeEnvTmuxLines(source: string): number[] {
       if (headerEnd === undefined || entriesEnd === undefined) continue;
       const bodyStart = skipSpace(headerEnd + 1);
       const bodyEnd = code[bodyStart] === "{" ? closer.get(bodyStart) ?? code.length : expressionEnd(bodyStart);
-      const copies = new RegExp(`(?<![\\w$.])${name}\\s*\\[\\s*${match[1]}\\s*\\]\\s*=(?!=)`);
+      const copies = new RegExp(`(?<![\\w$.])${quoted}\\s*\\[\\s*${escapeRegex(match[1]!)}\\s*\\]\\s*=(?!=)`);
       if (copies.test(code.slice(bodyStart, bodyEnd + 1)) && whole(entriesCall + 1, entriesEnd, undefined)) return true;
     }
     return false;
@@ -329,8 +371,9 @@ export function wholeEnvTmuxLines(source: string): number[] {
   // Whether a function of this file named `name` returns the whole
   // environment, or an object whose property `member` is one.
   function callWhole(name: string, member: string | undefined): boolean {
+    const quoted = escapeRegex(name);
     const definition = new RegExp(
-      `\\bfunction\\s*${name}\\s*(?:<[^>]*>)?\\s*\\(|\\b(?:const|let|var)\\s+${name}\\s*(?::[^=]+)?=\\s*(?:async\\s*)?(?:\\(|[A-Za-z_$][\\w$]*\\s*=>)`,
+      `\\bfunction\\s*${quoted}(?![\\w$])\\s*(?:<[^>]*>)?\\s*\\(|\\b(?:const|let|var)\\s+${quoted}(?![\\w$])\\s*(?::[^=]+)?=\\s*(?:async\\s*)?(?:\\(|[A-Za-z_$][\\w$]*\\s*=>)`,
       "g",
     );
     for (const match of code.matchAll(definition)) {
