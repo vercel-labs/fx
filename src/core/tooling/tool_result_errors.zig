@@ -344,7 +344,7 @@ pub fn isToolReviewHeldOutput(output: []const u8) bool {
 }
 
 pub fn toolPermissionDenialReason(output: []const u8) ?types.ToolPermissionDenialReason {
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, output, .{}) catch return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, output, .{}) catch return null;
     defer parsed.deinit();
 
     const root = switch (parsed.value) {
@@ -565,7 +565,7 @@ pub fn classifyToolOutput(output: []const u8) ToolOutputClassification {
 }
 
 fn isToolErrorOutputType(output: []const u8, expected_type: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, output, .{}) catch return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, output, .{}) catch return false;
     defer parsed.deinit();
 
     const root = switch (parsed.value) {
@@ -968,6 +968,43 @@ test "tool output classification preserves structured and legacy categories" {
         try std.testing.expect(!isToolExecutionFailedOutput(output));
         try std.testing.expect(!isToolOutputError(output));
     }
+}
+
+/// Makes `std.testing.allocator` refuse every allocation until
+/// `restoreTestingAllocator`. A parse on `tool_dispatch.presentation_scratch_allocator`
+/// then fails, which shows that the leak check after each test covers it; a
+/// parse on `std.heap.c_allocator`, which no leak check covers, still succeeds.
+fn refuseTestingAllocator() std.heap.SafeAllocator {
+    const saved = std.testing.allocator_instance;
+    std.testing.allocator_instance = .init(std.testing.failing_allocator, .{});
+    return saved;
+}
+
+fn restoreTestingAllocator(saved: std.heap.SafeAllocator) void {
+    std.testing.allocator_instance = saved;
+}
+
+test "the permission denial reason is parsed on the leak-checked scratch allocator" {
+    const payload = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    try std.testing.expectEqual(
+        @as(?types.ToolPermissionDenialReason, .user_denied),
+        toolPermissionDenialReason(payload),
+    );
+
+    const saved = refuseTestingAllocator();
+    const reason = toolPermissionDenialReason(payload);
+    restoreTestingAllocator(saved);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, null), reason);
+}
+
+test "the tool error type is parsed on the leak-checked scratch allocator" {
+    const payload = "{\"error\":{\"type\":\"tool_execution_failed\"}}";
+    try std.testing.expect(isToolExecutionFailedOutput(payload));
+
+    const saved = refuseTestingAllocator();
+    const failed = isToolExecutionFailedOutput(payload);
+    restoreTestingAllocator(saved);
+    try std.testing.expect(!failed);
 }
 
 test "malformed tool arguments JSON requests a schema-valid retry" {

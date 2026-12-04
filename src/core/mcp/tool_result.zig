@@ -501,7 +501,7 @@ fn render_owned_protocol_error(
 const protocol_error_words = "MCP protocol error ";
 
 /// The label between a protocol error's message and its data: this file writes it in
-/// `write_protocol_diagnostic`, and reads it in `withoutData` and the tests of the readers.
+/// `write_protocol_diagnostic`, and reads it in `withoutDataIn` and the tests of the readers.
 const data_label = "; data=";
 
 fn write_protocol_diagnostic(
@@ -555,7 +555,7 @@ fn invalidParamsCauseIn(scratch: Allocator, arena: Allocator, text: []const u8) 
 
 /// `text` without the data of a protocol error: the words of `write_protocol_diagnostic`, `protocol_error_words`
 /// and `<code>: `, and the server's message, for any code, and none of the `; data=` and the data after it (see
-/// `withoutData`). Text that does not start with those words comes back as it is. A line that shows what the
+/// `withoutDataIn`). Text that does not start with those words comes back as it is. A line that shows what the
 /// server said, and not what it sent for the model, reads this.
 /// (`tests/e2e/mcp-stdio.test.ts` "an error's data never reaches a trace, a log line, the trace report or the cause line")
 pub fn protocolErrorWithoutData(text: []const u8) Allocator.Error![]const u8 {
@@ -2092,7 +2092,7 @@ fn fuzzInvalidParamsCause(_: void, smith: *std.testing.Smith) !void {
 
 /// The data law: for a message `m` with no label in it and any data `d`, the cause of `m ++ "; data=" ++ d`
 /// is the cause of `m`, and so is the cause of every head of it that holds `m` and the label. A message
-/// with a label of its own is left out: there the data can decide the cut, as `withoutData` says. The first
+/// with a label of its own is left out: there the data can decide the cut, as `withoutDataIn` says. The first
 /// byte of `bytes` picks the data (its labels, its shape, and with the top two bits both set, one longer than 4 KiB) and the rest is
 /// the message, and, escaped, also part of the data.
 fn fuzzDataLaw(arena: Allocator, bytes: []const u8) !void {
