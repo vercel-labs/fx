@@ -601,6 +601,8 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       const installedSource = join(root, "glm");
       const newSource = join(root, "plain");
       mkdirSync(join(home, ".fx"), { recursive: true });
+      // Mods ship dark; this profile turns them on (`src/core/config/experiments.zig`).
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { mods: true } }));
       mkdirSync(installedSource, { recursive: true });
       mkdirSync(newSource, { recursive: true });
       writeFileSync(join(installedSource, "mod.json"), JSON.stringify({ name: "glm", version: "1.0.0", description: "Coding plan" }));

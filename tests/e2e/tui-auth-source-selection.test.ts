@@ -402,6 +402,12 @@ function writeSeededFxLogin(
   chmodSync(authPath, 0o600);
 }
 
+/** The Google provider ships dark; this turns it on in `testHome`'s profile (`src/core/config/experiments.zig`). */
+function turnOnGoogle(testHome: string): void {
+  mkdirSync(join(testHome, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(testHome, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n", { mode: 0o600 });
+}
+
 async function startFx(
   testHome: string,
   testStderrPath: string,
@@ -2921,6 +2927,7 @@ tmuxTest(
   "fx login in a terminal asks which provider and signs in to none when the question is left",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-login-provider-question-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
@@ -12366,6 +12373,7 @@ tmuxTest(
   async () => {
     const TEST_GEMINI_KEY = "AIza-e2e-gemini-secret-key-1234";
     home = mkdtempSync(join(tmpdir(), "fx-tui-google-api-key-"));
+    turnOnGoogle(home);
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);

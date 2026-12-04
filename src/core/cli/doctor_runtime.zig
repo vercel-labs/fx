@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -824,6 +825,7 @@ fn skillDiagnosticPlace(alloc: Allocator, diagnostic: skill_runtime.SkillDiagnos
 /// Profile and theme names defined by two or more enabled mods.
 fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx_dir: ?[]const u8) !void {
     if (comptime build_options.libfx) return;
+    if (!experiments.on(.mods)) return;
     const fx_dir = home_fx_dir orelse return;
     const mods_dir = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mods" });
     defer alloc.free(mods_dir);

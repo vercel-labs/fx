@@ -4,6 +4,7 @@
 //! the files that changed since the scan it starts from.
 
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -96,7 +97,7 @@ pub const Dirs = struct {
         const home = io_mod.homeDir() orelse return .{};
         return .{
             .user = try profile_paths.rootPath(alloc, home, &.{"themes"}),
-            .mods = try profile_paths.modsDir(alloc, home),
+            .mods = if (experiments.on(.mods)) try profile_paths.modsDir(alloc, home) else null,
         };
     }
 };
