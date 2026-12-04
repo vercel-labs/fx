@@ -21670,3 +21670,93 @@ test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
     try std.testing.expect(app.mcp.active_calls >= 2);
 }
+
+/// An app with an `/mcp` menu that records the window it is given and the
+/// tool filters it sees, and a footer whose row budget comes from its
+/// terminal's rows. With `steering_fails`, that budget cannot be read.
+const McpWindowTestApp = struct {
+    alloc: std.mem.Allocator,
+    input_runtime: core_input_runtime.Runtime = .{},
+    shell: struct {
+        layout: struct { rows: u16 = 40, cols: u16 = 100, content_bottom: u16 = 30 } = .{},
+    } = .{},
+    main_agent: struct {
+        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+        worker: struct {
+            steering_fails: bool = false,
+
+            pub fn snapshotSteeringPresentation(self: *@This(), _: std.mem.Allocator) !worker_runtime.SteeringPresentationSnapshot {
+                if (self.steering_fails) return error.OutOfMemory;
+                return .{};
+            }
+        } = .{},
+    } = .{},
+    mcp: struct {
+        active: bool = true,
+        window: ?usize = null,
+        /// Each call in order: the window, then the filter it came before.
+        calls: [4][]const u8 = undefined,
+        call_count: usize = 0,
+
+        pub fn hostMenuActive(self: *const @This()) bool {
+            return self.active;
+        }
+
+        pub fn fitHostMenuWindow(self: *@This(), window: usize) void {
+            self.window = window;
+            self.calls[self.call_count] = "window";
+            self.call_count += 1;
+        }
+
+        pub fn hostMenuFilterChanged(self: *@This(), _: []const u8) void {
+            self.calls[self.call_count] = "filter";
+            self.call_count += 1;
+        }
+    } = .{},
+};
+
+test "the /mcp menu takes the window its panel draws, keeps the last one when the budget cannot be read, and takes none while closed" {
+    const alloc = std.testing.allocator;
+    var app: McpWindowTestApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+    const completion = input_completion_runtime.CompletionRuntime(McpWindowTestApp);
+
+    // 40 rows give the panel its 14 rows: 12 lines below the title.
+    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(?usize, 12), app.mcp.window);
+    // 18 rows leave it 8: 6 lines.
+    app.shell.layout.rows = 18;
+    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
+    // A budget that cannot be read keeps the window the panel drew last.
+    app.shell.layout.rows = 40;
+    app.main_agent.worker.steering_fails = true;
+    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
+    // A closed menu is left alone.
+    app.main_agent.worker.steering_fails = false;
+    app.mcp.active = false;
+    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
+}
+
+test "a tool filter gives the /mcp menu the window drawn now before the filter applies, with no refresh first" {
+    const alloc = std.testing.allocator;
+    var app: McpWindowTestApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+    app.shell.layout.rows = 18;
+
+    Runtime(McpWindowTestApp).syncMcpHostMenu(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
+    try std.testing.expectEqual(@as(usize, 2), app.mcp.call_count);
+    try std.testing.expectEqualStrings("window", app.mcp.calls[0]);
+    try std.testing.expectEqualStrings("filter", app.mcp.calls[1]);
+
+    // While the menu is closed, an edit only reaches the filter, which
+    // ignores it.
+    app.mcp.active = false;
+    app.mcp.call_count = 0;
+    Runtime(McpWindowTestApp).syncMcpHostMenu(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 1), app.mcp.call_count);
+    try std.testing.expectEqualStrings("filter", app.mcp.calls[0]);
+}
