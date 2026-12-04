@@ -4629,7 +4629,22 @@ test "status reports the effort a new session starts with after the model" {
     };
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
-    try std.testing.expect(std.mem.startsWith(u8, text, "[status] model=provider/model\n[status] model_origin=settings\n[status] effort=xhigh\n"));
+    try std.testing.expectEqualStrings(
+        \\[status] model=provider/model
+        \\[status] model_origin=settings
+        \\[status] effort=xhigh
+        \\[status] update_channel=stable
+        \\[status] build_channel=stable
+        \\[status] auth=missing
+        \\[status] auth_refreshable=false
+        \\[status] permission_mode=auto
+        \\[status] workspace=/tmp/fx
+        \\[status] history_turns=0
+        \\[status] session_permission_grants=0
+        \\[status] agent_step_limit=24
+        \\[status] ultrafast_requested=false
+        \\
+    , text);
 
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);

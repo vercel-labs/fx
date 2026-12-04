@@ -755,6 +755,10 @@ test "steering preview rows never end in the spaces of their wrap point" {
         .{ .text = "aa  bbbbbb", .width = 7, .first = "aa", .second = "bbbbbb" },
         // The run crosses the cut and a line break follows it.
         .{ .text = "aaaa  \nbbb", .width = 5, .first = "aaaa", .second = "bbb" },
+        // A row of only spaces keeps them, so it still takes its row.
+        .{ .text = "      bbbb", .width = 4, .first = "    ", .second = "bbbb" },
+        // A row that ends at a line break, not at a cut, keeps its spaces.
+        .{ .text = "aaaa \nbbb", .width = 10, .first = "aaaa ", .second = "bbb" },
     };
     for (cases) |case| {
         const layout = steering_message_layout(case.text, case.width, false, 2);

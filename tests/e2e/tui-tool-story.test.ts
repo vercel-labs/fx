@@ -213,6 +213,21 @@ const COMMENT_AND_BLANK_PATTERN_WORDS: StoryStep[] = [
   { at: 4, text: "All four are done." },
 ];
 
+// A `\` at the end of a comment or a here-document line joins no lines, so the
+// `(` after `# a=\` opens a subshell, and `a=(` after `#\` or a `x-y\` delimiter
+// opens an array whose `# don't` is a comment. bash runs every step.
+const COMMENT_LINE_ENDS: StoryStep[] = [
+  { at: 0, calls: [sh("# a=\\\n(echo subshell_ok)\nls -la")] },
+  { at: 1, text: "Case 2 next.", calls: [sh("#\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la")] },
+  { at: 2, text: "Case 3 next.", calls: [sh("cat <<'a=\\'\nhi\na=\\\n(echo subshell_ok)\nls -la")] },
+  {
+    at: 3,
+    text: "Case 4 next.",
+    calls: [sh("cat <<'x-y\\'\nhi\nx-y\\\na=(\n 1 # don't\n 2\n); echo ${#a[@]}\nls -la")],
+  },
+  { at: 4, text: "All four lines are done." },
+];
+
 // A command with a space after it, as a real session's model sent it: first
 // long enough that its run returns while it still runs, then quick. It
 // searches the test's own saved sessions.
@@ -1411,6 +1426,40 @@ test.skipIf(!tmuxAvailable())(
     });
     sessions.push(resumed);
     await resumed.waitForText("All four are done.", TIMEOUT);
+    expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a \\ at the end of a comment or here-document line joins no array, also after resume",
+  async () => {
+    const { root, gateway, session, pane } = await runStory(COMMENT_LINE_ENDS, {
+      prompt: "print the words",
+      finalText: "All four lines are done.",
+    });
+    const expectSteps = (lines: string[]) => {
+      // Each comment and each here-document ends at its line, so every row
+      // names its steps, and no command shows as written.
+      expect(lines.filter((line) => line === "● Ran echo, ls ✓")).toHaveLength(2);
+      expect(lines.filter((line) => line === "● Ran cat, echo, ls ✓")).toHaveLength(2);
+      expect(lines.some((line) => line.startsWith("● Ran") && (line.includes("don't") || line.includes("a=")))).toBe(
+        false,
+      );
+    };
+    expectSteps(paneLines(pane));
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: root.workspace,
+      env: storyEnv(root, gateway),
+      width: 110,
+      height: 60,
+    });
+    sessions.push(resumed);
+    await resumed.waitForText("All four lines are done.", TIMEOUT);
     expectSteps(paneLines(await resumed.waitForComposer(TIMEOUT)));
   },
   TIMEOUT * 3,

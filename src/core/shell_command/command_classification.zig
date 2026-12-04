@@ -179,7 +179,7 @@ pub fn base_command_token(command: []const u8) ?[]const u8 {
 /// How a shell reads two or more digits right before `<` or `>`, as the `10`
 /// of `10>out`: dash, `/bin/sh` on Linux, and zsh read a word, and bash reads
 /// the file descriptor that the redirection opens.
-pub const RedirectDigits = enum { word, descriptor };
+const RedirectDigits = enum { word, descriptor };
 
 /// Returns the command tail after peeling only safe analysis prefixes, as
 /// dash and zsh read them.
@@ -229,11 +229,12 @@ fn analysisCommandTailAs(command: []const u8, digits: RedirectDigits) []const u8
         }
 
         // A newline ends env's arguments, as it ends the command, and a word
-        // that holds a here-document is refused.
+        // that holds a here-document is refused. The redirections after the
+        // assignment go with it, as in `env CI=1 > out rm`.
         if (is_safe_env_command(token.text)) {
             const env_arg = nextArgument(command, token.end, digits) orelse return original;
-            if (!is_env_assignment(env_arg.text) or !is_safe_env_assignment(env_arg.text)) return original;
-            cursor = env_arg.end;
+            if (!isSafeEnvArgument(env_arg.text)) return original;
+            cursor = programStart(command, env_arg.end, digits) orelse return original;
             peeled = true;
             continue;
         }
@@ -254,11 +255,13 @@ fn analysisCommandTailAs(command: []const u8, digits: RedirectDigits) []const u8
             continue;
         }
         // A newline ends timeout's arguments too: `timeout` on a line of its
-        // own runs no command, and `5 rm` on the next line runs `5`.
+        // own runs no command, and `5 rm` on the next line runs `5`. The
+        // redirections after the duration go with it, as in
+        // `timeout 5 > out rm`.
         if (is_safe_timeout_prefix(token.text)) {
             const duration = nextArgument(command, token.end, digits) orelse return original;
             if (!is_timeout_duration(duration.text)) return original;
-            cursor = duration.end;
+            cursor = programStart(command, duration.end, digits) orelse return original;
             peeled = true;
             continue;
         }
@@ -762,10 +765,34 @@ fn skip_nice_args(command: []const u8, start: usize, digits: RedirectDigits) ?us
             }
         }
     }
-    // The program starts after the redirections that follow nice's own
-    // arguments, or the command ends at an operator, a newline, or a comment.
+    return programStart(command, cursor, digits);
+}
+
+/// Where the program starts after a wrapper's own arguments end at `cursor`:
+/// past the redirections after them, or where an operator, a newline, or a
+/// comment ends the command. Null when a word is never closed or holds a
+/// here-document.
+fn programStart(command: []const u8, cursor: usize, digits: RedirectDigits) ?usize {
     const program = nextArgument(command, cursor, digits) orelse return null;
     return if (program.text.len == 0 and program.start >= command.len) cursor else program.start;
+}
+
+/// Whether env's argument `text`, with its line continuations taken out, as
+/// the shell reads the `C\<newline>I=1` of `env C\<newline>I=1`, sets a
+/// variable that is safe to set: its name, up to the first `=`, passes
+/// `is_env_assignment` and `is_safe_env_assignment`. A name too long for
+/// the buffer is none of the safe ones.
+fn isSafeEnvArgument(text: []const u8) bool {
+    var assignment: [64]u8 = undefined;
+    var len: usize = 0;
+    var bytes: JoinedBytes = .{ .text = text };
+    while (bytes.next()) |byte| {
+        if (len == assignment.len) return false;
+        assignment[len] = byte;
+        len += 1;
+        if (byte == '=') return is_env_assignment(assignment[0..len]) and is_safe_env_assignment(assignment[0..len]);
+    }
+    return false;
 }
 
 /// Where `stdbuf`'s own arguments, the ones that start with `-`, end after
@@ -1529,6 +1556,53 @@ test "bash reads two or more digits before a redirection as a file descriptor" {
     // when only one digit comes before the redirection.
     try std.testing.expectEqualStrings("-rf /tmp/x", bashAnalysisCommandTail("nice -n 2>/dev/null rm -rf /tmp/x"));
     try std.testing.expectEqualStrings("rm -rf /tmp/x", bashAnalysisCommandTail("nice -n 2>/dev/null 5 rm -rf /tmp/x"));
+}
+
+test "env's assignment and timeout's duration take the redirections after them, and env's name joins its lines" {
+    // sh, dash, bash, and zsh run `rm` in each: a redirection after env's
+    // assignment or timeout's duration only redirects, and the shell removes
+    // a line continuation first, so `C\<newline>I=1` is `CI=1`.
+    for ([_][]const u8{
+        "env CI=1 >/dev/null rm -rf /tmp/x",
+        "env CI=1 2>&1 rm -rf /tmp/x",
+        "env CI=1 >/dev/null 2>&1 rm -rf /tmp/x",
+        "env CI=1 > out NODE_ENV=test rm -rf /tmp/x",
+        "timeout 5 >/dev/null rm -rf /tmp/x",
+        "timeout 5 2>/dev/null rm -rf /tmp/x",
+        "timeout 5 < /dev/null rm -rf /tmp/x",
+        "env C\\\nI=1 rm -rf /tmp/x",
+        "env NODE\\\n_ENV=test > out rm -rf /tmp/x",
+        "CI=$(echo 1) env C\\\nI=1 rm -rf /tmp/x",
+    }) |command| {
+        for ([_][]const u8{ analysis_command_tail(command), bashAnalysisCommandTail(command) }) |tail| {
+            std.testing.expectEqualStrings("rm -rf /tmp/x", tail) catch |err| {
+                std.debug.print("command: {s}\n", .{command});
+                return err;
+            };
+        }
+    }
+    // bash reads the `10` of `10>/dev/null` as a file descriptor, so it runs
+    // `rm`; dash and zsh run `10`.
+    for ([_][]const u8{
+        "env CI=1 10>/dev/null rm -rf /tmp/x",
+        "timeout 5 10>/dev/null rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("rm -rf /tmp/x", bashAnalysisCommandTail(command));
+        try std.testing.expectEqualStrings("10>/dev/null rm -rf /tmp/x", analysis_command_tail(command));
+    }
+    // A name that env may not set, also once its lines join, keeps the whole
+    // command, and so does an escaped `=`.
+    for ([_][]const u8{
+        "env MY_\\\nSECRET=1 rm -rf /tmp/x",
+        "env C\\=1 rm -rf /tmp/x",
+        "env \\\n=1 rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    }
+    // At a newline or an operator after the redirection, the command ends,
+    // and the next one is read.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("env CI=1 >/dev/null\nrm -rf /tmp/x"));
+    try std.testing.expectEqualStrings(";rm -rf /tmp/x", analysis_command_tail("timeout 5 >/dev/null;rm -rf /tmp/x"));
 }
 
 test "the tail reads the prefixes of the next line from its start" {

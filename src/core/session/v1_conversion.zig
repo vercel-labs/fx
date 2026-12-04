@@ -2062,9 +2062,7 @@ test "listRoots ends as cancelled when the caller has already stopped" {
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
 
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "roots-cancel.log" });
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "roots-cancel.log" });
     defer alloc.free(trace_path);
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
@@ -2100,6 +2098,7 @@ fn tracedHome(alloc: Allocator, tmp: *std.testing.TmpDir) !struct { home: []u8, 
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     errdefer alloc.free(home);
     const path = try std.Io.Dir.path.join(alloc, &.{ home, "stop.log" });
+    errdefer alloc.free(path);
     debug_trace.resetForTest();
     try debug_trace.configureForTest(alloc, path);
     return .{ .home = home, .path = path };

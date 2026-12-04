@@ -17404,6 +17404,48 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a removal after env's assignment or timeout's duration and a redirection gets its note, also after a joined env name",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-env-timeout-redirect-note-");
+      // Every shell runs `rm` after the redirections that follow env's assignment or timeout's duration, and
+      // reads `C\\<newline>I=1` as `CI=1`, also after a `$`. bash reads `10>/dev/null` as a redirection only.
+      const commands = [
+        "env CI=1 >/dev/null rm -rf /tmp/x",
+        "timeout 5 2>/dev/null rm -rf /tmp/x",
+        "env CI=1 10>/dev/null rm -rf /tmp/x",
+        "timeout 5 10>/dev/null rm -rf /tmp/x",
+        "CI=$(echo 1) env C\\\nI=1 rm -rf /tmp/x",
+      ];
+      const gateway = startFakeGateway([
+        ...commands.map((command, index) => fakeShellRun(`env_timeout_note_${index}`, command)),
+        finalText("every command refused"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const run = await runPrompt(client, "Run the commands.", TIMEOUT);
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const notes = run.messages
+          .filter((message: any) => message.method === "session/request_permission")
+          .map((message: any) =>
+            String(message.params.toolCall.title).endsWith(
+              "(risk: command may remove files forcefully; safer: inspect targets first)",
+            ),
+          );
+        expect(notes).toEqual(commands.map(() => true));
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "explicit rejection blocks execution with a failed terminal status",
     async () => {
       const root = createIsolatedRoot("fx-acp-permission-reject-");
