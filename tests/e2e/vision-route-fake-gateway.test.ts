@@ -4254,6 +4254,7 @@ describe("vision: agent trace headers", () => {
       const json = parseFxJson(result);
       expect(json.output).toContain("MAIN_VISION_DONE");
       const mainId = json.session_id as string;
+      expect(mainId).toBeTruthy();
       const vision = gateway.requests.filter((request) => isVision(request.body));
       expect(vision).toHaveLength(1);
       expect(vision[0]!.headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
@@ -4352,6 +4353,7 @@ describe("vision: agent trace headers", () => {
       const json = parseFxJson(result);
       expect(json.output).toContain("PARENT_DONE");
       const mainId = json.session_id as string;
+      expect(mainId).toBeTruthy();
       const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK));
       expect(childTurn).toBeDefined();
       const childId = childTurn!.headers.get("x-session-id");
