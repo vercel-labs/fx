@@ -104,8 +104,15 @@ pub const Reader = struct {
         }
         if (std.mem.eql(u8, kind, "notice")) {
             // A notice is outside the reply: the reply's open text commits
-            // first. The engine sends every notice after it flushed the
-            // reply or before the reply has text, so this matches it.
+            // first. This is safe because the engine sends no notice while a
+            // reply streams: the stream's callbacks send only text, phase and
+            // provisional rows, and every notice comes before the reply has
+            // text or after the attempt's flush. So this flush commits text
+            // only for the served-model notice, which comes after that flush
+            // and before the model call (`tests/e2e/tui-reply-screen.test.ts`
+            // "the TUI draws a reply that ends open before the served-model
+            // notice the same way"). A notice that comes mid-stream would
+            // need a pin of the engine's screen first.
             try self.renderer.flush(alloc, draw.output());
             const topic = fx_text orelse return;
             const notice_kind = stringOf(topic.get("kind")) orelse return;
