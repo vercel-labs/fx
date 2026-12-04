@@ -4072,9 +4072,10 @@ pub fn Runtime(comptime App: type) type {
             if (child.purpose.len == 0) if (post.turn.child_purpose) |purpose| {
                 child.purpose = try app.alloc.dupe(u8, purpose);
             };
-            // The owner counts the work's unread messages until its turn
-            // begins, which is here. A stop that came first set the cancel:
-            // the turn does not begin, and the run goes back to its slot.
+            // The owner counts the work's unread messages until the start
+            // takes them, which is here. A stop that came first set the
+            // cancel: the turn does not begin, and the run goes back to its
+            // slot.
             if (!post.turn.hostedTurnBegins()) {
                 debug_trace.logf("host", "child run refused agent={s} work_id={s}: its stop came first, so its turn does not begin and the stop counted its messages", .{ child.id, post.run.?.work_id });
                 return error.Cancelled;
@@ -4087,6 +4088,11 @@ pub fn Runtime(comptime App: type) type {
                 finishRun(&child.agent.child_run.?, .failed);
                 return err;
             };
+            // Only now has the turn begun: a start that failed stays in
+            // flight until its slot saves that end, so an upgrade's restart
+            // cannot exit first and save it as the quit's
+            // (`tests/tla/recovery/RestartWait.tla` NoStartLostAtExit).
+            post.turn.hostedTurnTaken();
             debug_trace.eventf("host", "child_run_started", .{}, "agent={s} work_id={s}", .{ child.id, child.agent.child_run.?.work_id });
         }
 
