@@ -491,7 +491,7 @@ const App = struct {
     }
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
-        var registry = builtin_commands.slash_registry;
+        var registry = builtin_commands.slashRegistry();
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
     }
@@ -4474,7 +4474,7 @@ pub fn runWasmTerminal(init: std.process.Init) !void {
     const parsed = try cli_surface.parseInteractiveLaunch(
         alloc,
         cli_args.items,
-        builtin_commands.top_level_registry,
+        builtin_commands.topLevelRegistry(),
     );
     var launch = switch (parsed) {
         .interactive => |value| value,
@@ -4652,9 +4652,11 @@ fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
     const style = topLevelHelpStyle(raw_env);
     var buffer: [builtin_commands.top_level_help_fast_buffer_bytes]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    // The registry reads the profile to know whether mods are on.
+    io_mod.setRawEnviron(raw_env);
     const text = try command_specs.renderTopLevelHelpWithStyle(
         fixed.allocator(),
-        builtin_commands.top_level_registry,
+        builtin_commands.topLevelRegistry(),
         columns,
         version,
         style,
@@ -5281,7 +5283,7 @@ fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .build_number = build_options.build_number,
         .build_channel = compiled_update_channel,
         .auth_mode = auth_mode,
-        .command_catalog = builtin_commands.top_level_registry,
+        .command_catalog = builtin_commands.topLevelRegistry(),
         .default_model = builtin_gateway.default_model,
         .default_agent_step_limit = default_max_agent_steps,
         .models_path = builtin_gateway.models_path,
@@ -5319,7 +5321,7 @@ fn localEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .build_number = build_options.build_number,
         .build_channel = compiled_update_channel,
         .auth_mode = auth_mode,
-        .command_catalog = builtin_commands.top_level_registry,
+        .command_catalog = builtin_commands.topLevelRegistry(),
         .default_model = builtin_gateway.default_model,
         .default_agent_step_limit = default_max_agent_steps,
         .models_path = builtin_gateway.models_path,
@@ -5357,7 +5359,7 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .build_number = build_options.build_number,
         .build_channel = compiled_update_channel,
         .auth_mode = auth_mode,
-        .command_catalog = builtin_commands.top_level_registry,
+        .command_catalog = builtin_commands.topLevelRegistry(),
         .default_model = "",
         .default_agent_step_limit = 0,
         .models_path = "",

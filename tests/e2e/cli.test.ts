@@ -62,6 +62,12 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 
+/** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
+function turnOnGoogle(home: string): void {
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n", { mode: 0o600 });
+}
+
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
 
@@ -1258,6 +1264,7 @@ describe("cli: closed terminal", () => {
     "fx login --api-key with stdin closed exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
+      turnOnGoogle(home);
       try {
         for (const argv of [["login", "--api-key"], ["login", "google", "--api-key"]]) {
           const result = await runInPty({
@@ -1289,6 +1296,7 @@ describe("cli: closed terminal", () => {
     "fx login google with stdin closed exits 129 with empty stderr without hanging",
     async () => {
       const home = createIsolatedTestHome();
+      turnOnGoogle(home);
       const google = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -1436,6 +1444,7 @@ describe("cli: closed terminal", () => {
     "FXC-2532: fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
+      turnOnGoogle(home);
       const google = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -10341,6 +10350,7 @@ describe("fx login Token Pass status", () => {
       const settingsPath = join(home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.provider = "google";
+      settings.experimental = { google: true };
       writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
 
       const switched = await runFx(["teams"], { env });

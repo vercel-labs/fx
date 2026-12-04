@@ -1850,7 +1850,8 @@ describe.skipIf(TMUX_SKIP)("interactive /fast for Codex, Grok, and Google catalo
   test(
     "google: /fast on for a model with no fast mode says it does not come with one, with a Gemini API key",
     async () => {
-      const root = createIsolatedRoot();
+      // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
+      const root = createIsolatedRoot({ experimental: { google: true } });
       const chatRequests: string[] = [];
       const google = Bun.serve({
         hostname: "127.0.0.1",

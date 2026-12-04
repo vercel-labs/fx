@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
 const collections = @import("../shared/collections.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -386,6 +387,7 @@ const CanonicalSkillPaths = struct {
 /// `deinitModPins`.
 pub fn loadModPinsBeside(alloc: Allocator, skills_dir: []const u8) Allocator.Error!?ModPinsSet {
     if (comptime build_options.libfx) return null;
+    if (!experiments.on(.mods)) return null;
     const mods_dir = (try profile_paths.modsDirBesideSkills(alloc, skills_dir)) orelse return null;
     defer alloc.free(mods_dir);
     return mods.loadModPins(alloc, mods_dir) catch |err| switch (err) {
