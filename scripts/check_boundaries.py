@@ -474,11 +474,14 @@ class Code:
 
 
 IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_]*|@"[^"\n]*")'
+# The start of a declaration: `const` or `var` where a statement starts, at
+# the start of the file or after `;`, `{`, or `}`, as in `pub const x = ...`
+# or `comptime var i = ...`. In `[]const u8` or `*const T`, const qualifies a
+# pointer and declares nothing.
+DECLARES = rf"(?:\A|(?<=[;{{}}])){WHITESPACE}*(?:(?:pub|export|threadlocal|comptime){WHITESPACE}+)*(?:const|var){WHITESPACE}+({IDENTIFIER}){WHITESPACE}*(?::[^=;]*)?={WHITESPACE}*"
 # A declaration `const name = value;` whose value is a short path such as
 # std.mem or toolbox.tool_name.
-DECLARATION = re.compile(
-    rf"(?<![A-Za-z0-9_.@])(?:pub{WHITESPACE}+)?const{WHITESPACE}+({IDENTIFIER}){WHITESPACE}*(?::[^=;]*)?={WHITESPACE}*([A-Za-z0-9_@\"{WHITESPACE[1:-1]}.]{{1,200}}?){WHITESPACE}*;"
-)
+DECLARATION = re.compile(rf"{DECLARES}([A-Za-z0-9_@\"{WHITESPACE[1:-1]}.]{{1,200}}?){WHITESPACE}*;")
 
 
 def declarations(code: str) -> dict[str, list[tuple[str, int]]]:
@@ -525,7 +528,7 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
             after = code.closing(code.code.find("(", at), "(", ")")
             field = re.compile(rf"{WHITESPACE}*\.{WHITESPACE}*{re.escape(rule.constant)}(?![A-Za-z0-9_])").match(code.code, after)
             statement = max(code.code.rfind(mark, 0, at) for mark in ";{}") + 1
-            bound = re.search(rf"const{WHITESPACE}+({IDENTIFIER}){WHITESPACE}*(?::[^=;]*)?={WHITESPACE}*$", code.code[statement:at])
+            bound = re.match(rf"{DECLARES}$", code.code[statement:at])
             if field is None:
                 if bound is not None:
                     aliases.append((bound.group(1), code.block(at)))
