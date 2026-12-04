@@ -547,8 +547,9 @@ function startFakeOAuth(
     /** Serves the team list in pages of this size, newest first, with
      * `pagination.next` for the `until` of the next page, as /v2/teams does. */
     teamsPageSize?: number;
-    /** The team list for a bearer token, so a SAML step-up can lift `limited`. */
-    teamsFor?: (authorization: string | null) => FakeTeam[];
+    /** The team list for a bearer token, so a SAML step-up can lift `limited`.
+     * A promise holds the answer until it settles. */
+    teamsFor?: (authorization: string | null) => FakeTeam[] | Promise<FakeTeam[]>;
     /** Each sign-in gets its own device code, and the token endpoint answers
      * authorization_pending until this approves the code, as a person does
      * in the browser. */
@@ -653,7 +654,7 @@ function startFakeOAuth(
         case "/v2/teams":
           if (options.teamsDelayMs) await Bun.sleep(options.teamsDelayMs);
           if (options.teamsStatus) return new Response("teams unavailable", { status: options.teamsStatus });
-          if (options.teamsFor) return Response.json({ teams: options.teamsFor(request.headers.get("authorization")) });
+          if (options.teamsFor) return Response.json({ teams: await options.teamsFor(request.headers.get("authorization")) });
           if (options.teamsPageSize) {
             const all = options.teams ?? [];
             // Team i was created at (all.length - i), so the list is newest first.
@@ -12938,15 +12939,17 @@ function fakeBrowserOpener(testHome: string): { env: Record<string, string>; log
  * Labs Team, which the old one could use, as a real step-up did.
  * `newLoginAnswer`: what AI Gateway answers for Internal Playground with the
  * new login once the sign-in lifts its limit. */
-async function startPlaygroundCase(ssoLiftsLimit: boolean, labsLost = false, newLoginAnswer: number | "ok" = "ok") {
+async function startPlaygroundCase(ssoLiftsLimit: boolean, labsLost = false, newLoginAnswer: number | "ok" = "ok", newLoginTeamsHeld?: Promise<void>) {
   let approved = false;
   const newLogin = (authorization: string | null) => authorization === `Bearer ${ACQUIRED_LOGIN_TOKEN}`;
   const limitedFor = (authorization: string | null) => !(ssoLiftsLimit && newLogin(authorization));
   const labsLimitedFor = (authorization: string | null) => labsLost && newLogin(authorization);
-  const teamsFor = (authorization: string | null): FakeTeam[] => [
+  const teamsNow = (authorization: string | null): FakeTeam[] => [
     limitedFor(authorization) ? { ...PLAYGROUND, limited: true, limitedBy: ["scope"], saml: { enforced: true } } : { ...PLAYGROUND, saml: { enforced: true } },
     labsLimitedFor(authorization) ? { ...LABS, limited: true, limitedBy: ["scope"], saml: { enforced: true } } : LABS,
   ];
+  const teamsFor = (authorization: string | null): FakeTeam[] | Promise<FakeTeam[]> =>
+    newLoginTeamsHeld && newLogin(authorization) ? newLoginTeamsHeld.then(() => teamsNow(authorization)) : teamsNow(authorization);
   const tempHome = mkdtempSync(join(tmpdir(), "fx-team-sso-opener-"));
   const opener = fakeBrowserOpener(tempHome);
   const started = await startTeamReadiness(
@@ -12954,7 +12957,7 @@ async function startPlaygroundCase(ssoLiftsLimit: boolean, labsLost = false, new
       team_playground: (authorization) => (limitedFor(authorization) ? 401 : newLogin(authorization) ? newLoginAnswer : "ok"),
       team_labs: (authorization) => (labsLimitedFor(authorization) ? 401 : "ok"),
     },
-    teamsFor(null),
+    teamsNow(null),
     PLAYGROUND.id,
     { teamsFor, approveDeviceCode: () => approved },
     [],
@@ -13126,6 +13129,81 @@ tmuxTest("Esc during the SSO sign-in stops it, and a late approval changes nothi
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
   } finally {
     rmSync(tempHome, { recursive: true, force: true });
+  }
+}, 60_000);
+
+/** The fx login's revocations at the fake issuer: each one's token kind and
+ * whether it named a token the issuer granted. */
+function loginRevocations(): Array<{ tokenTypeHint: string; validForm: boolean }> {
+  return oauth!.requests.filter((request) => request.path === "/oauth/revoke").map((request) => (request as { revocation?: { tokenTypeHint: string; validForm: boolean } }).revocation!);
+}
+
+/** Esc while fx lists the teams with a login Vercel just granted: fx keeps
+ * the old login and revokes the new one at the issuer, without a notice. */
+async function cancelGrantedSignIn(approve: () => void, authPath: string, beforeAuth: string | null, release: () => void): Promise<void> {
+  await session!.waitForText("TEST-CODE", TIMEOUT);
+  approve();
+  await session!.waitForPane(() => oauth!.requests.some((request) => request.path === "/v2/teams" && request.authorization === `Bearer ${ACQUIRED_LOGIN_TOKEN}`), TIMEOUT);
+  await session!.sendKeys("Escape");
+  // The composer shows under the sign-in box too, so wait for the box to go
+  // before the team list answers, or the sign-in could finish first.
+  await session!.waitForPane((pane) => !pane.includes("TEST-CODE"), TIMEOUT);
+  await session!.waitForComposer(TIMEOUT);
+  release();
+  await session!.waitForPane(() => loginRevocations().length >= 2, TIMEOUT);
+  expect(loginRevocations().map((revocation) => revocation.tokenTypeHint).sort()).toEqual(["access_token", "refresh_token"]);
+  expect(loginRevocations().every((revocation) => revocation.validForm)).toBe(true);
+  if (beforeAuth === null) expect(existsSync(authPath)).toBe(false);
+  else expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  // Nothing stays kept once the issuer confirmed both revocations.
+  const kept = join(home!, ".fx", "auth-revocations.json");
+  await session!.waitForPane(() => !existsSync(kept) || !readFileSync(kept, "utf8").includes("acquired-refresh-token"), TIMEOUT);
+  const transcript = collapsedText(await session!.captureFullScrollback());
+  expect(transcript).not.toContain("remote revocation could not be confirmed");
+  expect(transcript).not.toContain("Signed in to Vercel.");
+  expect(transcript).not.toContain("Changed Vercel team");
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}
+
+tmuxTest("Esc after Vercel granted an SSO sign-in revokes that new login and keeps the old one", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const { approve, authPath, beforeAuth, tempHome } = await startPlaygroundCase(true, false, "ok", held);
+  try {
+    await openTeamColumnFromLogin("labs-team");
+    await session!.waitForPane((pane) => /internal-playground.*needs SSO sign-in/.test(pane), TIMEOUT);
+    await session!.sendKeys("Up");
+    await session!.sendKeys("Enter");
+    await cancelGrantedSignIn(approve, authPath, beforeAuth, release);
+  } finally {
+    release();
+    rmSync(tempHome, { recursive: true, force: true });
+  }
+}, 60_000);
+
+tmuxTest("Esc after Vercel granted a /login revokes the new login", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-login-cancel-granted-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  let approved = false;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+    teamsFor: async () => { await held; return [SAVED_TEAM]; },
+    approveDeviceCode: () => approved,
+  });
+  try {
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await cancelGrantedSignIn(() => { approved = true; }, join(home, ".fx", "auth.json"), null, release);
+  } finally {
+    release();
   }
 }, 60_000);
 
