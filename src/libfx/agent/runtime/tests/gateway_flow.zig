@@ -5,6 +5,7 @@ const builtin_tools = @import("../../../../builtins/tools.zig");
 const builtin_context = @import("../../../../builtins/context.zig");
 const context_contract = @import("../../../../core/workspace/context_contract.zig");
 const types = @import("../../../../core/shared/types.zig");
+const route_recovery_status = @import("../../route_recovery_status.zig");
 const full_transcript_metadata = @import("../../../../core/output/full_transcript_metadata.zig");
 const token_estimate = @import("../../../../core/shared/token_estimate.zig");
 const recovery_prompt = @import("../../../../core/shared/recovery_prompt.zig");
@@ -145,13 +146,13 @@ fn expectFailedLifecycleContains(
 fn expectRouteStatus(
     hooks: *const FakeAgentRuntimeDeps,
     index: usize,
-    kind: types.RouteRecoveryStatus.Kind,
+    kind: route_recovery_status.RouteRecoveryStatus.Kind,
     expected_label: []const u8,
 ) !void {
     try std.testing.expect(index < hooks.route_recovery_statuses.items.len);
     const status = hooks.route_recovery_statuses.items[index];
     try std.testing.expectEqual(kind, status.kind);
-    var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    var label_buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(expected_label, status.label(&label_buf));
 }
 
@@ -159,7 +160,7 @@ fn expectRouteStatus(
 fn expectModuleStatus(
     hooks: *const FakeAgentRuntimeDeps,
     index: usize,
-    kind: types.RouteRecoveryStatus.Kind,
+    kind: route_recovery_status.RouteRecoveryStatus.Kind,
     prefix: []const u8,
 ) !void {
     try std.testing.expect(index < hooks.route_recovery_statuses.items.len);
@@ -171,7 +172,7 @@ fn expectModuleStatus(
 /// Some recovery-module status of `kind` whose wording starts with `prefix`.
 fn expectAnyModuleStatus(
     hooks: *const FakeAgentRuntimeDeps,
-    kind: types.RouteRecoveryStatus.Kind,
+    kind: route_recovery_status.RouteRecoveryStatus.Kind,
     prefix: []const u8,
 ) !void {
     for (hooks.route_recovery_statuses.items) |status| {
@@ -184,7 +185,7 @@ fn expectAnyModuleStatus(
 fn expectRecovered(hooks: *const FakeAgentRuntimeDeps, attempt: usize) !void {
     const statuses = hooks.route_recovery_statuses.items;
     try std.testing.expect(statuses.len > 0);
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.recovered, statuses[statuses.len - 1].kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.recovered, statuses[statuses.len - 1].kind);
     try std.testing.expectEqual(attempt, statuses[statuses.len - 1].attempt);
 }
 
@@ -7957,7 +7958,7 @@ test "processQueuedPrompt stops for review when a malformed reply answers a rese
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.paused, hooks.finalized_outcome.?);
     const status = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, status.kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.unsafe_tool_start, status.kind);
     try std.testing.expectEqual(@as(usize, 2), status.attempt);
     try std.testing.expectEqualStrings("MalformedToolCallDuringReconciliation", status.diagnostic.?.view());
 }
@@ -8017,7 +8018,7 @@ test "processQueuedPrompt stops for review when uncertain tool reconciliation re
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.paused, hooks.finalized_outcome.?);
     const status = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, status.kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.unsafe_tool_start, status.kind);
     try std.testing.expectEqual(@as(usize, 2), status.attempt);
     try std.testing.expectEqualStrings("UnexpectedToolCallDuringReconciliation", status.diagnostic.?.view());
     const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
@@ -8514,9 +8515,9 @@ test "processQueuedPrompt names a custom connection's missing first response and
     // setting to raise, in the words the failure text uses.
     const statuses = hooks.route_recovery_statuses.items;
     try std.testing.expect(statuses.len > 2);
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, statuses[0].kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.waiting, statuses[0].kind);
     try std.testing.expectEqualStrings("local did not send a first response within 500 ms; raise timeouts.first_response_ms · next try in 1s · attempt 1", statuses[0].text.slice());
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, statuses[1].kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.retrying, statuses[1].kind);
     try std.testing.expectEqualStrings("local did not send a first response within 500 ms; raise timeouts.first_response_ms · retrying (try 2)", statuses[1].text.slice());
     // A dropped connection after it keeps its own name.
     try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · next try in 2s · attempt 2");
@@ -8575,7 +8576,7 @@ test "processQueuedPrompt keeps provider diagnostics out of recovery statuses" {
     // secret nor the escape byte can reach a published status.
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
     for (hooks.route_recovery_statuses.items) |status| {
-        var buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+        var buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
         const text = status.label(&buf);
         try std.testing.expect(std.mem.find(u8, text, "abcdefghijklmnop") == null);
         try std.testing.expect(std.mem.find(u8, text, "\x1b") == null);
@@ -9306,7 +9307,7 @@ test "processQueuedPrompt reports failed when an HTTP error ends a request that 
     // result get `failed`, and the TUI clears its status line on it.
     const statuses = hooks.route_recovery_statuses.items;
     try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · next try in ");
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, statuses[statuses.len - 1].kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.failed, statuses[statuses.len - 1].kind);
     try std.testing.expectEqual(@as(usize, 2), statuses[statuses.len - 1].attempt);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
@@ -9375,7 +9376,7 @@ test "processQueuedPrompt a network failure after server errors waits as a dropp
     try std.testing.expectEqual(@as(usize, 6), gateway.request_models.items.len);
     try expectAnyModuleStatus(&hooks, .waiting, "Gateway error · next try in 2s · attempt 2");
     const network_status = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, network_status.kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.waiting, network_status.kind);
     try std.testing.expect(std.mem.startsWith(u8, network_status.text.slice(), "Connection lost · next try in "));
     try std.testing.expectEqual(@as(usize, 6), network_status.attempt);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
@@ -9660,7 +9661,7 @@ test "processQueuedPrompt counts only failed provider attempts across tool follo
     try std.testing.expectEqual(@as(usize, 1), checkpoint.execution.tool_steps.len);
     try std.testing.expectEqual(types.ModelRecoveryCause.provider_unavailable, checkpoint.cause);
     const last = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, last.kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.waiting, last.kind);
     try std.testing.expect(std.mem.startsWith(u8, last.text.slice(), "Gateway error · next try in "));
     try std.testing.expectEqual(@as(usize, 2), last.attempt);
 
@@ -9869,7 +9870,7 @@ test "processQueuedPrompt clears scheduled retry when the next reservation fails
     try std.testing.expectEqual(@as(usize, 3), hooks.route_recovery_statuses.items.len);
     try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
     try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, hooks.route_recovery_statuses.items[2].kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.failed, hooks.route_recovery_statuses.items[2].kind);
     try std.testing.expectEqual(@as(usize, 2), hooks.route_recovery_statuses.items[2].attempt);
     try std.testing.expectEqual(@as(usize, 0), hooks.route_recovery_clear_count);
     try std.testing.expectEqual(@as(usize, 2), hooks.recovery_checkpoints.items.len);
@@ -9937,7 +9938,7 @@ test "processQueuedPrompt clears the waiting status when the retrying status can
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 2), hooks.route_recovery_statuses.items.len);
     try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · next try in ");
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, hooks.route_recovery_statuses.items[1].kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.failed, hooks.route_recovery_statuses.items[1].kind);
     try std.testing.expectEqual(@as(usize, 0), hooks.route_recovery_clear_count);
 }
 
@@ -13957,7 +13958,7 @@ test "processQueuedPrompt sets recovery_retry_budget_exhausted only when the bud
         try runFakePrompt(&gateway, &hooks, config, fixture.job());
         try std.testing.expect(!budget_exhausted);
         const last = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
-        try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, last.kind);
+        try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.failed, last.kind);
     }
     // Fail 503 with budget exhausted: recovery_retry_budget_exhausted becomes true.
     {
@@ -13977,7 +13978,7 @@ test "processQueuedPrompt sets recovery_retry_budget_exhausted only when the bud
         try runFakePrompt(&gateway, &hooks, config, fixture.job());
         try std.testing.expect(budget_exhausted);
         const last = hooks.route_recovery_statuses.items[hooks.route_recovery_statuses.items.len - 1];
-        try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.failed, last.kind);
+        try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.failed, last.kind);
     }
 }
 

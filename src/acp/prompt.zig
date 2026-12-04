@@ -115,6 +115,7 @@ const test_builtin_gateway = if (std_builtin.is_test)
 else
     struct {};
 const types = @import("../core/shared/types.zig");
+const route_recovery_status = @import("../libfx/lib.zig").route_recovery_status;
 const history_range = @import("../core/shared/history_range.zig");
 const worker_runtime = @import("../libfx/agent/agent.zig").worker_runtime;
 const compaction_activity = @import("../core/output/compaction_activity.zig");
@@ -3976,7 +3977,7 @@ fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
 
 /// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
 /// reaches the session log as a `model_recovery` item.
-fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -4776,7 +4777,7 @@ fn compactionSettle(raw_ctx: *anyopaque, operation: compaction_activity.Operatio
 
 fn pushRouteRecoveryStatus(
     raw_ctx: *anyopaque,
-    status: types.RouteRecoveryStatus,
+    status: route_recovery_status.RouteRecoveryStatus,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (status.kind == .content_filter) ctx.content_filter_blocked = true;
@@ -9717,7 +9718,7 @@ test "two clients of a session get the same bytes for progress, a compaction and
     compactionRunning(raw, failed, .summary);
     compactionSettle(raw, failed, .{ .outcome = .failed, .stage = .summary });
 
-    var status: types.RouteRecoveryStatus = .{ .kind = .retrying, .attempt = 2 };
+    var status: route_recovery_status.RouteRecoveryStatus = .{ .kind = .retrying, .attempt = 2 };
     const status_text = "Retrying the request.";
     @memcpy(status.text.bytes[0..status_text.len], status_text);
     status.text.len = status_text.len;

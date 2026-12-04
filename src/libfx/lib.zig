@@ -28,6 +28,11 @@ pub const Event = turn_event.TurnEvent;
 /// answers and tool calls.
 pub const Socket = agent_deps.AgentRuntimeDeps;
 
+/// The status a turn shows while its request waits, retries, asks or stops.
+pub const route_recovery_status = @import("agent/agent.zig").route_recovery_status;
+pub const RouteRecoveryStatus = route_recovery_status.RouteRecoveryStatus;
+pub const RouteRecoveryStatusTone = route_recovery_status.RouteRecoveryStatusTone;
+
 /// `expectSameSocket`, which tests two sockets alike.
 pub const socket = @import("socket.zig");
 

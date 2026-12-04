@@ -19,6 +19,7 @@ const permission_request = @import("../../libfx/lib.zig").permission_request;
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const types = @import("../shared/types.zig");
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
@@ -121,7 +122,7 @@ pub const AssistantTextDrainResult = enum {
 /// keeps the failure in Ctrl+O where it happened. The recovery module's
 /// statuses live only in the status row and refresh every second, so they
 /// are never recorded.
-fn recordRouteRecoveryNotice(app: anytype, status: types.RouteRecoveryStatus) !void {
+fn recordRouteRecoveryNotice(app: anytype, status: route_recovery_status.RouteRecoveryStatus) !void {
     if (status.fromModule() or status.kind == .recovered or status.kind == .failed) return;
     var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
     defer body.deinit();
@@ -152,7 +153,7 @@ pub fn writeModelCallNotice(
     });
 }
 
-fn routeRecoveryNoticeTone(status: types.RouteRecoveryStatus) types.NoticeTone {
+fn routeRecoveryNoticeTone(status: route_recovery_status.RouteRecoveryStatus) types.NoticeTone {
     return switch (status.tone()) {
         .live => .neutral,
         .warning => .warning,
@@ -165,9 +166,9 @@ fn routeRecoveryNoticeTone(status: types.RouteRecoveryStatus) types.NoticeTone {
 /// structured facts the label cannot carry.
 fn writeRouteRecoveryBody(
     writer: *std.Io.Writer,
-    status: types.RouteRecoveryStatus,
+    status: route_recovery_status.RouteRecoveryStatus,
 ) !void {
-    var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    var label_buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try writer.writeAll(status.label(&label_buf));
     try writer.print("\nkind: {s}", .{@tagName(status.kind)});
     if (status.cause) |cause| try writer.print(" · cause: {s}", .{@tagName(cause)});
@@ -2956,9 +2957,9 @@ fn tickNoop(app: *FakeApp) !void {
     try Runtime(FakeApp).tick(app, app.agent(), NoopBridge.handlers(app));
 }
 
-const testRecoveryText = types.testRecoveryText;
+const testRecoveryText = route_recovery_status.testRecoveryText;
 
-fn testWaitingStatus(attempt: usize) types.RouteRecoveryStatus {
+fn testWaitingStatus(attempt: usize) route_recovery_status.RouteRecoveryStatus {
     return .{
         .kind = .waiting,
         .text = testRecoveryText("Connection lost · next try in 4s · attempt 1 · 3s"),

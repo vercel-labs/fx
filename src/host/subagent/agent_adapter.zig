@@ -29,6 +29,7 @@ const gateway_error_format = @import("../../core/shared/gateway_error_format.zig
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const types = @import("../../core/shared/types.zig");
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const io_mod = @import("../../core/shared/io.zig");
 const domain = @import("../../libfx/subagent/subagent.zig").domain;
 const execution = @import("../../libfx/subagent/subagent.zig").execution;
@@ -1328,7 +1329,7 @@ fn recordUsage(raw: *anyopaque, usage: types.Usage) !void {
 
 /// Saves a recovery status in the child's own log, as the root saves its
 /// own (`model_recovery`).
-fn saveRouteRecoveryStatus(raw: *anyopaque, status: types.RouteRecoveryStatus) !void {
+fn saveRouteRecoveryStatus(raw: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     // A hosted run has no session here; its own agent saves its statuses.
     const child = context.turn.child orelse return;

@@ -50,6 +50,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const write_test_controls = @import("write_test_controls.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
+const route_recovery_status = @import("../agent/agent.zig").route_recovery_status;
 const agent_frame = @import("../../core/shared/agent_frame.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const image_data = @import("../../core/images/image_data.zig");
@@ -3244,14 +3245,14 @@ pub const Session = struct {
     /// Saves `status` in the open turn as a `model_recovery` item. With no
     /// turn open, nothing is written and the caller logs the status as
     /// dropped.
-    pub fn saveModelRecovery(self: *Session, status: types.RouteRecoveryStatus) !void {
+    pub fn saveModelRecovery(self: *Session, status: route_recovery_status.RouteRecoveryStatus) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (!self.turn_open) return error.NoOpenTurn;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+        var label_buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
         var out: std.Io.Writer.Allocating = .init(a);
         try status.report(&label_buf).writeJson(&out.writer);
         _ = try self.write(&.{.{ .item = .{ .type = model_recovery_type, .data = out.written() } }});
@@ -7738,7 +7739,7 @@ const running_assistant_type = "assistant_running";
 /// unknown item.
 const recovery_type = "recovery";
 /// A model request's recovery status, as `fx ask --json` reports it
-/// (`types.RouteRecoveryStatus.Report`), saved when the status's kind or
+/// (`route_recovery_status.RouteRecoveryStatus.Report`), saved when the status's kind or
 /// attempt changes and for its outcome, so the log shows when a request
 /// failed, why, how long fx waited, and how it ended. No reader of the
 /// conversation reads it. Older builds drop the piece as an unknown item.
@@ -14368,7 +14369,7 @@ test "a model recovery status is saved in the open turn as the report's JSON" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("page through the list") };
     try s.appendProgress(user, .{}, .{});
-    try s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited, next try in 1s") });
+    try s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited, .text = route_recovery_status.testRecoveryText("Rate limited, next try in 1s") });
     try s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited });
     try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, s.id(), model_recovery_type));
     const id = try testing.allocator.dupe(u8, s.id());
@@ -14409,7 +14410,7 @@ test "a loaded session leaves model recovery items out of the conversation" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("asked") };
     try s.appendProgress(user, .{}, .{});
-    try s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited, next try in 1s") });
+    try s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited, .text = route_recovery_status.testRecoveryText("Rate limited, next try in 1s") });
     try s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited });
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("answered") } }, types.ConversationLanguage.default());
     try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, s.id(), model_recovery_type));

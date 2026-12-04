@@ -21,6 +21,7 @@ const tool_result_limits = @import("../tools/tools.zig").tool_result_limits;
 const compactor = @import("../compactor/compactor.zig");
 const command_output_content = @import("../tools/tools.zig").command_output_content;
 const types = @import("../../core/shared/types.zig");
+const route_recovery_status = @import("route_recovery_status.zig");
 const agent_frame = @import("../../core/shared/agent_frame.zig");
 const model_provider = @import("../../core/config/model_provider.zig");
 const runtime_profile = @import("../../core/hosts/runtime_profile.zig");
@@ -578,7 +579,7 @@ pub const WorkerEvent = union(enum) {
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
     model_call: types.ModelCallRecord,
-    route_recovery_status: types.RouteRecoveryStatus,
+    route_recovery_status: route_recovery_status.RouteRecoveryStatus,
     clear_route_recovery_status,
     /// The gateway provider that served a request in this turn (display-only,
     /// last value wins). Owned by the event; the consumer frees it.

@@ -15,6 +15,7 @@ const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
 const usage = @import("../usage/usage.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 const types = @import("../core/shared/types.zig");
+const route_recovery_status = @import("../libfx/lib.zig").route_recovery_status;
 const assistant_presentation = @import("../host/agent/assistant_presentation.zig");
 const builtin_commands = @import("../builtins/commands.zig");
 
@@ -4495,8 +4496,8 @@ test "question modal replays displaced transcript rows into history" {
 }
 
 /// The wait a subagent's failed request leaves, as the view's card copies it.
-fn testWaitCardStatus(need: @FieldType(types.RouteRecoveryStatus, "need"), comptime text: []const u8) types.RouteRecoveryStatus {
-    var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = need };
+fn testWaitCardStatus(need: @FieldType(route_recovery_status.RouteRecoveryStatus, "need"), comptime text: []const u8) route_recovery_status.RouteRecoveryStatus {
+    var status: route_recovery_status.RouteRecoveryStatus = .{ .kind = .need_user, .need = need };
     @memcpy(status.text.bytes[0..text.len], text);
     status.text.len = text.len;
     return status;

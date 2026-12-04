@@ -7,6 +7,7 @@ const std = @import("std");
 const acp_types = @import("../acp/types.zig");
 const jsonrpc = @import("../jsonrpc.zig");
 const core_types = @import("../../libfx/lib.zig").types;
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const io_mod = @import("../../libfx/lib.zig").io_mod;
 const local_time = @import("../../libfx/lib.zig").local_time;
 const debug_trace = @import("../../libfx/lib.zig").debug_trace;
@@ -32,14 +33,14 @@ const model_recovery_update_prefix = "{\"sessionUpdate\":\"session_info_update\"
 /// as in `fx ask --json` (decision 38). Null clears the client's status.
 pub fn writeModelRecoveryInfoUpdate(
     writer: *std.Io.Writer,
-    status: ?core_types.RouteRecoveryStatus,
+    status: ?route_recovery_status.RouteRecoveryStatus,
 ) !void {
     try writer.writeAll(model_recovery_update_prefix);
     const recovery = status orelse {
         try writer.writeAll("null}}");
         return;
     };
-    var label_buf: [core_types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    var label_buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try recovery.report(&label_buf).writeJson(writer);
     try writer.writeAll("}}");
 }
@@ -313,7 +314,7 @@ test "model recovery info update wraps the shared report and is clearable" {
     defer out.deinit();
     try writeModelRecoveryInfoUpdate(&out.writer, .{
         .kind = .waiting,
-        .text = core_types.testRecoveryText("Gateway error · next try in 8s · attempt 4 · 1m 12s"),
+        .text = route_recovery_status.testRecoveryText("Gateway error · next try in 8s · attempt 4 · 1m 12s"),
         .attempt = 4,
     });
     try std.testing.expectEqualStrings(

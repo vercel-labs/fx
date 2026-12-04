@@ -17,6 +17,7 @@ const model_provider = @import("../../../core/config/model_provider.zig");
 const served_model = @import("../../../core/config/served_model.zig");
 const model_catalog = @import("../../../core/gateway/model_catalog.zig");
 const types = @import("../../../core/shared/types.zig");
+const route_recovery_status = @import("../route_recovery_status.zig");
 const history_range = @import("../../../core/shared/history_range.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const diff_mod = @import("../../../core/output/diff.zig");
@@ -15979,13 +15980,13 @@ test "pushUnsafeNoRetryStatus records request.attempt() on unsafe_assistant_outp
     _ = try request.start(false, null);
     try pushUnsafeNoRetryStatus(&request, .assistant_output, types.ModelFailureDiagnostic.init("provider_error"));
     const first = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_assistant_output, first.kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.unsafe_assistant_output, first.kind);
     try std.testing.expectEqual(@as(usize, 1), first.attempt);
 
     _ = try request.failed(.{ .kind = .content_filter });
     try pushUnsafeNoRetryStatus(&request, .tool_start, types.ModelFailureDiagnostic.init("provider_error"));
     const second = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
-    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, second.kind);
+    try std.testing.expectEqual(route_recovery_status.RouteRecoveryStatus.Kind.unsafe_tool_start, second.kind);
     try std.testing.expectEqual(@as(usize, 2), second.attempt);
 }
 

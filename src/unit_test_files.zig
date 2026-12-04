@@ -34,6 +34,7 @@ test {
     _ = @import("host/agent/presentation/inline_render.zig");
     _ = @import("core/shared/unicode_classes.zig");
     _ = @import("libfx/agent/question_answer.zig");
+    _ = @import("libfx/agent/route_recovery_status.zig");
     _ = @import("host/agent/question_prompt.zig");
     _ = @import("libfx/agent/runtime/agent.zig");
     _ = @import("libfx/agent/runtime/assistant_stream.zig");

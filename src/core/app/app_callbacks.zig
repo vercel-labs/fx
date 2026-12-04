@@ -39,6 +39,7 @@ const session_runtime = @import("../../libfx/lib.zig").session;
 const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
 const subagent_model_contract = @import("../../libfx/lib.zig").subagent_model_contract;
 const types = @import("../shared/types.zig");
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
@@ -1662,7 +1663,7 @@ pub fn Bindings(comptime App: type) type {
             });
         }
 
-        fn agentSaveRouteRecoveryStatus(ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+        fn agentSaveRouteRecoveryStatus(ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             try app_session_runtime.Runtime(App).saveModelRecovery(agent, status);

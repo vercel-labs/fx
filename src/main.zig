@@ -125,6 +125,7 @@ const subagent_reports = @import("libfx/lib.zig").subagent_reports;
 const agent_frame = @import("core/shared/agent_frame.zig");
 const subagent_tool_host = @import("libfx/lib.zig").subagent_tool_host;
 const types = @import("core/shared/types.zig");
+const route_recovery_status = @import("libfx/lib.zig").route_recovery_status;
 const text_utils = @import("core/shared/text_utils.zig");
 const image_attachments = @import("core/images/image_attachments.zig");
 const clipboard_read_mod = @import("core/images/clipboard_read.zig");
@@ -6656,8 +6657,8 @@ fn addTestInstanceAgent(app: *App, id: []const u8) !*app_agents_runtime.ChildAge
     return child;
 }
 
-fn testWaitStatus(need: @FieldType(types.RouteRecoveryStatus, "need"), comptime text: []const u8) types.RouteRecoveryStatus {
-    var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = need };
+fn testWaitStatus(need: @FieldType(route_recovery_status.RouteRecoveryStatus, "need"), comptime text: []const u8) route_recovery_status.RouteRecoveryStatus {
+    var status: route_recovery_status.RouteRecoveryStatus = .{ .kind = .need_user, .need = need };
     @memcpy(status.text.bytes[0..text.len], text);
     status.text.len = text.len;
     return status;
@@ -6665,7 +6666,7 @@ fn testWaitStatus(need: @FieldType(types.RouteRecoveryStatus, "need"), comptime 
 
 /// Records `status` as `child`'s live wait: the row the card reads, the turn
 /// the wait belongs to, and the stamp that orders it.
-fn testLiveWait(app: *App, child: *app_agents_runtime.ChildAgent, status: types.RouteRecoveryStatus) void {
+fn testLiveWait(app: *App, child: *app_agents_runtime.ChildAgent, status: route_recovery_status.RouteRecoveryStatus) void {
     child.screen.transcript.notebook.worker_status.set_route_recovery(status);
     child.agent.worker.worker_processing = true;
     App.AgentsAppRuntime.noteChildWaiting(app, &child.agent, status);

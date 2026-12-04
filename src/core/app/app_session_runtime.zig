@@ -63,6 +63,7 @@ const subagent_authority = @import("../../libfx/lib.zig").subagent_authority;
 const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
 const builtin_tools = @import("../../builtins/tools.zig");
 const types = @import("../shared/types.zig");
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const entity_spans = @import("../shared/entity_spans.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const history_range = @import("../shared/history_range.zig");
@@ -2743,7 +2744,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Saves a model request's recovery status in the open turn as a
         /// `model_recovery` item. A session that is not saved keeps nothing.
-        pub fn saveModelRecovery(agent: *AppAgent, status: types.RouteRecoveryStatus) !void {
+        pub fn saveModelRecovery(agent: *AppAgent, status: route_recovery_status.RouteRecoveryStatus) !void {
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return;

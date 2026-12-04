@@ -5,6 +5,7 @@ const command_admission = @import("../../permissions/permissions.zig").command_a
 const permissions = @import("../../permissions/permissions.zig");
 const shell_snapshot = @import("../../../core/terminal/shell_snapshot.zig");
 const types = @import("../../../core/shared/types.zig");
+const route_recovery_status = @import("../route_recovery_status.zig");
 const pathing = @import("../../../core/workspace/pathing.zig");
 const debug_trace = @import("../../../core/shared/debug_trace.zig");
 const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
@@ -153,7 +154,7 @@ pub const ReviewWaitLine = struct {
 
     fn show(raw: *anyopaque, text: []const u8, try_number: usize) void {
         const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
-        var line: types.RouteRecoveryStatus = .{ .kind = .waiting, .attempt = try_number };
+        var line: route_recovery_status.RouteRecoveryStatus = .{ .kind = .waiting, .attempt = try_number };
         const len = @min(text.len, line.text.bytes.len);
         @memcpy(line.text.bytes[0..len], text[0..len]);
         line.text.len = @intCast(len);

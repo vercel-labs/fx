@@ -113,6 +113,7 @@ const tool_specs = @import("../../libfx/lib.zig").tool_specs;
 const web_fetch_runtime = @import("../../libfx/lib.zig").web_fetch_runtime;
 const web_search_runtime = @import("../../libfx/lib.zig").web_search_runtime;
 const types = @import("../shared/types.zig");
+const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const history_range = @import("../shared/history_range.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const ask_presentation = @import("../../ui/ask_presentation.zig");
@@ -448,7 +449,7 @@ pub const PromptRunResult = struct {
     served_model: []u8 = &.{},
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
-    recovery: ?types.RouteRecoveryStatus = null,
+    recovery: ?route_recovery_status.RouteRecoveryStatus = null,
     usage: types.Usage = .{},
     /// Owned. What each subagent that did work in the run used, in the order
     /// each first ran; empty when none did. Not part of `usage`, which is
@@ -897,11 +898,11 @@ const AskContext = struct {
     user_turn_id: u64 = 0,
     image_snapshot_temp_dir: ?[]u8 = null,
     prompt_snapshot_committed: bool = false,
-    last_recovery_status: ?types.RouteRecoveryStatus = null,
+    last_recovery_status: ?route_recovery_status.RouteRecoveryStatus = null,
     /// The recovery status kind and attempt last printed as a notice. fx
     /// ask cannot redraw a line, so it prints a module status only when its
     /// kind or attempt changes, not on every one-second refresh.
-    last_recovery_notice_kind: ?types.RouteRecoveryStatus.Kind = null,
+    last_recovery_notice_kind: ?route_recovery_status.RouteRecoveryStatus.Kind = null,
     last_recovery_notice_attempt: usize = 0,
     retry_budget_exhausted: bool = false,
 
@@ -3780,7 +3781,7 @@ fn recordUsage(raw_ctx: *anyopaque, usage: types.Usage) !void {
 
 /// `AgentRuntimeDeps.save_route_recovery_status` on v2: a recovery status
 /// reaches the session log as a `model_recovery` item.
-fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+fn saveRouteRecoveryStatus(raw_ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.session_write_mutex.unlock(io_mod.getIo());
@@ -4444,7 +4445,7 @@ fn beginRouteRecoveryRequest(raw_ctx: *anyopaque) void {
     ctx.last_recovery_notice_kind = null;
 }
 
-fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
+fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: route_recovery_status.RouteRecoveryStatus) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.last_recovery_status = status;
     const notice = switch (status.kind) {
@@ -4465,7 +4466,7 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
         => !ctx.output_mode.capturesJson() and ctx.output_mode != .quiet,
     };
     if (!notice) return;
-    var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    var label_buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try pushSystemNotice(raw_ctx, status.label(&label_buf));
 }
 
@@ -5348,7 +5349,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         try failure.writeJson(writer);
     }
     if (result.recovery) |recovery| {
-        var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+        var label_buf: [route_recovery_status.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
         try writer.writeAll(",\"recovery\":");
         try recovery.report(&label_buf).writeJson(writer);
     }
@@ -5731,7 +5732,7 @@ fn testProcessQueuedPromptRecoveryLifecycle(_: *agent_runtime.Agent, deps: *cons
     try testPushAssistantText(deps, "assistant text");
 }
 
-const testRecoveryText = types.testRecoveryText;
+const testRecoveryText = route_recovery_status.testRecoveryText;
 
 fn testProcessQueuedPromptRecoveredThenFailed(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
