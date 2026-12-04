@@ -165,6 +165,9 @@ jobs:
       - name: Check team readiness boundary
         run: ./scripts/check-team-readiness-boundary.sh
 
+      - name: Check toolbox name boundary
+        run: ./scripts/check-toolbox-boundary.sh
+
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
 
@@ -1650,6 +1653,7 @@ jobs:
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh
             scripts/check-team-readiness-boundary.sh
+            scripts/check-toolbox-boundary.sh
             scripts/check-unused-imports.sh
             scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh

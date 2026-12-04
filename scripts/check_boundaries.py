@@ -87,6 +87,19 @@ class Scan:
 
 # A container-level variable: mutable global state, per thread or not.
 MUTABLE_GLOBAL = r"^(?:pub )?(?:export |extern )?(?:threadlocal )?var "
+@dataclass(frozen=True)
+class NameFrontDoor:
+    """Production code outside `module`, everything outside its files' test
+    blocks, compares no name with the module's `constant`, through any import
+    of the module or a constant bound to it, or with the text `value`: only
+    the module's own functions read such a name."""
+
+    module: str
+    constant: str
+    value: str
+    message: str
+
+
 # What a module that decides and never acts may not hold in its production
 # code: I/O, clocks, threads, allocation, or mutable globals.
 ACTS = (
@@ -96,7 +109,7 @@ ACTS = (
     MUTABLE_GLOBAL,
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | NameFrontDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -181,6 +194,14 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan, ...]] = {
         OwnImports("src/core/recovery", "The recovery module may import only std and its own files:"),
         Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:"),
     ),
+    "toolbox": (
+        NameFrontDoor(
+            "src/core/tooling/toolbox.zig",
+            "tool_name",
+            "toolbox",
+            "Only src/core/tooling/toolbox.zig compares a name with the toolbox tool's; ask toolbox.isCall or toolbox.isAdvertised, which a build without toolbox answers too:",
+        ),
+    ),
     "team-readiness": (
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
         OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),
@@ -190,6 +211,9 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan, ...]] = {
 
 TEST_START = re.compile(r"test(?![A-Za-z0-9_])")
 COMMENT_LINE = re.compile(rf"{WHITESPACE}*//")
+# A name bound at the start of a declaration, such as `const toolbox = @import(...)`.
+BOUND_NAME = re.compile(rf"(?:pub{WHITESPACE}+)?const{WHITESPACE}+([A-Za-z_][A-Za-z0-9_]*){WHITESPACE}*(?::[^=]*)?=")
+NAME_COMPARE = re.compile(r"\bmem\.eql\(")
 
 
 class CheckError(Exception):
@@ -280,8 +304,10 @@ class Tree:
         """The files of a folder, or the files a rule lists by name, each of
         which must be there."""
         if isinstance(sources, str):
+            # git is asked first, so outside a repository its error is the one shown.
+            files = self.files(sources)
             self.need(sources, folder=True)
-            return self.files(sources)
+            return files
         for name in sources:
             self.need(name)
         return list(sources)
@@ -313,10 +339,11 @@ class Tree:
 
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
+    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}")
     tree.need(rule.folder, folder=True)
     tree.need(door)
     found = []
-    for source in tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}"):
+    for source in sources:
         for imported in tree.imports(source):
             crossing = next((p for p in imported.paths() if inside(p, rule.folder) and p != door), None)
             if crossing is not None:
@@ -379,6 +406,85 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     return found
 
 
+def literal_end(text: str, index: int) -> int:
+    """Where the string, char literal, or comment that starts at `index` ends,
+    or `index` when none starts there. None runs past its line."""
+    char = text[index]
+    if char in "\"'":
+        end = index + 1
+        while end < len(text) and text[end] not in (char, "\n"):
+            end += 2 if text[end] == "\\" else 1
+        return min(end + 1, len(text))
+    if text.startswith("//", index) or text.startswith("\\\\", index):
+        newline = text.find("\n", index)
+        return len(text) if newline < 0 else newline
+    return index
+
+
+def closing(text: str, index: int, opening: str, closer: str) -> int:
+    """Where the bracket that closes the one just before `index` ends, past
+    any bracket inside a string, a char literal, or a comment."""
+    depth = 1
+    while index < len(text) and depth > 0:
+        end = literal_end(text, index)
+        if end != index:
+            index = end
+            continue
+        depth += {opening: 1, closer: -1}.get(text[index], 0)
+        index += 1
+    return index
+
+
+def without_tests(text: str) -> str:
+    """A Zig file's text with each top-level test block blanked, line breaks
+    kept, so what is left is its production code, on its own lines."""
+    out = []
+    written = 0
+    for test in re.finditer(r"(?m)^test(?![A-Za-z0-9_])", text):
+        if test.start() < written:
+            continue
+        index = test.end()
+        while index < len(text) and text[index] != "{":
+            end = literal_end(text, index)
+            index = end if end != index else index + 1
+        end = closing(text, index + 1, "{", "}")
+        out.append(text[written : test.start()])
+        out.append(re.sub(r"[^\n]", " ", text[test.start() : end]))
+        written = end
+    out.append(text[written:])
+    return "".join(out)
+
+
+def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
+    sources = tree.files(".", f":(exclude){rule.module}")
+    tree.need(rule.module)
+    found = []
+    for source in sources:
+        text = without_tests(tree.text(source))
+        lines = text.split("\n")
+        # The names a file gives the module, and the constants it binds to the
+        # module's constant, such as `const tool_name = toolbox.tool_name;`.
+        aliases = []
+        for imported in tree.imports(source):
+            if imported.line <= len(lines) and rule.module in imported.paths():
+                bound = BOUND_NAME.match(lines[imported.line - 1].lstrip(" \t"))
+                if bound:
+                    aliases.append(bound.group(1))
+        names = [rf"\b{re.escape(alias)}\.{re.escape(rule.constant)}(?![A-Za-z0-9_])" for alias in aliases]
+        for alias in aliases:
+            for bound in re.finditer(rf"\bconst{WHITESPACE}+([A-Za-z_][A-Za-z0-9_]*){WHITESPACE}*={WHITESPACE}*{re.escape(alias)}\.{re.escape(rule.constant)}{WHITESPACE}*;", text):
+                names.append(rf"(?<![A-Za-z0-9_.]){re.escape(bound.group(1))}(?![A-Za-z0-9_])")
+        compared = re.compile("|".join([*names, re.escape(f'"{rule.value}"')]))
+        for call in NAME_COMPARE.finditer(text):
+            number = text.count("\n", 0, call.start()) + 1
+            line = lines[number - 1]
+            if "//" in line[: call.start() - (text.rfind("\n", 0, call.start()) + 1)]:
+                continue
+            if compared.search(text[call.end() : closing(text, call.end(), "(", ")")]):
+                found.append(f"{display(source)}:{number}: {display(line.strip())}")
+    return found
+
+
 def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
     """Each broken rule of the boundary `name`, with its message and findings."""
     broken = []
@@ -390,6 +496,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
         elif isinstance(rule, NoReach):
             direct, one_step = no_reach(tree, rule)
             broken += [(rule.message, direct), (rule.step_message, one_step)]
+        elif isinstance(rule, NameFrontDoor):
+            broken.append((rule.message, name_front_door(tree, rule)))
         else:
             broken.append((rule.message, scan(tree, rule)))
     return [(message, found) for message, found in broken if found]

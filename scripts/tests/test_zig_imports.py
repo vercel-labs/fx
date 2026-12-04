@@ -85,6 +85,8 @@ class ShellScriptTests(unittest.TestCase):
             for rules in check_boundaries.RULES.values():
                 for rule in rules:
                     names = [f"{rule.folder}/{rule.door}"] if hasattr(rule, "door") else []
+                    if hasattr(rule, "module"):
+                        names.append(rule.module)
                     for sources in (getattr(rule, "sources", None), getattr(rule, "folder", None)):
                         if isinstance(sources, tuple):
                             names += list(sources)
