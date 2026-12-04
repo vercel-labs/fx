@@ -1,7 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
-const skill_contract = @import("../../libfx/skills/skills.zig").skill_contract;
 const recovery = @import("../../libfx/recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
