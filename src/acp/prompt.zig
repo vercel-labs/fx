@@ -9559,6 +9559,105 @@ test "four clients of a session get the same bytes for a restarted reply, and on
     }
 }
 
+// Pins the bytes each client of a shared session gets for a tool card's
+// start and end: one client lists `sh.fx/toolCall` and
+// `sh.fx/toolPresentation`, one lists only `sh.fx/toolCall`, as fx-desktop
+// does, and one lists neither. Only the first gets the card's presentation:
+// its activity, group, the provisional row it replaces, its path, where a
+// command ran, and the row's outcome. The others get the bytes fx sent
+// before the capability.
+test "three clients of a session get the same bytes for a tool card, and only the client that lists sh.fx/toolPresentation gets its presentation" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const group: types.ToolPresentationGroupId = .{ .turn_id = 7, .anchor_step_id = 2 };
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = "stream_1",
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"a.txt\"}",
+        .resolved_display_target = "/tmp/workspace/a.txt",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .outcome = .{ .kind = .completed, .summary = "Read a.txt" },
+        .resolved_path = "/tmp/workspace/a.txt",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_2" },
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"sh build.sh\"}}",
+        .command_placement = .remote,
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_2" },
+        .outcome = .{ .kind = .failed, .summary = "Exited 2 sh build.sh" },
+    } } } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running on remote","kind":"execute","status":"pending","rawInput":{"request":{"action":"run","command":"sh build.sh"}}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running on remote","kind":"execute","status":"pending","rawInput":{"request":{"action":"run","command":"sh build.sh"}},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","group":"7-2","replaces":"stream_1","path":"/tmp/workspace/a.txt"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","summary":"Read a.txt"},"path":"/tmp/workspace/a.txt"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running on remote","kind":"execute","status":"pending","rawInput":{"request":{"action":"run","command":"sh build.sh"}},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","group":"7-2","placement":"remote"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"failed","summary":"Exited 2 sh build.sh"}}}}}}
+    ++ "\n", owner);
+}
+
 /// The 32-character id that follows the first `key` at or after `from` in `bytes`.
 fn idAfter(bytes: []const u8, key: []const u8, from: usize) ?[]const u8 {
     const at = std.mem.findPos(u8, bytes, from, key) orelse return null;
