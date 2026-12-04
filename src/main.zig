@@ -6811,7 +6811,45 @@ test "an instance launched while the restart waits refuses another agent's messa
 }
 
 test "a run whose start the restart refuses tells its slot why, not that it failed" {
-    const alloc = std.testing.allocator;
+    const start = try takeTestRunStart(std.testing.allocator, .restart_asked);
+    // The worker refused main's message for the restart. The post says so,
+    // so the slot's run ends with that cause, which its parent's report
+    // names (`subagent_tool_host.startCauseText`). Its turn never began, so
+    // its start stays in flight until the slot saves that end.
+    try std.testing.expectEqual(app_agents_runtime.Post.State.restarting, start.state);
+    try std.testing.expect(!start.taken);
+    try std.testing.expect(!start.fetch_started);
+}
+
+test "a run whose message reaches its child's worker tells its slot that the turn began" {
+    const start = try takeTestRunStart(std.testing.allocator, .no_restart);
+    try std.testing.expectEqual(app_agents_runtime.Post.State.taken, start.state);
+    try std.testing.expect(start.taken);
+    try std.testing.expect(!start.fetch_started);
+}
+
+/// Hands main's message for a listed subagent to the main loop, as its slot
+/// thread does, and lets the loop start it. Returns how the post settled,
+/// whether the loop told the slot that the child's worker took the turn
+/// (`TurnContext.hostedTurnTaken`), and whether the message started a model
+/// catalog fetch.
+fn takeTestRunStart(alloc: Allocator, restart: enum { restart_asked, no_restart }) !struct {
+    state: app_agents_runtime.Post.State,
+    taken: bool,
+    fetch_started: bool,
+} {
+    const Slot = struct {
+        taken: bool = false,
+
+        fn begin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn take(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.taken = true;
+        }
+    };
     var app = App{ .alloc = alloc };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
@@ -6827,15 +6865,17 @@ test "a run whose start the restart refuses tells its slot why, not that it fail
     const child = try addTestChildAgent(&app, "child-1");
     child.session_attached = true;
     child.view_built = true;
-    App.AgentsAppRuntime.requestYields(&app);
+    if (restart == .restart_asked) App.AgentsAppRuntime.requestYields(&app);
 
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var slot: Slot = .{};
     var turn: subagent_execution.TurnContext = undefined;
     turn.child_id = child.id;
     turn.child_name = "reviewer";
     turn.child_purpose = null;
-    turn.begin_context = null;
-    turn.begin_fn = null;
+    turn.begin_context = &slot;
+    turn.begin_fn = Slot.begin;
+    turn.taken_fn = Slot.take;
     var run = try testChildRun(alloc, &resolver, false, null);
     run.credential = .{ .token = try alloc.dupe(u8, "test-token"), .source = .ai_gateway_api_key };
     var completion: agents.ChildRunCompletion = .{};
@@ -6844,12 +6884,11 @@ test "a run whose start the restart refuses tells its slot why, not that it fail
     defer if (post.run) |*unsent| unsent.deinit(alloc);
     try app.child_handoffs.posts.append(std.heap.c_allocator, &post);
     App.AgentsAppRuntime.takePosts(&app);
-
-    // The worker refused main's message for the restart. The post says so,
-    // so the slot's run ends with that cause, which its parent's report
-    // names (`subagent_tool_host.startCauseText`).
-    try std.testing.expectEqual(app_agents_runtime.Post.State.restarting, post.state.load(.acquire));
-    try std.testing.expect(!app.model_cache.fetch_in_flight);
+    return .{
+        .state = post.state.load(.acquire),
+        .taken = slot.taken,
+        .fetch_started = app.model_cache.fetch_in_flight,
+    };
 }
 
 test "an upgrade refuses for queued work of main, another instance, or a subagent" {
@@ -8420,6 +8459,7 @@ test "a run handed to a hidden agent waits while a scrollback handoff is pending
     turn.child_name = null;
     turn.begin_context = null;
     turn.begin_fn = null;
+    turn.taken_fn = null;
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
     var post: app_agents_runtime.Post = .{ .turn = &turn, .run = try testChildRun(alloc, &resolver, false, null) };
     // A held run stays the post's own.
@@ -8666,6 +8706,7 @@ test "runs handed to hidden agents during a pending handoff stay held in their o
         turn.child_name = null;
         turn.begin_context = null;
         turn.begin_fn = null;
+        turn.taken_fn = null;
     }
     var posts: [2]app_agents_runtime.Post = undefined;
     var made: usize = 0;
@@ -8729,6 +8770,7 @@ test "slot threads that cancel runs held by a pending handoff get them back" {
             turns[index].child_name = null;
             turns[index].begin_context = null;
             turns[index].begin_fn = null;
+            turns[index].taken_fn = null;
             posts[index] = .{ .turn = &turns[index], .run = try testChildRun(alloc, &resolver, false, null) };
             made += 1;
             cancels[index] = .init(false);
@@ -8802,6 +8844,7 @@ test "a hosted run whose stop came first is refused when the main loop would sta
     turn.child_purpose = null;
     turn.begin_context = &marker;
     turn.begin_fn = Refused.begin;
+    turn.taken_fn = null;
     var post = app_agents_runtime.Post{ .turn = &turn, .run = try testChildRun(alloc, &resolver, false, null) };
     defer if (post.run) |*unsent| unsent.deinit(alloc);
     {

@@ -4475,6 +4475,14 @@ const MailboxFixture = struct {
     refuses_once_cancelled: bool = false,
     refusing: std.Io.Event = .unset,
     refused_after_cancel: std.atomic.Value(bool) = .init(false),
+    /// While set, a hosted run's start fails after its turn took the work's
+    /// messages, for a cause other than fx's restart, as the app's does when
+    /// the child's session does not attach (`startPost`,
+    /// `src/core/app/app_agents_runtime.zig`). `start_failing` is set once a
+    /// run fails so. The failure reaches the slot only when the test nudges
+    /// the child's worker, or when the quit's teardown cancels the turn on it.
+    start_fails: bool = false,
+    start_failing: std.Io.Event = .unset,
     /// While set, a cancelled run stays in its turn until `release`, so a
     /// stop meets a turn that is still winding down. It waits at most 10 s: a
     /// run that was never released fails and sets `linger_timed_out`, which the
@@ -4601,6 +4609,14 @@ const MailboxFixture = struct {
             }
             return error.ReceiverRestarting;
         }
+        if (self.start_fails) {
+            self.start_failing.set(io_mod.getIo());
+            _ = turn.workerRuntime().waitForPostOrNudgeTimeout(.{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+            return error.ProviderFailed;
+        }
+        // The worker took the turn, as `startPost` tells the slot once its
+        // start succeeded.
+        if (turn.isHosted()) turn.hostedTurnTaken();
         const worker = turn.workerRuntime();
         // Counted once its turn has begun, so a test that waits for the run
         // can message it. A run that takes no steering is a turn past its
@@ -6079,6 +6095,58 @@ test "a start the child's worker refused for fx's restart keeps that cause when 
     runtime2.resumeReports(parent.parent);
     try std.testing.expectEqual(@as(usize, 1), fixture2.reportCount());
     try std.testing.expect(std.mem.find(u8, fixture2.reports.items[0], refused) != null);
+}
+
+// A start can fail after its turn took the work's messages, for a cause other
+// than fx's restart, such as a session that does not attach. Until the slot
+// saves that end the start is still in flight, and fx's restart, which exits
+// only once no start is (`src/core/app/app_agents_runtime.zig` anyTurnBusy),
+// cannot quit first and save the work as interrupted
+// (`tests/tla/recovery/RestartWait.tla` NoStartLostAtExit).
+test "a hosted start that fails for another cause stays in flight until its end is saved, so fx's restart cannot save it as interrupted" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var in_flight_after_failure = false;
+    {
+        var hosted_worker = worker_runtime.WorkerRuntime{};
+        defer hosted_worker.deinit(alloc);
+        var fixture = MailboxFixture{ .start_fails = true, .hosted = &hosted_worker };
+        defer fixture.deinit();
+        const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
+        _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "start" } }, "call-1", null);
+        try fixture.start_failing.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+        // The restart's main loop reads this each tick and exits once it is
+        // false, as this test does.
+        in_flight_after_failure = runtime.startInFlight();
+        if (in_flight_after_failure) {
+            hosted_worker.nudgeWaiter();
+            try waitUntilQuiet(runtime);
+        }
+        runtime.noteQuitting();
+        runtime.deinit();
+        try std.testing.expectEqual(@as(usize, 0), fixture.begun.load(.seq_cst));
+    }
+
+    // The next launch reads the work's saved end.
+    var children2 = child_state.V2Children.init(alloc, parent.parent, parent.home);
+    defer children2.deinit();
+    var fixture2 = MailboxFixture{};
+    defer fixture2.deinit();
+    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+    defer runtime2.deinit();
+    runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
+    runtime2.resumeReports(parent.parent);
+    try std.testing.expectEqual(@as(usize, 1), fixture2.reportCount());
+    // "agent call_id work_id outcome output"; a resumed report has no call id.
+    var fields = std.mem.splitScalar(u8, fixture2.reports.items[0], ' ');
+    for (0..3) |_| _ = fields.next();
+    try std.testing.expectEqualStrings("failed", fields.next() orelse "");
+    try std.testing.expect(in_flight_after_failure);
 }
 
 // Two messages joined the turn and only the second cannot be queued again: the
