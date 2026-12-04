@@ -137,14 +137,17 @@ jobs:
             target_flags: -Dtarget=aarch64-linux-gnu.2.34 -Dcpu=baseline
             profile: true
             runtime_image: public.ecr.aws/lambda/nodejs@sha256:104527dd19c1907b4aaf328b5b3af1ac0c5db6bb9c76be8cb73fb295ec58b0fe
-          # Profile use left this addon's 16 x 64 KiB stream about 17% slower
-          # (scripts/pgso/README.md), so it ships the ReleaseSafe build.
+          # The macOS addons ship the ReleaseSafe build (scripts/pgso/README.md).
+          # Profile use left the Intel addon's 16 x 64 KiB stream about 17%
+          # slower, and on this Apple silicon runner the speed check measured
+          # two copies of one addon more than 10% apart, so it cannot hold the
+          # limit there.
           - runner: macos-15-intel
             package_platform: darwin-x64
             profile: false
           - runner: macos-15
             package_platform: darwin-arm64
-            profile: true
+            profile: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

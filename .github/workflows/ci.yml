@@ -555,8 +555,7 @@ jobs:
   # The Linux addons publish-libfx.yml ships: ReleaseSafe, then made smaller
   # with a profile trained on the runner (scripts/pgso/addon.py). Training runs
   # the instrumented addon, so each one builds on a runner of its architecture.
-  # The Apple silicon addon trains only in publish-libfx.yml, on its runner,
-  # and the Intel macOS one ships the ReleaseSafe build.
+  # The macOS addons ship the ReleaseSafe build that sdk-napi builds.
   sdk-napi-pgso:
     name: SDK build (N-API PGSO, ${{ matrix.platform }})
     if: ${{ !inputs.dev_gate }}
