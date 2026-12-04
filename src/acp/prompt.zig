@@ -3133,10 +3133,10 @@ fn resolveModelCapabilities(
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
     const bundle = ctx.turn.providerSet(ctx.host).select(ctx.turn.provider);
-    server.lockCatalog(ctx.host);
-    defer server.unlockCatalog(ctx.host);
-    return ctx.host.capability_resolver.resolveWithin(
+    // The load's wait holds no lock: the catalog lock covers only the catalog's reads and changes.
+    return ctx.host.capability_resolver.resolveWithinLocked(
         ctx.host.alloc,
+        &ctx.host.catalog_mutex,
         bundle.model_catalog orelse return bundle.fallbackModelCapabilities(model),
         .{
             .access = credentials.catalogAccessForCredentialAndAccount(
@@ -3167,10 +3167,9 @@ fn resolveModelOverride(
     const bundle = ctx.turn.providerSet(ctx.host).select(ctx.turn.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
-    server.lockCatalog(ctx.host);
-    defer server.unlockCatalog(ctx.host);
-    _ = ctx.host.capability_resolver.resolveWithin(
+    _ = ctx.host.capability_resolver.resolveWithinLocked(
         ctx.host.alloc,
+        &ctx.host.catalog_mutex,
         catalog_provider,
         .{
             .access = credentials.catalogAccessForCredentialAndAccount(
@@ -3186,6 +3185,8 @@ fn resolveModelOverride(
         bundle.fallbackModelCapabilities(raw_model),
         gateway_provider.catalog_connect_wait_ms,
     ) catch return .no_catalog;
+    server.lockCatalog(ctx.host);
+    defer server.unlockCatalog(ctx.host);
     const entries = ctx.host.capability_resolver.catalogEntries() orelse return .no_catalog;
     var ids = try gateway_model_catalog.projectModelIds(alloc, entries);
     defer {
