@@ -35,7 +35,7 @@
 #   ./check.sh clipboard-read clipboard-read-mutation-no-guard
 #   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 . ../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
 ClipboardRead clipboard-read -

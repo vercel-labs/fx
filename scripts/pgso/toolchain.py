@@ -46,6 +46,17 @@ def _capture(argv: tuple[str, ...], stage: str) -> str:
     return result.stdout.strip()
 
 
+def llvm_profile_runtime(clang: pathlib.Path, relative: str) -> pathlib.Path:
+    """LLVM's profile runtime at `relative` in the `lib` folder of clang's resource directory."""
+    resource_dir = pathlib.Path(
+        _capture((str(clang), "--print-resource-dir"), "clang resource directory")
+    ).expanduser().resolve()
+    runtime = resource_dir / "lib" / relative
+    if not runtime.is_file() or runtime.stat().st_size == 0:
+        raise PgsoError(f"missing LLVM profile runtime: {runtime}")
+    return runtime
+
+
 def _llvm_version(tool: pathlib.Path, display_name: str) -> str:
     output = _capture((str(tool), "--version"), f"{display_name} version")
     match = re.search(r"\b\d+\.\d+\.\d+\b", output)

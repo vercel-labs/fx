@@ -1073,6 +1073,55 @@ fn snapshotCrashesOf(object: std.json.ObjectMap) LoadError!u8 {
     return std.math.cast(u8, value.integer) orelse error.InvalidJournal;
 }
 
+test "a journal crash count reads or is refused on fuzzed bytes, and what reads writes back the same" {
+    try std.testing.fuzz({}, fuzzCrashCount, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            // A `turn_resumed` event's data and a snapshot's open turn, as fx
+            // writes them, and ones fx refuses.
+            "{\"crashes\":2}",
+            "{\"crashes\":0}",
+            "{\"crashes\":255}",
+            "{\"crashes\":256}",
+            "{\"crashes\":-1}",
+            "{\"crashes\":2.5}",
+            "{\"crashes\":true}",
+            "{\"crashes\":2,\"crashes\":3}",
+            "[2]",
+            "2",
+        }) ++ @import("fuzz_corpus").journal_crash_count.*),
+    });
+}
+
+test "every saved input of the journal_crash_count fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").journal_crash_count);
+}
+
+/// Reads the bytes as a `turn_resumed` event's data and as a snapshot's open
+/// turn, as a journal load does: a count it reads writes back as the same.
+fn fuzzCrashCount(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [512]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const value = std.json.parseFromSliceLeaky(std.json.Value, a, buffer[0..len], .{}) catch return;
+    if (crashesOf(value)) |crashes| {
+        const written = try a.print("{{\"crashes\":{d}}}", .{crashes});
+        const again = try std.json.parseFromSliceLeaky(std.json.Value, a, written, .{});
+        try std.testing.expectEqual(crashes, try crashesOf(again));
+        try std.testing.expectEqual(crashes, try snapshotCrashesOf(again.object));
+    } else |_| {}
+    if (value == .object) {
+        if (snapshotCrashesOf(value.object)) |crashes| {
+            const written = try a.print("{{\"crashes\":{d}}}", .{crashes});
+            const again = try std.json.parseFromSliceLeaky(std.json.Value, a, written, .{});
+            try std.testing.expectEqual(crashes, try snapshotCrashesOf(again.object));
+        } else |_| {}
+    }
+}
+
 /// A current compaction summary stands for every turn before it.
 fn replacesHistory(turn: types.HistoryTurn) bool {
     return switch (turn) {

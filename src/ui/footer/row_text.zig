@@ -134,6 +134,15 @@ pub fn appendTerminalSafeSingleLine(alloc: Allocator, row: *std.ArrayList(u8), t
     try appendSingleLineEllipsized(alloc, row, encoded.bytes, width);
 }
 
+/// `appendClipped` for untrusted text: control bytes escaped and whitespace
+/// flattened, as `appendTerminalSafeSingleLine` draws it, and the end cut at
+/// `width` columns with no ellipsis.
+pub fn appendTerminalSafeClipped(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: u16) !void {
+    var encoded = try text_utils.encodeTerminalSafeInline(alloc, text, safe_single_line_bytes);
+    defer encoded.deinit(alloc);
+    try appendClipped(alloc, row, encoded.bytes, width);
+}
+
 /// `appendTerminalSafeSingleLine` that cuts the middle, for ids whose start
 /// and end both matter.
 pub fn appendTerminalSafeSingleLineMiddleEllipsized(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: usize) !void {

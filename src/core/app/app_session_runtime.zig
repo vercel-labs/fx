@@ -1486,14 +1486,18 @@ pub fn Runtime(comptime App: type) type {
             if (!first.session_persistence.interrupted_turn_hint_pending) return;
             if (app.shell.render_requests.hasReason(.first_frame)) return;
             first.session_persistence.interrupted_turn_hint_pending = false;
+            if (!@import("app_agents_runtime.zig").Runtime(App).firstOpen(app)) {
+                debug_trace.logf("session", "event=interrupted_turn_hint_dropped reason=first_instance_closed", .{});
+                return;
+            }
             const v2_store = first.session_persistence.v2_store orelse return;
             if (!session_adapter.hasInterruptedTurn(v2_store, app.alloc, app.workspace_root)) return;
             debug_trace.logf("session", "event=interrupted_turn_hint", .{});
-            app.writeDomainNotice(.{
+            app_worker_runtime.Runtime(App).pushSemanticNotice(app, first, .{
                 .topic = "session",
                 .tone = .neutral,
                 .body = "Interrupted turn · /resume to continue",
-            }, true) catch |err| {
+            }) catch |err| {
                 debug_trace.logf("session", "event=interrupted_turn_hint_failed err={s}", .{@errorName(err)});
             };
         }
@@ -4173,9 +4177,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "auth")) return;
             if (comptime !@hasDecl(App, "agentStreamProvider")) return;
             if (comptime !@hasDecl(App, "sessionTitleModel")) return;
+            if (comptime !provider_runtime.supported(App)) return;
 
             const excerpt = session_title_generation.promptExcerpt(prompt) orelse return;
-            const title_model = titleModelFor(app, agent, app.sessionTitleModel());
+            const title_model = titleModelFor(app, agent, app.sessionTitleModel(agent));
             const session_id = activeSessionId(agent) orelse return;
             const gate: session_title_generation.Gate = .{
                 .setting_enabled = app.session_title_generation,
@@ -4195,7 +4200,14 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
+            // The app holds one sign-in for all its instances, so a title
+            // goes out only with a sign-in that `agent`'s provider takes (R4.8).
             const credential = app.auth.gatewayCredential() orelse return;
+            const provider = provider_runtime.providerOf(app, agent);
+            if (!model_provider.authorizesCredential(provider, credential.source)) {
+                debug_trace.logf("session", "event=title_generation_skipped reason=sign_in_not_for_provider provider={t} source={t} session={s}", .{ provider, credential.source, session_id });
+                return;
+            }
 
             const task = session_title_generation.Task.create(.{
                 .session_id = session_id,
@@ -4206,7 +4218,7 @@ pub fn Runtime(comptime App: type) type {
                 .account_id = app.auth.accountId(),
                 .credential_source = credential.source,
                 .reads_shared_sign_in = true,
-                .stream_provider = app.agentStreamProvider(),
+                .stream_provider = app.agentStreamProvider(agent),
             }) catch |err| {
                 agent.session_persistence.title_generation.recordSpawnFailure(session_id, title_model.?, err);
                 return;
@@ -13506,6 +13518,31 @@ test "session picker navigation clamps at both ends instead of wrapping" {
     try std.testing.expectEqual(@as(usize, 1), picker.selected);
 }
 
+test "a session picker move starts from the rows a short terminal draws" {
+    const alloc = std.testing.allocator;
+    var picker: SessionPicker = .{ .active = true, .load_state = .ready };
+    defer picker.deinit(alloc);
+    for ([_][]const u8{ "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9" }) |id| {
+        var summary = session_store.SessionSummary{
+            .id = try alloc.dupe(u8, id),
+            .created_at_ms = 0,
+            .updated_at_ms = 0,
+            .conversation_language = session_runtime.ConversationLanguage.literal("en"),
+            .history_len = 1,
+        };
+        defer summary.deinit(alloc);
+        try picker.appendSummary(alloc, &summary);
+    }
+
+    // Opened on the fifth session with six rows, the window starts at 0;
+    // three rows draw it from the third. Up stays inside the drawn rows.
+    picker.selected = 4;
+    picker.window_start = 0;
+    try std.testing.expect(picker.moveVisibleItems(-1, 3));
+    try std.testing.expectEqual(@as(usize, 3), picker.selected);
+    try std.testing.expectEqual(@as(usize, 2), picker.window_start);
+}
+
 test "session picker selects the first visible session from a loaded page" {
     try std.testing.expectEqual(
         @as(usize, 10),
@@ -14083,6 +14120,7 @@ const TitleGenerationFakeApp = struct {
     session_title_generation: bool = true,
     auth: TitleTestAuth = .{},
     selected_model: std.ArrayList(u8) = .empty,
+    selected_provider: model_provider.ProviderId = .gateway,
     stream_content: []const u8 = "Refactor the renderer loop",
     stream_error: ?anyerror = null,
 
@@ -14111,11 +14149,11 @@ const TitleGenerationFakeApp = struct {
         self.alloc.free(self.workspace_root);
     }
 
-    pub fn agentStreamProvider(self: *TitleGenerationFakeApp) @import("../agent/stream_provider.zig").Provider {
+    pub fn agentStreamProvider(self: *TitleGenerationFakeApp, _: anytype) @import("../agent/stream_provider.zig").Provider {
         return .{ .context = self, .stream_fn = titleStream };
     }
 
-    pub fn sessionTitleModel(_: *TitleGenerationFakeApp) ?[]const u8 {
+    pub fn sessionTitleModel(_: *TitleGenerationFakeApp, _: anytype) ?[]const u8 {
         return "test/title-model";
     }
 
@@ -14269,6 +14307,33 @@ test "session title generation gates on setting, history, and prompt text" {
     } });
     Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
     try std.testing.expect(app.agent().session_persistence.title_generation.task == null);
+}
+
+test "session title generation never sends a sign-in its agent's provider does not take" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TitleGenerationFakeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initTitleTestSession(&app, alloc, paths.workspace);
+
+    // The agent runs on Codex while the app holds an AI Gateway key.
+    app.selected_provider = .codex;
+    Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
+    try std.testing.expect(app.agent().session_persistence.title_generation.task == null);
+
+    // On AI Gateway the same key titles the session.
+    app.selected_provider = .gateway;
+    Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
+    try std.testing.expect(app.agent().session_persistence.title_generation.task != null);
+    try awaitTitleTask(&app);
 }
 
 test "session title generation starts once per session, even before a stopped turn reaches the history" {
@@ -16396,6 +16461,128 @@ test "a deferred Rex session rename with no open instance is traced and sent now
 
     try std.testing.expectEqual(@as(usize, 0), app.rex_rename.requests);
     try std.testing.expect(std.mem.find(u8, trace, "rename dropped reason=no_open_instance") != null);
+}
+
+test "a Rex session rename with no open instance is traced and sent nowhere" {
+    const alloc = std.testing.allocator;
+    var app: RexRenameApp = .{ .instances = .{ .first_open = false } };
+    defer app.main_agent.session_title.deinit(alloc);
+    defer app.child_agents.deinit(alloc);
+    try app.main_agent.session_title.appendSlice(alloc, "first title");
+
+    var capture = try TraceCapture.start(alloc, "rex_rename");
+    defer capture.deinit(alloc);
+    defer debug_trace.resetForTest();
+    Runtime(RexRenameApp).renameRexSession(&app, &app.main_agent);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqual(@as(usize, 0), app.rex_rename.requests);
+    try std.testing.expect(std.mem.find(u8, trace, "rename dropped reason=no_open_instance") != null);
+}
+
+/// A v2 store under `root` whose workspace holds a session a closed window
+/// left open, so `hasInterruptedTurn` reports an interrupted turn. The
+/// caller frees the store with `deinit` and `destroy`.
+fn openInterruptedStore(alloc: Allocator, root: []const u8) !*session_adapter.Store {
+    const store = try alloc.create(session_adapter.Store);
+    errdefer alloc.destroy(store);
+    store.* = try session_adapter.Store.open(alloc, root);
+    errdefer store.deinit(alloc);
+    var model = "m".*;
+    const session = try session_adapter.Session.create(alloc, store, root, .app, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = .literal("en"),
+        .permission_state = .{},
+    });
+    try session.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    session.close();
+    return store;
+}
+
+const InterruptedHintApp = struct {
+    alloc: Allocator = std.testing.allocator,
+    workspace_root: []const u8 = "/Users/example/project",
+    main_agent: agents.Agent = .{},
+    screen_owner: ?*agents.Agent = null,
+    shell: struct {
+        render_requests: struct {
+            pub fn hasReason(_: *const @This(), _: anytype) bool {
+                return false;
+            }
+        } = .{},
+    } = .{},
+    instances: struct { first_open: bool = true } = .{},
+    notices: usize = 0,
+
+    pub fn writeDomainNotice(self: *@This(), _: anytype, _: bool) !void {
+        self.notices += 1;
+    }
+};
+
+test "an interrupted turn hint goes to the first instance's queue while another instance is on show" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const store = try openInterruptedStore(alloc, root);
+    defer {
+        store.deinit(alloc);
+        alloc.destroy(store);
+    }
+
+    var app: InterruptedHintApp = .{ .workspace_root = root };
+    var shown: agents.Agent = .{};
+    app.screen_owner = &shown;
+    app.main_agent.session_persistence.v2_store = store;
+    app.main_agent.session_persistence.interrupted_turn_hint_pending = true;
+
+    Runtime(InterruptedHintApp).collectInterruptedTurnHint(&app);
+
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    try std.testing.expect(!app.main_agent.session_persistence.interrupted_turn_hint_pending);
+    var events = app.main_agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 1), events.items.len);
+    try std.testing.expectEqualStrings("Interrupted turn · /resume to continue", events.items[0].semantic_notice.body);
+    var shown_events = shown.worker.takeEvents();
+    defer shown_events.deinit(std.heap.c_allocator);
+    defer for (shown_events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 0), shown_events.items.len);
+}
+
+test "an interrupted turn hint is dropped with a trace when the first instance has closed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const store = try openInterruptedStore(alloc, root);
+    defer {
+        store.deinit(alloc);
+        alloc.destroy(store);
+    }
+
+    var app: InterruptedHintApp = .{ .workspace_root = root, .instances = .{ .first_open = false } };
+    app.main_agent.session_persistence.v2_store = store;
+    app.main_agent.session_persistence.interrupted_turn_hint_pending = true;
+
+    var capture = try TraceCapture.start(alloc, "session");
+    defer capture.deinit(alloc);
+    defer debug_trace.resetForTest();
+    Runtime(InterruptedHintApp).collectInterruptedTurnHint(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    try std.testing.expect(!app.main_agent.session_persistence.interrupted_turn_hint_pending);
+    var events = app.main_agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 0), events.items.len);
+    try std.testing.expect(std.mem.find(u8, trace, "event=interrupted_turn_hint_dropped reason=first_instance_closed") != null);
 }
 
 test "app_session_runtime says again that persistence is degraded when the warning could not be written" {

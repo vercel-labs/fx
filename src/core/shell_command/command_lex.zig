@@ -103,12 +103,27 @@ fn indexBeforeContinuations(input: []const u8, i: usize) ?usize {
     return if (at > 0) at - 1 else null;
 }
 
+/// Where the words before `i` end once the line continuations right before
+/// `i` are skipped, as the shell reads `a=\<newline>(` as `a=(`. A `\` that
+/// another `\` quotes joins no lines.
+pub fn endBeforeContinuations(input: []const u8, i: usize) usize {
+    return if (indexBeforeContinuations(input, i)) |at| at + 1 else 0;
+}
+
 /// Whether the byte at `i` follows an odd run of backslashes, so one of
 /// them quotes it.
 fn escapedAt(input: []const u8, i: usize) bool {
     var backslashes: usize = 0;
     while (backslashes < i and input[i - 1 - backslashes] == '\\') backslashes += 1;
     return backslashes % 2 == 1;
+}
+
+/// Whether the byte before `i` is a ksh pattern's operator that no `\`
+/// quotes, so a `(` at `i` opens a pattern even when only blanks or nothing
+/// come before its `)`, as bash with extglob reads `@( )` and `*()`. bash
+/// reads `f\@()` as a function's `()`.
+pub fn followsPatternOperator(input: []const u8, i: usize) bool {
+    return i > 0 and std.mem.findScalar(u8, ksh_pattern_operators, input[i - 1]) != null and !escapedAt(input, i - 1);
 }
 
 /// Whether the `|` or `&` at `i` joins the `>` before it, past line
@@ -409,10 +424,31 @@ fn isOneOf(operators: []const []const u8, value: []const u8) bool {
     return false;
 }
 
+/// The bytes that open a ksh pattern with the `(` right after them, as in
+/// `@(a|b)`, `*( )`, or `!()`: bash with extglob reads such a `(` as a
+/// pattern's even when only blanks or nothing come before its `)`.
+const ksh_pattern_operators = "@?*+!";
+
 /// The bytes after which a new word starts, so a `#` there starts a
 /// comment: the shell's blanks and newline, and the bytes of its operators
 /// and redirections.
 pub const word_delimiters = whitespace ++ ";&|()<>";
+
+/// Whether a `(` opens an array's words, as in `files=(a b)` or
+/// `files+=(c)`. The words before the `(` end at `before_end`. A line
+/// continuation may come before the `=` or the `+`, and in the name, as the
+/// shell reads `files\<newline>+=(c)` as `files+=(c)`.
+pub fn opensArrayAt(command: []const u8, before_end: usize) bool {
+    var start = endBeforeContinuations(command, before_end);
+    if (start == 0 or command[start - 1] != '=') return false;
+    start = endBeforeContinuations(command, start - 1);
+    if (start > 0 and command[start - 1] == '+') start = endBeforeContinuations(command, start - 1);
+    const name_end = start;
+    while (start > 0 and (std.ascii.isAlphanumeric(command[start - 1]) or command[start - 1] == '_')) {
+        start = endBeforeContinuations(command, start - 1);
+    }
+    return start < name_end and (start == 0 or std.mem.findScalar(u8, whitespace ++ ";&|(", command[start - 1]) != null);
+}
 
 /// How many bytes the control operator at `start` spans: `||` and `&&` can
 /// have line continuations between their two bytes. Null for other bytes.
@@ -635,6 +671,30 @@ test "an escaped > before | or & is a plain byte, so | is a pipe and & a backgro
     defer alloc.free(clobber);
     try std.testing.expectEqual(@as(usize, 1), clobber.len);
     try std.testing.expect(!unsafe_compound_indicator("echo a \\\\>&2"));
+}
+
+test "a ksh pattern's operator that a \\ quotes is a plain byte" {
+    for ([_]struct { before: []const u8, operator: bool }{
+        .{ .before = "", .operator = false },
+        .{ .before = "f", .operator = false },
+        .{ .before = "echo @", .operator = true },
+        .{ .before = "*", .operator = true },
+        .{ .before = "x+", .operator = true },
+        .{ .before = "x!", .operator = true },
+        .{ .before = "x?", .operator = true },
+        // bash reads `f\@()` as a function's `()`, and `f\\@()` as `f\`
+        // and the pattern `@()`.
+        .{ .before = "f\\@", .operator = false },
+        .{ .before = "f\\*", .operator = false },
+        .{ .before = "\\?", .operator = false },
+        .{ .before = "f\\\\@", .operator = true },
+        .{ .before = "f\\\\\\@", .operator = false },
+    }) |case| {
+        std.testing.expectEqual(case.operator, followsPatternOperator(case.before, case.before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{case.before});
+            return err;
+        };
+    }
 }
 
 test "pipe segments keep a line continuation and an escaped blank whole at their ends, so each one lexes" {
@@ -861,6 +921,43 @@ test "unsafe_compound_indicator detects logical control syntax" {
 test "unsafe_compound_indicator ignores escaped and quoted compound characters" {
     try std.testing.expect(!unsafe_compound_indicator("printf \\& \\| \\;"));
     try std.testing.expect(!unsafe_compound_indicator("printf \"$(literal)\""));
+}
+
+test "an array's ( follows its name and = past line continuations" {
+    const Case = struct { before: []const u8, array: bool };
+    for ([_]Case{
+        .{ .before = "a=", .array = true },
+        .{ .before = "a+=", .array = true },
+        .{ .before = "x; files=", .array = true },
+        // bash and zsh take each `\` and newline out before they read words,
+        // so each of these is `a=` or `a+=`.
+        .{ .before = "a=\\\n", .array = true },
+        .{ .before = "a\\\n=", .array = true },
+        .{ .before = "a\\\n\\\n=", .array = true },
+        .{ .before = "a+\\\n=", .array = true },
+        .{ .before = "a\\\n+=", .array = true },
+        .{ .before = "fi\\\nles=", .array = true },
+        .{ .before = "\\\nfiles=", .array = true },
+        .{ .before = "x;\\\nfiles=", .array = true },
+        // `-files=` and `$files=` assign nothing, and a `\` that another `\`
+        // quotes joins no lines, so its newline ends the command.
+        .{ .before = "-fi\\\nles=", .array = false },
+        .{ .before = "$fi\\\nles=", .array = false },
+        .{ .before = "a\\\\\n=", .array = false },
+        .{ .before = "a\\=", .array = false },
+        .{ .before = "=", .array = false },
+        .{ .before = "+=", .array = false },
+        .{ .before = "\\\n=", .array = false },
+        .{ .before = "a", .array = false },
+    }) |case| {
+        std.testing.expectEqual(case.array, opensArrayAt(case.before, case.before.len)) catch |err| {
+            std.debug.print("before: {s}\n", .{case.before});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 2), endBeforeContinuations("a=\\\n\\\n", 6));
+    try std.testing.expectEqual(@as(usize, 5), endBeforeContinuations("a=\\\\\n", 5));
+    try std.testing.expectEqual(@as(usize, 0), endBeforeContinuations("\\\n", 2));
 }
 
 /// Pieces of generated commands, weighted toward the quoting, escapes, and

@@ -315,18 +315,7 @@ pub const ModelMenu = struct {
     pub fn moveVisibleItems(self: *ModelMenu, delta: i32, visible_items: u16) bool {
         const item_count = self.filteredItemCount();
         if (!self.active or self.load_state != .ready or item_count == 0) return false;
-
-        const current: i32 = @intCast(self.selected_index % item_count);
-        var next = current + delta;
-        if (next < 0) next = @as(i32, @intCast(item_count)) - 1;
-        if (next >= @as(i32, @intCast(item_count))) next = 0;
-        self.selected_index = @intCast(next);
-        self.window_start = list_window.updateEdgeStart(
-            self.window_start,
-            item_count,
-            self.selected_index,
-            @max(visible_items, 1),
-        );
+        list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
     }
 
@@ -2658,6 +2647,26 @@ test "model menu ranks fuzzy matches below verbatim ones and keeps the selection
     try hydrateMenuSnapshot(alloc, &menu, &revalidated, false, false, .gateway);
     try std.testing.expectEqual(@as(usize, 2), menu.selected_index);
     try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(menu.selected_index).?.id);
+}
+
+test "a model menu move starts from the rows a short terminal draws" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{ "acme/m0", "acme/m1", "acme/m2", "acme/m3", "acme/m4", "acme/m5", "acme/m6", "acme/m7", "acme/m8", "acme/m9" };
+    var entries: [ids.len]model_catalog.ModelCatalogEntry = undefined;
+    for (&entries, ids) |*entry, id| entry.* = .{ .id = @constCast(id), .model_type = @constCast("language") };
+    var menu: ModelMenu = .{};
+    defer menu.deinit(alloc);
+    try hydrateMenuSnapshot(alloc, &menu, &entries, false, false, .gateway);
+    menu.active = true;
+    try std.testing.expectEqual(@as(usize, ids.len), menu.filteredItemCount());
+
+    // Opened on the fifth model with six rows, the window starts at 0; three
+    // rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    menu.window_start = 0;
+    try std.testing.expect(menu.moveVisibleItems(-1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
 
 test "a model's own name ranks it above longer ids that contain it" {

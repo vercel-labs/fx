@@ -17,7 +17,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
-import { endedJsonlLineTexts } from "./saved-sessions";
+import { endedLogLines, onlySessionId } from "./saved-sessions";
 import {
   expectRemoteLoginNeverSent,
   fakeApiToken,
@@ -1050,11 +1050,13 @@ function jsonText(text: string): string {
   return JSON.stringify(text).slice(1, -1);
 }
 
-// The lines of every saved session log under the fixture's home.
-function savedLogLines(home: string): string[] {
-  const logs = (readdirSync(join(home, ".fx"), { recursive: true }) as string[]).filter((name) => basename(name) === "log.jsonl");
-  // Each run has exited, so each log is read strictly.
-  return logs.flatMap((name) => endedJsonlLineTexts(readFileSync(join(home, ".fx", name), "utf8")));
+// The display items of the one saved session under the fixture's home: the
+// plain text fx saved for the person, by call. The run has exited, so its log
+// is read strictly.
+function savedDisplayOutputs(home: string): Array<{ call_id: string; display_output: string }> {
+  return (endedLogLines(home, onlySessionId(home)) as any[])
+    .filter((record) => record.kind === "item" && record.type === "tool_display_output")
+    .map((record) => record.data);
 }
 
 // `session/load` in a new `fx acp` process: the session/update notifications it replays.
@@ -1125,9 +1127,10 @@ async function expectHostileRefusal(options: {
       expect(modelText).toContain(options.encoded);
       expect(modelText).not.toContain("\u001b");
 
-      const displays = savedLogLines(fixture.home).filter((line) => line.includes('"tool_display_output"'));
-      expect(displays.some((line) => line.includes(jsonText(options.plain)))).toBe(true);
-      expect(displays.some((line) => line.includes("\\u001b"))).toBe(false);
+      const displays = savedDisplayOutputs(fixture.home);
+      expect(displays.map((display) => display.call_id)).toEqual([`${options.call}_ask`]);
+      expect(displays[0]!.display_output).toContain(options.plain);
+      expect(displays[0]!.display_output).not.toContain("\u001b");
 
       const run = await acpRun(fixture, ["Run it."], () => "", { permissionMode: "full-access" });
       const failedUpdates = (updates: Array<Record<string, any>>) =>

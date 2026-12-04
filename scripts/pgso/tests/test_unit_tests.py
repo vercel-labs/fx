@@ -107,10 +107,26 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(
             [
                 str(self.root / "ld.lld"), "-static", "-pie", str(crt), str(self.paths.profile_use_object),
-                "-o", str(self.paths.candidate_binary),
+                "--icf=safe", "-o", str(self.paths.candidate_binary),
             ],
             argv,
         )
+
+    def test_unit_test_link_stderr_allows_only_rcrt1_addrsig_warning(self) -> None:
+        unit_tests.check_link_stderr("")
+        unit_tests.check_link_stderr(
+            "ld.lld: warning: /tmp/ut/cache/global/o/abc/rcrt1.o: "
+            "--icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index 8] with sh_link=0 "
+            "(likely created using objcopy or ld -r)\n"
+        )
+        with self.assertRaisesRegex(PgsoError, "unexpected unit test linker stderr"):
+            unit_tests.check_link_stderr(
+                "ld.lld: warning: /tmp/ut/cache/global/o/abc/crt1.o: "
+                "--icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index 7] with sh_link=0 "
+                "(likely created using objcopy or ld -r)\n"
+            )
+        with self.assertRaisesRegex(PgsoError, "unexpected unit test linker stderr"):
+            unit_tests.check_link_stderr("ld.lld: warning: other.o: something else\n")
 
     def test_summary_reads_the_runner_last_line(self) -> None:
         self.assertEqual(
@@ -310,6 +326,10 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"obj")""",
             f"""import pathlib, sys
 with pathlib.Path({str(actions)!r}).open("a") as stream:
     stream.write("ld.lld " + " ".join(sys.argv[1:]) + "\\n")
+sys.stderr.write(
+    "ld.lld: warning: /cache/rcrt1.o: --icf=safe conservatively ignores "
+    "SHT_LLVM_ADDRSIG [index 8] with sh_link=0 (likely created using objcopy or ld -r)\\n"
+)
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         )
         libllvm = self.root / "libLLVM.so"
@@ -332,7 +352,13 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
 
         self.assertEqual({"pass": "zero-fill-globals"}, passes["zero-fill-globals"])
         self.assertEqual({"pass": "compact-error-names"}, passes["compact-error-names"])
+        self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
         lines = actions.read_text().splitlines()
+        self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
+        self.assertTrue(
+            any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
+            lines,
+        )
         outlines = [line for line in lines if line.startswith("opt -passes=iroutliner ")]
         self.assertEqual(4, len(outlines), lines)
         base = self.paths.profile_use_base_bitcode

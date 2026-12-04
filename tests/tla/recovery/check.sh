@@ -54,6 +54,8 @@
 #   cancel-unsaved      a held turn sends with its clean record            CrashLoopStops
 #   guard-asks          at the guard, the launch asks                      ResumeNeverAsks
 #   no-guard            the turn continues whatever its count              CrashLoopStops
+#   guard-late          the guard looks only at the first send, after a    CrashLoopStops
+#                       steer hid the count or a saved answer was delivered
 #   tool-death-uncounted  a death while tools run is not counted           CrashLoopStops
 #   rerun-death-uncounted  the count reaches the log only after the rerun  CrashLoopStops
 #   fail-open           a failed turn left open reads as a crash           NoFalseCrash
@@ -144,7 +146,7 @@
 #   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -195,6 +197,7 @@ Resume resume-mutation-cancel-keeps-relaunch CancelledRestartStays
 Resume resume-mutation-cancel-unsaved CrashLoopStops
 Resume resume-mutation-guard-asks ResumeNeverAsks
 Resume resume-mutation-no-guard CrashLoopStops
+Resume resume-mutation-guard-late CrashLoopStops
 Resume resume-mutation-tool-death-uncounted CrashLoopStops
 Resume resume-mutation-rerun-death-uncounted CrashLoopStops
 Resume resume-mutation-fail-open NoFalseCrash -workers 1

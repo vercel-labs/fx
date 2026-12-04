@@ -963,6 +963,9 @@ const EarlierRun = struct {
     checkpoint: ?session_codec.RecoveryCheckpoint,
     /// The record the turn's first request resumes from.
     resumed: ?types.RecoveryResume,
+    /// The turn's abrupt deaths so far. Steering takes the earlier run's
+    /// place, never its deaths, so the guard reads this count.
+    crashes: u8,
     /// The host shows the text already, or the turn showed it.
     shown: bool,
     /// Steering joined after the text.
@@ -973,11 +976,16 @@ const EarlierRun = struct {
     fn init(job: QueuedPrompt) EarlierRun {
         // A turn that continues a yielded one sends the request the yield
         // stopped, so the recovery module shows no retry for it.
-        const resumed: ?types.RecoveryResume = if (job.recovery_resume) |record|
-            .{ .record = record.record, .crashes = record.crashes, .continues = job.continuation == .yielded }
+        const resumed: ?types.RecoveryResume = if (job.resumed.request) |record|
+            .{ .record = record.record, .crashes = record.crashes, .continues = job.resumed.stop == .yielded }
         else
             null;
-        return .{ .checkpoint = job.recovery_checkpoint, .resumed = resumed, .shown = job.recovery_source_already_presented };
+        return .{
+            .checkpoint = job.resumed.checkpoint,
+            .resumed = resumed,
+            .crashes = if (job.resumed.request) |record| record.crashes else 0,
+            .shown = job.resumed.source_presented,
+        };
     }
 
     /// The checkpoint the first step restores, unless steering took its
@@ -1065,35 +1073,69 @@ const EarlierRun = struct {
     }
 };
 
-/// Saves a turn that saw the cancel before its first step, with no steering
-/// to join, as interrupted, with the text `earlier_run` holds, as a cancel in
-/// a step does (`StepCancel.interrupt`).
-fn interruptBeforeFirstStep(
+/// How a turn ends before its first step.
+const FirstStepEnd = enum {
+    /// A cancel with no steering to join: saved as interrupted.
+    cancelled,
+    /// The crash-loop guard: saved as failed, with the notice, and the turn
+    /// returns `error.CrashLoop` (`tests/tla/recovery/Resume.tla` CrashLoopStops).
+    crash_loop,
+};
+
+/// Ends a turn before its first step, with the text `earlier_run` holds,
+/// shown first on a host that does not show it yet. A cancel and the
+/// crash-loop guard both end here, so both keep the earlier run's work.
+fn endBeforeFirstStep(
     deps: *const AgentRuntimeDeps,
+    semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
-    earlier_run: EarlierRun,
+    earlier_run: *EarlierRun,
     completed_tool_names: [][]u8,
     interrupted_persisted: *bool,
     within_turn_suffix: []const ChatMessage,
     finish_trace: *PromptFinishTrace,
+    end: FirstStepEnd,
 ) !void {
-    runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
+    try earlier_run.show(deps, semantic_presentation, finish_trace.ctx.turn_id, 0);
     var terminal_materializing = false;
-    try persistCancelledTurn(
-        deps,
-        finalization,
-        job,
-        earlier_run.text(),
-        .turn,
-        completed_tool_names,
-        interrupted_persisted,
-        finish_trace.ctx,
-        within_turn_suffix,
-        null,
-        &terminal_materializing,
-    );
-    finish_trace.finish("interrupted");
+    switch (end) {
+        .cancelled => {
+            runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
+            try persistCancelledTurn(
+                deps,
+                finalization,
+                job,
+                earlier_run.text(),
+                .turn,
+                completed_tool_names,
+                interrupted_persisted,
+                finish_trace.ctx,
+                within_turn_suffix,
+                null,
+                &terminal_materializing,
+            );
+            finish_trace.finish("interrupted");
+        },
+        .crash_loop => {
+            // The notice starts on its own line after the text, as steering
+            // that joins after it does.
+            if (earlier_run.text().len > 0) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+            try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
+            try runtime_interruption.persistFailedTurnOnce(
+                deps,
+                finalization,
+                job,
+                earlier_run.text(),
+                interrupted_persisted,
+                finish_trace.ctx,
+                within_turn_suffix,
+                &terminal_materializing,
+            );
+            finish_trace.finish("crash_loop");
+            return error.CrashLoop;
+        },
+    }
 }
 
 /// Shows `text`, a resumed turn's text from its earlier run, on a host that
@@ -5216,6 +5258,7 @@ const CacheWarmingRequest = struct {
     provider: agent_stream_provider.Provider,
     body: ?[]const u8,
     session_id: ?[]const u8,
+    agent_trace: agent_stream_provider.AgentTrace,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
     account_id: ?[]const u8,
@@ -5238,6 +5281,7 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .provider = request.provider,
         .model = request.candidate.model,
         .session_id = request.session_id,
+        .agent_trace = request.agent_trace,
         .body = body,
         .api_key = request.api_key,
         .credential_source = request.credential_source,
@@ -6122,7 +6166,7 @@ fn discardCompletionProse(
 /// opposed to a turn that continues a yielded one. A resume's prompt is the
 /// resume prompt, so the prompt tells a yielded resume apart.
 fn isResumedRequest(job: QueuedPrompt) bool {
-    return job.recovery_resume != null and (job.continuation == null or session_runtime.isResumePrompt(job.prompt));
+    return job.resumed.request != null and (job.resumed.stop == null or session_runtime.isResumePrompt(job.prompt));
 }
 
 /// The history this turn's requests send: a resumed request leaves out the
@@ -7384,7 +7428,7 @@ fn restorePromptAfterTerminalFailure(
     config: Config,
 ) void {
     if (config.origin != .root) return;
-    if (job.recovery_checkpoint != null) return;
+    if (job.resumed.checkpoint != null) return;
     const restore = deps.restore_failed_prompt orelse return;
     const prompt = std.mem.trim(u8, job.prompt, " \t\r\n");
     if (prompt.len == 0) return;
@@ -7624,7 +7668,7 @@ pub fn processAgentPrompt(
     defer finalization.deinit();
 
     var observed_error: ?anyerror = null;
-    if (deps.observer) |observer| observer.beginTurn(job.prompt, job.recovery_checkpoint != null);
+    if (deps.observer) |observer| observer.beginTurn(job.prompt, job.resumed.checkpoint != null);
     // A subagent's turn is recorded for `/trace`, which says which subagent
     // each `subagent_id` in its tool and network records belongs to.
     const traced_subagent_id: u64 = if (effective_config.origin == .subagent) effective_config.subagent_id else 0;
@@ -8037,7 +8081,7 @@ fn toolboxMenu(
     context_window: ?u32,
     turn_notes: *std.ArrayList(ChatMessage),
 ) !?[]const u8 {
-    const attempt = if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null;
+    const attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
     // A recovered turn keeps what its first attempt saved.
     if (attempt) |execution| {
         if (execution.toolbox_menu) |menu| finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, menu.text), .entries_hash = menu.entries_hash };
@@ -8334,7 +8378,7 @@ fn processQueuedPromptInner(
     var prompt_context: ?[]const u8 = null;
     if (comptime !host_target.is_wasm) {
         const person_prompt = config.origin == .root and job.author == .user and job.mail == .none and
-            job.recovery_checkpoint == null and job.recovery_resume == null;
+            job.resumed.checkpoint == null and job.resumed.request == null;
         if (person_prompt) {
             const applied = turn_hooks.userPromptSubmit(arena, job.prompt);
             if (applied.blocked_notice) |notice| {
@@ -8351,7 +8395,7 @@ fn processQueuedPromptInner(
         }
     }
 
-    if (job.recovery_checkpoint) |checkpoint| {
+    if (job.resumed.checkpoint) |checkpoint| {
         try session_runtime.appendExecutionMemoryChatMessages(
             arena,
             &within_turn_suffix,
@@ -8382,9 +8426,15 @@ fn processQueuedPromptInner(
     defer completed_tool_names.deinit(arena);
     var interrupted_persisted = false;
     var earlier_run = EarlierRun.init(job);
+    // The crash-loop guard is a resumed turn's first decision: at it the turn
+    // takes no step, whatever waits, such as steering or a saved reply
+    // (`tests/tla/recovery/Resume.tla` CrashLoopStops).
+    if (recovery_rules.stopsTurn(earlier_run.crashes)) {
+        return endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .crash_loop);
+    }
 
     // A resumed turn's images must still be the ones its earlier run sent.
-    if (job.recovery_checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
+    if (job.resumed.checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
         verify: while (true) {
             var verified = image_attachments.loadVerifiedSnapshot(
                 std.heap.c_allocator,
@@ -8393,7 +8443,7 @@ fn processQueuedPromptInner(
             ) catch |err| {
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
                     if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :verify;
-                    try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+                    try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                     return;
                 }
                 debug_trace.logf("images", "recovery_snapshot_unavailable image_id={d} reason={s}", .{ attachment.id, @errorName(err) });
@@ -8422,7 +8472,7 @@ fn processQueuedPromptInner(
             request_capabilities = deps.resolve_model_capabilities(deps.ctx, arena, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
                 if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :resolve_capabilities;
-                try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
             break :resolve_capabilities;
@@ -8430,7 +8480,7 @@ fn processQueuedPromptInner(
     }
     if (config.cancel_flag.load(.seq_cst)) {
         if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
-            try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+            try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
             return;
         }
     }
@@ -8443,7 +8493,7 @@ fn processQueuedPromptInner(
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
                 if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :load_explicit;
-                try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
+                try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
             break :load_explicit prepared;
@@ -8535,7 +8585,7 @@ fn processQueuedPromptInner(
     // turn keeps what its first attempt saved.
     if (deps.agent_stream_provider.effortUpdates(job.model)) {
         if (request_capabilities.reasoning_efforts.len == 0) try traceUnsentEffortState(arena, job.model, resumed_history);
-        const saved = if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null;
+        const saved = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
         if (saved != null and saved.?.turn_effort != null) {
             finalization.turn_effort = saved.?.turn_effort;
             finalization.effort_update = saved.?.effort_update;
@@ -8561,7 +8611,7 @@ fn processQueuedPromptInner(
     // any tool acts.
     const fresh = !job.delivery.isSteering();
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .begin);
-    if (fresh and !resumed_request and job.recovery_checkpoint == null) {
+    if (fresh and !resumed_request and job.resumed.checkpoint == null) {
         persistPromptAtStart(deps, finalization, job, within_turn_suffix.items);
     }
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .capture);
@@ -8723,14 +8773,15 @@ fn appendAuthorizedVisionAttemptIds(
     {
         return false;
     }
+    var request_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer request_arena.deinit();
     const request = runtime_vision_contracts.parse_vision_request(
-        alloc,
+        request_arena.allocator(),
         call.arguments_json,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
-    defer request.deinit(alloc);
     const image_ids = request.image_ids() orelse return false;
     const authorized = image_attachments.resolve_authorized_images(
         alloc,
@@ -9868,8 +9919,8 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
     // again after a restart: it trusts the user's earlier request, never the
     // report, and none when the user has asked nothing yet.
     for ([_]?types.RecoveryResume{ null, .{} }) |resumed| {
-        job.recovery_resume = resumed;
-        job.continuation = if (resumed != null) .yielded else null;
+        job.resumed.request = resumed;
+        job.resumed.stop = if (resumed != null) .yielded else null;
         job.history = @constCast(&history);
         const opened = try turnRootUserContext(arena, root, job);
         try std.testing.expect(std.mem.find(u8, opened, "current_request: read the README only") != null);
@@ -9898,8 +9949,8 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
         .assistant = @constCast("started a helper"),
         .execution = .{ .tool_steps = &steps },
     } }};
-    job.recovery_resume = null;
-    job.continuation = null;
+    job.resumed.request = null;
+    job.resumed.stop = null;
     job.history = @constCast(&answered);
     const after_answer = try turnRootUserContext(arena, root, job);
     try std.testing.expect(std.mem.find(u8, after_answer, "current_request: read the README only") != null);
@@ -10082,7 +10133,7 @@ fn processQueuedPromptLoop(
         &remind_sources,
         registry.instruction_files,
         job.history,
-        if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null,
+        if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
     );
     // Notes the gate queued during a step; they join the turn at the next
     // step boundary.
@@ -10165,7 +10216,7 @@ fn processQueuedPromptLoop(
     var active_presentation_group_id: ?types.ToolPresentationGroupId = null;
     const selected_fast_mode = model_capabilities.requestsFastMode(config.fast_mode, config.ultrafast_mode);
     const selected_ultrafast_mode = job.agent_settings.ultrafast_mode;
-    const selection_changed = if (job.recovery_checkpoint) |checkpoint|
+    const selection_changed = if (job.resumed.checkpoint) |checkpoint|
         recoverySelectionChanged(
             checkpoint,
             job.provider,
@@ -10175,7 +10226,7 @@ fn processQueuedPromptLoop(
         )
     else
         false;
-    if (job.recovery_checkpoint) |checkpoint| {
+    if (job.resumed.checkpoint) |checkpoint| {
         if (shouldRejectRecoveryAuthority(
             checkpoint,
             job.credential_source,
@@ -10186,7 +10237,7 @@ fn processQueuedPromptLoop(
     }
     const route_fast_mode = if (selection_changed)
         selected_fast_mode
-    else if (job.recovery_checkpoint) |checkpoint|
+    else if (job.resumed.checkpoint) |checkpoint|
         checkpoint.fast_mode
     else
         selected_fast_mode;
@@ -10197,7 +10248,7 @@ fn processQueuedPromptLoop(
     var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
     const response_language_expectation = if (config.enforce_response_language and
         config.origin == .root and
-        job.recovery_checkpoint == null)
+        job.resumed.checkpoint == null)
         response_language.infer_expectation(job.prompt)
     else
         null;
@@ -10225,7 +10276,7 @@ fn processQueuedPromptLoop(
     var runtime_context = try runtime_context_state.State.init(
         arena,
         job.history,
-        if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null,
+        if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
     );
     finalization.captured_runtime_context = runtime_context.captured;
     debug_trace.logf("context", "runtime context saved_copy={} known_update={}", .{ runtime_context.frozen != null, runtime_context.known_update != null });
@@ -10414,7 +10465,7 @@ fn processQueuedPromptLoop(
                     checkpoint.assistant_source,
                     earlier_run.shown,
                 );
-                if (!job.recovery_source_already_presented) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                if (!job.resumed.source_presented) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
                 try finishCommonAssistantTerminal(
                     deps,
                     finalization,
@@ -10489,25 +10540,9 @@ fn processQueuedPromptLoop(
         step_scope.request_recovery = &request_recovery;
         // The turn's first request resumes the one a previous fx process left
         // unfinished, unless steering took the earlier run's place.
+        // The turn passed the crash-loop guard as it started, so this start
+        // never stops for it.
         const first_send = try request_recovery.start(route_fast_mode, earlier_run.takeResume());
-        // A turn at the crash-loop guard sends nothing and is saved as failed
-        // before the error returns (`tests/tla/recovery/Resume.tla` CrashLoopStops),
-        // with the text its earlier run wrote, which the step restored.
-        if (request_recovery.stoppedByCrashLoop()) {
-            try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
-            try runtime_interruption.persistFailedTurnOnce(
-                deps,
-                finalization,
-                job,
-                stream_ctx.interruption_source_or(""),
-                &interrupted_persisted,
-                step_ctx,
-                within_turn_suffix.items,
-                &stop_state.terminal_materializing,
-            );
-            finish_trace.finish("crash_loop");
-            return error.CrashLoop;
-        }
         if (first_send == null) {
             // The module asks before resending a resumed request. The turn
             // reaches the log now, with the question's record, so Esc ends
@@ -11012,6 +11047,7 @@ fn processQueuedPromptLoop(
                         .account_id = job.account_id,
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
+                        .agent_trace = lifecycle.agentTrace(),
                         .retry_count = config.gateway_retry_count,
                         .provider_options = request_data.provider_options,
                         .max_output_tokens = request_data.max_output_tokens,
@@ -11356,6 +11392,7 @@ fn processQueuedPromptLoop(
                         .tenant_context = job.gateway_team,
                     } },
                 .session_id = lifecycle.scope.session_id,
+                .agent_trace = lifecycle.agentTrace(),
                 .model = gateway_model,
                 .retry_count = config.gateway_retry_count,
                 .instructions = request_data.instructions,
@@ -11664,6 +11701,7 @@ fn processQueuedPromptLoop(
                     .provider = deps.agent_stream_provider,
                     .body = prepared_request_body,
                     .session_id = lifecycle.scope.session_id,
+                    .agent_trace = lifecycle.agentTrace(),
                     .api_key = active_api_key,
                     .credential_source = job.credential_source,
                     .account_id = job.account_id,
@@ -16481,6 +16519,29 @@ test "malformed duplicate unauthorized and path Vision calls settle no image ids
         &catalog,
     ));
     try std.testing.expectEqual(@as(usize, 0), settled_ids.items.len);
+}
+
+test "Vision attempt ids keep the parsed request out of the turn arena" {
+    const padded = "{\"focus\":\"x\",\"paths\":[\"a.png\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    var settled_ids: std.ArrayList(usize) = .empty;
+    defer settled_ids.deinit(std.testing.allocator);
+
+    const refused = ToolCall{
+        .id = "vision-padded",
+        .name = "vision",
+        .arguments_json = padded,
+        .argument_integrity = .valid,
+        .provenance = .fx_local,
+    };
+    try std.testing.expect(!try appendAuthorizedVisionAttemptIds(
+        turn.allocator(),
+        &settled_ids,
+        refused,
+        &.{},
+    ));
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "eb03: append_steering_guidance carries SteeringMessage.input_id onto ChatMessage" {

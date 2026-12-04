@@ -1952,8 +1952,10 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly" {
+    // Each stream read a byte at a time, 7 bytes at a time, and 64 bytes at a time.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 64 }} };
     try std.testing.fuzz({}, fuzzConsumeStream, .{
-        .corpus = &(@import("fuzz_seed").slices(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n" }) ++ @import("fuzz_corpus").gemini_interactions_stream.*),
+        .corpus = &(@import("fuzz_seed").slicesThen(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n" }, tails) ++ @import("fuzz_corpus").gemini_interactions_stream.*),
     });
 }
 
